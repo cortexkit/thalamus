@@ -265,7 +265,15 @@ impl Runner {
             tx.indexed_media(&session.lineage, &request.sha256)
         })? {
             Some((mid, path, mime, size)) => Some((Source::Stored { mid, path }, mime, size)),
-            None => self.sent_upload(&key, &session, &request.sha256)?,
+            None => match self.sent_upload(&key, &session, &request.sha256)? {
+                Some(original) => Some(original),
+                None => self
+                    .store
+                    .snapshot(&key, |tx| {
+                        tx.imported_media(&session.lineage, &request.sha256)
+                    })?
+                    .map(|(mime, size)| (Source::Imported, mime, size)),
+            },
         };
         let (source, mime, size) = found.ok_or_else(|| refused(errors::UNKNOWN_MEDIA))?;
         request.check(size).map_err(Refusal::invalid)?;
@@ -303,6 +311,9 @@ impl Runner {
                 Source::Upload { id } => self
                     .store
                     .snapshot(&key, |tx| tx.upload_range(&id, start, end))?,
+                Source::Imported => self.store.snapshot(&key, |tx| {
+                    tx.imported_media_range(&request.sha256, start, end.saturating_sub(start))
+                })?,
             };
             reply = reply.with_data(STANDARD.encode(bytes));
         }
@@ -359,6 +370,8 @@ enum Source {
     Stored { mid: String, path: String },
     /// The chunks of a committed upload.
     Upload { id: String },
+    /// An original upload retained with the moved history, not a local send upload.
+    Imported,
 }
 
 /// The decoded bytes `[start, end)` of a `data:<mime>;base64,<data>` URL, decoding only

@@ -167,241 +167,294 @@ pub(crate) enum Treatment {
     Refused(&'static str),
 }
 
-/// Every table the module's stores have, with how the command treats it. A table with a
-/// `session_ref` column that is missing here makes the classification test fail, and a
-/// source table missing here that holds rows for a moved session makes the command
-/// refuse.
-pub(crate) const TABLES: &[(&str, Treatment)] = {
-    use Treatment::*;
-    &[
-        ("harness_runner_session", SessionRecord),
-        ("runner_retention", RetentionFence),
-        ("harness_runner_session_part", SessionParts),
-        ("harness_runner_send", SessionRef),
-        ("harness_send_notice_position", SessionRef),
-        ("harness_send_notice_sequence", SessionRef),
-        ("harness_runner_run", SessionRef),
-        ("harness_runner_adopt", SessionRef),
-        ("harness_runner_event", SessionRef),
+/// How the session's rows are treated when the module id stays the same but the
+/// host, ledger and plan all belong to a different computer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SnapshotTreatment {
+    Keep,
+    Entry,
+    Session,
+    Display,
+    OutputContent,
+    Local,
+    Derived,
+    Busy(&'static str),
+}
+
+/// Both move paths classify session-keyed tables here. The offline command can
+/// carry machine state between runner installations; a computer move cannot.
+pub(crate) const TABLES: &[(&str, Treatment, SnapshotTreatment)] =
+    {
+        use SnapshotTreatment::*;
+        use Treatment::*;
+        &[
+        ("harness_runner_session", SessionRecord, Session),
+        ("runner_retention", RetentionFence, Keep),
+        ("harness_runner_session_part", SessionParts, Local),
+        ("harness_runner_pending_import", Refused("a pending computer import"), Local),
+        ("harness_runner_imported_display", SessionRef, Keep),
+        ("harness_runner_imported_media", SessionRef, Keep),
+        ("harness_runner_send", SessionRef, Display),
+        ("harness_send_notice_position", SessionRef, Local),
+        ("harness_send_notice_sequence", SessionRef, Local),
+        ("harness_runner_run", SessionRef, Display),
+        ("harness_runner_adopt", SessionRef, Local),
+        ("harness_runner_event", SessionRef, Local),
         // Tool major-change rows in the same cursor order as the event log above.
-        ("harness_runner_tool_change", SessionRef),
-        ("harness_runner_tool_catalog", SessionRef),
-        ("harness_runner_tool_catalog_install", SessionRef),
-        ("harness_runner_tool_catalog_ready", SessionRef),
-        ("harness_runner_tool_catalog_probe", SessionRef),
-        ("harness_runner_tombstone", SessionRef),
-        ("harness_runner_system", SessionRef),
-        ("harness_runner_lineage", SessionRef),
-        ("harness_runner_run_summary", SessionRef),
-        ("harness_runner_crash_edit", SessionRef),
-        ("harness_runner_entry", SessionRef),
-        ("harness_runner_entry_part", SessionRef),
-        ("harness_runner_entry_fact", SessionRef),
-        ("harness_runner_entry_media", SessionRef),
-        ("harness_runner_transition", SessionRef),
-        ("harness_runner_history_rewrite", SessionRef),
-        ("harness_runner_landing_intent", SessionRef),
-        ("harness_runner_content_source", SessionRef),
-        ("harness_runner_window", SessionRef),
-        ("harness_runner_message_index", SessionRef),
-        ("harness_runner_message_numbers", SessionRef),
+        ("harness_runner_tool_change", SessionRef, Local),
+        ("harness_runner_tool_catalog", SessionRef, Local),
+        ("harness_runner_tool_catalog_install", SessionRef, Busy("tool_install_pending")),
+        ("harness_runner_tool_catalog_ready", SessionRef, Local),
+        ("harness_runner_tool_catalog_probe", SessionRef, Local),
+        ("harness_runner_tombstone", SessionRef, Local),
+        ("harness_runner_system", SessionRef, Local),
+        ("harness_runner_lineage", SessionRef, Keep),
+        ("harness_runner_run_summary", SessionRef, Keep),
+        ("harness_runner_crash_edit", SessionRef, Keep),
+        ("harness_runner_entry", SessionRef, Entry),
+        ("harness_runner_entry_part", SessionRef, Keep),
+        ("harness_runner_entry_fact", SessionRef, Keep),
+        ("harness_runner_entry_media", SessionRef, Keep),
+        ("harness_runner_transition", SessionRef, Keep),
+        ("harness_runner_history_rewrite", SessionRef, Keep),
+        ("harness_runner_landing_intent", SessionRef, Busy("send_queued")),
+        ("harness_runner_content_source", SessionRef, Local),
+        ("harness_runner_window", SessionRef, Keep),
+        ("harness_runner_message_index", SessionRef, Keep),
+        ("harness_runner_message_numbers", SessionRef, Keep),
         // How far the fill of the rows above got, so the target resumes it.
-        ("harness_runner_number_fill", SessionRef),
+        ("harness_runner_number_fill", SessionRef, Keep),
         // The stretches whose numbers can't be placed, fixed for the session's life.
-        ("harness_runner_number_unknown", SessionRef),
-        ("harness_runner_window_tag", SessionRef),
-        ("harness_runner_window_transport", SessionRef),
-        ("harness_runner_window_view", SessionRef),
-        ("harness_runner_mid_owner", SessionRef),
-        ("harness_runner_call", SessionRef),
-        ("harness_runner_native_pending", SessionRef),
-        ("harness_runner_live_call", SessionRef),
-        ("harness_runner_run_steer", SessionRef),
-        ("harness_runner_call_cursor", SessionRef),
-        ("harness_runner_resync", SessionRef),
-        ("harness_runner_retired_source", SessionRef),
-        ("harness_runner_cleanup", SessionRef),
-        ("harness_runner_user_command", SessionRef),
-        ("harness_runner_media", SessionRef),
-        ("harness_runner_upload", SessionRef),
-        ("harness_runner_upload_chunk", SessionRef),
-        ("harness_runner_upload_send", SessionRef),
-        ("harness_runner_upload_digest", SessionRef),
-        ("harness_runner_usage_step", SessionRef),
-        ("harness_runner_session_usage", SessionRef),
-        ("harness_runner_model_digest", SessionRef),
-        ("harness_runner_call_dispatch", SessionRef),
-        ("harness_runner_call_times", SessionRef),
-        ("harness_runner_tool_call", SessionRef),
-        ("harness_runner_yielded_call", SessionRef),
-        ("harness_runner_signed_floor", SessionRef),
+        ("harness_runner_number_unknown", SessionRef, Keep),
+        ("harness_runner_window_tag", SessionRef, Keep),
+        ("harness_runner_window_transport", SessionRef, Keep),
+        ("harness_runner_window_view", SessionRef, Keep),
+        ("harness_runner_mid_owner", SessionRef, Keep),
+        ("harness_runner_call", SessionRef, Display),
+        ("harness_runner_native_pending", SessionRef, Busy("call_pending")),
+        ("harness_runner_live_call", SessionRef, Busy("call_pending")),
+        ("harness_runner_run_steer", SessionRef, Local),
+        ("harness_runner_call_cursor", SessionRef, Local),
+        ("harness_runner_resync", SessionRef, Busy("resync_pending")),
+        ("harness_runner_retired_source", SessionRef, Keep),
+        ("harness_runner_cleanup", SessionRef, Busy("cleanup_pending")),
+        ("harness_runner_user_command", SessionRef, Local),
+        ("harness_runner_media", SessionRef, Keep),
+        ("harness_runner_upload", SessionRef, Local),
+        ("harness_runner_upload_chunk", SessionRef, Local),
+        ("harness_runner_upload_send", SessionRef, Local),
+        ("harness_runner_upload_digest", SessionRef, Local),
+        ("harness_runner_usage_step", SessionRef, Local),
+        ("harness_runner_session_usage", SessionRef, Local),
+        ("harness_runner_model_digest", SessionRef, Keep),
+        ("harness_runner_call_dispatch", SessionRef, Keep),
+        ("harness_runner_call_times", SessionRef, Keep),
+        ("harness_runner_tool_call", SessionRef, Local),
+        ("harness_runner_yielded_call", SessionRef, Local),
+        ("harness_runner_signed_floor", SessionRef, Keep),
         // The provider notices the session already took, so a moved session isn't told of
         // a background command's completion a second time.
-        ("harness_runner_provider_notice_key", SessionRef),
-        ("harness_runner_offered_tools", SessionRef),
-        ("harness_runner_stop_all", SessionRef),
-        ("harness_runner_request_answers", SessionRef),
-        ("harness_runner_step_refusals", SessionRef),
-        ("harness_runner_run_request_facts", SessionRef),
-        ("harness_runner_report_acks", SessionRef),
+        ("harness_runner_provider_notice_key", SessionRef, Keep),
+        ("harness_runner_offered_tools", SessionRef, Local),
+        ("harness_runner_stop_all", SessionRef, Local),
+        ("harness_runner_request_answers", SessionRef, Local),
+        ("harness_runner_step_refusals", SessionRef, Local),
+        ("harness_runner_run_request_facts", SessionRef, Local),
+        ("harness_runner_report_acks", SessionRef, Local),
         // The old module owns the routing grants and the order of its observation outbox.
         // A run on the target obtains its own grants.
         (
             "harness_runner_routing_admissions",
             NotMoved("open grants against the source module's routing identity"),
+            Local,
         ),
         // This Stop still names a live process in the source module's containment.
         // Moving its terminal run must not strand the outstanding native interrupt.
         (
             "harness_runner_deferred_interrupts",
             Refused("a pending native Stop must settle before the session can move"),
+            Busy("stop_pending"),
         ),
-        ("harness_runner_restore_calls", SessionRef),
-        ("harness_runner_payer_report", SessionRef),
-        ("harness_runner_payer_awaiting", SessionRef),
-        ("harness_runner_output_ref_set", SessionRef),
-        ("harness_runner_output_ref_content", SessionRef),
-        ("harness_runner_output_ref_request", SessionRef),
-        ("harness_runner_output_ref_catalog", SessionRef),
-        ("harness_runner_output_ref_id", ByTrigger),
-        ("harness_runner_resealed_replies", SessionRef),
+        ("harness_runner_restore_calls", SessionRef, Local),
+        ("harness_runner_payer_report", SessionRef, Local),
+        ("harness_runner_payer_awaiting", SessionRef, Local),
+        ("harness_runner_output_ref_set", SessionRef, Keep),
+        // Range reads can resolve these content-addressed snapshots only here, even
+        // when their bytes were originally captured from a host's tool result.
+        ("harness_runner_output_ref_content", SessionRef, OutputContent),
+        ("harness_runner_output_ref_request", SessionRef, Local),
+        ("harness_runner_output_ref_catalog", SessionRef, Local),
+        ("harness_runner_output_ref_id", ByTrigger, Derived),
+        ("harness_runner_resealed_replies", SessionRef, Keep),
         // The session's agent stream: its cursor, and the record ids the stream holds. The
         // moved session goes on writing the same container's stream, which the row names.
-        ("harness_runner_agent_stream", SessionRef),
-        ("harness_runner_agent_stream_id", SessionRef),
-        ("runner_compaction_session", SessionRef),
-        ("runner_compaction_progress", SessionRef),
-        ("runner_history_floor", SessionRef),
-        ("runner_part_number", SessionRef),
-        ("runner_part_omission", SessionRef),
-        ("runner_reply_view", SessionRef),
+        ("harness_runner_agent_stream", SessionRef, Local),
+        ("harness_runner_agent_stream_id", SessionRef, Local),
+        ("runner_compaction_session", SessionRef, Keep),
+        ("runner_compaction_progress", SessionRef, Keep),
+        ("runner_history_floor", SessionRef, Keep),
+        ("runner_part_number", SessionRef, Keep),
+        ("runner_part_omission", SessionRef, Keep),
+        ("runner_reply_view", SessionRef, Keep),
         // The highest statement stamp the session reserved, so the moved session's stamps
         // keep rising above the ones its provider already holds.
-        ("runner_statement_seq", SessionRef),
-        ("harness_event_body", EventBodies),
-        ("harness_delivery", HostSession { sequence: None }),
-        ("harness_provider_target", HostSession { sequence: None }),
+        ("runner_statement_seq", SessionRef, Keep),
+        ("harness_event_body", EventBodies, Local),
+        ("harness_fact_outbox", NotMoved("the source's event publisher outbox"), Local),
+        ("harness_fact_skipped", NotMoved("the source's event publisher gaps"), Local),
+        ("harness_fact_metrics", NotMoved("the source's event publisher counters"), Local),
+        ("harness_runner_deleted_call", NotMoved("the source's late-result exclusions"), Local),
+        ("harness_runner_routing_outbox", NotMoved("the source's routing reports"), Local),
+        ("harness_runner_fork_ask", NotMoved("asks belong to the source's forks"), Local),
+        ("harness_delivery", HostSession { sequence: None }, Local),
+        ("harness_provider_target", HostSession { sequence: None }, Local),
         (
             "harness_emulated_steer",
             HostSession {
                 sequence: Some("sequence"),
             },
+            Local,
         ),
-        ("harness_adapter_checkpoint", HostSession { sequence: None }),
+        ("harness_adapter_checkpoint", HostSession { sequence: None }, Local),
         (
             "cortexkit_schema_version",
             NotMoved("the store's own migration record"),
+            Local,
         ),
         (
             "high_water_clock",
             NotMoved("the store's restore-check clocks, raised by the copy"),
+            Local,
         ),
         (
             "high_water_marker",
             NotMoved("the store's own restore-check identity"),
+            Local,
         ),
         (
             "high_water_floor",
             NotMoved("the store's own restore-check floors"),
+            Local,
         ),
         (
             "high_water_scrub",
             NotMoved("the store's own restore history"),
+            Local,
         ),
         (
             "harness_runner_display_rules",
             NotMoved("the display rules the store's pages were served under"),
+            Local,
         ),
         (
             "harness_runner_retired_native",
             NotMoved("host sessions whose cleanup finished, by native id"),
+            Local,
         ),
         (
             "harness_outbox",
             NotMoved("an older build's callback outbox, which nothing reads"),
+            Local,
         ),
         (
             "harness_callback_refusal",
             NotMoved("an older build's callback outbox, which nothing reads"),
+            Local,
         ),
         (
             "harness_late_result",
             NotMoved("late results of calls the old runner sent, which it is the custodian of"),
+            Local,
         ),
         (
             "harness_late_cursor",
             NotMoved("the old runner's own place in each provider's late-result feed"),
+            Local,
         ),
-        ("harness_agent_swap", NotMoved("the agent-data move switch")),
+        ("harness_agent_swap", NotMoved("the agent-data move switch"), Local),
         (
             "harness_runner_payer_outbox",
             NotMoved("payer rows already decided, written to the payer store by attempt"),
+            Local,
         ),
-        ("harness_agent_move", NotMoved("agent-data moves, by cut")),
-        ("harness_agent_reply", NotMoved("agent-data moves, by cut")),
+        ("harness_agent_move", NotMoved("agent-data moves, by cut"), Local),
+        ("harness_agent_reply", NotMoved("agent-data moves, by cut"), Local),
         (
             "harness_agent_payload",
             NotMoved("agent-data moves, by cut"),
+            Local,
         ),
-        ("harness_agent_probe", NotMoved("agent-data moves, by cut")),
+        ("harness_agent_probe", NotMoved("agent-data moves, by cut"), Local),
         (
             "harness_runner_media_backfill",
             Refused("an OpenCode 2 media repair, which only OpenCode 2 sessions have"),
+            Busy("media_repair_pending"),
         ),
         (
             "harness_runner_media_backfill_candidate",
             Refused("an OpenCode 2 media repair, which only OpenCode 2 sessions have"),
+            Busy("media_repair_pending"),
         ),
         (
             "harness_runner_media_backfill_staged",
             Refused("an OpenCode 2 media repair, which only OpenCode 2 sessions have"),
+            Busy("media_repair_pending"),
         ),
         (
             "harness_runner_media_backfill_totals",
             NotMoved("the OpenCode 2 media repair's totals over every session"),
+            Local,
         ),
         (
             "high_water_affected",
             Refused("a restore repair the old runner hasn't finished for the session"),
+            Busy("restore_repair_pending"),
         ),
         (
             "harness_agent_session",
             Refused("an OpenCode agent-data record, which only OpenCode sessions have"),
+            Busy("legacy_session"),
         ),
         (
             "harness_agent_fence",
             Refused("an agent-data move under way for the session"),
+            Local,
         ),
         (
             "harness_shim_message",
             Refused("an older build's message journal, which only OpenCode 1 sessions have"),
+            Busy("legacy_session"),
         ),
         (
             "harness_shim_cursor",
             Refused("an older build's message journal, which only OpenCode 1 sessions have"),
+            Busy("legacy_session"),
         ),
         (
             "harness_runner_fork",
             Refused("a fork of the session, which only OpenCode 2 sessions serve"),
+            Local,
         ),
         (
             "harness_runner_fork_callers",
             Refused("a fork of the session, which only OpenCode 2 sessions serve"),
+            Local,
         ),
         (
             "harness_runner_scenario_copy",
             Refused(
                 "a scenario copy whose billing boundary belongs to this shared OpenCode 2 server",
             ),
+            Busy("scenario_copy"),
         ),
     ]
-};
+    };
 
 pub(crate) fn treatment(table: &str) -> Option<Treatment> {
     TABLES
         .iter()
-        .find(|(name, _)| *name == table)
-        .map(|(_, treatment)| *treatment)
+        .find(|(name, _, _)| *name == table)
+        .map(|(_, treatment, _)| *treatment)
 }
 
 /// What the command copied, or would copy with `--dry-run`, per session.
@@ -447,11 +500,11 @@ pub(crate) fn session_ref(runner: &str, harness: &str, session: &str) -> String 
     })
 }
 
-fn quote(name: &str) -> String {
+pub(crate) fn quote(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
 
-fn tables_of(conn: &Connection) -> rusqlite::Result<Vec<String>> {
+pub(crate) fn tables_of(conn: &Connection) -> rusqlite::Result<Vec<String>> {
     conn.prepare(
         "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY name",
     )?
@@ -459,7 +512,7 @@ fn tables_of(conn: &Connection) -> rusqlite::Result<Vec<String>> {
     .collect()
 }
 
-fn columns_of(conn: &Connection, table: &str) -> rusqlite::Result<Vec<String>> {
+pub(crate) fn columns_of(conn: &Connection, table: &str) -> rusqlite::Result<Vec<String>> {
     conn.prepare("SELECT name FROM pragma_table_info(?1) ORDER BY cid")?
         .query_map([table], |row| row.get(0))?
         .collect()
@@ -479,7 +532,7 @@ fn count(conn: &Connection, table: &str, column: &str, value: &str) -> rusqlite:
 
 /// How many rows of `table` name the session by any of the columns a session's rows are
 /// keyed by: its reference, or its host session id.
-fn rows_naming(
+pub(crate) fn rows_naming(
     conn: &Connection,
     table: &str,
     reference: &str,
@@ -847,7 +900,7 @@ fn check_target(src: &Connection, target: &Connection, plans: &[Plan]) -> Result
         ));
     }
     for plan in plans {
-        for (table, treatment) in TABLES {
+        for (table, treatment, _) in TABLES {
             let column = match treatment {
                 Treatment::RetentionFence => "session",
                 Treatment::SessionRef
@@ -980,7 +1033,7 @@ fn copy(
     let (from, to) = (plan.from_ref.as_str(), plan.to_ref.as_str());
     let tables: Vec<&str> = TABLES
         .iter()
-        .map(|(name, _)| *name)
+        .map(|(name, _, _)| *name)
         .filter(|name| plan.rows.contains_key(*name))
         .collect();
     for table in tables {

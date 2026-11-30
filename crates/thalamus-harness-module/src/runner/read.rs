@@ -1291,10 +1291,16 @@ impl Runner {
             if let Some(found) = stamps.lock().unwrap_or_else(|p| p.into_inner()).get(run_id) {
                 return Ok(found.clone());
             }
-            let found = self
-                .store
-                .snapshot(session_ref, |tx| tx.run_summary::<RunMeta>(run_id))?
-                .and_then(|run| run.rich_ui);
+            let found = self.store.snapshot(session_ref, |tx| {
+                if let Some(stamp) = tx
+                    .run_summary::<RunMeta>(run_id)?
+                    .and_then(|run| run.rich_ui)
+                {
+                    Ok(Some(stamp))
+                } else {
+                    tx.imported_display("rich_ui", run_id)
+                }
+            })?;
             stamps
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
@@ -1905,7 +1911,21 @@ impl Runner {
             if let Some(run) = run_id {
                 beside.cut_calls = self
                     .store
-                    .snapshot(session_ref, |tx| tx.cut_calls_of(run, Some(mid)))?
+                    .snapshot(session_ref, |tx| {
+                        let mut calls = tx.cut_calls_of(run, Some(mid))?;
+                        let imported: Option<Vec<crate::runner_snapshot::display::CutCall>> =
+                            tx.imported_display("cut_calls", mid)?;
+                        for call in imported
+                            .into_iter()
+                            .flatten()
+                            .filter(|call| call.run == run)
+                        {
+                            calls
+                                .entry((mid.to_owned(), call.call))
+                                .or_insert(call.cause);
+                        }
+                        Ok(calls)
+                    })?
                     .into_iter()
                     .map(|((_, id), cause)| (id, cause))
                     .collect();

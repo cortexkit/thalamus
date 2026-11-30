@@ -719,11 +719,9 @@ fn the_command_line_is_closed() {
     }
 }
 
-/// Every table a store can have whose rows are keyed by a session (a `session_ref`
-/// column, or a `session` column holding a reference or a host session id) is one the
-/// command knows how to treat. The tables are taken from the committed schema baseline
-/// and from a store every migration of this build has been applied to, so a table a new
-/// migration adds fails here until it is classified.
+/// Both move paths classify every runner store table. Compare the registry against
+/// the committed baseline and a fresh store, so a table added by a migration fails
+/// here until it has a treatment for each kind of move.
 #[tokio::test(flavor = "multi_thread")]
 async fn every_session_keyed_table_is_classified() {
     let mut tables: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -753,24 +751,24 @@ async fn every_session_keyed_table_is_classified() {
     }
     assert!(tables.contains_key("harness_runner_session"), "{tables:?}");
     let unclassified: Vec<&String> = tables
-        .iter()
-        .filter(|(_, columns)| {
-            columns
-                .iter()
-                .any(|column| matches!(column.as_str(), "session_ref" | "session" | "subject"))
+        .keys()
+        // The SQLite store layer owns these two tables; neither runner move opens
+        // them as session data.
+        .filter(|table| !matches!(table.as_str(), "cortexkit_owner" | "cortexkit_fence"))
+        .filter(|table| {
+            treatment(table).is_none()
+                || crate::runner_snapshot::snapshot_treatment(table).is_none()
         })
-        .map(|(table, _)| table)
-        .filter(|table| treatment(table).is_none())
         .collect();
     assert!(
         unclassified.is_empty(),
-        "tables keyed by a session that move-sessions doesn't classify: {unclassified:?}"
+        "tables without a treatment for both move paths: {unclassified:?}"
     );
     // Every table the list names is one a store has: a misspelled name would leave the
     // real table unclassified.
     let unknown: Vec<&str> = TABLES
         .iter()
-        .map(|(name, _)| *name)
+        .map(|(name, _, _)| *name)
         .filter(|name| !tables.contains_key(*name))
         .collect();
     assert!(

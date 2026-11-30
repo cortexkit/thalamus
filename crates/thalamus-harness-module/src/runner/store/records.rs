@@ -292,7 +292,7 @@ pub(crate) struct SendFacts {
 }
 
 impl SendFacts {
-    fn from_delivery(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+    pub(crate) fn from_delivery(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
         let sender: Option<String> = row.get(0)?;
         let marks: Option<String> = row.get(2)?;
         let record_key: Option<String> = row.get(3)?;
@@ -313,6 +313,19 @@ impl SendFacts {
             delivered_as: row.get(5)?,
             text_sha256: row.get(6)?,
         })
+    }
+
+    fn from_import(delivery: crate::runner_snapshot::display::Delivery) -> Self {
+        Self {
+            wrote_message: true,
+            sender: delivery.sender,
+            send_id: delivery.send_id,
+            client_message_id: delivery.client_message_id,
+            marks: delivery.marks,
+            text: None,
+            text_sha256: delivery.text_sha256,
+            delivered_as: delivery.delivered_as,
+        }
     }
 }
 
@@ -1358,7 +1371,34 @@ impl Tx<'_> {
             params![self.session_ref, mid],
             SendFacts::from_delivery,
         );
-        Ok(found.optional()?.unwrap_or_default())
+        if let Some(found) = found.optional()? {
+            return Ok(found);
+        }
+        Ok(self
+            .imported_deliveries(mid)?
+            .into_iter()
+            .next()
+            .map(SendFacts::from_import)
+            .unwrap_or_default())
+    }
+
+    pub(crate) fn imported_display<T: serde::de::DeserializeOwned>(
+        &self,
+        kind: &str,
+        id: &str,
+    ) -> rusqlite::Result<Option<T>> {
+        let raw: Option<String> = self.tx.query_row(
+            "SELECT facts FROM harness_runner_imported_display WHERE session_ref=?1 AND kind=?2 AND id=?3",
+            params![self.session_ref, kind, id], |row| row.get(0),
+        ).optional()?;
+        raw.as_deref().map(decode).transpose()
+    }
+
+    fn imported_deliveries(
+        &self,
+        mid: &str,
+    ) -> rusqlite::Result<Vec<crate::runner_snapshot::display::Delivery>> {
+        Ok(self.imported_display("message", mid)?.unwrap_or_default())
     }
 
     /// More than one send can land in the same host message. Read every receipt
@@ -1366,7 +1406,13 @@ impl Tx<'_> {
     pub(crate) fn message_send_deliveries(&self, mid: &str) -> rusqlite::Result<Vec<SendFacts>> {
         let mut statement = self.tx.prepare_cached(MESSAGE_SEND_FACTS)?;
         let rows = statement.query_map(params![self.session_ref, mid], SendFacts::from_delivery)?;
-        rows.collect()
+        let mut facts = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+        facts.extend(
+            self.imported_deliveries(mid)?
+                .into_iter()
+                .map(SendFacts::from_import),
+        );
+        Ok(facts)
     }
     /// The deliveries that wrote any of `mids`, each with its send's sender, template,
     /// keep mark and whether its notice mark counts for mapping, and beside it the
@@ -1401,6 +1447,18 @@ impl Tx<'_> {
                 let (delivered, speaks_for) = row?;
                 let speaks_for = speaks_for.map(|mark| decode(&mark)).transpose()?;
                 out.push((delivered, speaks_for));
+            }
+            for delivery in self.imported_deliveries(mid)? {
+                out.push((
+                    (
+                        (*mid).to_owned(),
+                        delivery.sender,
+                        delivery.template,
+                        delivery.marks.keep,
+                        delivery.marks.notice && delivery.notice_maps,
+                    ),
+                    delivery.marks.speaks_for,
+                ));
             }
         }
         Ok(out)

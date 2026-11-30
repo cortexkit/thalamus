@@ -1,0 +1,206 @@
+//! The history indexes, numbering and render state of a head session whose writes
+//! have been paused for a move. The harness stream restores the native conversation;
+//! admission on the receiver supplies its own host and plan.
+
+pub(crate) mod display;
+mod media;
+mod rows;
+mod session;
+#[cfg(test)]
+mod tests;
+mod validate;
+
+use crate::move_sessions::{self, SnapshotTreatment, TABLES};
+use rusqlite::{params, OptionalExtension, Transaction};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use std::collections::BTreeMap;
+
+const VERSION: u64 = 1;
+
+#[derive(Debug)]
+pub enum Error {
+    Refused { code: &'static str, detail: String },
+    Sql(rusqlite::Error),
+    Json(serde_json::Error),
+}
+
+impl Error {
+    pub fn code(&self) -> &'static str {
+        match self {
+            Self::Refused { code, .. } => code,
+            Self::Sql(_) => "runner_state_store",
+            Self::Json(_) => "invalid_runner_state",
+        }
+    }
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, fmt: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Refused { code, detail } => write!(fmt, "{code}: {detail}"),
+            Self::Sql(error) => error.fmt(fmt),
+            Self::Json(error) => error.fmt(fmt),
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl From<rusqlite::Error> for Error {
+    fn from(error: rusqlite::Error) -> Self {
+        Self::Sql(error)
+    }
+}
+
+impl From<serde_json::Error> for Error {
+    fn from(error: serde_json::Error) -> Self {
+        Self::Json(error)
+    }
+}
+
+fn refuse(code: &'static str, detail: impl Into<String>) -> Error {
+    Error::Refused {
+        code,
+        detail: detail.into(),
+    }
+}
+
+fn invalid(detail: impl Into<String>) -> Error {
+    refuse("invalid_runner_state", detail)
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Snapshot {
+    version: u64,
+    session_ref: String,
+    session: Map<String, Value>,
+    tables: BTreeMap<String, rows::Table>,
+}
+
+pub(crate) fn snapshot_treatment(table: &str) -> Option<SnapshotTreatment> {
+    TABLES
+        .iter()
+        .find_map(|&(name, _, kind)| (name == table).then_some(kind))
+}
+
+/// Read a deterministic JSON document in the caller's read transaction. The caller
+/// must freeze the session and rule out in-memory work before taking the snapshot.
+pub fn snapshot(tx: &Transaction<'_>, session_ref: &str) -> Result<Vec<u8>, Error> {
+    let raw =
+        session::read(tx, session_ref)?.ok_or_else(|| refuse("session_not_found", session_ref))?;
+    let record = session::portable(&raw);
+    session::check_identity(session_ref, &record)?;
+    let host = record["session"].as_str().unwrap_or_default().to_owned();
+    validate::idle(tx, session_ref, &raw)?;
+    let mut snapshot = Snapshot {
+        version: VERSION,
+        session_ref: session_ref.into(),
+        session: record,
+        tables: BTreeMap::new(),
+    };
+    for table in move_sessions::tables_of(tx)? {
+        match snapshot_treatment(&table) {
+            Some(
+                SnapshotTreatment::Keep
+                | SnapshotTreatment::Entry
+                | SnapshotTreatment::OutputContent,
+            ) => {
+                let data = rows::read(tx, session_ref, &table)?;
+                if !data.rows.is_empty() {
+                    snapshot.tables.insert(table, data);
+                }
+            }
+            Some(SnapshotTreatment::Busy(reason)) => {
+                if move_sessions::rows_naming(tx, &table, session_ref, &host)? != 0 {
+                    return Err(refuse(reason, table));
+                }
+            }
+            None if move_sessions::rows_naming(tx, &table, session_ref, &host)? != 0 => {
+                return Err(refuse("unclassified_runner_table", table));
+            }
+            _ => {}
+        }
+    }
+    display::collect(tx, &mut snapshot)?;
+    media::collect(tx, &mut snapshot)?;
+    validate::document(tx, &snapshot)?;
+    Ok(serde_json::to_vec(&snapshot)?)
+}
+
+fn decode(bytes: &[u8]) -> Result<Snapshot, Error> {
+    #[derive(Deserialize)]
+    struct Header {
+        version: u64,
+    }
+    let header: Header = serde_json::from_slice(bytes)?;
+    if header.version != VERSION {
+        return Err(refuse(
+            "unknown_runner_state_version",
+            header.version.to_string(),
+        ));
+    }
+    Ok(serde_json::from_slice(bytes)?)
+}
+
+/// Validate and stage the snapshot in the caller's write transaction. No session
+/// record becomes visible until admission on the receiver takes the pending import.
+pub fn apply(tx: &Transaction<'_>, bytes: &[u8]) -> Result<(), Error> {
+    let snapshot = decode(bytes)?;
+    let reference = &snapshot.session_ref;
+    let (existing, pending): (bool, bool) = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM harness_runner_session WHERE session_ref=?1),
+                EXISTS(SELECT 1 FROM harness_runner_pending_import WHERE session_ref=?1)",
+        [reference],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    if existing {
+        return Err(refuse("session_already_exists", reference));
+    }
+    if pending {
+        return Err(refuse("runner_import_already_pending", reference));
+    }
+    validate::document(tx, &snapshot)?;
+    tx.execute(
+        "INSERT INTO harness_runner_pending_import(session_ref,snapshot) VALUES (?1,?2)",
+        params![reference, bytes],
+    )?;
+    Ok(())
+}
+
+/// Consume the pending import in the same transaction that inserts the receiver's
+/// session record, after writing that record but before ingesting any history. The
+/// caller must roll back admission if this returns an error.
+pub fn take_pending(tx: &Transaction<'_>, session_ref: &str) -> Result<bool, Error> {
+    let Some(bytes): Option<Vec<u8>> = tx
+        .query_row(
+            "SELECT snapshot FROM harness_runner_pending_import WHERE session_ref=?1",
+            [session_ref],
+            |row| row.get(0),
+        )
+        .optional()?
+    else {
+        return Ok(false);
+    };
+    let snapshot = decode(&bytes)?;
+    if snapshot.session_ref != session_ref {
+        return Err(invalid("pending import belongs to another session"));
+    }
+    session::merge(tx, &snapshot)?;
+    for (table, data) in &snapshot.tables {
+        rows::insert(tx, session_ref, table, data)?;
+    }
+    abort(tx, session_ref)?;
+    Ok(true)
+}
+
+/// Drop a pending import without touching any admitted session. Repeating abort
+/// after a successful abort or admission has no effect.
+pub fn abort(tx: &Transaction<'_>, session_ref: &str) -> Result<(), Error> {
+    tx.execute(
+        "DELETE FROM harness_runner_pending_import WHERE session_ref=?1",
+        [session_ref],
+    )?;
+    Ok(())
+}

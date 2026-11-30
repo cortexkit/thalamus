@@ -129,6 +129,36 @@ fn corrupt(column: usize, error: serde_json::Error) -> rusqlite::Error {
 }
 
 impl Tx<'_> {
+    pub(crate) fn imported_media(
+        &self,
+        lineage: &str,
+        digest: &str,
+    ) -> rusqlite::Result<Option<(String, u64)>> {
+        self.tx
+            .query_row(
+                "SELECT m.mime,m.size FROM harness_runner_imported_media m
+             WHERE m.session_ref=?1 AND m.sha256=?3 AND EXISTS (
+                 SELECT 1 FROM json_each(m.mids) id JOIN harness_runner_entry e ON e.mid=id.value
+                  WHERE e.session_ref=m.session_ref AND e.lineage=?2)",
+                params![self.session_ref, lineage, digest],
+                |row| Ok((row.get(0)?, read_u64(row, 1)?)),
+            )
+            .optional()
+    }
+
+    pub(crate) fn imported_media_range(
+        &self,
+        digest: &str,
+        start: u64,
+        length: u64,
+    ) -> rusqlite::Result<Vec<u8>> {
+        self.tx.query_row(
+            "SELECT substr(content,?3,?4) FROM harness_runner_imported_media WHERE session_ref=?1 AND sha256=?2",
+            params![self.session_ref,digest,sql_i64(start.saturating_add(1))?,sql_i64(length)?],
+            |row| row.get(0),
+        )
+    }
+
     /// Index the media payloads of the message `mid` in `lineage`. Rows already there
     /// are kept: entries are immutable, so they were computed from the same bytes.
     pub(crate) fn put_media_index(

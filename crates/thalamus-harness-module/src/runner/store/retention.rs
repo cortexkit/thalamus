@@ -143,6 +143,8 @@ const CONTENT_TABLES: &[&str] = &[
     "harness_runner_entry_media",
     "harness_runner_entry_part",
     "harness_runner_entry_fact",
+    "harness_runner_imported_display",
+    "harness_runner_imported_media",
     "harness_runner_lineage",
     "harness_runner_window",
     "harness_runner_window_tag",
