@@ -142,6 +142,7 @@ def run(sha, subconscious, root):
                                   time.monotonic())
                 except OSError as error:
                     output.write(f"submission failed: {error}\n")
+                    output.flush()
                     results[part] = (log.read_text(), 204)
         # Poll only to record completion times, not to stop on the first failure.
         while jobs:

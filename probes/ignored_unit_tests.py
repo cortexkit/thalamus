@@ -1244,7 +1244,7 @@ def main() -> int:
     # command changed shape and nothing was examined at all.
     if not every:
         print(
-            "no lib/bins tests found at all, so this check cannot see anything -- "
+            "no workspace lib/bins or conformance --test live tests found at all -- "
             "the listing command or its output format has changed",
             file=sys.stderr,
         )
@@ -1289,10 +1289,11 @@ def main() -> int:
     for name in unlisted:
         print(f"  RUNS NOWHERE  {name}")
     print(
-        "\nAn ignored test in lib or bins is skipped by `cargo test --lib --bins` and\n"
-        "excluded from `nextest -E 'kind(test)'`, so CI never runs it.\n"
+        "\nCI skips ignored tests in workspace lib/bins and in the standalone\n"
+        "conformance `--test live` target.\n"
         "\n"
-        "Move it to tests/ , where --run-ignored=all does run it. If it genuinely needs\n"
+        "For a workspace lib/bin test, move it to tests/ if it belongs in the\n"
+        "workspace's --run-ignored=all run. If it genuinely needs\n"
         "the local capture corpus, add it to CORPUS_REPLAYS in this file with the\n"
         "environment variable it reads."
     )

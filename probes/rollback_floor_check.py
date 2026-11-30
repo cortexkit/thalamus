@@ -104,7 +104,7 @@ def binary_chains(binary: str) -> dict[str, int]:
     except json.JSONDecodeError as err:
         raise CannotMeasure(f"{binary} printed no JSON object: {err}") from err
     if not isinstance(chains, dict) or not chains or not all(
-        isinstance(v, int) for v in chains.values()
+        isinstance(v, int) and not isinstance(v, bool) for v in chains.values()
     ):
         raise CannotMeasure(f"{binary} printed {proc.stdout.strip()!r}, not namespace -> version")
     return chains

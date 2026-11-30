@@ -60,6 +60,13 @@ class RollbackFloorCheck(unittest.TestCase):
 
     PRODUCTION = {"mid": 4, "deferred_commands": 2, "descent_edges": 1, "d5_gateway": 2}
 
+    def test_boolean_migration_versions_are_refused(self) -> None:
+        for value in (True, False):
+            with self.subTest(value=value):
+                staged = self.binary("staged", {"numeric": 1, "boolean": value})
+                with self.assertRaisesRegex(probe.CannotMeasure, "not namespace -> version"):
+                    probe.binary_chains(staged)
+
     def window(self, store: str, first: int) -> None:
         with sqlite3.connect(store) as conn:
             conn.executescript("CREATE TABLE harness_runner_window(session_ref TEXT,lineage TEXT,first_ordinal INTEGER); CREATE TABLE harness_runner_lineage(session_ref TEXT,lineage TEXT,entry_count INTEGER);")

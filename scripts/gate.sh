@@ -120,7 +120,8 @@ for pkg in pi-extension/thalamus opencode2-plugin/thalamus; do
 done
 echo "typecheck: pi-extension and opencode2-plugin passed"
 # Read CI's inline Node test commands from ci.yml so the list stays in one place.
-grep -oE 'node --test .*' .github/workflows/ci.yml | sort -u > $T/nodesuites
+(set -o pipefail; grep -oE 'node --test .*' .github/workflows/ci.yml | sort -u > "$T/nodesuites") \
+  && [ -s "$T/nodesuites" ] || fail "discovering Node test commands from .github/workflows/ci.yml"
 while read -r cmd; do
   bash -c "$cmd" >$T/node 2>&1 || fail "$cmd" $T/node
 done < $T/nodesuites
@@ -136,7 +137,8 @@ scripts/check-cortexkit-layout.sh >$T/layout 2>&1 || fail "cortexkit layout" $T/
 probe_unit_tests() {
 # Read CI's inline Python unittest commands from ci.yml so the list stays in one place.
 # Pin reachability runs separately.
-grep -oE 'python3 -m unittest .*' .github/workflows/ci.yml | grep -v pin_reachability | sort -u > $T/unittests
+(set -o pipefail; grep -oE 'python3 -m unittest .*' .github/workflows/ci.yml | grep -v pin_reachability | sort -u > "$T/unittests") \
+  && [ -s "$T/unittests" ] || fail "discovering Python unittest commands from .github/workflows/ci.yml"
 while read -r cmd; do
   bash -c "$cmd" >$T/unittest 2>&1 || fail "$cmd" $T/unittest
 done < $T/unittests

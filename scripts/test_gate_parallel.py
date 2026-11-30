@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Pure gate launcher checks: no worktrees, compilers or build-server jobs."""
+"""Gate checks that do not need worktrees, compilers or build-server jobs."""
 
 from contextlib import ExitStack
 import os
@@ -45,6 +45,48 @@ class LauncherPaths(unittest.TestCase):
                              ((repo.parent / "subconscious").resolve(), repo.parent.resolve()))
             self.assertEqual(launch(["source checkout"], {**env, "GATE_PART_ROOT": "scratch checkout"}),
                              (cwd / "source checkout", cwd / "scratch checkout"))
+
+
+class SerialCommandDiscovery(unittest.TestCase):
+    def run_plugins(self, ci_text, stubs=None):
+        script = Path(__file__).with_name("gate.sh").resolve()
+        with tempfile.TemporaryDirectory() as directory:
+            cwd = Path(directory)
+            ci = cwd / ".github/workflows/ci.yml"
+            ci.parent.mkdir(parents=True)
+            ci.write_text(ci_text)
+            executables = {
+                "git": f'[ "$1" != rev-parse ] || echo {SHA}',
+                "npm": "exit 0",
+                "node": "exit 0",
+                "python3": "exit 0",
+                **(stubs or {}),
+            }
+            for name, body in executables.items():
+                path = cwd / name
+                path.write_text(f"#!/bin/sh\n{body}\n")
+                path.chmod(0o700)
+            env = {**os.environ, "PATH": f"{cwd}:{os.defpath}", "TMPDIR": str(cwd)}
+            return subprocess.run(["bash", str(script), SHA, str(cwd), "plugins"],
+                                  cwd=cwd, env=env, capture_output=True, text=True)
+
+    def assert_discovery_failed(self, result, suite):
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn(f"FAILED: discovering {suite} commands", result.stdout)
+        self.assertNotIn("GATE_PART_OK", result.stdout)
+
+    def test_missing_ci_commands_fail_the_gate(self):
+        for ci, suite in (("", "Node test"),
+                          ("run: node --test smoke.js\n"
+                           "run: python3 -m unittest probes/test_pin_reachability.py\n",
+                           "Python unittest")):
+            with self.subTest(suite=suite):
+                self.assert_discovery_failed(self.run_plugins(ci), suite)
+
+    def test_extraction_error_fails_even_with_discovered_commands(self):
+        ci = "run: node --test smoke.js\nrun: python3 -m unittest probes.test_example\n"
+        grep = '/usr/bin/grep "$@"; if [ "$1" = -oE ]; then exit 2; fi'
+        self.assert_discovery_failed(self.run_plugins(ci, {"grep": grep}), "Node test")
 
 
 class PassLines(unittest.TestCase):

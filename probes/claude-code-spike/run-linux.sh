@@ -10,6 +10,10 @@
 #
 # Needs node/npm (>= 22) and python3 (>= 3.10). Needs network only for npm.
 set -euo pipefail
+if [ "$#" -eq 0 ]; then
+    echo "usage: $0 OUT_TARBALL [scenario-prefix ...]" >&2
+    exit 2
+fi
 HERE=$(cd "$(dirname "$0")" && pwd)
 TARBALL=$(realpath -m "$1"); shift
 WORK=$(mktemp -d /tmp/ccspike.XXXXXX)
