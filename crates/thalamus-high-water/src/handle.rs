@@ -663,10 +663,6 @@ impl HighWater {
         self.writer.fail_next_directory_sync();
     }
 
-    pub fn has_family(&self, family: &str) -> bool {
-        self.families.contains_key(family)
-    }
-
     /// A new session's starting value. Intact sidecar evidence fences numbers that
     /// were handed out before restore; unbounded loss uses only the configured
     /// best-effort floor. Zero until a scrub.

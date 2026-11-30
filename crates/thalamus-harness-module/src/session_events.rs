@@ -305,10 +305,6 @@ impl Publisher {
         health.session_events(&publisher);
         Ok(publisher)
     }
-    pub fn start(self: &Arc<Self>, connection_file: std::path::PathBuf) {
-        let bus = Arc::new(live::LiveBus::new(connection_file, crate::MODULE_ID));
-        self.start_with_bus(bus);
-    }
     /// Both session events and compaction use the same renewable module credential.
     pub fn start_with_bus(self: &Arc<Self>, bus: Arc<live::LiveBus>) {
         let weak = Arc::downgrade(self);

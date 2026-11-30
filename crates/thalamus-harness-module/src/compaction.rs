@@ -9,7 +9,6 @@ pub const RUNNER_BIND_HARNESS: &str = "runner";
 
 /// The plan-item param naming the schema of a `session.read` entry's `message`
 /// (llm-runner CONTRACT §4.4), which the runner declares on Setup.
-pub const SERIALIZER_PROFILE_PARAM: &str = "serializer_profile";
 /// A Pi session's entries are Pi's own session-file entries, the profile the contracts
 /// name `pi`.
 pub const PI_SERIALIZER_PROFILE: &str = "pi";

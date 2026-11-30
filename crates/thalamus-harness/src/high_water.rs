@@ -34,17 +34,6 @@ pub fn mark_moved(tx: &Connection, session: &str) -> rusqlite::Result<()> {
     Ok(())
 }
 
-pub fn is_moved(tx: &Connection, session: &str) -> rusqlite::Result<bool> {
-    if !exists(tx, "high_water_affected")? {
-        return Ok(false);
-    }
-    tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM high_water_affected WHERE owner=?1 AND subject=?2)",
-        params![MOVED, session],
-        |r| r.get(0),
-    )
-}
-
 pub const SESSION_EVENT: Family = Family {
     name: "session_event",
     block: 4_096,

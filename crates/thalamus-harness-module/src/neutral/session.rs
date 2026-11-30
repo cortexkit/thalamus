@@ -2617,18 +2617,6 @@ impl Compaction {
                 .reaches_outside(entries, window))
     }
 
-    /// Cuts of both views in play. After an undo a pending view may start before
-    /// the kept window, so the runner must choose the earliest surviving cut.
-    pub fn view_cuts(&self, session_ref: &str) -> Result<Vec<String>, String> {
-        let views = self.read(session_ref)?.views;
-        Ok([views.rendered(), views.pending.as_ref()]
-            .into_iter()
-            .flatten()
-            .filter_map(super::views::cut_through)
-            .cloned()
-            .collect())
-    }
-
     /// Install the first view of a session moved here from another host, with the
     /// numbering `checkpoint` its provider gave ([`super::views::Views::install_moved`]).
     /// `entries` are the session's entries as the runner numbers them before the install,

@@ -362,7 +362,6 @@ fn the_detached_read_grant_command_is_absent_from_default_builds() {
 
 /// Refusal codes.
 pub mod code {
-    pub const CONNECTION_LIMIT: &str = "connection_limit";
     pub const REQUEST_BUDGET: &str = "request_budget";
     pub const HOLDER_IDENTITY: &str = "holder_identity";
     pub const BAD_PROOF: &str = "bad_proof";

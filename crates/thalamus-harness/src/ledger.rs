@@ -445,23 +445,6 @@ impl Ledger {
     pub fn agent_data_store(&self) -> &Arc<SqliteStore> {
         &self.store
     }
-    /// Agent-data operations do not publish delivery receipts. Give them an
-    /// independent handle so native/door I/O never holds the delivery mutex;
-    /// receipt listeners remain ordered on the original handle. Checked
-    /// reservations stay shared so event numbers for a session moved from
-    /// another machine are still counted on the original store's clock.
-    pub fn agent_data_handle(&self) -> Self {
-        Self {
-            store: self.store.clone(),
-            default_hold_limit: self.default_hold_limit,
-            listener: None,
-            receipt_commit_hook: None,
-            high_water: self.high_water.clone(),
-            late_kept_while: self.late_kept_while,
-            #[cfg(feature = "test-support")]
-            receipts_read: Default::default(),
-        }
-    }
     /// Attach to the caller's store and record migration versions in `cortexkit_schema_version`,
     /// where deployment checks can detect schemas an older rollback build cannot open.
     pub fn open(store: Arc<SqliteStore>, default_hold_limit: HoldLimit) -> Result<Self> {
@@ -495,69 +478,6 @@ impl Ledger {
 
     pub fn high_water(&self) -> Option<Arc<thalamus_high_water::HighWater>> {
         self.high_water.clone()
-    }
-
-    /// A session absent from a restored checkpoint table must not restart at zero.
-    pub fn adapter_sequence_floor(&self) -> u64 {
-        self.high_water
-            .as_ref()
-            .map_or(0, |h| h.floor(crate::high_water::SESSION_EVENT.name))
-    }
-
-    /// Version-one snapshots omit source checkpoints. A clock floor is best-effort
-    /// recovery, not proof against skew or a prior clock-based jump. Reserve the
-    /// chosen jump when the checkpoint is saved. A later snapshot must carry the
-    /// source checkpoint to recover its exact sequence.
-    pub fn adapter_sequence_floor_for(&self, session: &SessionId) -> Result<u64> {
-        let moved = self.read(|conn| Ok(crate::high_water::is_moved(conn, &session.0)?))?;
-        Ok(if moved {
-            self.adapter_sequence_floor()
-                .max(thalamus_high_water::now_ms())
-        } else {
-            self.adapter_sequence_floor()
-        })
-    }
-
-    /// Imported records and adapter handles use different local ids. Resolve the
-    /// snapshot's bind reference before loading a checkpoint or emitting an event,
-    /// not only when the manager later registers the returned handle.
-    pub fn prepare_adapter_session(
-        &self,
-        session: &crate::SessionHandle,
-        harness: &crate::HarnessIdentity,
-        project_root: Option<&str>,
-    ) -> Result<()> {
-        // Without a root, conservatively match any imported record for this native
-        // identity. A reused native id may skip event numbers, which the bus contract
-        // permits; missing a match could repeat ids and silently drop events. Tag
-        // rendering still checks the exact bind reference, never this broader alias.
-        let records = if let Some(root) = project_root {
-            vec![crate::agent_data::SessionRecord {
-                harness: *harness,
-                native_id: session.native_id.clone(),
-                project_root: root.into(),
-                lane: String::new(),
-            }]
-        } else {
-            self.agent_session_records()?
-                .into_iter()
-                .filter(|record| {
-                    record.harness == *harness && record.native_id == session.native_id
-                })
-                .collect()
-        };
-        self.fenced(|tx| {
-            for reference in records
-                .iter()
-                .filter_map(crate::agent_data::SessionRecord::reference)
-            {
-                if crate::high_water::is_moved_reference(tx, &reference.r#ref)? {
-                    crate::high_water::mark_moved(tx, &session.id.0)?;
-                    break;
-                }
-            }
-            Ok(())
-        })
     }
 
     /// Call `listener` with every receipt change this ledger commits, after the commit,
@@ -907,59 +827,6 @@ impl Ledger {
     pub fn forget_late(&mut self, provider: &str, call_key: &str) -> Result<()> {
         self.fenced(|tx| {
             forget_late_in(tx, provider, call_key)?;
-            Ok(())
-        })
-    }
-
-    /// Retain adapter event sequences and active-turn state across restarts. Checkpoints
-    /// do not replace delivery receipts.
-    pub fn adapter_checkpoint<T: serde::de::DeserializeOwned>(
-        &self,
-        adapter: &str,
-        session: &SessionId,
-    ) -> Result<Option<T>> {
-        self.fenced(|tx| {
-            let json: Option<String> = tx.query_row("SELECT checkpoint FROM harness_adapter_checkpoint WHERE adapter = ?1 AND session = ?2", params![adapter, session.0], |r| r.get(0)).optional()?;
-            let Some(mut json) = json else { return Ok(None); };
-            if let Some(handle) = &self.high_water {
-                if crate::high_water::is_moved(tx, &session.0)? {
-                    crate::agent_data::writable(tx, session)?;
-                    let mut value: serde_json::Value = serde_json::from_str(&json)?;
-                    if let Some(old) = value.get("sequence").and_then(serde_json::Value::as_u64) {
-                        let next = old.max(handle.floor(crate::high_water::SESSION_EVENT.name)).max(thalamus_high_water::now_ms());
-                        handle.admit(tx, crate::high_water::SESSION_EVENT.name, next - old)
-                            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
-                        value["sequence"] = next.into();
-                        json = value.to_string();
-                        tx.execute("UPDATE harness_adapter_checkpoint SET checkpoint=?3 WHERE adapter=?1 AND session=?2", params![adapter,session.0,json])?;
-                    }
-                }
-            }
-            Ok(Some(serde_json::from_str(&json)?))
-        })
-    }
-
-    pub fn save_adapter_checkpoint<T: Serialize>(
-        &mut self,
-        adapter: &str,
-        session: &SessionId,
-        checkpoint: &T,
-    ) -> Result<()> {
-        self.fenced(|tx| {
-            crate::agent_data::writable(tx, session)?;
-            if let Some(handle) = &self.high_water {
-                let value = serde_json::to_value(checkpoint)?;
-                if let Some(next) = value.get("sequence").and_then(serde_json::Value::as_u64) {
-                    let old = tx.query_row("SELECT COALESCE(json_extract(checkpoint,'$.sequence'),0) FROM harness_adapter_checkpoint WHERE adapter=?1 AND session=?2", params![adapter,session.0], |r| {
-                        let sequence: i64 = r.get(0)?;
-                        u64::try_from(sequence).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, sequence))
-                    }).optional()?.unwrap_or(handle.floor(crate::high_water::SESSION_EVENT.name));
-                    let count = next.checked_sub(old).ok_or(rusqlite::Error::InvalidQuery)?;
-                    handle.admit(tx, crate::high_water::SESSION_EVENT.name, count)
-                        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
-                }
-            }
-            tx.execute("INSERT INTO harness_adapter_checkpoint VALUES (?1, ?2, ?3) ON CONFLICT(adapter, session) DO UPDATE SET checkpoint = excluded.checkpoint", params![adapter, session.0, serde_json::to_string(checkpoint)?])?;
             Ok(())
         })
     }

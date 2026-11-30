@@ -55,8 +55,6 @@ struct Readiness {
     host_errors: std::collections::BTreeMap<String, String>,
     pi_billing_kept_folders: Option<usize>,
     bridge_errors: std::collections::BTreeMap<String, String>,
-    native_tools_configured: bool,
-    native_sessions: std::collections::BTreeMap<String, Value>,
     sessions: std::collections::BTreeMap<String, Value>,
     session_events: Option<Weak<crate::session_events::Publisher>>,
     fact_events: Vec<Arc<crate::fact_events::Publisher>>,
@@ -104,8 +102,6 @@ impl Default for Health {
                 host_errors: Default::default(),
                 pi_billing_kept_folders: None,
                 bridge_errors: Default::default(),
-                native_tools_configured: false,
-                native_sessions: Default::default(),
                 sessions: Default::default(),
                 session_events: None,
                 fact_events: Vec::new(),
@@ -179,26 +175,6 @@ impl Health {
         if r.sessions.remove(caller).is_some() {
             tracing::info!(target: "host", reason = "host_stop", "harness host session stopped");
         }
-    }
-    pub fn native_tools_configured(&self, configured: bool) {
-        self.readiness
-            .write()
-            .unwrap_or_else(|p| p.into_inner())
-            .native_tools_configured = configured;
-    }
-    pub fn native_tools_for(&self, caller: &str, offered: bool, reason: Option<&str>) {
-        self.readiness
-            .write()
-            .unwrap_or_else(|p| p.into_inner())
-            .native_sessions
-            .insert(caller.into(), json!({"offered":offered,"reason":reason}));
-    }
-    pub fn native_tools_closed(&self, caller: &str) {
-        self.readiness
-            .write()
-            .unwrap_or_else(|p| p.into_inner())
-            .native_sessions
-            .remove(caller);
     }
     pub fn connected(&self, connected: bool) {
         let old = self.control.swap(connected, Ordering::Relaxed);
@@ -498,9 +474,6 @@ impl Health {
         if let Some(stopped) = r.agent_streams.upgrade() {
             let reason = stopped.lock().unwrap_or_else(|p| p.into_inner());
             metrics["components"]["agent_streams"] = component(&reason);
-        }
-        if r.native_tools_configured {
-            metrics["components"]["native_tools"] = json!({"configured":true,"offered":r.native_sessions.values().any(|s| s["offered"] == true),"sessions":r.native_sessions});
         }
         if !loaders.is_empty() {
             metrics["components"]["plugin_loaders"] = json!({"ready":loader_failure.is_none(),

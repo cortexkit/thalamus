@@ -9,8 +9,9 @@ and run as `cargo test --locked -p thalamus-harness --lib`.
 
 **A delivery reaches the host at most once, and its receipt says what is known
 about it, never more.** When the module cannot tell whether a delivery landed,
-the receipt says `outcome_unknown` and the delivery is not sent again. Only
-evidence read from the host's own history settles that uncertainty.
+the receipt says `outcome_unknown` and the delivery is not sent again. Host history
+can prove that it landed. Confirmed host exit and absence from the relevant history
+can prove that it never landed.
 
 ## 2. The request
 
@@ -23,11 +24,14 @@ A delivery request is immutable once accepted:
 | `class` | `steer` (reach the running turn) or `queue` (start the next turn). |
 | `origin` | `person` or `system_notice`. |
 | `text` | The message text. |
+| `template` | Optional id of the plan template from which the text was rendered. |
+| `model` | Optional provider, model and variant to select on a host that keeps the model on the session. |
 | `caller` | `core`, or `provider` with its provider id, delivery id and scope. |
 | `hold_limit` | How long, in milliseconds, an accepted delivery may wait; `null` takes the module default of 60,000. |
 
 Accepting the same `delivery_id` again with byte-identical text and metadata
-returns the stored receipt unchanged. Different text is refused as
+returns the stored receipt unchanged. A retry does not update the original `template`
+or `model`. Different text is refused as
 `DeliveryIdTextMismatch`, a different session, class, origin, caller or hold limit
 as `DeliveryIdMetadataMismatch`, and either refusal changes nothing. Proven by
 `ledger::tests::same_id_and_exact_text_returns_the_current_stored_receipt`,
@@ -129,7 +133,7 @@ A closed set:
 |---|---|
 | `recheck_unavailable` | The currentness check before handoff could not answer, or the hold limit passed. |
 | `no_longer_current` | The currentness check said the delivery no longer applies. |
-| `adapter_refused` | The host adapter refused it before handoff; carries the typed `refusal`. |
+| `adapter_refused` | The adapter refused it; carries the typed `refusal`. After handoff, a receipt may also carry `not_forwarded` proof that the prompt never went to the host, with a `cause` and, if blocked by an earlier delivery, its `blocked_by` id. |
 | `withdrawn_by_interrupt` | Handed to the host, then removed from the host's queue by an interrupt before reaching the model. |
 | `host_exited_before_landing` | The host is confirmed dead and its history after the recorded anchor lacks the delivery. The only reason that settles `outcome_unknown`. |
 
@@ -194,8 +198,8 @@ the ledger refuses writes to its deliveries as `SessionMoving`.
 
 ## 9. What is not guaranteed
 
-- `landed` means the delivery is in the host's history. It does not say the model
-  acted on it.
+- `landed` records the evidence in §5: host history or a provider completion that
+  carried an emulated steer. It does not say the model acted on the delivery.
 - The ledger does not lock another program's files. A person typing into the same
   host can change its history; the runner re-reads history rather than assume it.
 - How quickly a turn's end is observed differs by host.

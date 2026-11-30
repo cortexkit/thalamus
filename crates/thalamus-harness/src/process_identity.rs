@@ -274,23 +274,6 @@ pub fn signal_child(child: &mut std::process::Child, signal: i32) -> Result<bool
     signal_process(&recorded, signal)
 }
 
-/// [`signal_child`] for a Tokio child.
-pub fn signal_tokio_child(
-    child: &mut tokio::process::Child,
-    signal: i32,
-) -> Result<bool, IdentityError> {
-    if child.try_wait()?.is_some() {
-        return Ok(false);
-    }
-    let Some(pid) = child.id() else {
-        return Ok(false);
-    };
-    let Some(recorded) = read_identity(pid)? else {
-        return Ok(false);
-    };
-    signal_process(&recorded, signal)
-}
-
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn dispatch(target: i32, signal: i32) -> io::Result<bool> {
     // SAFETY: kill takes plain integers; `dispatch_with` has refused the special targets.

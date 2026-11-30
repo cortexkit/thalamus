@@ -354,21 +354,25 @@ The body is exactly `SessionEvent::to_bytes()`, with no envelope or extra fields
   reference and epoch, and authorize the Prefrontal owner. If it does not resolve an
   agent, the header is omitted and the event grants no same-agent visibility.
 
-Adapter observation only maps and pushes to memory; it never awaits SQLite, credential RPCs,
-NATS or a publish acknowledgement. A separate worker persists and publishes. Its memory queue
-holds at most 256 notices and drops the oldest on overflow, incrementing `dropped_oldest`.
-This queue is not a durable outbox: a process restart loses pending delivery, and overflow can
-lose delivery even though a body was already retained. The `session_events` health component
-reports queue length, drop/publish counters and the last reason code; failure logs contain only
-reason codes, never bodies, credentials, paths or upstream error strings. Bus failures do not
-refuse a turn.
+Adapter observation maps the event and writes its exact body to SQLite before queueing
+its notice. It may wait for the SQLite writer, but it does not wait for a credential
+RPC, NATS or a publish acknowledgement. A separate worker publishes the notices.
+The memory queue holds at most 256; stored notices beyond that limit wait in SQLite
+and are read back oldest first. After a restart the worker retries retained bodies
+without a recorded acknowledgement, using their original keys. If the body write
+fails, the notice can only be queued in memory; when that queue is already full,
+adding it drops the oldest notice and increments `dropped_oldest`.
+
+The `session_events` health component reports queue length, drop/publish counters and
+the last reason code. Failure logs contain only reason codes, never bodies, credentials,
+paths or upstream error strings. Bus failures do not refuse a turn.
 
 ### `events_get`
 
 `events_get` is served only as a query management operation and accepts the
 `method`/`params` form. It is not exposed as a tool-provider operation: Basal refuses a flow
-operation whose name appears on both the management and tool surfaces as ambiguous. When
-session events are disabled, retrieval always refuses.
+operation whose name appears on both the management and tool surfaces as ambiguous. A
+control loop without a session-event publisher refuses retrieval as `event_not_visible`.
 
 Request: `{"method":"events_get","params":{"event_key":"<key>","event_name":"idle","version":1}}`.
 `version` may be omitted. An unserved integer version receives `event_not_visible`.

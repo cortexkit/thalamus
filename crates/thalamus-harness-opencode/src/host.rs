@@ -478,29 +478,11 @@ pub async fn start_managed(
     start_managed_within(config, bridge, STARTUP_BUDGET).await
 }
 
-/// Restart an inventoried private host on its retained HOME/XDG tree. Credentials and
-/// configuration are fresh; only the host's native data survives the old process.
-pub async fn resume_managed(
-    config: HostConfig,
-    bridge: BridgeLaunch,
-) -> Result<HostHandle, HostError> {
-    start_managed_mode(config, bridge, STARTUP_BUDGET, true).await
-}
-
 /// `start_managed` under an explicit budget; tests shorten it to observe deadline refusals.
 async fn start_managed_within(
     config: HostConfig,
     bridge: BridgeLaunch,
     budget: Duration,
-) -> Result<HostHandle, HostError> {
-    start_managed_mode(config, bridge, budget, false).await
-}
-
-async fn start_managed_mode(
-    config: HostConfig,
-    bridge: BridgeLaunch,
-    budget: Duration,
-    resume: bool,
 ) -> Result<HostHandle, HostError> {
     let deadline = tokio::time::Instant::now() + budget;
     let probed = probe_version(&config, deadline).await?;
@@ -516,7 +498,7 @@ async fn start_managed_mode(
             config,
             probed,
             Some(bridge),
-            resume,
+            false,
             #[cfg(test)]
             None,
         )

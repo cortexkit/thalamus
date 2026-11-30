@@ -1,7 +1,6 @@
-//! Shared harness identities, capabilities, delivery errors, and session events.
+//! Shared harness identities, delivery errors, and session events.
 //! Session facts qualify behavior that depends on launch settings or the current model.
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
 
 macro_rules! id {
     ($($name:ident),+ $(,)?) => {$ (
@@ -68,12 +67,6 @@ pub enum LandedVia {
     InterruptRestart,
 }
 pub type SteerMode = LandedVia;
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum QueueMode {
-    Native,
-    Emulated,
-}
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Quality {
@@ -111,91 +104,6 @@ impl<T> Capability<T> {
         }
     }
 }
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum HookKind {
-    Observe,
-    Gate,
-    Transform,
-}
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct HookCapability {
-    pub name: String,
-    pub kind: HookKind,
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ToolEntry {
-    Native,
-    Mcp,
-}
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "mode", rename_all = "snake_case")]
-pub enum BuiltinReplacement {
-    Unchanged,
-    SameName { module_tool: String },
-    Disabled { replacement: String },
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum AlwaysLoaded {
-    Native,
-    ToolSearchDisabled,
-    MarkedAlwaysLoaded,
-}
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ToolLoading {
-    pub can_defer_definitions: bool,
-    pub module_tools: AlwaysLoaded,
-    pub mid_session_changes: bool,
-}
-/// Notices must reach the model without counting as user input or creating a person's
-/// history turn, whether the host offers a native notice primitive or the bridge emulates it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum SystemNoticeMode {
-    Native,
-    Emulated,
-    Unsupported,
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum WireOnly {
-    CacheMarkers,
-    HistoryTransform,
-    OutboundValidation,
-}
-/// Storing an injected message may change how the host renders it on the next model request.
-/// Measure that rendering against the injected bytes before claiming prompt-cache stability.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum EmulatedHistory {
-    ByteIdentical,
-    CacheMiss,
-    NoPersistence,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct Capabilities {
-    pub runner: Capability<bool>,
-    pub bridge: Capability<bool>,
-    pub steer: Capability<Option<SteerMode>>,
-    pub steer_interrupts_tools: Capability<bool>,
-    pub queue: Capability<Option<QueueMode>>,
-    pub start_turn_idle: Capability<bool>,
-    pub interrupt: Capability<bool>,
-    pub transcript_pages: Capability<bool>,
-    pub turn_end_quality: Capability<Quality>,
-    pub hooks: Capability<Vec<HookCapability>>,
-    pub tools: Capability<ToolEntry>,
-    pub replaces_builtins: Capability<BTreeMap<String, BuiltinReplacement>>,
-    pub tool_loading: Capability<ToolLoading>,
-    pub system_notice: Capability<SystemNoticeMode>,
-    pub ui_notice: Capability<bool>,
-    pub wire_only: Capability<Vec<WireOnly>>,
-    pub emulated_history: Capability<EmulatedHistory>,
-}
-
 /// Workers identify their own scope and its parent head (the supervising agent's scope),
 /// not an agent id. Ephemeral runs identify both the agent whose policy applies and the
 /// run whose temporary authority is being used.
@@ -220,14 +128,6 @@ impl ScopeFacts {
         self.authority_owner == "reserved:prefrontal-core" && self.owner_authorized
     }
 }
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProviderBind {
-    pub provider: ProviderId,
-    pub session: SessionId,
-    pub harness: HarnessIdentity,
-    pub scope: ScopeFacts,
-}
-
 // Separate enums prevent an operation from returning a refusal that has no meaning for it.
 macro_rules! errors {
     ($name:ident { $($variant:ident),+ $(,)? }) => {
