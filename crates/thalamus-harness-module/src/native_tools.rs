@@ -892,10 +892,14 @@ pub(crate) async fn fetch_plan_catalog(
             return Err(invalid("user_commands.name"));
         }
     }
-    let catalog: CatalogAnswer =
-        serde_json::from_value(wire).map_err(|_| OpenSessionError::NativeCatalogUnavailable {
+    let catalog: CatalogAnswer = serde_json::from_value(wire).map_err(|error| {
+        // serde's message names the member it couldn't read; the refusal itself only
+        // says the catalog was unavailable.
+        tracing::warn!(target: "runner", module = module_id, %error, "a tool catalog answer didn't decode");
+        OpenSessionError::NativeCatalogUnavailable {
             module_id: module_id.into(),
-        })?;
+        }
+    })?;
     if catalog
         .tools
         .iter()
@@ -962,7 +966,10 @@ async fn fetch_catalog_inner<T: serde::de::DeserializeOwned>(
                     code,
                 }
             }
-            _ => unavailable(),
+            outcome => {
+                tracing::warn!(target: "runner", module = module_id, ?outcome, "a tool catalog route didn't open");
+                unavailable()
+            }
         })?;
     fetch_catalog_answer(opened, module_id, request, preserve_refusal).await
 }
@@ -1001,11 +1008,18 @@ async fn fetch_catalog_answer<T: serde::de::DeserializeOwned>(
                 code,
             }
         }
-        _ => unavailable(),
+        outcome => {
+            tracing::warn!(target: "runner", module = module_id, ?outcome, "a tool catalog request got no answer");
+            unavailable()
+        }
     })?;
     // Tool providers may use the standard result envelope on a routed reply.
     let answer = answer.get("result").cloned().unwrap_or(answer);
-    serde_json::from_value(answer).map_err(|_| unavailable())
+    serde_json::from_value(answer).map_err(|error| {
+        // serde's message names the member it couldn't read.
+        tracing::warn!(target: "runner", module = module_id, %error, "a tool catalog answer didn't decode");
+        unavailable()
+    })
 }
 async fn cached_catalog(
     provider: &Arc<dyn Provider>,
