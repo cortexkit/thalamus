@@ -117,8 +117,8 @@ impl Tx<'_> {
             .transpose()
     }
 
-    /// Write fork `fork_id`'s record, on this transaction's session, served by child
-    /// session `child`.
+    /// Write fork `fork_id`'s record. On insertion, associate it with this transaction's
+    /// session and the child `child`; updates leave that association unchanged.
     pub(crate) fn put_fork<T: Serialize>(
         &self,
         fork_id: &str,

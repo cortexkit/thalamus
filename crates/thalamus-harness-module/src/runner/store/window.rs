@@ -1,6 +1,7 @@
 //! The retained transcript and its lifetime, content-free message identity index.
-//! Retries never replace an entry: even a finished OpenCode message can acquire a
-//! summary later, but reads must keep the bytes first reported to the runner.
+//! An intake retry on the same line does not replace an existing entry with the
+//! host's later copy. Reads use the entry's stored seal; an explicit reseal can
+//! change which form of a reply is served.
 use super::{params, transcript::NewEntry, OptionalExtension, Tx};
 use crate::runner::SessionRecord;
 use crate::sqlite_integer::{optional_sql_i64, read_u64, sql_i64};

@@ -1,8 +1,7 @@
-//! Durable records of the plan tool calls a host plugin runs in the module, one per
-//! session and call key (`head_tools`). A call is recorded before it is sent to its
-//! provider, and its outcome before anyone is answered, so however many of its replies
-//! are lost, a repeated `execute` is answered from the record and the provider never sees
-//! the call twice. Its own namespace, so a build without it still opens the store.
+//! Durable plan tool-call records, one per session and call key (`head_tools`). The
+//! runner records an attempt before dispatch and can replay its recorded outcome when
+//! `execute` is repeated. Recovery can send a pure call again under a new provider key
+//! if the previous outcome was lost. Older builds can open the store without this table.
 use super::*;
 
 /// How long a call's record is kept once the host's history holds the call's result: the

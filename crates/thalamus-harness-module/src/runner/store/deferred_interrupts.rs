@@ -1,5 +1,5 @@
 //! A Stop accepted while a held host is Unknown is durable before it is answered.
-//! The additive `runner_deferred_interrupts` namespace is left untouched by older
+//! The additive `harness_runner_deferred_interrupts` table is left untouched by older
 //! builds that do not know this table, so placing an older executable stays safe.
 //! An intent names one native session on one exact process and never authorizes
 //! interrupting a replacement process.

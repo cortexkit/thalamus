@@ -1,8 +1,8 @@
 //! A reader's copy of a session's history is good only while the runner shows that
 //! session's stored messages the same way. When a build changes how already-stored
 //! messages are shown (for example, model replies cleaned of the tag the model echoed),
-//! every live session's history version is raised once, at that build's first start,
-//! so apps drop the pages they cached and read the session again.
+//! the affected sessions' history versions rise so apps drop cached pages. Depending
+//! on the rule, the bump happens at startup or when a later pass fixes the affected rows.
 use super::*;
 use std::collections::BTreeSet;
 
@@ -55,10 +55,10 @@ fn raised_by(applied: u64, session_ref: &str, with_rides: &BTreeSet<String>) -> 
 }
 
 impl Store {
-    /// At start: when the store was last served under older display rules than this
-    /// build's, raise every live session's history version once and record the rules.
-    /// Returns how many sessions were raised. A start that stops partway raises them
-    /// all again next time; history versions only ever go up, so that is harmless.
+    /// At startup, bump the history version of each session covered by the immediate
+    /// rules and return the number bumped. Queue any required media backfill in the same
+    /// transaction that records the new rules. If startup stops before that transaction
+    /// commits, the next startup can repeat bumps; versions only move forward.
     #[track_caller]
     pub fn raise_history_for_display_rules(&self, now: u64) -> Result<usize, Error> {
         let _timing = super::WriterTiming::at_open();
@@ -91,8 +91,8 @@ impl Store {
                 raised += 1;
             }
         }
-        // The list is filled in the same transaction that records the rules, so a start
-        // that stops before it fills the list again next time.
+        // Record the rules and fill the lists together. If the write doesn't commit,
+        // the next startup still sees the older rules and tries again.
         let (queued, named) = self.db.with_conn_fenced(|tx| {
             let queued = if applied < MEDIA_BACKFILL_RULES {
                 super::media_backfill::queue(tx)?

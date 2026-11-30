@@ -18,11 +18,9 @@
 //!
 //! A landed note keeps the same record a `tool_result` send keeps (`request_rides`): the
 //! tool call it follows, its exact text and when it landed, with `landed_as` naming the
-//! note mode. It writes no transcript entry, and its record is never changed
-//! afterwards, so every later request lists the same note after the same call with the
-//! same bytes. The earlier part of each request then stays byte for byte what the
-//! provider already saw, which its prompt cache, and the signatures it puts on a model's
-//! reasoning, both depend on. Readers
+//! note mode. It writes no transcript entry. The landing's text and placement are
+//! reused whenever a later request still lists the note, so the note itself doesn't
+//! change bytes in a prefix the provider has already seen. Readers
 //! see it as a notice on that call and the compaction provider in the call's `delivered`
 //! list, as for a ride; only the form it went out in differs.
 //!
@@ -169,8 +167,8 @@ pub(crate) fn note_mode(send: &SendRecord) -> Option<Mode> {
 /// it (`route_clears`), and left out everywhere else, never appended to its result or
 /// sent as a lasting system message. Whether a route clears is finally the auth plugin's
 /// call as it writes the request: it places a listed note only on a model it confirms.
-/// A note that landed as `turn_system` is listed as it always was, so a request carries
-/// exactly the notes earlier requests carried; the auth plugin places it the same way.
+/// A note that landed as `turn_system` bypasses this route check. The caller still
+/// filters notes whose tool result isn't rendered or whose skip has been recorded.
 fn lists_note(send: &SendRecord, route_clears: bool) -> bool {
     use cortexkit_compaction_view::render::{cleared_ride, RideRender};
     use cortexkit_role_compaction::part::RideForm;

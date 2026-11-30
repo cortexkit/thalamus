@@ -1,10 +1,11 @@
-//! `session.stop_all` (llm-runner `stop_all`): stop everything a session has running.
+//! `session.stop_all` (llm-runner `stop_all`): stop a run and request provider cleanup.
 //! Ordinary Stop (`run.cancel`) ends only the turn; work a tool provider runs for the
-//! session (a handed-back call, a background command, a consult) goes on. A person who
-//! wants all of it stopped asks for this instead: the runner ends the turn as an
-//! immediate Stop does, then asks every tool provider of the session's plan to stop what
-//! it runs for the session (`tool.stop_session`, tool-provider `stop-session/v1`), and
-//! answers with each provider's reply. The whole of it shares one 15-second budget.
+//! session (a handed-back call, a background command, a consult) may go on. The runner
+//! cancels the named or active run as an immediate Stop does, then asks the eligible
+//! tool providers to stop their work for the session (`tool.stop_session`, tool-provider
+//! `stop-session/v1`). Each provider gets an outcome in the reply, even if it wasn't
+//! contacted. The spawned cancellation, end polling and provider calls share a
+//! 15-second deadline.
 use super::*;
 use cortexkit_role_llm_runner::stop_all::{
     self as contract, outcomes, ProviderStop, RunnerStop, StopAllReply,
@@ -97,8 +98,8 @@ impl Runner {
                 // The Stop counts against the budget too. It runs as a task of its own, so
                 // a host slow to stop never holds the reply past the budget, and a Stop the
                 // budget runs out on still finishes rather than leaving the host half
-                // stopped. Each provider is then reported `no_answer`: none could be asked
-                // within the budget, as providers are asked only once the turn has ended.
+                // stopped. The same deadline still applies to end polling and the
+                // provider phase.
                 Some(runner) => {
                     let binding = binding.clone();
                     let stop = tokio::spawn(async move { runner.cancel(&binding, &params).await });
@@ -119,7 +120,7 @@ impl Runner {
                 }
             }
         }
-        // Providers are asked only once the turn's end is stored.
+        // Wait for the run to become terminal or absent before asking providers.
         let ended = match &ending {
             Some(run_id) => self.turn_end_stored(&session_ref, run_id, deadline).await,
             None => true,
@@ -129,8 +130,8 @@ impl Runner {
             self.ask_providers_to_stop(&session, &providers, &request.request_id, deadline)
                 .await
         } else {
-            // The budget ran out before the turn's end was stored, so no provider could be
-            // asked within it.
+            // Polling didn't find a terminal or absent run within the budget, so no
+            // provider was asked.
             tracing::warn!(target: "runner", session = %session_ref,
                 "stop_all: the cancelled turn's end was not stored within the budget");
             providers
@@ -149,9 +150,8 @@ impl Runner {
         })?)
     }
 
-    /// Wait until run `run_id`'s end is stored, or `deadline` passes. Answers whether it
-    /// ended. The host reports the cancelled turn's end on its own; asking it to catch up
-    /// and observing each time makes the end stored as soon as the host has it.
+    /// Poll for a terminal `run_id` within `deadline`, catching up and observing the host
+    /// between reads. An absent run or a failed store read also ends polling successfully.
     async fn turn_end_stored(
         &self,
         session_ref: &str,
@@ -186,8 +186,8 @@ impl Runner {
     }
 
     /// Ask each of `providers` to stop the session's work, in parallel, on the session's
-    /// own bound route to it, within `deadline`. One provider's failure never holds up
-    /// another's reply.
+    /// own bound route to it, within `deadline`. Each attempt produces its own outcome;
+    /// the combined reply waits for all of them.
     async fn ask_providers_to_stop(
         &self,
         session: &SessionRecord,
@@ -263,8 +263,8 @@ impl Runner {
     }
 }
 
-/// A provider's answer as the reply carries it: its items and count of omitted ones,
-/// passed through as they came, unknown kinds, outcomes and members included.
+/// Copy a provider's `items` array verbatim and its `more` count when present and valid.
+/// Unknown fields inside an item are retained, but other top-level fields are not copied.
 fn provider_reply(provider: &str, reply: Value) -> ProviderStop {
     // The answer is the reply's body; a relay may wrap it in `result`.
     let body = match reply.get("items") {
@@ -281,11 +281,9 @@ fn provider_reply(provider: &str, reply: Value) -> ProviderStop {
     stop
 }
 
-/// The providers asked to stop the session's work, each once, in name order: the tool
-/// providers of the session's applied plan, and those the addressed run's recorded calls
-/// went to. A plan changes only at a run boundary, so the applied plan is the active run's
-/// frozen plan, and with none active the most recent run's; a provider removed before the
-/// most recent run is in neither, and is not asked.
+/// Candidate providers, deduplicated and sorted by name: the session's recorded
+/// selections and registrations plus dispatch targets from an explicitly named run.
+/// The runner's own tools do not have a provider to contact.
 fn stop_providers(session: &SessionRecord, run: Option<&RunRecord>) -> Vec<String> {
     let mut providers: std::collections::BTreeSet<String> = session
         .launch

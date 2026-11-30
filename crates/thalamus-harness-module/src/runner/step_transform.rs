@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use std::time::Duration;
 
-/// The longest a single hook call may take, whatever the provider's budget says.
+/// Cap on each hook request attempt, excluding time waiting for daemon reconnection.
 const ENGINE_HOOK_CAP_MS: u64 = 5_000;
 /// How long admission waits for one provider's `transform.declare`.
 const DECLARE_BUDGET: Duration = Duration::from_secs(5);
@@ -67,9 +67,9 @@ pub(crate) fn decode(plan: &Map<String, Value>) -> Result<Vec<StepItem>, Refusal
     Ok(out)
 }
 
-/// Check each item's frozen subscriptions against its provider's current declaration,
-/// as `step-transform-provider/v1` §4 requires at admission. `reduction_owner` is the
-/// plan's compaction provider, the one module allowed to `replace`.
+/// At admission, check each item's frozen subscriptions against its provider's current
+/// declaration. `reduction_owner` is the plan's compaction provider, the one module
+/// allowed to `replace`.
 pub(crate) async fn admit(
     items: &[StepItem],
     client: impl Fn(&str) -> Option<Client>,
@@ -128,8 +128,8 @@ pub(crate) struct PreUser<'a> {
     pub session: &'a str,
     /// `queue`, `steer` or `interrupt` for a sent prompt; absent for a person's own turn.
     pub delivery: Option<&'a str>,
-    /// The message's time: this runner's clock when it calls the hook, a few
-    /// milliseconds before the host stamps the message.
+    /// Runner-clock time sampled before any of the prompt's hooks run, not the host's
+    /// message timestamp.
     pub at_ms: u64,
 }
 
@@ -165,8 +165,7 @@ pub(crate) async fn pre_user(
                 Some(route) => hook(&*route, &call, budget, upgrade).await,
                 None => None,
             };
-            // One line per call, so an operator can tell a hook that ran and passed from
-            // one that was never called.
+            // Log each subscription's reply or unavailability, including a missing route.
             let answered = match &answer {
                 Some(HookAnswer::Ops { ops }) => format!("ops:{}", ops.len()),
                 Some(_) => "pass".to_owned(),
@@ -241,7 +240,7 @@ async fn hook(
 
 impl super::Runner {
     /// Module-level routes to step-transform providers, for their declarations at
-    /// admission. None when this module reaches no providers.
+    /// admission. None when the client service or canonical project root is missing.
     fn step_clients(
         &self,
         project_root: &str,
@@ -323,8 +322,8 @@ impl super::Runner {
     }
 
     /// The text blocks of a message a person typed into the session's own host, after
-    /// the session's `pre_user` hooks. The host's plugin asks this before the host
-    /// stores the message, and the host's store holds the result, so it runs once.
+    /// the session's `pre_user` hooks. A host plugin can ask before storing the message.
+    /// This method returns blocks to that caller; it does not store or deduplicate them.
     pub(crate) async fn pre_user_typed(
         &self,
         session_ref: &str,

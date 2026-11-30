@@ -1,8 +1,6 @@
-//! Explicit compatibility snapshots for consumers that have not become incremental,
-//! and the transcript writers. Metadata loads never call these adapters. Observation,
-//! compaction and crash-cut recovery still need full snapshots until their incremental
-//! readers replace them; status, result, pages and tool-result landing read the run
-//! summaries and indexes in `projections` instead.
+//! Transcript writers for appends and lineage replacements. A replacement can write a
+//! snapshot of the kept history. Run and entry indexes in `projections` let readers
+//! look up individual records and summaries without loading that snapshot.
 use super::{entries::*, params, OptionalExtension, Tx};
 use crate::runner::{RunRecord, SessionRecord};
 use crate::sqlite_integer::{read_u64, sql_i64};

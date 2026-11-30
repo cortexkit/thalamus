@@ -150,11 +150,10 @@ pub(super) fn appends(
     Ok(edits)
 }
 
-/// A view's version once tool-result appends ride on it: a digest of every edit the
-/// shim gets. A different view always gets a different version, so the shim never
-/// reuses a stale one; the same edits keep the same version, so a step whose engine
-/// version moved without changing what the shim applies (a tag assigned to the
-/// runner's own entry, whose edit never reaches the shim) does not resend the view.
+/// A view's version once tool-result appends ride on it: 52 bits of a digest of the
+/// edits sent to the shim. The same edits keep the same version even if the engine's
+/// version changed. Different edits ordinarily change the version, but the digest
+/// is truncated and can collide.
 pub(super) fn version(edits: &[Edit]) -> u64 {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(serde_json::to_vec(edits).expect("edits are JSON"));

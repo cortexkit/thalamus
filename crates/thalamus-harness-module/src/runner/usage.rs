@@ -1,16 +1,11 @@
-//! Per-run token usage (`run_usage`, llm-runner contract §6.4), read from the token
-//! counts OpenCode 1.18.35 stores on each assistant row.
+//! Per-entry facts for run summaries, and token decoding for OpenCode 2 assistant rows
+//! (`run_usage`, llm-runner contract §6.4).
 //!
-//! OpenCode writes one assistant row per model step, with `providerID`, `modelID`,
-//! `variant` and `tokens: {input, output, reasoning, cache: {read, write}}`
-//! (`packages/schema/src/v1/session.ts:453-485`). `Session.getUsage`
-//! (`packages/opencode/src/session/session.ts:338-377`) fills those counts:
+//! OpenCode 2 supplies `tokens: {input, output, reasoning, cache: {read, write}}`
+//! at the top level. The runner interprets these counters as follows:
 //!
-//! - every count the provider did not report is stored as `0` (`?? 0`), and a failed or
-//!   aborted step stores all zeros, so a stored `0` cannot be told from "not reported";
-//! - `tokens.input` is the provider's input count minus cache reads and cache writes,
-//!   i.e. the uncached input;
-//! - `tokens.output` is the provider's output count minus `tokens.reasoning`.
+//! - `tokens.input` is treated as uncached input;
+//! - `tokens.output` is treated as output excluding `tokens.reasoning`.
 //!
 //! The contract's fields map as follows. §6.4 names input, cache-read and cache-write
 //! as three separate totals, and §9.3 sums "input tokens + cache-read tokens +
@@ -20,13 +15,11 @@
 //! - `input_tokens` is `tokens.input` (uncached input);
 //! - `cached_input_tokens` is `tokens.cache.read`;
 //! - `cache_write_tokens` is `tokens.cache.write`;
-//! - `output_tokens` is `tokens.output + tokens.reasoning`, the provider's own output
-//!   count at face value (§6.4 reports "what its model providers reported"), undoing
-//!   OpenCode's subtraction;
+//! - `output_tokens` is `tokens.output + tokens.reasoning`, so output includes reasoning;
 //! - `reasoning_tokens` is `tokens.reasoning`.
 //!
-//! Because a stored `0` may mean "not reported", a count is a reading only when it is
-//! above zero: a zero count adds to no total, and a step whose counts are all zero is
+//! Because a stored `0` may mean "not reported", only finite counts of at least one
+//! contribute to usage. A step with no usable counts is
 //! counted in `unreported_steps`. §6.4 forbids writing a total no step reported as `0`;
 //! the cost is that a provider's genuine `0` reads as "not known", which §6.4 allows
 //! (an absent total is "not known", a present one a lower bound).
@@ -41,8 +34,7 @@ fn reading(value: &Value) -> Option<u64> {
         .map(|v| v as u64)
 }
 
-/// What one assistant row's step reported, in the contract's fields. OpenCode 1 keeps
-/// the counts in the row's `info`, OpenCode 2 at the row's top level, in the same shape.
+/// Decode the top-level counters of an OpenCode 2 assistant row into contract fields.
 pub(crate) fn step(info: &Value) -> StepUsage {
     let tokens = &info["tokens"];
     let reasoning = reading(&tokens["reasoning"]);
@@ -73,7 +65,7 @@ pub(super) struct EntryFacts {
     /// run's answer.
     pub errored: bool,
     pub finish: Option<String>,
-    /// A finished model step: see [`is_step`].
+    /// The host codec classified this entry as a finished model step.
     pub step: bool,
     /// A finished, error-free answer, as the step limit counts it.
     pub completed_step: bool,

@@ -11,9 +11,10 @@
 //!   store, in the order they were decided. Keyed by attempt, not by session: a row
 //!   decided as its session retires is still written.
 //!
-//! They live here, written in the same transaction as the runner's records, so a restart
-//! loses no report and no decision. Its own namespace, so an older build that doesn't
-//! know these tables still opens the store.
+//! Committed queue and outbox rows survive a restart. Not every report is queued:
+//! billing intake can lack a payer store or usable session identity, and the queue
+//! ignores a duplicate attempt ID that is still waiting. Older builds can open the
+//! store without knowing these tables.
 use super::*;
 use crate::payer::{
     matching::{self, Decision, End, Queued, RowCounts},

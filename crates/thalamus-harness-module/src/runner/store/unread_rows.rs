@@ -1,11 +1,10 @@
-//! Rows of tables nothing reads any more, deleted at module start.
+//! Obsolete rows from two legacy tables, deleted at module startup.
 //!
 //! Earlier builds wrote one row per stored message to `harness_runner_entry_fact` (what
 //! a since-removed compaction engine read instead of the transcript) and to
 //! `harness_runner_model_digest` (what OpenCode 1's plugin compared with its host's
-//! copies at a host start). This build neither writes nor reads either table. The
-//! tables stay: their migrations have shipped, and a fresh store keeps the schema those
-//! migrations record.
+//! copies at a host start). Current compaction and host checks don't use the rows.
+//! Cleanup still accesses the tables, and their shipped migrations stay in the chain.
 use super::*;
 #[cfg(test)]
 use crate::sqlite_integer::{read_u64, sql_i64};
@@ -30,7 +29,7 @@ pub(crate) struct Reclaimed {
 }
 
 impl Store {
-    /// Delete every row of the tables nothing reads, `batch` rows per transaction. A
+    /// Delete every obsolete row, up to `batch` rows per transaction. A
     /// table with no rows costs one read, so this runs at every start; a store copied
     /// back from before this build is cleaned the same way.
     pub(crate) fn reclaim_unread_rows(&self, batch: usize) -> Result<Reclaimed, Error> {

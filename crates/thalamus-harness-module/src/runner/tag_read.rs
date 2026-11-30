@@ -11,12 +11,11 @@
 //! asks for a citation while the citing call still runs, when no undo can land (the
 //! session is busy for the whole step).
 //!
-//! A call an undo removed is no longer one of the session's own calls and is refused
-//! `unknown_call`; the runner keeps nothing of the messages an undo removed. It is
-//! known as removed by what outlives the undo: the numbers a request recorded for the
-//! call's message, or, when no request recorded any, the call's ended run. A number
-//! the call's request didn't show, or one this runner never gave, is refused
-//! `unknown_tag`.
+//! An undo can remove a call's message from the current line without deleting its
+//! call record. Tag reads refuse `unknown_call` if the message is off the current line
+//! and either a later request numbered it or its run ended. These facts distinguish
+//! an undo from a message not yet ingested. A request's recorded numbering can also
+//! show that the tag was never visible to the call.
 use super::*;
 use cortexkit_role_llm_runner::read::{MediaMode, ReadMessage, ReadMode, TagReadRequest};
 use cortexkit_role_llm_runner::scope_admission::ScopeKind;

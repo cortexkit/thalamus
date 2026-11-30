@@ -1,8 +1,8 @@
 //! Media records for OpenCode 2 tool-result images stored before the OpenCode 2 entry
 //! codec read a `data:` URL in a file block's `uri` as media.
 //!
-//! A message's descriptor record and media index rows are computed once, when the runner
-//! takes the message in. OpenCode 2.2.3 keeps an image a tool answered with as a file
+//! The runner normally computes descriptor records and media index rows at intake.
+//! OpenCode 2.2.3 keeps an image a tool answered with as a file
 //! block whose `uri` is the image's base64 `data:` URL. Before the codec read that URL as
 //! media, it described it as text: the record holds a `text_ref` over the URL when the URL
 //! is larger than one inline part, and nothing for it otherwise; the message digest and
@@ -11,19 +11,18 @@
 //! finds no bytes for the image. This pass gives those messages the record and index rows
 //! the current codec computes.
 //!
-//! The runner keeps no copy of an OpenCode 2 message: it reads bodies back from the
-//! module's OpenCode 2 server, which runs only some time after the module starts. So the
-//! pass runs from the runner's sweep, one bounded step per session at a time, and each
-//! step commits what it did:
+//! The runner uses stored bodies where it has them; otherwise it reads back from the
+//! module's OpenCode 2 server. The pass runs from the runner's sweep, one bounded step
+//! per session at a time, and records its progress as it goes:
 //! 1. At start, when the store's display rules are behind the rule that announces this
 //!    pass ([`super::display_rules`]), every live OpenCode 2 session is put on its list
 //!    ([`queue`]).
 //! 2. A page at a time, OpenCode 2's own database names the session's messages whose tool
 //!    results hold a `data:` URL ([`Tx::media_backfill_scanned`]), as do the bodies the
 //!    runner itself holds. A session with none leaves the list with nothing read back.
-//! 3. A batch at a time, those messages are read back from the server and described
-//!    again; each one whose record differs is staged here, and the batch leaves the list
-//!    of messages to read, in one transaction ([`Tx::stage_media_records`]).
+//! 3. A batch at a time, the pass describes those messages again. It stages records
+//!    with missing media or a repairable part count, and removes that batch from the
+//!    candidate list, in one transaction ([`Tx::stage_media_records`]).
 //! 4. Once none is left to read, one transaction puts the staged records in place with
 //!    their media index rows and raises the session's history version once, so a reader
 //!    never sees a message's description change within one history version
@@ -46,7 +45,8 @@ use crate::sqlite_integer::{read_u64, sql_i64};
 
 /// The text that marks a stored message holding a tool result's inline media: a file
 /// block's `uri` member holding a `data:` URL, as OpenCode 2 and the runner write JSON
-/// (no space after the colon). The pass reads back only messages carrying it.
+/// (no space after the colon). The image scan uses this marker; the part-digest scan
+/// selects candidates separately.
 pub(crate) const DATA_URI: &str = "\"uri\":\"data:";
 
 /// The first scan page's naming of the messages whose bodies the runner itself holds
@@ -374,14 +374,12 @@ impl Tx<'_> {
         Ok(Batch { mids, entries })
     }
 
-    /// Describe each entry of `batch` again from its body, held or read back (`bodies`,
-    /// by mid, as the harness stores them), and stage each record that differs from the
-    /// stored one or whose media the index lacks, and each that lists another number of
-    /// part digests than the contract counts parts for the message, when the new record
-    /// lists that number. A body is described in the served form whose digest the entry
-    /// was stored under, as intake described it; a message the harness no longer holds,
-    /// or holds changed, keeps its record and is counted unread. The batch's mids leave
-    /// the list in the same transaction. Returns how many records were staged.
+    /// Describe each entry of `batch` again from its stored body or the host `bodies`
+    /// keyed by message ID. Stage a replacement if the media index or payload records
+    /// are incomplete, or if it corrects a stored part count. A host body must match
+    /// the stored digest in one of the known served forms; missing or changed bodies
+    /// keep their records and count as unread. The batch's message IDs leave the list
+    /// in the same transaction. Returns how many records were staged.
     pub(crate) fn stage_media_records(
         &self,
         codec: &dyn super::entry_codec::EntryCodec,

@@ -1,7 +1,7 @@
-//! The first reply to each `session.stop_all` request (llm-runner `stop_all`), kept per
-//! session and request id so a repeated request is answered with it unchanged, without
-//! asking any provider again. Its own namespace, so a build without it still opens the
-//! store and never reads it.
+//! The first stored `session.stop_all` reply per session and request ID. An admitted
+//! request that finds this reply returns it without asking providers again. Concurrent
+//! requests can both miss the record; insertion preserves the first stored reply.
+//! Older builds can still open the store without reading this table.
 use super::*;
 
 impl Tx<'_> {
