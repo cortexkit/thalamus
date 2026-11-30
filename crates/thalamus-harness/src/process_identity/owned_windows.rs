@@ -66,12 +66,8 @@ impl WindowsOwnedChild {
     /// Starts the host in a private process group and a nested job with no breakaway.
     /// The kernel assigns the job at process creation, before any child can spawn.
     /// The job-list attribute requires Windows 10 / Windows Server 2016 or later.
-    pub fn spawn(launch: WindowsLaunch<'_>) -> Result<Self, IdentityError> {
-        Self::spawn_recorded(launch, |_| Ok(()))
-    }
-
-    /// Like [`Self::spawn`], but records the captured identity before the host runs.
-    /// If recording fails, closing the private job ends the still-suspended host.
+    /// Records the captured identity before the host runs. If recording fails, the
+    /// job's kill-on-close limit ends the still-suspended host.
     pub fn spawn_recorded(
         launch: WindowsLaunch<'_>,
         record: impl FnOnce(&ProcessIdentity) -> io::Result<()>,

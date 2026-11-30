@@ -129,16 +129,6 @@ impl Client {
         .await
     }
 
-    /// Admit a synthetic message (a template send), which the model reads as user text.
-    pub async fn synthetic(&self, session: &str, body: Value) -> Result<Value, ClientError> {
-        self.data(
-            "POST",
-            &format!("/api/session/{}/synthetic", segment(session)),
-            Some(body),
-        )
-        .await
-    }
-
     /// Switch the model the session's next provider turns use (`session.switchModel`).
     /// `model` is `{providerID, id, variant?}`. The server stores the switch as a
     /// `model-switched` message, and stores nothing when the model is already in use.
@@ -374,14 +364,6 @@ impl Client {
             .json("GET", &path, None, BUDGET)
             .await?
             .ok_or(ClientError::Gone)
-    }
-
-    /// The server's event stream: one `data:` line per event, each a JSON object with
-    /// its `type`. It ends when the server stops.
-    pub async fn events(&self) -> Result<hyper::body::Incoming, ClientError> {
-        self.http
-            .stream_at("/api/event", Duration::from_secs(10))
-            .await
     }
 
     /// Call any other route, as a person's own client would: the answer's `data`, `Null`
