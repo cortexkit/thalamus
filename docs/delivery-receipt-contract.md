@@ -58,8 +58,8 @@ evidence settles it (§4).
 
 ## 4. Transitions
 
-Only these edges exist. Every other change, including a repeat of the current
-state, is refused as `InvalidTransition` and changes nothing:
+Only these transitions are allowed. An attempt to write any other transition,
+including writing the current state again, is refused as `InvalidTransition`:
 
 | From | To | Condition |
 |---|---|---|
@@ -77,6 +77,10 @@ still refused (`harness_invalid_transition`). Proven by
 `ledger::tests::only_declared_forward_edges_are_allowed_in_api_and_sql`,
 `ledger::tests::outcome_unknown_moves_to_not_sent_only_when_the_host_exited_before_landing`
 and `ledger::tests::trigger_admits_only_the_host_exit_edge_out_of_outcome_unknown`.
+
+A repeated `land_named` call for an already landed receipt with the same host
+metadata returns the stored receipt. It does not attempt a transition or notify
+the listener again; different host metadata is refused.
 
 The restart sweep moves receipts without a host event. Once a start has its hosts
 (the OpenCode 2 server adopted from its holder, the hosted Pi heads registered as

@@ -150,7 +150,7 @@ Tests that inject holder failures also require `THALAMUS_TEST_HOLDER_IMAGE` to n
 | `probes/pin_reachability.py` | A pinned git revision a fresh clone would not receive, a CI daemon checkout that disagrees with `[workspace.metadata.subc-test-daemon]`, or a test daemon older than a linked subc crate. |
 | `probes/no_external_path_deps.py` | A Cargo path dependency outside this repository. |
 | `probes/ignored_unit_tests.py` | An `#[ignore]`d unit test that is not in its register: neither `cargo test` nor the nextest slice would run it. |
-| `probes/file_sizes.py` | A tracked hand-written Rust, TypeScript, MJS or Python source file at 5,000 lines or more, or a baselined oversized file that grows; tests, generated files and vendor code are exempt. |
+| `probes/file_sizes.py` | A tracked Rust, TypeScript, MJS or Python source file at 5,000 lines or more, or a baselined oversized file that grows. Exemptions use specific test names and test, fixture, vendor or generated paths, or a recognized generated-file header. |
 | `probes/ckdev_test_names.py` | An integration test that launches a production-named binary instead of a `ckdev-` copy. |
 | `probes/rollback_floor_check.py` | A build whose migration chains the rollback build could not follow (run at deploy; its tests run in CI). |
 

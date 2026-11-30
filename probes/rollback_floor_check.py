@@ -27,9 +27,9 @@ ignores the same way. Both are listed rather than silently skipped.
 A rollback binary that can't report its chains (missing, not executable, timed out, crashed,
 or printed something other than its chains) has not been measured, and the check answers
 COULD NOT MEASURE. A rollback build that truly predates `--migration-chains` is named with
---rollback-predates-chains: only then are its versions taken from the store it last opened,
-which it migrated to the last version of each of its own migration chains. That is the same comparison as having no --rollback
-at all, and the output says the flag was used.
+--rollback-predates-chains. If it cannot report its chains, the check continues with
+unknown rollback versions, just as when no --rollback is supplied. An advancing shared
+chain or pruned runner history still causes a refusal.
 
 The store's removals journal is checked too. A module on cortexkit-store 0.4.0 or later can
 record each deletion that must survive a restore in `<store dir>/removals/journal`, and the
@@ -303,7 +303,7 @@ def main(argv: list[str]) -> int:
         "--rollback-predates-chains",
         action="store_true",
         help="the rollback build predates --migration-chains: when it can't report its "
-        "chains, take them from the store it last opened",
+        "chains, continue with unknown rollback versions",
     )
     args = parser.parse_args(argv)
     if args.rollback_predates_chains and not args.rollback:
@@ -333,8 +333,7 @@ def main(argv: list[str]) -> int:
                       "--rollback-predates-chains")
                 return 2
             print(f"rollback cannot report its chains ({err});")
-            print("  --rollback-predates-chains was given: using the store's versions as its "
-                  "chain ends, the chains it migrated to")
+            print("  --rollback-predates-chains was given: continuing with unknown rollback versions")
         else:
             if args.rollback_predates_chains:
                 print("  --rollback-predates-chains was given, but the rollback reports its "

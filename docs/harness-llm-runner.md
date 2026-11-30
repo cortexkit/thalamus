@@ -12,9 +12,10 @@ from the module id (`thalamus-harness`), the harness and the session id in the
 binding, never the folder. That id may differ from the host's native id for a
 session created by a send. A reply is the contract's `{result: reply}` envelope;
 a refusal is an error frame with the bare `{code, message, detail?}` body and
-records nothing of the refused request. Any method not
-listed here or in the [module surface](module-surface.md#4-management-operations) is
-refused as `invalid_request`.
+records nothing of the refused request. On a valid session route, a method the
+bound harness does not serve is refused as `invalid_params` with
+`detail: {field: "method"}`. See also the
+[module management operations](module-surface.md#4-management-operations).
 
 The runner is shared by every host (`crates/thalamus-harness-module/src/runner/`).
 What it declares follows the harness of the session a route is bound to: its
@@ -825,9 +826,11 @@ host or provider.
 - `tools` are the plan's tool definitions in the order the host offers them. On Pi,
   existing active tools keep their relative order and newly active tools are appended.
   Pi reports that order on its attach watch, when reopening, and when confirming a
-  plan install. Until the reported order matches the plan in force, the read is refused
-  `transient` with `detail {cause: "awaiting_plan_applied"}`. A login plugin or Claude
-  Code's gateway may rename tools afterwards, which is
+  plan install. The view follows the reported order. If the report for the applied
+  generation is missing or does not list each plan tool exactly once, the read is
+  refused `transient` with `detail {cause: "awaiting_plan_applied"}`. A temporary
+  `submit_result` tool in an on-demand Pi session is ignored for this check. A login
+  plugin or Claude Code's gateway may rename tools afterwards, which is
   why the reply says `as_planned: true`. Each schema has its keys in the order the model
   is offered them, which is sorted. `provider` is the module whose catalog answered the
   tool. The runner records that per plan generation. A session stored by a build before

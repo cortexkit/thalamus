@@ -104,8 +104,10 @@ python3 probes/rollback_floor_check.py \
   can't report its chains: missing, not runnable, too slow, or printing something else.
 
 A rollback copy built before `--migration-chains` existed can't report its chains. Only
-when you know that is the reason, add `--rollback-predates-chains`: the check then takes
-the rollback's versions from the store it last opened, and says so in its output.
+when you know that is the reason, add `--rollback-predates-chains` to let the check
+continue without measured rollback chains. It does not infer the rollback's versions
+from the store. An advancing shared chain is refused as `rollback_unknown`, and pruned
+runner history is refused as `rollback_runner_window_unsupported`.
 
 The check opens the store read-only, so it is safe against a live store. Its rules are in
 [data model](data-model.md#5-the-rollback-floor).
