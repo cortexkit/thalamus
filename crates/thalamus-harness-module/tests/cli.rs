@@ -180,7 +180,8 @@ fn restore_install_accepts_the_squash_point_but_refuses_an_older_backup() {
         [
             ("thalamus".into(), 1),
             ("thalamus_high_water".into(), 1),
-            ("thalamus_ledger".into(), 1)
+            ("thalamus_ledger".into(), 1),
+            ("thalamus_routing_admissions".into(), 1)
         ]
     );
 }
