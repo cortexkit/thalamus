@@ -1035,19 +1035,6 @@ mod generation_tests {
     }
 }
 
-/// Run the normal module with an adapter-observation seam for private-bus tests.
-/// The callback receives the configured publisher, never a substitute transport.
-#[cfg(feature = "test-support")]
-pub async fn run_with_session_events(
-    connection_file_path: PathBuf,
-    user_path: PathBuf,
-    observe: impl FnOnce(Arc<crate::session_events::Publisher>),
-) -> Result<(), Error> {
-    let started = tokio::time::Instant::now();
-    let inherited = subc_client_rs::registration::adopt_channel()?;
-    run_inner(connection_file_path, user_path, observe, inherited, started).await
-}
-
 async fn run_inner(
     connection_file_path: PathBuf,
     user_path: PathBuf,

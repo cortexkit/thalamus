@@ -1023,11 +1023,6 @@ LOCAL_HOST_BINARY = {
     # selected KIT_HOST prerequisites.
     "harness-llm-runner-conformance::live real_runner_conformance",
     "harness-llm-runner-conformance::live real_runner_preflight_spawn",
-    # CK_SUBC_BIN and CK_BUS_BIN select test builds; CK_NATS_SERVER_BIN (or PATH)
-    # selects nats-server. Missing prerequisites fail the test.
-    # The kit starts isolated processes/state, never installed ck-* defaults or operator data.
-    # Separate workspace to keep the testkit out of the production dependency graph.
-    "harness-session-events-bus-smoke::bus session_events::live::tests::private_daemon_publication_smoke",
     # Set `THALAMUS_OPENCODE2_BIN` to an independently obtained and verified OpenCode 2.0.26
     # executable. The current Linux fetcher does not stage it. Install Python 3 and `lsof`;
     # no existing listener is needed. Readiness, auth, stop and failed-bridge refusal; the bridge token
@@ -1199,11 +1194,8 @@ if sys.platform != "linux":
 
 
 def listed(run_ignored: str) -> set[str]:
-    """Names of lib/bins tests under one ignored-selection mode."""
+    """Workspace lib/bin tests and standalone conformance tests."""
     return listed_in(run_ignored, ["--workspace", "--lib", "--bins"]) | listed_in(
-        run_ignored,
-        ["--manifest-path", "probes/harness-session-events-bus/Cargo.toml", "--test", "bus"],
-    ) | listed_in(
         run_ignored,
         ["--manifest-path", "probes/harness-llm-runner-conformance/Cargo.toml", "--test", "live"],
     )

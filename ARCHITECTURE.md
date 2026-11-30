@@ -371,8 +371,9 @@ the [data model](docs/data-model.md) and [deploy and roll back](docs/deploy-and-
   until its holder is adopted), then OpenCode 2, whose server is adopted from its holder
   when one was left, then Claude Code's MCP server and gateway. An OpenCode 2 server
   found ended (a stop that ended the hosts, a crash, a lost holder) has its end recorded
-  beside its holder record first (`holders/opencode2.ending`, since the next server's
-  holder replaces that record), and its runs end only through the next server, launched
+  beside its holder record first (`holders/opencode2.ending` for heads or
+  `holders/opencode2-workers.ending` for workers, since the next server's holder
+  replaces that record), and its runs end only through the next server, launched
   once the ended holder is proven gone (or adopted, when an instance died between the
   launch and the ending), before that server is handed to anything else: each prompt the
   ended server was handed and never stored is withdrawn from its session's inbox, where

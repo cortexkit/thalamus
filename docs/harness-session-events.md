@@ -408,9 +408,9 @@ tables part of the `thalamus` migration chain (see [data model](data-model.md)).
 is bounded by seven days and by 10,000 bodies; oldest retained rows are pruned first,
 including unpublished rows. Maintenance runs on the publisher worker and on retrieval.
 
-### Private-bus smoke test
+### Contract tests
 
-A real-bus publication test lives in `probes/harness-session-events-bus/`, with its own
-workspace and lockfile. It is opt-in, not part of CI, and needs a private daemon with
-ck-bus and a NATS server; its README gives the command. Fake-bus tests in the module,
-not this smoke test, pin the header and body vectors.
+The harness crate's `session_events_v1` test pins the encoded bodies. The module's
+fake-bus tests run the same vectors through the publisher and check the subjects,
+headers and body bytes. Module tests also check that `events_get` returns those same
+bytes and enforces visibility using the caller's scope stamp and principal.

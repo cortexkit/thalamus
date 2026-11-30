@@ -155,7 +155,7 @@ Tests that inject holder failures also require `THALAMUS_TEST_HOLDER_IMAGE` to n
 
 The repository scans are also run against planted violations
 (`probes/test_scan_controls.py`), so a scan that stops refusing fails first.
-The other folders in `probes/` are opt-in rigs with their own READMEs: the llm-runner
-conformance kit, the session-events bus smoke test, the Pi step-cost helper, and
-host measurements. `probes/codex/` measures the external Codex CLI directly; it
+The other folders in `probes/` include opt-in rigs with their own READMEs: the
+llm-runner conformance kit, the Pi step-cost helper, and host measurements.
+`probes/codex/` measures the external Codex CLI directly; it
 does not use a Thalamus host adapter.
