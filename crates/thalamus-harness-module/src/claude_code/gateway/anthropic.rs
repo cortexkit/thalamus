@@ -999,7 +999,7 @@ fn may_precede(out: &[Out], at: usize) -> bool {
 }
 
 /// The position of the request's newest run among `messages`: its last user message
-/// that holds no tool result, the one carrying the run's prompt. 0 when there is none.
+/// with at least one content block and no tool result. Returns 0 if there is none.
 pub(super) fn run_start(messages: &[Message]) -> usize {
     messages
         .iter()

@@ -4,9 +4,9 @@
 //! Only the holder knows the host's address and password. A module instance gets this
 //! listener's address and a bearer token in its `welcome`; the token is good for that
 //! instance's generation alone, and every request also names the generation it was made
-//! for ([`GENERATION_HEADER`]). The holder adds the host's password and passes each request
-//! and its answer through unchanged, bodies streamed both ways and never re-encoded, so a
-//! reader that checks the host's own bytes still can.
+//! for ([`GENERATION_HEADER`]). The holder adjusts headers for the two connections and
+//! adds the host's password upstream. When it forwards a request and an answer, it
+//! streams their bodies without re-encoding them.
 //!
 //! - **Reads** (`GET`, `HEAD`) are forwarded. When a newer instance attaches, the displaced
 //!   instance's reads still open are cancelled: their connection to the host closes, so the
@@ -15,15 +15,15 @@
 //!   refused. Each is kept as an op record, as the control protocol's `mutate` keeps one
 //!   (for as long as [`super::ops`] says):
 //!   `done` with the host's answer, `done` with `not_sent` when it never reached the host,
-//!   or `unknown` when it may have taken effect and its answer is lost. An op id already
-//!   taken is answered from its record and never sent again; work naming the conflict key
+//!   or `unknown` when it may have taken effect and its answer is lost. A repeated op id
+//!   is not resent while its record is kept; work naming the conflict key
 //!   ([`CONFLICT_HEADER`]) of an `unknown` op is refused until the instance resolves it. A
 //!   mutation runs on to its end on its own task, so a caller that gives up, or an instance
 //!   that is displaced, never cuts an op short.
 //! - A request from a displaced generation, or with a token the holder never issued, is
-//!   refused before the host sees anything. Every refusal reads the request's body first, so
-//!   the connection is never reset under a caller still writing; for a request that shows
-//!   no grant, only the body's first 4 KiB, and the connection then closes.
+//!   refused before the host sees anything. Before refusing, the listener tries to drain
+//!   the request body within byte and time limits. It uses a smaller limit and closes
+//!   the connection for requests without a proven grant or without a mutation reservation.
 //!
 //! A reader outside any module instance (an offline command) asks for a read-only grant on
 //! the control protocol (`read_grant`); it may read, never mutate, and its grant and its
@@ -696,7 +696,8 @@ pub(super) async fn handle(
             Ok(admission_refused(refusal))
         }
         Ok(false) => {
-            // Taken before: answered from its record once it settles, never sent again.
+            // Wait for the earlier op without resending it. A completed `once` op may
+            // already have discarded its record.
             drain(body).await;
             Ok(match holder.settled(&op_id).await {
                 Some(op) => from_record(op),

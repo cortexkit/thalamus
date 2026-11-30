@@ -1,7 +1,7 @@
 //! The vault the relay answers from: Claustrum for credentials, insula for quota readings.
 //! Both are reached through the daemon as this module, attested by its launch nonce, and
-//! only with the request bodies [`super::server`] builds. Bodies go out and come back as
-//! bytes, so a reply reaches the plugin exactly as the vault wrote it.
+//! only with the request bodies [`super::server`] builds. This transport returns the
+//! reply bytes unchanged to the relay server, which applies any plugin share filtering.
 
 use async_trait::async_trait;
 use std::path::PathBuf;
@@ -159,7 +159,8 @@ impl Live {
     }
 }
 
-/// A coded answer keeps its code; anything else means the module wasn't reached.
+/// Keep codes from route-open refusals and module replies. Other call failures
+/// provide no usable reply and may leave the outcome unknown.
 fn failure(error: &CallError) -> Failure {
     if let Some(body) = error.route_open_refusal() {
         return Failure::Refused(body.code.clone());

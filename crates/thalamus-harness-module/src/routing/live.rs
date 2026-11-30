@@ -11,18 +11,16 @@ enum Failure {
     Unprovided,
     /// The target module's own refusal of the call: an error it answered on the route.
     Refusal(Value),
-    /// The daemon refused the call before the target's handler saw it: it refused to
-    /// open the route (or relayed the target's refusal to bind it), or answered on the
-    /// route with one of [`DAEMON_ROUTE_CODES`].
+    /// A refusal to open the route, including a refusal to bind, or an answer with
+    /// one of [`DAEMON_ROUTE_CODES`]. The latter does not prove the handler never ran.
     Daemon(Value),
 }
 
 /// The codes the daemon itself answers with on an open route (subconscious
 /// `RouterError::to_error_frame` and its request forwarding): the route ended or went
 /// stale, the target is draining for a reload, the target's reply was too large to
-/// deliver, or the daemon's own backend failed. An error carrying one of these is the
-/// daemon's, never the target module's answer, even when the daemon didn't mark it as
-/// its own.
+/// deliver, or the daemon's own backend failed. This client classifies these codes
+/// as daemon errors even if the frame doesn't mark their source.
 const DAEMON_ROUTE_CODES: &[&str] = &[
     "unknown_channel",
     "stale_route_epoch",
@@ -361,7 +359,8 @@ impl Provider for Live {
                 }
                 CallFailure::Daemon(body)
             }
-            // No module, or more than one, could take the call: nothing answered it.
+            // No usable answer was obtained. A transport failure may leave the call's
+            // outcome unknown.
             Failure::Refusal(_) | Failure::Daemon(_) | Failure::Transport | Failure::Unprovided => {
                 CallFailure::Unreachable
             }

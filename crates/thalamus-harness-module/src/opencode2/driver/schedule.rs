@@ -27,8 +27,8 @@ pub(super) const SAFETY: Duration = Duration::from_secs(15);
 /// How soon a session is read again while its execution has just ended but the server
 /// still lists it active.
 pub(super) const SETTLE: Duration = Duration::from_millis(500);
-/// How long after an execution's end the driver keeps looking at the [`SETTLE`] pace. A
-/// session the server keeps active longer has started its next execution.
+/// How long after an execution's end a still-active session is checked at the
+/// [`SETTLE`] pace before the driver goes back to the normal safety interval.
 pub(super) const SETTLE_FOR: Duration = Duration::from_secs(10);
 /// The wait after a first failed pass; each further failure in a row doubles it.
 pub(super) const BACKOFF_FIRST: Duration = Duration::from_secs(1);

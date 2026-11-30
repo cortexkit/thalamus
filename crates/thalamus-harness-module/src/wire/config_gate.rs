@@ -16,7 +16,8 @@ pub(super) const SCHEMA_OP: &str = "config.schema";
 /// The settings a start reads through the gate.
 pub(super) struct Loaded {
     pub config: LaunchConfig,
-    /// The `config.applied` report to send once the hosts are up.
+    /// The `config.applied` report to send once startup's outcome is known. An
+    /// acknowledgement becomes a negative acknowledgement if hosts did not become ready.
     pub report: Option<ConfigAppliedRequest>,
     /// Why the start runs on the built-in defaults instead of approved settings, if it
     /// does. Health shows it as a degraded reason while the hosts run.

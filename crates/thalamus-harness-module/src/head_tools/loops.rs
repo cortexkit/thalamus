@@ -1,5 +1,6 @@
-//! A loop is the model reissuing a call after seeing its unchanged result. Sibling
-//! calls may overlap, so their admission never waits for a result or builds a streak.
+//! Detect polling loops by counting consecutive calls with the same tool, arguments
+//! and result. A call clears the streak if it carries the same step ID as the
+//! previous call or is admitted while another call is still running.
 use super::{durable, HeadTools};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};

@@ -60,8 +60,8 @@ pub fn valid_id(id: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b':' | b'-'))
 }
 
-/// The marker id `text` holds when the whole of `text` is one marker, exactly as [`text`]
-/// writes it; `None` otherwise.
+/// The id of a marker with a valid id and a nonempty ASCII-digit checkpoint. The
+/// checkpoint's numeric value is not read. Returns `None` for other text.
 pub fn id_of(text: &str) -> Option<&str> {
     let rest = text.strip_prefix(OPEN)?.strip_suffix(CLOSE)?;
     let (id, checkpoint) = rest.split_once(CHECKPOINT)?;

@@ -1,5 +1,5 @@
-//! Which of a session's messages hold a tool result's media inline, read from the shared
-//! OpenCode 2 server's own database.
+//! Find assistant rows that may hold inline tool-result media in the OpenCode 2
+//! server's own database. This scan looks for a byte marker, not a decoded tool result.
 //!
 //! OpenCode 2.2.3 keeps each message as JSON in `session_message.data`: an assistant row's
 //! tool items sit in its `content`, and an item OpenCode keeps apart is a `session_part`
@@ -23,11 +23,11 @@ pub(crate) fn database(server: &str) -> PathBuf {
 /// One page of a session's assistant rows.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct Page {
-    /// The ids of the page's rows that hold a tool result's inline media.
+    /// The ids of the page's rows with the inline-media marker, in the message or a part.
     pub found: Vec<String>,
     /// The `seq` of the page's last row, `None` when the page was empty.
     pub through: Option<i64>,
-    /// Whether the page reached the session's last assistant row.
+    /// True for a short page. A full page needs another read to check for more rows.
     pub done: bool,
 }
 
@@ -169,8 +169,8 @@ mod tests {
         drop(db);
     }
 
-    /// The scan names only assistant rows whose tool results (inline or kept as a part
-    /// row) hold a `data:` URL, of the session asked for, a page at a time in `seq` order.
+    /// The scan finds the inline-media marker in assistant message or part rows of
+    /// the named session, one page at a time in `seq` order.
     #[test]
     fn a_scan_names_the_assistant_rows_holding_inline_tool_media_page_by_page() {
         let dir = tempfile::tempdir().unwrap();

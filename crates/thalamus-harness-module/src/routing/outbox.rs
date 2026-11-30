@@ -1,9 +1,9 @@
 //! The routing observation outbox. Every `route.account_observe` the relay sends is
 //! stored here first, keyed by its event id, in one short transaction of its own, and is
-//! deleted once routing has it (its answer, a duplicate answer included) or routing
-//! itself has refused it; a refusal by the daemon in front of routing never deletes one.
-//! Rows wait here while routing is away, across a stop that couldn't send them and
-//! across a crash; the next start sends what an earlier run left, oldest first.
+//! deleted after an eligible bus publication is acknowledged or a direct call gets a
+//! definitive answer from routing, including a duplicate answer or refusal. A daemon
+//! refusal does not delete the row. Rows survive a stop or crash; on the next start
+//! the sender tries the remaining rows directly, oldest first.
 //!
 //! The relay holds only the outbox's oldest rows in memory, at most [`QUEUE_CAPACITY`]
 //! of them, in the order they were stored. Rows stored while that many are held stay in

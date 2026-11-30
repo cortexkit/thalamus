@@ -1,7 +1,8 @@
 //! The holder's op records: one per mutation it sent, or may have sent, to its host.
 //!
-//! A record exists so that an op id sent twice is answered from it and never sent to the
-//! host again. Which ids can come back decides how long a record is kept:
+//! While an op's record exists, a repeat with the same id and fingerprint uses that
+//! record rather than going to the host again. Which ids can come back decides how
+//! long a record is kept:
 //! - An op marked `once` is one whose sender never sends its id again (a fresh random id
 //!   per request, or a counter under the attachment's generation). Its record lives only
 //!   while it can matter: accepted, pending, or `unknown`. Once it is done, its answer goes
@@ -13,8 +14,8 @@
 //!   the holder's `describe` answer so growth is visible. Unmarked is the safe side: a
 //!   sender that forgets the mark costs memory, never a second send.
 //!
-//! Admission checks for an `unknown` op on the new op's conflict key through an index of
-//! the `unknown` ops by key, so a new op's cost doesn't grow with the ops before it.
+//! Admission looks up its conflict key in an index of `unknown` operations rather than
+//! scanning previous records.
 
 use super::protocol::{code, OpRecord, OpState};
 use std::collections::{BTreeMap, BTreeSet};

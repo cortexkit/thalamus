@@ -705,11 +705,10 @@ mod exit_log_tests {
 
 /// The answer to a plugin request the holder sent again (`resent`: an earlier attachment
 /// may already have run it) that must not reach the plugin's answerer a second time, or
-/// `None` for one that may. Only a tool call's `execute` with no call key is held back:
-/// with a key, the call's durable record answers a repeat; without one, nothing records
-/// that it ran, so running it again could run it twice. It is answered as a call that may
-/// have run, as a call whose result was lost is. Every other route answers a repeat from
-/// its answer cache or is a read or a report applied once by its own key.
+/// `None` to pass it to the route handler. Only an `execute` request without a nonempty
+/// call key is held back: there is no key to look up a durable call record, so repeating
+/// the call could run it twice. It is answered as a call that may have run. Every other
+/// request uses the route's normal handling, including any replay checks there.
 fn resent_answer(method: &str, path: &str, body: &str) -> Option<(u16, Value)> {
     use base64::Engine;
     let route = path.split('?').next().unwrap_or_default();

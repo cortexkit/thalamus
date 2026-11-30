@@ -6,12 +6,12 @@
 //! changes what the provider's prompt cache sees and what Claude Code stores. So instead
 //! of parsing into a value and printing it again, the gateway finds the byte ranges of the
 //! few values it changes and splices only those. `serde_json` doesn't report offsets; this
-//! scanner walks the document and does.
+//! scanner walks the relevant parts of the document and does.
 //!
 //! The scanner assumes a document `serde_json` has already accepted, and checks only what
-//! it needs to walk it. A document it can't walk, or an object that names a key twice (the
-//! parsed value and the bytes could then disagree on which one counts), is refused, never
-//! repaired.
+//! it needs to find the requested spans. When enumerating an object's members, it rejects
+//! duplicate keys rather than guessing which occurrence to edit. Finding the span of a
+//! nested value does not enumerate its members or check them for duplicates.
 
 use std::ops::Range;
 

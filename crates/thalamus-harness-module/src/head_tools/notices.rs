@@ -16,8 +16,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 use tokio::time::Instant;
 
-/// How many times a notice is sent when the runner answers that it may succeed later,
-/// and how long it waits before the first retry, doubling after it.
+/// Attempt limit shared by session lookup errors and transient send refusals. The
+/// delay before a retry starts at one second and doubles after each retry.
 const ATTEMPTS: u32 = 3;
 const RETRY_AFTER: Duration = Duration::from_secs(1);
 
@@ -38,9 +38,9 @@ pub(super) const PLAN_WAIT: Duration = Duration::from_secs(30 * 60);
 /// notices found the session's plan not naming the provider as a sender.
 pub(super) type Unnamed = Arc<Mutex<BTreeMap<(String, String), Gap>>>;
 
-/// A time in which a session's plan doesn't name a provider as a sender. It closes when
-/// a notice of the provider finds a plan naming it, or once no notice has met it for
-/// [`PLAN_WAIT`], so a much later gap gets a whole wait of its own.
+/// A time in which a session's plan doesn't name a provider as a sender. A notice
+/// that finds the sender removes the gap. A later gap lookup prunes entries that no
+/// notice has met for [`PLAN_WAIT`], so a much later gap gets a new wait.
 pub(super) struct Gap {
     /// When the first notice met the gap. Every notice in it waits until [`PLAN_WAIT`]
     /// after this, so a backlog of notices ends with the gap's own bound rather than

@@ -36,12 +36,12 @@ const VAULT_BUDGET: Duration = Duration::from_secs(5);
 /// How long a listing of the vault's subscriptions is reused.
 const ROSTER_TTL: Duration = Duration::from_secs(60);
 
-/// How long a token read from the vault is reused before it is read again, so a token the
-/// vault refreshed or revoked is picked up within this time.
+/// Maximum cache age when reusing a token. The next request after this age reads the
+/// vault again rather than continuing to use a token the vault may have changed.
 const LEASE_REUSE: Duration = Duration::from_secs(60);
 
-/// The least lifetime a served token must have left. The request's headers go out at
-/// once, but a routing hold and a slow provider can delay that by minutes.
+/// The remaining lifetime requested from the vault on a fresh token read. A cached
+/// token may be reused with more than half that remaining lifetime.
 const MIN_TTL_MS: u64 = 10 * 60 * 1000;
 
 /// The longest the gateway holds a request while routing keeps the session on a blocked
@@ -237,8 +237,9 @@ impl Vault {
         })
     }
 
-    /// The token for `account`, reused when it was read less than a minute ago and
-    /// `fresh` isn't asked for.
+    /// The token for `account`. Reuse requires the same account, a cache hit less than
+    /// a minute old and either no expiry or more than half of [`MIN_TTL_MS`] remaining.
+    /// A `fresh` read always goes to the vault.
     pub(super) async fn lease(&self, account: &Account, fresh: bool) -> Result<Lease, Refusal> {
         let gateway = account
             .routing

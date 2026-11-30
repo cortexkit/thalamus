@@ -7,8 +7,9 @@
 //! the usage the response reports (`message_start`, then `message_delta`) is read, for the
 //! session to see when the response ends. Every other byte is passed on unchanged.
 //!
-//! A non-streamed response (Claude Code falls back to one when a stream fails) is held
-//! until it is complete, because its tool calls can only be renamed in the whole message.
+//! A non-streamed message (Claude Code falls back to one when a stream fails) is held
+//! until it is complete so its tool calls can be renamed. A message that exceeds the
+//! buffer limit is passed through without renaming.
 //!
 //! A streamed response's text and reasoning are also told as they pass ([`LiveFrame`]),
 //! under the provider message id the stored answer will carry, so readers can follow the
@@ -31,8 +32,8 @@ use std::{
     task::{Context, Poll},
 };
 
-/// The longest stream line kept whole while waiting for its end. Lines the gateway reads
-/// or renames are short; a longer one is passed on as it comes, unread.
+/// If a chunk leaves an unfinished line longer than this, pass that line through
+/// without decoding it. A line completed in the current chunk is handled normally.
 const LINE_CAP: usize = 1024 * 1024;
 
 /// The largest non-streamed response held for renaming. A larger one is passed on as it
@@ -612,8 +613,8 @@ mod tests {
         sync::{Arc, Mutex},
     };
 
-    /// A stream as Anthropic sends it, with Python's separators (as the spike's stand-in
-    /// writes them) on some lines and compact JSON on others.
+    /// An Anthropic-style stream with both spaced and compact JSON, to check that
+    /// renaming preserves the original formatting.
     const STREAM: &str = concat!(
         "event: message_start\n",
         "data: {\"type\": \"message_start\", \"message\": {\"id\": \"msg_1\", \"type\": \"message\", \"role\": \"assistant\", \"content\": [], \"usage\": {\"input_tokens\": 1000, \"cache_creation_input_tokens\": 7, \"cache_read_input_tokens\": 900, \"output_tokens\": 1}}}\n\n",

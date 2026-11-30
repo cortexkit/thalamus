@@ -1,7 +1,6 @@
-//! Routes to provider modules for the runner's calls that need no session route: a
-//! step-transform provider's declarations (the hooks it serves for a preset, with their
-//! time budgets), fetched when a plan is admitted, and Astrocyte's billing watermark,
-//! the time up to which Astrocyte has read the worker sessions' model usage.
+//! Routes to provider modules for step-transform declarations and operations, shared
+//! tool calls, and module-level queries such as Astrocyte's billing watermark. A
+//! step-transform route uses the session's scope when one is available.
 use async_trait::async_trait;
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
@@ -194,9 +193,8 @@ impl SubcRoutes {
         })
     }
 }
-/// Module-level routes to provider modules, for calls that name no session: a
-/// step-transform provider's declaration, fetched when a plan is admitted. Tests
-/// script providers behind this.
+/// Routes to step-transform providers, optionally under a session's scope. Tests
+/// substitute scripted providers here.
 pub(crate) trait ModuleRoutes: Send + Sync {
     fn client(&self, provider: &str, scope: Option<&crate::management::SessionScope>) -> Client;
 }
@@ -287,8 +285,8 @@ impl Client {
         serde_json::from_slice(&bytes).map_err(|_| Error::Malformed)
     }
 
-    /// A `step-transform-provider/v1` op on this provider's route. Its answer may come
-    /// bare or as the role reply `{"result": answer}`.
+    /// Run an op on the provider's route. Its answer may come bare or as the role
+    /// reply `{"result": answer}`.
     pub(crate) async fn step_transform<P: Serialize + Sync>(
         &self,
         method: &str,

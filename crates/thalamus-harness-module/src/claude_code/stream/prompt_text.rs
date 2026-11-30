@@ -26,9 +26,9 @@ use std::borrow::Cow;
 
 use crate::claude_code::journal::image_note::{block_of, Block};
 
-/// The character put in front of a person's text Claude Code would otherwise take for one
-/// of its commands: U+E000, the first of Unicode's private-use characters, which no
-/// command and no ordinary text starts with.
+/// The escape mark put before command-like text: U+E000, the first of Unicode's
+/// private-use characters. A send that already starts with this mark gets another
+/// one so the reader can remove exactly one without losing any of the send's text.
 pub const MARK: char = '\u{E000}';
 
 /// The line Claude Code 2.1.318 puts before a steer's text when it hands the steer to the

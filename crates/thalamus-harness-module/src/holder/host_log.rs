@@ -1,12 +1,11 @@
-//! The host's log, `<host id>.host.log`: what the host writes on its stdout and stderr,
-//! copied by the holder with the host's secrets masked and capped per launch.
+//! The holder copies ordinary host output into `<host id>.host.log`. For a hosted Pi,
+//! stdout carries RPC records instead, and stderr has its own file. Both logs use
+//! the same copier to mask the launch values listed in [`launch_masks`].
 //!
-//! The holder never hands the host the log file itself. Every line passes through one copy,
-//! so the secrets the holder gave the host (its password, the Basic form of it a client
-//! sends, its plugin token, and launch and relay tokens) never reach the disk, and the launch's output is cut at
-//! [`HOST_LOG_BYTES`]. The copy keeps reading past the cap, so a host that writes a lot
-//! never blocks on a full pipe. A new launch keeps the previous launch's log beside it
-//! ([`super::record::open_launch_log`]).
+//! The host writes to pipes, not the log files. The main log keeps up to
+//! [`HOST_LOG_BYTES`] of output from one launch, plus a truncation marker. The copier
+//! keeps reading after that limit. The main log is rotated on launch when possible;
+//! if rotation fails, the new output is appended ([`super::record::open_launch_log`]).
 
 use std::io::{self, BufRead, Read, Write};
 use std::sync::{Arc, Mutex};
@@ -55,12 +54,12 @@ struct Inner {
 }
 
 impl HostLog {
-    /// Write into `file` up to `limit` bytes, with each of `secrets` masked.
+    /// Keep up to `limit` bytes of masked output, plus a marker when output is cut.
     pub fn new(file: std::fs::File, limit: usize, secrets: Vec<String>) -> Self {
         Self::with_cut_marker(file, limit, secrets, true)
     }
 
-    /// The separate stderr file has a strict byte cap, including any marker.
+    /// The separate stderr file omits the truncation marker to keep to its byte cap.
     pub(super) fn stderr(file: std::fs::File, limit: usize, secrets: Vec<String>) -> Self {
         Self::with_cut_marker(file, limit, secrets, false)
     }
@@ -124,8 +123,8 @@ impl HostLog {
         }
     }
 
-    /// Copy `output` line by line on a thread of its own until it ends, telling `each`
-    /// every line as the host wrote it (unmasked, for the holder's own reading).
+    /// Copy `output` on its own thread. Give `each` the unmasked bytes of each line,
+    /// or just its prefix if it exceeds the line limit, before writing the log.
     pub fn follow(
         &self,
         output: impl Read + Send + 'static,
