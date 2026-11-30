@@ -367,6 +367,7 @@ impl<T: Transport + ?Sized> Writer<T> {
         next.partial = None;
         next.unconfirmed.retain(|entry| entry.end <= at);
         next.cloud = next.cloud.min(at);
+        next.forget_uncovered_fill();
         if next
             .retention
             .as_ref()
@@ -406,10 +407,22 @@ impl<T: Transport + ?Sized> Writer<T> {
 
     /// Wait for Engram's cloud to hold everything admitted, once, at the end of a first
     /// fill: the stream then paces with the steady window.
-    pub(crate) async fn cover(&self, cursor: &mut Cursor) -> Outcome {
+    pub(crate) async fn cover(&self, cursor: &mut Cursor, for_move: bool) -> Outcome {
         match self.door.cover(&cursor.container).await {
             Ok(offsets) => {
+                if for_move && !offsets.cloud_backup {
+                    return Outcome::Retry(DoorError::new(
+                        "unavailable",
+                        "Engram is not backing up this stream to the cloud",
+                    ));
+                }
                 let outcome = self.observed(cursor, offsets).await;
+                if outcome == Outcome::Done && for_move && offsets.cloud_offset < cursor.end {
+                    return Outcome::Retry(DoorError::new(
+                        "unavailable",
+                        "Engram did not cover the requested stream end in the cloud",
+                    ));
+                }
                 if outcome == Outcome::Done && !cursor.covered {
                     let mut next = cursor.clone();
                     next.covered = true;

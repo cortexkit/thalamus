@@ -23,6 +23,17 @@ impl Heads for FixedHeads {
     }
 }
 
+impl restore::RestoreHeads for FixedHeads {
+    fn head(&self, session_ref: &str) -> Option<Head> {
+        self.0
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|head| head.session_ref == session_ref)
+            .cloned()
+    }
+}
+
 /// A host whose OpenCode 2 session info is fixed.
 struct FixedHosts(Mutex<Vec<u8>>, bool);
 
@@ -82,6 +93,16 @@ impl Rig {
     }
 
     fn driver_with(&self, door: Arc<dyn Transport>, pacing: Pacing, restored: bool) -> Driver {
+        self.driver_with_naming(door, pacing, restored, ContainerNaming::Legacy)
+    }
+
+    fn driver_with_naming(
+        &self,
+        door: Arc<dyn Transport>,
+        pacing: Pacing,
+        restored: bool,
+        naming: ContainerNaming,
+    ) -> Driver {
         let stops = self.stops.clone();
         Driver::new(Parts {
             store: self.store.clone(),
@@ -90,6 +111,7 @@ impl Rig {
             hosts: self.hosts.clone(),
             pacing,
             restored,
+            naming,
             stops: Arc::new(move |reason| stops.lock().unwrap().push(reason)),
         })
         .unwrap()
@@ -139,6 +161,250 @@ fn append(path: &std::path::Path, lines: &[&str]) {
         .unwrap();
     for line in lines {
         writeln!(file, "{line}").unwrap();
+    }
+}
+
+const MOVE_HEAD: &str = "0123456789abcdef0123456789abcdef";
+const LEGACY_HEAD: &str = "6456bbd9cd6b0fc67e282e96cc1389da";
+
+#[test]
+fn the_move_container_is_the_unmodified_session_reference() {
+    assert_eq!(ContainerNaming::SessionRef.container(MOVE_HEAD), MOVE_HEAD);
+    assert_eq!(ContainerNaming::Legacy.container(MOVE_HEAD), LEGACY_HEAD);
+}
+
+#[tokio::test]
+async fn agent_move_streams_off_preserves_the_legacy_container_and_bytes() {
+    let rig = rig(StandInDoor::uploading());
+    let path = rig.file_head(MOVE_HEAD, "head.jsonl", 1);
+    let mode =
+        ContainerNaming::from_enabled(crate::settings::Settings::default().agent_move_streams);
+    append(&path, &[r#"{"first":1}"#]);
+    let mut driver = rig.driver(pacing(), false);
+    driver.settle().await;
+    let (_, mut expected) = rig.door.stream(LEGACY_HEAD);
+    assert!(!expected.is_empty());
+    drop(driver);
+
+    append(&path, &[r#"{"next":2}"#]);
+    expected.extend(frame::encode(Kind::FileAppend, b"{\"next\":2}\n"));
+    let mut driver = rig.driver_with_naming(rig.door.clone(), pacing(), false, mode);
+    driver.settle().await;
+    assert_eq!(rig.door.stream(LEGACY_HEAD), (0, expected));
+    assert!(rig.door.records(MOVE_HEAD).is_empty());
+    let head = rig.heads.0.lock().unwrap()[0].clone();
+    let covers = rig.door.calls("session.cover");
+    let mut refusal = driver.request_cover(head);
+    assert_eq!(
+        refusal.try_recv().unwrap().unwrap_err().code,
+        producer::STREAM_NOT_READY
+    );
+    assert_eq!(rig.door.calls("session.cover"), covers);
+}
+
+#[tokio::test]
+async fn the_session_ref_first_fill_resumes_from_its_own_cursor() {
+    use std::io::Write;
+
+    let rig = rig(StandInDoor::new());
+    let path = rig.file_head(MOVE_HEAD, "head.jsonl", 1);
+    append(&path, &[r#"{"first":true}"#]);
+    let mut legacy = rig.driver(pacing(), false);
+    legacy.settle().await;
+    let legacy_bytes = rig.door.stream(LEGACY_HEAD);
+    let legacy_cursor = rig.stored(MOVE_HEAD);
+    drop(legacy);
+
+    let payload = "x".repeat(MIB as usize - 32);
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap();
+    for line in 0..36 {
+        writeln!(file, "{{\"line\":{line},\"message\":\"{payload}\"}}").unwrap();
+    }
+    drop(file);
+
+    // Keep the normal pass, steady window and admit cap, but reach the first-fill
+    // window without writing a gigabyte to the stand-in door.
+    let paced = Pacing {
+        first_fill_window: 12 * MIB,
+        first_fill_total: 24 * MIB,
+        ..pacing()
+    };
+    let open = || {
+        rig.driver_with_naming(
+            rig.door.clone(),
+            paced.clone(),
+            false,
+            ContainerNaming::SessionRef,
+        )
+    };
+    let started = std::time::Instant::now();
+    let mut named = open();
+    assert!(named.round().await);
+    let before = named.cursors().load(MOVE_HEAD).unwrap().unwrap();
+    let before_admits = rig.door.records(MOVE_HEAD);
+    assert!(before.end > 0 && before.end < paced.first_fill_window);
+    assert_eq!(before.first_fill_end, None);
+    drop(named);
+
+    let mut named = open();
+    assert!(named.round().await);
+    let resumed = rig.door.records(MOVE_HEAD);
+    assert_eq!(&resumed[..before_admits.len()], before_admits);
+    assert_eq!(resumed[before_admits.len()].0, before.end);
+    let first_cover_at = resumed.last().unwrap().1;
+    assert!(first_cover_at >= paced.first_fill_window);
+    assert!(
+        first_cover_at <= paced.first_fill_window + paced.pass_budget + frame::HEADER_LEN as u64
+    );
+
+    named.round().await;
+    let after_window = named.cursors().load(MOVE_HEAD).unwrap().unwrap();
+    assert!(
+        after_window.covered,
+        "the first pacing window was not covered"
+    );
+    assert_eq!(after_window.first_fill_end, None);
+    let head = rig.heads.0.lock().unwrap()[0].clone();
+    let covers = rig.door.calls("session.cover");
+    let mut refusal = named.request_cover(head.clone());
+    assert_eq!(
+        refusal.try_recv().unwrap().unwrap_err().code,
+        producer::STREAM_NOT_READY
+    );
+    assert_eq!(rig.door.calls("session.cover"), covers);
+
+    let mut rounds = 3;
+    while named.cursor(MOVE_HEAD).unwrap().first_fill_end.is_none() {
+        assert!(rounds < 16, "the session-ref fill did not finish");
+        rig.door.upload(MOVE_HEAD, None);
+        named.round().await;
+        rounds += 1;
+    }
+    let complete = named.cursors().load(MOVE_HEAD).unwrap().unwrap();
+    assert_eq!(complete.first_fill_end, Some(complete.end));
+    assert_eq!(complete.cloud, complete.end);
+    let admits = rig.door.records(MOVE_HEAD);
+    let max_admit = admits.iter().map(|(start, end)| end - start).max().unwrap();
+    assert!(max_admit <= door::PAYLOAD_CAP as u64);
+    eprintln!("session-ref fill: {} framed bytes, {rounds} rounds, {} admits, largest {max_admit} bytes, first cover at {first_cover_at} bytes (window {} bytes), {:?} through a stand-in door", complete.end, admits.len(), paced.first_fill_window, started.elapsed());
+
+    let (floor, bytes) = rig.door.stream(MOVE_HEAD);
+    let mut decoder = Decoder::new(floor);
+    let mut replay = Replay::default();
+    for frame in decoder.feed(&bytes).unwrap() {
+        replay.apply(frame).unwrap();
+    }
+    decoder.finish().unwrap();
+    assert_eq!(replay.file, std::fs::read(path).unwrap());
+    let proof = named.request_cover(head);
+    named.settle().await;
+    let sealed = proof.await.unwrap().unwrap();
+    assert_eq!(
+        (sealed.end, sealed.digest),
+        (complete.end, hash::digest_hex(&bytes))
+    );
+    assert_eq!(rig.door.stream(LEGACY_HEAD), legacy_bytes);
+    assert_eq!(rig.stored(MOVE_HEAD), legacy_cursor);
+}
+
+#[tokio::test]
+async fn restore_prefers_the_new_backup_only_after_the_first_fill() {
+    let rig = rig(StandInDoor::uploading());
+    let path = rig.file_head(MOVE_HEAD, "head.jsonl", 1);
+    append(&path, &[r#"{"legacy":1}"#]);
+    let mut legacy = rig.driver(pacing(), false);
+    legacy.settle().await;
+    drop(legacy);
+    std::fs::remove_file(&path).unwrap();
+    let mut named = rig.driver_with_naming(
+        rig.door.clone(),
+        pacing(),
+        false,
+        ContainerNaming::SessionRef,
+    );
+    named.round().await;
+    assert!(rig.door.records(MOVE_HEAD).is_empty());
+    assert_eq!(
+        named
+            .cursors()
+            .load(MOVE_HEAD)
+            .unwrap()
+            .unwrap()
+            .first_fill_end,
+        None
+    );
+
+    let restorer = Restorer {
+        door: Door::new(rig.door.clone() as Arc<dyn Transport>),
+        cursors: Arc::new(cursor::Cursors::open(rig.store.clone()).unwrap()),
+        move_cursors: None,
+        heads: rig.heads.clone(),
+        opencode2: None,
+    }
+    .with_move_cursors(rig.store.clone())
+    .unwrap();
+    let request = || RestoreRequest {
+        dry_run: false,
+        sessions: Some(vec![MOVE_HEAD.into()]),
+    };
+    let result = restorer.run(request()).await.unwrap();
+    assert_eq!(result["sessions"][0]["action"], "rebuilt");
+    assert_eq!(std::fs::read(&path).unwrap(), b"{\"legacy\":1}\n");
+
+    append(&path, &[r#"{"named":2}"#]);
+    named.settle().await;
+    let expected = std::fs::read(&path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    let result = restorer.run(request()).await.unwrap();
+    assert_eq!(result["sessions"][0]["action"], "rebuilt");
+    assert_eq!(std::fs::read(path).unwrap(), expected);
+}
+
+#[tokio::test]
+async fn prepare_refuses_to_seal_a_missing_file_for_pi_and_claude_code() {
+    for harness in [crate::pi_head::HARNESS, crate::claude_code::HARNESS] {
+        let rig = rig(StandInDoor::uploading());
+        let path = rig.file_head(MOVE_HEAD, "head.jsonl", 1);
+        rig.heads.0.lock().unwrap()[0].harness = harness.into();
+        let head = rig.heads.0.lock().unwrap()[0].clone();
+        append(&path, &[r#"{"already_streamed":1}"#]);
+        let mut named = rig.driver_with_naming(
+            rig.door.clone(),
+            pacing(),
+            false,
+            ContainerNaming::SessionRef,
+        );
+        named.settle().await;
+        let original = rig.door.stream(MOVE_HEAD);
+        assert!(!original.1.is_empty(), "{harness} was never streamed");
+        assert!(named.cursor(MOVE_HEAD).unwrap().first_fill_end.is_some());
+
+        append(&path, &[r#"{"unstreamed_tail":2}"#]);
+        let history = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let covers = rig.door.calls("session.cover");
+        let proof = named.request_cover(head.clone());
+        named.settle().await;
+        let refusal = proof
+            .await
+            .unwrap()
+            .expect_err("prepare sealed a stale stream");
+        assert_eq!(refusal.code, "stream_source_missing", "{harness}");
+        assert_eq!(rig.door.calls("session.cover"), covers, "{harness}");
+        assert_eq!(rig.door.stream(MOVE_HEAD), original, "{harness}");
+        assert!(named.stopped(MOVE_HEAD).is_none(), "{harness}");
+
+        // The refusal doesn't stop the backup producer or prevent a later move.
+        std::fs::write(path, history).unwrap();
+        let proof = named.request_cover(head);
+        named.settle().await;
+        assert!(
+            proof.await.unwrap().unwrap().end > original.1.len() as u64,
+            "{harness}"
+        );
     }
 }
 
@@ -1012,6 +1278,7 @@ async fn restore_rebuilds_a_missing_file_and_leaves_present_data_alone() {
     let restorer = Restorer {
         door: Door::new(rig.door.clone() as Arc<dyn door::Transport>),
         cursors: Arc::new(cursor::Cursors::open(rig.store.clone()).unwrap()),
+        move_cursors: None,
         heads: Arc::new(Known(rig.heads.0.lock().unwrap().clone())),
         opencode2: None,
     };

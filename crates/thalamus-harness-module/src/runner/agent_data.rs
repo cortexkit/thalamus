@@ -381,7 +381,22 @@ impl Runner {
                     .get()
                     .ok_or_else(|| data::unavailable("the agent-stream producer is not running"))?;
                 let covered = cover.session(head).await.map_err(|error| {
-                    data::unavailable(format!("{}: {}", error.code, error.message))
+                    if matches!(
+                        error.code.as_str(),
+                        producer::STREAM_NOT_READY | producer::STREAM_SOURCE_MISSING
+                    ) {
+                        ErrorBody::with_typed_detail(
+                            Detail::Busy(BusyDetail::new(vec![BusyRef::new(
+                                &reference.ref_kind,
+                                &reference.r#ref,
+                                &error.message,
+                            )
+                            .with_reason_code(error.code)])),
+                            error.message,
+                        )
+                    } else {
+                        data::unavailable(format!("{}: {}", error.code, error.message))
+                    }
                 })?;
                 Ok(PreparedItem::new(
                     &reference.ref_kind,

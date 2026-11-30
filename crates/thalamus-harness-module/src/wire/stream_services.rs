@@ -1,11 +1,13 @@
 use super::Serving;
-use crate::agent_streams::{self, door::Transport, Producer, Restorer};
+use crate::agent_streams::ContainerNaming;
+use crate::agent_streams::{door::Transport, producer, Producer, Restorer};
 use crate::{opencode2::Opencode2Host, runner::Runner, session_events::Publisher, Error};
 use cortexkit_store::SqliteStore;
 use std::sync::Arc;
 
 /// Assemble the services once the store, runner and hosts are ready. Constructing the
 /// door and starting the producer do not wait for Engram to answer.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn ready(
     runner: &Arc<Runner>,
     events: Option<Arc<Publisher>>,
@@ -14,15 +16,22 @@ pub(super) fn ready(
     opencode2: Option<Arc<Opencode2Host>>,
     claude_code_version: Option<String>,
     restored: bool,
+    naming: ContainerNaming,
 ) -> Result<(Serving, Producer), Error> {
     let restorer = Restorer::new(store.clone(), door.clone(), runner, opencode2.clone())?;
-    let producer = agent_streams::start(
+    let restorer = if naming == ContainerNaming::SessionRef {
+        restorer.with_move_cursors(store.clone())?
+    } else {
+        restorer
+    };
+    let producer = producer::start_with_naming(
         store,
         door,
         runner,
         opencode2.clone(),
         claude_code_version,
         restored,
+        naming,
     )?;
     runner.set_move_cover(producer.cover.clone());
     Ok((
@@ -162,6 +171,7 @@ mod tests {
             None,
             None,
             false,
+            ContainerNaming::Legacy,
         )
         .unwrap();
         let health = Arc::new(Health::default());

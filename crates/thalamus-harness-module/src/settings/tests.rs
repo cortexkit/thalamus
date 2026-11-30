@@ -31,15 +31,33 @@ fn generated_schema_matches_the_committed_schema_and_subc_accepts_it() {
     check_annotations(&generated, &vocabulary);
     let managed = subc_config::Schema::new(generated).unwrap();
     let defaults = managed.defaults();
+    assert_eq!(defaults["agent_move_streams"], false);
     assert_eq!(defaults["opencode2"]["worker_server"], false);
     assert_eq!(from_effective(&defaults).unwrap(), Settings::default());
     assert_eq!(
         subc_config::raw_digest(file).as_str(),
-        "sha256:c64ee24dd4eefee97ff373a7ff76e6beec89658a692705bc6494e8d02ce016ec"
+        "sha256:2904fca8989bf034e74d2f05960747c2f561a34ccad1ff688adc7a512c21c8aa"
     );
     assert_eq!(
         managed.digest().unwrap().as_str(),
-        "sha256:da4f3cb38fbb80824c2c627d7db77bc3f4907542be5a873f1d4759e39422c595"
+        "sha256:e4aff944b21849569e781b0b4452f19bd8d31a24b392907ae6f150ff651279c2"
+    );
+}
+
+#[test]
+fn agent_move_streams_require_an_explicit_true_value_in_the_approved_view() {
+    let default = Settings::default();
+    let approved = serde_json::to_value(&default).unwrap();
+    assert!(!from_effective(&approved).unwrap().agent_move_streams);
+    let mut approved = approved;
+    approved["agent_move_streams"] = json!(false);
+    assert!(!from_effective(&approved).unwrap().agent_move_streams);
+    approved["agent_move_streams"] = json!(true);
+    assert!(from_effective(&approved).unwrap().agent_move_streams);
+    assert!(
+        parse(r#"{"agent_move_streams":true}"#)
+            .unwrap()
+            .agent_move_streams
     );
 }
 

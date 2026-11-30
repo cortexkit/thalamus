@@ -32,6 +32,8 @@ pub(crate) enum SourceError {
     /// Reading failed in a way a later pass may not (the database was mid-write, the
     /// server was away): try again later.
     Busy(String),
+    /// A pending move cannot verify the history because its harness file is missing.
+    MoveFileMissing,
     /// The data is in a shape this producer can't stream faithfully: stop the stream by
     /// this name.
     Unsupported { code: &'static str, message: String },

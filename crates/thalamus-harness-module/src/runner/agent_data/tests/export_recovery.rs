@@ -76,7 +76,8 @@ async fn crash_and_resume(crash: Crash, abort: bool) {
         halt: Mutex::new(None),
         reached: Default::default(),
     });
-    let producer = stream_with(&f, transport.clone());
+    let producer = start_stream(&f, transport.clone());
+    wait_for_first_fill(&f, &producer, &reference).await;
     let prepared: PrepareReply =
         serde_json::from_value(cut(&f.runner, "prepare", &reference).await.unwrap()).unwrap();
     let expected = f.runner.move_snapshot_for_test(&reference.r#ref);
@@ -104,7 +105,7 @@ async fn crash_and_resume(crash: Crash, abort: bool) {
         .store
         .with_read(|conn| {
             conn.query_row(
-                "SELECT stream_end FROM harness_runner_agent_stream WHERE session_ref=?1",
+                "SELECT stream_end FROM harness_runner_move_stream WHERE session_ref=?1",
                 [&reference.r#ref],
                 |row| row.get::<_, i64>(0),
             )
@@ -118,7 +119,7 @@ async fn crash_and_resume(crash: Crash, abort: bool) {
         .unwrap());
     f.restart();
     assert_send_refused(&f, &binding).await;
-    let _resumed = stream(&f, &door);
+    let _resumed = start_stream(&f, door.clone());
     if abort {
         assert_eq!(
             cut(&f.runner, "abort", &reference).await.unwrap(),

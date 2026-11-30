@@ -166,7 +166,7 @@ async fn a_rolled_back_freeze_reopens_admission() {
 #[tokio::test]
 async fn an_open_idle_watch_does_not_block_prepare() {
     let (f, binding, reference) = idle().await;
-    let _producer = stream(&f, &Arc::new(StandInDoor::new()));
+    let _producer = stream(&f, &Arc::new(StandInDoor::new()), &reference).await;
     let mut watch = f
         .runner
         .subscribe(&binding, &json!({"from":"start"}))
@@ -235,11 +235,13 @@ async fn idle_export() -> (Fixture, Binding, Ref) {
     (f, binding, reference)
 }
 
-fn stream(f: &Fixture, door: &Arc<StandInDoor>) -> agent_streams::Producer {
-    stream_with(f, door.clone())
+async fn stream(f: &Fixture, door: &Arc<StandInDoor>, reference: &Ref) -> agent_streams::Producer {
+    let producer = start_stream(f, door.clone());
+    wait_for_first_fill(f, &producer, reference).await;
+    producer
 }
 
-fn stream_with(
+fn start_stream(
     f: &Fixture,
     door: Arc<dyn agent_streams::door::Transport>,
 ) -> agent_streams::Producer {
@@ -250,11 +252,30 @@ fn stream_with(
         hosts: Arc::new(FileHosts("fixture".into())),
         pacing: Pacing::default(),
         restored: false,
+        naming: agent_streams::ContainerNaming::SessionRef,
         stops: Arc::new(|_| {}),
     })
     .unwrap();
     f.runner.set_move_cover(producer.cover.clone());
     producer
+}
+
+async fn wait_for_first_fill(f: &Fixture, producer: &agent_streams::Producer, reference: &Ref) {
+    let record = f.runner.session(&reference.r#ref).unwrap().unwrap();
+    let head = producer::head_of(&reference.r#ref, &record).unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            match producer.cover.session(head.clone()).await {
+                Ok(_) => break,
+                Err(error) if error.code == producer::STREAM_NOT_READY => {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+                Err(error) => panic!("the fixture's first fill stopped: {error}"),
+            }
+        }
+    })
+    .await
+    .expect("the fixture's first fill did not finish");
 }
 
 async fn cut(runner: &Runner, op: &str, reference: &Ref) -> Result<Value, ErrorBody> {
@@ -279,7 +300,7 @@ async fn assert_send_refused(f: &Fixture, binding: &Binding) {
 async fn freeze_backstops_runner_ledger_compaction_shim_and_tag_writers() {
     let (f, binding, reference) = idle().await;
     let door = Arc::new(StandInDoor::new());
-    let _producer = stream(&f, &door);
+    let _producer = stream(&f, &door, &reference).await;
     cut(&f.runner, "prepare", &reference).await.unwrap();
     let record = f.runner.session(&reference.r#ref).unwrap().unwrap();
     let runner_writer = f.runner.store.write(&reference.r#ref, |_| Ok(()));
@@ -321,7 +342,10 @@ async fn freeze_backstops_runner_ledger_compaction_shim_and_tag_writers() {
         "session_moving"
     );
     std::fs::remove_file(f._dir.path().join("stream-test.jsonl")).unwrap();
-    let restorer = agent_streams::Restorer::new(f.store.clone(), door, &f.runner, None).unwrap();
+    let restorer = agent_streams::Restorer::new(f.store.clone(), door, &f.runner, None)
+        .unwrap()
+        .with_move_cursors(f.store.clone())
+        .unwrap();
     let refused = restorer
         .run(agent_streams::RestoreRequest {
             dry_run: false,
@@ -392,7 +416,7 @@ async fn busy_and_prepare_distinguish_a_user_command_from_its_policy() {
 async fn export_replays_a_durable_reply_without_touching_engram() {
     let (mut f, _, reference) = idle_export().await;
     let door = Arc::new(StandInDoor::new());
-    let producer = stream(&f, &door);
+    let producer = stream(&f, &door, &reference).await;
     let prepared: PrepareReply =
         serde_json::from_value(cut(&f.runner, "prepare", &reference).await.unwrap()).unwrap();
     let expected = f.runner.move_snapshot_for_test(&reference.r#ref);
@@ -425,7 +449,7 @@ async fn export_replays_a_durable_reply_without_touching_engram() {
 async fn export_refuses_a_cut_without_its_own_freeze() {
     let (f, _, reference) = idle().await;
     let door = Arc::new(StandInDoor::new());
-    let _producer = stream(&f, &door);
+    let _producer = stream(&f, &door, &reference).await;
     let error = cut(&f.runner, "export", &reference).await.unwrap_err();
     assert_eq!(error.code, RefusalCode::CutUnknown);
     cut(&f.runner, "prepare", &reference).await.unwrap();
@@ -448,7 +472,7 @@ async fn export_refuses_a_cut_without_its_own_freeze() {
 async fn finishing_a_cut_while_export_is_writing_asks_entorhinal_to_retry() {
     let (mut f, binding, reference) = idle().await;
     let door = Arc::new(StandInDoor::new());
-    let producer = stream(&f, &door);
+    let producer = stream(&f, &door, &reference).await;
     cut(&f.runner, "prepare", &reference).await.unwrap();
     // The producer can start an export after abort checks the journal but before abort lifts the freeze.
     let journal = Journal(f.store.clone());
@@ -510,7 +534,7 @@ async fn export_preserves_snapshot_refusal_reasons() {
             Ok(())
         }).unwrap();
         let door = Arc::new(StandInDoor::new());
-        let _producer = stream(&f, &door);
+        let _producer = stream(&f, &door, &reference).await;
         cut(&f.runner, "prepare", &reference).await.unwrap();
         let admits = door.calls("session.admit");
         let error = cut(&f.runner, "export", &reference).await.unwrap_err();
@@ -551,7 +575,7 @@ fn assert_export_frame(door: &StandInDoor, reference: &Ref, start: u64, expected
 async fn prepared_freeze_survives_restart_replays_and_abort_reopens() {
     let (mut f, binding, reference) = idle().await;
     let door = Arc::new(StandInDoor::new());
-    let producer = stream(&f, &door);
+    let producer = stream(&f, &door, &reference).await;
     let first = cut(&f.runner, "prepare", &reference).await.unwrap();
     let reply: PrepareReply = serde_json::from_value(first.clone()).unwrap();
     let item = &reply.items[0];
@@ -653,8 +677,8 @@ async fn prepare_refuses_active_run_and_queued_send_without_freezing() {
 async fn refused_cover_reopens_but_a_lost_reply_keeps_the_pending_freeze() {
     let (mut f, binding, reference) = idle().await;
     let door = Arc::new(StandInDoor::new());
+    let producer = stream(&f, &door, &reference).await;
     door.refuse_next("session.cover", "unavailable", json!({}));
-    let producer = stream(&f, &door);
     let refusal = cut(&f.runner, "prepare", &reference).await.unwrap_err();
     assert_eq!(refusal.code.as_str(), "unavailable");
     assert!(!f.runner.store.cuts.gate.has_freezes());
@@ -684,7 +708,7 @@ async fn refused_cover_reopens_but_a_lost_reply_keeps_the_pending_freeze() {
         json!({"step":"none"})
     );
     door.release("session.cover");
-    let _producer = stream(&f, &door);
+    let _producer = stream(&f, &door, &reference).await;
     assert_eq!(
         cut(&f.runner, "prepare", &reference).await.unwrap()["items"][0]["frozen"],
         true

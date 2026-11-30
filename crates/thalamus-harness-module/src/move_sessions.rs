@@ -297,6 +297,16 @@ pub(crate) const TABLES: &[(&str, Treatment, SnapshotTreatment)] =
         // moved session goes on writing the same container's stream, which the row names.
         ("harness_runner_agent_stream", SessionRef, Local),
         ("harness_runner_agent_stream_id", SessionRef, Local),
+        (
+            "harness_runner_move_stream",
+            NotMoved("Engram cannot rename the source session-ref container"),
+            Local,
+        ),
+        (
+            "harness_runner_move_stream_id",
+            NotMoved("the record index belongs to the source session-ref container"),
+            Local,
+        ),
         ("runner_compaction_session", SessionRef, Keep),
         ("runner_compaction_progress", SessionRef, Keep),
         ("runner_history_floor", SessionRef, Keep),

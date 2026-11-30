@@ -173,6 +173,20 @@ fn restore_install_accepts_the_squash_point_but_refuses_an_older_backup() {
     let accepted = install();
     assert!(accepted.status.success(), "{accepted:?}");
     let conn = rusqlite::Connection::open(target.join("store.db")).unwrap();
+    for table in [
+        "harness_runner_move_stream",
+        "harness_runner_move_stream_id",
+    ] {
+        assert!(
+            conn.query_row(
+                "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?1",
+                [table],
+                |_| Ok(())
+            )
+            .is_ok(),
+            "missing {table} after restore-install"
+        );
+    }
     let recorded: Vec<(String, u32)> = conn.prepare("SELECT namespace, version FROM cortexkit_schema_version WHERE namespace LIKE 'thalamus%' ORDER BY namespace")
         .unwrap().query_map([], |row| Ok((row.get(0)?, row.get(1)?))).unwrap()
         .collect::<Result<_, _>>().unwrap();

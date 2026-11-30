@@ -173,6 +173,8 @@ const CONTENT_TABLES: &[&str] = &[
     "harness_runner_payer_awaiting",
     "harness_runner_agent_stream",
     "harness_runner_agent_stream_id",
+    "harness_runner_move_stream",
+    "harness_runner_move_stream_id",
 ];
 
 impl Store {

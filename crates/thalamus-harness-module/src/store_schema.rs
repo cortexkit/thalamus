@@ -16,14 +16,16 @@ const ROUTING_ADMISSION_MIGRATIONS: &[Migration] = &[Migration {
     statements: include_str!("routing/admissions.sql"),
 }];
 /// Agent moves: the participant's cut, reply and freeze state, and a receiver's staged
-/// import with the display facts and media it carries. Both first ship in the same build,
-/// so they share one chain.
+/// import with the display facts and media it carries, and the session-ref stream cursors.
+/// They first ship in the same build, so they share one chain.
 const AGENT_DATA_MIGRATIONS: &[Migration] = &[Migration {
     version: 1,
     statements: concat!(
         include_str!("agent_data/schema.sql"),
         "\n",
-        include_str!("runner_snapshot/pending.sql")
+        include_str!("runner_snapshot/pending.sql"),
+        "\n",
+        include_str!("agent_streams/session_ref.sql")
     ),
 }];
 

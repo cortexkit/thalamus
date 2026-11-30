@@ -123,6 +123,8 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
                     name.as_str(),
                     "harness_runner_imported_display"
                         | "harness_runner_imported_media"
+                        | "harness_runner_move_stream"
+                        | "harness_runner_move_stream_id"
                         | "harness_runner_pending_import"
                 )
         });
@@ -137,6 +139,8 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
             "runner_move_freeze_cut",
             "harness_runner_imported_display",
             "harness_runner_imported_media",
+            "harness_runner_move_stream",
+            "harness_runner_move_stream_id",
             "harness_runner_pending_import",
             "harness_runner_routing_admissions",
             "runner_move_cut",

@@ -11,7 +11,7 @@ use super::frame::Kind;
 use super::runner_state::RunnerFrame;
 use super::sources::{Out, Produced, Source, SourceError};
 use super::writer::{Outcome, PendingFrame, Writer};
-use super::{Change, Pacing};
+use super::{Change, ContainerNaming, Pacing};
 use crate::agent_data::export::Journal;
 use cortexkit_store::SqliteStore;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -216,9 +216,18 @@ fn producer_gone() -> DoorError {
 }
 
 pub(crate) fn move_container(session_ref: &str) -> String {
-    // Moves report the runner sessionRef. The door still uses the backup container
-    // until existing streams are re-keyed to use sessionRef directly.
-    super::container_ref(session_ref)
+    // Engram and agent-data/v1 both use the same 32 lowercase hex session reference.
+    session_ref.to_owned()
+}
+
+pub(crate) const STREAM_NOT_READY: &str = "stream_not_ready";
+pub(crate) const STREAM_SOURCE_MISSING: &str = "stream_source_missing";
+
+fn stream_not_ready() -> DoorError {
+    DoorError::new(
+        STREAM_NOT_READY,
+        "the session-ref stream has not completed its first fill",
+    )
 }
 
 async fn append_runner_state(
@@ -286,13 +295,13 @@ pub(crate) struct Parts {
     pub heads: Arc<dyn Heads>,
     pub hosts: Arc<dyn Hosts>,
     pub pacing: Pacing,
+    pub naming: ContainerNaming,
     /// The store was restored under this run: check every cursor against Engram first.
     pub restored: bool,
     pub stops: StopSink,
 }
 
-/// Start the producer for the module's start.
-#[allow(clippy::too_many_arguments)]
+/// Start the producer with legacy backup naming.
 pub fn start(
     store: Arc<SqliteStore>,
     door: Arc<dyn Transport>,
@@ -300,6 +309,26 @@ pub fn start(
     opencode2: Option<Arc<crate::opencode2::Opencode2Host>>,
     claude_code_version: Option<String>,
     restored: bool,
+) -> Result<Producer, crate::Error> {
+    start_with_naming(
+        store,
+        door,
+        runner,
+        opencode2,
+        claude_code_version,
+        restored,
+        ContainerNaming::Legacy,
+    )
+}
+
+pub(crate) fn start_with_naming(
+    store: Arc<SqliteStore>,
+    door: Arc<dyn Transport>,
+    runner: &Arc<crate::runner::Runner>,
+    opencode2: Option<Arc<crate::opencode2::Opencode2Host>>,
+    claude_code_version: Option<String>,
+    restored: bool,
+    naming: ContainerNaming,
 ) -> Result<Producer, crate::Error> {
     spawn(Parts {
         heads: Arc::new(RunnerHeads::new(store.clone(), runner)),
@@ -311,6 +340,7 @@ pub fn start(
         door,
         pacing: Pacing::default(),
         restored,
+        naming,
         stops: Arc::new(|_| {}),
     })
 }
@@ -336,7 +366,7 @@ pub(crate) fn spawn(mut parts: Parts) -> Result<Producer, crate::Error> {
 }
 
 fn task(parts: Parts) -> Result<Task, crate::Error> {
-    let cursors = Arc::new(Cursors::open(parts.store.clone())?);
+    let cursors = Arc::new(Cursors::for_naming(parts.store.clone(), parts.naming)?);
     let export_journal = Journal(parts.store);
     let suspended_exports = export_journal.suspended()?;
     let (inbox, wake) = super::subscribe();
@@ -349,6 +379,7 @@ fn task(parts: Parts) -> Result<Task, crate::Error> {
         heads: parts.heads,
         hosts: parts.hosts,
         pacing: parts.pacing,
+        naming: parts.naming,
         stops: parts.stops,
         streams: BTreeMap::new(),
         filling: None,
@@ -418,6 +449,15 @@ impl Driver {
     pub(crate) fn cursors(&self) -> &Cursors {
         &self.task.cursors
     }
+
+    pub(crate) fn request_cover(
+        &mut self,
+        head: Head,
+    ) -> tokio::sync::oneshot::Receiver<Result<super::door::Digest, DoorError>> {
+        let (reply, result) = tokio::sync::oneshot::channel();
+        self.task.request_cover(head, reply);
+        result
+    }
 }
 
 struct Task {
@@ -426,6 +466,7 @@ struct Task {
     heads: Arc<dyn Heads>,
     hosts: Arc<dyn Hosts>,
     pacing: Pacing,
+    naming: ContainerNaming,
     stops: StopSink,
     streams: BTreeMap<String, Stream>,
     /// The stream whose first fill is admitting now: one at a time.
@@ -600,7 +641,11 @@ impl Task {
         });
     }
 
+    /// Select the same completed session-ref stream and cursor store that prepare covered.
     fn move_stream_cursor(&mut self, head: &Head) -> Result<Option<MoveStream<'_>>, crate::Error> {
+        if self.naming != ContainerNaming::SessionRef {
+            return Ok(None);
+        }
         let key = head.session_ref.clone();
         let stream = self
             .streams
@@ -612,7 +657,7 @@ impl Task {
         if stream
             .cursor
             .as_ref()
-            .is_none_or(|cursor| cursor.container != move_container(&head.session_ref))
+            .is_none_or(|cursor| cursor.first_fill_end.is_none() || cursor.container != key)
         {
             return Ok(None);
         }
@@ -625,6 +670,10 @@ impl Task {
 
     fn request_cover(&mut self, head: Head, waiter: Waiter) {
         if waiter.is_closed() {
+            return;
+        }
+        if self.naming != ContainerNaming::SessionRef {
+            let _ = waiter.send(Err(stream_not_ready()));
             return;
         }
         let key = head.session_ref.clone();
@@ -645,6 +694,15 @@ impl Task {
             self.streams.insert(key.clone(), stream);
         }
         let stream = self.streams.get_mut(&key).expect("stream installed");
+        if self.recheck.contains(&key)
+            || stream
+                .cursor
+                .as_ref()
+                .is_none_or(|cursor| cursor.first_fill_end.is_none())
+        {
+            let _ = waiter.send(Err(stream_not_ready()));
+            return;
+        }
         if let Some((code, message)) = &stream.stopped {
             let _ = waiter.send(Err(DoorError::new(code, message.clone())));
             return;
@@ -659,7 +717,14 @@ impl Task {
         let Some(cursor) = &stream.cursor else {
             return true;
         };
-        stream.dirty || cursor.partial.is_some() || cursor.retention.is_some()
+        stream.dirty
+            || cursor.partial.is_some()
+            || cursor.retention.is_some()
+            || self.first_fill_pending(cursor)
+    }
+
+    fn first_fill_pending(&self, cursor: &Cursor) -> bool {
+        self.naming == ContainerNaming::SessionRef && cursor.first_fill_end.is_none()
     }
 
     fn next_fill(&mut self, now: Instant) -> Option<String> {
@@ -707,7 +772,7 @@ impl Task {
                     || stream
                         .cursor
                         .as_ref()
-                        .is_some_and(|c| c.retention.is_some()))
+                        .is_some_and(|c| c.retention.is_some() || self.first_fill_pending(c)))
             {
                 wait = wait.min(self.pacing.poll);
             }
@@ -995,7 +1060,7 @@ impl Task {
             };
             let cursor = Cursor {
                 session_ref: head.session_ref.clone(),
-                container: super::container_ref(&head.session_ref),
+                container: self.naming.container(&head.session_ref),
                 harness: head.harness.clone(),
                 native_session: head.native.clone(),
                 host_version,
@@ -1009,6 +1074,7 @@ impl Task {
                 }],
                 cloud: 0,
                 covered: false,
+                first_fill_end: None,
                 partial: None,
                 retention: None,
             };
@@ -1051,7 +1117,7 @@ impl Task {
             room = self.room(key);
             if room == 0 {
                 if self.move_covers.contains_key(key) && cursor.cloud < cursor.end {
-                    self.start_cover(key, false);
+                    self.start_cover(key, false, false);
                 }
                 return false;
             }
@@ -1061,6 +1127,17 @@ impl Task {
             Err(SourceError::Busy(why)) => {
                 tracing::debug!(target: "agent_streams", session = %key, why, "harness data busy");
                 return self.settle(key, Outcome::Retry(DoorError::new("unavailable", why)));
+            }
+            Err(SourceError::MoveFileMissing) => {
+                for waiter in self.move_covers.remove(key).unwrap_or_default() {
+                    let _ = waiter.send(Err(DoorError::new(
+                        STREAM_SOURCE_MISSING,
+                        "the harness session file is missing; the stream may not hold its tail",
+                    )));
+                }
+                // Leave the writer running; the next round can treat the missing file
+                // as it would for any ordinary backup.
+                return true;
             }
             Err(SourceError::Unsupported { code, message }) => {
                 return self.settle(key, Outcome::stop(code, message));
@@ -1092,11 +1169,13 @@ impl Task {
         let stream = &self.streams[key];
         let moving = self.move_covers.contains_key(key);
         let final_cover = moving && caught_up && cursor.partial.is_none();
+        let finish_fill = self.first_fill_pending(&cursor) && caught_up && cursor.partial.is_none();
         let should_cover = final_cover
+            || finish_fill
             || (!stream.covered() && caught_up)
             || ((!stream.covered() || moving) && self.room(key) == 0 && cursor.cloud < cursor.end);
         if stream.stopped.is_none() && !stream.covering && should_cover {
-            self.start_cover(key, final_cover);
+            self.start_cover(key, final_cover, finish_fill);
         }
         worked || (had_frames && moved)
     }
@@ -1135,11 +1214,19 @@ impl Task {
                 let position = cursor.position.clone();
                 let partial = cursor.partial.clone();
                 let full_check = stream.full_scan;
+                let missing_file = if self.move_covers.contains_key(key) {
+                    super::files::MissingFile::RefuseMove
+                } else if self.first_fill_pending(cursor) {
+                    super::files::MissingFile::RetryFill
+                } else {
+                    super::files::MissingFile::Allow
+                };
                 tokio::task::spawn_blocking(move || {
                     super::files::produce(super::files::Input {
                         path: &path,
                         position: &position,
                         full_check,
+                        missing_file,
                         budget,
                         partial: partial.as_ref(),
                     })
@@ -1185,7 +1272,7 @@ impl Task {
         }
     }
 
-    fn start_cover(&mut self, key: &str, final_cover: bool) {
+    fn start_cover(&mut self, key: &str, final_cover: bool, finish_fill: bool) {
         let stream = self.streams.get_mut(key).expect("present");
         let Some(cursor) = stream.cursor.clone() else {
             return;
@@ -1218,7 +1305,25 @@ impl Task {
                     "the stream cursor names a different Engram container",
                 ))
             } else {
-                writer.cover(&mut cursor).await
+                writer.cover(&mut cursor, container.is_some()).await
+            };
+            let outcome = if finish_fill && outcome == Outcome::Done {
+                if cursor.cloud < cursor.end {
+                    Outcome::Retry(DoorError::new(
+                        "unavailable",
+                        "Engram did not cover the first fill's end",
+                    ))
+                } else if let Err(error) = writer.cursors.finish_first_fill(&cursor) {
+                    Outcome::Retry(DoorError::new(
+                        "unavailable",
+                        format!("cursor write failed: {error}"),
+                    ))
+                } else {
+                    cursor.first_fill_end = Some(cursor.end);
+                    outcome
+                }
+            } else {
+                outcome
             };
             if !waiters.is_empty() {
                 let covered = match &outcome {

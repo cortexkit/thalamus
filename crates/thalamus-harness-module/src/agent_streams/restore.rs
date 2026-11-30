@@ -7,7 +7,7 @@ use super::hash;
 use super::sources::Source;
 use super::writer::{Outcome, Writer};
 use serde_json::{json, Value};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Weak};
 
 /// A stream read back and verified against Engram's digest.
@@ -304,6 +304,7 @@ pub(crate) async fn reread<T: Transport + ?Sized>(
         position,
     }];
     next.cloud = offsets.covered().min(read.end);
+    next.forget_uncovered_fill();
     next.partial = None;
     next.retention = None;
     if let Err(error) = writer.cursors.reset(&next, &puts) {
@@ -425,6 +426,7 @@ impl ImportHost for crate::opencode2::Opencode2Host {
 pub struct Restorer {
     pub(crate) door: Door<dyn Transport>,
     pub(crate) cursors: Arc<Cursors>,
+    pub(crate) move_cursors: Option<Arc<Cursors>>,
     pub(crate) heads: Arc<dyn RestoreHeads>,
     pub(crate) opencode2: Option<Arc<dyn ImportHost>>,
 }
@@ -495,14 +497,42 @@ impl Restorer {
     ) -> Result<Self, crate::Error> {
         Ok(Self {
             door: Door::new(door),
-            cursors: Arc::new(Cursors::open(store)?),
+            cursors: Arc::new(Cursors::for_naming(store, super::ContainerNaming::Legacy)?),
+            move_cursors: None,
             heads: Arc::new(RunnerRecords(Arc::downgrade(runner))),
             opencode2: opencode2.map(|host| host as Arc<dyn ImportHost>),
         })
     }
 
+    pub(crate) fn with_move_cursors(
+        mut self,
+        store: Arc<cortexkit_store::SqliteStore>,
+    ) -> Result<Self, crate::Error> {
+        self.move_cursors = Some(Arc::new(Cursors::for_naming(
+            store,
+            super::ContainerNaming::SessionRef,
+        )?));
+        Ok(self)
+    }
+
     pub async fn run(&self, request: RestoreRequest) -> Result<Value, crate::Error> {
         let cursors = self.cursors.all()?;
+        let cursors = if let Some(move_cursors) = &self.move_cursors {
+            // A partial first fill cannot rebuild the complete history. Keep using the
+            // legacy backup until the producer has recorded a complete replacement.
+            let mut candidates: BTreeMap<_, _> = cursors
+                .into_iter()
+                .map(|cursor| (cursor.session_ref.clone(), cursor))
+                .collect();
+            for cursor in move_cursors.all()? {
+                if cursor.first_fill_end.is_some() {
+                    candidates.insert(cursor.session_ref.clone(), cursor);
+                }
+            }
+            candidates.into_values().collect()
+        } else {
+            cursors
+        };
         let named: Option<BTreeSet<String>> = request
             .sessions
             .map(|sessions| sessions.into_iter().collect());
@@ -620,7 +650,7 @@ impl Restorer {
                 }
             }
         }
-        tracing::info!(target: "agent_streams", session = %cursor.session_ref, harness = %cursor.harness,
+        tracing::info!(target: "agent_streams", session = %cursor.session_ref, container = %cursor.container, harness = %cursor.harness,
             "rebuilt a session's harness data from its stream");
         Ok("rebuilt")
     }

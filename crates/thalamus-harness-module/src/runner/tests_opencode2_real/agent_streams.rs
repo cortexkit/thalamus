@@ -256,6 +256,7 @@ async fn real_opencode2_a_turn_never_waits_on_a_stalled_stream() {
         }),
         pacing: Pacing::default(),
         restored: false,
+        naming: crate::agent_streams::ContainerNaming::SessionRef,
         stops: Arc::new(|_| {}),
     })
     .unwrap();

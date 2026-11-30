@@ -9,7 +9,7 @@ use super::frame::Decoder;
 use super::producer::{Driver, Head, Heads, Hosts, Parts};
 use super::restore::{ImportHost, Replay, RestoreHeads, RunnerRecords};
 use super::stand_in::StandInDoor;
-use super::{container_ref, Pacing, RestoreRequest, Restorer};
+use super::{ContainerNaming, Pacing, RestoreRequest, Restorer};
 use crate::runner::Runner;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -100,6 +100,7 @@ impl Streaming {
                 ..Pacing::default()
             },
             restored: false,
+            naming: ContainerNaming::SessionRef,
             stops: Arc::new(|reason| assert!(reason.is_none(), "a stream stopped: {reason:?}")),
         })
         .unwrap();
@@ -130,7 +131,7 @@ impl Streaming {
 
     /// What `session_ref`'s stream replays to, read from the door's floor.
     pub(crate) fn replay(&self, session_ref: &str) -> Replay {
-        let (floor, bytes) = self.door.stream(&container_ref(session_ref));
+        let (floor, bytes) = self.door.stream(session_ref);
         let mut replay = Replay::default();
         let mut decoder = Decoder::new(floor);
         for frame in decoder.feed(&bytes).unwrap() {
@@ -147,9 +148,12 @@ impl Streaming {
         let restorer = Restorer {
             door: Door::new(self.door.clone() as Arc<dyn Transport>),
             cursors: Arc::new(Cursors::open(self.store.clone()).unwrap()),
+            move_cursors: None,
             heads: self.listed.clone(),
             opencode2,
-        };
+        }
+        .with_move_cursors(self.store.clone())
+        .unwrap();
         let request = |dry_run| RestoreRequest {
             dry_run,
             sessions: Some(vec![session_ref.to_owned()]),
@@ -195,6 +199,7 @@ pub(crate) async fn check_move_cut(
         hosts,
         pacing: Pacing::default(),
         restored: false,
+        naming: ContainerNaming::SessionRef,
         stops: Arc::new(|_| {}),
     })
     .unwrap();
@@ -219,9 +224,11 @@ pub(crate) async fn check_move_cut(
     let [item] = prepared.items.as_slice() else {
         panic!("expected one cut item: {prepared:?}")
     };
-    let container = super::producer::move_container(&reference);
+    assert!(!door.records(&reference).is_empty());
+    assert!(door.records(&super::container_ref(&reference)).is_empty());
+    let container = &item.session_ref;
     let door = Door::new(door);
-    let digest = door.digest(&container, None).await.unwrap();
+    let digest = door.digest(container, None).await.unwrap();
     assert!(item.frozen && item.end_offset > 0);
     assert_eq!(item.session_ref, reference);
     assert_eq!(
@@ -229,7 +236,7 @@ pub(crate) async fn check_move_cut(
         (digest.end, &digest.digest)
     );
     assert_eq!(
-        door.offsets(&container).await.unwrap().cloud_offset,
+        door.offsets(container).await.unwrap().cloud_offset,
         item.end_offset
     );
 
@@ -273,4 +280,23 @@ pub(crate) async fn check_move_cut(
         runner.agent_data(req("agent_data.abort")).await.unwrap(),
         json!({})
     );
+
+    let head = super::producer::head_of(&reference, &record).unwrap();
+    if let super::sources::Source::File { path } = head.source {
+        let held = path.with_extension("move-source-test-held");
+        std::fs::rename(&path, &held).unwrap();
+        let missing = json!({"cutId":"123456789abcdef0123456789abcdef0",
+            "refs": [{"ref_kind":ref_kind,"ref":reference}]});
+        let refusal = runner
+            .agent_data(Request::decode("agent_data.prepare", &missing).unwrap())
+            .await;
+        std::fs::rename(held, path).unwrap();
+        let refusal =
+            refusal.expect_err("prepare sealed a stream after its host file went missing");
+        assert_eq!(refusal.code, RefusalCode::Busy);
+        assert_eq!(
+            refusal.detail.unwrap()["refs"][0]["reason_code"],
+            "stream_source_missing"
+        );
+    }
 }

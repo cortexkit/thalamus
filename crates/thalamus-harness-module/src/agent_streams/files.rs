@@ -22,8 +22,18 @@ pub(crate) struct Input<'a> {
     pub position: &'a Position,
     /// Check the whole prefix below the offset, not only its last bytes.
     pub full_check: bool,
+    pub missing_file: MissingFile,
     pub budget: u64,
     pub partial: Option<&'a Partial>,
+}
+
+pub(crate) enum MissingFile {
+    /// An ordinary backup can wait for the next sweep without treating absence as a failure.
+    Allow,
+    /// A replacement backup must not displace a usable legacy stream with an empty one.
+    RetryFill,
+    /// The file must be readable to prove the stream holds the entire frozen history.
+    RefuseMove,
 }
 
 pub(crate) fn produce(input: Input<'_>) -> Result<Produced, SourceError> {
@@ -41,12 +51,16 @@ pub(crate) fn produce(input: Input<'_>) -> Result<Produced, SourceError> {
     let busy = |error: std::io::Error| SourceError::Busy(error.to_string());
     let mut file = match std::fs::File::open(input.path) {
         Ok(file) => file,
-        // A session that hasn't written its file yet has nothing to stream.
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound && input.partial.is_none() => {
-            return Ok(Produced {
-                frames: Vec::new(),
-                caught_up: true,
-            })
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return match input.missing_file {
+                MissingFile::RefuseMove => Err(SourceError::MoveFileMissing),
+                // A session that hasn't written its file yet has nothing to stream.
+                MissingFile::Allow if input.partial.is_none() => Ok(Produced {
+                    frames: Vec::new(),
+                    caught_up: true,
+                }),
+                _ => Err(busy(error)),
+            };
         }
         Err(error) => return Err(busy(error)),
     };
@@ -256,6 +270,7 @@ mod tests {
             path,
             position,
             full_check: false,
+            missing_file: MissingFile::Allow,
             budget,
             partial: None,
         })

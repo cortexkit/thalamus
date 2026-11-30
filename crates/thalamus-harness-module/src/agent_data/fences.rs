@@ -45,11 +45,13 @@ pub(super) fn install(conn: &Connection, cut: &str) -> rusqlite::Result<()> {
         rows.iter()
             .flat_map(|(r, runner, native)| [r, runner, native]),
     );
+    // The producer must still catch up and cover the stream while the head is frozen.
     let tables = conn
         .prepare(
             "SELECT m.name FROM sqlite_schema m, pragma_table_info(m.name) p
          WHERE m.type='table' AND p.name='session_ref' AND m.name NOT IN
-         ('runner_move_freeze','harness_runner_agent_stream','harness_runner_agent_stream_id')",
+         ('runner_move_freeze','harness_runner_agent_stream','harness_runner_agent_stream_id',
+          'harness_runner_move_stream','harness_runner_move_stream_id')",
         )?
         .query_map([], |row| row.get::<_, String>(0))?
         .collect::<rusqlite::Result<Vec<_>>>()?;

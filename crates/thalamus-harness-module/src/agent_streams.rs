@@ -87,7 +87,7 @@ impl Default for Pacing {
     }
 }
 
-/// The container a session's stream lives in: the first 16 bytes of
+/// The legacy backup container: the first 16 bytes of
 /// SHA-256(`"thalamus-agent-stream/v1\0"` + `session_ref`), as 32 lowercase hex digits.
 /// A session reference names the module, harness and native session and no machine, so
 /// one agent's container is the same on every machine; the label keeps it apart from the
@@ -98,6 +98,31 @@ pub fn container_ref(session_ref: &str) -> String {
     hasher.update(b"thalamus-agent-stream/v1\0");
     hasher.update(session_ref.as_bytes());
     door::hex(&hasher.finalize()[..16])
+}
+
+/// A producer writes exactly one container per head. The cursor and record index are
+/// separate so switching modes never resumes another container at the wrong offset.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ContainerNaming {
+    Legacy,
+    SessionRef,
+}
+
+impl ContainerNaming {
+    pub(crate) fn from_enabled(enabled: bool) -> Self {
+        if enabled {
+            Self::SessionRef
+        } else {
+            Self::Legacy
+        }
+    }
+
+    fn container(self, session_ref: &str) -> String {
+        match self {
+            Self::Legacy => container_ref(session_ref),
+            Self::SessionRef => producer::move_container(session_ref),
+        }
+    }
 }
 
 /// Whether a runner session is an agent's head, the sessions this module streams: owned

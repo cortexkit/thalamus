@@ -318,6 +318,49 @@ async fn moved_send_notice_sequences_continue_without_reusing_message_ids() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn offline_move_leaves_the_session_ref_stream_at_the_source() {
+    let stores = stores("thalamus-pi");
+    let source = Connection::open(&stores.from).unwrap();
+    let position = serde_json::to_string(&crate::agent_streams::cursor::Position::file()).unwrap();
+    source
+        .execute(
+            "INSERT INTO harness_runner_move_stream
+         (session_ref, container, harness, native_session, host_version, stream_end,
+          hash_state, position, unconfirmed, cloud_end, covered, updated_at_ms, first_fill_end)
+         VALUES (?1, ?1, 'pi', ?2, 'test', 224, 'hash', ?3, '[]', 224, 1, 7, 224)",
+            params![stores.from_ref, SESSION, position],
+        )
+        .unwrap();
+    source.execute(
+        "INSERT INTO harness_runner_move_stream_id (session_ref, record_id, bytes, digest, put_at)
+         VALUES (?1, 'record', 20, 'digest', 224)",
+        [&stores.from_ref],
+    ).unwrap();
+    drop(source);
+    let source_bytes = std::fs::read(&stores.from).unwrap();
+
+    let report = move_sessions(&args(&stores, false)).unwrap();
+    let [moved] = report.sessions.as_slice() else {
+        panic!("expected one moved session")
+    };
+    assert_eq!(moved.to_ref, stores.to_ref);
+    assert_ne!(moved.to_ref, moved.from_ref);
+    let target = read(&stores.to);
+    for table in [
+        "harness_runner_move_stream",
+        "harness_runner_move_stream_id",
+    ] {
+        let rows: u64 = target
+            .query_row(&format!("SELECT count(*) FROM {table}"), [], |row| {
+                read_u64(row, 0)
+            })
+            .unwrap();
+        assert_eq!(rows, 0, "{table} was copied to the destination");
+    }
+    assert_eq!(std::fs::read(&stores.from).unwrap(), source_bytes);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_moved_session_keeps_its_rows_under_its_new_reference() {
     let stores = stores("thalamus-pi");
     let source_bytes = std::fs::read(&stores.from).unwrap();
@@ -805,10 +848,15 @@ async fn every_session_keyed_table_is_classified() {
         "classified tables no store has: {unknown:?}"
     );
     // Session content is moved, or the command refuses the session. Routing grants
-    // are a source-only exception: only the granting module can finish them.
+    // and session-ref stream offsets belong to the source's identity and stay there.
     for (table, columns) in &tables {
         if columns.iter().any(|column| column == "session_ref") {
-            if table == "harness_runner_routing_admissions" {
+            if matches!(
+                table.as_str(),
+                "harness_runner_routing_admissions"
+                    | "harness_runner_move_stream"
+                    | "harness_runner_move_stream_id"
+            ) {
                 assert!(matches!(treatment(table), Some(Treatment::NotMoved(_))));
                 continue;
             }
