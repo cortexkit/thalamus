@@ -484,6 +484,7 @@ async fn real_opencode2_the_watcher_retries_an_ending_on_the_attached_replacemen
         rig.vault.as_ref(),
         &rig.secrets,
         false,
+        false,
     )
     .await;
     assert!(watcher.is_none(), "only the host watcher should run");

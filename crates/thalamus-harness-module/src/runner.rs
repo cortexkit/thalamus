@@ -1971,6 +1971,8 @@ pub struct Runner {
     host_parts: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     tool_versions_for_test: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    hold_run_starts: std::sync::atomic::AtomicBool,
     carry_containment: std::sync::atomic::AtomicBool,
     deferred_drains: Mutex<std::collections::BTreeSet<String>>,
     route_preflights: Mutex<std::collections::BTreeSet<(String, String)>>,
@@ -2422,6 +2424,8 @@ impl Runner {
             host_parts: std::sync::atomic::AtomicBool::new(HOST_PARTS),
             #[cfg(test)]
             tool_versions_for_test: Default::default(),
+            #[cfg(test)]
+            hold_run_starts: Default::default(),
             submitted: Mutex::default(),
             carry_containment: std::sync::atomic::AtomicBool::new(false),
             deferred_drains: Mutex::new(std::collections::BTreeSet::new()),

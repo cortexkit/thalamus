@@ -73,6 +73,7 @@ class Mock(BaseHTTPRequestHandler):
     release = threading.Event()
     arrived = threading.Event()
     hold_next = False
+    hold_timeout = 15
     fail_next = False
     incomplete_streams = set()
     incomplete_streams_lock = threading.Lock()
@@ -115,7 +116,7 @@ class Mock(BaseHTTPRequestHandler):
         if Mock.hold_next:
             Mock.hold_next = False
             Mock.arrived.set()
-            Mock.release.wait(timeout=15)
+            Mock.release.wait(timeout=self.hold_timeout)
         if Mock.fail_next:
             Mock.fail_next = False
             self.send_response(400)

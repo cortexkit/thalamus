@@ -477,6 +477,7 @@ impl Rig {
     ) {
         let (runner, running, watcher) = Self::open_with_watcher(
             store, ledger, config, root, provider, mc, generation, waits, vault, secrets, true,
+            false,
         )
         .await;
         (runner, running, watcher.unwrap())
@@ -495,6 +496,7 @@ impl Rig {
         vault: Option<&RigVault>,
         secrets: &crate::module_secrets::Secrets,
         watch: bool,
+        hold_run_starts: bool,
     ) -> (
         Arc<Runner>,
         crate::opencode2::Running,
@@ -559,6 +561,9 @@ impl Rig {
             })),
         )
         .unwrap();
+        runner
+            .hold_run_starts
+            .store(hold_run_starts, std::sync::atomic::Ordering::SeqCst);
         if let Some(mc) = mc {
             super::test_providers::attach_to_runner(&runner, store, mc);
         }
@@ -599,6 +604,7 @@ impl Rig {
             self.vault.as_ref(),
             &self.secrets,
             !catch_up_first,
+            false,
         )
         .await;
         running
@@ -686,6 +692,16 @@ impl Rig {
         gap: std::time::Duration,
         while_away: impl FnOnce(u16),
     ) -> (Self, Result<(), Value>) {
+        self.reopened_with(waits, gap, while_away, false).await
+    }
+
+    async fn reopened_with(
+        self,
+        waits: Option<(std::time::Duration, std::time::Duration)>,
+        gap: std::time::Duration,
+        while_away: impl FnOnce(u16),
+        hold_run_starts: bool,
+    ) -> (Self, Result<(), Value>) {
         let Rig {
             runner,
             running,
@@ -760,7 +776,7 @@ impl Rig {
             accessor,
         });
         let generation = store.epoch().max(generation + 1);
-        let (runner, running, watcher) = Self::open(
+        let (runner, running, watcher) = Self::open_with_watcher(
             &store,
             &ledger,
             &config,
@@ -771,6 +787,8 @@ impl Rig {
             waits,
             vault.as_ref(),
             &secrets,
+            true,
+            hold_run_starts,
         )
         .await;
         let reached = running.host().start_server().await;
@@ -788,7 +806,7 @@ impl Rig {
             vault,
             secrets,
             _model,
-            _watcher: watcher,
+            _watcher: watcher.unwrap(),
             generation,
         };
         (rig, reached)
@@ -12046,6 +12064,71 @@ async fn stalled(rig: &Rig, binding: &super::Binding, send_id: &str) -> Value {
     run_id
 }
 
+/// Hold the next model reply and wait for its prompt's durable receipt, without
+/// letting runner observation fold that receipt into the run yet.
+async fn landed_while_pending(rig: &Rig, binding: &super::Binding, send_id: &str) -> Value {
+    rig.runner
+        .hold_run_starts
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    model_control(rig, "hold-next");
+    let run_id = started(rig, binding, json!({"prompt":send_id, "send_id":send_id})).await;
+    let owner_send = stored_run(rig, binding, &run_id).send_id;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    loop {
+        if has_landed(rig, binding, &owner_send)
+            && rig
+                .captures()
+                .iter()
+                .any(|capture| capture["body"].to_string().contains(send_id))
+        {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "no landed model request for {send_id}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(stored_run(rig, binding, &run_id).state, "pending");
+    run_id
+}
+
+fn has_landed(rig: &Rig, binding: &super::Binding, owner_send: &str) -> bool {
+    use thalamus_harness::ledger::ReceiptState;
+    rig.runner
+        .store
+        .snapshot(&binding.session_ref().unwrap(), |tx| {
+            let send: super::SendRecord = tx.send(owner_send)?.unwrap();
+            Ok(tx
+                .delivery_receipt(&send.delivery_id)?
+                .is_some_and(|receipt| matches!(receipt.state, ReceiptState::Landed { .. })))
+        })
+        .unwrap()
+}
+
+fn model_control(rig: &Rig, path: &str) {
+    let status = std::process::Command::new("curl")
+        .args([
+            "-fsS",
+            "-o",
+            "/dev/null",
+            &format!("http://127.0.0.1:{}/{path}", rig.port),
+        ])
+        .status()
+        .unwrap();
+    assert!(status.success(), "stand-in model did not accept {path}");
+}
+
+fn stored_run(rig: &Rig, binding: &super::Binding, run: &Value) -> super::RunRecord {
+    rig.runner
+        .store
+        .snapshot(&binding.session_ref().unwrap(), |tx| {
+            tx.run(run.as_str().unwrap())
+        })
+        .unwrap()
+        .unwrap()
+}
+
 /// Every request the stand-in model on `port` received.
 fn captures_at(port: u16) -> Vec<Value> {
     let body = std::process::Command::new("curl")
@@ -12402,7 +12485,7 @@ async fn real_opencode2_a_run_the_stops_seal_missed_ends_runner_shutdown_at_the_
         )
         .await;
     assert_eq!(status["state"], "completed", "{status}");
-    let run = stalled(&rig, &binding, "missed").await;
+    let run = landed_while_pending(&rig, &binding, "seal-missed-turn").await;
     let record = held_record(&rig);
 
     let stuck = rig.runner.lock(&binding.session_ref().unwrap()).await;
@@ -12427,12 +12510,10 @@ async fn real_opencode2_a_run_the_stops_seal_missed_ends_runner_shutdown_at_the_
         "{:?}",
         held_record(&rig)
     );
-    let status = rig
-        .call(&binding, "run.status", json!({"run_id": run}))
-        .await;
     assert_eq!(
-        status["state"], "active",
-        "the seal reached the run: {status}"
+        stored_run(&rig, &binding, &run).state,
+        "pending",
+        "the seal reached the run"
     );
 
     let (rig, reached) = rig
@@ -12442,6 +12523,11 @@ async fn real_opencode2_a_run_the_stops_seal_missed_ends_runner_shutdown_at_the_
     let status = settle(&rig.runner, &binding, &run, 60).await;
     assert_eq!(status["state"], "interrupted", "{status}");
     assert_eq!(status["reason"], "runner_shutdown", "{status}");
+    assert!(has_landed(
+        &rig,
+        &binding,
+        &stored_run(&rig, &binding, &run).send_id
+    ));
     rig.running.shutdown().await;
 }
 

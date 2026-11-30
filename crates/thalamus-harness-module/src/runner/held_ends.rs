@@ -132,8 +132,8 @@ impl Runner {
     /// The host's end also settles what was handed to it: each delivery still in flight
     /// there has an unknown outcome now, since the host can no longer report its landing
     /// (the receipt contract's `handed_to_host` → `outcome_unknown`), and a pending run
-    /// whose prompt went to that host ends too, its send delivered `unknown`. Its prompt
-    /// is never handed over again.
+    /// whose prompt went to that host ends too, even if observation hadn't folded a
+    /// landing into the run yet. Only a send with an unknown outcome reads `unknown`.
     pub(crate) async fn end_held_runs(
         &self,
         host: &HeldHost,
@@ -293,16 +293,29 @@ impl Runner {
                         continue;
                     }
                     if run.state == "pending" {
-                        // Only a run whose prompt went to the ended host: one still
-                        // waiting in the ledger lands on the next host.
-                        let Some(send) = sends.iter_mut().find(|send| {
-                            send.run_id == run.run_id
-                                && send.send_id == run.send_id
-                                && unknown.contains(&send.delivery_id)
-                        }) else {
+                        let Some(send) = sends
+                            .iter_mut()
+                            .find(|send| send.run_id == run.run_id && send.send_id == run.send_id)
+                        else {
                             continue;
                         };
-                        if send.delivered.is_none() {
+                        // A landed prompt belongs to the ended host even if observation
+                        // hasn't made its run active. A prompt still waiting can run on
+                        // the next host and must not take this holder's end reason.
+                        let uncertain = unknown.contains(&send.delivery_id);
+                        if !uncertain
+                            && !tx
+                                .delivery_receipt(&send.delivery_id)?
+                                .is_some_and(|receipt| {
+                                    matches!(
+                                        receipt.state,
+                                        thalamus_harness::ledger::ReceiptState::Landed { .. }
+                                    )
+                                })
+                        {
+                            continue;
+                        }
+                        if uncertain && send.delivered.is_none() {
                             send.delivered = Some(Delivered::new("unknown"));
                             tx.put_send(&send.send_id, send)?;
                             tx.event(json!({"event": "delivered",

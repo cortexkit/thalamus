@@ -8,8 +8,14 @@ from probe import Mock
 
 class Provider(Mock):
     record_raw_body = os.environ.get("THALAMUS_PROBE_RAW_MODEL_REQUESTS") == "1"
+    hold_timeout = None
 
     def do_GET(self):
+        if self.path == "/hold-next":
+            Mock.release.clear()
+            Mock.hold_next = True
+        elif self.path == "/release":
+            Mock.release.set()
         body = json.dumps({"requests": len(Mock.requests), "captures": Mock.requests}).encode()
         self.send_response(200)
         self.send_header("Content-Length", str(len(body)))

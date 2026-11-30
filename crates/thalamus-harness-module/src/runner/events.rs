@@ -2244,6 +2244,20 @@ impl Runner {
                     }
                 }
             };
+            // Let tests stop or adopt the host after landing but before folding the receipt.
+            #[cfg(test)]
+            if self
+                .hold_run_starts
+                .load(std::sync::atomic::Ordering::SeqCst)
+                && matches!(receipt.state, ReceiptState::Landed { .. })
+                && runs.iter().any(|run| {
+                    run.run_id == send.run_id
+                        && run.send_id == send.send_id
+                        && run.state == "pending"
+                })
+            {
+                continue;
+            }
             if send.prompt.take().is_some() {
                 changed_sends.push(index);
             }

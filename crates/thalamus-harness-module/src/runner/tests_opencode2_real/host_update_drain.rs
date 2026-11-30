@@ -46,7 +46,7 @@ async fn drain(bound: bool, missing_relay: bool) {
             .await;
         assert_eq!(setup["state"], "completed", "{setup}");
     }
-    let long = stalled(&rig, &running, "long-draining-turn").await;
+    let long = landed_while_pending(&rig, &running, "long-draining-turn").await;
     let old = held_record(&rig).host.unwrap().identity;
     let grant_name = crate::module_secrets::relay_name(crate::opencode2::held::HOST_ID);
     let old_grant = if missing_relay {
@@ -63,13 +63,20 @@ async fn drain(bound: bool, missing_relay: bool) {
             .insert("THALAMUS_TEST_DRAIN_LAUNCH".into(), "changed".into());
         None
     };
-    let (rig, reached) = rig.reopened(None).await;
+    let (rig, reached) = rig
+        .reopened_with(None, std::time::Duration::ZERO, |_| {}, true)
+        .await;
     reached.expect("the held server should be adopted through its keeper");
-    let ended = status_of(&rig, &running, &long);
-    assert_eq!(
-        ended.state, "active",
+    let adopted = stored_run(&rig, &running, &long);
+    assert!(
+        !adopted.terminal(),
         "the old turn ended during adoption: {:?}",
-        ended.reason
+        adopted.reason
+    );
+    // A landed turn counts as busy even before the new runner folds the landing.
+    assert_eq!(
+        rig.runner.host_drain_health()[crate::opencode2::held::HOST_ID]["running_turns"],
+        1
     );
     assert_eq!(rig.running.server_pid().await, Some(old.pid));
     if missing_relay {
@@ -87,15 +94,22 @@ async fn drain(bound: bool, missing_relay: bool) {
         held["run_id"].is_null(),
         "a run was created while the old server was draining: {held}"
     );
+    rig.runner
+        .hold_run_starts
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    rig.runner.observe(&running.session_ref().unwrap()).await;
     if bound {
         // Advance this drain to its deadline only after the other session is held.
         rig.runner
             .expire_host_drain(crate::opencode2::held::HOST_ID);
+    } else {
+        model_control(&rig, "release");
     }
     let long_result = settle(&rig.runner, &running, &long, 90).await;
     if bound {
         assert_eq!(long_result["state"], "interrupted", "{long_result}");
         assert_eq!(long_result["reason"], "plugin_replaced", "{long_result}");
+        model_control(&rig, "release");
     } else {
         assert_eq!(long_result["state"], "completed", "{long_result}");
         assert!(long_result["reason"].is_null(), "{long_result}");
@@ -119,7 +133,7 @@ async fn drain(bound: bool, missing_relay: bool) {
     let resumed_result = settle(&rig.runner, &waiting, &resumed, 90).await;
     assert_eq!(resumed_result["state"], "completed", "{resumed_result}");
     let launched_at = held_record(&rig).host.unwrap().launched_at_ms.unwrap();
-    assert!(status_of(&rig, &waiting, &resumed).started_at.unwrap() >= launched_at);
+    assert!(stored_run(&rig, &waiting, &resumed).started_at.unwrap() >= launched_at);
     let state = rig.root.join("opencode2-server");
     let api = crate::opencode2::server_endpoint(&state.to_string_lossy())
         .unwrap()
@@ -136,14 +150,4 @@ async fn drain(bound: bool, missing_relay: bool) {
         "an environment-only launch update must not make a rollback copy"
     );
     rig.running.shutdown().await;
-}
-
-fn status_of(rig: &Rig, binding: &super::super::Binding, run: &Value) -> super::super::RunRecord {
-    rig.runner
-        .store
-        .snapshot(&binding.session_ref().unwrap(), |tx| {
-            tx.run(run.as_str().unwrap())
-        })
-        .unwrap()
-        .unwrap()
 }
