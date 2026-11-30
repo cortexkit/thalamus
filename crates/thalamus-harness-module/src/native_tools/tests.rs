@@ -436,6 +436,42 @@ async fn a_route_the_daemon_ends_closes_its_connection_while_still_held() {
     .await;
 }
 
+/// A catalog failure's log line names the outcome's kind, code and route cause but not
+/// the provider's message or detail, and a decode error keeps the member's name but no
+/// string value from the answer.
+#[test]
+fn catalog_failure_log_lines_carry_no_provider_text() {
+    let error = Outcome::ProviderError {
+        code: "refused".into(),
+        message: "private message".into(),
+        detail: json!({"path": "/private/path"}),
+    };
+    assert_eq!(logged_outcome(&error), "provider_error code=refused");
+    let unknown = Outcome::unknown(
+        "provider_route_closed",
+        json!({"cause": "route_closed", "extra": "private"}),
+    );
+    assert_eq!(
+        logged_outcome(&unknown),
+        "outcome_unknown code=provider_route_closed cause=route_closed"
+    );
+    let free_text = Outcome::unknown("provider_route_closed", json!({"cause": "private text"}));
+    assert_eq!(
+        logged_outcome(&free_text),
+        "outcome_unknown code=provider_route_closed"
+    );
+    let wrong_type = serde_json::from_value::<CatalogAnswer>(json!({
+        "tools": "private \"quoted\" text"
+    }))
+    .unwrap_err();
+    let logged = logged_decode_error(&wrong_type);
+    assert!(!logged.contains("private"), "{logged}");
+    assert!(logged.contains("\"…\""), "{logged}");
+    let missing = serde_json::from_value::<CatalogAnswer>(json!({})).unwrap_err();
+    let logged = logged_decode_error(&missing);
+    assert!(logged.contains("missing field `"), "{logged}");
+}
+
 pub(super) fn freeze_ledger() -> (tempfile::TempDir, SharedLedger) {
     let root = tempfile::tempdir().unwrap();
     let (_, ledger) = crate::tests::open(&root.path().join("ledger.db"));

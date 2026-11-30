@@ -93,6 +93,61 @@ impl Outcome {
     }
 }
 
+/// What a catalog failure's log line says about an outcome: its kind, its code where it
+/// has one, the module an unavailable provider names, and for an unknown outcome the
+/// cause the route recorded, when that is a short identifier. Never a provider's
+/// message or the rest of its detail, which can carry anything the provider put there.
+fn logged_outcome(outcome: &Outcome) -> String {
+    let identifier = |value: &str| {
+        !value.is_empty()
+            && value.len() <= 40
+            && value.bytes().all(|b| b.is_ascii_lowercase() || b == b'_')
+    };
+    match outcome {
+        Outcome::Completed { .. } => "completed".into(),
+        Outcome::ProviderUnavailable { provider, .. } => {
+            format!("provider_unavailable provider={provider}")
+        }
+        Outcome::ProviderError { code, .. } => format!("provider_error code={code}"),
+        Outcome::DeadlineExceeded => "deadline_exceeded".into(),
+        Outcome::Cancelled => "cancelled".into(),
+        Outcome::OutcomeUnknown { code, detail, .. } => {
+            match detail["cause"].as_str().filter(|cause| identifier(cause)) {
+                Some(cause) => format!("outcome_unknown code={code} cause={cause}"),
+                None => format!("outcome_unknown code={code}"),
+            }
+        }
+        Outcome::UpgradeCutoff => "upgrade_cutoff".into(),
+        Outcome::SessionScopeMissing => "session_scope_missing".into(),
+    }
+}
+
+/// serde's message for a catalog answer that didn't decode, with each double-quoted
+/// value replaced by `"…"`. serde quotes a string it found in the input that way, so
+/// no string value from the answer reaches the log. Field names (in backticks), numbers
+/// and single characters stay as serde wrote them, so the line still names the member
+/// that failed.
+fn logged_decode_error(error: &serde_json::Error) -> String {
+    let mut logged = String::new();
+    let (mut quoted, mut escaped) = (false, false);
+    for c in error.to_string().chars() {
+        if quoted {
+            match (escaped, c) {
+                (true, _) => escaped = false,
+                (false, '\\') => escaped = true,
+                (false, '"') => quoted = false,
+                _ => {}
+            }
+        } else if c == '"' {
+            quoted = true;
+            logged.push_str("\"…\"");
+        } else {
+            logged.push(c);
+        }
+    }
+    logged
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Selection {
@@ -885,7 +940,7 @@ pub(crate) async fn fetch_plan_catalog(
     let catalog: CatalogAnswer = serde_json::from_value(wire).map_err(|error| {
         // serde's message names the member it couldn't read; the refusal itself only
         // says the catalog was unavailable.
-        tracing::warn!(target: "runner", module = module_id, %error, "a tool catalog answer didn't decode");
+        tracing::warn!(target: "runner", module = module_id, error = %logged_decode_error(&error), "a tool catalog answer didn't decode");
         OpenSessionError::NativeCatalogUnavailable {
             module_id: module_id.into(),
         }
@@ -957,7 +1012,7 @@ async fn fetch_catalog_inner<T: serde::de::DeserializeOwned>(
                 }
             }
             outcome => {
-                tracing::warn!(target: "runner", module = module_id, ?outcome, "a tool catalog route didn't open");
+                tracing::warn!(target: "runner", module = module_id, outcome = %logged_outcome(&outcome), "a tool catalog route didn't open");
                 unavailable()
             }
         })?;
@@ -999,7 +1054,7 @@ async fn fetch_catalog_answer<T: serde::de::DeserializeOwned>(
             }
         }
         outcome => {
-            tracing::warn!(target: "runner", module = module_id, ?outcome, "a tool catalog request got no answer");
+            tracing::warn!(target: "runner", module = module_id, outcome = %logged_outcome(&outcome), "a tool catalog request got no answer");
             unavailable()
         }
     })?;
@@ -1007,7 +1062,7 @@ async fn fetch_catalog_answer<T: serde::de::DeserializeOwned>(
     let answer = answer.get("result").cloned().unwrap_or(answer);
     serde_json::from_value(answer).map_err(|error| {
         // serde's message names the member it couldn't read.
-        tracing::warn!(target: "runner", module = module_id, %error, "a tool catalog answer didn't decode");
+        tracing::warn!(target: "runner", module = module_id, error = %logged_decode_error(&error), "a tool catalog answer didn't decode");
         unavailable()
     })
 }
