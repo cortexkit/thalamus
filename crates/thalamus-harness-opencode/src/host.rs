@@ -1494,7 +1494,6 @@ pub struct HeldLaunch {
     pub cwd: PathBuf,
     /// The exact accepted version the executable printed.
     pub version: String,
-    pub state_dir: PathBuf,
     /// The bridge plugin's folder, as loaded: the readiness check finds the bridge by it.
     pub plugin_dir: PathBuf,
     /// The vault accessor plugin's folder, as loaded, when the server has one: the
@@ -1644,7 +1643,6 @@ fn prepare_held_sync(
         env,
         cwd: tree.session_folder.clone(),
         version: probed.version,
-        state_dir: tree.state_dir.clone(),
         plugin_dir,
         accessor_dir,
         inventory_path: tree

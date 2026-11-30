@@ -161,7 +161,6 @@ pub struct HeldHeadLaunch {
     pub working_dir: PathBuf,
     /// The session file Pi resumes, canonical.
     pub session_file: PathBuf,
-    pub session_id: String,
     /// Where Pi's stderr is kept, capped at `stderr_limit` bytes; the previous run's is
     /// kept beside it.
     pub stderr_log: PathBuf,
@@ -210,7 +209,6 @@ pub async fn prepare_held_head(launch: HeadLaunch) -> Result<HeldHeadLaunch, Hos
         env,
         working_dir: prepared.project_dir,
         session_file,
-        session_id: prepared.session_id,
         stderr_log: prepared.launch_dir.join(STDERR_LOG_FILE),
         stderr_limit: STDERR_LOG_LIMIT,
         inventory_path,
