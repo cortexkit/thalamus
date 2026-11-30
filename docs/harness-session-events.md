@@ -302,7 +302,7 @@ ck.{acct}.live.thalamus-harness.step.finished.v1
 | `cache` | OpenCode 2 and Pi: the step's cache lifetime and warming, from the billing report matched to the row before the hint was built (`ttl_ms` or `implicit`, and `warming` when the plugin sent them). Left out if the report or its usable `cache` facts are missing. Claude Code never supplies this member. |
 | `account_ref` | the llm-runner `step_events::account_ref` hash of the account and credential ids routing admitted for this run and route. No admission means no field; raw ids are never sent. |
 | `view_version` | Every OpenCode 2 and Pi step: the applied view the request rendered with (`last_prompt_view`), zero when no view applied. Requests that did not ask the module use the session's applied view. Claude Code omits this until its gateway records request facts. |
-| `tools_digest`, `system_digest` | Every OpenCode 2 and Pi step: SHA-256 of the ordered frozen tool definitions (`name`, `description`, `input_schema` as compact JSON), and of the frozen system text's UTF-8 bytes. Cache markers and registration metadata are excluded; generation is not hashed. Compare only within one session. These identify the surface the host renders from, not downstream provider serialization or additions. Claude Code omits both: its gateway adds system blocks and renames schemas. |
+| `tools_digest`, `system_digest` | SHA-256 of the ordered plan tool definitions (`name`, `description`, `input_schema` as compact JSON), and of the plan system text's UTF-8 bytes. Cache markers and registration metadata are excluded; generation is not hashed. Compare only within one session. These identify the plan surface, not downstream provider serialization or additions. OpenCode 2 and Pi use the frozen surface when no matching request facts are recorded. Claude Code includes the digests only when its gateway recorded the surface of a matching request. |
 | `signed_floor` | Every OpenCode 2 and Pi step carries the signed floor in force, once one exists, as its stable entry id. Claude Code omits this until its gateway records request facts. |
 | `started_at_ms`, `finished_at_ms` | OpenCode 2: the message's `time.created` and `time.completed`. Pi: the reply's `timestamp`, stamped as its model call starts, and its journal entry's `timestamp`, written as the reply ends. Claude Code: the start and finish recorded for the step. |
 
@@ -329,8 +329,11 @@ timings.
 The module takes `cortexkit-bus-client =0.2.1`, `cortexkit-bus-naming =0.4.7` and
 `cortexkit-bus-nats =0.5.9` from crates.io. Routing facts use the bus client's acknowledged
 `publish_event`, which sends the body inline with its `Ck-Content-Digest`. Session lifecycle
-notices use acknowledged NATS publication; live hints are header-only and not stored.
-Subjects come from `AccountNames::event_subject`, using the publishing module's
+notices use acknowledged JetStream publication with headers and no body. Their separate
+live hints also carry only headers, and are not stored or retried. The lifecycle body
+stays in SQLite for `events_get`. In contrast, a `step.finished.v1` hint's body is retained
+in SQLite for retry and is sent as the payload of a plain NATS message, without headers.
+Lifecycle subjects come from `AccountNames::event_subject`, using the publishing module's
 id, `thalamus-harness`. Its manifest declares all four v1 session events, with the
 `session_ref` and `agent` headers.
 The account is taken only from `ckbus.credential`, never from config, an environment variable
@@ -341,9 +344,12 @@ The ckbus management operation `ckbus.nonce_sign` signs every connect/reconnect 
 ckbus's in-memory key; no seed enters the harness module process.
 The worker checks expiry even while idle, renews with `ckbus.credential_renew` five minutes
 before `exp`, and reconnects using the renewed JWT. A failed renewal refetches the credential.
-Only JetStream publish acknowledgements mark a body published.
+The worker marks a lifecycle body published after the JetStream acknowledgement. It marks
+a step-hint body published after the plain NATS publish and flush succeed, without a JetStream
+acknowledgement.
 
-The body is exactly `SessionEvent::to_bytes()`, with no envelope or extra fields. Headers:
+The retained lifecycle body is exactly `SessionEvent::to_bytes()`, with no envelope or
+extra fields. The lifecycle notice headers are:
 
 - `Nats-Msg-Id`: `session_ref + ":" + event_name + ":" + decimal(seq)`, with no leading
   zeroes. These three closed-token components identify a publication deterministically.
@@ -379,8 +385,8 @@ control loop without a session-event publisher refuses retrieval as `event_not_v
 
 Request: `{"method":"events_get","params":{"event_key":"<key>","event_name":"idle","version":1}}`.
 `version` may be omitted. An unserved integer version receives `event_not_visible`.
-Reply: `{"body":"<the event's exact published bytes>","digest":"<bare lowercase sha256>","event_key":"<key>","event_name":"idle","published_at":null}`.
-The body is the bytes `SessionEvent::to_bytes()` produced at publication: compact JSON with
+Reply: `{"body":"<the event's exact encoded bytes>","digest":"<bare lowercase sha256>","event_key":"<key>","event_name":"idle","published_at":null}`.
+The body is the bytes `SessionEvent::to_bytes()` produced when the notice was built: compact JSON with
 fields in wire order, not JCS (RFC 8785) key order. A reader checks the digest over those
 bytes as they are and never re-serializes the body first; a JCS re-encoding gives a different
 digest.

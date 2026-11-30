@@ -368,9 +368,10 @@ it does not apply those records by session name and delete a later incarnation.
 The placement command refuses while the module holds its store (`module-running`), and also while any
 holder record names processes not proven gone (`hosts-may-be-alive`, exit `1`), even
 if the module itself has stopped. An unreadable holder record, including one written
-by a newer build, also refuses the restore and is named by file. Nothing in the data
-folder changes on this refusal. Stop the module with a terminal stop
-(`ck module stop thalamus-harness`), which ends its hosts, then run the restore again;
+by a newer build, also refuses the restore and is named by file. The command checks
+holders before taking the store lease and again after it takes the lease. Neither refusal
+replaces the store; the second can leave the lease epoch advanced. Stop the module with
+a terminal stop (`ck module stop thalamus-harness`), which ends its hosts, then run the restore again;
 a restart-mode stop is not enough. There is no override: kept hosts may have runs and
 messages newer than the restored store.
 

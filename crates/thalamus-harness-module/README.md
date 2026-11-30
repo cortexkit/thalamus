@@ -35,10 +35,11 @@ instead if you are placing a snapshot taken on this machine before deployment.
 A copy with any starter policy set to `backup: false` requires one of these
 flags; the command will not guess whether to keep those sessions.
 
-It refuses before taking the lease if a holder record is unreadable or its processes
+It checks holders before taking the lease, then checks again while holding it before
+placing the copy. Either check refuses if a holder record is unreadable or its processes
 are not proven gone (`hosts-may-be-alive`). A restart-mode stop is not enough.
 
-Other refusals leave the live directory as it was apart from the lease file's epoch
+Refusals leave the live directory as it was apart from the lease file's epoch
 if the command already took the lease:
 
 - the module still holds its store (`module-running`). The check takes the

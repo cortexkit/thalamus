@@ -938,7 +938,7 @@ A `session.entries` read that needs messages from before the session's window (t
 messages after its cut) reads just those messages from the host, and numbers their parts
 from the part numbers the runner keeps for each message. The messages a session held
 before the runner kept those numbers get them from a fill that runs in the background
-after the module starts, a few sessions at a time; a read that needs a message the fill
+after the module starts, one session at a time; a read that needs a message the fill
 hasn't reached asks it to serve that session first and waits up to 20 s. Past that the
 read is refused `transient` with detail `{"cause": "index_filling", "retry_after_ms":
 5000}` (the compaction contract's names from its 0.4.4), and once the fill completes the
