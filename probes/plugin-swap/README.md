@@ -189,13 +189,13 @@ is removed. Do not commit the private host-state trees or archives.
   at evaluation; recovery; sign-in stand-in path replacement and throwing path.
   The sign-in stand-in registers an integration key method and a context hook; it
   does not sign into an external provider. These are the legacy cases selected
-  when no link-mode flag is given, run against the current 2.3.2 pin.
+  when no link-mode flag is given, run against the probe's 2.3.2 pin.
 - Pi: idle and mid-turn entry-file edits; idle and mid-turn atomic directory
   exchanges; a new extension path in settings; and redirecting the explicit path
   through a symlink. Each reload is invoked over RPC with
   `{"type":"prompt","message":"/probe-reload"}`. The command calls
   `await ctx.reload()` and records when the old command frame resumes. The default
-  entrypoint suffix is `.ts`, matching our host. To separately examine native ESM
+  entrypoint suffix is `.ts`, matching the Thalamus Pi extension. To examine native ESM
   caching, add `--pi-extension-suffix .mjs` and use a fresh output directory.
 
 Each turn requests three `probe_tick` tools and a final `SWAP_DONE` answer. In a

@@ -6,9 +6,14 @@ set -euo pipefail
 #
 #   probes/claude-code-linux/compaction-run.sh OUT_TARBALL [scenario-prefix ...]
 #
-# Stages the binary with fetch.sh (checksum-checked; network only for that), runs the
-# scenarios named by prefix (all when none), and packs each scenario's `out/` folder, the
-# per-scenario `summary.txt` digests and `summary-all.txt` into OUT_TARBALL. Also packs
+# This historical wrapper expects 2.1.318 under target/claude-code-linux-2.1.318/.
+# fetch.sh no longer stages that version, so this wrapper cannot run from a clean
+# checkout. To run scenarios with a separately staged 2.1.318 binary, pass its path
+# to compaction_probe.py with --claude.
+#
+# The wrapper runs the scenarios named by prefix (all when none) and packs each
+# scenario's `out/` folder, the per-scenario summaries and `summary-all.txt` into
+# OUT_TARBALL. It also packs
 # what the binary's own text says about the switches and the control requests the probe
 # asks about (`binary-*.txt`), read with grep from the binary's embedded source.
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -44,7 +49,7 @@ rm -f "$work/strings.txt"
 
 python3 "$here/compaction_probe.py" --claude "$claude" --out "$runs" --jobs "${JOBS:-2}" --only "$@"
 mkdir -p "$(dirname "$tarball")"
-# One copy of the mod as the probe ran it (our mod with the probe's compaction hook).
+# Keep a copy of the Thalamus plugin with the probe's compaction hook installed.
 first="$(ls -d "$runs"/*/plugin | head -1)"
 cp "$first/hooks/thalamus.mjs" "$runs/probe-mod-thalamus.mjs"
 (cd "$work" && tar cJf "$tarball" --exclude='runs/*/session' --exclude='runs/*/project' --exclude='runs/*/plugin' runs)

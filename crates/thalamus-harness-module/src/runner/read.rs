@@ -1560,7 +1560,7 @@ impl Runner {
                     .entry_page_later(
                         session_ref,
                         &session.lineage,
-                        super::store::entries::PageFrom::Range(low),
+                        low,
                         (high - low + 1) as usize,
                         super::store::entries::MAX_ENTRY_BYTES,
                     )
@@ -1769,7 +1769,7 @@ impl Runner {
             .entry_page_later(
                 session_ref,
                 &session.lineage,
-                super::store::entries::PageFrom::Range(index as u64),
+                index as u64,
                 1,
                 super::store::entries::MAX_ENTRY_BYTES,
             )

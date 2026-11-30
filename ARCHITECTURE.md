@@ -183,11 +183,12 @@ A Pi head runs the same runner with a different host:
   Pi's records come in as the holder's events, and each command goes out as one `mutate`
   line whose id carries the module instance's generation. It reads run state
   (`get_state`), stops a turn (`clear_queue`, then `abort`), and sets a run's model
-  (`set_model`, `set_thinking_level`). A Pi this instance started whose attach doesn't
-  arrive within 30 s is stopped through its holder (stdin closed first). A listed head
-  is started again; an on-demand launch instead refuses the send. A refused attach can
-  stop only the matching on-demand launch, not a listed head. An attach names the
-  Pi's launch token, checked by its hash, which the holder's record keeps; before the
+  (`set_model`, `set_thinking_level`). A listed head that hasn't attached within 30 s
+  of launch is stopped through its holder (stdin closed first) and started again. An
+  on-demand Pi has 10 s from launch to attach and report its installed tools; on timeout
+  the module stops it and refuses the send. A refused attach can stop only the matching
+  on-demand launch, not a listed head. An attach names the Pi's launch token, checked
+  by its hash, which the holder's record keeps; before the
   module has adopted the holder it is answered `503 recovering`. The extension attaches in
   the background, each attempt bounded at 25 s, and waits out an outage on its holder's
   link for up to 5 minutes; an attach that fails for good (refused, or still unanswered

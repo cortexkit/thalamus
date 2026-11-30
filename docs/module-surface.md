@@ -316,14 +316,17 @@ it, and sends every request to the module through that listener with the token a
 bearer. The holder checks the token and passes each request to the attached module
 instance; with none attached it answers `503 recovering`.
 
-A head whose Pi exits is started again after one second, doubling with each start that
-fails or exits within a minute, to at most a minute, and only once the old holder, keeper
-and Pi are proven gone. A Pi this module instance started whose attach doesn't come
-within 30 s is stopped through its holder and started again. An attach of a held Pi the
-module hasn't adopted yet is answered `503 recovering`. The module never stops a Pi
-because it refused its attach; the extension does. A request on the holder's link whose connection
-is refused, that times out or that is answered `5xx` is tried again until five minutes after
-its first failure. When the module refuses the extension's open outright, or the open is
+A listed head whose Pi exits is started again after one second, doubling with each start
+that fails or exits within a minute, to at most a minute, and only once the old holder,
+keeper and Pi are proven gone. If a listed head this module instance launched hasn't
+attached within 30 s, the module stops it through its holder and starts it again. An
+on-demand Pi has 10 s from launch to attach and report its installed tools; on timeout
+the module stops it and refuses the send. An attach of a held Pi the module hasn't adopted
+yet is answered `503 recovering`. On a definitive refusal, the module requests a stop
+only for the matching on-demand launch and only if it can still verify its holder. For
+a listed head, the extension asks Pi to shut down instead. The extension retries a request
+on the holder's link after a refused connection, timeout or `5xx` response, until five minutes
+after its first failure. When the module refuses the extension's open outright, or the open is
 still unanswered when those five minutes pass, the extension asks Pi to shut down, and
 the head is started again as after any exit. It does the same when the open's reply
 doesn't say `run_control: "rpc"`, which means the module drives Pi's turns over its RPC

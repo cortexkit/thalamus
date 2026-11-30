@@ -8,6 +8,40 @@ use std::{
     sync::Arc,
 };
 use thalamus_harness::ledger::{self, HARNESS_LEDGER_NAMESPACE, MIGRATIONS, MIGRATION_VERSION};
+
+impl Tx<'_> {
+    fn entry_page(
+        &self,
+        lineage: &str,
+        start: u64,
+        limit: usize,
+        max_bytes: usize,
+    ) -> rusqlite::Result<Page> {
+        let Page { catalog, entries } = self.entry_page_index(lineage, start, limit, max_bytes)?;
+        Ok(Page {
+            catalog,
+            entries: self.hydrate(entries)?,
+        })
+    }
+
+    fn full_entry_snapshot(&self, lineage: &str) -> rusqlite::Result<Page> {
+        let Page { catalog, entries } = self.full_entry_index(lineage)?;
+        Ok(Page {
+            catalog,
+            entries: self.hydrate(entries)?,
+        })
+    }
+
+    fn newest_entry(&self, lineage: &str) -> rusqlite::Result<Option<Entry>> {
+        let catalog = self.entry_catalog(lineage)?;
+        if catalog.end == catalog.first_ordinal {
+            return Ok(None);
+        }
+        let page = self.entry_page(lineage, catalog.end - 1, 1, MAX_ENTRY_BYTES)?;
+        Ok(page.entries.into_iter().next())
+    }
+}
+
 fn open_db(path: &Path) -> Arc<SqliteStore> {
     Arc::new(
         crate::removals::open(&StorageDescriptor {
@@ -464,7 +498,7 @@ fn entry_tag_rendered_round_trips_for_the_writing_run() {
                     .unwrap()
                     .tag_rendered
             );
-            let page = tx.entry_page("lineage", PageFrom::Range(0), 2, MAX_ENTRY_BYTES)?;
+            let page = tx.entry_page("lineage", 0, 2, MAX_ENTRY_BYTES)?;
             assert_eq!(
                 page.entries
                     .iter()
@@ -521,9 +555,9 @@ fn page_reads_only_returned_rows_and_bytes_with_indexed_plans() {
     let rows = seed(&store, 2048);
     store.snapshot("session", |tx| {
         // Warm the same query, then count actual body extraction on the real page.
-        tx.entry_page("lineage", PageFrom::Range(700), 100, MAX_ENTRY_BYTES)?;
+        tx.entry_page("lineage", 700, 100, MAX_ENTRY_BYTES)?;
         take_visits();
-        let page = tx.entry_page("lineage", PageFrom::Range(700), 100, MAX_ENTRY_BYTES)?;
+        let page = tx.entry_page("lineage", 700, 100, MAX_ENTRY_BYTES)?;
         assert_eq!(page.catalog.end, 2049);
         assert_eq!(page.entries.len(), 100);
         // Ordinal n holds row n - 1: a line's first entry takes ordinal 1.
@@ -538,23 +572,21 @@ fn page_reads_only_returned_rows_and_bytes_with_indexed_plans() {
         assert_eq!(visits.written_bytes, 0);
         assert_eq!(visits.rebuild_rows, 0);
         assert!(visits.vm_steps < 5000, "page scanned a prefix: {visits:?}");
-        for sql in [RANGE, TAIL] {
-            let plans: Vec<String> = tx.tx.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?
-                .query_map(params!["session", "lineage", 700, 100], |r| r.get(3))?.collect::<rusqlite::Result<_>>()?;
-            assert!(plans.iter().any(|p| p.contains("SEARCH harness_runner_entry USING PRIMARY KEY") && p.contains("ordinal>?")), "{plans:?}");
-            assert!(!plans.iter().any(|p| p.contains("SCAN ") || p.contains("TEMP B-TREE")), "{plans:?}");
-        }
+        let plans: Vec<String> = tx.tx.prepare(&format!("EXPLAIN QUERY PLAN {RANGE}"))?
+            .query_map(params!["session", "lineage", 700, 100], |r| r.get(3))?.collect::<rusqlite::Result<_>>()?;
+        assert!(plans.iter().any(|p| p.contains("SEARCH harness_runner_entry USING PRIMARY KEY") && p.contains("ordinal>?")), "{plans:?}");
+        assert!(!plans.iter().any(|p| p.contains("SCAN ") || p.contains("TEMP B-TREE")), "{plans:?}");
         let plan: String = tx.tx.query_row("EXPLAIN QUERY PLAN SELECT ordinal FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND mid=?3", params!["session", "lineage", "msg_700"], |r| r.get(3))?;
         assert!(plan.contains("harness_runner_entry_mid"), "{plan}");
         take_visits();
-        let capped = tx.entry_page("lineage", PageFrom::AfterMid("msg_699"), 500, rows[700].len() + rows[701].len())?;
+        let capped = tx.entry_page("lineage", 701, 500, rows[700].len() + rows[701].len())?;
         assert_eq!(capped.entries.iter().map(|e| e.ordinal).collect::<Vec<_>>(), [701, 702]);
         let visits = take_visits();
         assert_eq!(visits.body_rows, 2, "byte cap materialized lookahead bodies");
         assert_eq!(visits.body_bytes, rows[700].len() + rows[701].len());
-        let tail = tx.entry_page("lineage", PageFrom::Tail, 500, rows[2047].len())?;
-        assert_eq!(tail.entries.len(), 1);
-        assert_eq!(tail.entries[0].ordinal, 2048);
+        let last = tx.entry_page("lineage", 2048, 500, rows[2047].len())?;
+        assert_eq!(last.entries.len(), 1);
+        assert_eq!(last.entries[0].ordinal, 2048);
         let visits = take_visits();
         assert_eq!(visits.body_rows, 1);
         assert_eq!(visits.body_bytes, rows[2047].len());
@@ -563,44 +595,37 @@ fn page_reads_only_returned_rows_and_bytes_with_indexed_plans() {
 }
 
 #[test]
-fn range_after_mid_tail_and_byte_cap_return_exact_results() {
+fn entry_page_range_and_byte_cap_return_exact_results() {
     let (_, store) = fixture();
     let rows = seed(&store, 1000);
     store
         .snapshot("session", |tx| {
             take_visits();
             let cap = rows[700].len() + rows[701].len();
-            let page = tx.entry_page("lineage", PageFrom::AfterMid("msg_699"), 100, cap)?;
+            let start = tx.entry_ordinal("lineage", "msg_699")?.unwrap() + 1;
+            let page = tx.entry_page("lineage", start, 100, cap)?;
             assert_eq!(
                 page.entries.iter().map(|e| e.ordinal).collect::<Vec<_>>(),
                 [701, 702]
             );
-            let tail = tx.entry_page("lineage", PageFrom::Tail, 3, MAX_ENTRY_BYTES)?;
+            let last = tx.entry_page("lineage", 998, 3, MAX_ENTRY_BYTES)?;
             assert_eq!(
-                tail.entries.iter().map(|e| e.ordinal).collect::<Vec<_>>(),
+                last.entries.iter().map(|e| e.ordinal).collect::<Vec<_>>(),
                 [998, 999, 1000]
             );
-            assert_eq!(tail.entries[2].raw, rows[999]);
+            assert_eq!(last.entries[2].raw, rows[999]);
             let cap = rows[999].len();
-            let tail = tx.entry_page("lineage", PageFrom::Tail, 50, cap)?;
-            assert_eq!(tail.entries.len(), 1);
-            assert_eq!(tail.entries[0].ordinal, 1000);
+            let last = tx.entry_page("lineage", 1000, 50, cap)?;
+            assert_eq!(last.entries.len(), 1);
+            assert_eq!(last.entries[0].ordinal, 1000);
             assert!(tx
-                .entry_page("lineage", PageFrom::Range(0), 10, 10)
+                .entry_page("lineage", 0, 10, 10)
                 .unwrap_err()
                 .to_string()
                 .contains("reply_too_large"));
-            assert!(tx
-                .entry_page("lineage", PageFrom::AfterMid("absent"), 10, cap)
-                .is_err());
-            assert!(tx
-                .entry_page("lineage", PageFrom::Range(1001), 10, cap)?
-                .entries
-                .is_empty());
-            assert!(tx
-                .entry_page("lineage", PageFrom::Tail, 0, cap)?
-                .entries
-                .is_empty());
+            assert_eq!(tx.entry_ordinal("lineage", "absent")?, None);
+            assert!(tx.entry_page("lineage", 1001, 10, cap)?.entries.is_empty());
+            assert!(tx.entry_page("lineage", 1, 0, cap)?.entries.is_empty());
             let snapshot = tx.full_entry_snapshot("lineage")?;
             assert_eq!(snapshot.entries.len(), 1000);
             assert_eq!(snapshot.entries[700].raw, rows[700]);
@@ -638,7 +663,7 @@ fn page_catalog_active_lineage_and_summary_share_one_snapshot() {
             tx.tx.execute("UPDATE harness_runner_run_summary SET state='changed' WHERE lineage='old'", [])?;
         }
         write_tx.commit()?;
-        let page = tx.entry_page("old", PageFrom::Range(0), 100, MAX_ENTRY_BYTES)?;
+        let page = tx.entry_page("old", 0, 100, MAX_ENTRY_BYTES)?;
         assert_eq!(page.catalog.lineage, "old");
         assert_eq!(page.catalog.end, 2);
         assert_eq!(page.entries[0].raw, original);
@@ -653,9 +678,7 @@ fn page_catalog_active_lineage_and_summary_share_one_snapshot() {
                 "new"
             );
             assert_eq!(
-                tx.entry_page("new", PageFrom::Tail, 1, MAX_ENTRY_BYTES)?
-                    .entries[0]
-                    .mid,
+                tx.entry_page("new", 0, 1, MAX_ENTRY_BYTES)?.entries[0].mid,
                 "new"
             );
             Ok(())
@@ -710,7 +733,7 @@ fn stores_175000_entries_beyond_single_value_limit_and_pages() {
     store
         .snapshot("session", |tx| {
             take_visits();
-            let page = tx.entry_page("lineage", PageFrom::Range(170_001), 100, MAX_ENTRY_BYTES)?;
+            let page = tx.entry_page("lineage", 170_001, 100, MAX_ENTRY_BYTES)?;
             assert_eq!(page.catalog.end, 175_001);
             assert_eq!(page.entries.len(), 100);
             assert_eq!(page.entries[0].mid, "msg_170000");

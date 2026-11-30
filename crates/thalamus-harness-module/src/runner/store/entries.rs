@@ -22,7 +22,6 @@ pub(crate) enum EntryError {
     },
     Invalid(&'static str),
     UnknownLineage,
-    UnknownMid,
     /// The harness's store no longer holds a host message the runner numbered.
     ContentMissing {
         mid: String,
@@ -50,7 +49,6 @@ impl std::fmt::Display for EntryError {
             Self::StorageTooLarge { bytes } => write!(f, "entry_storage_too_large: entry requires {bytes} bytes, storage cap is {MAX_ENTRY_BYTES}"),
             Self::Invalid(reason) => write!(f, "invalid_entry: {reason}"),
             Self::UnknownLineage => f.write_str("unknown_lineage"),
-            Self::UnknownMid => f.write_str("unknown_mid"),
             Self::ContentMissing { mid } => write!(f, "content_missing: the harness no longer holds message {mid}"),
             Self::ServedBytesChanged { mid } => write!(f, "served_bytes_changed: message {mid} changed in the harness's store"),
             Self::ContentUnreadable(error) => write!(f, "content_unreadable: {error}"),
@@ -175,11 +173,6 @@ pub(crate) struct SourceCheckpoint<'a> {
     pub revision: Option<&'a str>,
     pub cursor: Option<&'a str>,
 }
-pub(crate) enum PageFrom<'a> {
-    Range(u64),
-    AfterMid(&'a str),
-    Tail,
-}
 #[derive(Debug)]
 pub(crate) struct Page {
     pub catalog: Catalog,
@@ -190,8 +183,6 @@ pub(super) const COLUMNS: &str = "ordinal, mid, raw, written_at, role, parent_mi
                       host_semantic_digest, entry_digest, run_id, delivered_as, anchor_mid, tag_rendered";
 const RANGE: &str = "SELECT ordinal, raw_bytes FROM harness_runner_entry
     WHERE session_ref=?1 AND lineage=?2 AND ordinal>=?3 ORDER BY ordinal LIMIT ?4";
-const TAIL: &str = "SELECT ordinal, raw_bytes FROM harness_runner_entry
-    WHERE session_ref=?1 AND lineage=?2 AND ordinal>=?3 ORDER BY ordinal DESC LIMIT ?4";
 /// The ordinals of a line's runner-written entries up to an ordinal
 /// ([`Tx::runner_written_through`]), from the origin index, which covers the query.
 const RUNNER_WRITTEN: &str = "SELECT ordinal FROM harness_runner_entry
@@ -1713,53 +1704,18 @@ impl Tx<'_> {
         )
     }
 
-    pub(crate) fn newest_entry(&self, lineage: &str) -> rusqlite::Result<Option<Entry>> {
-        self.tx.query_row(&format!("SELECT {COLUMNS} FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 ORDER BY ordinal DESC LIMIT 1"),
-            params![self.session_ref, lineage], extract).optional().and_then(|e| self.hydrate_one(e))
-    }
-
-    /// Size-only candidates do not materialize bodies. Fetch only the accepted range,
-    /// including for tail reads; never use OFFSET or decode an oversized lookahead.
-    pub(crate) fn entry_page(
-        &self,
-        lineage: &str,
-        from: PageFrom<'_>,
-        limit: usize,
-        max_bytes: usize,
-    ) -> rusqlite::Result<Page> {
-        let page = self.entry_page_index(lineage, from, limit, max_bytes)?;
-        Ok(Page {
-            catalog: page.catalog,
-            entries: self.hydrate(page.entries)?,
-        })
-    }
-
-    /// [`Self::entry_page`] without reading bodies back from the harness: an entry the
-    /// runner holds no body for keeps an empty `raw`.
+    /// Pick entries by size from an inclusive starting ordinal, then fetch only the
+    /// accepted range. Entries the runner holds no body for keep an empty `raw`.
     pub(crate) fn entry_page_index(
         &self,
         lineage: &str,
-        from: PageFrom<'_>,
+        start: u64,
         limit: usize,
         max_bytes: usize,
     ) -> rusqlite::Result<Page> {
         let catalog = self.entry_catalog(lineage)?;
-        let start = match from {
-            PageFrom::Range(n) => n,
-            PageFrom::AfterMid(mid) => {
-                self.entry_ordinal(lineage, mid)?
-                    .ok_or_else(|| refusal(EntryError::UnknownMid))?
-                    + 1
-            }
-            PageFrom::Tail => 0,
-        };
         let cap = max_bytes.min(MAX_ENTRY_BYTES);
-        let sql = if matches!(from, PageFrom::Tail) {
-            TAIL
-        } else {
-            RANGE
-        };
-        let mut statement = self.tx.prepare(sql)?;
+        let mut statement = self.tx.prepare(RANGE)?;
         let mut candidates = statement.query(params![
             self.session_ref,
             lineage,
@@ -1804,20 +1760,9 @@ impl Tx<'_> {
         Ok(Page { catalog, entries })
     }
 
-    /// Read the retained window for an explicit rebuild, never pre-cut content.
-    /// Ordinary ingest uses point lookups instead of materializing this window.
-    pub(crate) fn full_entry_snapshot(&self, lineage: &str) -> rusqlite::Result<Page> {
-        let page = self.full_entry_index(lineage)?;
-        Ok(Page {
-            catalog: page.catalog,
-            entries: self.hydrate(page.entries)?,
-        })
-    }
-
-    /// [`Self::full_entry_snapshot`] without reading bodies back from the harness: an
-    /// entry the runner holds no body for keeps an empty `raw`. For a caller comparing
-    /// the line with the harness's current copy, which may no longer hold a message it
-    /// deleted.
+    /// Read the retained window without fetching bodies from the harness. Entries the
+    /// runner holds no body for keep an empty `raw`, so callers can compare the line
+    /// with the harness even if it has deleted a message.
     pub(crate) fn full_entry_index(&self, lineage: &str) -> rusqlite::Result<Page> {
         let catalog = self.entry_catalog(lineage)?;
         let mut statement = self.tx.prepare(&format!("SELECT {COLUMNS} FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 ORDER BY ordinal"))?;

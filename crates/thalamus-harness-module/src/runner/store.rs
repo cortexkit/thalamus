@@ -140,7 +140,6 @@ pub(crate) mod call_times;
 pub(crate) mod dead_lines;
 pub(crate) mod deleted_calls;
 pub(crate) mod display_rules;
-#[allow(dead_code)]
 pub(crate) mod entries;
 pub(crate) mod entry_codec;
 pub(crate) mod handed_back_calls;
@@ -1988,7 +1987,7 @@ impl Store {
     ) -> Result<T, Error> {
         self.snapshot(session_ref, f)
     }
-    /// [`Tx::entry_page`], reading the bodies the runner doesn't hold back from the
+    /// [`Tx::entry_page_index`], reading the bodies the runner doesn't hold back from the
     /// harness only after the store's connection is released: that read can be a slow
     /// HTTP request, and every session's store work waits while the connection is held.
     /// The calling thread waits for the harness; [`Store::entry_page_later`] awaits it.
@@ -1996,12 +1995,12 @@ impl Store {
         &self,
         session_ref: &str,
         lineage: &str,
-        from: entries::PageFrom<'_>,
+        start: u64,
         limit: usize,
         max_bytes: usize,
     ) -> Result<entries::Page, Error> {
         let (mut page, read) = self.snapshot(session_ref, |tx| {
-            let mut page = tx.entry_page_index(lineage, from, limit, max_bytes)?;
+            let mut page = tx.entry_page_index(lineage, start, limit, max_bytes)?;
             let read = tx.body_read(&mut page.entries)?;
             Ok((page, read))
         })?;
@@ -2015,13 +2014,13 @@ impl Store {
         &self,
         session_ref: &str,
         lineage: &str,
-        from: entries::PageFrom<'_>,
+        start: u64,
         limit: usize,
         max_bytes: usize,
     ) -> Result<entries::Page, Error> {
         let (catalog, entries) = self
             .entries_later(session_ref, false, |tx| {
-                let page = tx.entry_page_index(lineage, from, limit, max_bytes)?;
+                let page = tx.entry_page_index(lineage, start, limit, max_bytes)?;
                 Ok((page.catalog, page.entries))
             })
             .await?;

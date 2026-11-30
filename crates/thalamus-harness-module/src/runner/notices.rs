@@ -271,7 +271,7 @@ impl Runner {
         let page = self.store.entry_page_unlocked(
             session_ref,
             lineage,
-            super::store::entries::PageFrom::Range(ordinal + 1),
+            ordinal + 1,
             calls.max(1),
             super::store::entries::MAX_ENTRY_BYTES,
         )?;

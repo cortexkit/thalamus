@@ -694,7 +694,7 @@ impl Runner {
         reference: &str,
         session: &SessionRecord,
     ) -> Result<Vec<Value>, Refusal> {
-        use super::store::entries::{PageFrom, MAX_ENTRY_BYTES};
+        use super::store::entries::MAX_ENTRY_BYTES;
         #[cfg(test)]
         super::tests_sweep_cost::count(
             "export walks under the session lock",
@@ -706,13 +706,7 @@ impl Runner {
         loop {
             let page = self
                 .store
-                .entry_page_later(
-                    reference,
-                    &session.lineage,
-                    PageFrom::Range(next),
-                    128,
-                    MAX_ENTRY_BYTES,
-                )
+                .entry_page_later(reference, &session.lineage, next, 128, MAX_ENTRY_BYTES)
                 .await?;
             if page.entries.is_empty() {
                 break;

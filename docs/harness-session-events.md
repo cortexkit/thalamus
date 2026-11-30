@@ -349,7 +349,7 @@ The body is exactly `SessionEvent::to_bytes()`, with no envelope or extra fields
   Retries preserve the original bytes and headers, including when the same key is submitted
   again with a later observation time.
 - `Ck-Content-Digest`: bare lowercase SHA-256 hex of the body bytes. The header spelling and
-  digest representation follow [Basal's public templates contract, line 220](https://github.com/cortexkit/basal/blob/master/docs/templates.md#L220).
+  digest representation follow [the lifecycle events section of Basal's templates contract](https://github.com/cortexkit/basal/blob/master/docs/templates.md#lifecycle-events).
 - `session_ref`: the correlation-only session hash.
 - `agent`: derived from the session's daemon-attested route scope, never from an event
   body or the caller's claimed agent. The stamp must match the recorded owner, scope
