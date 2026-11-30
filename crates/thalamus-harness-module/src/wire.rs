@@ -1452,9 +1452,7 @@ async fn run_inner(
                     .as_ref()
                     .map(|_| crate::claude_code::process::PINNED_VERSION.to_owned()),
                 restored,
-                crate::agent_streams::ContainerNaming::from_enabled(
-                    config.settings.agent_move_streams,
-                ),
+                crate::agent_data::STREAM_NAMING,
             ) {
                 Ok((ready, producer)) => {
                     health.runner(runner);

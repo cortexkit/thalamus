@@ -109,14 +109,6 @@ pub(crate) enum ContainerNaming {
 }
 
 impl ContainerNaming {
-    pub(crate) fn from_enabled(enabled: bool) -> Self {
-        if enabled {
-            Self::SessionRef
-        } else {
-            Self::Legacy
-        }
-    }
-
     fn container(self, session_ref: &str) -> String {
         match self {
             Self::Legacy => container_ref(session_ref),

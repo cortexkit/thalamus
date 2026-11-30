@@ -21,6 +21,13 @@ fn manifest_offers_the_exact_internal_agent_data_role_only_in_test_support() {
         .unwrap()
         .iter()
         .find(|role| role["service_id"] == "agent-data");
+    assert_eq!(
+        matches!(
+            data::STREAM_NAMING,
+            crate::agent_streams::ContainerNaming::SessionRef
+        ),
+        service.is_some()
+    );
     if cfg!(feature = "test-support") {
         assert_eq!(
             service.unwrap(),

@@ -174,11 +174,14 @@ fn the_move_container_is_the_unmodified_session_reference() {
 }
 
 #[tokio::test]
-async fn agent_move_streams_off_preserves_the_legacy_container_and_bytes() {
+async fn legacy_naming_preserves_the_shipping_container_and_bytes() {
     let rig = rig(StandInDoor::uploading());
     let path = rig.file_head(MOVE_HEAD, "head.jsonl", 1);
-    let mode =
-        ContainerNaming::from_enabled(crate::settings::Settings::default().agent_move_streams);
+    let mode = if cfg!(feature = "test-support") {
+        ContainerNaming::Legacy
+    } else {
+        crate::agent_data::STREAM_NAMING
+    };
     append(&path, &[r#"{"first":1}"#]);
     let mut driver = rig.driver(pacing(), false);
     driver.settle().await;

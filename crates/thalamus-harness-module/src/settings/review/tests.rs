@@ -29,7 +29,6 @@ fn review_applies_user_overlay_to_defaults_without_reading_the_snapshot_path() {
     assert_eq!(
         reviewed.effective,
         json!({
-            "agent_move_streams": false,
             "carry_containment": true,
             "claude_code": {"enabled": true, "fork_tools": true},
             "opencode2": {"enabled": true, "fork_tools": true, "drain_max_minutes": 10,
@@ -41,7 +40,6 @@ fn review_applies_user_overlay_to_defaults_without_reading_the_snapshot_path() {
         })
     );
     for (path, layer) in [
-        ("/agent_move_streams", Layer::Default),
         ("/pi/drain_max_minutes", Layer::User),
         ("/pi/env/EXTRA", Layer::User),
         ("/pi/fork_tools", Layer::Default),

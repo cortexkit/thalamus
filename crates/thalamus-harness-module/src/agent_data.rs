@@ -1,5 +1,6 @@
 //! Agent Runner's internal move participant.
 
+use crate::agent_streams::ContainerNaming;
 use cortexkit_role_agent_data::{
     self as role,
     describe::{sync_class, DescribeReply, Store},
@@ -17,6 +18,15 @@ pub(crate) mod freeze;
 
 /// Advertise and serve moves only in builds used to prove the move end to end.
 pub(crate) const DECLARED: bool = cfg!(feature = "test-support");
+
+/// The agent-data service uses a session reference to find its Engram backup when
+/// transferring the session to another computer. Only builds that register the
+/// service use session references as backup names.
+pub(crate) const STREAM_NAMING: ContainerNaming = if DECLARED {
+    ContainerNaming::SessionRef
+} else {
+    ContainerNaming::Legacy
+};
 
 pub(crate) const REF_KINDS: [(&str, &str); 3] = [
     (crate::opencode2::HARNESS, "opencode2-session"),

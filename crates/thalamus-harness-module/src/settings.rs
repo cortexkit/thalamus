@@ -98,8 +98,6 @@ macro_rules! settings_object {
 }
 
 settings_object!(Settings {
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
-    agent_move_streams: bool = false => |value| boolean(value, "Back up agent heads under their session references for moves. Enabling this uploads existing head histories again."),
     carry_containment: bool = true => |value| boolean(value, "Keep held hosts across a module restart when the daemon carries them."),
     payer: Payer = Payer::default() => |_| field(Payer::schema(), "Session billing declarations."),
     opencode2: OpenCode = OpenCode::default() => |_| field(OpenCode::schema(), "OpenCode 2 host settings."),
@@ -275,17 +273,12 @@ pub(crate) fn parse_layer(text: &str) -> Result<(Value, Settings), Problem> {
 }
 
 /// Approved views are already normalized; the module must not fill in defaults for
-/// keys the daemon did not deliver, except for opt-in settings added since approval.
+/// keys the daemon did not deliver, except that older views may omit `worker_server`.
 pub(crate) fn from_effective(value: &Value) -> Result<Settings, Problem> {
     validate(value)?;
     let mut view = value.clone();
-    // The daemon writes these defaults explicitly, but settings serialization omits
-    // them so an earlier approved view still round-trips.
-    if let Some(fields) = view.as_object_mut() {
-        if fields.get("agent_move_streams") == Some(&Value::Bool(false)) {
-            fields.remove("agent_move_streams");
-        }
-    }
+    // The daemon writes this default explicitly, but settings serialization omits it
+    // so a view approved before this field existed still round-trips.
     if let Some(opencode2) = view.get_mut("opencode2").and_then(Value::as_object_mut) {
         if opencode2.get("worker_server") == Some(&Value::Bool(false)) {
             opencode2.remove("worker_server");

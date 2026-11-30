@@ -2,15 +2,6 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "description": "Thalamus (Third-Party Harnesses) settings.",
   "properties": {
-    "agent_move_streams": {
-      "default": false,
-      "description": "Back up agent heads under their session references for moves. Enabling this uploads existing head histories again.",
-      "type": "boolean",
-      "x-ck-apply": "module_restart",
-      "x-ck-layers": [
-        "user"
-      ]
-    },
     "carry_containment": {
       "default": true,
       "description": "Keep held hosts across a module restart when the daemon carries them.",
