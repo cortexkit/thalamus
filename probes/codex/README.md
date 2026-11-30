@@ -11,7 +11,7 @@ evaluation**. They run the CLI directly and do not use a Thalamus host adapter.
 - The default binary path is `~/.local/bin/codex`. Resolving this symlink may lead into the installed package under `~/.codex/packages`; this reads the executable, **not** the user's config, auth or sessions.
 - Never substitute a real provider URL or key. The fixture generates responses, reasoning/compaction ciphertext placeholders and MCP output; these are not valid OpenAI encrypted payloads.
 - The `approval` scenario requests escalation for a harmless `printf` but declines it; it does not approve a native shell command. MCP `echo` is a separate Python child with no shell execution.
-- Each launched host has its own process group. `finally` releases held HTTP requests, terminates then kills every group (even if its leader already exited), reaps children and shuts down the HTTP listener. SIGINT/SIGTERM take the same cleanup path. Do not use SIGKILL on the Python parent: no program can run `finally` after SIGKILL. As with any supervisor, a machine crash requires an external sweeper.
+- Each launched host has its own process group. `finally` releases held HTTP requests, tries to stop and reap the direct children through their `Popen` handles, and shuts down the HTTP listener. If termination times out, it kills only that child. The cleanup path does not signal process groups or processes found by the optional census. SIGINT/SIGTERM take the same cleanup path. Do not use SIGKILL on the Python parent: no program can run `finally` after SIGKILL.
 
 ## Reproduce
 
@@ -24,7 +24,7 @@ python3 probes/codex/probe.py --codex "$HOME/.local/bin/codex" \
 python3 probes/codex/verify.py probes/codex/scratch/my-run
 ```
 
-The probe logs a version line, check names, HTTP request count, reaped child PIDs and remaining process groups. The verifier prints its Python version and runs **12 value-assertion tests** over actual captured HTTP request strings, RPC messages and process cleanup observations. It also checks known limitations (global AGENTS not suppressed by the project-doc limit, skills still enabled when hidden, reconstructed item IDs, stale historical cwd). A failed assertion should be investigated, not normalized into a successful protocol claim.
+The probe logs a version line, check names, HTTP request count, child PIDs and cleanup status. The verifier prints its Python version and runs **12 value-assertion tests** over actual captured HTTP request strings, RPC messages and process cleanup observations. It also checks known limitations (global AGENTS not suppressed by the project-doc limit, skills still enabled when hidden, reconstructed item IDs, stale historical cwd). A failed assertion should be investigated, not normalized into a successful protocol claim.
 
 Available scenarios: `lifecycle`, `tools`, `isolation`, `auto-compact`, `remote-compact`, `approval`, `gateway`, `exec`, `exec-isolation`, `mcp-server`, `all`. Use `all` for the verifier. Expect 34 HTTP requests and 16 managed Codex processes with the pinned version; generated IDs, ports, durations, paths and token estimates vary.
 
@@ -61,7 +61,7 @@ python3 probes/codex/verify.py probes/codex/my-evidence
 
 | Files | Observations |
 |---|---|
-| `summary.json`, `manifest.json` | Version, source commit, replies/end states, process-group cleanup, file hashes |
+| `summary.json`, `manifest.json` | Version, source commit, replies/end states, child cleanup and process census, file hashes |
 | `http.jsonl` | In arrival order: method/path/headers and exact incoming UTF-8 JSON string (`raw`); line numbers are request ordinals + 1 |
 | `sse.jsonl` | Exact synthetic SSE text emitted by the upstream fixture |
 | `lifecycle.jsonl`, `resume.jsonl`, `migration.jsonl` | Start, stale/valid steer, interrupt, read, new-process resume, copied-rollout resume |
@@ -79,5 +79,5 @@ App-server RPC records have `direction: in|out`. Some `in` records (approval rep
 
 - The gateway fixture really forwards a replacement input array to a second handler, changes the upstream Authorization header and returns its SSE to Codex. Acceptance proves no client-side history checksum blocks the rewrite; it does not establish real provider semantics or compaction quality.
 - No real ChatGPT/API-key authentication, real encrypted-reasoning validation, real model quota, human TUI, T3 Code installation, remote OS migration, managed enterprise policy injection, hooks or third-party plugins were exercised.
-- If the host refuses the optional process census, `cleanup` records the limitation and verifies only the probe's owned process groups.
+- If the host refuses the optional process census, `cleanup` records the limitation and checks only the direct children. The historical `remaining_process_groups` field lists the PIDs of direct children still alive, not a process-group census.
 - Exported evidence is a frozen observation, not proof of today's installed binary. Rerun the live probe after a Codex upgrade. This is an experimental external protocol and needs a version gate.

@@ -404,9 +404,11 @@ Only a visible caller naming a known key with the wrong event name receives
 `event_name_mismatch`, message `event_name mismatch: expected <stored>, got <given>`.
 
 Canonical bodies and their visibility metadata live in the leased SQLite database, in
-tables part of the `thalamus` migration chain (see [data model](data-model.md)). Retention
-is bounded by seven days and by 10,000 bodies; oldest retained rows are pruned first,
-including unpublished rows. Maintenance runs on the publisher worker and on retrieval.
+tables part of the `thalamus` migration chain (see [data model](data-model.md)). The
+publisher's periodic sweep removes acknowledged bodies older than seven days or outside
+the newest 10,000 retained rows. The sweep leaves unacknowledged bodies for retry, so
+the total can exceed 10,000. `events_get` applies the seven-day age limit on reads
+without deleting rows.
 
 ### Contract tests
 

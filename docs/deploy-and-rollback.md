@@ -54,9 +54,9 @@ question and neither answers the other's:
 - **The store's migration chains** (§2.1): can the staged build open the store, and can
   the rollback copy still open it afterwards?
 - **The live hosts' compatibility** (§2.2): can the staged build take over the hosts the
-  running module keeps alive across a restart (the shared OpenCode 2 server, and each
-  hosted Pi head, a Pi agent the module starts itself; each host is kept by its holder
-  process), or must they be stopped first?
+  running module keeps alive across a restart (the OpenCode 2 heads server, the optional
+  workers server, and hosted Pi processes, each kept by its own holder), or must they
+  be stopped first?
 
 A build that passes the first can still be unable to serve the hosts that are running,
 and a build that can serve them can still migrate the store past the rollback copy.
