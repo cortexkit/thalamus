@@ -173,6 +173,30 @@ fn a_waiting_view_is_checked_kept_once_and_removed() {
 }
 
 #[test]
+fn a_view_that_appears_before_publication_is_not_replaced() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = folder(dir.path());
+    let answer =
+        |checkpoint| json!({"view": first_view(), "tag_checkpoint": checkpoint}).to_string();
+    let first = answer(40);
+    let other = answer(41);
+    let result = put_with(&folder, "ses_moved", first.as_bytes(), |path| {
+        assert!(!path.exists());
+        std::fs::write(path, &other).unwrap();
+    });
+
+    assert_eq!(
+        result,
+        Err("a moved view already waits for ses_moved".into())
+    );
+    assert_eq!(
+        std::fs::read(folder.join("ses_moved.json")).unwrap(),
+        other.as_bytes()
+    );
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 1);
+}
+
+#[test]
 fn arguments_are_checked_before_anything_is_read() {
     let parse = |args: &[&str]| parse(args.iter().map(OsString::from).collect());
     assert_eq!(

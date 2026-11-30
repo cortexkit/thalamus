@@ -100,10 +100,9 @@ fn escape(value: &str) -> String {
     escaped
 }
 
-/// Write `bytes` under a partial name, then rename it into place. A newly created
-/// partial uses mode `0600`; an existing partial retains its permissions.
+/// Write `bytes` under a partial name with mode `0600`, then rename it into place.
 fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let name = path
         .file_name()
         .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "stop report path"))?;
@@ -118,6 +117,7 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
         .truncate(true)
         .mode(0o600)
         .open(&partial)?;
+    file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     file.write_all(bytes)?;
     file.sync_all()?;
     drop(file);
@@ -228,6 +228,22 @@ fn read_child(pid: libc::pid_t) -> Option<(Child, libc::pid_t)> {
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_stop_report_is_private_even_if_its_partial_was_not() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = crate::pin_tests::scratch("stop-report-mode");
+        let path = dir.join("stop-report.json");
+        let partial = dir.join(format!(".stop-report.json.{}.partial", std::process::id()));
+        std::fs::write(&partial, b"leftover").unwrap();
+        std::fs::set_permissions(&partial, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        write_atomically(&path, Report::new(1).render().as_bytes()).unwrap();
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(mode & 0o7777, 0o600);
+    }
 
     /// The report names a child of ours, as `/proc` reads it, and marks whether it leads its
     /// own group; each phase is kept when the next is written.

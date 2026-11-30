@@ -85,8 +85,18 @@ pub fn remove(dir: &Path, session: &str) -> Result<(), String> {
 }
 
 /// Put `bytes`, a checked provider answer, in the folder for `session`, owner-only.
-/// Refuses a view already waiting at the initial existence check.
+/// Never overwrites the destination, even if another writer publishes to it after
+/// the existence check.
 fn put(dir: &Path, session: &str, bytes: &[u8]) -> Result<PathBuf, String> {
+    put_with(dir, session, bytes, |_| {})
+}
+
+fn put_with(
+    dir: &Path,
+    session: &str,
+    bytes: &[u8],
+    before_publish: impl FnOnce(&Path),
+) -> Result<PathBuf, String> {
     use std::io::Write;
     let path = file(dir, session)?;
     #[cfg(unix)]
@@ -101,8 +111,9 @@ fn put(dir: &Path, session: &str, bytes: &[u8]) -> Result<PathBuf, String> {
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
             .map_err(|error| error.to_string())?;
     }
+    let already_waiting = || format!("a moved view already waits for {session}");
     if path.exists() {
-        return Err(format!("a moved view already waits for {session}"));
+        return Err(already_waiting());
     }
     let staged = dir.join(format!(".{session}.json.{}", std::process::id()));
     #[cfg(unix)]
@@ -115,15 +126,23 @@ fn put(dir: &Path, session: &str, bytes: &[u8]) -> Result<PathBuf, String> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let written = options
-        .open(&staged)
-        .and_then(|mut out| out.write_all(bytes).and_then(|()| out.sync_all()))
-        .and_then(|()| std::fs::rename(&staged, &path));
-    if let Err(error) = written {
-        let _ = std::fs::remove_file(&staged);
-        return Err(format!("writing {}: {error}", path.display()));
-    }
-    Ok(path)
+    let write_error = |error| format!("writing {}: {error}", path.display());
+    let written = {
+        let mut out = options.open(&staged).map_err(write_error)?;
+        out.write_all(bytes).and_then(|()| out.sync_all())
+    };
+    let published = written.map_err(write_error).and_then(|()| {
+        before_publish(&path);
+        std::fs::hard_link(&staged, &path).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::AlreadyExists {
+                already_waiting()
+            } else {
+                write_error(error)
+            }
+        })
+    });
+    let _ = std::fs::remove_file(&staged);
+    published.map(|()| path)
 }
 
 #[derive(Debug, PartialEq, Eq)]

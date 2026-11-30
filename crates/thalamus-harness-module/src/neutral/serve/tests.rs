@@ -382,6 +382,20 @@ fn read_of(select: Select) -> ReadRequest {
     ReadRequest::new(select, Detail::Full)
 }
 
+#[test]
+fn reading_after_the_maximum_ordinal_needs_nothing_before_the_window() {
+    let base = WindowBase {
+        through: "a1".into(),
+        ordinal: u64::MAX,
+        checkpoint: 2,
+    };
+    let page = read_of(Select::After {
+        after_ordinal: Some(u64::MAX),
+        limit: Some(1),
+    });
+    assert_eq!(before_window(&page, &[], &base), None);
+}
+
 /// A read the window can't answer needs from before the cut only what the window lacks:
 /// the messages it doesn't hold, the numbers at or below the cut's checkpoint, or the
 /// entries from a page's first on.

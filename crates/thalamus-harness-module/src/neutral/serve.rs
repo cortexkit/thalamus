@@ -241,8 +241,9 @@ pub enum Before {
 /// What `request`, a `session.entries` read, needs from before the window `entries`
 /// after `base`'s cut. A read from an ordinal before the cut needs the entries from
 /// there on; one with neither a count nor a size to stop at needs all of them up to the
-/// cut, which the caller weighs against reading the whole transcript. `None` for a
-/// selector this runner doesn't know, which [`serve`] refuses.
+/// cut, which the caller weighs against reading the whole transcript. `None` when an
+/// `after` read needs nothing before the window, or for an unknown selector, which
+/// [`serve`] refuses.
 pub fn before_window(
     request: &ReadRequest,
     entries: &[Entry],
@@ -250,7 +251,10 @@ pub fn before_window(
 ) -> Option<Before> {
     match &request.select {
         Select::After { after_ordinal, .. } => {
-            let from = after_ordinal.map_or(1, |after| after + 1);
+            let from = match after_ordinal {
+                Some(after) => after.checked_add(1)?,
+                None => 1,
+            };
             (from <= base.ordinal).then_some(Before::From(from))
         }
         Select::Mids { mids } => {
