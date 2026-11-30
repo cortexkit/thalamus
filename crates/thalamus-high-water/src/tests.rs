@@ -621,6 +621,23 @@ fn top_up_reserves_ahead_past_three_quarters_of_a_block() {
 }
 
 #[test]
+fn top_up_does_not_overflow_with_the_largest_block() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = store_path(dir.path());
+    let families = [Family {
+        block: u64::MAX,
+        ..TAGS
+    }];
+    let (store, handle) = open_with(dir.path(), Config::new(MODULE, &path, &families));
+    allocate(&store, &handle, "s").unwrap();
+    assert!(!handle.top_up().unwrap());
+    assert_eq!(
+        sidecar_body(dir.path()).families["tags"].reserved_end,
+        u64::MAX
+    );
+}
+
+#[test]
 fn a_lower_writer_fence_than_the_sidecar_saw_is_reported_only() {
     let dir = tempfile::tempdir().unwrap();
     {

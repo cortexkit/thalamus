@@ -812,10 +812,7 @@ async fn idle_feed_wakes_do_not_reopen_the_ack_route_after_a_lost_ack() {
     assert_eq!(failures.len(), 1, "consecutive failures are rate-limited");
     assert_eq!(failures[0]["provider"], "aft");
     assert_eq!(failures[0]["code"], "ack_rejected");
-    assert!(failures[0]["error"]
-        .as_str()
-        .unwrap()
-        .contains("the provider refused the cursor"));
+    assert_eq!(failures[0]["outcome"], "provider_error");
 
     tokio::time::sleep(LATE_ACK_WARN_INTERVAL).await;
     provider.feed.add("unclaimed", "event-3", "one more answer");

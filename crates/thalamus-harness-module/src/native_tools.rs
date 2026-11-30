@@ -1316,8 +1316,8 @@ fn same_late_source(a: &Arc<dyn LateSource>, b: &Arc<dyn LateSource>) -> bool {
 /// Why one read of a late-results feed through one source failed.
 #[derive(Debug)]
 pub(crate) struct LateReadError {
-    /// The tool outcome for diagnostics, boxed to keep the feed's error path small.
-    outcome: Box<Outcome>,
+    /// The outcome's kind without any provider message or detail.
+    kind: &'static str,
     /// `open` when the route to the provider could not be opened, `read` when the
     /// request on it failed.
     stage: &'static str,
@@ -1327,20 +1327,20 @@ pub(crate) struct LateReadError {
 }
 impl From<Outcome> for LateReadError {
     fn from(outcome: Outcome) -> Self {
-        let code = match &outcome {
-            Outcome::ProviderError { code, .. } | Outcome::OutcomeUnknown { code, .. } => {
-                code.clone()
-            }
-            Outcome::ProviderUnavailable { .. } => "provider_unavailable".into(),
-            Outcome::DeadlineExceeded => "deadline_exceeded".into(),
-            Outcome::Cancelled => "cancelled".into(),
-            Outcome::SessionScopeMissing => "session_scope_missing".into(),
-            Outcome::Completed { .. } | Outcome::UpgradeCutoff => "unexpected_outcome".into(),
+        let (kind, code) = match outcome {
+            Outcome::ProviderError { code, .. } => ("provider_error", Some(code)),
+            Outcome::OutcomeUnknown { code, .. } => ("outcome_unknown", Some(code)),
+            Outcome::ProviderUnavailable { .. } => ("provider_unavailable", None),
+            Outcome::DeadlineExceeded => ("deadline_exceeded", None),
+            Outcome::Cancelled => ("cancelled", None),
+            Outcome::SessionScopeMissing => ("session_scope_missing", None),
+            Outcome::Completed { .. } => ("completed", Some("unexpected_outcome".into())),
+            Outcome::UpgradeCutoff => ("upgrade_cutoff", Some("unexpected_outcome".into())),
         };
         Self {
-            outcome: Box::new(outcome),
+            kind,
             stage: "read",
-            code,
+            code: code.unwrap_or_else(|| kind.into()),
         }
     }
 }
@@ -1570,7 +1570,7 @@ impl StreamHealth {
             .unwrap_or_else(|p| p.into_inner());
         if last.is_none_or(|last| now - last >= LATE_ACK_WARN_INTERVAL) {
             *last = Some(now);
-            tracing::warn!(target: "native_tools", provider, code = %error.code, error = ?error.outcome,
+            tracing::warn!(target: "native_tools", provider, code = %error.code, outcome = error.kind,
                 "a provider's late-results acknowledgement failed");
         }
     }

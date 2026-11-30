@@ -757,8 +757,8 @@ impl HighWater {
             let Some(record) = next.families.get_mut(*name) else {
                 continue;
             };
-            if committed.saturating_add(family.block - family.block * 3 / 4) >= record.reserved_end
-            {
+            // The unspent quarter rounds up, so the three-quarter threshold rounds down.
+            if committed.saturating_add(family.block.div_ceil(4)) >= record.reserved_end {
                 record.reserved_end = record.reserved_end.saturating_add(family.block);
                 record.reserved_at = committed;
                 due = true;

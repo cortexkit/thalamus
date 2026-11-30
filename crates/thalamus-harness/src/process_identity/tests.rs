@@ -376,6 +376,26 @@ fn owned_process_refuses_signals_after_reap() {
     );
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+fn owned_process_does_not_journal_a_signal_to_a_zombie() {
+    use std::process::{Command, Stdio};
+
+    let mut child = OwnedChild::spawn(
+        Command::new("/bin/sh")
+            .args(["-c", "read -r line"])
+            .stdin(Stdio::piped()),
+    )
+    .unwrap();
+    let process = child.process();
+    drop(child.stdin.take());
+    child.wait_for_exit().unwrap();
+    assert!(!process.is_reaped());
+    assert!(!process.signal(TERM).unwrap());
+    child.wait().unwrap();
+    assert_eq!(process.journal(), [ProcessEvent::Reaped]);
+}
+
 /// macOS can answer EPERM for a process that has exited and is not yet reaped. That means
 /// nothing is left to signal, never an error that aborts a host's stop path.
 #[cfg(target_os = "macos")]

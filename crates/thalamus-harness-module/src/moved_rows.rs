@@ -13,8 +13,8 @@
 //! against the server (`crate::opencode2::driver`). A file once taken is renamed
 //! `<session id>.jsonl.taken` and never read again.
 //!
-//! The command works whether the module is running or stopped, and writes nothing but
-//! that file. It reads the file as a stream, never whole into memory.
+//! The command works whether the module is running or stopped. It reads the file as a
+//! stream, never whole into memory.
 
 use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
@@ -269,10 +269,47 @@ fn check_copy(input: impl BufRead, mut out: impl Write) -> Result<Checked, Strin
     })
 }
 
+fn check_uninstalled(dir: &Path, session: &str, path: &Path) -> Result<(), String> {
+    if path.exists() {
+        return Err(format!("moved rows already wait for {session}"));
+    }
+    if taken_file(dir, session)?.exists() {
+        return Err(format!("moved rows of {session} were already taken in"));
+    }
+    Ok(())
+}
+
+fn lock_install(dir: &Path) -> Result<std::fs::File, String> {
+    let path = dir.join(".install.lock");
+    #[cfg(unix)]
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(windows)]
+    let mut options = broca_owner_only::OpenOptions::new();
+    options.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options
+        .open(&path)
+        .map_err(|error| format!("opening {}: {error}", path.display()))?;
+    file.lock()
+        .map_err(|error| format!("locking {}: {error}", path.display()))?;
+    Ok(file)
+}
+
 /// Check the rows file `from` and put a copy in the folder for `session`, owner-only.
-/// Check both the waiting and taken paths before copying. Publication cannot replace a
-/// file at the waiting path, but it does not recheck the taken path.
 fn install(dir: &Path, session: &str, from: &Path) -> Result<(PathBuf, Checked), String> {
+    install_with(dir, session, from, || {})
+}
+
+fn install_with(
+    dir: &Path,
+    session: &str,
+    from: &Path,
+    before_copy: impl FnOnce(),
+) -> Result<(PathBuf, Checked), String> {
     let path = file(dir, session)?;
     #[cfg(unix)]
     std::fs::create_dir_all(dir).map_err(|error| format!("creating {}: {error}", dir.display()))?;
@@ -286,12 +323,8 @@ fn install(dir: &Path, session: &str, from: &Path) -> Result<(PathBuf, Checked),
         std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
             .map_err(|error| error.to_string())?;
     }
-    if path.exists() {
-        return Err(format!("moved rows already wait for {session}"));
-    }
-    if taken_file(dir, session)?.exists() {
-        return Err(format!("moved rows of {session} were already taken in"));
-    }
+    check_uninstalled(dir, session, &path)?;
+    before_copy();
     let input = std::fs::File::open(from)
         .map_err(|error| format!("reading {}: {error}", from.display()))?;
     let staged = dir.join(format!(".{session}.jsonl.{}", std::process::id()));
@@ -314,19 +347,19 @@ fn install(dir: &Path, session: &str, from: &Path) -> Result<(PathBuf, Checked),
         let out = out.into_inner().map_err(|error| error.to_string())?;
         out.sync_all().map_err(|error| error.to_string())?;
         drop(out);
-        rename_new(&staged, &path).map_err(|error| match error.kind() {
+        // Serialize installers across the final check and publication. The driver
+        // links the taken name before removing the waiting name, so one of the two
+        // names always exists during intake without the driver taking this lock.
+        let _lock = lock_install(dir)?;
+        check_uninstalled(dir, session, &path)?;
+        std::fs::hard_link(&staged, &path).map_err(|error| match error.kind() {
             std::io::ErrorKind::AlreadyExists => format!("moved rows already wait for {session}"),
             _ => format!("writing {}: {error}", path.display()),
         })?;
         Ok(checked)
     })();
-    match written {
-        Ok(checked) => Ok((path, checked)),
-        Err(error) => {
-            let _ = std::fs::remove_file(&staged);
-            Err(error)
-        }
-    }
+    let _ = std::fs::remove_file(&staged);
+    written.map(|checked| (path, checked))
 }
 
 /// How a pass finds its way in a rows file before it takes it in: how many lines it has,

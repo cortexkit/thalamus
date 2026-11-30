@@ -196,12 +196,9 @@ impl Writer {
 /// uses a protected owner+SYSTEM DACL and flushes file contents, but cannot fsync
 /// directory entries, so a published rename may not survive power loss. Rust's `sync_all`
 /// issues `F_FULLFSYNC` on macOS, where plain `fsync` leaves data in the drive's cache.
-///
-/// The temporary file is opened with `create_new`. An existing entry refuses the open;
-/// error cleanup still attempts to remove the temporary pathname.
 fn replace_private(path: &Path, bytes: &[u8], _writer: &Writer) -> std::io::Result<()> {
     #[cfg(unix)]
-    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    use std::os::unix::fs::PermissionsExt;
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let dir = path
         .parent()
@@ -232,32 +229,66 @@ fn replace_private(path: &Path, bytes: &[u8], _writer: &Writer) -> std::io::Resu
         std::process::id(),
         COUNTER.fetch_add(1, Ordering::Relaxed)
     ));
-    let result = (|| {
-        #[cfg(unix)]
-        let mut options = std::fs::OpenOptions::new();
-        #[cfg(windows)]
-        let mut options = broca_owner_only::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
+    publish_private(path, &dir, &temporary, bytes, _writer)
+}
+
+fn publish_private(
+    path: &Path,
+    dir: &Path,
+    temporary: &Path,
+    bytes: &[u8],
+    _writer: &Writer,
+) -> std::io::Result<()> {
+    #[cfg(unix)]
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(windows)]
+    let mut options = broca_owner_only::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
-        let mut file = options.open(&temporary)?;
+    }
+    // A failed create does not make the existing entry ours to clean up.
+    let mut file = options.open(temporary)?;
+    let result = (|| {
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
-        std::fs::rename(&temporary, path)?;
-        #[cfg(test)]
-        {
-            _writer.replacements.fetch_add(1, Ordering::Relaxed);
-            if _writer.fail_directory_sync.swap(false, Ordering::Relaxed) {
-                return Err(std::io::Error::other("injected directory sync failure"));
-            }
-        }
-        crate::restore_install::sync_dir(&dir)
+        std::fs::rename(temporary, path)
     })();
     if result.is_err() {
-        let _ = std::fs::remove_file(&temporary);
+        let _ = std::fs::remove_file(temporary);
     }
-    result
+    result?;
+    #[cfg(test)]
+    {
+        _writer.replacements.fetch_add(1, Ordering::Relaxed);
+        if _writer.fail_directory_sync.swap(false, Ordering::Relaxed) {
+            return Err(std::io::Error::other("injected directory sync failure"));
+        }
+    }
+    crate::restore_install::sync_dir(dir)
+}
+
+#[test]
+fn a_preexisting_temporary_sidecar_is_not_removed() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join(SIDECAR_FILE);
+    let temporary = root.path().join("sidecar.tmp");
+    std::fs::write(&temporary, b"other writer").unwrap();
+
+    let error = publish_private(
+        &path,
+        root.path(),
+        &temporary,
+        b"new sidecar",
+        &Writer::default(),
+    )
+    .unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(std::fs::read(temporary).unwrap(), b"other writer");
+    assert!(!path.exists());
 }
 
 #[cfg(all(test, windows))]

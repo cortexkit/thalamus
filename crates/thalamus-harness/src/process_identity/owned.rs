@@ -226,7 +226,7 @@ impl OwnedProcess {
             let _ = signal;
             Err(IdentityError::UnsupportedPlatform)
         };
-        if sent.is_ok() {
+        if matches!(sent, Ok(true)) {
             reapable.record(ProcessEvent::Signalled(signal));
         }
         sent

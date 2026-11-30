@@ -35,6 +35,7 @@ fn a_rows_file_is_checked_copied_owner_only_and_never_replaced() {
         use std::os::unix::fs::PermissionsExt;
         let mode = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(&path), 0o600);
+        assert_eq!(mode(&folder.join(".install.lock")), 0o600);
         assert_eq!(mode(&folder), 0o700);
     }
     assert_eq!(waiting(&folder, "ses_moved").unwrap(), Some(path.clone()));
@@ -71,9 +72,38 @@ fn a_rows_file_is_checked_copied_owner_only_and_never_replaced() {
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
         .collect();
     assert!(
-        names.iter().all(|name| !name.starts_with('.')),
+        names
+            .iter()
+            .all(|name| !name.starts_with('.') || name == ".install.lock"),
         "nothing left staged: {names:?}"
     );
+}
+
+#[test]
+fn a_concurrent_install_is_refused_after_the_first_file_is_taken() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = folder(dir.path());
+    let session = "ses_moved";
+    let first = dir.path().join("first.jsonl");
+    let second = dir.path().join("second.jsonl");
+    let first_rows = text(&[row("first")]);
+    std::fs::write(&first, &first_rows).unwrap();
+    std::fs::write(&second, text(&[row("second")])).unwrap();
+
+    let result = install_with(&folder, session, &second, || {
+        install(&folder, session, &first).unwrap();
+        mark_taken(&folder, session).unwrap();
+    });
+    assert_eq!(
+        result.unwrap_err(),
+        "moved rows of ses_moved were already taken in"
+    );
+    assert_eq!(waiting(&folder, session).unwrap(), None);
+    assert_eq!(
+        std::fs::read_to_string(taken_file(&folder, session).unwrap()).unwrap(),
+        first_rows
+    );
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 2);
 }
 
 #[test]

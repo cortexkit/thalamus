@@ -516,6 +516,30 @@ fn catalog_failure_log_lines_carry_no_provider_text() {
     assert!(logged.contains("missing field `"), "{logged}");
 }
 
+#[test]
+fn late_ack_warning_carries_no_provider_message_or_detail() {
+    use crate::logging::tests::{fields, Lines};
+
+    let (lines, _guard) = Lines::of(&["a provider's late-results acknowledgement failed"]);
+    let error = Outcome::ProviderError {
+        code: "ack_rejected".into(),
+        message: "private provider message".into(),
+        detail: json!({"path": "/private/provider/path"}),
+    };
+    StreamHealth::default().ack_failed("aft", &error.into());
+
+    let logged = lines.taken();
+    assert_eq!(logged.len(), 1);
+    assert_eq!(
+        logged[0].fields,
+        fields(&[
+            ("provider", "aft"),
+            ("code", "ack_rejected"),
+            ("outcome", "provider_error"),
+        ])
+    );
+}
+
 pub(super) fn freeze_ledger() -> (tempfile::TempDir, SharedLedger) {
     let root = tempfile::tempdir().unwrap();
     let (_, ledger) = crate::tests::open(&root.path().join("ledger.db"));
