@@ -886,9 +886,6 @@ pub trait Host: Send + Sync {
     ) -> Result<(), crate::Error> {
         Ok(())
     }
-    /// Move a live host to a newer epoch of its session's scope. Hosts that open no
-    /// routes of their own under the scope ignore it.
-    async fn rescope(&self, _key: &str, _session: &SessionId, _scope: &SessionScope) {}
     /// Whether this host can run a model of `provider`. A host that can't would refuse
     /// the prompt only after the send was admitted, so admission asks first.
     fn serves_provider(&self, _provider: &str) -> bool {

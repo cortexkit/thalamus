@@ -2425,8 +2425,7 @@ impl Runner {
                 binding.stamp.as_ref(),
             );
         }
-        self.follow_scope(session_ref, guard, &mut session, binding)
-            .await?;
+        self.follow_scope(session_ref, &mut session, binding);
         let structured = self.structured_admit(binding, &object, Some(&session))?;
         self.accept_boxed(
             session_ref,
@@ -3848,33 +3847,20 @@ pub(super) fn scope_to_follow(
 
 impl Runner {
     /// Moves `session` to its scope's newer epoch when the owner's call on `binding` names
-    /// one (`scope_to_follow`), and tells its host, whose routes for the session open
-    /// under it. The record is changed in memory only; the caller stores it with the rest
-    /// of its change. Answers the scope it moved to.
-    pub(super) async fn follow_scope(
+    /// one (`scope_to_follow`). The record is changed in memory only; the caller stores it
+    /// with the rest of its change, and the session's tool routes open under the stored
+    /// scope from then on. Answers the scope it moved to.
+    pub(super) fn follow_scope(
         &self,
         session_ref: &str,
-        guard: &mut Option<super::session_lock::SessionGuard>,
         session: &mut SessionRecord,
         binding: &Binding,
-    ) -> Result<Option<crate::management::SessionScope>, Refusal> {
-        let Some(scope) = scope_to_follow(session, binding) else {
-            return Ok(None);
-        };
+    ) -> Option<crate::management::SessionScope> {
+        let scope = scope_to_follow(session, binding)?;
         tracing::info!(target: "runner", session_ref, epoch = scope.epoch,
             project_id = scope.project_id.as_deref().unwrap_or(""), "session follows its scope's new epoch");
         session.launch.scope = Some(scope.clone());
-        if let Some(host) = session.host.clone() {
-            if let Ok(selected) = self.host_for(session) {
-                let key = session.key.clone();
-                let moved = scope.clone();
-                self.session_io(session_ref, guard, async move {
-                    selected.rescope(&key, &host.id, &moved).await;
-                })
-                .await?;
-            }
-        }
-        Ok(Some(scope))
+        Some(scope)
     }
 
     /// Only the send that starts a run asks routing before handing over. A concurrent

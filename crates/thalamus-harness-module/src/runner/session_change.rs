@@ -621,8 +621,7 @@ impl Runner {
         // since the daemon refuses a route under an epoch that has ended (a head whose
         // scope was registered again after it ended). The host is told now; the record
         // keeps the new epoch only if the change is accepted.
-        self.follow_scope(&session_ref, &mut guard, &mut session, binding)
-            .await?;
+        self.follow_scope(&session_ref, &mut session, binding);
         let scope = session.launch.scope.clone().ok_or_else(|| {
             Refusal::new(
                 errors::INVALID_PARAMS,
