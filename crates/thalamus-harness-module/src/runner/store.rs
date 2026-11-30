@@ -1773,6 +1773,10 @@ impl Store {
         // commit (after).
         let erase_began = std::cell::Cell::new(None::<std::time::Instant>);
         let erase_ended = std::cell::Cell::new(None::<std::time::Instant>);
+        // Within the erase: when the retirement's own work ends, and when the batched
+        // writes it left are flushed, so a long erase names which of the three took it.
+        let work_ended = std::cell::Cell::new(None::<std::time::Instant>);
+        let flushed = std::cell::Cell::new(None::<std::time::Instant>);
         let result = self
             .db
             .remove(kind, ids, |tx, _| {
@@ -1801,6 +1805,7 @@ impl Store {
                     payer: payer.as_deref(),
                 };
                 let value = f(&mut handle)?;
+                work_ended.set(Some(std::time::Instant::now()));
                 line_changed.set(handle.line_changed.get());
                 let lifetime = handle.lifetime_changed.get();
                 let finished = handle.finished_runs.take();
@@ -1818,6 +1823,7 @@ impl Store {
                 let refusal = refusal_index.next_or_none(tx, session_ref, &endings);
                 let touched = handle.session_record_changes.take();
                 let appended = handle.flush()? || lifetime;
+                flushed.set(Some(std::time::Instant::now()));
                 let session_records = self.session_record_commit(touched);
                 let native = native.map(|next| {
                     (
@@ -1843,9 +1849,14 @@ impl Store {
         if let (Some(began), Some(ended)) = (erase_began.get(), erase_ended.get()) {
             if timing.started.elapsed() > LONG_WRITER_CALL {
                 let ms = |d: std::time::Duration| d.as_millis() as u64;
+                let work = work_ended.get().unwrap_or(ended);
+                let flush = flushed.get().unwrap_or(ended);
                 tracing::warn!(target: "store", session = session_ref,
                     before_erase_ms = ms(began - timing.started),
                     erase_ms = ms(ended - began),
+                    work_ms = ms(work - began),
+                    flush_ms = ms(flush.saturating_duration_since(work)),
+                    after_flush_ms = ms(ended.saturating_duration_since(flush)),
                     commit_ms = ms(ended.elapsed()),
                     "long removal phases");
             }
