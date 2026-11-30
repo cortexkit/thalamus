@@ -60,7 +60,8 @@ holds the integration tests, including `real_daemon_e2e.rs` against a real daemo
   in `runner.rs` (`OPS_OPENCODE2`, `GROUPS_OPENCODE2`, `OPS_PI`, `GROUPS_PI`,
   `OPS_CLAUDE_CODE`, `GROUPS_CLAUDE_CODE`) only once
   the host serves it end to end, and [docs/harness-llm-runner.md](docs/harness-llm-runner.md).
-  The `role.describe` tests pin each list.
+  The `role.describe` tests pin the exact OpenCode 2 and Pi lists and check selected
+  Claude Code operations and capability groups.
 - **Host behaviour**: the host's module (`opencode2*`, `pi_head*`, `claude_code*`) behind
   `runner::host::Host`, with the matching change in its plugin or extension. Keep the
   runner host-neutral.
