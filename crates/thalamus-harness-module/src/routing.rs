@@ -1199,10 +1199,18 @@ impl Relay {
         self.set_account_event(session, run, event);
     }
 
-    /// A finished model step of `run` was stored: the run went on, so nothing the relay
-    /// learned before about its account explains how it ends.
+    /// A finished model step clears stale account errors, but not a capacity pause.
+    /// The host can ask for its next request's account before the runner finishes
+    /// storing the previous step. That step cannot show that the held request resumed.
     pub(crate) fn answered(&self, session: &str, run: &str) {
-        self.set_account_event(session, run, None);
+        let mut events = self
+            .account_events
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let key = (session.to_owned(), run.to_owned());
+        if !matches!(events.get(&key), Some(AccountEvent::Capacity(_))) {
+            events.remove(&key);
+        }
     }
 
     /// The account event `run`'s error is to be built from when the run ends in error:

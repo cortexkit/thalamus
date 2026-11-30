@@ -269,7 +269,7 @@ async fn routing_capacity_refusal_names_only_the_absolute_reset_for_waiting_call
 }
 
 #[tokio::test]
-async fn routing_capacity_pause_is_cleared_by_a_served_report_or_finished_step() {
+async fn routing_capacity_pause_survives_a_late_step_but_clears_on_a_served_report() {
     let fake = Fake::new();
     let relay = Relay::new(fake.clone());
     let sample = capacity_refusal_sample();
@@ -290,17 +290,22 @@ async fn routing_capacity_pause_is_cleared_by_a_served_report_or_finished_step()
             .provider_code,
         "account_selection_final"
     );
-    for clear in ["served", "step"] {
-        relay.note_selection("s", "r", &selection, true, true);
-        assert!(relay.capacity_pause("s", "r").is_some());
-        if clear == "served" {
-            relay.report("s", 1, &json!({"account_id":"own", "outcome":"served"}));
-        } else {
-            relay.answered("s", "r");
-        }
-        assert!(relay.capacity_pause("s", "r").is_none());
-        assert!(relay.account_wait("s", "r").is_none());
-    }
+    relay.answered("s", "r");
+    assert!(relay.account_wait("s", "r").is_none());
+
+    relay.note_selection("s", "r", &selection, true, true);
+    let pause = relay.capacity_pause("s", "r").expect("a capacity pause");
+    // The previous request's completed step can arrive after the next request's refusal.
+    relay.answered("s", "r");
+    assert_eq!(
+        relay.capacity_pause("s", "r"),
+        Some(pause),
+        "a late step completion must not clear the next request's pause"
+    );
+
+    relay.report("s", 1, &json!({"account_id":"own", "outcome":"served"}));
+    assert!(relay.capacity_pause("s", "r").is_none());
+    assert!(relay.account_wait("s", "r").is_none());
 }
 
 #[tokio::test(start_paused = true)]
