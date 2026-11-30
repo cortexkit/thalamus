@@ -7,9 +7,10 @@ and `turn_ended`, as module `thalamus-harness`, for the OpenCode 2, Pi and Claud
 sessions it hosts. The intent is that CortexKit modules and flows follow sessions through
 these events instead of watching harness hosts themselves.
 
-The Rust types, the subject function and the mapping from the harness adapters' internal
-events live in `crates/thalamus-harness/src/session_events.rs`. Example payloads, with the
-inputs that produce them and payloads a decoder must refuse, are in
+The Rust types and the mapping from the harness adapters' internal events live in
+`crates/thalamus-harness/src/session_events.rs`. The module publisher builds subjects
+with the shared bus naming library. Example payloads, with the inputs that produce them
+and payloads a decoder must refuse, are in
 `crates/thalamus-harness/tests/vectors/session-events-v1.json`.
 
 Turn events come from the runner's own run records: a run starting is a turn starting, and

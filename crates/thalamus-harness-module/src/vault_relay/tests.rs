@@ -586,8 +586,7 @@ mod relay {
             decode_report_auth_failure_reply, CredentialErrorClass,
         };
         let value = |text: &str| serde_json::from_str::<Value>(text).unwrap();
-        // The fixture's own bytes (claustrum
-        // crates/credentials-module/tests/fixtures/enrollment_wire_contract.json).
+        // Match the vault's refusal examples byte for byte.
         assert_eq!(
             NOT_FOUND,
             "{\"result\":{\"error\":{\"class\":\"permanent\",\"code\":\"not_found\"}}}"
@@ -732,8 +731,7 @@ mod relay {
             vault.sent(Service::Claustrum, "credential.report_auth_failure"),
             [json!({"method": "credential.report_auth_failure", "params": expected})]
         );
-        // The golden `usage.report_scoped` request (docs/wire-contract-v1.md §5a), for a
-        // credential in the share; its reading reaches the vault byte for byte.
+        // For a credential in the share, the reading reaches the vault byte for byte.
         let reading = r#"{"observedAtMs":1793600000000,"provider":"claude","headers":{"anthropic-ratelimit-unified-5h-utilization":"0.41"}}"#;
         client
             .send_raw(&format!(

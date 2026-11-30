@@ -1189,7 +1189,6 @@ LINUX_ONLY_MODULES = (
     "thalamus-harness-module pi_hosted::tests::real::",
     "thalamus-harness-module vault_relay::identity_tests::",
     "thalamus-harness-opencode host::tests::",
-    "thalamus-harness-pi host::tests::",
 )
 for module in LINUX_ONLY_MODULES:
     assert any(name.startswith(module) for name in REGISTERED), f"no registered test in {module!r}"

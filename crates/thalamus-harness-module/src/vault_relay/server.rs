@@ -55,12 +55,9 @@ const LISTING_FRESH_FOR: Duration = Duration::from_secs(60);
 /// The `credential.list_scoped` request, with no parameters: the module lists as itself,
 /// with no enrollment token.
 pub(crate) const LIST_REQUEST: &[u8] = br#"{"method":"credential.list_scoped","params":{}}"#;
-/// Claustrum's uniform refusal of a credential the caller may not read, byte for byte as
-/// `credential.list_scoped`, `credential.get_scoped`, `usage.report_scoped` and
-/// `auth.watch_scoped` answer it (claustrum `crates/credentials-module/tests/fixtures/
-/// enrollment_wire_contract.json`, and `docs/wire-contract-v1.md` §5a). A plugin asking
-/// about a credential outside its share gets exactly
-/// this, so the relay can't be used to find out what the vault holds.
+/// Claustrum's refusal payload for a credential the caller may not read. The relay uses
+/// it for out-of-share lookups so a plugin cannot distinguish a withheld credential
+/// from one that does not exist.
 pub const NOT_FOUND: &str = r#"{"result":{"error":{"class":"permanent","code":"not_found"}}}"#;
 /// The refusal for `credential.report_auth_failure` and `credential.report_condition`:
 /// not accepted, with the error beside it.

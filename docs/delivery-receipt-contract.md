@@ -121,8 +121,8 @@ A system notice may land natively; core must not assume notices are always
 emulated: `ledger::tests::system_notice_lands_natively_with_host_history_evidence`.
 
 The current hosts do not emulate steers by inserting messages directly into host
-history. The ledger still checks emulated landing evidence against a stored record,
-and those records can be read and restored with agent data.
+history. The ledger still checks emulated landing evidence against a stored record
+for compatibility with earlier builds.
 
 ## 6. Not-sent reasons
 
