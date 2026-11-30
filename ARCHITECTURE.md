@@ -123,8 +123,9 @@ For a Pi head, it also asks Prefrontal core for the head's plan when the head at
    send it. If the module has pre-authorized reuse and the held request can be joined,
    the hook renders locally and reports the step afterwards. If a fresh answer is
    needed and the module can't provide it, the request is refused.
-4. **Tools.** The server's built-in tools are removed, so a session sees only its
-   plan's tools. A call goes to the module (`/oc2/tools/execute`, then
+4. **Tools.** The server's built-in tools are removed. The module supplies the plan's
+   tools and adds `submit_result` for a structured-output run in `submit_tool` mode.
+   A plan tool call goes to the module (`/oc2/tools/execute`, then
    `/oc2/tools/wait` while it is pending), which runs it through the provider that
    serves the tool, under the session's scope. Provider routes open on demand for
    tool calls and late-results reads. Background-command notices arrive as ordinary
@@ -218,8 +219,10 @@ A Pi head runs the same runner with a different host:
 ## A Claude Code session
 
 - **Process.** Each session runs as its own headless `claude -p`, with a private config
-  folder and none of the machine's settings (`--setting-sources ""`). It starts when a
-  turn needs it: the first time with `--session-id`, later with `--resume`.
+  folder and no user or project settings (`--setting-sources ""`). Machine-managed
+  policy still applies; the module [checks it before launch](docs/claude-code-gateway-upstreams.md#managed-policy).
+  A process starts when a turn needs it, with `--session-id` until its session file
+  exists and with `--resume` after that.
 - **Model requests.** Claude Code sends every request to a loopback gateway in the
   module (`ANTHROPIC_BASE_URL`). The gateway renames the plan's tools to their plain
   names, takes the account routing chose for the run from the vault, and forwards the
@@ -228,8 +231,9 @@ A Pi head runs the same runner with a different host:
   [Claude Code gateway upstreams](docs/claude-code-gateway-upstreams.md)).
 - **Tools.** The plan's tools are served by an MCP (Model Context Protocol) server in the
   module, through the same tool lane as the other hosts. Claude Code's built-in tools
-  are off (`--tools ""`), and a call the plan doesn't allow is refused, never asked
-  about.
+  are off (`--tools ""`). The MCP server also serves `submit_result` for a
+  structured-output run in `submit_tool` mode. Disallowed calls are refused without
+  a permission prompt.
 - **History.** Claude Code's session file, including its request journal, is the
   history the runner reads; the module keeps no copy of it.
 - **Compaction.** Claude Code's own compaction never runs by itself
@@ -291,10 +295,10 @@ each such session the runner:
   restore, and among the rest takes the runner's state from the highest stamp;
 - asks the provider for a new view before a model request that would rewrite the
   prompt cache anyway (a **ride**), and waits up to a deadline for it. The runner's own
-  size estimate never rides and never refuses a request: only the model provider's
-  length refusal says a request is too long. That refusal ends the run `error`
-  (`context_overflow`) and rides with the provider's count, and the next run rides again
-  if that ride brought no view;
+  size estimate does not trigger an `over_limit` ride or refuse a request. A provider's
+  length refusal or Claude Code's own context guard ends the run `error`
+  (`context_overflow`) and triggers a ride with the request's token count if the refusal
+  supplied one. The next run rides again if that ride brought no view;
 - checks each **view** the provider hands over (`session.apply_view`) with the same view
   library the provider uses (`cortexkit-compaction-view`, its view-aware `plan_view`),
   and applies it at the next step boundary. A new view that no longer fits by then is
@@ -469,5 +473,5 @@ the [data model](docs/data-model.md) and [deploy and roll back](docs/deploy-and-
   move forward; see the [delivery receipt contract](docs/delivery-receipt-contract.md).
 - **A newer store is refused.** A chain recorded above the binary's version stops the
   store from opening.
-- **Only the plan's tools.** Host built-ins are removed or denied; the model is offered
-  exactly the tools the plan names.
+- **No host built-in tools.** The model is offered the tools the plan names, plus the
+  module's `submit_result` when the run requests structured output in `submit_tool` mode.

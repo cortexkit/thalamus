@@ -68,9 +68,9 @@ below can tell its own caller from any other local process:
 - Each start of a Claude Code session gets a fresh key, `thalamus-launch-` and 32
   random bytes in hex, as its `ANTHROPIC_API_KEY`, with the gateway's address as its
   `ANTHROPIC_BASE_URL`. The gateway takes a request only with the key of the session
-  the request names, and never sends that key upstream. Each session also gets a token
-  for the module's MCP server, written into an owner-only `mcp-config.json` that its
-  command line names.
+  the request names, and never sends that key upstream. Each launch also gets a fresh
+  token for the module's MCP server, written into an owner-only `mcp-config.json` that
+  its command line names.
 - Each Pi head gets a launch token in its environment; the holder's record keeps only
   its hash.
 - Each holder has a control secret, 32 random bytes the module makes, keeps in
@@ -96,7 +96,7 @@ of its own:
 | A holder's host-call listener, one per OpenCode 2 server | Attached module instances | A bearer token the holder issues to each attached module instance, good for that instance's generation alone, which every request also names. Requests from a displaced generation and tokens the holder never issued are refused before the server sees anything. The protocol supports read-only tokens tied to the requesting control connection, but the offline commands cannot obtain them: they cannot read the holder's vault secret. |
 | Each OpenCode 2 server's own API | Its holder alone | A password the holder makes at each server start, hands the server in its environment and sends as Basic auth. No module instance holds it. |
 | The Claude Code gateway | Claude Code | The request must name a session the module hosts (`x-claude-code-session-id`) and carry that session's launch key (`x-api-key`, or `authorization: Bearer`). Otherwise it gets `401` with an `authentication_error`, and nothing is read from the vault or sent upstream. The gateway also refuses a connection from an address other than loopback. |
-| The Claude Code MCP server (`/mcp`) | Claude Code | Exactly one `x-thalamus-session-token` header holding a session's token, 32 random bytes made when the session is admitted. Anything else, and every request carrying an `Origin` header, gets `403`. |
+| The Claude Code MCP server (`/mcp`) | Claude Code | Exactly one `x-thalamus-session-token` header holding the current launch's token, 32 random bytes made before the process starts. Anything else, and every request carrying an `Origin` header, gets `403`. |
 
 The vault relay is not a loopback endpoint. It is a Unix domain socket,
 `vault-relay/relay.sock` in the module's data folder, whose folder is owner-only (0700)
@@ -146,8 +146,8 @@ identity and can have the same auth plugins; they are not separate credential pr
 Inherited `OPENCODE_*`, `SUBC_*` and `THALAMUS_*` variables and common provider
 keys are cleared, both OpenCode 2.4.2 project-config switches are pinned, external
 skills are off, and every
-built-in tool is removed, so the model's tools are the plan's, which the module runs
-through their providers under the session's scope. The plugin token stays out of the
+built-in tool is removed. The module runs the plan's tools through their providers
+under the session's scope. The plugin token stays out of the
 shell the model's tools run in (`bridge_token_reaches_bridge_only_through_inherited_fd`
 and `real_opencode2_bridge_token_stays_out_of_tool_shell` in
 `thalamus-harness-opencode`). The holder copies a host's output into its host log.
@@ -172,8 +172,9 @@ Claude Code runs as `claude -p` with a cleared environment that holds only what 
 module sets: its session's private home, XDG, temporary and configuration folders, a
 fixed `PATH` and `LANG`, the file it reads each run's model and effort from, settings
 for Claude Code's own behaviour (such as no automatic compaction, updates, telemetry
-or error reporting), the gateway's address and its launch key. It is offered only the
-tools of the session's plan, which the module's MCP server serves.
+or error reporting), the gateway's address and its launch key. The module's MCP server
+serves the session's plan tools and `submit_result` for a structured-output run in
+`submit_tool` mode.
 
 To stop a host, the module and the holders use the child process they started or,
 where the system has one, a verified process handle, and they refuse a target whose

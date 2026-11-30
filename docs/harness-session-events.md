@@ -112,7 +112,7 @@ delivery or numbering.
 | `quality` | enum | How trustworthy the turn-end signal is. |
 | `source` | enum | Where the turn-end signal came from. |
 | `outcome` | enum | How the turn ended (see below). |
-| `ended_at_ms` | integer | When the turn ended, in Unix milliseconds. It equals `at_ms` when the host gives no separate end time, and is earlier than `at_ms` when the outcome was reconciled later. |
+| `ended_at_ms` | integer | When the turn ended, in Unix milliseconds. The runner uses the same timestamp as `at_ms`, including when it reconciles an outcome later. The schema also accepts a separate end time from other publishers. |
 | `error_class` | enum | Present only when `outcome` is `failed`, and then always present (see "Error class"). |
 | `detail` | string, optional | May be present only when `outcome` is `failed` (see "Detail"). |
 

@@ -1317,7 +1317,6 @@ The codes are the contract's. The ones this runner gives most often:
 | `reply_too_large` | One message does not fit a 4 MiB frame. |
 | `expired` | The session is past its retention. |
 | `session_busy`, `session_not_held` | `session.export` while a run is active, or while something is still on its way to the session. |
-| `context_ceiling` | The session's last model step was refused at the context ceiling and no newer view has arrived. |
 | `unknown_fork`, `fork_ended`, `fork_busy`, `ask_id_reuse` | A fork that isn't the caller's (or expired, or revoked), an ended fork, a question already in flight on the fork, or an `ask_id` reused with another question. |
 | `fork_base_unavailable` | The head stores no message yet; or the head has sent more requests since the prepare than are kept; or a head with no kept request stored a message after the prepare; or the head no longer holds the messages the base carried or the message it stored at the prepare. Prepare a new fork. |
 | `fork_account_held`, `fork_account_blocked` | Routing couldn't supply the head's account for a fork's question now (retryable), or refused it. |

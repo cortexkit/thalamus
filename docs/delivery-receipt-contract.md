@@ -48,10 +48,10 @@ The receipt state is a closed set:
 | State | Meaning |
 |---|---|
 | `accepted` | Durable in the ledger; not yet given to the host. |
-| `handed_to_host` | Given to the host; landing not yet observed. |
+| `handed_to_host` | The adapter recorded the handoff before forwarding. This does not prove the host received it. |
 | `landed` | Observed in the host. Carries `via` and `evidence` (§5). |
 | `not_sent` | Provably never reached the model. Carries a `reason` (§6). |
-| `outcome_unknown` | Given to the host, and whether it landed cannot be established. |
+| `outcome_unknown` | A handoff was recorded, but whether it landed cannot be established. |
 
 `landed` and `not_sent` are final. `outcome_unknown` is final unless host
 evidence settles it (§4).
@@ -63,7 +63,7 @@ state, is refused as `InvalidTransition` and changes nothing:
 
 | From | To | Condition |
 |---|---|---|
-| `accepted` | `handed_to_host` | The runner handed it to the host. |
+| `accepted` | `handed_to_host` | The adapter recorded the handoff; it can still fail before forwarding. |
 | `accepted` | `not_sent` | Refused or otherwise proven not to have been handed off. |
 | `handed_to_host` | `landed` | Landing evidence found. |
 | `handed_to_host` | `not_sent` | The host provably did not deliver it, for example withdrawn by an interrupt. |
