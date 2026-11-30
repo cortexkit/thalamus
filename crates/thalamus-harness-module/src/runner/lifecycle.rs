@@ -930,16 +930,7 @@ impl Runner {
             {
                 return Ok(false);
             }
-        } else if !self
-            .session_io(
-                reference,
-                guard,
-                self.host_for(session)?.held_calls(&session.key),
-            )
-            .await?
-            .is_empty()
-            || !self.quiescent(reference)
-        {
+        } else if !self.quiescent(reference) {
             return Ok(false);
         }
         let runner = self.self_ref.upgrade().ok_or("runner is shutting down")?;

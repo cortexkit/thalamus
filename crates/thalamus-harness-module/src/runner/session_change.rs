@@ -1223,13 +1223,6 @@ impl Runner {
             return Ok(false);
         }
         let host = session.host.clone().expect("host checked above");
-        let held = self
-            .session_io_host(
-                session_ref,
-                guard,
-                self.host_for(&session)?.held_calls(&session.key),
-            )
-            .await?;
         let state = self
             .session_io_host(
                 session_ref,
@@ -1237,10 +1230,7 @@ impl Runner {
                 self.host_for(&session)?.state(&session.key, &host.id),
             )
             .await?;
-        if !held.is_empty()
-            || !matches!(state, Ok((host::HostState::Idle, _)))
-            || !self.quiescent(session_ref)
-        {
+        if !matches!(state, Ok((host::HostState::Idle, _))) || !self.quiescent(session_ref) {
             return Ok(false);
         }
         // Re-read under the guard: the host reads above ran without it.

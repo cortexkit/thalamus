@@ -824,9 +824,6 @@ pub trait Host: Send + Sync {
     ) -> Result<cortexkit_role_llm_runner::read::HeadInput, crate::Error> {
         Ok(cortexkit_role_llm_runner::read::HeadInput::new("unknown"))
     }
-    async fn held_calls(&self, _key: &str) -> Vec<cortexkit_role_llm_runner::run::HeldCall> {
-        Vec::new()
-    }
     /// The run limits this host enforces. None by default.
     fn run_limit_support(&self) -> RunLimitSupport {
         RunLimitSupport::default()

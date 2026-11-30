@@ -2808,14 +2808,7 @@ impl Runner {
         }
         let (rows, attribution) = (Some(rows), Some(attribution));
         let max_steps = super::run_params::of_session(&session.frozen).max_steps;
-        let held = self
-            .session_io(
-                session_ref,
-                guard,
-                self.host_for(&session)?.held_calls(&session.key),
-            )
-            .await?;
-        let waiting = open_tools || !held.is_empty();
+        let waiting = open_tools;
         let idle_stall_ms = self.idle_run_due(
             session_ref,
             &session,
@@ -3406,22 +3399,15 @@ impl Runner {
             self.forget_host_activity(session_ref);
         }
         self.note_held_stalls(session_ref, held_stalls, idle_stall_ms);
-        for run in runs.iter_mut().filter(|r| r.lineage == session.lineage) {
-            let calls = if run.state == "active" {
-                held.clone()
-            } else {
-                Vec::new()
-            };
-            if run.held_calls != calls {
-                run.held_calls = calls;
-                changed_runs.insert(run.run_id.clone());
-                let mut event =
-                    json!({"event":"run_status", "run_id":run.run_id, "state":run.state});
-                if !run.held_calls.is_empty() {
-                    event["held_calls"] = json!(run.held_calls);
-                }
-                events.push(event);
-            }
+        // No host reports held calls any more. A run record an older build stored with
+        // some still carries them; clear them so its status stops showing them.
+        for run in runs
+            .iter_mut()
+            .filter(|r| r.lineage == session.lineage && !r.held_calls.is_empty())
+        {
+            run.held_calls.clear();
+            changed_runs.insert(run.run_id.clone());
+            events.push(json!({"event":"run_status", "run_id":run.run_id, "state":run.state}));
         }
         for (index, send) in sends.iter_mut().enumerate() {
             if send.delivery != "steer"
