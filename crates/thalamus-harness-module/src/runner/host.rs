@@ -397,7 +397,7 @@ pub trait Host: Send + Sync {
         _native_id: Option<&NativeSessionId>,
         _open_id: &uuid::Uuid,
         _server: Option<&str>,
-        _stamp: &subc_protocol::scope::ScopeStamp,
+        _stamp: Option<&subc_protocol::scope::ScopeStamp>,
     ) -> Option<ProjectRootCheck<'a>> {
         None
     }
