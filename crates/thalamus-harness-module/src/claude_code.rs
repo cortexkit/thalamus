@@ -20,9 +20,6 @@ pub mod tool_names;
 /// The harness name Claude Code sessions carry on the wire and in the store.
 pub const HARNESS: &str = "claude-code";
 
-/// The owned Claude Code launcher is not yet available on Windows.
-pub(crate) const UNSUPPORTED: &str = "Claude Code hosting is not supported on Windows yet";
-
 /// The `claude_code` section of the module's configuration file.
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]

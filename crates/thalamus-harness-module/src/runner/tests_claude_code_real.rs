@@ -208,7 +208,7 @@ impl Rig {
     async fn start_at(root: PathBuf, hook: Option<&str>, plans: &Value) -> Self {
         let executable = PathBuf::from(
             std::env::var_os("THALAMUS_CLAUDE_CODE_BIN")
-                .expect("Set THALAMUS_CLAUDE_CODE_BIN to the executable staged by probes/claude-code-linux/fetch.sh."),
+                .expect("set THALAMUS_CLAUDE_CODE_BIN to the pinned Claude Code executable"),
         );
         Self::start_running(root, hook, plans, executable).await
     }
@@ -318,10 +318,7 @@ impl Rig {
         tokio::task::JoinHandle<()>,
         Arc<mcp::Server>,
     ) {
-        #[cfg(unix)]
         let host = ClaudeCodeHost::new(ledger.clone(), config.clone(), root);
-        #[cfg(windows)]
-        let host = ClaudeCodeHost::synthetic(ledger.clone(), config.clone(), root);
         let plans: Arc<dyn crate::native_tools::Provider> = if config.fork_tools {
             Arc::new(forks::tools_tests::ReadOnlyEcho(ProviderHandle(
                 provider.clone(),

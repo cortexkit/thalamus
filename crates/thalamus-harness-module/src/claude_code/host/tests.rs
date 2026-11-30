@@ -84,7 +84,7 @@ fn a_prompt_still_queued_is_not_ended_by_the_turn_before_it() {
 fn host() -> (tempfile::TempDir, Arc<ClaudeCodeHost>) {
     let dir = tempfile::tempdir().unwrap();
     let (_store, ledger) = crate::tests::open(&dir.path().join("store.db"));
-    let host = ClaudeCodeHost::synthetic(
+    let host = ClaudeCodeHost::new(
         ledger,
         crate::claude_code::Config {
             executable: "/nonexistent/claude".into(),
@@ -744,7 +744,7 @@ fn repo_plugin() -> std::path::PathBuf {
 
 fn host_with(dir: &std::path::Path, plugin: Option<std::path::PathBuf>) -> Arc<ClaudeCodeHost> {
     let (_store, ledger) = crate::tests::open(&dir.join("store.db"));
-    ClaudeCodeHost::synthetic(
+    ClaudeCodeHost::new(
         ledger,
         crate::claude_code::Config {
             executable: "/nonexistent/claude".into(),
@@ -2983,7 +2983,7 @@ async fn a_stop_releases_only_the_steers_claude_code_had_not_taken() {
 
 #[cfg(windows)]
 #[tokio::test]
-async fn windows_claude_code_launch_is_refused_and_reported_in_health() {
+async fn windows_claude_code_launch_checks_the_executable() {
     let dir = tempfile::tempdir().unwrap();
     let (_store, ledger) = crate::tests::open(&dir.path().join("store.db"));
     let host = ClaudeCodeHost::new(
@@ -2998,13 +2998,12 @@ async fn windows_claude_code_launch_is_refused_and_reported_in_health() {
     );
     let health = Arc::new(crate::health::Health::default());
     host.set_health(health.clone());
+    host.set_managed_settings_path(dir.path().join("managed-settings.json"));
     let refusal = host
         .launch("key", &launch(dir.path(), None), None)
         .await
         .unwrap_err();
-    let reason = "Claude Code hosting is not supported on Windows yet";
-    assert_eq!(refusal["error"], "host_platform_unsupported");
-    assert_eq!(refusal["message"], reason);
-    assert_eq!(health.host_error("claude-code").as_deref(), Some(reason));
+    assert_eq!(refusal["error"], "host_version_unsupported", "{refusal}");
+    assert_eq!(health.host_error(crate::claude_code::HARNESS), None);
     assert!(!dir.path().join("claude-code/sessions").exists());
 }

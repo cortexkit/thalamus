@@ -132,6 +132,10 @@ stand-in model. Each needs its pinned version:
   written by 2.1.332 without losing its mid-turn message, also run
   `probes/claude-code-linux/fetch.sh <rollback-folder> 2.1.331` and set
   `THALAMUS_CC_MID_TURN_RESUME_BIN=<rollback-folder>/claude`.
+  For Windows x64, run `probes/claude-code-windows/fetch.sh download <bundle>`
+  on a networked machine, then `probes/claude-code-windows/fetch.sh stage <bundle> <folder>`
+  in Git Bash on Windows and set `THALAMUS_CLAUDE_CODE_BIN` to the absolute path of
+  `<folder>/claude.exe`. Both steps verify the archive's checksum; do not commit it.
 
 Run the ones covering a change to a host, its plugin or its extension. For example,
 set `OPENCODE_BIN` to the staged OpenCode 2.4.3 executable and run:

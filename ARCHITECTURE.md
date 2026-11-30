@@ -27,7 +27,9 @@ the user settings and installed by the corresponding section of the deployment
 |---|---|---|
 | `opencode2` | OpenCode 2 sessions on the shared heads server by default, with a separate workers server when enabled. Each session stays on its recorded server. | `opencode2` |
 | `pi` | One headless Pi process per session. With `pi.hosted_heads` configured, the module starts both listed heads and sessions from a send. | `pi` |
-| `claude-code` | Claude Code sessions (below). | `claude_code` |
+| `claude-code` | Claude Code sessions on Linux, macOS and Windows (below). | `claude_code` |
+
+Hosted Pi remains unavailable on Windows.
 
 The module has one daemon identity and data folder
 (`<data home>/cortexkit/thalamus-harness/`), with stores and logs shared by every host. What
@@ -225,7 +227,8 @@ A Pi head runs the same runner with a different host:
   folder and no user or project settings (`--setting-sources ""`). Machine-managed
   policy still applies; the module [checks it before launch](docs/claude-code-gateway-upstreams.md#managed-policy).
   A process starts when a turn needs it, with `--session-id` until its session file
-  exists and with `--resume` after that.
+  exists and with `--resume` after that. On Windows, the module owns the process and its
+  descendants in a Job Object; closing the job ends them even if the module exits.
 - **Model requests.** Claude Code sends every request to a loopback gateway in the
   module (`ANTHROPIC_BASE_URL`). The gateway renames the plan's tools to their plain
   names, takes the account routing chose for the run from the vault, and forwards the

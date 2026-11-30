@@ -52,8 +52,7 @@ async fn real_claude_code_read_tool_session_read() {
     read_tool::record("claude-code", &body);
 }
 
-// Claude Code hosting is not supported on Windows.
-#[cfg(all(unix, feature = "test-support"))]
+#[cfg(feature = "test-support")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN; loopback stand-in model"]
 async fn real_claude_code_read_png_tool_media_refs() {

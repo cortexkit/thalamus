@@ -9,6 +9,9 @@ contract.
 
 Pi heads run on Unix and Windows. On Windows, configure the [npm CLI entry and
 the Node executable's folder](../../docs/module-surface.md#32-hosted-heads).
+Claude Code hosting works with the native executable on Linux, macOS and Windows.
+The [real-host test setup](../../STRUCTURE.md#tests-that-need-a-real-host)
+shows how to stage the pinned Windows executable.
 
 - [Architecture](../../ARCHITECTURE.md): the module and its hosts, one turn's flow,
   compaction, storage and lifecycle.

@@ -419,6 +419,33 @@ async fn invalid_settings_refuse_runner_requests_after_hello_without_touching_st
     }
 }
 
+#[tokio::test]
+async fn claude_code_startup_brings_up_the_tool_server_and_gateway() {
+    let fixture = crate::runner::stand_in::fixture();
+    let root = fixture._dir.path();
+    let host = crate::claude_code::host::ClaudeCodeHost::new(
+        fixture.ledger.clone(),
+        crate::claude_code::Config {
+            executable: root.join("claude"),
+            version: crate::claude_code::process::PINNED_VERSION.into(),
+            plugin: None,
+            fork_tools: false,
+        },
+        root,
+    );
+    let started = start_claude_code(
+        &fixture.runner,
+        &fixture.ledger,
+        host.clone(),
+        Arc::new(cortexkit_claustrum_client::UnavailableCredentialResolver),
+    )
+    .await
+    .expect("a configured Claude Code host can start its loopback servers");
+    assert!(Arc::ptr_eq(&started.host, &host));
+    assert!(started._tools.url.starts_with("http://127.0.0.1:"));
+    assert!(started._gateway.base_url().starts_with("http://127.0.0.1:"));
+}
+
 #[cfg(windows)]
 #[tokio::test]
 async fn windows_pi_starts_its_hosted_supervisor_without_a_listed_head() {

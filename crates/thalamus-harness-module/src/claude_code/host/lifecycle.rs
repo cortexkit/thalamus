@@ -85,7 +85,6 @@ impl ClaudeCodeHost {
     }
 
     #[cfg(test)]
-    #[cfg(unix)]
     pub(crate) fn set_managed_settings_path(&self, path: PathBuf) {
         *self
             .managed_settings_path

@@ -1669,13 +1669,6 @@ async fn start_claude_code(
     host: Arc<crate::claude_code::host::ClaudeCodeHost>,
     resolver: Arc<dyn cortexkit_claustrum_client::CredentialResolver>,
 ) -> Result<ClaudeCode, Error> {
-    if cfg!(windows) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            crate::claude_code::UNSUPPORTED,
-        )
-        .into());
-    }
     use crate::claude_code::{gateway, mcp};
     let server = mcp::Server::new();
     let tools = mcp::listen(server.clone()).await?;
