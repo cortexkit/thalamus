@@ -1128,6 +1128,34 @@ async fn routing_hears_the_hosts_error_when_the_runs_error_is_rebuilt() {
     assert_eq!(o[1]["retry_at_ms"], FAILED_AT + 2_500);
 }
 
+#[tokio::test]
+async fn routing_replacement_log_omits_the_host_error_message() {
+    let (f, _binding, session, fake) = started(true).await;
+    refuse(
+        &f,
+        &fake,
+        &session,
+        json!({"code": "account_selection_unavailable"}),
+        true,
+    )
+    .await;
+    let log = crate::native_tools::test_log::Log::default();
+    let _capture = log.enter();
+    let mut error = cut_stream();
+    error["message"] = json!("HOST_MESSAGE_MUST_NOT_BE_LOGGED");
+    fail(&f, &session, error).await;
+
+    let events = log.events("the run ended for want of an account; its error says so by routing's answer in place of the host's");
+    assert_eq!(events.len(), 1);
+    let logged = &events[0];
+    assert!(!logged
+        .to_string()
+        .contains("HOST_MESSAGE_MUST_NOT_BE_LOGGED"));
+    assert!(logged.get("host_error").is_none());
+    assert_eq!(logged["host_error_code"], "provider.transport");
+    assert_eq!(logged["host_error_class"], "transient");
+}
+
 /// Anything showing the run went on after the account event leaves the host's error as
 /// it was: a later account routing chose, a `served` report (here one matching no
 /// admission, as when a plugin sent on an account of its own), or a model step of the

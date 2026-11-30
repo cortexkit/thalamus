@@ -1,6 +1,7 @@
 use super::*;
 use crate::runner::store::Tx;
 use cortexkit_role_compaction::view::{AppliedView, Edit, EditOp, View};
+use cortexkit_role_llm_runner::output_refs::{Descriptor, Resolution, Target};
 use cortexkit_role_llm_runner::rich_ui::RichUiStamp;
 use rusqlite::Connection;
 use serde_json::json;
@@ -28,20 +29,18 @@ fn write_session(tx: &Transaction<'_>, reference: &str, record: &Value) {
 
 fn output_refs(tx: &Transaction<'_>, reference: &str, bytes: &[u8]) -> String {
     let digest = format!("{:x}", Sha256::digest(bytes));
-    tx.execute(
-        "INSERT INTO harness_runner_output_ref_content VALUES (?1,?2,?3)",
-        params![reference, digest, bytes],
-    )
-    .unwrap();
-    let records = json!([
-        {"ref_id":"ref-resolved","state":"resolved","sha256":digest,"bytes":bytes.len()},
-        {"ref_id":"ref-missing","state":"unresolved"},
-    ]);
-    tx.execute(
-        "INSERT INTO harness_runner_output_ref_set VALUES (?1,'set-id','reply','','{}',?2)",
-        params![reference, records.to_string()],
-    )
-    .unwrap();
+    let target = Target::text("0", bytes.to_vec()).with_tool("call", "read", "provider");
+    let mut resolution = Resolution::new();
+    let mut ids = ["ref-resolved", "ref-missing"].into_iter();
+    resolution.reply(
+        "$$tc(1) $$tc(2)",
+        &BTreeMap::from([(1, target)]),
+        &mut || ids.next().unwrap().into(),
+    );
+    let descriptor = Descriptor::new("set-id", "reply", "rich-ui/1", &resolution.records);
+    Tx::detached(tx, reference)
+        .put_output_ref_set(&descriptor, &resolution)
+        .unwrap();
     digest
 }
 
@@ -65,7 +64,7 @@ fn seed(tx: &Transaction<'_>, harness: &str) -> String {
         "INSERT INTO harness_runner_window VALUES (?1,'source-line',2,0,NULL,2)",
         "INSERT INTO harness_runner_history_rewrite VALUES (?1,3,4)",
         "INSERT INTO harness_runner_entry VALUES (?1,'source-line',2,'user',20,'user',NULL,'host','host-digest','entry-digest','old-run','turn',NULL,1,16,'HOST_BODY_SECRET')",
-        "INSERT INTO harness_runner_entry VALUES (?1,'source-line',3,'reply',30,'assistant','user','runner','synthetic-digest','synthetic-digest','old-run',NULL,'user',1,12,'runner-entry')",
+        "INSERT INTO harness_runner_entry VALUES (?1,'source-line',3,'reply',30,'assistant','user','runner','synthetic-digest','synthetic-digest','old-run',NULL,'user',1,23,'{\"text\":\"runner-entry\"}')",
         "INSERT INTO harness_runner_entry_part VALUES (?1,'source-line','user',0,'p0',0,'part-digest')",
         "INSERT INTO harness_runner_entry_fact(session_ref,lineage,ordinal,mid,parts,chars_through,facts) VALUES (?1,'source-line',2,'user','[]',16,'{}')",
         "INSERT INTO harness_runner_entry_media VALUES (?1,'source-line',2,'media-digest','[]','[]')",
@@ -76,7 +75,7 @@ fn seed(tx: &Transaction<'_>, harness: &str) -> String {
         "INSERT INTO runner_part_omission VALUES (?1,'user','p0',1)",
         "INSERT INTO runner_history_floor VALUES (?1,2)",
         "INSERT INTO harness_runner_signed_floor VALUES (?1,'user',2,'tools-digest')",
-        "INSERT INTO runner_compaction_progress VALUES (?1,'{}','{\"ready\":true}','[{\"at_ms\":25}]')",
+        "INSERT INTO runner_compaction_progress VALUES (?1,'{\"seq\":0}','{\"ready\":true}','[{\"at_ms\":25}]')",
         "INSERT INTO runner_statement_seq VALUES (?1,800)",
         "INSERT INTO runner_retention VALUES (?1,3,0)",
         "INSERT INTO harness_runner_resealed_replies VALUES (?1)",
@@ -123,7 +122,7 @@ fn seed(tx: &Transaction<'_>, harness: &str) -> String {
         ..Default::default()
     };
     tx.execute(
-        "INSERT INTO runner_compaction_session VALUES (?1,?2,'{}','{}')",
+        "INSERT INTO runner_compaction_session VALUES (?1,?2,'{\"seq\":0}','{}')",
         params![reference, serde_json::to_string(&views).unwrap()],
     )
     .unwrap();
@@ -322,6 +321,91 @@ fn refuses_unknown_version_and_dangling_reference_without_staging() {
     abort(&target, &reference).unwrap();
     abort(&target, &reference).unwrap();
     apply(&target, &bytes).unwrap();
+}
+
+#[test]
+fn apply_refuses_mistyped_portable_session_fields_before_staging() {
+    let mut source = store();
+    let source = source.transaction().unwrap();
+    let reference = seed(&source, "pi");
+    let bytes = snapshot(&source, &reference).unwrap();
+    let mut receiver = store();
+    let receiver = receiver.transaction().unwrap();
+    for (field, bad) in [
+        ("/lineage_no", json!("5")),
+        ("/last_activity", json!(null)),
+        ("/launch/host_text_rules", json!(u64::from(u32::MAX) + 1)),
+        ("/change/notes/0/generation", json!(-1)),
+    ] {
+        let mut document: Value = serde_json::from_slice(&bytes).unwrap();
+        *document["session"].pointer_mut(field).unwrap() = bad;
+        let error = apply(&receiver, &serde_json::to_vec(&document).unwrap()).unwrap_err();
+        assert_eq!(error.code(), "invalid_runner_state");
+        let name = field.trim_start_matches('/').replace('/', ".");
+        let name = name.strip_suffix(".0.generation").unwrap_or(&name);
+        assert!(
+            error.to_string().contains(&format!("session.{name}")),
+            "{error}"
+        );
+    }
+    apply(&receiver, &bytes).unwrap();
+}
+
+#[test]
+fn apply_refuses_invalid_json_backed_columns_before_staging() {
+    let mut source = store();
+    let source = source.transaction().unwrap();
+    let reference = seed(&source, "pi");
+    output_refs(&source, &reference, b"needed immutable content");
+    let bytes = snapshot(&source, &reference).unwrap();
+    let mut receiver = store();
+    let receiver = receiver.transaction().unwrap();
+    for (table, column, row, bad) in [
+        ("harness_runner_entry_media", "parts", 0, "[{}]"),
+        ("harness_runner_window_transport", "record", 0, "not JSON"),
+        ("harness_runner_entry", "raw", 1, "not JSON"),
+        (
+            "runner_compaction_progress",
+            "requests",
+            0,
+            r#"[{"at_ms":"25"}]"#,
+        ),
+        ("harness_runner_output_ref_set", "descriptor", 0, "{}"),
+    ] {
+        let mut document = decode(&bytes).unwrap();
+        let data = document.tables.get_mut(table).unwrap();
+        let column_index = data.column(column).unwrap();
+        data.rows[row][column_index] = rows::Cell::Text(bad.into());
+        let error = apply(&receiver, &serde_json::to_vec(&document).unwrap()).unwrap_err();
+        assert_eq!(error.code(), "invalid_runner_state");
+        assert!(
+            error.to_string().contains(&format!("{table}.{column}")),
+            "{error}"
+        );
+    }
+    apply(&receiver, &bytes).unwrap();
+}
+
+#[test]
+fn a_snapshot_does_not_carry_unread_legacy_rows() {
+    let mut source = store();
+    let source = source.transaction().unwrap();
+    let reference = seed(&source, "pi");
+    source
+        .execute(
+            "INSERT INTO harness_runner_model_digest VALUES (?1,'reply','digest')",
+            [&reference],
+        )
+        .unwrap();
+    let document = decode(&snapshot(&source, &reference).unwrap()).unwrap();
+    let legacy: Vec<_> = ["harness_runner_entry_fact", "harness_runner_model_digest"]
+        .into_iter()
+        .filter(|table| document.tables.contains_key(*table))
+        .collect();
+    assert!(
+        legacy.is_empty(),
+        "snapshot carries unread legacy tables {legacy:?}"
+    );
 }
 
 #[test]

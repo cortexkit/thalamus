@@ -1,5 +1,10 @@
 use super::*;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
+use cortexkit_role_compaction::view::AppliedView;
+use cortexkit_role_llm_runner::{
+    output_refs::{Descriptor, Record},
+    run::RunUsage,
+};
 use rusqlite::types::{ToSqlOutput, Value as Sql};
 
 #[derive(Serialize, Deserialize)]
@@ -184,9 +189,51 @@ pub(super) fn check(tx: &Transaction<'_>, table: &str, data: &Table) -> Result<(
                     column.name
                 )));
             }
+            if let Cell::Text(text) = cell {
+                check_json(table, &column.name, text)?;
+            }
         }
     }
     Ok(())
+}
+
+// Match the types used when the runner reads these columns. Display facts and
+// imported media have separate validators.
+fn check_json(table: &str, column: &str, text: &str) -> Result<(), Error> {
+    use crate::neutral::{
+        notices::Outbox,
+        store::SetupState,
+        views::{Rendered, Views},
+    };
+    use crate::runner::{descriptor::Payload, media::StoredPart, store::window::WindowCut};
+
+    fn decode<T: serde::de::DeserializeOwned>(text: &str) -> serde_json::Result<()> {
+        serde_json::from_str::<T>(text).map(drop)
+    }
+
+    match (table, column) {
+        ("harness_runner_entry", "raw")
+        | ("harness_runner_window_transport" | "harness_runner_window_view", "record") => {
+            decode::<Value>(text)
+        }
+        ("harness_runner_run_summary", "usage") => decode::<RunUsage>(text),
+        ("harness_runner_entry_media", "parts") => decode::<Vec<StoredPart>>(text),
+        ("harness_runner_entry_media", "payloads") => decode::<Vec<Payload>>(text),
+        ("harness_runner_window", "cut") => decode::<WindowCut>(text),
+        ("harness_runner_output_ref_set", "descriptor") => decode::<Descriptor>(text),
+        ("harness_runner_output_ref_set", "records") => decode::<Vec<Record>>(text),
+        ("runner_compaction_session", "views") => decode::<Views>(text),
+        ("runner_compaction_session" | "runner_compaction_progress", "outbox") => {
+            decode::<Outbox>(text)
+        }
+        ("runner_compaction_session" | "runner_compaction_progress", "setup") => {
+            decode::<SetupState>(text)
+        }
+        ("runner_compaction_progress", "requests") => decode::<Vec<Rendered>>(text),
+        ("runner_reply_view", "view") => decode::<AppliedView>(text),
+        _ => return Ok(()),
+    }
+    .map_err(|_| invalid(format!("{table}.{column} has an invalid JSON value")))
 }
 
 pub(super) fn insert(

@@ -45,8 +45,10 @@ pub(super) fn dangling(table: &str, key: impl std::fmt::Debug) -> Error {
 }
 
 pub(super) fn document(tx: &Transaction<'_>, snapshot: &Snapshot) -> Result<(), Error> {
+    let record = Value::Object(snapshot.session.clone());
+    session::check_members(&record)?;
     session::check_identity(&snapshot.session_ref, &snapshot.session)?;
-    if session::portable(&Value::Object(snapshot.session.clone())) != snapshot.session {
+    if session::portable(&record) != snapshot.session {
         return Err(invalid("snapshot session contains a receiver-local field"));
     }
     for (table, data) in &snapshot.tables {
@@ -64,8 +66,16 @@ pub(super) fn document(tx: &Transaction<'_>, snapshot: &Snapshot) -> Result<(), 
     }
     references(snapshot)?;
     output_refs(snapshot)?;
-    display::validate(snapshot)?;
+    display::validate(snapshot)
+        .map_err(|error| named_json_error(error, "harness_runner_imported_display.facts"))?;
     Ok(())
+}
+
+fn named_json_error(error: Error, field: &str) -> Error {
+    match error {
+        Error::Json(_) => invalid(format!("{field} has an invalid JSON value")),
+        error => error,
+    }
 }
 
 fn output_refs(snapshot: &Snapshot) -> Result<(), Error> {
@@ -229,6 +239,7 @@ fn references(snapshot: &Snapshot) -> Result<(), Error> {
     }
     // Number ownership survives undo, and compaction facts survive window cuts;
     // their message ids need not have entries in the retained window.
-    media::validate(snapshot, &entries)?;
+    media::validate(snapshot, &entries)
+        .map_err(|error| named_json_error(error, "harness_runner_imported_media.mids"))?;
     Ok(())
 }

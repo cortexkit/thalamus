@@ -583,6 +583,35 @@ async fn a_refused_move_changes_nothing() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pending_import_in_the_target_refuses_an_offline_move() {
+    let stores = stores("thalamus-pi");
+    Connection::open(&stores.to)
+        .unwrap()
+        .execute(
+            "INSERT INTO harness_runner_pending_import(session_ref,snapshot) VALUES (?1,?2)",
+            params![stores.to_ref, &b"pending snapshot"[..]],
+        )
+        .unwrap();
+    let before = held(&stores.to, &stores.to_ref);
+    for dry_run in [false, true] {
+        let error = move_sessions(&args(&stores, dry_run)).unwrap_err();
+        assert!(
+            error.to_string().contains("a pending computer import"),
+            "{error}"
+        );
+        assert_eq!(held(&stores.to, &stores.to_ref), before);
+        let staged: Vec<u8> = read(&stores.to)
+            .query_row(
+                "SELECT snapshot FROM harness_runner_pending_import WHERE session_ref=?1",
+                [&stores.to_ref],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(staged, b"pending snapshot");
+    }
+}
+
 /// A source store kept since before llm-runner 0.8, as thalamus-pi's is, still records the
 /// retired `runner_contract` chain and its empty table. That is an older build's chain,
 /// so the move goes ahead, while a newer version of it is still refused.

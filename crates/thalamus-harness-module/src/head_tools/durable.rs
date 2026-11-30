@@ -18,7 +18,9 @@ use crate::native_tools::{
 };
 use crate::runner::daemon_upgrade;
 use crate::runner::store::tool_call_records::{AwaitedCall, CallState, ToolCallRecord};
-use cortexkit_role_tool_provider::withdraw::{WithdrawAnswer, WithdrawArguments};
+use cortexkit_role_tool_provider::withdraw::{
+    WithdrawAnswer, WithdrawArguments, WithdrawDecodeError,
+};
 use sha2::{Digest, Sha256};
 use subc_protocol::manifest::ExecutionMode;
 use tokio::sync::watch;
@@ -1278,15 +1280,17 @@ impl HeadTools {
         let (runner, ledger, carrier) = (self.runner.clone(), self.ledger.clone(), self.carrier);
         let reply = reply.and_then(Result::ok);
         let answer = reply.as_ref().and_then(|body| {
-            match WithdrawAnswer::decode(withdraw_answer_body(body)) {
-                Ok(WithdrawAnswer::Unclassified { .. }) | Err(_) => {
-                    tracing::warn!(target: "head_tools", provider = %record.provider,
-                    key = %record.call_key, answer = %body,
-                    "an inherited call's withdrawal returned an unreadable answer");
-                    None
-                }
-                Ok(answer) => Some(answer),
-            }
+            let decode_kind = match WithdrawAnswer::decode(withdraw_answer_body(body)) {
+                Ok(WithdrawAnswer::Unclassified { .. }) => "unclassified",
+                Err(WithdrawDecodeError::NotAnObject) => "not_an_object",
+                Err(WithdrawDecodeError::MissingAnswer) => "missing_answer",
+                Err(WithdrawDecodeError::BadMember { .. }) => "bad_member",
+                Ok(answer) => return Some(answer),
+            };
+            tracing::warn!(target: "head_tools", provider = %record.provider,
+                key = %record.call_key, reply_bytes = body.to_string().len(), decode_kind,
+                "an inherited call's withdrawal returned an unreadable answer");
+            None
         });
         let outcome = match answer.map(withdraw_result) {
             Some(Ok(outcome)) => Some(bounded_late(outcome)),

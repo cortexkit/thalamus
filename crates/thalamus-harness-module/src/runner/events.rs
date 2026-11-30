@@ -3382,7 +3382,8 @@ impl Runner {
                 run.error = Some(serde_json::to_value(&built).expect("run error is JSON"));
                 tracing::info!(target: "runner", session = session_ref, run = %run.run_id,
                     provider_code = %built.provider_code, routing_code = ?built.routing_code,
-                    host_error = %host_error,
+                    host_error_code = host_error["provider_code"].as_str().unwrap_or("unknown"),
+                    host_error_class = host_error["class"].as_str().unwrap_or("unknown"),
                     "the run ended for want of an account; its error says so by routing's answer in place of the host's");
                 host_errors.insert(run.run_id.clone(), host_error);
             }

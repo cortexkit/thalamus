@@ -77,6 +77,52 @@ fn withdraws(hosted: &Hosted) -> Vec<Value> {
         .collect()
 }
 
+#[tokio::test(start_paused = true)]
+async fn inherited_withdrawal_log_omits_the_provider_reply() {
+    for (reply, kind) in [
+        (
+            r#"{"answer":"completed","result":"WITHDRAWAL_REPLY_SECRET"}"#,
+            "bad_member",
+        ),
+        (r#"{"answer":"WITHDRAWAL_REPLY_SECRET"}"#, "unclassified"),
+    ] {
+        let hosted = hosted().await;
+        let call = bash("call_inherited", json!({"command":"touch notes"}));
+        let record = seed(&hosted, &call, &scope(&hosted));
+        hosted.provider.withdraw_replies.lock().unwrap().insert(
+            "aft".into(),
+            [Ok(serde_json::from_str(reply).unwrap())].into(),
+        );
+        let log = crate::native_tools::test_log::Log::default();
+        let _capture = log.enter();
+        let tools = hosted.restarted();
+        tokio::time::timeout(Duration::from_secs(8), async {
+            while !hosted
+                .provider
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(module, body)| module == "aft" && body["name"] == "late_results")
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+
+        let events = log.events("an inherited call's withdrawal returned an unreadable answer");
+        assert_eq!(events.len(), 1);
+        let logged = &events[0];
+        assert!(!logged.to_string().contains("WITHDRAWAL_REPLY_SECRET"));
+        assert!(logged.get("answer").is_none());
+        assert_eq!(logged["decode_kind"], kind);
+        assert_eq!(logged["reply_bytes"], reply.len());
+        hosted.late_result(&record.call_key, "LATE RESULT");
+        wait(&hosted, &tools, &call).await;
+    }
+}
+
 fn route_error(code: &str) -> Outcome {
     Outcome::ProviderError {
         code: code.into(),

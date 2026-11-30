@@ -1,29 +1,48 @@
 use super::*;
+use crate::runner::{call_identity::ImportedCalls, plan_notes, retention::FrozenPolicy};
+use cortexkit_role_llm_runner::session_retention::Released;
+use serde::de::DeserializeOwned;
 
 fn field<'a>(value: &'a Value, path: &[&str]) -> Option<&'a Value> {
     path.iter().try_fold(value, |at, key| at.get(*key))
 }
 
-// Plan fields stay on the receiver's record. The notes are the already delivered
-// part of a plan change, not the pending plan or its requests.
-const MEMBERS: &[&[&str]] = &[
-    &["harness"],
-    &["session"],
-    &["lineage"],
-    &["lineage_no"],
-    &["lineage_generation"],
-    &["incarnation"],
-    &["history_version"],
-    &["render_seq"],
-    &["last_activity"],
-    &["retention"],
-    &["retention_policy"],
-    &["released"],
-    &["imported_calls"],
-    &["launch", "host_text_rules"],
-    &["change", "notes"],
-    &["change", "noted"],
-    &["change", "replayed_notes"],
+struct Member {
+    path: &'static [&'static str],
+    required: bool,
+    decodes: fn(&Value) -> bool,
+}
+
+impl Member {
+    const fn new<T: DeserializeOwned>(path: &'static [&'static str], required: bool) -> Self {
+        Self {
+            path,
+            required,
+            decodes: |value| T::deserialize(value).is_ok(),
+        }
+    }
+}
+
+// Match the types and missing-field defaults of the runner's stored record. The
+// destination session keeps its own plan; only delivered notes travel with the history.
+const MEMBERS: &[Member] = &[
+    Member::new::<String>(&["harness"], true),
+    Member::new::<String>(&["session"], true),
+    Member::new::<String>(&["lineage"], true),
+    Member::new::<u64>(&["lineage_no"], true),
+    Member::new::<u64>(&["lineage_generation"], false),
+    Member::new::<String>(&["incarnation"], false),
+    Member::new::<u64>(&["history_version"], false),
+    Member::new::<u64>(&["render_seq"], false),
+    Member::new::<u64>(&["last_activity"], true),
+    Member::new::<Option<u64>>(&["retention"], false),
+    Member::new::<Option<FrozenPolicy>>(&["retention_policy"], false),
+    Member::new::<Option<Released>>(&["released"], false),
+    Member::new::<Vec<ImportedCalls>>(&["imported_calls"], false),
+    Member::new::<Option<u32>>(&["launch", "host_text_rules"], false),
+    Member::new::<Vec<plan_notes::PlanNote>>(&["change", "notes"], false),
+    Member::new::<Option<plan_notes::NotedSurface>>(&["change", "noted"], false),
+    Member::new::<Vec<usize>>(&["change", "replayed_notes"], false),
 ];
 
 fn set(record: &mut Map<String, Value>, path: &[&str], value: Option<&Value>) {
@@ -56,10 +75,32 @@ fn set(record: &mut Map<String, Value>, path: &[&str], value: Option<&Value>) {
 
 pub(super) fn portable(record: &Value) -> Map<String, Value> {
     let mut copy = Map::new();
-    for path in MEMBERS {
+    for &Member { path, .. } in MEMBERS {
         set(&mut copy, path, field(record, path));
     }
     copy
+}
+
+pub(super) fn check_members(record: &Value) -> Result<(), Error> {
+    for &Member {
+        path,
+        required,
+        decodes,
+    } in MEMBERS
+    {
+        if let [object, _] = path {
+            if record.get(object).is_some_and(|value| !value.is_object()) {
+                return Err(invalid(format!("session.{object} must be an object")));
+            }
+        }
+        if !field(record, path).map_or(!required, decodes) {
+            return Err(invalid(format!(
+                "session.{} is missing or has an invalid value",
+                path.join(".")
+            )));
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn read(tx: &Transaction<'_>, reference: &str) -> Result<Option<Value>, Error> {
@@ -128,7 +169,7 @@ pub(super) fn merge(tx: &Transaction<'_>, snapshot: &Snapshot) -> Result<(), Err
            AND NOT EXISTS(SELECT 1 FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2)",
         params![reference, original],
     )?;
-    for path in MEMBERS {
+    for &Member { path, .. } in MEMBERS {
         set(&mut admitted, path, field(&portable, path));
     }
     tx.execute(

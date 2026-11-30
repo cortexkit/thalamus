@@ -220,7 +220,7 @@ pub(crate) const TABLES: &[(&str, Treatment, SnapshotTreatment)] =
         ("harness_runner_crash_edit", SessionRef, Keep),
         ("harness_runner_entry", SessionRef, Entry),
         ("harness_runner_entry_part", SessionRef, Keep),
-        ("harness_runner_entry_fact", SessionRef, Keep),
+        ("harness_runner_entry_fact", SessionRef, Local),
         ("harness_runner_entry_media", SessionRef, Keep),
         ("harness_runner_transition", SessionRef, Keep),
         ("harness_runner_history_rewrite", SessionRef, Keep),
@@ -253,7 +253,7 @@ pub(crate) const TABLES: &[(&str, Treatment, SnapshotTreatment)] =
         ("harness_runner_upload_digest", SessionRef, Local),
         ("harness_runner_usage_step", SessionRef, Local),
         ("harness_runner_session_usage", SessionRef, Local),
-        ("harness_runner_model_digest", SessionRef, Keep),
+        ("harness_runner_model_digest", SessionRef, Local),
         ("harness_runner_call_dispatch", SessionRef, Keep),
         ("harness_runner_call_times", SessionRef, Keep),
         ("harness_runner_tool_call", SessionRef, Local),
@@ -910,6 +910,18 @@ fn check_target(src: &Connection, target: &Connection, plans: &[Plan]) -> Result
     for plan in plans {
         for (table, treatment, _) in TABLES {
             let column = match treatment {
+                Treatment::Refused(why) => {
+                    if rows_naming(target, table, &plan.to_ref, &plan.session)
+                        .map_err(|e| format!("target store: {e}"))?
+                        > 0
+                    {
+                        return Err(format!(
+                            "session {}: the target store already holds {} in {table}: {why}",
+                            plan.session, plan.to_ref
+                        ));
+                    }
+                    continue;
+                }
                 Treatment::RetentionFence => "session",
                 Treatment::SessionRef
                 | Treatment::SessionRecord
