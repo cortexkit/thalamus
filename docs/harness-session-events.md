@@ -74,7 +74,7 @@ that should decode it as a big integer.
 | `scope` | object or `null` | The scope the session runs under (see below), or `null`. The key is always present. |
 | `harness` | enum | Which harness runs the session: `opencode`, `opencode2`, `pi`, `claude-code` or `codex`. |
 | `seq` | integer | The session's event sequence number (see below). |
-| `at_ms` | integer | When the event was published, in Unix milliseconds. |
+| `at_ms` | integer | When the event was observed, in Unix milliseconds. For a runner turn event this is the timestamp of the write recording the run's start or end, not the time the bus publishes it. |
 
 **Scope.** A scope is the unit of authority a session runs under, owned by one CortexKit
 module. `scope` is `{"owner", "ref", "epoch"}`:
@@ -190,7 +190,8 @@ ended), not the outcome.
 
 `turn_id` is an opaque key, 32 lowercase hex characters, that pairs a turn's `turn_started`
 with its `turn_ended`. It is stable for one turn of one session and differs between turns.
-Do not parse it: it is a hash, and the host's own turn id is never sent.
+Do not parse it: the module hashes the session reference and the runner's run id, not the
+host's own turn id.
 
 A `turn_started` may have no `turn_ended`. That happens when the host's turn-end signal was
 `weak` or `none` and the harness module could not reconcile the outcome (see "The outcome
@@ -236,10 +237,10 @@ who can guess a session id can compute the value for that session.
 ## Privacy
 
 Events never carry message text, tool names or arguments, credentials, error messages, or
-paths. The host's session id appears only inside the `session_ref` hash, the project root not
-at all, and the host's turn id only inside the `turn_id` hash. Every string field has a closed shape
-(the two hashes, the scope owner and ref, and `detail`), and a value outside its shape cannot
-be encoded or decoded.
+paths. In Thalamus's turn events, the runner's bound session id is an input to `session_ref`,
+never a separate field. The project root and native turn id are not inputs to either key. Every
+string field has a closed shape (the two hashes, the scope owner and ref, and `detail`),
+and a value outside its shape cannot be encoded or decoded.
 
 ## Decoding
 

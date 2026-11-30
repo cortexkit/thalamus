@@ -15,7 +15,7 @@ successful reply is `{"result": ...}`; a refusal is an error frame whose body is
 |---|---|
 | `ck-thalamus-harness --subc <connection-file>` | Run as `thalamus-harness`. |
 | `ck-thalamus-harness --version`, `-V` | Print `ck-thalamus-harness <version> (commit <sha>)` and exit. A build from a modified tree prints `(dirty)`; one whose commit could not be read prints `(commit unknown)`. |
-| `ck-thalamus-harness --migration-chains` | Print every store migration chain this build applies, as `{"<namespace>": <highest version>}`, and exit without opening a store. See [data model](data-model.md). |
+| `ck-thalamus-harness --migration-chains` | Print the main store's migration chains as `{"<namespace>": <highest version>}`, and exit without opening a store. It does not list the separate payer store's chain. See [data model](data-model.md). |
 | `ck-thalamus-harness --help`, `-h` | Print usage and exit. |
 | `ck-thalamus-harness restore-install <restored-db> [--into <dir>] [--from-backup or --rollback-snapshot]` | Place a restored copy over the stopped module's store. Use `--from-backup` for an Engram restore or `--rollback-snapshot` for a local rollback copy. One is required when the copy contains sessions marked `backup: false`. See [the module README](../crates/thalamus-harness-module/README.md#operator-placing-a-restored-store). |
 | `ck-thalamus-harness session-rows --holder <holder-record> --session <id> [--head]` | Refused: holder secrets live in the module's private vault space, which an offline command cannot read. Use the saved-rows source with rows from a private copy of the server's store instead. |
@@ -553,9 +553,10 @@ numbers. A difference never degrades health. Proven by
 `health::tests::message_numbers_differ_is_reported_without_degrading_health` and
 `runner::compaction::numbers_tests::a_row_that_differs_from_the_mapped_numbers_is_logged_and_counted_once`.
 
-Beside it the metrics report three counts of the background fill that gives the messages
-below a session's compaction cut their part numbers in that index, all since the
-module started:
+Beside it the metrics report four measures of the background task that indexes older
+messages' part numbers and the reads that use its work. These are the numbers a
+[compaction provider](harness-llm-runner.md#compaction) uses to name message parts below
+the session's current compaction window:
 
 - `numbers_unfillable`: how many sessions the fill found history below the window whose
   part numbers can't be placed. It counts each old message's numbered parts down from

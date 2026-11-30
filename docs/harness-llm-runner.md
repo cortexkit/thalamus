@@ -57,10 +57,11 @@ providers and models the module can run, by harness (llm-runner 0.10.0): OpenCod
 lists the models the shared server's catalog offers for each provider it drives,
 Pi lists `anthropic` with all models, and Claude Code lists `anthropic` plus each active
 vault gateway account that serves Anthropic models. A harness left out of the answer is
-not read yet (OpenCode 2's list appears once the server's sign-in plugins have
-registered their models, at most a minute after start); an empty list means it serves
-nothing. The answer's `generation` changes whenever a list does. A describe without the
-flag is unchanged.
+not read yet; an empty list means it serves nothing. For OpenCode 2, after its plugins
+settle, the runner waits up to a minute for all enabled, supported providers to list
+models. It can publish a partial list at that point if a catalog read succeeded, or
+retry a failed read later. The answer's `generation` changes whenever a list does. A
+describe without the flag is unchanged.
 
 Legacy queue records persisted by older builds keep their original host handoff;
 promoting one still answers `delivered`, never resending words that may already have
@@ -251,10 +252,10 @@ the model, the runner instead compares with the applied plan plus delivered note
 Undoing a delivered change appends a correction; undoing an undelivered change that
 restores the applied surface sends no note to the model. Even an unchanged
 surface waits if applying would retire a delivered note. The change waits for the
-reconcile point as above. On a route that supports notes, the first request of the next
-run carries a plan note right after the run's prompt, holding the
-owner's note and `Tool "{name}" is no longer available. Do not call it.` for each tool
-the new plan drops. The note is a runner record, never a stored message: every later
+reconcile point as above. On a route that supports notes, the runner places a plan note
+right after the next run's prompt, holding the owner's note and `Tool "{name}" is no
+longer available. Do not call it.` for each tool the new plan drops. The note is a
+runner record, never a stored message: every later
 request, after a module restart too, carries it at the same place with the same bytes
 until the change applies. A dropped tool's calls are refused with that sentence from
 acceptance on, while requests still offer it. OpenCode 2.2.3 sends such a message to
@@ -264,6 +265,8 @@ reach the model as the person's text, so there a change to the system text appli
 the next run's start (`no_note_form`) if that would not drop a delivered note; a change
 to tools alone keeps waiting, with no note. Pi would fold a system message into the
 leading prompt, so on Pi anthropic-auth places the note in the request it signs.
+If the runner cannot record the note on Pi's first request, it logs the refusal, lets
+the request go out without the note and leaves the change waiting for the next run.
 The Claude Code gateway uses the same Anthropic model rule as
 OpenCode 2. It adds the note to Claude Code's system message after the prompt when
 there is one, and otherwise places the note according to the provider's message-order rules.
@@ -991,8 +994,8 @@ outlive the release if the host can't be reached.
 ## Forks (`fork_answer`)
 
 On OpenCode 2, Pi and Claude Code a fork answers side questions against a head's newest
-model request, without touching the head. Its request reaches the head's prompt cache, so the head's
-part of it costs only a cache read.
+model request, without writing to the head's history. It reuses the head's request
+prefix so a provider can serve that prefix from its prompt cache.
 
 - **Callers.** A plan's `fork_callers` lists the modules, each by its bare module id as
   in `readers` (never `reserved:<module id>`), that may prepare forks on the session; the owner is admitted only when
@@ -1004,14 +1007,16 @@ part of it costs only a cache read.
   fork was prepared, exactly as it went out, with the head's answer to it when that
   answer was finished by then and asks for no tool. The answer is rendered as the head's
   own next request carries it, so the fork's request is a prefix of that request. The
-  module never holds a head's request: the plugin inside the OpenCode 2 server builds
-  most requests itself and keeps each session's last eight, each stamped with the time
-  it went out. `session.fork_prepare {}` records the moment of the prepare and the
-  newest message the head stores then, and is refused `fork_base_unavailable` only for a
-  head that stores none. Preparing is allowed while the head runs.
-- **A head with no kept request.** The plugin keeps requests in memory only. OpenCode
-  unloads a session folder's plugins after an hour without session activity, and a
-  replaced server starts with none kept. A head in that state has sent nothing since,
+  OpenCode 2 plugin builds most requests itself and keeps each session's last eight,
+  each stamped with the time it went out. `session.fork_prepare {}` records the moment
+  of the prepare and the newest message the head stores then. A stored message alone
+  does not prove the head sent a model request; the runner also checks the base with
+  the host. It refuses `fork_base_unavailable` if it cannot establish the base or if
+  the head's last routing admission does not match its provider and model. Preparing
+  is allowed while the head runs.
+- **An OpenCode 2 head with no kept request.** The plugin keeps requests in memory only.
+  OpenCode unloads a session folder's plugins after an hour without session activity,
+  and a replaced server starts with none kept. A head in that state has sent nothing since,
   and its own next request would be rendered in full from its stored messages. Its
   fork's base is rendered the same way: the messages the head stored at the prepare,
   under the system text, tools, compaction view and notes its last request went out
@@ -1019,12 +1024,12 @@ part of it costs only a cache read.
   for the head's next request). The head's last reply is part of the base when it is
   finished and asks for no tool. Nothing of the head changes, and its compaction
   provider is sent nothing.
-- **The fork's session.** Prepare creates an empty session of its own on the shared
-  server, on the head's model, with no parent: OpenCode 2.3.0 wakes a parent with a
+- **The OpenCode 2 fork's session.** Prepare creates an empty session of its own on
+  the head's server, on the head's model, with no parent: OpenCode 2.3.0 wakes a parent with a
   report of its child's work, which the head must never get. A route whose prompt cache
   follows content (Anthropic) still reads the head's prefix. Nothing of the head is copied.
-- **An ask.** `session.fork_ask {fork_id, ask_id, question}` posts the question in the
-  child session. At the fork's first model request the plugin takes the base, the newest
+- **An OpenCode 2 ask.** `session.fork_ask {fork_id, ask_id, question}` posts the question
+  in the child session. At the fork's first model request the plugin takes the base, the newest
   request it sent for the head at or before the prepare, and keeps it for the fork's
   life. What the head sends after the prepare never moves the base, before the first
   question or after it. The fork's earlier questions and answers and the new question
@@ -1061,6 +1066,10 @@ part of it costs only a cache read.
   names `effort_applied` only when the request carried the lowered effort; an answer
   without it ran at the head's effort. `effort` is part of the ask's identity: the same
   `ask_id` with another effort is `ask_id_reuse`.
+- **On Pi.** Prepare does not create a Pi process or a journal. The head's extension
+  keeps its recent requests and sends the fork's request outside Pi's agent loop.
+  The fork has a separate session name for auth and billing, but nothing is written
+  to the head's journal.
 - **On Claude Code.** Every request of a Claude Code head passes through the module's
   gateway, which keeps each session's last eight main-thread requests in memory, as they
   went out and with the time they did, and the reply to each. The gateway sends a fork's
@@ -1087,9 +1096,9 @@ part of it costs only a cache read.
   above. Another account, credential or tier, or a hold, is refused `fork_account_held`;
   any other routing refusal `fork_account_blocked`. Every admission is released with
   `run_finished`.
-- **Billing and cleanup.** A fork's child session is declared to Astrocyte in the billing
-  roots file's shared entry before it is created, as its own item: `session_ref` is the
-  fork's id and `owner_principal` the head's owner. Once the fork takes no more questions
+- **OpenCode 2 billing and cleanup.** A fork's child session is declared to Astrocyte
+  in the billing roots file's shared entry before it is created, as its own item:
+  `session_ref` is the fork's id and `owner_principal` the head's owner. Once the fork takes no more questions
   (ended, expired or revoked) and has none in flight, the item is marked `done` with
   `done_at_ms`. The child is deleted only once Astrocyte's `watermark.get` is at or past
   `done_at_ms` plus 60 s, never before, and then leaves the file. The fork's records go
