@@ -1586,14 +1586,6 @@ impl Runner {
         // each in the ledger, so none can reach a host after it, or writes nothing.
         let mut retire = Vec::new();
         let now = self.now();
-        let ceiling = self
-            .session_io(
-                session_ref,
-                guard,
-                self.host_for(&session)?
-                    .context_ceiling(&session.key, &host.id),
-            )
-            .await?;
         // A prompt the idle host refused before its first model step (an unknown model,
         // say) has no answer to end its run, so the host's own report ends it.
         let refused = if state == host::HostState::Idle {
@@ -1691,9 +1683,6 @@ impl Runner {
                     send.prompt = None;
                     changed_sends.push(index);
                     events.push(json!({"event": "send_expired", "send_id": send.send_id}));
-                    continue;
-                }
-                if ceiling.is_some() {
                     continue;
                 }
                 let busy = state != host::HostState::Idle || starting.is_some();
@@ -3026,9 +3015,7 @@ impl Runner {
             .filter(|r| r.lineage == session.lineage && r.state == "active")
         {
             let mut runner_made = false;
-            let ended = if ceiling.is_some() {
-                Some(("context_ceiling".to_owned(), None))
-            } else if state == host::HostState::Ended {
+            let ended = if state == host::HostState::Ended {
                 Some((
                     if run.cancel_requested {
                         "cancelled"
@@ -3304,9 +3291,6 @@ impl Runner {
                         state,
                         session.ended_reason.as_deref().unwrap_or(fallback),
                     ));
-                }
-                if run.state == "context_ceiling" {
-                    run.context_ceiling = ceiling.clone();
                 }
                 run.error = self
                     .cut_native_error(session_ref, &session.lineage, run, error)?

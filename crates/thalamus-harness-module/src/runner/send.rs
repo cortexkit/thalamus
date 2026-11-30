@@ -1255,25 +1255,6 @@ impl Runner {
                 ));
             }
         }
-        if let Some(session) = record.as_ref().filter(|s| s.expired_at.is_none()) {
-            if let Some(host) = &session.host {
-                let ceiling = self
-                    .session_io_host(
-                        &session_ref,
-                        &mut _guard,
-                        self.host_for(session)?
-                            .context_ceiling(&session.key, &host.id),
-                    )
-                    .await?;
-                if let Some(detail) = ceiling {
-                    return Err(Refusal::new(
-                        errors::CONTEXT_CEILING,
-                        "the context reached its ceiling",
-                        Some(json!(detail)),
-                    ));
-                }
-            }
-        }
         // A lineage past its retention is expired even before deletion finishes; a send
         // to it starts a fresh lineage and never replays the expired content.
         if let Some(session) = &record {
