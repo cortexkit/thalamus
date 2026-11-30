@@ -55,7 +55,12 @@ python3 probes/codex/export.py probes/codex/scratch/my-run probes/codex/my-evide
 python3 probes/codex/verify.py probes/codex/my-evidence
 ```
 
-`export.py` copies only top-level synthetic captures plus one rollout, omits private homes/caches/databases and the redundant parsed HTTP `body`, retains the exact request JSON text as `raw`, checks the source checkout against the tag, and writes a SHA-256 manifest. Treat generated directories such as `probes/codex/my-evidence/` as disposable. Exported evidence contains machine and scratch paths and host metadata (no credentials or conversations), so it is never committed. `scratch/` is ignored.
+`export.py` copies selected top-level capture files plus the rollout named by the
+capture. It drops the redundant parsed HTTP `body`, retains the exact request JSON text
+as `raw`, checks the source checkout against the tag, and writes a SHA-256 manifest.
+It does not redact the remaining capture data or inspect the rollout. Export only
+synthetic captures, and review them for credentials, conversation data, local paths and
+host metadata before sharing. Do not commit generated evidence; `scratch/` is ignored.
 
 ## Capture map
 

@@ -59,8 +59,8 @@ an error outside any turn (a failed attach, a crash) is part of `host_exited`.
 
 ## Payload
 
-Each payload is one compact JSON object. Fields appear in the order listed here. An optional
-field that has no value is left out, never sent as `null`.
+Each payload is one compact JSON object. Fields appear in the order listed here. `scope`
+is required and may be `null`; optional fields without a value are left out.
 
 All integers are non-negative and fit in 64 bits (0 to 18446744073709551615). JavaScript
 numbers are exact only up to 2^53 - 1; a JavaScript consumer that needs `seq` exactly beyond
@@ -85,8 +85,8 @@ module. `scope` is `{"owner", "ref", "epoch"}`:
 - `epoch` is a counter the owner raises each time it re-creates a scope under the same name,
   so an old scope and a new one with the same name stay distinct.
 
-`scope` is `null` when the session was started without a scope, for example a session the
-person opened directly in their own harness.
+`scope` is `null` when the session has no scope or its scope cannot be represented in v1,
+for example when the scope's owner is not a module.
 
 **Sequence.** `seq` comes from the position of the run's start or end in the runner's
 durable event log for the session. It increases within one session, across all kinds, and
@@ -157,14 +157,16 @@ No turn is running and nothing is queued for the session.
 `quality` describes the signal behind the event (for `turn_ended`, the sign that the turn
 ended), not the outcome.
 
-- `strong`: the host's own definite report;
+- `strong`: a definite report from the host or, for Thalamus turn events, the runner's
+  own run record;
 - `weak`: an indirect sign that can be early, late or wrong;
 - `none`: the host gives no such signal; the event was inferred entirely by the harness
   module.
 
 ### Source
 
-- `protocol_event`: a lifecycle event in the host's own control protocol;
+- `protocol_event`: a lifecycle event in the host's control protocol or, for Thalamus
+  turn events, the runner's own run record;
 - `hook`: a hook or plugin callback the host runs;
 - `wire`: traffic observed between the host and its model provider;
 - `heuristic`: the harness module's inference from indirect evidence, such as reading the
@@ -259,7 +261,7 @@ move.
 
 ## Step hints (`step.finished.v1`)
 
-Beside the four session events, the module publishes a content-free hint for each finished
+Alongside its two turn events, the module publishes a content-free hint for each finished
 model step of an OpenCode 2, Pi or Claude Code session, as llm-runner's `step_events` group defines
 it (llm-runner contract §14.3; the body is `cortexkit_role_llm_runner::step_events::StepFinished`).
 All three runners declare `step_events: {granularity: "per_completed_step", history_key: "harness"}`
@@ -384,9 +386,9 @@ paths or upstream error strings. Bus failures do not refuse a turn.
 operation whose name appears on both the management and tool surfaces as ambiguous. A
 control loop without a session-event publisher refuses retrieval as `event_not_visible`.
 
-Request: `{"method":"events_get","params":{"event_key":"<key>","event_name":"idle","version":1}}`.
+Request: `{"method":"events_get","params":{"event_key":"<key>","event_name":"turn_started","version":1}}`.
 `version` may be omitted. An unserved integer version receives `event_not_visible`.
-Reply: `{"body":"<the event's exact encoded bytes>","digest":"<bare lowercase sha256>","event_key":"<key>","event_name":"idle","published_at":null}`.
+Reply: `{"body":"<the event's exact encoded bytes>","digest":"<bare lowercase sha256>","event_key":"<key>","event_name":"turn_started","published_at":null}`.
 The body is the bytes `SessionEvent::to_bytes()` produced when the notice was built: compact JSON with
 fields in wire order, not JCS (RFC 8785) key order. A reader checks the digest over those
 bytes as they are and never re-serializes the body first; a JCS re-encoding gives a different

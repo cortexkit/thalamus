@@ -269,8 +269,9 @@ fn check_copy(input: impl BufRead, mut out: impl Write) -> Result<Checked, Strin
     })
 }
 
-/// Check the rows file `from` and put a copy in the folder for `session`, owner-only. A
-/// rows file already waiting for the session, or one already taken in, is never replaced.
+/// Check the rows file `from` and put a copy in the folder for `session`, owner-only.
+/// Check both the waiting and taken paths before copying. Publication cannot replace a
+/// file at the waiting path, but it does not recheck the taken path.
 fn install(dir: &Path, session: &str, from: &Path) -> Result<(PathBuf, Checked), String> {
     let path = file(dir, session)?;
     #[cfg(unix)]

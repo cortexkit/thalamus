@@ -17,8 +17,9 @@
 //!    session whose plan names a compaction provider, the messages are rendered from the
 //!    session's compaction view instead, Claude Code's compaction marker taken out again
 //!    (`compaction.rs`, `anthropic.rs`); a step that can't be rendered is refused;
-//! 4. sends it with a Claude subscription routing chose, read from the vault, never with
-//!    Claude Code's key or the launch secret (`credential.rs`, `forward.rs`);
+//! 4. sends it to Anthropic with a subscription or to the company gateway routing chose,
+//!    using a credential read from the vault, never Claude Code's key or the launch secret
+//!    (`credential.rs`, `forward.rs`);
 //! 5. streams the response back with tool calls renamed to Claude Code's names, reading
 //!    the usage it reports (`stream.rs`).
 //!
@@ -29,9 +30,9 @@
 //! The module tells the gateway about its sessions through [`GatewaySessions`].
 //!
 //! A build with the `test-support` feature also has a pass-through mode for live tests
-//! (`pass_through.rs`): each request goes out with the credential Claude Code itself
-//! sent, from its own sign-in, in place of step 4. Every other step runs as above. A
-//! shipped build doesn't have the mode.
+//! (`pass_through.rs`). It reads the launch key from a separate header, checks and renders
+//! the request, and forwards it with Claude Code's own sign-in credential. This branch
+//! skips vault and routing selection, payer reporting and keeping requests for forks.
 
 mod anthropic;
 mod compaction;

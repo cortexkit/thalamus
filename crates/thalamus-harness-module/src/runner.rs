@@ -446,7 +446,7 @@ pub const GROUPS_PI: &[&str] = &[
     groups::SESSION_CHANGE,
     groups::TOOL_VERSIONS,
     groups::REFRESH_RELAUNCH,
-    // Each tool call's key is `<assistant entry id>/<call id>`, as on OpenCode 2, since a
+    // Each new tool call's key is `<Pi session id>/<assistant entry id>/<call id>`, since a
     // model may reuse a call id in a later step. The extension sends that key when it runs
     // a plan tool in the module, so the schema pin recorded at dispatch is found by it; a
     // call an older extension ran is found by its call id alone.

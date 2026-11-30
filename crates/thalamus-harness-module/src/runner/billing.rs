@@ -2,9 +2,10 @@
 //!
 //! The version 1 roots file lists one entry per private server's data folder and one
 //! `kind: "shared"` entry per shared OpenCode 2 store, listing that store's sessions.
-//! A finished session is marked `done`. Its folder or its rows in the shared store
-//! are erased only once Astrocyte's read watermark is past its `done_at_ms` plus
-//! the grace period.
+//! A finished session is marked `done`. Removing a folder or a session on the workers
+//! server requires Astrocyte's read watermark to reach `done_at_ms` plus the grace
+//! period. Sessions on the default shared server (the heads server) require a watermark
+//! strictly past `done_at_ms`.
 use super::store::harness_content::ContentLocator;
 use super::*;
 use crate::{compaction::client::Transport, opencode2::ServerRole};
@@ -21,9 +22,9 @@ mod tests;
 const GRACE_MS: u64 = 60_000;
 const OVERDUE_MS: u64 = 24 * 60 * 60 * 1000;
 const REQUEST_BUDGET: Duration = Duration::from_secs(2);
-/// How long one watermark answer serves, whatever it said. The retention watcher ticks
-/// every second, and a folder is erased only a grace period after its run, so asking
-/// once a minute delays no erasure that matters and never loops on a refusal.
+/// How long the retention checks reuse a watermark result, including a failed lookup.
+/// Reuse keeps the watcher from contacting Astrocyte on every pass; a newer watermark
+/// can take until the next lookup to be seen.
 const WATERMARK_REUSE_MS: u64 = GRACE_MS;
 
 /// The kit owns a file-driven Astrocyte stand-in. It exercises the ordinary billing

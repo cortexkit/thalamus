@@ -85,6 +85,9 @@ hosted Pi head, while the module's `carry_containment` setting is on (the settin
 keeps hosts running through a restart; see the [module surface](module-surface.md)). A
 Claude Code session never declares it.
 
+Each host also adds `fork_tools` to the capabilities when its `fork_tools` setting is
+enabled. The `fork_tools` member lists providers with their framing placement.
+
 OpenCode 2, Pi and Claude Code always declare `tool_versions` alongside `session_change`
 and `live_events`. They install compatible newer tool definitions at run-start reconcile
 points, report default-provider major-version refusals as `tool_changed` on `session.subscribe`, and
@@ -445,16 +448,17 @@ there is one, and otherwise places the note according to the provider's message-
   late-results feed as a notice from the provider. Its stable call key identifies the
   send so a retry or module restart cannot deliver the result twice.
 - **Stop everything** (`stop_all`, all three hosts). `session.stop_all {request_id, run_id?}`,
-  from the owner or a plan sender granted `interrupt`, ends the addressed run (or the
-  running one) as an immediate `run.cancel` does. Once that run's end is stored, it asks
-  every tool provider of the session's plan and of that run's calls to stop what it runs
-  for the session (`tool.stop_session`, on the session's own route). The reply lists
-  each provider's answer unchanged: `not_declared` for a provider without
-  `stop-session/v1`, and `no_answer` for one that hasn't answered when the 15-second
-  budget runs out; ending the run counts against that same budget. The first reply is
-  stored before it is sent, and a repeated `request_id` gets that reply back without
-  stopping anything new. The runner lists none of its own work yet (`runner.items` is
-  empty).
+   from the owner or a plan sender granted `interrupt`, ends the addressed run (or the
+   running one) as an immediate `run.cancel` does. It polls for the run to be terminal or
+   absent before asking providers on the session's own route (`tool.stop_session`). A
+   failed store read also ends polling. The provider set includes the session plan's
+   tool providers and, when `run_id` is explicit, the providers recorded for that run's
+   calls. The reply copies valid provider items and
+   counts, or reports an outcome such as `not_declared`, `unreachable` or `no_answer`.
+   Cancellation, polling for the run's end and provider calls share a 15-second budget.
+   The first complete reply is stored before it is sent. An authorized retry after that
+   write gets the stored reply; concurrent requests that miss the stored reply can both
+   do the work. The runner lists none of its own work yet (`runner.items` is empty).
 - **Routed accounts.** When routing admitted the account a run's model requests went
   out on, the runner reports on that admission (`route.account_observe`, under its
   `admission_id`). Handing on a chosen account queues one `admission_started`, naming
@@ -543,10 +547,10 @@ there is one, and otherwise places the note according to the provider's message-
 
 On OpenCode 2, Claude Code and send-started Pi sessions a send may carry `structured_output {mode, schema, name?}`
 (llm-runner §9.4). The first send of a run freezes it; a later send of the same run must
-carry the same member or none, and a different one is refused naming the field. Pi heads
-registered with `pi-head add` do not accept the member. Pi declares `structured_output`
-and `submit_streamed_siblings` for its send-started sessions; it began to once the
-runner's readers had decoded its response samples (`test-vectors/structured-output-pi-v1/`).
+carry the same member or none, and a different one is refused naming the field. Pi's
+harness-wide `role.describe` declares `structured_output` and `submit_streamed_siblings`,
+but Pi heads registered with `pi-head add` refuse the member; Pi serves it on send-started
+sessions (see `test-vectors/structured-output-pi-v1/`).
 
 - **`submit_tool`.** The run's tools gain `submit_result`, whose input schema is the
   frozen schema, in every request of the run. The run's first `submit_result` call is

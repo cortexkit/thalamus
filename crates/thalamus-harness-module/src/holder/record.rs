@@ -185,10 +185,8 @@ pub fn previous_log_path(log: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// Open `path`, readable by this user alone, as the log of a new launch. The previous
-/// launch's log is first moved to [`previous_log_path`], replacing an older one, so a host
-/// id keeps two generations of each log: nothing grows across launches, and the log of a
-/// launch that crashed survives the launch that replaces it a moment later.
+/// Open `path` as the log of a new launch, creating new files owner-only. Move the
+/// previous log to [`previous_log_path`], replacing the older copy when rotation succeeds.
 ///
 /// A move that fails (the file held open elsewhere, a permission) must not stop a launch:
 /// the log is then opened for append, as before, and the error is answered beside it for
@@ -229,7 +227,7 @@ pub fn open_launch_log(path: &Path) -> io::Result<(std::fs::File, Option<io::Err
     Ok((options.open(path)?, kept))
 }
 
-/// Create `dir` (and its parents) readable by this user alone.
+/// Create `dir` and any missing parents, and restrict access to `dir` to this user.
 pub fn private_dir(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     std::fs::create_dir_all(dir)?;
