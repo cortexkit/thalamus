@@ -281,6 +281,20 @@ impl From<OpenSessionError> for FreezeError {
 }
 
 impl FreezeError {
+    /// Why the freeze failed, for a log line: the reason, and the module that refused
+    /// the route open with the daemon's code. The refusal's detail is left out, since
+    /// it can carry the refusing module's own text.
+    pub(crate) fn cause(&self) -> String {
+        match self.unreached.as_deref() {
+            Some((module, refusal)) => format!(
+                "{:?} unreached={module} code={}",
+                self.reason,
+                refusal.code.as_deref().unwrap_or("daemon_unreachable")
+            ),
+            None => format!("{:?}", self.reason),
+        }
+    }
+
     pub(crate) fn away_module(&self) -> Option<&str> {
         self.unreached
             .as_deref()

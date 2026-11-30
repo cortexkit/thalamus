@@ -391,7 +391,11 @@ impl HeadTools {
             let definitions = record.frozen.get(HOST_TOOLS);
             let offered = definitions
                 .map(|definitions| {
-                    offered_tools(&record, definitions).ok_or("tool_catalog_unavailable")
+                    offered_tools(&record, definitions).ok_or_else(|| {
+                        tracing::warn!(target: "head_tools", session,
+                            "a committed tool has no provider registration; its calls are refused");
+                        "tool_catalog_unavailable"
+                    })
                 })
                 .transpose()?;
             let frozen = Lane::freeze_recovering(
@@ -401,8 +405,13 @@ impl HeadTools {
                 LanePlan {
                     selections: &record.launch.selections,
                     offered: offered.as_ref(),
-                    routes: crate::native_tools::tool_routes::frozen(&record.frozen)
-                        .map_err(|_| "tool_catalog_unavailable")?,
+                    routes: crate::native_tools::tool_routes::frozen(&record.frozen).map_err(
+                        |_| {
+                            tracing::warn!(target: "head_tools", session,
+                                "the session's frozen tool routes don't decode; its calls are refused");
+                            "tool_catalog_unavailable"
+                        },
+                    )?,
                 },
                 record.session_bind(),
                 self.away.clone(),
@@ -435,7 +444,11 @@ impl HeadTools {
                 Some(module) if self.away.waits(session, module) => {
                     crate::runner::steps::RECOVERING
                 }
-                _ => "tool_catalog_unavailable",
+                _ => {
+                    tracing::warn!(target: "head_tools", session, cause = %error.cause(),
+                        "the session's tool lane could not be opened; its calls are refused");
+                    "tool_catalog_unavailable"
+                }
             })?;
             let previous = lanes.insert(
                 session.into(),
@@ -743,6 +756,8 @@ impl HeadTools {
     ) -> Result<Admitted, &'static str> {
         let (lane, record) = self.lane(reference, session).await.map_err(|reason| {
             if reason == crate::runner::steps::RECOVERING && value["call_key"].as_str().is_none() {
+                tracing::warn!(target: "head_tools", session,
+                    "a provider the tool lane needs is away and the call has no key to wait with; it is refused");
                 "tool_catalog_unavailable"
             } else {
                 reason
