@@ -110,18 +110,15 @@ impl Cuts {
 
     pub(crate) fn finish_export(&self, request: &Request, reply: &Value) -> Result<(), ErrorBody> {
         self.db
-            .with_conn_fenced(|tx| {
-                clear_export(tx, request.cut_id().expect("export has a cut").as_str())?;
-                finish(tx, request, Step::Exported, reply)
-            })
-            .map_err(store_error)
+            .with_conn_fenced(|tx| finish_after_export(tx, request, Step::Exported, reply))
+            .map_err(store_error)?
+            .require_finished()
     }
 
     pub(crate) fn finish_abort(&self, request: &Request, reply: &Value) -> Result<(), ErrorBody> {
         let id = request.cut_id().expect("abort has a cut").as_str();
         self.finish_thaw(id, request.refs().expect("abort has refs"), |tx| {
-            clear_export(tx, id)?;
-            finish(tx, request, Step::Aborted, reply)
+            finish_after_export(tx, request, Step::Aborted, reply)
         })
     }
 
@@ -134,7 +131,7 @@ impl Cuts {
                 "DELETE FROM runner_move_cut WHERE cut_id=?1 AND step='none'",
                 [id],
             )?;
-            Ok(())
+            Ok(Finish::Done)
         })
     }
 
@@ -142,15 +139,19 @@ impl Cuts {
         &self,
         id: &str,
         refs: &Refs,
-        finish: impl FnOnce(&Connection) -> rusqlite::Result<()>,
+        finish: impl FnOnce(&Connection) -> rusqlite::Result<Finish>,
     ) -> Result<(), ErrorBody> {
         self.db
             .with_conn_fenced(|tx| {
-                fences::remove(tx, id)?;
-                tx.execute("DELETE FROM runner_move_freeze WHERE cut_id=?1", [id])?;
-                finish(tx)
+                let outcome = finish(tx)?;
+                if matches!(outcome, Finish::Done) {
+                    fences::remove(tx, id)?;
+                    tx.execute("DELETE FROM runner_move_freeze WHERE cut_id=?1", [id])?;
+                }
+                Ok(outcome)
             })
-            .map_err(store_error)?;
+            .map_err(store_error)?
+            .require_finished()?;
         // Keep admission closed through commit: opening before it would let external
         // work start even if SQLite rolled back the thaw. A racing writer can be refused
         // once more, but cannot slip through a freeze that is still durable.
@@ -164,11 +165,34 @@ impl Cuts {
     }
 }
 
-fn clear_export(conn: &Connection, cut: &str) -> rusqlite::Result<()> {
-    if !super::export::clear(conn, cut)? {
-        return Err(rusqlite::Error::ExecuteReturnedResults);
+enum Finish {
+    Done,
+    ExportWriting,
+}
+
+impl Finish {
+    fn require_finished(self) -> Result<(), ErrorBody> {
+        match self {
+            Self::Done => Ok(()),
+            Self::ExportWriting => Err(unavailable(
+                "an export for this cut is still being written; retry the request",
+            )),
+        }
     }
-    Ok(())
+}
+
+fn finish_after_export(
+    conn: &Connection,
+    request: &Request,
+    step: Step,
+    reply: &Value,
+) -> rusqlite::Result<Finish> {
+    let id = request.cut_id().expect("cut operation").as_str();
+    if !super::export::clear(conn, id)? {
+        return Ok(Finish::ExportWriting);
+    }
+    finish(conn, request, step, reply)?;
+    Ok(Finish::Done)
 }
 
 pub(crate) fn begin<'a>(

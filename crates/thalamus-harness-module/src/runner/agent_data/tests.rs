@@ -445,6 +445,58 @@ async fn export_refuses_a_cut_without_its_own_freeze() {
 }
 
 #[tokio::test]
+async fn finishing_a_cut_while_export_is_writing_asks_entorhinal_to_retry() {
+    let (mut f, binding, reference) = idle().await;
+    let door = Arc::new(StandInDoor::new());
+    let producer = stream(&f, &door);
+    cut(&f.runner, "prepare", &reference).await.unwrap();
+    // The producer can start an export after abort checks the journal but before abort lifts the freeze.
+    let journal = Journal(f.store.clone());
+    assert!(journal
+        .begin(
+            CUT,
+            &reference.r#ref,
+            &crate::agent_data::export::Prefix {
+                start: 0,
+                hash: crate::agent_streams::hash::save(&Default::default()),
+                len: 32,
+                frame_digest: "00".repeat(32),
+            }
+        )
+        .unwrap());
+
+    let cuts = &f.runner.store.cuts;
+    for op in ["export", "abort"] {
+        let request = request(op, std::slice::from_ref(&reference));
+        let error = match op {
+            "export" => cuts.finish_export(&request, &json!({"items": []})),
+            _ => cuts.finish_abort(&request, &json!({})),
+        }
+        .unwrap_err();
+        assert_eq!(
+            data::value(error),
+            json!({
+                "code": "unavailable",
+                "message": "an export for this cut is still being written; retry the request"
+            })
+        );
+        assert_eq!(cuts.status(CUT).unwrap(), Step::Prepared);
+        assert!(journal.unfinished(CUT, &reference.r#ref).unwrap());
+        assert_send_refused(&f, &binding).await;
+    }
+
+    drop(producer);
+    f.restart();
+    assert_send_refused(&f, &binding).await;
+    journal.covered(CUT, &reference.r#ref).unwrap();
+    assert_eq!(
+        cut(&f.runner, "abort", &reference).await.unwrap(),
+        json!({})
+    );
+    f.runner.check_move_write(&reference.r#ref).unwrap();
+}
+
+#[tokio::test]
 async fn export_preserves_snapshot_refusal_reasons() {
     for (sql, reason) in [
         ("UPDATE harness_runner_send SET record=json_set(record,'$.ordered.tool_result',json('{}')) WHERE session_ref=?1", "tool_result_rides_unsupported"),
