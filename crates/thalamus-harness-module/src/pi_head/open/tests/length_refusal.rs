@@ -16,7 +16,7 @@ async fn observe(api: &str, refusal: &'static str, logs: &Logs) {
     };
     let mut pi = start_real_pi_on(&f, &[], None, selected).await;
     let model = Model::replace(
-        &mut pi.mock,
+        &mut pi.children.mock,
         pi.port,
         &evidence::repo().join("probes/pi/mock_provider.py"),
         refusal,
@@ -105,7 +105,7 @@ async fn refused_then_rendered_from_the_ride_view(api: &str, message: &str, coun
     };
     let mut pi = start_real_pi_on(&f, &[], None, selected).await;
     let model = Model::replace(
-        &mut pi.mock,
+        &mut pi.children.mock,
         pi.port,
         &evidence::repo().join("probes/pi/mock_provider.py"),
         if api == "anthropic" {

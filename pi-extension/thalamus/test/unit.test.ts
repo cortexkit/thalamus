@@ -13,7 +13,7 @@ import {
 } from "../bridge.ts";
 import type { BridgeOptions } from "../bridge.ts";
 import type { ExtensionContext } from "../host.ts";
-import { MAX_TOKEN_BYTES, readTokenFd, takeLaunchSettings } from "../launch.ts";
+import { isTokenDescriptor, MAX_TOKEN_BYTES, readTokenFd, takeLaunchSettings } from "../launch.ts";
 import { PLUGIN_VERSION } from "../transport.ts";
 import { fake } from "./fakes.ts";
 import type { Observed } from "./fakes.ts";
@@ -479,6 +479,14 @@ test("the token descriptor is read to its line end and closed", (t) => {
   fd = openSync("/dev/null", "r");
   assert.throws(() => readTokenFd(fd), { code: "invalid_launch_settings" });
   fstatSync(fd);
+});
+
+test("Windows accepts the inherited pipe mode even when Node's FIFO predicate is false", () => {
+  const notReported = () => false;
+  const win32Pipe = { mode: 0o010000, isFIFO: notReported, isSocket: notReported, isFile: notReported };
+  assert.equal(isTokenDescriptor(win32Pipe, "win32"), true);
+  assert.equal(isTokenDescriptor(win32Pipe, "linux"), false, "Unix relies on Node's predicates");
+  assert.equal(isTokenDescriptor({ ...win32Pipe, mode: 0o020000 }, "win32"), false, "a device is not a token pipe");
 });
 
 test("a shell started after load sees neither the token nor its descriptor", async () => {

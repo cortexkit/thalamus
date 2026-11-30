@@ -1425,14 +1425,49 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
+// Own the fixture children as soon as they start. An attach timeout happens before a
+// RealPi can be returned, but the model service and the holder still inherit test I/O.
+struct RealPiChildren {
+    mock: std::process::Child,
+    holder: Option<(
+        crate::holder::client::HolderChild,
+        crate::holder::record::HolderRecord,
+    )>,
+}
+
+impl RealPiChildren {
+    fn stop_holder(&mut self) -> Option<crate::holder::record::HolderRecord> {
+        let (mut child, record) = self.holder.take()?;
+        let _ = child.kill();
+        let _ = child.wait();
+        Some(record)
+    }
+}
+
+impl Drop for RealPiChildren {
+    fn drop(&mut self) {
+        let holder = self.stop_holder();
+        let _ = self.mock.kill();
+        let _ = self.mock.wait();
+        if let Some(record) = holder {
+            // After its owner exits, the keeper still has to stop the host and leave.
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while crate::holder::record::absence(&record) != crate::holder::record::Absence::Gone
+                && Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(25));
+            }
+        }
+    }
+}
+
 /// A real Pi in head mode, with this repository's extension, attached to a fixture's
 /// endpoint and talking to a loopback stand-in for the model service
 /// (probes/pi/mock_provider.py). The test holds Pi's RPC pipe as the hosted-heads
 /// supervisor does for a Pi it starts, and gives Pi a launch token the same way.
 /// `PI_BIN` names the pinned `pi` binary.
 pub(crate) struct RealPi {
-    child: crate::holder::client::HolderChild,
-    mock: std::process::Child,
+    children: RealPiChildren,
     /// Pi's RPC pipe, through which the module reads Pi's run state and stops turns.
     pub(crate) rpc: Arc<crate::pi_hosted::rpc::PiRpc>,
     /// Every record Pi writes, as the pipe reads it.
@@ -1451,34 +1486,17 @@ pub(crate) struct RealPi {
     _secrets: crate::module_secrets::Secrets,
 }
 
-impl Drop for RealPi {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = self.mock.kill();
-        let _ = self.mock.wait();
-    }
-}
-
 impl RealPi {
     pub(crate) async fn stop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let path = crate::holder::record::record_path(
-            &crate::holder::holders_dir(self.root.path()),
-            "real-pi",
-        );
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            let record = crate::holder::record::read_record(&path).unwrap().unwrap();
-            if crate::holder::record::absence(&record) == crate::holder::record::Absence::Gone {
-                break;
+        if let Some(record) = self.children.stop_holder() {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+            while crate::holder::record::absence(&record) != crate::holder::record::Absence::Gone {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "the stopped Pi is not proven gone"
+                );
+                tokio::time::sleep(Duration::from_millis(25)).await;
             }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "the stopped Pi is not proven gone"
-            );
-            tokio::time::sleep(Duration::from_millis(25)).await;
         }
         if let Some(host) = self.host.upgrade() {
             host.release_pi_hashed(&self.launch_hash);
@@ -1637,13 +1655,14 @@ async fn start_real_pi_on(
     record_steps(root.path());
 
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let mut mock = pi_python()
+    let mock = pi_python()
         .arg(repo.join("probes/pi/mock_provider.py"))
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
+    let mut children = RealPiChildren { mock, holder: None };
     let mut port = String::new();
-    std::io::BufReader::new(mock.stdout.take().unwrap())
+    std::io::BufReader::new(children.mock.stdout.take().unwrap())
         .read_line(&mut port)
         .unwrap();
     let port: u16 = port.trim().parse().unwrap();
@@ -1778,6 +1797,7 @@ async fn start_real_pi_on(
         .launch(root.path(), &crate::holder::image().unwrap(), &spec)
         .await
         .unwrap();
+    children.holder = Some((launched.child, launched.record.clone()));
     f.endpoint.host.recovering_pi(&hash, PathBuf::new());
     let (sender, events) = tokio::sync::mpsc::unbounded_channel();
     let endpoint = f.endpoint.clone();
@@ -1832,8 +1852,7 @@ async fn start_real_pi_on(
     }
 
     RealPi {
-        child: launched.child,
-        mock,
+        children,
         rpc,
         rx,
         events,

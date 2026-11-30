@@ -1,4 +1,4 @@
-import { closeSync, fstatSync, readSync } from "node:fs";
+import { closeSync, constants, fstatSync, readSync, type Stats } from "node:fs";
 import { failure } from "./transport.ts";
 import type { BridgeSettings } from "./transport.ts";
 
@@ -24,13 +24,20 @@ function validToken(token: unknown) {
   return token;
 }
 
+export function isTokenDescriptor(stat: Pick<Stats, "mode" | "isFIFO" | "isSocket" | "isFile">,
+  platform: NodeJS.Platform = process.platform) {
+  // Windows libuv sets the pipe's mode to the C runtime's _S_IFIFO (0o010000),
+  // even though Node's Stats.isFIFO() always returns false on that platform.
+  return stat.isFIFO() || stat.isSocket() || stat.isFile() ||
+    (platform === "win32" && (stat.mode & constants.S_IFMT) === 0o010000);
+}
+
 // Reads the token from the inherited descriptor, stopping at the first LF or at end of file so a
 // launcher that keeps its write end open cannot hang Pi's extension load. Only a pipe, a socket or
 // a regular file is accepted: a terminal or device is never the launcher's token, and closing a
 // descriptor Pi itself owns would break Pi.
 export function readTokenFd(fd: number) {
-  const stat = fstatSync(fd);
-  if (!stat.isFIFO() && !stat.isSocket() && !stat.isFile()) throw failure("invalid_launch_settings");
+  if (!isTokenDescriptor(fstatSync(fd))) throw failure("invalid_launch_settings");
   try {
     const buffer = Buffer.alloc(MAX_TOKEN_BYTES + 1);
     let size = 0;
