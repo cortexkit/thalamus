@@ -6,12 +6,11 @@
 //! over the runner hosting it, its harness and its host session id (contract §14.1). A
 //! session moving to this module from another runner gets a new reference, so its rows
 //! can't be copied as they are: every row keyed by the old reference is copied under the
-//! new one, and the two JSON members that hold the session's own reference are rewritten
-//! (the session record's `launch.session_ref` and each session event body's
-//! `session_ref`). Nothing else is rewritten: call keys, send ids, delivery ids and every
-//! other value are copied byte for byte, even where they happen to contain the old
-//! reference's text. An owner the old runner recorded for itself (a head no one adopted
-//! yet) becomes this module; any other owner stays.
+//! new one. The session record is reserialized with its `launch.session_ref` updated;
+//! an owner the old runner recorded for itself becomes this module. Session event bodies
+//! keep their original bytes except for `session_ref`, when present; their keys and
+//! digests are updated as needed. Call keys, send ids and delivery ids are kept. For
+//! tables with a store-wide sequence, the target assigns new sequence numbers.
 //!
 //! The calls the session held keep the keys the old runner minted, and are served naming
 //! it as their carrier (llm-runner §9.16 `imported_call_carrier`). The session record
@@ -150,8 +149,8 @@ pub(crate) enum Treatment {
     /// `runner_retention`: the session's write fence, keyed by its reference in a column
     /// named `session`.
     RetentionFence,
-    /// Rows a trigger writes from another moved table's rows: never copied themselves,
-    /// and checked to match the source's after the copy.
+    /// Rows a trigger writes from another moved table's rows: never copied themselves.
+    /// If the source has any, the target row count must match after the copy.
     ByTrigger,
     /// The delivery ledger's rows, keyed by the host session id in column `session`,
     /// which the move doesn't change: copied as they are. A table with a sequence column
@@ -538,8 +537,9 @@ fn count(conn: &Connection, table: &str, column: &str, value: &str) -> rusqlite:
     )
 }
 
-/// How many rows of `table` name the session by any of the columns a session's rows are
-/// keyed by: its reference, or its host session id.
+/// Count matches for the runner reference in `session_ref`, `session` and `subject`,
+/// and for the host id in `session` and `subject`. Only existing columns are checked.
+/// A row matching more than one check contributes more than once.
 pub(crate) fn rows_naming(
     conn: &Connection,
     table: &str,
@@ -1123,8 +1123,8 @@ fn copy(
                 insert(tx, table, &columns, &rows, false)?;
             }
             Treatment::ByTrigger => {
-                // Written by the trigger on the table it derives from, which was copied
-                // first; the copy must have made exactly the rows the source holds.
+                // The trigger ran while copying the owning table. Compare the number of
+                // rows it made with the number in the source.
                 let made = count(tx, table, "session_ref", to)?;
                 if made != plan.rows[table] {
                     return Err(refusal(format!(

@@ -70,7 +70,7 @@ fn sent_with(rig: &Rig, text: &str) -> String {
         .unwrap_or_else(|| panic!("no request held {text:?}"))
 }
 
-/// A real Claude Code 2.1.318 session streamed while it runs four turns, one with a plan
+/// A real Claude Code session streamed while it runs four turns, one with a plan
 /// tool call and one with an edit. With Claude Code stopped, the session file is what the
 /// stream rebuilds, byte for byte. Claude Code resumes it and takes a fifth turn; stopped
 /// again, the file is deleted and rebuilt from the stream, byte for byte the file before the

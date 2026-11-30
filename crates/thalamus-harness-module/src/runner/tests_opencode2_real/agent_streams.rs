@@ -120,7 +120,7 @@ async fn settled_export(
     panic!("the session kept changing after its run ended");
 }
 
-/// A real OpenCode 2.2.3 head streamed while it runs four turns, one with a shell call and
+/// A real OpenCode 2 head streamed while it runs four turns, one with a shell call and
 /// one with an edit, then deleted from the server and rebuilt from its stream through
 /// OpenCode's import. The exports of the original and the rebuilt session are equal apart
 /// from what an import renumbers or re-homes, and the model request the rebuilt session

@@ -719,9 +719,9 @@ fn the_command_line_is_closed() {
     }
 }
 
-/// Both move paths classify every runner store table. Compare the registry against
-/// the committed baseline and a fresh store, so a table added by a migration fails
-/// here until it has a treatment for each kind of move.
+/// Both move paths classify every runner store table except the store's ownership and
+/// lease tables. Compare the registry against the committed baseline and a fresh
+/// store, so a new runner table fails here until it has a treatment for each move.
 #[tokio::test(flavor = "multi_thread")]
 async fn every_session_keyed_table_is_classified() {
     let mut tables: BTreeMap<String, Vec<String>> = BTreeMap::new();

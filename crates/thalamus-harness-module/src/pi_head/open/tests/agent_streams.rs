@@ -66,7 +66,7 @@ fn sent_with(port: u16, text: &str) -> String {
         .unwrap_or_else(|| panic!("no request held {text:?}"))
 }
 
-/// A real Pi 1.5.0 head adopted by core and streamed while it runs four turns, one with a
+/// A real Pi head adopted by core and streamed while it runs four turns, one with a
 /// shell call and one with an edit, then stopped, with the stream stopped after it. Pi's
 /// session file then holds the whole session, and the stream all of it, byte for byte.
 struct FourTurns {
@@ -150,7 +150,7 @@ async fn four_streamed_turns(f: &Fixture) -> FourTurns {
     }
 }
 
-/// A real Pi 1.5.0 head streamed while it runs four turns, one with a shell call and one
+/// A real Pi head streamed while it runs four turns, one with a shell call and one
 /// with an edit. With Pi stopped, its session file is what the stream rebuilds, byte for
 /// byte, and a copy of the module's store is kept as it stands there. Pi resumes the file
 /// and takes a fifth turn. Then the disk is lost: the module starts again on the store's

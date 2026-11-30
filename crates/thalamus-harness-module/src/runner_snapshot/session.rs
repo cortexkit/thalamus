@@ -116,8 +116,9 @@ pub(super) fn merge(tx: &Transaction<'_>, snapshot: &Snapshot) -> Result<(), Err
             "receiver admission names a different native session",
         ));
     }
-    // Admission may have opened an empty line of its own. Never replace a line
-    // into which the receiver has already ingested entries.
+    // Admission may have opened an empty line of its own. Remove only empty window
+    // and lineage rows. The caller must merge the staged snapshot before ingesting
+    // history into the receiver's session.
     tx.execute(
         "DELETE FROM harness_runner_window WHERE session_ref=?1 AND lineage=?2 AND row_count=0",
         params![reference, original],

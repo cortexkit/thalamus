@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Refuse an ignored unit test, because CI has nowhere to run one.
+"""Require a register entry for ignored unit and conformance live tests.
 
 The workspace verifies itself with two commands, and between them is a gap the
 shape of exactly one thing:
@@ -19,14 +19,13 @@ They are not the problem. The problem is the next one, added for an ordinary
 reason -- a slow test, a flaky one, one parked mid-refactor -- which will report
 nothing forever while appearing to be part of the suite.
 
-So this refuses any ignored lib or bins test that is not on the list, and says
-what to do instead. Adding a name here is a deliberate act with a reason
-attached, which is the point: the trap is not that these tests exist, it is that
-nothing announces when one joins them.
+The register covers workspace lib and bin targets and the standalone runner
+conformance crate's `live` integration target. This check refuses an ignored
+test in those targets unless it has an entry with a reason.
 
 Exit codes:
-    0  every ignored unit test is a known corpus replay
-    1  an unlisted ignored unit test exists, so it runs nowhere
+    0  every ignored test is registered and every registered test is still listed
+    1  an ignored test is unregistered, or a registered test vanished from the listing
     2  the check could not run, or could not prove itself able to see anything
 """
 
