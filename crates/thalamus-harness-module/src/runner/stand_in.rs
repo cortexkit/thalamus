@@ -1,7 +1,7 @@
 //! The host stand-in the shared runner's tests drive, in place of a real OpenCode 2
 //! server: each session's messages kept as OpenCode 2 rows, deliveries recorded in the
-//! real receipt ledger, and every finished message the runner doesn't hold yet handed to
-//! it in one batch whenever the runner asks before an operation (`Host::catch_up`), as
+//! real receipt ledger, and new messages handed to the runner in one batch up to the
+//! first unfinished reply when it asks before an operation (`Host::catch_up`), as
 //! the OpenCode 2 driver reports what its server stored. It reports its changes as the
 //! Pi-journal stand-in in `tests_adopt_speed` does, and also runs turns: a prompt landing
 //! at idle starts a turn that stays busy until the test answers it with
@@ -294,8 +294,8 @@ impl StandInHost {
             .cloned()
             .unwrap()
     }
-    /// Read the newest session. The lock is taken once, so `f` must not call back into
-    /// the host.
+    /// Read the newest session. `f` runs with the session map locked and must not call
+    /// back into it.
     pub fn session<T>(&self, f: impl FnOnce(&StandInSession) -> T) -> T {
         let id = self.only();
         f(&self.sessions.lock().unwrap()[&id])
@@ -567,7 +567,8 @@ impl host::Host for StandInHost {
         runner.batch_read_at(&reference, batch, read_at).await?;
         Ok(())
     }
-    /// Every model is selectable here, routed as OpenCode 2 routes its provider.
+    /// Every model is selectable in the stand-in. Return a fixed route for each of the
+    /// providers the tests distinguish.
     async fn model_route(
         &self,
         model: &OpenModel,

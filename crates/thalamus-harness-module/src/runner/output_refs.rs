@@ -1,4 +1,6 @@
-//! Output references are resolved at intake against the writing request, never on reads.
+//! Output references are resolved against the writing request after intake, with
+//! retries for unfinished work. Reads use the saved results or derive an empty reply
+//! descriptor without resolving any references.
 use super::{store, Binding, Refusal, Runner, SessionRecord};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use cortexkit_role_llm_runner::{ops, output_refs as wire};
@@ -58,8 +60,9 @@ fn owe_opencode2(
 }
 
 /// What part `part` of an OpenCode 2 message offers a reference: a finished tool call's
-/// result (its text, or its first image when it has no text), with the call's key, tool
-/// and the module that ran it; any other part resolves with no content.
+/// result (text or an error message, then the first decodable image if neither has
+/// text), with the call's key, tool and provider when known. A non-tool part resolves
+/// with no content; an unfinished tool call or one without a key has no target.
 /// A part id is a content item's position in an assistant message.
 fn opencode2_target(
     tx: &store::Tx<'_>,
@@ -423,9 +426,8 @@ impl Runner {
     /// whether none is left owed. Each reply is resolved on its own, so one that fails
     /// holds up no other; it stays owed, along with the request that wrote it once that
     /// is found. What resolved is written [`WRITE_BATCH`] replies at a time: the store
-    /// has one writer for every session, and a session moved in whole owes this work for
-    /// all its replies at once (61,500 of them at 123,000 messages), which one write
-    /// would keep every other session's writes waiting behind.
+    /// has one writer for every session, and an imported session can owe this work for
+    /// all its replies at once. Batching lets other sessions write between batches.
     async fn opencode2_output_refs(
         &self,
         session_ref: &str,
@@ -448,10 +450,8 @@ impl Runner {
             .store
             .snapshot(session_ref, |tx| tx.owed_output_refs())?;
         // The handed rows by message id, the first row winning as a search from the
-        // front would. Looked up once per owed reply: a session moved in whole hands a
-        // pass every row it has and owes work for most of its replies, and a search of
-        // the rows for each of them took minutes of one thread at 123,000 messages,
-        // with the session's sends waiting behind the pass.
+        // front would. Build the map once so an import does not rescan all its rows
+        // for every reply it owes.
         let mut given_rows: HashMap<&str, &Value> = HashMap::with_capacity(rows.len());
         for row in rows {
             if let Some(id) = row["id"].as_str() {

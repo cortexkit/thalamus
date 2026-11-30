@@ -10,8 +10,8 @@
 //! hint rather than losing it.
 //!
 //! The hint carries what the host's stored row already says about its step: the run, the
-//! model, the token counts the provider reported (the counts `run_usage` and
-//! `session_usage` sum, less the zeros a host writes for a count it wasn't given), when
+//! model, the token counts available in the host row (with all-zero placeholders
+//! omitted), when
 //! the step started and finished, and how it ended. When a billing report was matched to
 //! the row before the hint was built, the hint also carries that report's cache facts.
 //! A report that arrives later is not waited for, and the hint is not republished:
@@ -201,12 +201,12 @@ pub(super) fn notice_with_switches(
     // usage to it. llm-runner's readers-first rule (§14.3) holds this member back until
     // every reader of these hints decodes llm-runner 0.8.7 or later, because the hint's
     // type refuses members it doesn't know, so an older reader would refuse the whole
-    // hint. Every reader of this module's hints decodes 0.8.7 or later.
+    // hint.
     if let Some(decision) = run.and_then(|run| run.route_decision_id.as_deref()) {
         hint = hint.with_route_decision_id(decision);
     }
-    // Claude Code has no cache policy; omitting cache means unknown, not a failure.
-    // Other hosts' facts already passed Report::check(); StepFinished has no cache setter.
+    // Claude Code doesn't attach this billing report to its hint. An absent `cache`
+    // means unknown, not a failure. The other hosts' facts already passed Report::check().
     if session.harness != crate::claude_code::HARNESS {
         hint.cache = cache;
     }
@@ -395,21 +395,10 @@ fn host_counts(
     row: &Value,
     usage: cortexkit_role_llm_runner::run::StepUsage,
 ) -> cortexkit_role_llm_runner::run::StepUsage {
-    if matches!(
-        harness,
-        crate::claude_code::HARNESS | crate::pi_head::HARNESS
-    ) {
-        return usage;
-    }
+    // The caller already obtained timing from `host_step`, which recognizes only
+    // OpenCode 2, Pi and Claude Code.
     if harness != crate::opencode2::HARNESS {
-        let reading = |count: Option<u64>| count.filter(|count| *count > 0);
-        let mut kept = cortexkit_role_llm_runner::run::StepUsage::unreported();
-        kept.input_tokens = reading(usage.input_tokens);
-        kept.cached_input_tokens = reading(usage.cached_input_tokens);
-        kept.cache_write_tokens = reading(usage.cache_write_tokens);
-        kept.output_tokens = reading(usage.output_tokens);
-        kept.reasoning_tokens = reading(usage.reasoning_tokens);
-        return kept;
+        return usage;
     }
     let tokens = &row["tokens"];
     let count = |value: &Value| {

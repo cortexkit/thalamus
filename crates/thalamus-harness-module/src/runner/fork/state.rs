@@ -36,7 +36,7 @@ pub(crate) struct Flight {
     pub run_id: String,
     /// The head's runner reference.
     pub session_ref: String,
-    /// The fork's child session on the OpenCode 2 server.
+    /// The host's identifier for the fork's child session.
     pub child: String,
     /// What the fork's model request is built from (`ForkStep` in opencode2-plugin/thalamus/wire.ts).
     pub step: Value,
@@ -146,9 +146,9 @@ impl Flight {
             .clone()
     }
 
-    /// Count a model request the attempt asks to make, answering how many it asked for
-    /// with this one. An ask makes one model request; OpenCode asks for another only to
-    /// carry on after a tool call, which a fork never runs.
+    /// Count a model request and return the new total. Legacy asks allow one model
+    /// request; asks that supply a tool allowlist or framing use the count to enforce
+    /// their request budget.
     pub(crate) fn step(&self) -> u64 {
         self.steps.fetch_add(1, Ordering::SeqCst) + 1
     }
@@ -158,9 +158,8 @@ impl Flight {
         self.steps.load(Ordering::SeqCst)
     }
 
-    /// Record why the attempt's model request was refused. Only a refusal of its first
-    /// request counts: a later request is OpenCode carrying on after a tool call, whose
-    /// refusal the reply's own tool call already explains. The first refusal is kept.
+    /// Preserve the first refusal of the initial request. Refusals after that request
+    /// do not replace the error recorded here.
     pub(crate) fn refuse(&self, refusal: crate::runner::Refusal) {
         if self.steps() <= 1 {
             self.refusal
@@ -233,7 +232,7 @@ impl Flight {
     }
 }
 
-/// The module's fork state for one OpenCode 2 server.
+/// The in-memory fork state for one host implementation.
 #[derive(Default)]
 pub(crate) struct Forks {
     pub(super) tools_on: std::sync::atomic::AtomicBool,
@@ -244,7 +243,7 @@ pub(crate) struct Forks {
     test_effort_handoffs: Mutex<Vec<Value>>,
     /// Per fork: the question it is asking now. A fork asks one at a time.
     busy: Mutex<HashMap<String, Option<Arc<Flight>>>>,
-    /// Per child OpenCode session: the question its fork is asking now.
+    /// Per child session: the question its fork is asking now.
     children: Mutex<HashMap<String, Arc<Flight>>>,
     /// Per fork: its child session's failed deletes ([`Forks::delete_failed`]).
     delete_retries: Mutex<HashMap<String, DeleteRetry>>,

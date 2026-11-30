@@ -36,8 +36,8 @@ use serde_json::{json, Value};
 pub const SIGNED_FLOOR_UNAVAILABLE: &str = "signed_floor_unavailable";
 
 /// A session's signed floor, as the store keeps it beside the session record
-/// ([`super::store::signed_floor`]). It only moves forward: a later floor replaces an
-/// earlier one. A session without one renders exactly as it did before floors existed.
+/// ([`super::store::signed_floor`]). A tool change can advance it; a history rewrite
+/// can move its anchor back to the newest surviving assistant entry it already covered.
 ///
 /// It is kept in a table of its own, not in the session record, so a build from before
 /// floors, which rewrites session records with only the members it knows, never drops it:
@@ -58,7 +58,7 @@ pub struct Floor {
     /// as soon as that entry is back on the line. When an undo or a revert takes this
     /// entry out, the same write moves the floor to the newest surviving assistant entry
     /// at or before `through_ordinal`; with none surviving, the floor stays as it is
-    /// ([`settle`]). A floor is never deleted: it only moves forward.
+    /// ([`settle`]). Settling a history rewrite never deletes the floor.
     pub through_mid: String,
     /// That entry's ordinal when the floor was recorded, for [`settle`].
     pub through_ordinal: u64,
@@ -332,7 +332,8 @@ impl ToolSet {
         )
     }
 
-    /// The set [`Self::stored`] kept; anything else reads as an empty set.
+    /// The identities and deferred flags [`Self::stored`] kept. Malformed rows are
+    /// skipped, and the original triples cannot be reconstructed.
     pub(crate) fn from_stored(stored: &Value) -> Self {
         let tools = stored
             .as_array()

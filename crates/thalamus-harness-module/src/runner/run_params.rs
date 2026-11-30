@@ -1,16 +1,12 @@
-//! The per-send run limits this runner honours on OpenCode 1: `tools: []` (the session
-//! is offered no tools), `generation.max_output_tokens` (an output cap on every model
-//! request) and `stop_when.max_steps` (the run ends `max_steps` after that many model
-//! steps). They ride in a send's runner parameters, as llm-runner 0.3.4 section 9.3.1
-//! defines them for its `no_tools`, `max_output_tokens` and `max_steps` groups. The
-//! runner declares each group only while it can enforce it ([`super::describe_with`]).
+//! The limits a send can name under llm-runner §9.3.1: `tools: []` (no tools),
+//! `generation.max_output_tokens` (an output cap per model request), and
+//! `stop_when.max_steps` (a cap on model steps per run). Each host declares and
+//! enforces the limits it supports.
 //!
 //! All three are fixed when the session is admitted. `tools: []` is accepted only on
 //! the admitting send, with or without a plan: the model is then offered no tools at
-//! all, the plan's included (llm-runner §9.3.1). OpenCode 1 can only deny tools for
-//! good when it creates the session: a later change would rewrite the session's
-//! permissions, and putting tools back could widen them, so `tools` on any later send
-//! is refused, whatever it holds. `generation` and `stop_when`
+//! all, the plan's included. A later send carrying `tools` is refused regardless of
+//! its value. `generation` and `stop_when`
 //! are frozen like the other admission members: a later send repeats them exactly or
 //! omits them, and one that differs is refused naming the member.
 use super::read::Row;
@@ -42,7 +38,7 @@ fn only_member(object: &Map<String, Value>, group: &str, name: &str) -> Result<(
     }
 }
 
-/// Decode the run limits a send names, through llm-runner 0.3.4's typed accessors
+/// Decode the run limits a send names, through llm-runner's typed accessors
 /// (`SendRequest::no_tools`, `max_output_tokens`, `max_steps`), which read the members
 /// at their wire positions and name the offending field of a malformed one. A
 /// non-empty `tools` is still refused: this runner offers no per-send tool list, only
@@ -73,8 +69,8 @@ pub(super) fn parse(object: &Map<String, Value>) -> Result<RunParams, Refusal> {
 }
 
 /// Refuse with `invalid_params`, naming the field, any limit this host can't enforce,
-/// whether the send asks for it or the session recorded it when it was admitted. The
-/// runner contract says a run limit is either honoured or refused by name, never
+/// whether the send asks for it or it is an output cap or step limit the session froze
+/// at admission. The runner contract says a run limit is either honoured or refused by name, never
 /// silently ignored (llm-runner §9.3.1).
 pub(super) fn check_support(
     sent: &RunParams,
@@ -162,8 +158,9 @@ impl Runner {
     /// marks the run's last allowed step, whose tool calls must not run; `reached` marks
     /// a request past it, which is not sent. `cut` marks a request after the run's answer
     /// was cut at the output cap: the host asks again to continue that answer, which
-    /// the cap forbids, so it isn't sent either. `run_id` is absent when no run is active
-    /// or pending. Empty when the session froze no limit.
+    /// the cap forbids, so it isn't sent either. The newest indexed entry can also
+    /// identify a run whose limit or tool-loop stop still applies. An empty object means
+    /// no frozen limit or stop to report.
     /// Steps are counted from the run's stored answers, so the host must hand over the
     /// run's finished messages before asking.
     pub(crate) fn step_limits(&self, session_ref: &str) -> Result<Value, Refusal> {

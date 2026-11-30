@@ -1,5 +1,6 @@
 //! A real HTTP client against a stand-in OpenCode server: the fill must use bounded
-//! pages, check their identities, and fall back without changing any stored numbers.
+//! pages, check their identities, and produce the same numbers with pages or point reads
+//! when the underlying rows agree.
 use super::*;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde_json::json;
@@ -52,9 +53,7 @@ impl Server {
     async fn install_rows(rig: &Rig, reply: Reply, rows: Vec<Value>) -> Self {
         // Source position is the stand-in store's seq, not a message-id ordering.
         // Host-only control rows participate in that same sequence.
-        let mut by_seq: Vec<_> = rows.into_iter().enumerate().collect();
-        by_seq.sort_by_key(|(seq, _)| *seq);
-        let rows = Arc::new(by_seq.into_iter().map(|(_, row)| row).collect::<Vec<_>>());
+        let rows = Arc::new(rows);
         let calls = Arc::new(Mutex::new(Calls::default()));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();

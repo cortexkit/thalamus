@@ -1,6 +1,7 @@
 //! `session.promote` (llm-runner `send_promote`, §9.24): a person's message queued behind
 //! the running turn goes into that turn at its next step boundary instead, as a steer
-//! would ("Send now"). The send keeps its id, words and receipt; only its delivery moves.
+//! would ("Send now"). The send keeps its send id and words, but the join can use a
+//! different delivery id than the queued start.
 //!
 //! The runner promotes the queued sends it holds itself: delivery-list sends still
 //! waiting for a boundary (`delivery_order`), including each host's legacy queues,

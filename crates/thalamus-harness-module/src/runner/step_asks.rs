@@ -1,10 +1,8 @@
 //! Whether a model request that follows a tool result has anything to ask the module for.
 //!
-//! A host's plugin asks the module before every model request, and most of those
-//! questions change nothing: the plugin holds the request it sent last and only appends
-//! to it. What a later request of the same run can still need from the module is small,
-//! and the module knows each case no later than when it answers the tool call the
-//! request follows:
+//! A host's plugin can reuse the previous request and append to it without asking
+//! the module for a new plan. For a request following a tool result, reasons to ask
+//! include:
 //!
 //! - a send waits for a model request that carries a tool result (`request_rides`);
 //! - the session's compaction provider handed over a view that isn't applied yet;

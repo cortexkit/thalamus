@@ -6,12 +6,13 @@
 //! full price. So a change that need not apply at once waits for a run whose first model
 //! request rewrites from the history's first message anyway, or whose cache is gone, and
 //! applies there. Until then every request keeps the system text and tool list in effect
-//! byte for byte. That is the reconcile point. Its triggers, all checked at a run's start
-//! and never mid-run:
+//! byte for byte. The runner can allow a pending change to apply at a run boundary
+//! for these reasons:
 //! - the run's first request already differs from the session's previous request at or
 //!   before the first history message after the system text and tools
 //!   ([`First::rewrites_from`], `compaction_view::render::first_change`);
 //! - the request goes to another model or route than the previous one;
+//! - a change to effort or thinking mode requires a cache rebuild;
 //! - the oldest change still pending has waited six hours ([`PENDING_CEILING_MS`]);
 //! - the owner asked for `immediately` or flushed the prefix.
 //!
@@ -19,12 +20,12 @@
 //! leaves the first message as it was, so the cache before it still holds.
 //!
 //! Under the `notes_until_rebuild` policy the model is told of the change meanwhile, in
-//! the first request of each run that starts while it waits: a plan note, placed right
-//! after the user message that starts the run. The note holds the owner's `system_note`
-//! when the system text changed, and the contract's fixed sentence for each tool the new
-//! plan removes. An added or changed tool is not announced: no host here can make it
-//! callable before the full apply. A note is a runner record, never a stored message or a
-//! tool-result ride: every later request lists it after the same message with the same
+//! a run's first request when there is new information to convey or lost notes to replay.
+//! The note follows the user message that starts the run. It can carry the owner's
+//! `system_note`, removals not yet announced, and restorations of still-offered tools
+//! previously announced as removed. A new tool is not announced before it is callable.
+//! A note is a runner record, never a stored message or a tool-result ride. Later
+//! requests list it after the same message with the same
 //! bytes, so the provider's cache holds across it, and a module restart lists it as
 //! before. It stops being listed when the change applies, or once the host reports its
 //! anchor message gone from a request (a view dropped it); the next run's start then
@@ -283,7 +284,7 @@ pub(crate) struct PlanNote {
     pub run_id: String,
     /// The host's id of the run's starting user message: the note follows it.
     pub after: String,
-    /// Its texts, in order: the owner's system note, then one removal sentence per tool.
+    /// Its texts in order, including any replayed notes before new changes.
     pub texts: Vec<String>,
     /// One of [`forms`], chosen for the route when it was delivered.
     pub form: String,
@@ -578,8 +579,8 @@ pub(crate) fn check_refresh_policy(
     )
 }
 
-/// The texts a note for `pending` holds: the owner's note when the system text changed,
-/// then the removal sentence for each tool the new plan drops.
+/// The new changes to announce: a system note if needed, newly removed tools, then
+/// restorations of still-offered tools previously announced as removed.
 fn note_texts(change: &ChangeState, pending: &PendingPlan) -> Vec<String> {
     let mut texts = Vec::new();
     if pending_system_differs(change, pending) {

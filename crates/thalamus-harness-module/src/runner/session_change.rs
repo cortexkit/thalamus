@@ -1,22 +1,16 @@
 //! The owner's mid-session plan changes (llm-runner §10.2, `session_change`):
 //! `session.refresh`, `session.refresh_policy` and `session.flush_prefix`.
 //!
-//! A refresh fetches the new plan's items exactly as admission does and holds them as
-//! the session's pending change. A change never applies inside a run: it applies at a
-//! run boundary once its rung's point is reached, with no run in progress and the host
-//! idle, so the next run starts on it. That boundary is checked when a change arrives,
-//! when the session goes idle (the same watcher that parks idle workers), and before an
-//! owner or sender send starts a run.
+//! A refresh normally fetches the new plan's items as admission does. An effort-only
+//! refresh can reuse the last accepted surface. Sender and reader grants, model
+//! selection and cache policy can change on acceptance; the model-facing text and tool
+//! definitions wait for a run boundary and for the selected policy to allow the change.
 //!
-//! OpenCode fixes a server's tools when it starts, and each session here has its own
-//! private server, so a change to the tools restarts that server with the new plan
-//! (`refresh_relaunch`). History, lineage and ordinals live in the runner's store and
-//! OpenCode's database, so the restart keeps them. A change to the system text alone
-//! needs no restart: the module composes each request's system text from the stored
-//! plan text. If the restart fails, the runner relaunches the server on the plan already
-//! in effect (or parks the session, if even that fails), the change stays pending with its
-//! failure recorded, and the tools the new plan drops are refused at once at the module's
-//! per-call check, so a removal never waits for a restart to succeed.
+//! A host may install tools in place, either before the next prompt or on the run's
+//! first request. The runner commits the offered plan after the host confirms it.
+//! For a host that cannot install in place, the idle-boundary path can restart the host
+//! on the pending tools while keeping its native session. An install failure leaves
+//! the plan pending and records the failure.
 
 use super::{
     billing, errors, host, plan, record_patch::RecordPatch, session_lock::SessionGuard, Binding,
@@ -43,9 +37,8 @@ use serde_json::{json, Map, Value};
 const REMEMBERED: usize = 16;
 
 /// The rungs this runner supports, for tools and system text alike. Every deferred rung
-/// waits for the same reconcile point ([`super::plan_notes::Reconcile`]): a run whose
-/// first request already rewrites the history from its first message, a model or route
-/// change, a change pending six hours, or a flush.
+/// uses the reconcile rules in [`super::plan_notes`] for changes to model-facing text
+/// and tools.
 pub(super) fn supported_rungs() -> Rungs {
     let all: Vec<String> = rungs::ALL.iter().map(|rung| (*rung).to_owned()).collect();
     Rungs {
@@ -161,7 +154,7 @@ pub(crate) struct PendingPlan {
     /// The new plan's step-transform items.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub step_items: Vec<super::step_transform::StepItem>,
-    /// Whether applying it changes the host's tools, and so restarts the host.
+    /// Whether applying it changes the tool surface or its registrations.
     pub tools_changed: bool,
     /// The new plan's `Admitted::tools_digest`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1359,8 +1352,8 @@ impl Runner {
         Ok(Some(installed))
     }
 
-    /// The send gate keeps other deliveries from starting a run while this one replaces
-    /// the idle process. Steers joining an existing run never install tools.
+    /// The send gate keeps other deliveries from starting a run while this one installs
+    /// tools on the idle host. Steers joining an existing run never install tools.
     pub(super) async fn required_tools_preflight(
         &self,
         session_ref: &str,
@@ -1471,9 +1464,8 @@ impl Runner {
     /// request, is kept in the same write ([`super::store::Tx::keep_answer_here`]).
     /// `declared_before` is what the module's published list of sessions said about this
     /// one before the change touched it, a restart of its host included
-    /// ([`billing::declared_part`]; Astrocyte reads that list to bill the session's
-    /// calls). It is compared with the session as recorded, and the list is published
-    /// again only when they differ.
+    /// ([`billing::declared_part`]). The list is published again only if the recorded
+    /// session differs from that prior declaration.
     #[allow(clippy::too_many_arguments)]
     fn commit_change(
         &self,
@@ -1867,8 +1859,8 @@ impl Runner {
     }
 
     /// The host stopped the starting run before its first model request reached the
-    /// provider, as the run couldn't use the plan's surface: the run ends `error` with
-    /// `host_relaunch_failed` and `reason`. A pending change stays pending.
+    /// provider, or stopped a later request after detecting a changed surface. Record
+    /// the error for the next run ending; any pending change remains pending.
     pub(crate) async fn abort_run_start(
         &self,
         session_ref: &str,
@@ -2222,8 +2214,8 @@ impl Runner {
     }
 }
 
-/// The `pending_failure` member of a `session.baseline` answer: present only while the
-/// pending change's restart has failed, naming that change's generation.
+/// The `pending_failure` member of a `session.baseline` answer: the pending generation
+/// and its failed install or restart details.
 pub(super) fn pending_failure(session: &SessionRecord) -> Option<Value> {
     let pending = session.change.pending.as_ref()?;
     let failure = pending.failure.as_ref()?;
@@ -2249,8 +2241,8 @@ fn restart_open_id(session_ref: &str, session: &SessionRecord) -> uuid::Uuid {
     uuid::Builder::from_random_bytes(bytes).into_uuid()
 }
 
-/// How the host's registrations differ from the tools a fetch answered, per provider,
-/// or `None` when they match.
+/// The first fetched provider whose registered tool-name set differs from its catalog.
+/// `None` if every fetched provider matches; providers outside `offered` are not checked.
 pub(super) fn registration_difference(
     offered: &[(String, Vec<String>)],
     registrations: &[Registration],

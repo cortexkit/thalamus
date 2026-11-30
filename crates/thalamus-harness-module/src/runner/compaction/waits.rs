@@ -20,11 +20,10 @@ use crate::neutral::provider::{CallError, Route};
 
 /// What each session's step in flight has waited on its provider so far, by session.
 ///
-/// It can't grow with the sessions a module serves. A step's slot is emptied when the
-/// step begins and taken by the host when the step's answer returns, refused or not, so
-/// a slot outlives its step only when the step's answer was abandoned midway (the host
-/// went away), and then only until the session's next step begins or the session's
-/// compaction state is erased ([`Runner::forget_step_waits`]). Each slot is two numbers.
+/// A step starts with any old slot cleared. The host takes the slot when it handles
+/// the answer, including a refusal. If the host never takes it, the two timing values
+/// stay until the next step starts or the session's compaction state is erased
+/// ([`Runner::forget_step_waits`]).
 #[derive(Default)]
 pub(crate) struct StepWaitSlots(Mutex<HashMap<String, ProviderWaits>>);
 

@@ -1,4 +1,4 @@
-//! A due prompt which has never left the runner cannot wait on a missing host forever.
+//! A due prompt that can be proven not to have reached a host cannot wait forever for one.
 use super::*;
 use std::collections::BTreeSet;
 use thalamus_harness::ledger::ReceiptState;

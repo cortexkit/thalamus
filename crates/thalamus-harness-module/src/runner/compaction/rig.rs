@@ -118,7 +118,7 @@ impl Shape {
     }
 
     /// `turns` turns from row `first` on, each a prompt and `steps` model steps, written
-    /// a millisecond apart from `at`.
+    /// a millisecond apart starting at `at + first`.
     pub fn turns(self, first: usize, turns: usize, steps: usize, at: u64) -> Vec<Value> {
         let mut rows = Vec::new();
         for _ in 0..turns {
@@ -138,8 +138,8 @@ pub(in crate::runner) fn mid(n: usize) -> String {
     format!("msg_{n:08}")
 }
 
-/// Whether the runner's intake takes host row `row` into its index: every OpenCode 2 row,
-/// a Pi journal row that is a message, Claude Code's message rows (not its markers).
+/// Whether the rig indexes `row`: every OpenCode 2 fixture row, Pi journal message
+/// entries, or Claude Code message rows (not its markers).
 pub(in crate::runner) fn taken(shape: Shape, row: &Value) -> bool {
     match shape {
         Shape::Opencode2 => true,
@@ -490,7 +490,7 @@ impl Rig {
             .expect("the session's plan names a compaction provider")
     }
 
-    /// [`Self::step`], answering the step's refusal rather than failing on it.
+    /// Run a step, returning a refusal instead of panicking on it.
     pub async fn try_step(
         &mut self,
         system: &str,
@@ -661,21 +661,20 @@ impl Rig {
     }
 
     /// [`Self::index`], with an entry the host's transcript doesn't hold put in the index
-    /// right after the entry of row `n`, for each `(n, origin)` of `extra`, in the order
-    /// given: under origin `runner`, a send the runner stored as a transcript entry of its
-    /// own, as an older build did for a send delivered with a tool result. Every later
-    /// entry then takes an index ordinal one above the one the mapping gives it.
+    /// right after the entry of row `n`, for each `(n, origin)` of `extra`. A `runner`
+    /// entry represents a send stored separately from its tool result. Each inserted
+    /// entry advances the ordinals of all subsequent entries by one.
     pub fn index_with(&self, extra: &[(usize, &str)]) {
-        self.index_with_digests(extra, true);
+        self.index_with_digests(extra);
     }
 
     /// Index with real intake digests, so the held bodies can be released and reads
     /// checked against an HTTP stand-in rather than the rig's kept fixture copies.
     pub fn index_with_host_digests(&self, extra: &[(usize, &str)]) {
-        self.index_with_digests(extra, true);
+        self.index_with_digests(extra);
     }
 
-    fn index_with_digests(&self, extra: &[(usize, &str)], host_digests: bool) {
+    fn index_with_digests(&self, extra: &[(usize, &str)]) {
         use crate::runner::store::entries::{EntryInput, SourceCheckpoint};
         const LINE: u64 = 100;
         if self
@@ -727,10 +726,8 @@ impl Rig {
                     }
                 }
                 let digests: Vec<_> = written.iter().map(|(_, raw, ..)| {
-                    if host_digests {
-                        let value: Value = serde_json::from_str(raw).unwrap();
-                        crate::runner::store::harness_content::entry_digest(&value)
-                    } else { "rig".to_owned() }
+                    let value: Value = serde_json::from_str(raw).unwrap();
+                    crate::runner::store::harness_content::entry_digest(&value)
                 }).collect();
                 let inputs: Vec<EntryInput<'_>> = written
                     .iter()

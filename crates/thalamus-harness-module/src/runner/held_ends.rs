@@ -12,6 +12,7 @@
 //! The reasons are llm-runner's open `reason` string (CONTRACT §6.5 allows a runner's own
 //! values): `host_exited` is llm-runner's own; `holder_lost`, `keeper_lost`,
 //! `host_gone_at_start`, `host_stdin_broken` and `plugin_replaced` are this runner's.
+//! A stop the holder records as requested by the module maps to `runner_shutdown`.
 use super::*;
 use crate::holder::record::ExitReason;
 use std::collections::BTreeSet;
@@ -126,8 +127,7 @@ impl Runner {
     /// End every run on `host` that its host had taken (`active` or `paused`; a run whose
     /// prompt never reached the host stays `pending`, and its prompt lands on the next
     /// host) as `interrupted` with `reason`, each with its `run_ended`. Answers the runs
-    /// ended. Only the runs change: the session's record is written as the store holds
-    /// it, since the host's end changes none of its members.
+    /// ended. The session record itself is unchanged.
     ///
     /// The host's end also settles what was handed to it: each delivery still in flight
     /// there has an unknown outcome now, since the host can no longer report its landing

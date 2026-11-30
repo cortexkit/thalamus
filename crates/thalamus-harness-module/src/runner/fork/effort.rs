@@ -13,8 +13,7 @@ pub(crate) struct RecordedModel {
 // per-message effort change leaves everything before it unchanged, so the cached prefix
 // still matches, while a top-level change can invalidate the cache
 // (platform.claude.com/docs/en/build-with-claude/effort-per-message, "Per-message or
-// top-level effort"). These four are also the models whose effort is changed mid-session
-// in daily use, with the cache holding. The same page refuses a changed per-message effort
+// top-level effort"). The same page refuses a changed per-message effort
 // on Sonnet 5.5 under `between_tools` thinking (and on Haiku 5.5 with thinking off), so
 // Opus and Sonnet 5.5 lower only under adaptive thinking. Add a model only with that
 // evidence: never from its name, or from its accepting an effort setting.

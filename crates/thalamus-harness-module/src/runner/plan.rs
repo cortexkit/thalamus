@@ -1,8 +1,8 @@
 //! The fetch plan core sends on a session's first `session.send` (and on
-//! `session.adopt`), in the shape core's `PlanSpec`/`PlanItem` produce and Broca admits:
+//! `session.adopt`), in the shape the runner admits:
 //! `{tool_items, system_text_items, compaction_item?, step_transform_items, composition,
-//! composition_digest}`. Everything that knows that shape lives in this file: decoding
-//! and the admission checks that need no provider ([`PlanSpec::decode`]), the plan's
+//! composition_digest, ...}`. This file handles decoding and the admission checks
+//! that need no provider ([`PlanSpec::decode_with`]), the plan's
 //! identity ([`identity`]), and the provider fetches ([`fetch`]), which turn the plan
 //! into the system text, the native-tool selections and the frozen baseline.
 //!
@@ -15,10 +15,10 @@
 //! and forwards such an item unchanged, once the daemon catalog shows its provider
 //! declares `system-text-default/v1` ([`fetch`]).
 //!
-//! An item's `preset` is optional on tool items (`tool-provider/v1` §3: "Absent means the
-//! provider's default variant") and on the compaction item (§10.1 of `llm-runner/v1`). The
-//! runner carries that absence to the provider request, the native-tool selection and the
-//! baseline; the stored plan is the object as received, so its identity never changes.
+//! A tool item may omit `preset` to use its provider's default variant (`tool-provider/v1`
+//! §3). The runner preserves the omission in the request and native-tool selection.
+//! A compaction item requires a nonempty preset. Plan identity is computed from the
+//! received object, not the fetched results.
 use super::Refusal;
 use crate::native_tools::{
     fetch_plan_catalog as fetch_catalog, All, Allow, OpenSessionError, Provider, Selection,
@@ -36,8 +36,7 @@ use std::{
     time::Duration,
 };
 
-/// Broca's one admission deadline, which this runner shares: every provider fetch of
-/// one admission finishes inside it.
+/// Shared time budget for the catalog fetches of one plan admission.
 pub const ADMISSION_DEADLINE: Duration = Duration::from_secs(10);
 
 /// Installation-selected plan and scope for a person-started head. Selection stays
@@ -532,9 +531,10 @@ fn stale(differences: Vec<Value>) -> Refusal {
 
 /// Fetch every plan item under the session's tool route identity and scope, within
 /// [`ADMISSION_DEADLINE`], and check what came back against the composition. A provider's
-/// system text item rides the same request as its tool item, so the text's `tool_names`
-/// name exactly the tools that reply serves; a text item whose provider has no tool item
-/// is fetched on its own after the tools. Nothing is written: a refusal leaves no trace.
+/// required system text item shares its tool item's request so `tool_names` can be
+/// checked against the tools in the same reply. Optional text and text from a provider
+/// without a tool item are fetched separately, after the tools. This function does not
+/// write to the session store.
 pub async fn fetch(
     plan: &PlanSpec,
     provider: &Arc<dyn Provider>,
@@ -778,8 +778,8 @@ pub(super) async fn fetch_with_refetch(
                 match answer {
                     Ok(answer) => answer.catalog.system_text,
                     Err((reason, code)) if item.optional && !refetch.contains(&item.provider) => {
-                        // Keep an absent identity too: a duplicate optional item must
-                        // not make the other answer look unambiguous for stamp updates.
+                        // Keep the identity but no text digest: an absent answer cannot
+                        // prove that its text matches the currently applied answer.
                         rich_ui_answers.push(super::rich_ui::Answer::new(item, None, None));
                         absent.push(AbsentItem {
                             provider: item.provider.clone(),

@@ -12,9 +12,9 @@
 //! its own, and readers are served it as a notice on the message holding that result
 //! (`notices`). The host's stored tool result is never changed.
 //!
-//! Rides reach the model one way: from a render plan, where the view library lists the
-//! sends riding each tool part, and the plugin appends each one's text after that
-//! result on this request and every later one, so a request's bytes never change. A
+//! A render plan lists the sends riding each tool part so the plugin can append the
+//! same text whenever it renders that result. OpenCode 2 can also receive rides in
+//! the tool call's answer when its next request goes out without asking. A
 //! session whose plan names a compaction provider renders from its view's plan, whose
 //! tool parts carry their `delivered` lists. Any other session renders no plan, so the
 //! module answers a rides-only plan ([`RidePlan`]) for it, planned the same way.
@@ -82,8 +82,8 @@ fn carrier(harness: &str, message: &Value) -> Option<(String, u32, String)> {
     Some((mid, u32::try_from(index).ok()?, call_key))
 }
 
-/// The send's own transcript entry, in the host's row shape: a user message holding its
-/// text, marked as the runner's and as delivered in `mode` with the tool result
+/// The row-shaped copy in a send's landing record, not a separate transcript entry.
+/// It holds the text, marked as the runner's and as delivered in `mode` with the tool result
 /// `call_key`. On Pi, which has no metadata member, the marks sit on the entry itself.
 fn entry(harness: &str, mid: &str, call_key: &str, text: &str, at: u64, mode: Mode) -> Value {
     let delivered = EntryDelivery::new(mode).with_call_key(call_key);

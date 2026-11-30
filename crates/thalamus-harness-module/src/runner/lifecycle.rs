@@ -122,8 +122,9 @@ impl Runner {
         Ok(rows)
     }
 
-    /// Snapshot only the index before host I/O. A changed lineage, incarnation or intake
-    /// cursor invalidates the tail read rather than applying evidence to another session.
+    /// Snapshot the session record and newest indexed host entry before host I/O.
+    /// Recheck the session identity, journal locator and intake position before applying
+    /// the tail read.
     pub(crate) async fn recover_pi_handoffs(
         &self,
         host: &crate::pi_head::PiHeadHost,
@@ -1135,8 +1136,6 @@ impl Runner {
     }
 }
 
-/// Where Pi keeps an attached session's entries: the journal the extension reported, when
-/// it names an absolute file.
 /// A Pi head's selection (`head_selection`) seeded from the model its Pi reports at
 /// attach: a run whose send names no model runs under it, as a host switch would make
 /// it on OpenCode 2.
@@ -1146,6 +1145,8 @@ fn pi_selection(model: &crate::pi_head::Model, now: u64) -> super::head_selectio
     selection
 }
 
+/// Where Pi keeps an attached session's entries: the journal the extension reported, when
+/// it names an absolute file.
 fn pi_journal(
     request: &crate::pi_head::OpenRequest,
 ) -> Option<super::store::harness_content::ContentLocator> {

@@ -13,7 +13,8 @@
 //! changed takes the operation's value. So members that different operations change
 //! independently are tracked one by one rather than as the whole they belong to: the
 //! launch, the head selection, the plan-change state, and the plan members frozen at
-//! admission (by key).
+//! admission (by key). Launch commit bookkeeping is transferred separately. The
+//! launch's server and open surface are not patched.
 use super::{
     head_selection::HeadSelection, host::Launch, session_change::ChangeState, store, Error, Runner,
     SessionRecord,
@@ -163,7 +164,8 @@ impl RecordPatch {
             .collect()
     }
 
-    /// Set this patch's members on `stored`, leaving every other member as it is.
+    /// Set the changed members and transfer launch commit bookkeeping, leaving the
+    /// other stored members as they are.
     pub(super) fn apply(&self, stored: &mut SessionRecord) {
         set(&self.changed, &self.edited, stored);
         stored.launch_commit = self.edited.launch_commit.transfer();
@@ -196,8 +198,7 @@ impl Runner {
     ) -> Result<Option<(SessionRecord, T)>, Error> {
         // The record is answered as `Runner::session` reads it: a moved session's tags are
         // never rendered, whatever its stored flag says, and a written record stores that,
-        // as a write of the record `Runner::session` answered always did. The host's
-        // native session, which decides this, is the same before and after any patch.
+        // as a write of the record `Runner::session` answered always did.
         let withheld = self.tags_withheld(&patch.edited)?;
         let now = self.now();
         self.store.write(reference, |tx| {

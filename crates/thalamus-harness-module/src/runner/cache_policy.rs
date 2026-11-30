@@ -19,11 +19,8 @@
 //!   the answer at a run's start, which a run's first request that goes out without
 //!   asking relies on ([`Runner::answer_run_cache`]). The
 //!   answer is `null`, meaning "use the plugin's own settings", for a run whose plan
-//!   carried no request and for a provider the configuration doesn't list. Core states a
-//!   request on every plan it sends a runner declaring the group, so `null` remains only
-//!   for sessions created before core did, where the plugin's own warming is what they
-//!   had. The plugin hands the answer to the auth plugin through the routing handle's
-//!   `cache()`.
+//!   carried no request and for a provider the configuration doesn't list. The plugin
+//!   hands the answer to the auth plugin through the routing handle's `cache()`.
 //! - **The reports.** The auth plugin reports through the handle's `report`:
 //!   `{kind: "cache_touch", at, ttl_ms, source}` when a provider answer (`response`) or a
 //!   keep-warm request (`warm`) touched the cache, with the lifetime the provider applied
@@ -128,7 +125,8 @@ pub(crate) enum Source {
     Warm,
 }
 
-/// Warming stopped, as the auth plugin reported it, with its reason exactly as given.
+/// Warming stopped, with the auth plugin's reason truncated at a UTF-8 character
+/// boundary if it exceeds [`MAX_REASON_BYTES`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Stop {
     pub at: u64,

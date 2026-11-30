@@ -1,5 +1,6 @@
-//! A planned host update holds only sends that would start a turn on that host.
-//! The hold also covers the time between the old holder's stop and the new host's readiness.
+//! Draining for a planned update holds sends that would start a turn. Once the host
+//! is stopping, deliveries that would join a turn are held too, until the replacement
+//! is ready.
 
 use super::{held_ends::HeldHost, Error, Runner, SessionRecord};
 use serde_json::{json, Value};
