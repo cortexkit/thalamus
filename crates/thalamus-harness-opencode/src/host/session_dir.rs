@@ -13,25 +13,13 @@
 //! including the operator's `~/.opencode`. The folder therefore holds its own empty git
 //! repository, which git accepts as a repository with this folder as its worktree.
 
-#[cfg(any(
-    target_os = "linux",
-    target_os = "macos",
-    all(windows, feature = "test-support")
-))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use std::fs;
-#[cfg(any(
-    target_os = "linux",
-    target_os = "macos",
-    all(windows, feature = "test-support")
-))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use std::io;
 use std::path::{Path, PathBuf};
 
-#[cfg(any(
-    target_os = "linux",
-    target_os = "macos",
-    all(windows, feature = "test-support")
-))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 use super::{private_dir, private_file, HostError};
 
 /// The folder's name inside a host's state directory. It is also the host process's working
@@ -46,27 +34,15 @@ pub fn session_directory(state_dir: &Path) -> PathBuf {
 /// The files of the empty repository, relative to its `.git`: git accepts a directory as a
 /// repository when it has `HEAD`, `objects` and `refs`; the configuration makes the folder
 /// above `.git` its worktree.
-#[cfg(any(
-    target_os = "linux",
-    target_os = "macos",
-    all(windows, feature = "test-support")
-))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 const HEAD: &str = "ref: refs/heads/main\n";
-#[cfg(any(
-    target_os = "linux",
-    target_os = "macos",
-    all(windows, feature = "test-support")
-))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 const CONFIG: &str = "[core]\n\trepositoryformatversion = 0\n\tbare = false\n";
 
 /// Creates the private folder of `state_dir` as its own project root, or checks the one an
 /// earlier launch of the same host created, so a resumed session reopens the same folder.
 /// Nothing is ever written outside the folder.
-#[cfg(any(
-    target_os = "linux",
-    target_os = "macos",
-    all(windows, feature = "test-support")
-))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(super) fn prepare(state_dir: &Path) -> Result<PathBuf, HostError> {
     let folder = session_directory(state_dir);
     private_dir(&folder)?;

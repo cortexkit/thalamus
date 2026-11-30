@@ -2,9 +2,13 @@ use super::*;
 
 const LOADER: &str = r#"
 import {readFileSync, closeSync, appendFileSync} from 'node:fs';
+const windowsReaderEntry = './windows-token.ts';
+const readWindowsToken = process.platform === 'win32'
+  ? (await import(windowsReaderEntry)).readWindowsToken : undefined;
 const key = Symbol.for('thalamus.test.loader-link');
 const link = globalThis[key] ??= (() => {
   const fd = Number(process.env.THALAMUS_BRIDGE_TOKEN_FD);
+  if (readWindowsToken) return {url:process.env.THALAMUS_BRIDGE_URL, token:readWindowsToken(fd)};
   try { return {url:process.env.THALAMUS_BRIDGE_URL, token:readFileSync(fd, 'utf8').trim()}; }
   finally { closeSync(fd); }
 })();
@@ -44,6 +48,13 @@ async fn rig_with_vault(
     )
     .unwrap();
     std::fs::write(loader.join("index.mjs"), LOADER).unwrap();
+    // Reuse the real loader's Windows reader rather than hand a raw HANDLE to node:fs.
+    #[cfg(windows)]
+    std::fs::write(
+        loader.join("windows-token.ts"),
+        include_str!("../../../../../opencode2-plugin/thalamus/loader/index.ts"),
+    )
+    .unwrap();
     let report = folder.join("report.jsonl");
     let hosts = crate::opencode2::Hosts {
         env: [(

@@ -1,7 +1,3 @@
-// These cases need a working Windows token reader: the bridge currently treats
-// its inherited Win32 handle as a Unix file descriptor.
-#![cfg(not(windows))]
-
 use super::*;
 use crate::runner::store::tool_call_records::CallState;
 use std::{sync::atomic::Ordering, time::Duration};

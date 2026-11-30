@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Compare Node fd and Win32 handle reads inside native OpenCode 2.4.2."""
 
+import base64
 import json
 import os
 from pathlib import Path
@@ -8,6 +9,8 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
+import urllib.request
 
 
 PLUGIN = '''
@@ -47,6 +50,41 @@ export default { id: "thalamus-handle-probe", async setup() {
 '''
 
 
+def server_log(log):
+    return log.read_text(encoding="utf-8", errors="replace")
+
+
+def wait_for_server(child, log):
+    deadline = time.monotonic() + 20
+    while child.poll() is None and time.monotonic() < deadline:
+        lines = server_log(log).splitlines()
+        origin = next((line.removeprefix("server listening on ") for line in lines
+                       if line.startswith("server listening on http://127.0.0.1:")), None)
+        password = next((line.removeprefix("server password ") for line in lines
+                         if line.startswith("server password ")), None)
+        if origin and password:
+            return origin, password
+        time.sleep(0.1)
+    sys.exit("OpenCode did not report its loopback address and password")
+
+
+def initialize_folder(origin, password, root):
+    # Open a session, then ask OpenCode to load and list the folder's plugins.
+    authorization = base64.b64encode(f"opencode:{password}".encode()).decode("ascii")
+    headers = {"Authorization": f"Basic {authorization}", "Content-Type": "application/json"}
+    session = urllib.request.Request(
+        f"{origin}/api/session", method="POST", headers=headers,
+        data=json.dumps({"location": {"directory": str(root)}}).encode("utf-8"),
+    )
+    query = urllib.parse.urlencode({"location[directory]": str(root)})
+    plugins = urllib.request.Request(f"{origin}/api/plugin?{query}", headers=headers)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    with opener.open(session, timeout=20) as response:
+        response.read()
+    with opener.open(plugins, timeout=20) as response:
+        return response.read().decode("utf-8")
+
+
 def run(executable, root):
     import msvcrt
 
@@ -58,7 +96,8 @@ def run(executable, root):
     (plugin / "index.ts").write_text(PLUGIN, encoding="utf-8")
     config = root / "opencode.json"
     config.write_text(json.dumps({
-        "plugin": [plugin.as_uri()], "enabled_providers": [], "automations": False,
+        "plugin": [plugin.as_uri()], "enabled_providers": [],
+        "experimental": {"automations": False},
     }), encoding="utf-8")
     evidence = root / "result.json"
     env = {name: value for name, value in os.environ.items() if name.upper() in {
@@ -86,14 +125,21 @@ def run(executable, root):
                 stdin=subprocess.DEVNULL, stdout=output, stderr=output,
             )
         try:
+            origin, password = wait_for_server(child, log)
+            plugins = initialize_folder(origin, password, root)
             deadline = time.monotonic() + 20
             while child.poll() is None and not evidence.exists() and time.monotonic() < deadline:
                 time.sleep(0.1)
-            if evidence.exists():
-                print(evidence.read_text(encoding="utf-8"))
-            else:
-                print(log.read_text(encoding="utf-8", errors="replace")[-4000:], file=sys.stderr)
+            if not evidence.exists():
+                print(f"OpenCode plugin listing: {plugins}", file=sys.stderr)
                 sys.exit("OpenCode did not report the inherited pipe read")
+            print(evidence.read_text(encoding="utf-8"))
+        except (Exception, SystemExit):
+            # Keep server diagnostics without printing even the temporary basic-auth password.
+            diagnostics = (line for line in server_log(log).splitlines()
+                           if not line.startswith("server password "))
+            print("\n".join(diagnostics)[-4000:], file=sys.stderr)
+            raise
         finally:
             child.terminate()
             child.wait()

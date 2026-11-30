@@ -13,6 +13,7 @@
 // Keep this file self-contained, with only node built-ins and type-only imports. The server
 // is replaced whenever the loader changes, so it should change rarely.
 import { closeSync, readSync } from "node:fs";
+import { createRequire } from "node:module";
 import { pathToFileURL } from "node:url";
 import type { Plugin } from "@opencode/plugin";
 import type { PermissionEvaluation } from "@opencode/plugin/promise/permission";
@@ -70,7 +71,54 @@ type Link = { readonly url: string; readonly token: string };
 const LINK = Symbol.for("thalamus.opencode2.link");
 const shared = globalThis as { [LINK]?: Link };
 
+type TokenFfi = {
+  dlopen(path: string, definitions: {
+    ReadFile: { args: ["ptr", "ptr", "u32", "ptr", "ptr"]; returns: "i32" };
+    GetLastError: { args: []; returns: "u32" };
+    CloseHandle: { args: ["ptr"]; returns: "i32" };
+  }): {
+    symbols: {
+      ReadFile(handle: number, buffer: number, length: number, count: number, overlapped: null): number;
+      GetLastError(): number;
+      CloseHandle(handle: number): number;
+    };
+    close(): void;
+  };
+  ptr(buffer: Uint8Array | Uint32Array): number;
+};
+
+// The inherited Windows value is a Win32 HANDLE, not a Node file descriptor.
+export function readWindowsToken(handle: number, ffi: TokenFfi = createRequire(import.meta.url)("bun:ffi")) {
+  const buffer = Buffer.alloc(513);
+  const count = new Uint32Array(1);
+  const kernel = ffi.dlopen("kernel32.dll", {
+    ReadFile: { args: ["ptr", "ptr", "u32", "ptr", "ptr"], returns: "i32" },
+    GetLastError: { args: [], returns: "u32" },
+    CloseHandle: { args: ["ptr"], returns: "i32" },
+  });
+  let size = 0;
+  try {
+    while (true) {
+      const rest = buffer.subarray(size);
+      if (!kernel.symbols.ReadFile(handle, ffi.ptr(rest), rest.length, ffi.ptr(count), null)) {
+        // ReadFile reports ERROR_BROKEN_PIPE at EOF on an anonymous pipe.
+        if (kernel.symbols.GetLastError() === 109) break;
+        throw failure("invalid_launch_settings");
+      }
+      if (count[0] === 0) break;
+      size += count[0];
+      if (size > 512) throw failure("invalid_launch_settings");
+    }
+  } finally {
+    try { kernel.symbols.CloseHandle(handle); } finally { kernel.close(); }
+  }
+  const token = buffer.subarray(0, size).toString("latin1").trim();
+  if (!/^[0-9a-f]{64}$/.test(token)) throw failure("invalid_launch_settings");
+  return token;
+}
+
 function readToken(fd: number) {
+  if (process.platform === "win32") return readWindowsToken(fd);
   const chunks: Buffer[] = [];
   const buffer = Buffer.alloc(513);
   let size = 0;

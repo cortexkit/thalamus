@@ -9,6 +9,7 @@
 // answers only for sessions it hosts.
 import { randomUUID } from "node:crypto";
 import { closeSync, readSync } from "node:fs";
+import { createRequire } from "node:module";
 import { isAbsolute, join } from "node:path";
 import { fileQueue } from "./outbox.ts";
 import type { QueuedReport, ReportKey, ReportQueue } from "./outbox.ts";
@@ -289,9 +290,56 @@ export type Link = { readonly url: string; readonly token: string };
 // The process-wide slot the link is kept in.
 const shared = globalThis as { [LINK]?: Link };
 
+type TokenFfi = {
+  dlopen(path: string, definitions: {
+    ReadFile: { args: ["ptr", "ptr", "u32", "ptr", "ptr"]; returns: "i32" };
+    GetLastError: { args: []; returns: "u32" };
+    CloseHandle: { args: ["ptr"]; returns: "i32" };
+  }): {
+    symbols: {
+      ReadFile(handle: number, buffer: number, length: number, count: number, overlapped: null): number;
+      GetLastError(): number;
+      CloseHandle(handle: number): number;
+    };
+    close(): void;
+  };
+  ptr(buffer: Uint8Array | Uint32Array): number;
+};
+
+// The inherited Windows value is a Win32 HANDLE, not a Node file descriptor.
+export function readWindowsToken(handle: number, ffi: TokenFfi = createRequire(import.meta.url)("bun:ffi")) {
+  const buffer = Buffer.alloc(513);
+  const count = new Uint32Array(1);
+  const kernel = ffi.dlopen("kernel32.dll", {
+    ReadFile: { args: ["ptr", "ptr", "u32", "ptr", "ptr"], returns: "i32" },
+    GetLastError: { args: [], returns: "u32" },
+    CloseHandle: { args: ["ptr"], returns: "i32" },
+  });
+  let size = 0;
+  try {
+    while (true) {
+      const rest = buffer.subarray(size);
+      if (!kernel.symbols.ReadFile(handle, ffi.ptr(rest), rest.length, ffi.ptr(count), null)) {
+        // ReadFile reports ERROR_BROKEN_PIPE at EOF on an anonymous pipe.
+        if (kernel.symbols.GetLastError() === 109) break;
+        throw failure("invalid_launch_settings");
+      }
+      if (count[0] === 0) break;
+      size += count[0];
+      if (size > 512) throw failure("invalid_launch_settings");
+    }
+  } finally {
+    try { kernel.symbols.CloseHandle(handle); } finally { kernel.close(); }
+  }
+  const token = buffer.subarray(0, size).toString("latin1").trim();
+  if (!/^[0-9a-f]{64}$/.test(token)) throw failure("invalid_launch_settings");
+  return token;
+}
+
 // The token is read once per process and its descriptor closed, so no tool started
 // later inherits it.
 export function readToken(fd: number) {
+  if (process.platform === "win32") return readWindowsToken(fd);
   const chunks: Buffer[] = [];
   const buffer = Buffer.alloc(513);
   let size = 0;
