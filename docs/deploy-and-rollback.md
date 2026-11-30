@@ -172,7 +172,9 @@ contacts a holder, opens the store or starts a host. It prints one JSON object w
 - `terminal`: the hosts must be stopped before the staged build starts (§3.3). The
   reasons are listed: in `protocols`, a protocol of a kept host that the staged build
   doesn't serve, or a kept host whose record names no protocols; in `digests`, a host its
-  configuration no longer names.
+  configuration no longer names. An on-demand Pi session holder need not be named in
+  the configuration: the check still verifies its recorded protocols, and startup
+  recovery decides what to do with it.
 - `refused` (exit `1`): the staged build can't measure, for a kept host, the folder it
   would have that host load or, for the OpenCode 2 server and listed Pi heads, the
   launch it would start it with (listed in `unmeasured`), usually because the host code

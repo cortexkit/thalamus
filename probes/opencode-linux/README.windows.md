@@ -17,9 +17,8 @@ The plugin tries Node's fd API first and, if that throws, repeats the read with
 `ReadFile` from `bun:ffi`. The result reports counts or error names, never the
 pipe contents. This probe needs native Windows Python and no Rust build.
 
-On Windows, the test build can discover the OpenCode catalog, but the real
-first-turn, restart and drain tests did not reach the model. Those tests are
-gated while the token read is investigated. A `nodeError` alongside
-`nativeReadSucceeded: true` and `nativeBytes: 64` would confirm the mismatch.
-The catalog test does not prove that the plugin can forward a turn. The
-shipping build still refuses Windows OpenCode hosting.
+A `nodeError` alongside `nativeReadSucceeded: true` and `nativeBytes: 64`
+means the native handle read worked where Node's fd API did not. Both OpenCode
+plugin entry paths have a native-read fallback on Windows. This probe checks
+the token read, not whether the runner can forward a turn. Windows builds are
+not currently published.

@@ -416,7 +416,7 @@ fn open_ledger_reporting(
     Ok((store, Arc::new(Mutex::new(ledger)), root))
 }
 
-/// The restart sweep (`Ledger::restart_sweep`): every delivery still in flight is marked
+/// The restart sweep (`Ledger::restart_sweep_except`): every delivery still in flight is marked
 /// `outcome_unknown` and is never sent again, except one handed to a native session in
 /// `held` ([`crate::runner::Runner::held_host_sessions`]). Such a host is kept by its
 /// holder across the restart, so the delivery stays `handed_to_host` and settles from the

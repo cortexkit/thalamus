@@ -208,6 +208,10 @@ is safe to retry, but a refusal returned to the running model does not trigger a
 new automatic retry. The runner's own errors and federation refusals do not say
 where the call ran.
 
+Each daemon tool route uses its own connection. If the daemon ends a route, the
+runner closes its connection once the last in-flight call settles, even if the
+session still holds a reference to the ended route.
+
 ### Plan changes (`session_change`)
 
 The owner changes a session's plan with `session.refresh {plan, policy, generation}`.
@@ -879,10 +883,10 @@ view of the session (its Setup was refused or went unanswered, and no view is ap
 ends `error` with `compaction_unavailable` before any model call.
 
 An OpenCode 2 or Claude Code session's Setup names no `child_harness`: the provider's
-child sessions (its summarizers) run on the session's own harness. Pi's host can't yet
-start a session from a send, so its Setup names another hosted harness that can,
-preferring OpenCode 2, then any other in name order. If none can, Setup names none and
-the runner logs a warning without refusing the session.
+child sessions (its summarizers) run on the session's own harness. Pi prefers an
+off-host summarizer: Setup names OpenCode 2 if it can start sessions, then another
+harness that can in name order, then Pi itself if it can. If no harness can start
+sessions, Setup names none and the runner logs a warning without refusing the session.
 
 Every Setup sends `view_anchor: true`, which tells
 the provider it may send views with `built_through` and `new_signed`: the runner checks a view's checksum over its `built_through` and `new_signed` and plans
@@ -1291,7 +1295,7 @@ The codes are the contract's. The ones this runner gives most often:
 | `invalid_params` | A malformed or unknown member, a member the runner does not honour, or a value that differs from the one frozen at admission. `detail.field` names it. |
 | `scope_owner_mismatch` | An owner-only op from anyone but an owner, or an admission from a caller whose identity the daemon did not attest on the route. |
 | `send_id_reuse`, `send_retracted` | A `send_id` reused with another payload, or a re-send of a retracted send. |
-| `fetch_unavailable` | A plan item could not be fetched at admission: its provider is unknown, refused, or did not answer in time (retryable). |
+| `fetch_unavailable` | A plan item could not be fetched at admission. Its provider may be unknown or have refused; the route may not have opened; or the runner may not have received a usable answer. A catalog fetch failure that does not preserve a specific refusal uses `detail.reason: "timeout"`. |
 | `plan_stale`, `tool_name_collision` | The fetched tools or digests disagree with the plan, or two providers offer the same tool name. |
 | `plan_drift`, `generation_stale` | A later plan differs from the frozen one, or a plan change names an old generation. |
 | `pre_user_unavailable` | A `pre_user` hook could not answer and its item refuses on that. |

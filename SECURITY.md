@@ -150,11 +150,11 @@ built-in tool is removed, so the model's tools are the plan's, which the module 
 through their providers under the session's scope. The plugin token stays out of the
 shell the model's tools run in (`bridge_token_reaches_bridge_only_through_inherited_fd`
 and `real_opencode2_bridge_token_stays_out_of_tool_shell` in
-`thalamus-harness-opencode`). The holder copies the server's output into its host log
-with three values masked: the server's password, the Basic authorization form of it,
-and the plugin token (`holder::host_log::tests::secrets_never_reach_the_log`). Nothing
-else is masked, so other credentials and conversation content the server prints stay
-in that log; review it before sharing it.
+`thalamus-harness-opencode`). The holder copies a host's output into its host log.
+It masks whichever launch secrets apply: the OpenCode password and its Basic
+authorization form, the plugin token, the Pi launch token and the vault relay token
+(`holder::host_log::tests::secrets_never_reach_the_log`). Other credentials and
+conversation content the host prints can remain in the log; review it before sharing it.
 
 Unattended OpenCode sign-ins discard both output streams. The module logs and reports
 fixed failure reasons, not command output that could include the vault relay bearer or

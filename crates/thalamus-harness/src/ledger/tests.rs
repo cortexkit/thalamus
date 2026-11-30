@@ -797,9 +797,9 @@ fn unknown_resolves_to_host_history_once_and_reports_the_correction_in_order() {
     let changes = changes.lock().unwrap().clone();
     assert_eq!(changes.len(), 3);
     assert_eq!(changes[1].receipt.state, ReceiptState::OutcomeUnknown);
-    assert!(!changes[1].resolves_unknown());
+    assert_eq!(changes[1].from, ReceiptState::HandedToHost);
     assert_eq!(changes[2].receipt.state, landed());
-    assert!(changes[2].resolves_unknown());
+    assert_eq!(changes[2].from, ReceiptState::OutcomeUnknown);
     refused(
         &mut ledger,
         LedgerRefusal::InvalidTransition {
@@ -853,8 +853,9 @@ fn outcome_unknown_moves_to_not_sent_only_when_the_host_exited_before_landing() 
             let changes = changes.lock().unwrap().clone();
             assert_eq!(changes.len(), 1);
             assert_eq!(changes[0].receipt.state, to);
-            assert!(
-                changes[0].resolves_unknown(),
+            assert_eq!(
+                changes[0].from,
+                ReceiptState::OutcomeUnknown,
                 "settling an unknown outcome is a correction and must be reported as one"
             );
             // The settled delivery is terminal: no evidence reopens it.
@@ -921,7 +922,6 @@ fn handed_over_delivery_withdrawn_by_interrupt_is_not_sent() {
     assert_eq!(changes.len(), 1);
     assert_eq!(changes[0].from, ReceiptState::HandedToHost);
     assert_eq!(changes[0].receipt.state, to);
-    assert!(!changes[0].resolves_unknown());
 }
 
 /// Write a delivery row in any state, bypassing `transition_in`; the trigger guards updates only.
@@ -1048,50 +1048,12 @@ fn system_notice_lands_natively_with_host_history_evidence() {
 fn hold_limits_use_the_passed_clock_default_and_explicit_limit() {
     let mut connection = scratch_store();
     let mut ledger = open(&mut connection);
-    ledger.accept(request("default"), Timestamp(10)).unwrap();
+    let default = ledger.accept(request("default"), Timestamp(10)).unwrap();
     let mut explicit = request("explicit");
     explicit.hold_limit = Some(HoldLimit(5));
-    ledger.accept(explicit, Timestamp(10)).unwrap();
-    ledger.accept(request("in-flight"), Timestamp(0)).unwrap();
-    ledger
-        .transition(
-            &DeliveryId("in-flight".into()),
-            ReceiptState::HandedToHost,
-            Timestamp(1),
-        )
-        .unwrap();
-    let changes = record_changes(&mut ledger);
-    assert!(ledger.expire_held(Timestamp(15)).unwrap().is_empty());
-    let expired = ledger.expire_held(Timestamp(16)).unwrap();
-    assert_eq!(expired.len(), 1);
-    assert_eq!(expired[0].request.delivery_id.0, "explicit");
-    assert_eq!(
-        expired[0].state,
-        ReceiptState::NotSent {
-            reason: NotSentReason::RecheckUnavailable
-        }
-    );
-    assert!(ledger.expire_held(Timestamp(110)).unwrap().is_empty());
-    assert_eq!(ledger.expire_held(Timestamp(111)).unwrap().len(), 1);
-    assert!(ledger.expire_held(Timestamp(9999)).unwrap().is_empty());
-    assert_eq!(
-        ledger
-            .record(&DeliveryId("in-flight".into()))
-            .unwrap()
-            .unwrap()
-            .state,
-        ReceiptState::HandedToHost
-    );
-    // Each expiry is reported as a change, as a direct transition is.
-    assert_eq!(
-        changes
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|c| c.receipt.request.delivery_id.0.as_str())
-            .collect::<Vec<_>>(),
-        ["explicit", "default"]
-    );
+    let explicit = ledger.accept(explicit, Timestamp(10)).unwrap();
+    assert_eq!(default.receipt.hold_deadline, Timestamp(110));
+    assert_eq!(explicit.receipt.hold_deadline, Timestamp(15));
     refused(&mut ledger, LedgerRefusal::InvalidHoldLimit, |l| {
         l.accept(request("overflow"), Timestamp(u64::MAX))
     });
@@ -1199,7 +1161,9 @@ fn restart_sweep_marks_only_in_flight_unknown_without_resending() {
         let mut ledger = open(&mut connection);
         let changes = record_changes(&mut ledger);
         let before = snapshot(&ledger.store);
-        let swept = ledger.restart_sweep(Timestamp(3)).unwrap();
+        let swept = ledger
+            .restart_sweep_except(Timestamp(3), |_| false)
+            .unwrap();
         assert_eq!(
             swept
                 .iter()
@@ -1221,7 +1185,10 @@ fn restart_sweep_marks_only_in_flight_unknown_without_resending() {
             .all(|r| r.state == ReceiptState::OutcomeUnknown));
         assert_ne!(snapshot(&ledger.store), before);
         let after = snapshot(&ledger.store);
-        assert!(ledger.restart_sweep(Timestamp(4)).unwrap().is_empty());
+        assert!(ledger
+            .restart_sweep_except(Timestamp(4), |_| false)
+            .unwrap()
+            .is_empty());
         assert_eq!(snapshot(&ledger.store), after);
         assert_eq!(
             ledger
@@ -1477,9 +1444,13 @@ fn provider_delivery_keeps_its_own_id_and_reports_every_revision() {
     assert_eq!(
         changes
             .iter()
-            .map(ReceiptChange::resolves_unknown)
+            .map(|change| &change.from)
             .collect::<Vec<_>>(),
-        [false, false, true]
+        [
+            &ReceiptState::Accepted,
+            &ReceiptState::HandedToHost,
+            &ReceiptState::OutcomeUnknown,
+        ]
     );
 }
 

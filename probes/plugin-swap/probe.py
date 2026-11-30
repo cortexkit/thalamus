@@ -668,7 +668,7 @@ def opencode(binary, output, startup_bad=False, stable_links=False, controls_onl
         capture.log("config_write", plugin=plugin.name, auth=auth.name)
 
     if startup_bad or stable_links:
-        # These are the shipping module's BUILTINS (opencode2.rs), encoded by host.rs.
+        # Keep this probe's disabled-tool list fixed across the swap cases.
         disabled = ("edit", "glob", "grep", "image-generate", "patch", "question", "read",
                     "schedule", "shell", "skill", "subagent", "todo", "webfetch", "websearch", "write")
         config["plugins"] = ["-opencode.tool." + name for name in disabled]

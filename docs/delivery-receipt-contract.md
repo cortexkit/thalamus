@@ -27,7 +27,7 @@ A delivery request is immutable once accepted:
 | `template` | Optional id of the plan template from which the text was rendered. |
 | `model` | Optional provider, model and variant to select on a host that keeps the model on the session. |
 | `caller` | `core`, or `provider` with its provider id, delivery id and scope. |
-| `hold_limit` | How long, in milliseconds, an accepted delivery may wait; `null` takes the module default of 60,000. |
+| `hold_limit` | Milliseconds added to the acceptance time to record `hold_deadline`; `null` uses the module default of 60,000. The runner does not expire receipts by this deadline. |
 
 Accepting the same `delivery_id` again with byte-identical text and metadata
 returns the stored receipt unchanged. A retry does not update the original `template`
@@ -64,7 +64,7 @@ state, is refused as `InvalidTransition` and changes nothing:
 | From | To | Condition |
 |---|---|---|
 | `accepted` | `handed_to_host` | The runner handed it to the host. |
-| `accepted` | `not_sent` | Refused or expired before handoff. |
+| `accepted` | `not_sent` | Refused or otherwise proven not to have been handed off. |
 | `handed_to_host` | `landed` | Landing evidence found. |
 | `handed_to_host` | `not_sent` | The host provably did not deliver it, for example withdrawn by an interrupt. |
 | `handed_to_host` | `outcome_unknown` | The outcome cannot be established, including an in-flight delivery at restart whose host did not outlive it, and one whose host's end its holder proved. |
@@ -78,24 +78,23 @@ still refused (`harness_invalid_transition`). Proven by
 `ledger::tests::outcome_unknown_moves_to_not_sent_only_when_the_host_exited_before_landing`
 and `ledger::tests::trigger_admits_only_the_host_exit_edge_out_of_outcome_unknown`.
 
-Two sweeps move receipts without a host event:
+The restart sweep moves receipts without a host event. Once a start has its hosts
+(the OpenCode 2 server adopted from its holder, the hosted Pi heads registered as
+recovering), every `handed_to_host` delivery becomes `outcome_unknown`, except one
+handed to a host that a holder kept across the restart. That one stays `handed_to_host`
+and settles from its host: it lands when the host stores it, and it becomes
+`outcome_unknown` when the holder proves the host's end (its `exit` notice, the holder
+lost with the host proven gone, or every recorded process gone at a start). A stop that
+keeps the hosts sweeps the same way; a stop that ends them sweeps every in-flight
+delivery. None of the swept deliveries is queued to be sent again:
+`ledger::tests::restart_sweep_marks_only_in_flight_unknown_without_resending`,
+`ledger::tests::restart_sweep_except_leaves_the_kept_deliveries_in_flight` and
+`runner::tests::held_hosts::a_delivery_in_flight_to_a_held_host_survives_the_restart_sweep_and_lands_from_the_host`.
 
-- **Hold expiry.** An `accepted` delivery past its hold deadline becomes
-  `not_sent` with `recheck_unavailable`. A delivery already handed to the host is
-  never relabelled by expiry:
-  `ledger::tests::hold_limits_use_the_passed_clock_default_and_explicit_limit`.
-- **Restart sweep.** Once a start has its hosts (the OpenCode 2 server adopted from
-  its holder, the hosted Pi heads registered as recovering), every `handed_to_host`
-  delivery becomes `outcome_unknown`, except one handed to a host that a holder kept
-  across the restart. That one stays `handed_to_host` and settles from its host: it
-  lands when the host stores it, and it becomes `outcome_unknown` when the host's
-  holder proves the host's end (its `exit` notice, the holder lost with the host
-  proven gone, or every recorded process gone at a start). A stop that keeps the hosts
-  sweeps the same way; a stop that ends them sweeps every in-flight delivery. None of
-  the swept deliveries is queued to be sent again:
-  `ledger::tests::restart_sweep_marks_only_in_flight_unknown_without_resending`,
-  `ledger::tests::restart_sweep_except_leaves_the_kept_deliveries_in_flight` and
-  `runner::tests::held_hosts::a_delivery_in_flight_to_a_held_host_survives_the_restart_sweep_and_lands_from_the_host`.
+When the holder proves the host ended, a pending run whose prompt already
+landed ends `interrupted`, even if the runner had not yet reflected the landing in
+the run's state. The receipt stays `landed`. A prompt still waiting for its first
+handoff can go to the next host; it does not take the old host's end reason.
 
 An `outcome_unknown` delivery on a host no holder keeps is given up after 120 s
 (`DELIVERY_RECONCILE_WAIT_MS`): its send is delivered `unknown`, and a run it would
@@ -131,7 +130,7 @@ A closed set:
 
 | Reason | Meaning |
 |---|---|
-| `recheck_unavailable` | The delivery was still pending before handoff when its hold limit passed or the host was found ended. Older builds also used this for an unavailable currentness check. |
+| `recheck_unavailable` | The delivery was still pending before handoff when the host was found ended. Older builds also used this when they could not check whether the delivery still applied. |
 | `no_longer_current` | The delivery no longer applies, for example because its session was retired or the delivery was retracted. |
 | `adapter_refused` | The adapter refused it; carries the typed `refusal`. After handoff, a receipt may also carry `not_forwarded` proof that the prompt never went to the host, with a `cause` and, if blocked by an earlier delivery, its `blocked_by` id. |
 | `withdrawn_by_interrupt` | Handed to the host, then removed from the host's queue by an interrupt before reaching the model. |
@@ -149,8 +148,8 @@ nothing and reports nothing:
 `ledger::tests::receipt_changes_reach_the_listener_in_commit_order_and_write_no_callback_rows`
 and `ledger::tests::failed_receipt_write_rolls_back_and_reports_no_change`.
 
-- A change that settles an earlier `outcome_unknown` is reported after it, and
-  says so (`ReceiptChange::resolves_unknown`):
+- The listener first receives the change to `outcome_unknown`. When host evidence
+  settles the receipt, the next change carries `outcome_unknown` as its previous state:
   `ledger::tests::unknown_resolves_to_host_history_once_and_reports_the_correction_in_order`.
 - A provider delivery keeps its caller and the provider's own delivery id on every
   revision:

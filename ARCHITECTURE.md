@@ -411,7 +411,9 @@ the [data model](docs/data-model.md) and [deploy and roll back](docs/deploy-and-
   its turn's end, its holder's `exit` notice (`host_exited`, `keeper_lost`, or
   `runner_shutdown` for a stop this module sent), the holder lost with the host proven
   gone (`holder_lost`), or a start that finds every process the holder recorded gone
-  (`host_gone_at_start`). Neither the delivery reconcile deadline (an unsettled delivery
+  (`host_gone_at_start`). If a held Pi's stdin fails partway through a command, the
+  module stops it through its holder and ends its runs with `host_stdin_broken`.
+  Neither the delivery reconcile deadline (an unsettled delivery
   given up after 120 s) nor the idle backstop (a run ended after its idle host stored
   nothing new for five minutes) ends one: a held host that goes quiet on a run keeps it
   open and is named on health.

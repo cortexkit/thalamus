@@ -40,12 +40,12 @@ integration tests that start a real daemon need a `cortexkit/subconscious` check
 at the commit in `Cargo.toml`'s `[workspace.metadata.subc-test-daemon]`:
 
 ```sh
-THALAMUS_SUBCONSCIOUS_ROOT=<subconscious checkout> \
-  cargo nextest run --locked --workspace -E 'kind(test)' --run-ignored=all
+THALAMUS_SUBCONSCIOUS_ROOT=/path/to/subconscious \
+  cargo nextest run --locked -p thalamus-harness-module --test real_daemon_e2e --run-ignored=all
 ```
 
-The full gate, `scripts/gate.sh`, and every check CI runs are listed in
-[STRUCTURE.md](STRUCTURE.md#gates).
+[STRUCTURE.md](STRUCTURE.md#gates) summarizes the landing gates. The step names in
+[the CI workflow](.github/workflows/ci.yml) list the checks CI runs.
 
 ## Documentation
 

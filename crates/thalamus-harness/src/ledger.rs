@@ -228,13 +228,6 @@ pub struct ReceiptChange {
     /// The receipt as committed, in its new state.
     pub receipt: Receipt,
 }
-impl ReceiptChange {
-    /// True when the change settles an earlier `outcome_unknown` with host evidence: a
-    /// landing found in history, or a dead host whose history lacks the delivery.
-    pub fn resolves_unknown(&self) -> bool {
-        self.from == ReceiptState::OutcomeUnknown
-    }
-}
 /// Called after each committed receipt change; see [`Ledger::on_receipt_change`].
 pub type ReceiptListener = Arc<dyn Fn(&ReceiptChange) + Send + Sync>;
 
@@ -1033,39 +1026,9 @@ impl Ledger {
         }
     }
 
-    /// Only accepted deliveries are held; expiry never relabels a delivery already in flight.
-    pub fn expire_held(&mut self, now: Timestamp) -> Result<Vec<Receipt>> {
-        let expired = self.fenced(|tx| {
-            let held = receipts_in(tx, "accepted")?;
-            let mut expired = Vec::new();
-            for receipt in held {
-                if crate::agent_data::writable(tx, &receipt.request.session).is_ok()
-                    && now.0 > receipt.hold_deadline.0
-                {
-                    expired.push(self.transition_in(
-                        tx,
-                        &receipt.request.delivery_id,
-                        ReceiptState::NotSent {
-                            reason: NotSentReason::RecheckUnavailable,
-                        },
-                        now,
-                    )?);
-                }
-            }
-            Ok(expired)
-        })?;
-        self.report(&expired);
-        Ok(expired.into_iter().map(|change| change.receipt).collect())
-    }
-
-    /// This sweep records uncertainty, never returning deliveries for another send.
-    pub fn restart_sweep(&mut self, now: Timestamp) -> Result<Vec<Receipt>> {
-        self.restart_sweep_except(now, |_| false)
-    }
-
-    /// [`Self::restart_sweep`] for every in-flight delivery but those `kept` names, which
-    /// stay `handed_to_host`: a delivery handed to a host that outlives the module's
-    /// restart settles from that host's own evidence instead.
+    /// Record uncertainty for each in-flight delivery without returning it for another
+    /// send. Deliveries selected by `kept` stay `handed_to_host` and settle from the
+    /// evidence of the host that outlived the module's restart.
     pub fn restart_sweep_except(
         &mut self,
         now: Timestamp,

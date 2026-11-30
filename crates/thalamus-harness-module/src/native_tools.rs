@@ -139,16 +139,6 @@ pub enum OpenSessionError {
     NativeCatalogRefused { module_id: String, code: String },
     ScopeNotCarrier,
 }
-impl OpenSessionError {
-    pub fn reply(&self) -> Value {
-        let mut reply = serde_json::to_value(self).expect("native refusal is JSON");
-        reply["ok"] = json!(false);
-        if matches!(self, Self::NativeCatalogUnavailable { .. }) {
-            reply["retryable"] = json!(true);
-        }
-        reply
-    }
-}
 
 #[async_trait]
 pub trait Route: Send + Sync {
@@ -2785,9 +2775,6 @@ impl Lane {
             })
             .collect();
         tools
-    }
-    pub fn deadline(&self, tool: &CatalogTool, args: &Value) -> u64 {
-        OwnerLane::deadline(tool, args)
     }
     /// What a call of `name` with `args` is sent under, from the frozen catalog: the
     /// module serving it, its schema pin, its reply budget and the session's scope.

@@ -33,8 +33,9 @@ python3 probes/plugin-swap/probe.py --opencode /tmp/oc2/opencode \
   --opencode-startup-bad --output "$PWD/probe-results/startup-bad"
 ```
 
-This starts with a throwing plugin and the shipping module's 15 built-in tool
-removals. It captures the failed `/api/plugin` state that the module's startup
+This starts with a throwing plugin and disables the built-in tools in the
+probe's fixed list, a subset of the shipping module's removals. It captures
+the failed `/api/plugin` state that the module's startup
 readiness check refuses, then **deliberately bypasses that module check** to send
 a direct HTTP prompt with production-style delivery metadata. It does not run
 the Rust module or its readiness function. The ordinary swap run leaves native
@@ -160,7 +161,7 @@ is removed. Do not commit the private host-state trees or archives.
 - `--opencode-links`: three sessions in distinct folders; stable symlink A→B→C→A;
   a throwing target and recovery; auth-link-only swap; a successful target swap
   while the second model request is held; a slow-evaluating target. The config
-  keeps the stable URI strings and removes all 15 shipping built-in tool plugins.
+  keeps the stable URI strings and removes the probe's fixed subset of built-in tool plugins.
   Swaps create a sibling symlink then rename it over the old link, without changing
   the targets. A two-second observation interval precedes subsequent model steps.
 - `--opencode-link-controls`: separate whitespace-config, loaded-entry edit,

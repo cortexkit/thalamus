@@ -707,12 +707,12 @@ impl Runner {
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
-        // Once the file on disk says the session is done, its time never changes, so
-        // the check reads it from there. Publishing again would read every session
-        // record once per waiting session on every retention pass, until Astrocyte's
-        // watermark passes. The retention sweep still publishes once at the start of
-        // each pass, so a store dropped from the file is dropped before any session in
-        // it is checked.
+        // Use the in-memory copy of the last published `roots.json`. Once a session
+        // is marked done there, its timestamp stays fixed while it remains listed.
+        // Publishing again would read every session record for each waiting session
+        // on every retention pass. The sweep still refreshes the publication at the
+        // start of each pass, so a dropped store is absent before its sessions are
+        // checked.
         let published = billing.as_ref().and_then(|billing| {
             billing
                 .published
