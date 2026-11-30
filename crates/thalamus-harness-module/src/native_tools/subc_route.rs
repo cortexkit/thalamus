@@ -229,6 +229,46 @@ struct Transport {
     consumer: Arc<subc_client_rs::SubcConsumer>,
     handle: subc_client_rs::RouteHandle,
     closed: Arc<std::sync::atomic::AtomicBool>,
+    /// Requests on this route that haven't settled yet ([`InFlight`]).
+    in_flight: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+/// Counts one request on a route while it waits for its answer. A route's connection
+/// closes once the route has ended and no request on it is still settling: closing it
+/// earlier would settle such a request as a lost connection rather than with the
+/// route's own end. Whichever comes last, the route's end or the last request
+/// settling, closes it.
+struct InFlight {
+    consumer: Arc<subc_client_rs::SubcConsumer>,
+    closed: Arc<std::sync::atomic::AtomicBool>,
+    in_flight: Arc<std::sync::atomic::AtomicUsize>,
+}
+impl InFlight {
+    fn start(transport: &Transport) -> Self {
+        transport.in_flight.fetch_add(1, Ordering::SeqCst);
+        Self {
+            consumer: transport.consumer.clone(),
+            closed: transport.closed.clone(),
+            in_flight: transport.in_flight.clone(),
+        }
+    }
+}
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        if self.in_flight.fetch_sub(1, Ordering::SeqCst) == 1 && self.closed.load(Ordering::SeqCst)
+        {
+            close_connection(self.consumer.clone());
+        }
+    }
+}
+
+/// Close a route's connection without waiting, on the current Tokio runtime. Outside a
+/// runtime it does nothing; the connection then closes when its last holder drops it.
+/// Closing twice is harmless.
+fn close_connection(consumer: Arc<subc_client_rs::SubcConsumer>) {
+    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+        runtime.spawn(async move { consumer.close().await });
+    }
 }
 
 struct CancelOnDrop(Option<oneshot::Sender<()>>);
@@ -271,6 +311,7 @@ impl Transport {
         if self.is_closed() {
             return Err(Outcome::unavailable_for(&self.module_id));
         }
+        let _in_flight = InFlight::start(self);
         let (cancelled, cancellation) = oneshot::channel();
         let mut cancel_on_drop = CancelOnDrop(Some(cancelled));
         let consumer = self.consumer.clone();
@@ -459,6 +500,8 @@ pub(super) fn start(
     let (tx, pushes) = mpsc::channel(64);
     let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let ended = closed.clone();
+    let in_flight = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let settling = in_flight.clone();
     // Weak, so that a route dropped without `close` still drops its consumer, whose
     // drop closes the connection.
     let connection = Arc::downgrade(&consumer);
@@ -470,13 +513,16 @@ pub(super) fn start(
                 let _ = tx.try_send(body);
             }
         }
-        ended.store(true, Ordering::Release);
+        ended.store(true, Ordering::SeqCst);
         // The route has ended: the daemon closed it (its scope ended, say) or we did.
         // Every route has a consumer connection of its own, and a lane may hold an
         // ended route in its slot until the session's next call, which may never come.
-        // The daemon caps a module's open connections, so close this one now.
-        if let Some(consumer) = connection.upgrade() {
-            consumer.close().await;
+        // The daemon caps a module's open connections, so close this one now, or, if a
+        // request is still settling, when the last one settles ([`InFlight`]).
+        if settling.load(Ordering::SeqCst) == 0 {
+            if let Some(consumer) = connection.upgrade() {
+                close_connection(consumer);
+            }
         }
     });
     Ok(OpenedRoute {
@@ -485,6 +531,7 @@ pub(super) fn start(
             consumer,
             handle,
             closed,
+            in_flight,
         }),
         pushes,
     })
