@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Stage the pinned Claude Code glibc x64 Linux binary, or its rollback release, for
-# real-host tests on a Linux build machine.
+# Stage the pinned Claude Code glibc x64 Linux binary or an explicitly selected
+# release for real-host tests on a Linux build machine.
 #
 #   probes/claude-code-linux/fetch.sh [destination-directory] [version]
 #
@@ -13,11 +13,15 @@ set -euo pipefail
 # staged binary in THALAMUS_CLAUDE_CODE_BIN.
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 if [[ $# -gt 2 ]]; then
-    echo "Usage: $0 [destination-directory] [2.1.332 or 2.1.331]" >&2
+    echo "Usage: $0 [destination-directory] [2.1.332 (default), 2.1.331, or 2.1.333]" >&2
     exit 2
 fi
 version=${2:-2.1.332}
 case "$version" in
+    2.1.333)
+        archive_sha256=d00457a3653e5ddb2b0f72a08e0ef5ee552ba52f1cdb67c65495f277b669e318
+        binary_sha256=d8b4eb85b7df544a72d690779048ec5eff60c1475f00cdd4f73d0c473634967b
+        ;;
     2.1.332)
         archive_sha256=1c89f2f1e0bee93742cff8de9181fc07c702ce0651f1492bb3b97487d3a84af1
         binary_sha256=a2df1f41bb00250992926420d0063f89b127cb81abdd284dbefb80c50ff1d026
