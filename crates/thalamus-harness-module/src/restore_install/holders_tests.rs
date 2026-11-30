@@ -168,13 +168,14 @@ fn a_holder_left_after_the_precheck_refuses_placement_under_the_lease() {
     write_record(&rig, "late-host", Some("holder"));
     drop(lease);
     let before = snapshot(&rig.live);
-    let result = restore_install::install(
+    let result = restore_install::install_with_marker(
         &super::module(rig.live.clone()),
         &Request {
             scratch: rig.restored.clone(),
             into: rig.live.clone(),
         },
         Fault::None,
+        |_| Ok(None),
     );
     let refusal = result.expect_err("the installer placed a store beneath the late holder");
     assert_eq!(refusal.code(), "hosts-may-be-alive");

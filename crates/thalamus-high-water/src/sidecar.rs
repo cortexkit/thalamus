@@ -161,12 +161,14 @@ pub(crate) fn read(path: &Path, module_id: &str) -> Found {
 
 #[derive(Debug, Default)]
 pub(crate) struct Writer {
+    #[cfg(test)]
     replacements: AtomicU64,
     #[cfg(test)]
     fail_directory_sync: std::sync::atomic::AtomicBool,
 }
 
 impl Writer {
+    #[cfg(test)]
     pub(crate) fn replacements(&self) -> u64 {
         self.replacements.load(Ordering::Relaxed)
     }
@@ -197,7 +199,7 @@ impl Writer {
 ///
 /// The temporary file is opened with `create_new`, so an existing file or link at that
 /// name is never followed or reused.
-fn replace_private(path: &Path, bytes: &[u8], writer: &Writer) -> std::io::Result<()> {
+fn replace_private(path: &Path, bytes: &[u8], _writer: &Writer) -> std::io::Result<()> {
     #[cfg(unix)]
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -243,10 +245,12 @@ fn replace_private(path: &Path, bytes: &[u8], writer: &Writer) -> std::io::Resul
         file.sync_all()?;
         drop(file);
         std::fs::rename(&temporary, path)?;
-        writer.replacements.fetch_add(1, Ordering::Relaxed);
         #[cfg(test)]
-        if writer.fail_directory_sync.swap(false, Ordering::Relaxed) {
-            return Err(std::io::Error::other("injected directory sync failure"));
+        {
+            _writer.replacements.fetch_add(1, Ordering::Relaxed);
+            if _writer.fail_directory_sync.swap(false, Ordering::Relaxed) {
+                return Err(std::io::Error::other("injected directory sync failure"));
+            }
         }
         crate::restore_install::sync_dir(&dir)
     })();

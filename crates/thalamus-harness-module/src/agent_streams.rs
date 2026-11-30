@@ -4,8 +4,8 @@
 //! Engram container of its own: OpenCode 2 as records (`record_put`, `record_remove`,
 //! `blob`, `session_info`, `record_snapshot`), Pi and Claude Code as their session file's
 //! bytes (`file_append`, `file_snapshot`). Replaying a stream's frames in order rebuilds
-//! the harness data exactly. The design is `agent-streams.md`; the stream format is
-//! [`frame`], Engram's door [`door`], and the durable cursor [`cursor`].
+//! the harness data exactly. See [`frame`] for the stream format, [`door`] for
+//! the Engram interface, and [`cursor`] for the durable read position.
 //!
 //! One background task produces every stream ([`producer`]). It never runs on a step or
 //! turn path, never holds a session's lock across an Engram call, and reads harness data

@@ -378,10 +378,6 @@ fn new_epoch() -> Result<String, Error> {
 }
 
 impl Opening {
-    pub fn case(&self) -> Case {
-        self.classified.case
-    }
-
     /// Repair the store if it needs it, record this open, then reserve fresh blocks.
     ///
     /// When there is a deficit, one fenced transaction raises every family's clock by
@@ -639,7 +635,8 @@ impl HighWater {
 
     /// Actual atomic replacements by this handle, including open, top-up and close.
     /// Counted immediately after rename, even if the subsequent directory sync fails.
-    pub fn sidecar_replacements(&self) -> u64 {
+    #[cfg(test)]
+    pub(crate) fn sidecar_replacements(&self) -> u64 {
         self.writer.replacements()
     }
 

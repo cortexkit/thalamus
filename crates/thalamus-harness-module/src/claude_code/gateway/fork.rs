@@ -1,5 +1,4 @@
-//! A fork's model request, which the gateway sends itself (the design note
-//! `claude-code-forks.md`).
+//! The gateway builds and sends a fork's model request without a Claude Code process.
 //!
 //! A fork answers a side question from its head's newest request as of the fork's
 //! preparation, kept here exactly as it went out (`kept.rs`), without ever writing to the

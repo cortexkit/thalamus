@@ -536,7 +536,9 @@ fn another_stores_or_another_modules_sidecar_is_not_trusted() {
     config.module_id = "another-module";
     let store = open_store(dir.path());
     let opening = check(&store, &config).unwrap();
-    assert_eq!(opening.case(), Case::SidecarLost);
+    let handle = opening.finish(store.clone(), repair).unwrap();
+    assert_eq!(handle.report().case, Case::SidecarLost);
+    assert_eq!(handle.report().sidecar_problem, Some("other_module"));
 }
 
 #[test]

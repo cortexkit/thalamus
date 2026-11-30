@@ -12,12 +12,18 @@ use std::process::Child;
 #[cfg(any(unix, windows))]
 use std::process::Command;
 use std::process::Stdio;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(all(test, target_os = "linux"))]
+use std::time::Instant;
 
+#[cfg(all(test, target_os = "linux"))]
 use base64::Engine;
 use bytes::Bytes;
+#[cfg(all(test, target_os = "linux"))]
 use http_body_util::{BodyExt, Empty, Limited};
+#[cfg(all(test, target_os = "linux"))]
 use hyper::Request;
+#[cfg(all(test, target_os = "linux"))]
 use hyper_util::rt::TokioIo;
 #[cfg(any(test, target_os = "linux", target_os = "macos", windows))]
 use rand::RngCore;
@@ -25,7 +31,7 @@ use serde::{Deserialize, Serialize};
 
 mod session_dir;
 pub use session_dir::session_directory;
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(all(test, target_os = "linux"))]
 mod logging;
 pub use identity::ProcessIdentity;
 use thalamus_harness::process_identity as identity;
@@ -51,7 +57,8 @@ pub fn accepted(version: &str) -> bool {
 }
 
 pub const STARTUP_BUDGET: Duration = Duration::from_secs(30);
-pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
+#[cfg(all(test, target_os = "linux"))]
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 const MODULE: &str = "thalamus-harness-opencode";
 const RECORD_PREFIX: &str = "opencode-host-";
 const RECORD_SCHEMA: u32 = 2;
@@ -269,6 +276,7 @@ fn read_identity(pid: u32) -> Result<Option<ProcessIdentity>, HostError> {
 fn signal_checked(recorded: &ProcessIdentity, signal: i32) -> Result<bool, HostError> {
     Ok(identity::signal_process(recorded, signal)?)
 }
+#[cfg(all(test, target_os = "linux"))]
 fn signal_host(owned: &identity::OwnedProcess, signal: i32) -> Result<bool, HostError> {
     Ok(identity::signal_owned_process(owned, signal)?)
 }
@@ -291,12 +299,14 @@ pub struct HostRecord {
     pub state_dir: PathBuf,
 }
 
-pub struct HostHandle {
+#[cfg(all(test, target_os = "linux"))]
+struct HostHandle {
     endpoint: ServerEndpoint,
     version: String,
     process: Option<OwnedProcess>,
 }
 
+#[cfg(all(test, target_os = "linux"))]
 struct OwnedProcess {
     child: identity::OwnedChild,
     /// Port 0 until the server has announced the port it bound, then written to
@@ -307,6 +317,7 @@ struct OwnedProcess {
     log: logging::StartupLog,
 }
 
+#[cfg(all(test, target_os = "linux"))]
 impl HostHandle {
     pub fn endpoint(&self) -> &ServerEndpoint {
         &self.endpoint
@@ -346,6 +357,7 @@ impl HostHandle {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
 impl Drop for HostHandle {
     fn drop(&mut self) {
         if let Some(process) = self.process.take() {
@@ -360,6 +372,7 @@ impl Drop for HostHandle {
     }
 }
 
+#[cfg(all(test, target_os = "linux"))]
 impl OwnedProcess {
     /// TERM, wait, KILL, and only then reap: the server may be signalled only while it is
     /// still our unreaped child, so no signal can follow the reap.
@@ -402,7 +415,8 @@ impl OwnedProcess {
 /// Starts only a new owned server, never an attachment or the operator's port 9999.
 /// Sweeps the inventory first; the version probe, spawn, readiness and the version gate share
 /// one deadline.
-pub async fn start(config: HostConfig) -> Result<HostHandle, HostError> {
+#[cfg(all(test, target_os = "linux"))]
+async fn start_direct(config: HostConfig) -> Result<HostHandle, HostError> {
     let deadline = tokio::time::Instant::now() + STARTUP_BUDGET;
     let probed = probe_version(&config, deadline).await?;
     let spawned = tokio::task::spawn_blocking(move || prepare_spawn(config, probed));
@@ -415,18 +429,9 @@ pub async fn start(config: HostConfig) -> Result<HostHandle, HostError> {
     admit(handle, deadline).await
 }
 
-/// Starts the private host with a plugin that refuses unadmitted model/tool steps, passing
-/// its module URL explicitly and its bearer token through an inherited pipe. The bridge must
-/// also be loaded and `active` before the host is returned, because OpenCode 2 keeps running
-/// turns without a plugin that failed to load.
-pub async fn start_managed(
-    config: HostConfig,
-    bridge: BridgeLaunch,
-) -> Result<HostHandle, HostError> {
-    start_managed_within(config, bridge, STARTUP_BUDGET).await
-}
-
-/// `start_managed` under an explicit budget; tests shorten it to observe deadline refusals.
+/// Starts the test rig with the bridge installed. An explicit budget lets tests
+/// shorten the wait for an inactive bridge.
+#[cfg(all(test, target_os = "linux"))]
 async fn start_managed_within(
     config: HostConfig,
     bridge: BridgeLaunch,
@@ -576,6 +581,7 @@ fn validate_bridge(bridge: &BridgeLaunch) -> Result<(), HostError> {
     Ok(())
 }
 
+#[cfg(all(test, target_os = "linux"))]
 async fn admit(
     mut handle: HostHandle,
     deadline: tokio::time::Instant,
@@ -607,6 +613,7 @@ async fn admit(
     Ok(handle)
 }
 
+#[cfg(all(test, target_os = "linux"))]
 async fn wait_ready(handle: &mut HostHandle) -> Result<(), HostError> {
     loop {
         let process = handle.process.as_mut().ok_or(HostError::ChildExited)?;
@@ -672,14 +679,8 @@ struct ServerInfo {
 /// The plugin id the bridge entry declares in its `{id, setup}` default export.
 pub const V2_BRIDGE_PLUGIN_ID: &str = "thalamus";
 
+#[cfg(all(test, target_os = "linux"))]
 impl ServerEndpoint {
-    /// Authenticated health is authoritative; listening log lines never admit a server.
-    /// `/global/health` is the unauthenticated web app on OpenCode 2, so the version comes
-    /// from authenticated `/api/info`.
-    pub async fn health_version(&self) -> Result<String, HostError> {
-        Ok(self.server_info().await?.version)
-    }
-
     async fn server_info(&self) -> Result<ServerInfo, HostError> {
         tokio::time::timeout(Duration::from_secs(5), self.read_health())
             .await
@@ -1055,7 +1056,9 @@ fn host_plugin_entries(config: &HostConfig) -> Result<Vec<serde_json::Value>, Ho
         .collect()
 }
 
+#[cfg(all(test, target_os = "linux"))]
 struct ConnectionTask(tokio::task::JoinHandle<()>);
+#[cfg(all(test, target_os = "linux"))]
 impl Drop for ConnectionTask {
     fn drop(&mut self) {
         self.0.abort();
@@ -1073,6 +1076,7 @@ fn random_token() -> String {
 type InitialIdentityReader =
     Box<dyn FnOnce(u32) -> Result<Option<ProcessIdentity>, HostError> + Send>;
 
+#[cfg(all(test, target_os = "linux"))]
 fn prepare_spawn(config: HostConfig, probed: Probed) -> Result<HostHandle, HostError> {
     prepare_spawn_inner(
         config,
@@ -1721,7 +1725,7 @@ fn server_settings(
 
 /// The longest bridge token the pipe accepts. POSIX guarantees a pipe buffers at least
 /// PIPE_BUF (512) bytes, so a token this short is written in full before the child exists.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(all(test, target_os = "linux"))]
 const MAX_BRIDGE_TOKEN: usize = 512;
 
 /// Hands the bridge token to OpenCode through an inherited pipe instead of its environment.
@@ -1730,7 +1734,7 @@ const MAX_BRIDGE_TOKEN: usize = 512;
 /// once at load and closes the descriptor; the write end is already closed, so a later reader
 /// finds the pipe drained. Returns a close-on-exec read end numbered 3 or above, which only
 /// the OpenCode child is allowed to inherit.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(all(test, target_os = "linux"))]
 fn token_pipe(token: &str) -> Result<std::os::fd::OwnedFd, HostError> {
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     if token.is_empty() || token.len() > MAX_BRIDGE_TOKEN {
@@ -1757,6 +1761,7 @@ fn token_pipe(token: &str) -> Result<std::os::fd::OwnedFd, HostError> {
     Ok(unsafe { OwnedFd::from_raw_fd(fd) })
 }
 
+#[cfg(all(test, target_os = "linux"))]
 fn prepare_spawn_inner(
     config: HostConfig,
     probed: Probed,
@@ -1773,6 +1778,7 @@ fn prepare_spawn_inner(
     )
 }
 
+#[cfg(all(test, target_os = "linux"))]
 fn prepare_spawn_mode(
     config: HostConfig,
     probed: Probed,
@@ -1923,7 +1929,7 @@ fn prepare_spawn_mode(
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(all(test, target_os = "linux"))]
 fn reap_uninventoried_child(child: &mut identity::OwnedChild) -> Result<(), HostError> {
     // The unreaped child reserves its PID, even if the initial kernel identity read failed.
     // Kill it before the reap gives the PID up.
@@ -1986,6 +1992,7 @@ fn private_file(path: &Path) -> io::Result<fs::File> {
     options.open(path)
 }
 
+#[cfg(all(test, target_os = "linux"))]
 fn persist_record(path: &Path, record: &HostRecord) -> Result<(), HostError> {
     let temporary = path.with_extension("pending");
     let mut file = private_file(&temporary)?;
@@ -2012,6 +2019,7 @@ fn remove_record(path: &Path) -> Result<(), HostError> {
 /// Stops the server without reaping it: TERM, a grace period, then STOP and KILL, each to the
 /// server's own PID, never to its group, which is the module's. Returns the detached tool
 /// groups found under the server, which this host did not create and therefore only reports.
+#[cfg(all(test, target_os = "linux"))]
 fn terminate(
     owned: &identity::OwnedProcess,
     record: &HostRecord,

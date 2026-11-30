@@ -97,13 +97,6 @@ pub enum Capability<T> {
         sequence: u64,
     },
 }
-impl<T> Capability<T> {
-    pub fn value(&self) -> &T {
-        match self {
-            Self::Host { value } | Self::SessionFact { value, .. } => value,
-        }
-    }
-}
 /// Workers identify their own scope and its parent head (the supervising agent's scope),
 /// not an agent id. Ephemeral runs identify both the agent whose policy applies and the
 /// run whose temporary authority is being used.
@@ -122,11 +115,6 @@ pub struct ScopeFacts {
     pub authority_owner: String,
     pub owner_authorized: bool,
     pub kind: ScopeKind,
-}
-impl ScopeFacts {
-    pub fn is_first_party(&self) -> bool {
-        self.authority_owner == "reserved:prefrontal-core" && self.owner_authorized
-    }
 }
 // Separate enums prevent an operation from returning a refusal that has no meaning for it.
 macro_rules! errors {
@@ -223,18 +211,6 @@ pub enum ExitReason {
     Unknown,
 }
 
-impl ExitReason {
-    /// Classify an observed child status without interpreting a diagnostic message.
-    pub fn from_exit_status(code: Option<i32>, signal: Option<i32>) -> Self {
-        if signal.is_some() {
-            Self::Killed
-        } else if code.is_some() {
-            Self::Exited
-        } else {
-            Self::Unknown
-        }
-    }
-}
 /// The ingest sequence is monotonic within one session, across all source kinds.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdapterEvent {
@@ -265,22 +241,9 @@ mod tests {
             crate::session_events::Harness::for_identity(HarnessIdentity::Omp),
             None
         );
-        assert_eq!(crate::agent_data::ref_kind(HarnessIdentity::Omp), None);
     }
     #[test]
-    fn host_exit_reason_is_closed_and_uses_only_observed_status() {
-        assert_eq!(
-            ExitReason::from_exit_status(Some(1), None),
-            ExitReason::Exited
-        );
-        assert_eq!(
-            ExitReason::from_exit_status(None, Some(9)),
-            ExitReason::Killed
-        );
-        assert_eq!(
-            ExitReason::from_exit_status(None, None),
-            ExitReason::Unknown
-        );
+    fn host_exit_reason_is_closed_and_round_trips() {
         for reason in [
             ExitReason::Stopped,
             ExitReason::Killed,
@@ -305,7 +268,6 @@ mod tests {
             fact: "launch disabled user settings".into(),
             sequence: 4,
         };
-        assert_eq!(*capability.value(), SteerMode::Emulated);
         let bytes = serde_json::to_vec(&capability).unwrap();
         assert_eq!(
             serde_json::from_slice::<Capability<SteerMode>>(&bytes).unwrap(),
@@ -319,18 +281,12 @@ mod tests {
                 parent: ScopeId("head".into()),
             },
         };
-        assert!(scope.is_first_party());
-        assert!(!serde_json::to_string(&scope).unwrap().contains("agent_id"));
-        assert!(!ScopeFacts {
-            owner_authorized: false,
-            ..scope.clone()
-        }
-        .is_first_party());
-        assert!(!ScopeFacts {
-            authority_owner: "mcp:client".into(),
-            ..scope
-        }
-        .is_first_party());
+        let serialized = serde_json::to_string(&scope).unwrap();
+        assert!(!serialized.contains("agent_id"));
+        assert_eq!(
+            serde_json::from_str::<ScopeFacts>(&serialized).unwrap(),
+            scope
+        );
     }
     #[test]
     fn canonical_turn_events_keep_identity_quality_source_and_sequence() {

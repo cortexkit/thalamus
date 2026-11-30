@@ -1,11 +1,10 @@
 //! OpenCode billing declarations and the read-watermark fence on erasure.
 //!
-//! The roots file follows Astrocyte's contract for Thalamus's OpenCode sessions
-//! (`docs/thalamus-opencode-sessions-contract.md` in astrocyte, version 1): one entry per
-//! private server's data folder, and one `kind: "shared"` entry per shared
-//! OpenCode 2 store, listing that store's sessions. A finished session is
-//! marked `done`, and its folder or its rows in the shared store are erased only once
-//! Astrocyte's read watermark is past its `done_at_ms` plus the grace period.
+//! The version 1 roots file lists one entry per private server's data folder and one
+//! `kind: "shared"` entry per shared OpenCode 2 store, listing that store's sessions.
+//! A finished session is marked `done`. Its folder or its rows in the shared store
+//! are erased only once Astrocyte's read watermark is past its `done_at_ms` plus
+//! the grace period.
 use super::store::harness_content::ContentLocator;
 use super::*;
 use crate::{compaction::client::Transport, opencode2::ServerRole};

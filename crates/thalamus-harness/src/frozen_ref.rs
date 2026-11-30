@@ -1,14 +1,9 @@
 //! The frozen folder-based session reference, shared by agent data and head-backup
 //! streams: the algorithm llm-runner exposes as `session_ref_v1` since 0.7.0.
 //!
-//! Agent data names a native session by this value (`SessionRecord::reference`,
-//! sent to Entorhinal in Prepare and Export replies and to Engram as a
-//! `sessionRef`), and head backup names each head's Engram stream by it. The two
-//! must match byte for byte: head backup finds the agent-data record of a head,
-//! and the cut-request refs Entorhinal sends, by comparing them with the stream
-//! name. Its bytes must never change, because Entorhinal, Engram and every live
-//! Engram stream key on them; a different value would start each head's backup
-//! over from nothing and orphan its agent-data state.
+//! Head backups use this value as the Engram stream name and as the key for
+//! checking stored move markers. Changing its bytes would orphan existing
+//! backups and move markers.
 //!
 //! It is not a runner session reference. Runner sessions, compaction notices and
 //! session events use `cortexkit_role_llm_runner::session_ref`, which since

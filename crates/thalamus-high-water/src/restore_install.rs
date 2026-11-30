@@ -3,7 +3,7 @@
 //! Engram restores a module's store as a plain SQLite file (`store.db` with no `-wal`
 //! or `-shm`) into a directory the operator picks. Nothing places it automatically:
 //! the operator stops the module and runs `<binary> restore-install <restored-db>
-//! [--into <dir>]`. Both thalamus binaries call [`command`] with a [`Module`] that
+//! [--into <dir>]`. Both thalamus binaries call [`command_with_marker`] with a [`Module`] that
 //! describes their store, so the placement rules live in one place.
 //!
 //! The restore detection this crate does on open only works if placement leaves two
@@ -416,12 +416,8 @@ pub fn parse(
 
 /// Run the subcommand with the arguments after its name and return the exit code:
 /// 0 placed (or help), 1 refused or failed, 2 usage.
-pub fn command(module: &Module<'_>, args: impl IntoIterator<Item = OsString>) -> i32 {
-    command_with_marker(module, args, |_| Ok(None))
-}
-
-/// Like [`command`], but lets the module verify the staged copy or prepare an explicit
-/// backup-restore marker. The callback runs under the lease before live files move.
+/// The callback lets the module verify the staged copy or prepare a backup-restore
+/// marker. It runs under the lease before live files move.
 pub fn command_with_marker(
     module: &Module<'_>,
     args: impl IntoIterator<Item = OsString>,
@@ -488,10 +484,6 @@ struct Restored {
 
 /// Place `request.scratch` over the live store in `request.into`. See the module
 /// documentation for the order of steps.
-pub fn install(module: &Module<'_>, request: &Request, fault: Fault) -> Result<Placed, Refusal> {
-    install_with_marker(module, request, fault, |_| Ok(None))
-}
-
 pub fn install_with_marker(
     module: &Module<'_>,
     request: &Request,

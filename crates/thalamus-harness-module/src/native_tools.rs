@@ -31,10 +31,6 @@ pub const RUNNER_TOOL_MODULE: &str = "thalamus-harness";
 #[cfg(test)]
 pub(crate) mod open_test_support;
 
-/// A catalog with no tools, in the shape the plugin reads.
-pub fn empty_catalog() -> Value {
-    json!({"tools":[],"fallback_ms":UNDECLARED_REPLY_MS,"relay_margin_ms":RELAY_MARGIN_MS,"held_calls":true})
-}
 pub const DISCOVERY_MS: u64 = 30_000;
 pub(crate) const OUTCOME_UNKNOWN_MESSAGE: &str =
     "this call may have run; check its effects before repeating it";
@@ -410,11 +406,6 @@ pub struct SubcProvider {
     upgrade: Arc<crate::runner::daemon_upgrade::Upgrade>,
 }
 impl SubcProvider {
-    /// A provider reaching tool modules through the daemon at `connection_file`.
-    pub fn shared(connection_file: PathBuf) -> Arc<dyn Provider> {
-        Self::with_upgrade(connection_file, Default::default())
-    }
-
     pub(crate) fn with_upgrade(
         connection_file: PathBuf,
         upgrade: Arc<crate::runner::daemon_upgrade::Upgrade>,
@@ -667,6 +658,7 @@ fn drain_pushes(mut pushes: mpsc::Receiver<Value>, module_id: String, ended: wat
 
 pub struct Lane {
     entries: Vec<Arc<OwnerLane>>,
+    #[cfg(test)]
     registrations: Vec<Registration>,
     routes: tool_routes::OfferedRoutes,
     routed: std::sync::Mutex<HashMap<(String, String), Arc<OwnerLane>>>,
@@ -2712,6 +2704,7 @@ impl Lane {
     ) -> Result<Arc<Self>, FreezeError> {
         let (away, session) = recovery;
         let mut entries = Vec::new();
+        #[cfg(test)]
         let mut registrations = Vec::new();
         let mut names = HashSet::new();
         let mut catalog_cache = HashMap::new();
@@ -2760,14 +2753,16 @@ impl Lane {
                 offered,
                 &plan.routes,
             )?;
+            #[cfg(test)]
             let selected: Vec<_> = entry.tools.iter().map(|t| t.name.clone()).collect();
-            for name in &selected {
+            for name in entry.tools.iter().map(|tool| &tool.name) {
                 if !names.insert(name.clone()) {
                     return Err(
                         OpenSessionError::NativeToolNameCollision { name: name.clone() }.into(),
                     );
                 }
             }
+            #[cfg(test)]
             let dropped = match &selection.allow {
                 Allow::Names(allow) => allow
                     .iter()
@@ -2776,6 +2771,7 @@ impl Lane {
                     .collect(),
                 Allow::All(_) => vec![],
             };
+            #[cfg(test)]
             registrations.push(Registration {
                 module_id,
                 preset: selection.preset.clone(),
@@ -2786,50 +2782,11 @@ impl Lane {
         }
         Ok(Arc::new(Self {
             entries,
+            #[cfg(test)]
             registrations,
             routes: plan.routes,
             routed: Default::default(),
         }))
-    }
-    pub fn registrations(&self) -> &[Registration] {
-        &self.registrations
-    }
-    pub fn held_calls(&self) -> Vec<cortexkit_role_llm_runner::run::HeldCall> {
-        self.entries
-            .iter()
-            .chain(self.routed.lock().unwrap().values())
-            .flat_map(|entry| {
-                entry
-                    .held
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .values()
-                    .cloned()
-                    .collect::<Vec<_>>()
-            })
-            .collect()
-    }
-    pub fn is_empty(&self) -> bool {
-        self.entries.iter().all(|e| e.tools.is_empty())
-    }
-    pub fn catalog(&self) -> Value {
-        let mut catalog = empty_catalog();
-        catalog["tools"] = json!(self.catalog_tools());
-        catalog
-    }
-    fn catalog_tools(&self) -> Vec<Value> {
-        let tools: Vec<_> = self
-            .entries
-            .iter()
-            .flat_map(|entry| {
-                entry.tools.iter().map(|tool| {
-                    let mut tool = serde_json::to_value(tool).expect("catalog tool is JSON");
-                    tool["module_id"] = json!(entry.module_id);
-                    tool
-                })
-            })
-            .collect();
-        tools
     }
     /// What a call of `name` with `args` is sent under, from the frozen catalog: the
     /// module serving it, its schema pin, its reply budget and the session's scope.
@@ -2844,31 +2801,6 @@ impl Lane {
                 scope: entry.scope.clone(),
             })
         })
-    }
-    pub async fn execute(
-        &self,
-        runner: impl Into<NoticeTarget>,
-        session: SessionHandle,
-        name: &str,
-        call_id: &str,
-        args: Value,
-    ) -> Outcome {
-        self.execute_identified(
-            runner,
-            session,
-            name,
-            CallIdentity {
-                tool_call_id: call_id,
-                call_key: call_id,
-                record: None,
-                log: None,
-                cancelled: None,
-                upgrade: None,
-                late_ready: None,
-            },
-            args,
-        )
-        .await
     }
     pub(crate) async fn execute_identified(
         &self,

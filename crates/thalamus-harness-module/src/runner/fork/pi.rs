@@ -1,4 +1,4 @@
-//! Forks on Pi heads (the design note `pi-forks.md`).
+//! Pi head forks send model requests without changing the head session.
 //!
 //! The extension inside the head's Pi keeps the head's last few model requests as they
 //! went out, and makes a fork's model request itself, outside Pi's agent loop: the head's

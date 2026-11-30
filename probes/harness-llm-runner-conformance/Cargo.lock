@@ -407,16 +407,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "cortexkit-role-agent-data"
-version = "0.1.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f17fa4a4f8512840e3f08eb24bbc38784b859ddb343984f1d4dba3d9c6730d4c"
-dependencies = [
- "serde",
- "serde_json",
-]
-
-[[package]]
 name = "cortexkit-role-compaction"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2406,7 +2396,6 @@ dependencies = [
 name = "thalamus-harness"
 version = "0.1.0"
 dependencies = [
- "cortexkit-role-agent-data",
  "cortexkit-role-llm-runner",
  "cortexkit-store",
  "libc",

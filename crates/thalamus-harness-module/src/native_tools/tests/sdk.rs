@@ -94,7 +94,10 @@ where
         write_frame(&mut peer, &response).await.unwrap();
         (peer, body)
     };
-    let (opened, (peer, body)) = tokio::join!(open(SubcProvider::shared(path)), daemon);
+    let (opened, (peer, body)) = tokio::join!(
+        open(SubcProvider::with_upgrade(path, Default::default())),
+        daemon
+    );
     (opened, peer, body, dir)
 }
 
@@ -183,7 +186,7 @@ async fn catalog_is_read_once_per_watch_push_not_per_query() {
             write_frame(&mut peer, &reply).await.unwrap();
         }
     });
-    let provider = SubcProvider::shared(path);
+    let provider = SubcProvider::with_upgrade(path, Default::default());
     for _ in 0..20 {
         assert_eq!(
             provider.modules_providing("test/v1").await.unwrap(),

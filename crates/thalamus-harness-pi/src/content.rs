@@ -164,6 +164,7 @@ pub struct Journal {
     cache_start: u64,
     cache: Vec<u8>,
     /// Bytes read from the file, for the cost test.
+    #[cfg(test)]
     bytes_read: u64,
     /// Lines already parsed for a windowed read ([`Self::path_after`]), by offset. A line
     /// never changes while the file keeps its identity, so the next read parses only
@@ -186,15 +187,12 @@ impl Journal {
             index: Index::default(),
             cache_start: 0,
             cache: Vec::new(),
+            #[cfg(test)]
             bytes_read: 0,
             parsed: HashMap::new(),
             served: HashMap::new(),
             served_heap: 0,
         }
-    }
-
-    pub fn bytes_read(&self) -> u64 {
-        self.bytes_read
     }
 
     /// The named entries on the active path, each with the active path's last edit of
@@ -746,7 +744,10 @@ impl Journal {
         file.seek(SeekFrom::Start(from))?;
         file.read_exact(&mut block)
             .map_err(|_| Error::Invalid("journal changed while it was being read".into()))?;
-        self.bytes_read += block.len() as u64;
+        #[cfg(test)]
+        {
+            self.bytes_read += block.len() as u64;
+        }
         block.extend_from_slice(&self.cache[..kept]);
         self.cache = block;
         self.cache_start = from;
@@ -787,7 +788,10 @@ impl Journal {
         }
         self.cache.truncate(filled);
         self.cache_start = from;
-        self.bytes_read += filled as u64;
+        #[cfg(test)]
+        {
+            self.bytes_read += filled as u64;
+        }
         Ok(())
     }
 }

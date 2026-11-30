@@ -5,9 +5,9 @@
 use serde::Deserialize;
 use std::collections::BTreeSet;
 use thalamus_harness::session_events::{
-    from_adapter_event, stream, subject, Detail, Ending, ErrorClass, EventKind, ExitReason,
-    Observation, Outcome, Scope, ScopeOwner, ScopeRef, SessionBinding, SessionEvent, SessionRef,
-    Source, TurnEnded, TurnToken, MODULE_ID,
+    from_adapter_event, Detail, Ending, ErrorClass, EventKind, ExitReason, Observation, Outcome,
+    Scope, ScopeOwner, ScopeRef, SessionBinding, SessionEvent, SessionRef, Source, TurnEnded,
+    TurnToken, MODULE_ID,
 };
 use thalamus_harness::{
     AdapterEvent, AdapterEventKind, DeliveryId, FactSource, HarnessIdentity, MessageId,
@@ -37,13 +37,15 @@ struct Planted {
 #[serde(deny_unknown_fields)]
 struct Vector {
     name: String,
-    acct: String,
+    #[serde(rename = "acct")]
+    _acct: String,
     kind: Option<EventKind>,
     bind: Bind,
     session_ref: String,
     adapter_event: AdapterEvent,
     observation: ObservationInput,
-    subject: Option<String>,
+    #[serde(rename = "subject")]
+    _subject: Option<String>,
     payload: Option<String>,
 }
 #[derive(Deserialize)]
@@ -191,7 +193,7 @@ fn mapper_copies_each_host_exit_reason() {
 }
 
 #[test]
-fn vectors_map_to_exact_bytes_and_subjects() {
+fn vectors_map_to_exact_payload_bytes_and_kinds() {
     for v in load().vectors {
         let binding = binding(&v.bind);
         assert_eq!(
@@ -211,12 +213,6 @@ fn vectors_map_to_exact_bytes_and_subjects() {
                     v.name
                 );
                 assert_eq!(Some(event.kind()), v.kind, "{}: kind", v.name);
-                assert_eq!(
-                    event.subject(&v.acct).ok(),
-                    v.subject,
-                    "{}: subject",
-                    v.name
-                );
             }
             _ => panic!(
                 "{}: published {:?}, vector expects {:?}",
@@ -622,25 +618,9 @@ fn session_ref_is_the_llm_runner_reference_over_the_exact_inputs() {
 }
 
 #[test]
-fn subjects_follow_the_flows_convention_and_refuse_non_token_accounts() {
-    let expected = [
-        (
-            EventKind::TurnStarted,
-            "ck.acme.event.thalamus-harness.turn_started.v1",
-        ),
-        (
-            EventKind::TurnEnded,
-            "ck.acme.event.thalamus-harness.turn_ended.v1",
-        ),
-        (EventKind::Idle, "ck.acme.event.thalamus-harness.idle.v1"),
-        (
-            EventKind::HostExited,
-            "ck.acme.event.thalamus-harness.host_exited.v1",
-        ),
-    ];
-    assert_eq!(EventKind::ALL.len(), expected.len());
-    for (kind, subject_text) in expected {
-        assert_eq!(subject("acme", kind).unwrap(), subject_text);
+fn event_kind_tokens_are_closed() {
+    assert_eq!(EventKind::ALL.len(), 4);
+    for kind in EventKind::ALL {
         assert_eq!(
             serde_json::to_string(&kind).unwrap(),
             format!("\"{}\"", kind.as_str())
@@ -649,25 +629,6 @@ fn subjects_follow_the_flows_convention_and_refuse_non_token_accounts() {
     // A turn's error is part of its turn_ended and an error outside any turn is part of
     // host_exited, so there is no separate error event.
     assert!(serde_json::from_str::<EventKind>("\"session_error\"").is_err());
-    let longest = "a".repeat(63);
-    assert!(subject(&longest, EventKind::Idle).is_ok());
-    assert_eq!(stream("acme_2").unwrap(), "CK_ACME_2_EVENT");
-    let too_long = "a".repeat(64);
-    for bad in [
-        "",
-        "a.b",
-        "*",
-        ">",
-        "ac me",
-        "acme\n",
-        "Acme",
-        "ac-me",
-        "_acme",
-        too_long.as_str(),
-    ] {
-        assert!(subject(bad, EventKind::Idle).is_err(), "{bad:?} accepted");
-        assert!(stream(bad).is_err(), "{bad:?} accepted");
-    }
 }
 
 #[test]

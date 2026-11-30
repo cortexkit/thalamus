@@ -118,6 +118,7 @@ async fn fake_bus_publishes_v1_vectors_byte_for_byte() {
     let bus = FakeBus::default();
     let mut published = 0;
     for vector in vectors["vectors"].as_array().unwrap() {
+        assert_eq!(vector["acct"], "acme", "FakeBus publishes for acme");
         let binding = SessionBinding::new(
             crate::MODULE_ID,
             serde_json::from_value(vector["bind"]["harness"].clone()).unwrap(),
@@ -161,6 +162,23 @@ async fn fake_bus_publishes_v1_vectors_byte_for_byte() {
         );
     }
     assert!(published >= 10);
+}
+
+#[test]
+fn lifecycle_subjects_follow_the_bus_account_naming_rules() {
+    let idle = notice();
+    assert!(idle.subject(&"a".repeat(63)).is_ok());
+    assert_eq!(
+        AccountNames::derive("acme_2").unwrap().streams().event,
+        "CK_ACME_2_EVENT"
+    );
+    let too_long = "a".repeat(64);
+    for bad in [
+        "", "a.b", "*", ">", "ac me", "acme\n", "Acme", "ac-me", "_acme", &too_long,
+    ] {
+        assert!(idle.subject(bad).is_err(), "{bad:?} accepted");
+        assert!(AccountNames::derive(bad).is_err(), "{bad:?} has a stream");
+    }
 }
 
 /// A body saved before the module stopped and never confirmed by the bus is published

@@ -172,17 +172,17 @@ fn reads_near_the_leaf_never_read_older_history() {
     let found = journal.entries(&["m19999", "m19990"]).unwrap();
     assert_eq!(found.len(), 2);
     assert!(
-        journal.bytes_read() < 4 * BLOCK_BYTES as u64,
+        journal.bytes_read < 4 * BLOCK_BYTES as u64,
         "read {} of {size} bytes for two entries near the leaf",
-        journal.bytes_read()
+        journal.bytes_read
     );
     // A walk back to the oldest entry reads each byte about once, not once per step.
-    let before = journal.bytes_read();
+    let before = journal.bytes_read;
     assert!(journal.entries(&["m0"]).unwrap().contains_key("m0"));
     assert!(
-        journal.bytes_read() - before < 3 * size,
+        journal.bytes_read - before < 3 * size,
         "walking back read {} bytes of a {size}-byte journal",
-        journal.bytes_read() - before
+        journal.bytes_read - before
     );
 }
 
@@ -229,7 +229,7 @@ fn the_path_reads_in_order_and_a_window_reads_only_its_lines() {
     let window = ids(&journal.path_after(Some("m290")).unwrap().unwrap());
     assert_eq!(window.first().map(String::as_str), Some("m291"));
     assert_eq!(&window[window.len() - 2..], ["c", "d"]);
-    let read = journal.bytes_read();
+    let read = journal.bytes_read;
     assert!(
         read < total / 2,
         "the first window read read {read} of {total} bytes"
@@ -238,7 +238,7 @@ fn the_path_reads_in_order_and_a_window_reads_only_its_lines() {
     let again = ids(&journal.path_after(Some("m290")).unwrap().unwrap());
     assert_eq!(again.last().map(String::as_str), Some("e"));
     assert_eq!(again.len(), window.len() + 1);
-    let more = journal.bytes_read() - read;
+    let more = journal.bytes_read - read;
     assert!(
         more < total / 2,
         "a read after one append read {more} of the journal's {total} bytes"
@@ -288,16 +288,16 @@ fn a_backward_walk_reads_each_byte_once() {
     let mut journal = Journal::new(&path, SESSION);
     assert!(journal.entries(&["m0"]).unwrap().contains_key("m0"));
     assert!(
-        journal.bytes_read() < size + slack,
+        journal.bytes_read < size + slack,
         "walking back to the oldest entry read {} bytes of a {size}-byte journal",
-        journal.bytes_read()
+        journal.bytes_read
     );
     let mut journal = Journal::new(&path, SESSION);
     assert_eq!(journal.path().unwrap().len(), 20_000);
     assert!(
-        journal.bytes_read() < 2 * size + slack,
+        journal.bytes_read < 2 * size + slack,
         "the whole path read {} bytes of a {size}-byte journal",
-        journal.bytes_read()
+        journal.bytes_read
     );
 }
 
@@ -337,14 +337,14 @@ fn an_entry_off_the_path_is_answered_without_walking_to_the_root() {
     let mut journal = Journal::new(&path, SESSION);
     assert!(journal.entries(&["x"]).unwrap().is_empty());
     assert!(
-        journal.bytes_read() < near,
+        journal.bytes_read < near,
         "a point read of an entry 200 back and off the path read {} of {size} bytes",
-        journal.bytes_read()
+        journal.bytes_read
     );
-    let before = journal.bytes_read();
+    let before = journal.bytes_read;
     assert!(journal.path_after(Some("x")).unwrap().is_none());
     assert!(
-        journal.bytes_read() - before < near,
+        journal.bytes_read - before < near,
         "a window after it walked on"
     );
 
@@ -354,27 +354,27 @@ fn an_entry_off_the_path_is_answered_without_walking_to_the_root() {
         journal.path_after(Some("m19000")).unwrap().unwrap().len(),
         999
     );
-    let before = journal.bytes_read();
+    let before = journal.bytes_read;
     assert!(journal
         .entries(&["y", "m19500"])
         .unwrap()
         .keys()
         .eq(["m19500"]));
     assert!(
-        journal.bytes_read() - before < near,
+        journal.bytes_read - before < near,
         "a point read of an entry the window's walk passed read {} more bytes",
-        journal.bytes_read() - before
+        journal.bytes_read - before
     );
 
     // The path moves to a branch from before the window's start: the window's start is
     // off the path, which its own line shows.
     append(&path, &[message("z", Some("m18000"), "branch")]);
-    let before = journal.bytes_read();
+    let before = journal.bytes_read;
     assert!(journal.path_after(Some("m19000")).unwrap().is_none());
     assert!(
-        journal.bytes_read() - before < size / 4,
+        journal.bytes_read - before < size / 4,
         "a window whose start left the path read {} of {size} bytes",
-        journal.bytes_read() - before
+        journal.bytes_read - before
     );
     // The new path is read as it is.
     let window = journal.path_after(Some("m17999")).unwrap().unwrap();
@@ -464,15 +464,10 @@ fn journal_read_cost_at_1k_and_150k_entries() {
         let mut timed = |name: &'static str,
                          journal: &mut Journal,
                          read: &mut dyn FnMut(&mut Journal) -> String| {
-            let bytes = journal.bytes_read();
+            let bytes = journal.bytes_read;
             let started = Instant::now();
             let answer = read(journal);
-            rows.push((
-                name,
-                started.elapsed(),
-                journal.bytes_read() - bytes,
-                answer,
-            ));
+            rows.push((name, started.elapsed(), journal.bytes_read - bytes, answer));
         };
         let window =
             |journal: &mut Journal| match journal.served_after(Some(&after), serve).unwrap() {

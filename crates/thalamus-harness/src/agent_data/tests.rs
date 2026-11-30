@@ -1,24 +1,24 @@
-use super::*;
-use cortexkit_store::{Isolation, StorageBackend, StorageDescriptor};
-use std::sync::Arc;
-fn ledger() -> (tempfile::TempDir, Ledger) {
-    let root = tempfile::tempdir().unwrap();
-    let descriptor = StorageDescriptor {
-        module_id: "agent-data-tests".into(),
-        storage_namespace: "agent-data-tests".into(),
-        isolation: Isolation::Module,
-        backend: StorageBackend::Sqlite {
-            path: root.path().join("ledger.db").display().to_string(),
-        },
-    };
-    let store = Arc::new(cortexkit_store::open_sqlite(&descriptor).unwrap());
-    let ledger = Ledger::open(store, HoldLimit(100)).unwrap();
-    (root, ledger)
-}
-struct NoHost;
-impl HostReader for NoHost {
-    fn read(&self, _: &SessionRecord, _: Option<&Path>) -> HostView {
-        HostView::missing()
+use cortexkit_role_agent_data::{self as role, errors::*, refs::Ref, request::Request, Op};
+use serde::Serialize;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+fn validate_reply(op: Op, value: Value) -> Result<Value, ErrorBody> {
+    fn typed<T: serde::de::DeserializeOwned + Serialize>(v: Value) -> Result<Value, ErrorBody> {
+        serde_json::from_value::<T>(v)
+            .and_then(serde_json::to_value)
+            .map_err(|e| ErrorBody::new(RefusalCode::InvalidRequest, e.to_string()))
+    }
+    match op {
+        Op::Describe => typed::<role::describe::DescribeReply>(value),
+        Op::Busy => typed::<role::busy::BusyReply>(value),
+        Op::Status => typed::<role::status::StatusReply>(value),
+        Op::Prepare => typed::<role::prepare::PrepareReply>(value),
+        Op::Export => typed::<role::export::ExportReply>(value),
+        Op::Diverged => typed::<role::diverged::DivergedReply>(value),
+        Op::Import => typed::<role::import::ImportReply>(value),
+        Op::Activate | Op::Abort => typed::<role::EmptyReply>(value),
+        Op::Release => typed::<role::release::ReleaseReply>(value),
     }
 }
 fn vectors(file: &str) -> Value {
@@ -46,16 +46,15 @@ fn published_request_reply_and_checksum_vectors() {
             .split_whitespace()
             .next()
             .unwrap();
-        assert_eq!(digest(contents.as_bytes()), expected, "{name}");
+        assert_eq!(
+            format!("{:x}", Sha256::digest(contents.as_bytes())),
+            expected,
+            "{name}"
+        );
     }
-    let (_root, mut ledger) = ledger();
     let cases = vectors("requests.json");
     for case in cases["requests"].as_array().unwrap() {
-        let request = decode(case).unwrap();
-        if let Err(error) = ledger.agent_data(&request, &NoHost, &UnwiredDoor) {
-            assert_ne!(error.code, RefusalCode::InvalidRequest, "{}", case["name"]);
-            assert!(may_refuse(request.op(), &error.code));
-        }
+        decode(case).unwrap();
     }
     for case in cases["refused"].as_array().unwrap() {
         assert_eq!(
@@ -98,122 +97,7 @@ fn published_request_reply_and_checksum_vectors() {
     }
 }
 #[test]
-fn published_step_vectors_run_through_durable_participant() {
-    for case in vectors("steps.json")["transitions"].as_array().unwrap() {
-        let (_root, mut ledger) = ledger();
-        let cut = CutId::new("0123456789abcdef0123456789abcdef").unwrap();
-        let from: Step = serde_json::from_value(case["from"].clone()).unwrap();
-        ledger
-            .store
-            .with_conn_fenced(|tx| {
-                tx.execute(
-                    "INSERT INTO harness_agent_move VALUES (?1,?2,'[]')",
-                    params![cut.as_str(), from.as_str()],
-                )?;
-                Ok(())
-            })
-            .unwrap();
-        let op = op(&case["op"]);
-        let params = if op == Op::Describe {
-            json!({})
-        } else if op == Op::Busy {
-            json!({"refs":[]})
-        } else if op == Op::Release {
-            json!({"refs":[],"cutId":cut,"holder":"other-mac"})
-        } else {
-            json!({"refs":[],"cutId":cut})
-        };
-        let request = Request::decode(op.method(), &params).unwrap();
-        let result = ledger.agent_data(&request, &NoHost, &UnwiredDoor);
-        if let Some(code) = case["refused"].as_str() {
-            assert_eq!(result.unwrap_err().code.as_str(), code, "{case}");
-        } else {
-            result.unwrap();
-            let actual = ledger
-                .store
-                .with_conn(|c| Ok(state(c, &cut)))
-                .unwrap()
-                .unwrap()
-                .0;
-            assert_eq!(json!(actual), case["to"], "{case}");
-        }
-    }
-}
-#[test]
-fn published_ref_sets_and_repeat_vectors_use_persisted_state() {
-    for case in vectors("ref-sets.json")["cases"].as_array().unwrap() {
-        let (_root, ledger) = ledger();
-        let op = op(&case["op"]);
-        let cut = CutId::new("0123456789abcdef0123456789abcdef").unwrap();
-        let step: Step = serde_json::from_value(case["step"].clone()).unwrap();
-        ledger
-            .store
-            .with_conn_fenced(|tx| {
-                tx.execute(
-                    "INSERT INTO harness_agent_move VALUES (?1,?2,?3)",
-                    params![
-                        cut.as_str(),
-                        step.as_str(),
-                        if case["started_with"].is_null() {
-                            None
-                        } else {
-                            Some(case["started_with"].to_string())
-                        }
-                    ],
-                )?;
-                Ok(())
-            })
-            .unwrap();
-        let mut params = json!({"refs":case["refs"],"cutId":cut});
-        if op == Op::Release {
-            params["holder"] = json!("other");
-        }
-        let request = Request::decode(op.method(), &params).unwrap();
-        let result = ledger
-            .store
-            .with_conn(|c| Ok(preflight(c, &request)))
-            .unwrap();
-        if case["outcome"] == "ok" {
-            assert!(result.unwrap().is_none(), "{case}");
-        } else {
-            let error = result.unwrap_err().0;
-            assert_eq!(json!(error.code), case["outcome"]["code"], "{case}");
-            assert_eq!(error.detail.unwrap(), case["outcome"]["detail"], "{case}");
-        }
-    }
-    for case in vectors("idempotency.json")["cases"].as_array().unwrap() {
-        let (_root, ledger) = ledger();
-        let first = decode(&case["first"]).unwrap();
-        let again = decode(&case["again"]).unwrap();
-        if let Some((cut, op)) = role::idempotency::key(&first) {
-            ledger
-                .store
-                .with_conn_fenced(|tx| {
-                    tx.execute(
-                        "INSERT INTO harness_agent_reply VALUES (?1,?2,?3,'{}')",
-                        params![cut.as_str(), op.method(), first.params().to_string()],
-                    )?;
-                    Ok(())
-                })
-                .unwrap();
-        }
-        let result = ledger
-            .store
-            .with_conn(|c| Ok(preflight(c, &again)))
-            .unwrap();
-        match case["outcome"].as_str().unwrap() {
-            "replay" => assert_eq!(result.unwrap(), Some(json!({}))),
-            "id_reused" => assert_eq!(result.unwrap_err().0.code, RefusalCode::IdReused),
-            "new_key" | "exempt" => {
-                /* An out-of-order op does not imply it reused another op's request key. */
-                assert_ne!(result.err().map(|e| e.0.code), Some(RefusalCode::IdReused));
-            }
-            outcome => panic!("unexpected outcome {outcome}"),
-        }
-    }
-}
-#[test]
-fn published_refusal_vectors_and_step_rows() {
+fn published_refusal_vectors() {
     let cases = vectors("op-refusals.json");
     for row in cases["ops"].as_array().unwrap() {
         assert_eq!(json!(allowed_refusals(op(&row["op"]))), row["codes"]);
@@ -247,43 +131,4 @@ fn published_refusal_vectors_and_step_rows() {
         let body: ErrorBody = serde_json::from_value(case["body"].clone()).unwrap();
         assert!(body.typed_detail().is_err());
     }
-}
-#[test]
-fn harness_kinds_and_verbatim_bind_tuple_share_the_contract_hash() {
-    for (harness, name, kind) in [
-        (HarnessIdentity::Opencode, "opencode", "opencode-session"),
-        (HarnessIdentity::Pi, "pi", "pi-session"),
-        (
-            HarnessIdentity::ClaudeCode,
-            "claude-code",
-            "claude-code-session",
-        ),
-    ] {
-        let record = SessionRecord {
-            harness,
-            native_id: NativeSessionId("native".into()),
-            project_root: "/work/./project/".into(),
-            lane: "fixture".into(),
-        };
-        let reference = record.reference().unwrap();
-        assert_eq!(reference.ref_kind, kind);
-        assert_eq!(
-            reference.r#ref,
-            crate::frozen_ref::frozen_ref(name, "/work/./project/", "native")
-        );
-        assert_ne!(
-            reference.r#ref,
-            crate::frozen_ref::frozen_ref(name, "/work/project", "native")
-        );
-    }
-    let (_root, mut ledger) = ledger();
-    let reply = ledger
-        .agent_data(
-            &Request::decode(role::ops::DESCRIBE, &json!({})).unwrap(),
-            &NoHost,
-            &UnwiredDoor,
-        )
-        .unwrap();
-    assert_eq!(reply["ref_kinds"], json!(REF_KINDS));
-    assert_eq!(reply["stores"][0]["sync_class"], STORE_SYNC_CLASS);
 }

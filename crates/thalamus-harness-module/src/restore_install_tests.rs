@@ -12,7 +12,7 @@ use crate::high_water::runner_state::TAGS;
 use cortexkit_store::SqliteStore;
 use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
 use subc_protocol::ModuleHelloAckBody;
-use thalamus_high_water::restore_install::{install, Fault, Refusal, Request};
+use thalamus_high_water::restore_install::{install_with_marker, Fault, Refusal, Request};
 use thalamus_high_water::{Deficit, HighWater, Raise, SIDECAR_FILE};
 
 use super::module;
@@ -125,7 +125,13 @@ fn request(rig: &Rig) -> Request {
 fn a_harness_backup_is_placed_and_its_next_start_detects_the_restore() {
     let rig = rig();
     let sidecar = std::fs::read(rig.live.join(SIDECAR_FILE)).unwrap();
-    let placed = install(&module(rig.live.clone()), &request(&rig), Fault::None).unwrap();
+    let placed = install_with_marker(
+        &module(rig.live.clone()),
+        &request(&rig),
+        Fault::None,
+        |_| Ok(None),
+    )
+    .unwrap();
     assert_eq!(placed.moved, ["store.db"]);
     assert!(placed.undo.join("store.db").exists());
     for leftover in ["store.db-wal", "store.db-shm", "store.db-journal"] {
@@ -179,13 +185,14 @@ fn a_gateway_store_is_refused_as_foreign() {
     .unwrap();
     drop(conn);
     let before = snapshot(&rig.live);
-    let refusal = install(
+    let refusal = install_with_marker(
         &module(rig.live.clone()),
         &Request {
             scratch: other,
             into: rig.live.clone(),
         },
         Fault::None,
+        |_| Ok(None),
     )
     .unwrap_err();
     assert!(matches!(refusal, Refusal::ForeignStore(_)), "{refusal:?}");
@@ -203,7 +210,13 @@ fn a_copy_newer_than_this_harness_is_refused() {
     .unwrap();
     drop(conn);
     let before = snapshot(&rig.live);
-    let refusal = install(&module(rig.live.clone()), &request(&rig), Fault::None).unwrap_err();
+    let refusal = install_with_marker(
+        &module(rig.live.clone()),
+        &request(&rig),
+        Fault::None,
+        |_| Ok(None),
+    )
+    .unwrap_err();
     assert!(
         matches!(&refusal, Refusal::NamespaceAhead { namespace, recorded: 99, .. } if namespace == "thalamus"),
         "a known chain is checked against --migration-chains: {refusal:?}"
@@ -256,13 +269,14 @@ fn a_harness_backup_placed_in_a_fresh_directory_starts_and_writes() {
     let restored = root.path().join("restored.db");
     backup(&old, &restored);
     let fresh = root.path().join("new-machine");
-    install(
+    install_with_marker(
         &module(fresh.clone()),
         &Request {
             scratch: restored,
             into: fresh.clone(),
         },
         Fault::None,
+        |_| Ok(None),
     )
     .unwrap();
     let (store, handle) = start(&fresh);
@@ -320,13 +334,14 @@ fn a_backup_from_before_a_removal_is_placed_with_the_removal_applied() {
         handle.close().unwrap();
     }
     assert_eq!(applied(&restored), 0);
-    let placed = install(
+    let placed = install_with_marker(
         &module(live.clone()),
         &Request {
             scratch: restored,
             into: live.clone(),
         },
         Fault::None,
+        |_| Ok(None),
     )
     .unwrap();
     assert_eq!(applied(&placed.store), 1);
@@ -355,13 +370,14 @@ fn a_copy_ahead_of_the_live_journal_is_refused() {
     };
     std::fs::write(&journal, older).unwrap();
     let before = snapshot(&live);
-    let refusal = install(
+    let refusal = install_with_marker(
         &module(live.clone()),
         &Request {
             scratch: restored,
             into: live.clone(),
         },
         Fault::None,
+        |_| Ok(None),
     )
     .unwrap_err();
     assert_eq!(refusal.code(), "copy-ahead-of-removals", "{refusal:?}");

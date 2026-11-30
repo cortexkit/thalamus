@@ -1,4 +1,4 @@
-//! Forks on Claude Code heads (the design note `claude-code-forks.md`).
+//! Claude Code head forks run through the gateway without starting another host process.
 //!
 //! Every main-thread request of a Claude Code head goes through the module's gateway, which
 //! keeps the session's last few exactly as they went out, each with its reply

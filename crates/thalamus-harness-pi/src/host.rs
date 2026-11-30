@@ -2,25 +2,17 @@
 //! shutdown probe found that EOF/SIGTERM stops its shell tools, while SIGKILL leaves them
 //! behind. Launch and shutdown behavior was measured on Pi 1.1.0 and again on Pi 1.3.0.
 //!
-//! One Pi process serves one session. The module owns it through its stdin pipe: closing
-//! stdin is Pi's clean shutdown, and a module crash closes it too, so Pi never outlives
-//! its owner by more than a few milliseconds. Everything Pi reads is private to the launch:
-//! the environment is built from nothing, the agent directory is written fresh, and the
-//! bridge credential arrives on an inherited pipe instead of the environment, because Pi's
-//! shell tools inherit Pi's environment and would show the token to the model.
+//! One Pi process serves one session. Closing stdin asks Pi to shut down cleanly.
+//! [`prepare_held_head`] and [`prepare_held_session`] build the launch for a holder,
+//! which owns stdin and may outlive the harness module. The direct RPC driver owns
+//! stdin itself and sends its bridge credential on an inherited pipe, not in the
+//! environment that Pi's shell tools inherit.
 //!
 //! A durable record in the configured inventory directory stores each child's PID and
 //! start identity, the owning module's process identity, and the launch/session paths. It is
-//! written before a caller can admit the child. The next module startup scans those records,
-//! verifies that the owner is gone and the child identity still matches, then stops the child
-//! and removes the record; this both reaps orphans and avoids signalling a reused PID. Every
-//! signal is identity-checked. The stop ladder closes stdin and sends SIGTERM before SIGKILL:
-//! Pi kills its shell tools on stdin EOF and SIGTERM, but SIGKILL leaves them running in
-//! the module's process group.
-//!
-//! [`start_head`] runs a person's own Pi session the same way, without a terminal: the
-//! same stdin ownership, record, sweep and stop ladder, but Pi reads the head's own agent
-//! folder and the person's session file instead of a private launch directory.
+//! written before a caller can admit the child. The startup sweep distinguishes records
+//! with a live owner from orphaned, gone and mismatched processes. The direct driver's
+//! stop ladder checks identity and closes stdin before escalating to SIGTERM and SIGKILL.
 
 use std::ffi::OsString;
 use std::fmt;
@@ -154,11 +146,6 @@ impl SessionStart {
             Self::Open(id) | Self::Resume(id) => id,
         }
     }
-}
-
-/// A fresh session id in the form Pi accepts.
-pub fn new_session_id() -> String {
-    format!("thalamus-{}", random_hex(16))
 }
 
 #[derive(Debug)]
@@ -401,29 +388,10 @@ impl PiHost {
         &self.record
     }
 
-    pub fn record_path(&self) -> &Path {
-        &self.record_path
-    }
-
-    pub fn session_id(&self) -> &str {
-        &self.record.session_id
-    }
-
-    /// Pi's stderr, capped at one MiB, inside the private launch directory.
-    pub fn stderr_log_path(&self) -> PathBuf {
-        self.record.launch_dir.join(STDERR_LOG_FILE)
-    }
-
     /// The exit status, once the child has exited. It is reaped only after the stop ladder's
     /// final signal.
-    pub fn exited(&self) -> Option<HostExit> {
+    fn exited(&self) -> Option<HostExit> {
         *self.exit.borrow()
-    }
-
-    /// Shared with the runner's exit waiter so an exit caused by this host's stop ladder is
-    /// reported as `stopped`, not as an outside signal.
-    pub fn stop_requested(&self) -> Arc<AtomicBool> {
-        self.stop_requested.clone()
     }
 
     fn mark_stop_requested(&self) {
@@ -496,18 +464,6 @@ impl Drop for PiHost {
                 }
             });
     }
-}
-
-/// Starts one private Pi RPC child. Sweeps records left by dead owners first; preparation,
-/// the version check and the spawn share one deadline. The returned record is already
-/// durable, so the caller may admit the session; stdin, stdout and the exit future go to
-/// the RPC client.
-pub async fn start(
-    config: HostConfig,
-    session: SessionStart,
-    bridge: BridgeLaunch,
-) -> Result<(PiHost, PiStdio), HostError> {
-    start_with_policy(config, session, bridge, None).await
 }
 
 pub(crate) struct ManagedOwnership(fs::File);
@@ -586,7 +542,7 @@ pub const HEAD_REFUSED_ENV_PREFIXES: &[&str] = &["THALAMUS_BRIDGE_", "THALAMUS_P
 /// folder, and no bridge token is passed: the Thalamus extension finds the module through
 /// the head discovery file named in `env`, as it does in a person's terminal. The child
 /// is still owned through its stdin pipe, recorded in `inventory_dir` before
-/// [`start_head`] returns, and stopped by the same ladder.
+/// the holder reports readiness, and stopped by closing stdin before sending signals.
 #[derive(Clone, Debug)]
 pub struct HeadLaunch {
     /// Pi's executable, such as a release's `node_modules/.bin/pi`.
@@ -610,32 +566,7 @@ pub struct HeadLaunch {
     pub inventory_dir: PathBuf,
 }
 
-/// Starts a hosted head's Pi. Sweeps records left by dead owners first, and refuses a
-/// session file that is missing or isn't a Pi session file rather than letting Pi create
-/// one. The returned record is already durable; stdin, stdout and the exit future go to
-/// the caller, which must keep reading stdout (Pi waits for its stdout to drain) and
-/// keep stdin open for as long as the head should run.
-pub async fn start_head(launch: HeadLaunch) -> Result<(PiHost, PiStdio), HostError> {
-    let deadline = tokio::time::Instant::now() + STARTUP_BUDGET;
-    validate_head(&launch)?;
-    let prepared = tokio::time::timeout_at(
-        deadline,
-        tokio::task::spawn_blocking(move || prepare_head(launch)),
-    )
-    .await
-    .map_err(|_| HostError::StartupTimeout)?
-    .map_err(|e| HostError::Worker(e.to_string()))??;
-    tokio::time::timeout_at(
-        deadline,
-        tokio::task::spawn_blocking(move || spawn(prepared, None)),
-    )
-    .await
-    .map_err(|_| HostError::StartupTimeout)?
-    .map_err(|e| HostError::Worker(e.to_string()))?
-}
-
-/// A hosted head's launch resolved and checked as [`start_head`] resolves it, for a holder
-/// to start: nothing is spawned here. The holder runs [`Self::executable`] with exactly
+/// A hosted head's launch prepared for a holder to start. The holder runs [`Self::executable`] with exactly
 /// [`Self::arguments`] and [`Self::env`] (and nothing of its own environment) in
 /// [`Self::working_dir`], owns Pi's stdin and stdout, and writes [`Self::inventory_record`]
 /// to [`Self::inventory_path`] once Pi runs, naming Pi as `process` and itself as `owner`, so
@@ -658,9 +589,8 @@ pub struct HeldHeadLaunch {
     pub inventory_record: serde_json::Value,
 }
 
-/// Resolve and check a hosted head's launch for a holder to start ([`HeldHeadLaunch`]): the
-/// checks [`start_head`] makes, the sweep of records left by dead owners included, with no
-/// child started. Every variable must be UTF-8, since the holder takes its launch as JSON.
+/// Resolve and check a hosted head's launch, including an inventory sweep, without starting
+/// a child. Every variable must be UTF-8, since the holder takes its launch as JSON.
 pub async fn prepare_held_head(launch: HeadLaunch) -> Result<HeldHeadLaunch, HostError> {
     validate_head(&launch)?;
     let prepared = tokio::time::timeout(

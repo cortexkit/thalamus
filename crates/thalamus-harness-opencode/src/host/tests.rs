@@ -86,10 +86,16 @@ impl Drop for TestHost {
     }
 }
 async fn start(config: HostConfig) -> Result<TestHost, HostError> {
-    super::start(config).await.map(TestHost)
+    start_direct(config).await.map(TestHost)
 }
 async fn start_managed(config: HostConfig, bridge: BridgeLaunch) -> Result<TestHost, HostError> {
-    super::start_managed(config, bridge).await.map(TestHost)
+    start_managed_within(config, bridge, STARTUP_BUDGET)
+        .await
+        .map(TestHost)
+}
+
+async fn prepare(fixture: &Fixture, bridge: BridgeLaunch) -> Result<HeldLaunch, HostError> {
+    prepare_held(fixture.config.clone(), bridge, false, |_| Ok(())).await
 }
 
 fn probed() -> Probed {
@@ -244,7 +250,10 @@ async fn readiness_inventory_and_password() {
         started.elapsed() >= Duration::from_millis(200),
         "log output must not establish readiness"
     );
-    assert_eq!(host.endpoint().health_version().await.unwrap(), "2.0.26");
+    assert_eq!(
+        host.endpoint().server_info().await.unwrap().version,
+        "2.0.26"
+    );
     let record = host.record().unwrap().clone();
     let path = host.record_path().unwrap().to_path_buf();
     let persisted: HostRecord = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
@@ -308,7 +317,7 @@ async fn readiness_inventory_and_password() {
         ..host.endpoint().clone()
     };
     assert!(matches!(
-        wrong.health_version().await,
+        wrong.server_info().await,
         Err(HostError::AuthenticationRejected)
     ));
     host.shutdown().await.unwrap();
@@ -320,7 +329,7 @@ async fn readiness_inventory_and_password() {
 #[tokio::test]
 async fn unaccepted_version_is_refused_and_stopped() {
     let fixture = Fixture::new(serde_json::json!({"version": "2.0.27"}));
-    let result = start(fixture.config.clone()).await;
+    let result = prepare(&fixture, fixture.bridge()).await;
     assert!(
         matches!(result.as_ref().err().map(error_cause), Some(HostError::VersionRefused(version)) if version == "opencode v2.0.27"),
         "unaccepted version must be refused, not admitted"
@@ -341,7 +350,7 @@ async fn unaccepted_version_is_refused_and_stopped() {
 async fn a_leftover_version_probe_folder_does_not_refuse_the_next_start() {
     let fixture = Fixture::new(serde_json::json!({"version": "2.0.27"}));
     std::fs::create_dir_all(fixture.config.state_dir.with_extension("version")).unwrap();
-    let result = start(fixture.config.clone()).await;
+    let result = prepare(&fixture, fixture.bridge()).await;
     assert!(
         matches!(
             result.as_ref().err().map(error_cause),
@@ -432,7 +441,7 @@ fn assert_signals_precede_reap(owned: &identity::OwnedProcess) {
 #[tokio::test]
 async fn drop_cleans_up_owned_server() {
     let fixture = Fixture::new(serde_json::json!({}));
-    let host = super::start(fixture.config.clone()).await.unwrap();
+    let host = start_direct(fixture.config.clone()).await.unwrap();
     let pid = host.record().unwrap().process.pid;
     drop(host);
     gone(pid).await;
@@ -609,7 +618,7 @@ async fn existing_state_directory_is_never_reused() {
     let sentinel = fixture.config.state_dir.join("operator-config");
     fs::write(&sentinel, b"keep").unwrap();
     assert!(matches!(
-        start(fixture.config.clone()).await,
+        prepare(&fixture, fixture.bridge()).await,
         Err(HostError::Io(_))
     ));
     assert_eq!(fs::read(sentinel).unwrap(), b"keep");
@@ -842,6 +851,35 @@ async fn server_version_must_match_probed_executable() {
 }
 
 #[tokio::test]
+async fn held_readiness_refuses_the_wrong_version_or_pid_before_checking_plugins() {
+    let check = |body: &'static [u8]| {
+        held_ready(
+            move |path| async move {
+                assert_eq!(path, "/api/info");
+                Ok(Bytes::from_static(body))
+            },
+            42,
+            "2.0.26",
+            Path::new("/unused"),
+            None,
+            tokio::time::Instant::now() + STARTUP_BUDGET,
+        )
+    };
+    assert!(matches!(
+        check(br#"{"pid":42,"version":"2.0.27"}"#).await,
+        Err(HostError::VersionRefused(version)) if version == "2.0.27"
+    ));
+    assert!(matches!(
+        check(br#"{"pid":43,"version":"2.0.26"}"#).await,
+        Err(HostError::ForeignServer {
+            launched: 42,
+            answered: Some(43),
+            ..
+        })
+    ));
+}
+
+#[tokio::test]
 async fn v2_launch_uses_api_info_and_pins_environment_and_config() {
     let fixture = Fixture::new(serde_json::json!({"print_password": true}));
     let mut bridge = fixture.bridge();
@@ -850,13 +888,16 @@ async fn v2_launch_uses_api_info_and_pins_environment_and_config() {
         .await
         .unwrap();
     assert_eq!(host.version(), "2.0.26");
-    assert_eq!(host.endpoint().health_version().await.unwrap(), "2.0.26");
+    assert_eq!(
+        host.endpoint().server_info().await.unwrap().version,
+        "2.0.26"
+    );
     let wrong = ServerEndpoint {
         password: "wrong".into(),
         ..host.endpoint().clone()
     };
     assert!(matches!(
-        wrong.health_version().await,
+        wrong.server_info().await,
         Err(HostError::AuthenticationRejected)
     ));
     let state_dir = host.record().unwrap().state_dir.clone();
@@ -935,7 +976,7 @@ async fn v2_bridge_launch_rules_are_checked_before_spawn() {
     bad_id.disabled_builtins = vec!["opencode.agent".into()];
     for bridge in [file_plugin, bad_id] {
         assert!(matches!(
-            start_managed(fixture.config.clone(), bridge).await.err(),
+            prepare(&fixture, bridge).await.err(),
             Some(HostError::InvalidLaunch(_))
         ));
         assert!(!fixture.config.state_dir.exists(), "nothing may be spawned");
@@ -1097,7 +1138,10 @@ async fn a_port_taken_before_the_server_binds_never_stops_the_start() {
         host.endpoint().base_url,
         format!("http://127.0.0.1:{}", record.port)
     );
-    assert_eq!(host.endpoint().health_version().await.unwrap(), "2.0.26");
+    assert_eq!(
+        host.endpoint().server_info().await.unwrap().version,
+        "2.0.26"
+    );
     host.shutdown().await.unwrap();
 }
 
@@ -1530,7 +1574,10 @@ async fn real_opencode2_private_host() {
         .await
         .unwrap();
     assert_eq!(host.version(), "2.0.26");
-    assert_eq!(host.endpoint().health_version().await.unwrap(), "2.0.26");
+    assert_eq!(
+        host.endpoint().server_info().await.unwrap().version,
+        "2.0.26"
+    );
     let record = host.record().unwrap().clone();
     assert_eq!((record.schema, record.lane), (2, Some(HostLane::V2)));
     assert_ne!(record.port, 9999);
@@ -1571,7 +1618,7 @@ async fn real_opencode2_private_host() {
         ..host.endpoint().clone()
     };
     assert!(matches!(
-        wrong.health_version().await,
+        wrong.server_info().await,
         Err(HostError::AuthenticationRejected)
     ));
     // The 1.x readiness route is the unauthenticated web app on 2.x, never a health answer.
@@ -1727,20 +1774,14 @@ async fn real_opencode2_kill_escalation_reports_tool_groups() {
 /// CLAUDE.md, nor any `.claude/skills` or `.agents/skills` above it.
 #[tokio::test]
 async fn private_hosts_never_load_project_config_or_external_skills() {
-    let fixture = Fixture::new(serde_json::json!({"print_password": true}));
-    let mut host = start_managed(fixture.config.clone(), fixture.bridge())
-        .await
-        .unwrap();
-    let state_dir = host.record().unwrap().state_dir.clone();
-    let env: serde_json::Value =
-        serde_json::from_slice(&fs::read(state_dir.join("captured.json")).unwrap()).unwrap();
+    let fixture = Fixture::new(serde_json::json!({}));
+    let launch = prepare(&fixture, fixture.bridge()).await.unwrap();
     for flag in [
         "OPENCODE_DISABLE_PROJECT_CONFIG",
         "OPENCODE_DISABLE_EXTERNAL_SKILLS",
     ] {
-        assert_eq!(env[flag], "true", "launch is missing {flag}");
+        assert_eq!(launch.env[flag], "true", "launch is missing {flag}");
     }
-    host.shutdown().await.unwrap();
 }
 
 /// Runs git in `directory` with only the environment and configuration its result depends

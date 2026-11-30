@@ -111,8 +111,8 @@ checks both outcomes in a real captured request before abandoning that branch.
 cargo test -p thalamus-harness-module --features test-support pi_fixtures_match_contract_part_counts -- --nocapture
 ```
 
-Against the currently pinned runner contract **0.7.22**, the test checks fixed,
-independent part counts for every content-bearing message: **15 per version**,
+The test checks fixed, independent part counts with the workspace's pinned runner
+contract for every content-bearing message: **15 per version**,
 including string user content, the empty system string, two-part user/image and
 tool/image content, and three-part assistant thinking/text/toolCall content.
 Changing or removing tool-result `details` leaves its count at two.

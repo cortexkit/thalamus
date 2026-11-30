@@ -3,18 +3,9 @@
 use rusqlite::{params, Connection, Transaction};
 use thalamus_high_water::{Family, Scrub, Unbounded};
 
-/// Version-one snapshots omit tag and adapter counters. Keep the marker until a
-/// snapshot carrying those counters can explicitly replace it, including on return
-/// visits to a destination that still has older local rows for the same session.
-pub const MOVED: &str = "agent-move-v1";
+/// Version-one snapshots omit tag and adapter counters. Readers still check the
+/// stored reference marker, including on return to a destination with older rows.
 pub const MOVED_REFERENCE: &str = "agent-move-ref-v1";
-
-pub fn mark_moved_reference(tx: &Connection, reference: &str) -> rusqlite::Result<()> {
-    if exists(tx, "high_water_affected")? {
-        tx.execute("INSERT INTO high_water_affected(owner,subject,generation) VALUES (?1,?2,0) ON CONFLICT(owner,subject) DO NOTHING", params![MOVED_REFERENCE,reference])?;
-    }
-    Ok(())
-}
 
 pub fn is_moved_reference(tx: &Connection, reference: &str) -> rusqlite::Result<bool> {
     if !exists(tx, "high_water_affected")? {
@@ -25,13 +16,6 @@ pub fn is_moved_reference(tx: &Connection, reference: &str) -> rusqlite::Result<
         params![MOVED_REFERENCE, reference],
         |r| r.get(0),
     )
-}
-
-pub fn mark_moved(tx: &Connection, session: &str) -> rusqlite::Result<()> {
-    if exists(tx, "high_water_affected")? {
-        tx.execute("INSERT INTO high_water_affected(owner,subject,generation) VALUES (?1,?2,0) ON CONFLICT(owner,subject) DO NOTHING", params![MOVED,session])?;
-    }
-    Ok(())
 }
 
 pub const SESSION_EVENT: Family = Family {

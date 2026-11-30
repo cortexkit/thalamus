@@ -3,9 +3,7 @@
 //!
 //! Astrocyte bills a session's model calls by reading its private config folder
 //! (`CLAUDE_CONFIG_DIR`), which it finds in the roots file kept here,
-//! `<module root>/claude-code/roots.json`. The shape and the rules are Astrocyte's
-//! contract for these sessions (`docs/thalamus-claude-code-sessions-contract.md` in
-//! astrocyte, version 1):
+//! `<module root>/claude-code/roots.json`. The version 1 roots file follows these rules:
 //!
 //! - a session's entry is written before its first `claude` process starts, and stays
 //!   `active` while the session may still write; a head is never anything else;

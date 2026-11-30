@@ -1,5 +1,9 @@
 #![cfg(target_os = "linux")]
 use super::*;
+
+fn new_session_id() -> String {
+    format!("thalamus-{}", random_hex(16))
+}
 use std::collections::BTreeMap;
 use std::io::BufRead;
 use std::os::unix::fs::PermissionsExt;
@@ -133,7 +137,7 @@ impl Fixture {
         config: HostConfig,
         session: SessionStart,
     ) -> Result<(TestHost, PiStdio), HostError> {
-        super::start(config, session, self.bridge.clone())
+        start_with_policy(config, session, self.bridge.clone(), None)
             .await
             .map(|(host, stdio)| (TestHost(host), stdio))
     }
@@ -374,7 +378,7 @@ async fn record_is_durable_before_start_returns() {
     let (mut host, stdio) = fixture.start(SessionStart::Open(id.clone())).await.unwrap();
     // Nothing has been sent to the child yet: whatever is on disk now is what a sweep
     // would find if the module died before admitting the session.
-    let path = host.record_path().to_path_buf();
+    let path = host.record_path.clone();
     assert!(path.exists(), "record must be durable before start returns");
     let persisted: HostRecord = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     let record = host.record().clone();
@@ -690,7 +694,7 @@ async fn stop_ladder_closes_stdin_first_and_never_signals_a_cooperative_child() 
     let pid = host.record().process.pid;
     let owned = host.owned.clone();
     fixture.captured(pid).await;
-    let stop_requested = host.stop_requested();
+    let stop_requested = host.stop_requested.clone();
     assert!(!stop_requested.load(std::sync::atomic::Ordering::SeqCst));
     let report = host.shutdown().await.unwrap();
     assert!(stop_requested.load(std::sync::atomic::Ordering::SeqCst));
@@ -866,7 +870,7 @@ async fn resume_refuses_missing_session_file() {
         .start(SessionStart::Resume(id.clone()))
         .await
         .unwrap();
-    assert_eq!(host.session_id(), id);
+    assert_eq!(host.record.session_id, id);
     assert_eq!(host.record().arguments, expected_arguments(&fixture, &id));
     host.shutdown().await.unwrap();
 
@@ -912,10 +916,11 @@ async fn invalid_launch_is_refused_before_anything_is_created() {
         ..fixture.bridge.clone()
     };
     assert!(matches!(
-        super::start(
+        start_with_policy(
             fixture.config.clone(),
             SessionStart::Open(new_session_id()),
-            long
+            long,
+            None,
         )
         .await,
         Err(HostError::InvalidLaunch(_))
@@ -951,7 +956,7 @@ async fn sweep_reports_orphans_removes_gone_and_keeps_live_owner() {
     let mut record = host.record().clone();
     // The fake handles SIGTERM only once it has started; wait for that.
     fixture.captured(record.process.pid).await;
-    let path = host.record_path().to_path_buf();
+    let path = host.record_path.clone();
     record.owner.start += "-dead-owner";
     fs::write(&path, serde_json::to_vec(&record).unwrap()).unwrap();
     // A dead owner's child is reported with its live identity and left running: recovery has
@@ -1018,7 +1023,7 @@ async fn startup_sweep_reports_previous_dead_owner_without_signalling() {
         .unwrap();
     let mut record = previous.record().clone();
     record.owner.start += "-previous-owner";
-    fs::write(previous.record_path(), serde_json::to_vec(&record).unwrap()).unwrap();
+    fs::write(&previous.record_path, serde_json::to_vec(&record).unwrap()).unwrap();
     let (mut next, _next_stdio) = fixture
         .start_with(
             fixture.launch("next-launch"),
@@ -1032,7 +1037,7 @@ async fn startup_sweep_reports_previous_dead_owner_without_signalling() {
         "startup recovery signalled a child it did not launch"
     );
     assert!(
-        next.record_path().exists(),
+        next.record_path.exists(),
         "record must be durable before start returns"
     );
     assert_eq!(fixture.records().len(), 2);
@@ -1467,7 +1472,7 @@ async fn live_owner(spec: OsString) {
         token: random_hex(32),
     };
     let id = new_session_id();
-    let (host, stdio) = super::start(config, SessionStart::Open(id.clone()), bridge)
+    let (host, stdio) = start_with_policy(config, SessionStart::Open(id.clone()), bridge, None)
         .await
         .unwrap();
     let PiStdio {
@@ -1545,12 +1550,26 @@ impl Fixture {
             inventory_dir: self.config.inventory_dir.clone(),
         }
     }
+}
 
-    async fn start_head(&self, launch: HeadLaunch) -> Result<(TestHost, PiStdio), HostError> {
-        start_head(launch)
-            .await
-            .map(|(host, stdio)| (TestHost(host), stdio))
-    }
+async fn start_head(launch: HeadLaunch) -> Result<(TestHost, PiStdio), HostError> {
+    let deadline = tokio::time::Instant::now() + STARTUP_BUDGET;
+    validate_head(&launch)?;
+    let prepared = tokio::time::timeout_at(
+        deadline,
+        tokio::task::spawn_blocking(move || prepare_head(launch)),
+    )
+    .await
+    .map_err(|_| HostError::StartupTimeout)?
+    .map_err(|e| HostError::Worker(e.to_string()))??;
+    tokio::time::timeout_at(
+        deadline,
+        tokio::task::spawn_blocking(move || spawn(prepared, None)),
+    )
+    .await
+    .map_err(|_| HostError::StartupTimeout)?
+    .map_err(|e| HostError::Worker(e.to_string()))?
+    .map(|(host, stdio)| (TestHost(host), stdio))
 }
 
 /// A hosted head resumes the person's session file in the session's own working directory,
@@ -1563,7 +1582,7 @@ async fn a_hosted_head_resumes_its_session_file_with_a_private_environment() {
     let fixture = Fixture::new(serde_json::json!({}));
     let launch = fixture.head();
     let session_bytes = fs::read(&launch.session_file).unwrap();
-    let (mut host, _stdio) = fixture.start_head(launch.clone()).await.unwrap();
+    let (mut host, _stdio) = start_head(launch.clone()).await.unwrap();
     let pid = host.record().process.pid;
     let captured = fixture.captured(pid).await;
     let file = launch.session_file.display().to_string();
@@ -1618,7 +1637,7 @@ async fn a_hosted_head_resumes_its_session_file_with_a_private_environment() {
         "Pi inherited or lost an environment variable"
     );
 
-    let path = host.record_path().to_path_buf();
+    let path = host.record_path.clone();
     let persisted: HostRecord = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
     assert!(
         is_our_record(&path, &persisted),
@@ -1650,12 +1669,12 @@ async fn a_hosted_head_resumes_its_session_file_with_a_private_environment() {
 async fn a_hosted_head_keeps_the_previous_runs_stderr() {
     let fixture = Fixture::new(serde_json::json!({}));
     let launch = fixture.head();
-    let (mut first, _stdio) = fixture.start_head(launch.clone()).await.unwrap();
-    let log = first.stderr_log_path();
+    let (mut first, _stdio) = start_head(launch.clone()).await.unwrap();
+    let log = first.record.launch_dir.join(STDERR_LOG_FILE);
     assert_eq!(log, launch.head_dir.join(STDERR_LOG_FILE));
     first.shutdown().await.unwrap();
     fs::write(&log, "first run\n").unwrap();
-    let (mut second, _stdio) = fixture.start_head(launch.clone()).await.unwrap();
+    let (mut second, _stdio) = start_head(launch.clone()).await.unwrap();
     assert_eq!(
         fs::read_to_string(launch.head_dir.join(PREVIOUS_STDERR_LOG_FILE)).unwrap(),
         "first run\n"
@@ -1672,9 +1691,9 @@ async fn a_direct_pis_stderr_masks_launch_secrets_before_logging() {
     launch
         .env
         .push(("TEST_LAUNCH_BEARER".into(), secret.into()));
-    let (mut host, _stdio) = fixture.start_head(launch).await.unwrap();
+    let (mut host, _stdio) = start_head(launch).await.unwrap();
     fixture.captured(host.record().process.pid).await;
-    let log = host.stderr_log_path();
+    let log = host.record.launch_dir.join(STDERR_LOG_FILE);
     host.shutdown().await.unwrap();
     let deadline = Instant::now() + Duration::from_secs(5);
     loop {
@@ -1774,7 +1793,7 @@ async fn a_hosted_head_refuses_what_it_must_not_start() {
     let mut missing = fixture.head();
     missing.session_file = fixture.root.join("sessions/missing.jsonl");
     assert!(matches!(
-        fixture.start_head(missing.clone()).await,
+        prepare_held_head(missing.clone()).await,
         Err(HostError::SessionGone(_))
     ));
     assert!(
@@ -1786,7 +1805,7 @@ async fn a_hosted_head_refuses_what_it_must_not_start() {
     foreign.session_file = fixture.root.join("sessions/notes.jsonl");
     fs::write(&foreign.session_file, "{\"type\":\"message\"}\n").unwrap();
     assert!(matches!(
-        fixture.start_head(foreign).await,
+        prepare_held_head(foreign).await,
         Err(HostError::InvalidLaunch(_))
     ));
 
@@ -1794,7 +1813,7 @@ async fn a_hosted_head_refuses_what_it_must_not_start() {
     no_agent.head_dir = fixture.root.join("heads/other");
     fs::create_dir_all(&no_agent.head_dir).unwrap();
     assert!(matches!(
-        fixture.start_head(no_agent).await,
+        prepare_held_head(no_agent).await,
         Err(HostError::InvalidLaunch(_))
     ));
     assert_eq!(fixture.launched_children(), 0);
@@ -1805,7 +1824,7 @@ async fn a_hosted_head_refuses_what_it_must_not_start() {
         launch.env.push((name.into(), "x".into()));
         assert!(
             matches!(
-                fresh.start_head(launch).await,
+                prepare_held_head(launch).await,
                 Err(HostError::InvalidLaunch(_))
             ),
             "{name} was accepted"

@@ -218,7 +218,10 @@ fn assert_same(
 
 fn refused(rig: &Rig, request: &Request) -> Refusal {
     let before = snapshot(&rig.live);
-    let refusal = restore_install::install(&module(&rig.live), request, Fault::None)
+    let refusal =
+        restore_install::install_with_marker(&module(&rig.live), request, Fault::None, |_| {
+            Ok(None)
+        })
         .expect_err("the install must be refused");
     assert_same(
         &snapshot(&rig.live),
@@ -441,7 +444,7 @@ fn an_unknown_flag_is_refused_before_anything_is_read() {
         args(&[&restored, "--into"]),
     ] {
         assert_eq!(
-            restore_install::command(&module(&rig.live), bad.clone()),
+            restore_install::command_with_marker(&module(&rig.live), bad.clone(), |_| Ok(None)),
             2,
             "{bad:?}"
         );
@@ -477,7 +480,13 @@ fn install_moves_the_old_files_aside_keeps_the_sidecar_and_the_next_open_detects
     let sidecar = std::fs::read(rig.live.join(SIDECAR_FILE)).unwrap();
     std::fs::write(rig.live.join("engram-catalog.json"), b"{}").unwrap();
 
-    let placed = restore_install::install(&module(&rig.live), &request(&rig), Fault::None).unwrap();
+    let placed = restore_install::install_with_marker(
+        &module(&rig.live),
+        &request(&rig),
+        Fault::None,
+        |_| Ok(None),
+    )
+    .unwrap();
 
     assert_eq!(placed.store, rig.live.join("store.db"));
     assert!(placed.undo.starts_with(rig.live.join("restore-undo")));
@@ -526,9 +535,13 @@ fn a_failure_after_the_undo_move_puts_the_previous_files_back() {
     let rig = rig();
     leave_wal(&rig.live);
     let before = snapshot(&rig.live);
-    let refusal =
-        restore_install::install(&module(&rig.live), &request(&rig), Fault::FailAfterUndo)
-            .unwrap_err();
+    let refusal = restore_install::install_with_marker(
+        &module(&rig.live),
+        &request(&rig),
+        Fault::FailAfterUndo,
+        |_| Ok(None),
+    )
+    .unwrap_err();
     assert!(
         matches!(
             refusal,
@@ -557,9 +570,13 @@ fn a_crash_after_the_undo_move_is_recovered_by_the_next_run() {
     };
     leave_wal(&rig.live);
     let before = snapshot(&rig.live);
-    let crashed =
-        restore_install::install(&module(&rig.live), &request(&rig), Fault::CrashAfterUndo)
-            .unwrap_err();
+    let crashed = restore_install::install_with_marker(
+        &module(&rig.live),
+        &request(&rig),
+        Fault::CrashAfterUndo,
+        |_| Ok(None),
+    )
+    .unwrap_err();
     assert!(matches!(
         crashed,
         Refusal::PlaceFailed {
@@ -580,9 +597,13 @@ fn a_crash_after_the_undo_move_is_recovered_by_the_next_run() {
 
     // The next run puts the files back under the lease before anything else. Making it
     // fail and roll back as well shows the directory is exactly as before the crash.
-    let refusal =
-        restore_install::install(&module(&rig.live), &request(&rig), Fault::FailAfterUndo)
-            .unwrap_err();
+    let refusal = restore_install::install_with_marker(
+        &module(&rig.live),
+        &request(&rig),
+        Fault::FailAfterUndo,
+        |_| Ok(None),
+    )
+    .unwrap_err();
     assert!(matches!(
         refusal,
         Refusal::PlaceFailed {
@@ -596,7 +617,10 @@ fn a_crash_after_the_undo_move_is_recovered_by_the_next_run() {
         "recovery and rollback must leave the directory as it was before the crash",
     );
 
-    restore_install::install(&module(&rig.live), &request(&rig), Fault::None).unwrap();
+    restore_install::install_with_marker(&module(&rig.live), &request(&rig), Fault::None, |_| {
+        Ok(None)
+    })
+    .unwrap();
     let (store, handle) = open(&rig.live);
     assert!(handle.report().scrubbed);
     assert!(allocate(&store, &handle, "s") > lost);
@@ -661,7 +685,13 @@ fn a_missing_live_store_is_still_compared_with_the_sidecar() {
     );
 
     let sidecar = std::fs::read(rig.live.join(SIDECAR_FILE)).unwrap();
-    let placed = restore_install::install(&module(&rig.live), &request(&rig), Fault::None).unwrap();
+    let placed = restore_install::install_with_marker(
+        &module(&rig.live),
+        &request(&rig),
+        Fault::None,
+        |_| Ok(None),
+    )
+    .unwrap();
     assert!(placed.moved.is_empty());
     assert_eq!(std::fs::read(rig.live.join(SIDECAR_FILE)).unwrap(), sidecar);
     let (store, handle) = open(&rig.live);
@@ -675,7 +705,13 @@ fn a_corrupt_live_store_with_a_matching_sidecar_is_placed() {
     let rig = rig();
     std::fs::write(rig.live.join("store.db"), b"this store was damaged").unwrap();
     let sidecar = std::fs::read(rig.live.join(SIDECAR_FILE)).unwrap();
-    let placed = restore_install::install(&module(&rig.live), &request(&rig), Fault::None).unwrap();
+    let placed = restore_install::install_with_marker(
+        &module(&rig.live),
+        &request(&rig),
+        Fault::None,
+        |_| Ok(None),
+    )
+    .unwrap();
     assert!(
         placed.live_unreadable.is_some(),
         "the operator must be told the live store could not be read"
@@ -712,13 +748,14 @@ fn a_copy_placed_in_a_fresh_directory_opens_and_writes() {
     let restored = root.path().join("restored.db");
     backup(&source, &restored);
     let fresh = root.path().join("new-machine");
-    restore_install::install(
+    restore_install::install_with_marker(
         &module(&fresh),
         &Request {
             scratch: restored,
             into: fresh.clone(),
         },
         Fault::None,
+        |_| Ok(None),
     )
     .unwrap();
     let (store, handle) = open(&fresh);
@@ -742,13 +779,14 @@ fn a_copy_placed_over_an_install_with_a_lower_lease_epoch_opens_and_writes() {
         store.migrate("demo", DEMO).unwrap();
         store.with_conn_fenced(|_| Ok(())).unwrap();
     }
-    restore_install::install(
+    restore_install::install_with_marker(
         &module(&existing),
         &Request {
             scratch: restored,
             into: existing.clone(),
         },
         Fault::None,
+        |_| Ok(None),
     )
     .unwrap();
     let (store, handle) = open(&existing);
@@ -879,7 +917,7 @@ fn sessions(path: &Path) -> Vec<String> {
 
 fn refused_by(module: &Module<'_>, rig: &Rig, request: &Request) -> Refusal {
     let before = snapshot(&rig.live);
-    let refusal = restore_install::install(module, request, Fault::None)
+    let refusal = restore_install::install_with_marker(module, request, Fault::None, |_| Ok(None))
         .expect_err("the install must be refused");
     assert_same(
         &snapshot(&rig.live),
@@ -892,9 +930,13 @@ fn refused_by(module: &Module<'_>, rig: &Rig, request: &Request) -> Refusal {
 #[test]
 fn a_restored_copy_does_not_bring_back_what_the_live_journal_removed() {
     let rig = journaled_rig();
-    let placed =
-        restore_install::install(&journaled_module(&rig.live), &request(&rig), Fault::None)
-            .unwrap();
+    let placed = restore_install::install_with_marker(
+        &journaled_module(&rig.live),
+        &request(&rig),
+        Fault::None,
+        |_| Ok(None),
+    )
+    .unwrap();
     assert_eq!(
         sessions(&placed.store),
         ["s"],

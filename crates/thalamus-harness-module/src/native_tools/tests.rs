@@ -6,6 +6,50 @@ use tokio::net::{TcpListener, TcpStream};
 
 pub(crate) mod sdk;
 
+impl Lane {
+    pub(super) fn held_calls(&self) -> Vec<cortexkit_role_llm_runner::run::HeldCall> {
+        self.entries
+            .iter()
+            .chain(self.routed.lock().unwrap().values())
+            .flat_map(|entry| {
+                entry
+                    .held
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .values()
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    }
+
+    pub(crate) async fn execute(
+        &self,
+        runner: impl Into<NoticeTarget>,
+        session: SessionHandle,
+        name: &str,
+        call_id: &str,
+        args: Value,
+    ) -> Outcome {
+        self.execute_identified(
+            runner,
+            session,
+            name,
+            CallIdentity {
+                tool_call_id: call_id,
+                call_key: call_id,
+                record: None,
+                log: None,
+                cancelled: None,
+                upgrade: None,
+                late_ready: None,
+            },
+            args,
+        )
+        .await
+    }
+}
+
 type OpenErrors = std::collections::HashMap<String, std::collections::VecDeque<Option<Outcome>>>;
 
 // Loopback tests synchronize on request frames and explicit terminal frames.
@@ -250,7 +294,7 @@ fn test_bind() -> SessionBind {
 #[tokio::test]
 async fn missing_scope_never_falls_back_to_bare_carrier() {
     let bind = subc_protocol::BindIdentity::new(tool_harness(), "ses_host");
-    let result = SubcProvider::shared("missing-connection".into())
+    let result = SubcProvider::with_upgrade("missing-connection".into(), Default::default())
         .open_detailed("aft", Some(&bind), None)
         .await;
     assert!(
@@ -607,18 +651,16 @@ async fn native_allow_filter_drops_unknown_names() {
         .await
         .unwrap();
     assert_eq!(
-        lane.catalog()["tools"]
-            .as_array()
-            .unwrap()
+        lane.entries
             .iter()
-            .map(|t| t["name"].as_str().unwrap())
+            .flat_map(|entry| entry.tools.iter().map(|tool| tool.name.as_str()))
             .collect::<Vec<_>>(),
         ["read", "bash"],
         "allow filter widened registration"
     );
-    assert_eq!(lane.catalog()["tools"][0]["module_id"], "aft");
+    assert_eq!(lane.entries[0].module_id, "aft");
     assert_eq!(
-        serde_json::to_value(lane.registrations()).unwrap(),
+        serde_json::to_value(&lane.registrations).unwrap(),
         json!([{"module_id":"aft","preset":null,"names":["read","bash"],"dropped":["missing"]}])
     );
 }
@@ -656,8 +698,8 @@ async fn native_zero_tools_is_not_an_error() {
     let lane = Lane::freeze(provider, ledger, scope(), &[policy], test_bind())
         .await
         .unwrap();
-    assert!(lane.is_empty());
-    assert_eq!(lane.registrations()[0].dropped, ["missing"]);
+    assert!(lane.entries.iter().all(|entry| entry.tools.is_empty()));
+    assert_eq!(lane.registrations[0].dropped, ["missing"]);
 }
 
 #[tokio::test]
@@ -672,7 +714,7 @@ async fn native_catalog_accepts_result_envelopes_from_other_tool_providers() {
     let lane = Lane::freeze(provider.clone(), ledger, scope(), &[policy], test_bind())
         .await
         .unwrap();
-    assert!(lane.registrations()[0].names.is_empty());
+    assert!(lane.entries[0].tools.is_empty());
     assert_eq!(provider.requests.lock().unwrap().len(), 1);
 }
 
@@ -802,7 +844,7 @@ async fn native_named_module_selection_registers_that_module() {
     .await
     .expect("a named module was not fetched directly");
     assert_eq!(
-        serde_json::to_value(lane.registrations()).unwrap(),
+        serde_json::to_value(&lane.registrations).unwrap(),
         json!([{"module_id":"repository","preset":"worker","names":["repo_read"],"dropped":[]}])
     );
     assert_eq!(*provider.targets.lock().unwrap(), ["repository"]);

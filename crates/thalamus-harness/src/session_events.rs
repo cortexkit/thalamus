@@ -26,8 +26,6 @@ use sha2::{Digest, Sha256};
 
 /// The module id that appears in every subject.
 pub const MODULE_ID: &str = "thalamus-harness";
-/// The contract version that ends every subject.
-pub const VERSION: &str = "v1";
 /// The longest `detail` accepted. Details are machine codes, not messages.
 pub const DETAIL_MAX_LEN: usize = 64;
 /// The longest scope `ref` accepted.
@@ -71,44 +69,6 @@ impl EventKind {
             Self::HostExited => "host_exited",
         }
     }
-}
-
-/// Checks an account token against the CortexKit bus naming rule `[a-z0-9][a-z0-9_]{0,62}`,
-/// the rule the bus uses when it derives an account's subjects and stream names.
-fn valid_account(acct: &str) -> bool {
-    let bytes = acct.as_bytes();
-    (1..=63).contains(&bytes.len())
-        && matches!(bytes[0], b'a'..=b'z' | b'0'..=b'9')
-        && bytes[1..]
-            .iter()
-            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'_'))
-}
-
-const INVALID_ACCOUNT: InvalidValue = InvalidValue("account must match [a-z0-9][a-z0-9_]{0,62}");
-
-/// The subject an event of `event` kind is published on for account `acct`:
-/// `ck.{acct}.event.thalamus-harness.{event}.v1`.
-///
-/// The account must match `[a-z0-9][a-z0-9_]{0,62}`. Anything else (empty, uppercase, a dot,
-/// a wildcard, whitespace, a control character) is refused rather than producing a subject
-/// that lands somewhere else.
-pub fn subject(acct: &str, event: EventKind) -> Result<String, InvalidValue> {
-    if !valid_account(acct) {
-        return Err(INVALID_ACCOUNT);
-    }
-    Ok(format!(
-        "ck.{acct}.event.{MODULE_ID}.{}.{VERSION}",
-        event.as_str()
-    ))
-}
-
-/// The stream the account's event subjects land on: `CK_{ACCT}_EVENT`, with the account
-/// token in ASCII uppercase (account `acme` gives `CK_ACME_EVENT`).
-pub fn stream(acct: &str) -> Result<String, InvalidValue> {
-    if !valid_account(acct) {
-        return Err(INVALID_ACCOUNT);
-    }
-    Ok(format!("CK_{}_EVENT", acct.to_ascii_uppercase()))
 }
 
 /// The harness running the session. Kept separate from the internal harness identity so an
@@ -595,10 +555,6 @@ impl SessionEvent {
             Self::Idle(_) => EventKind::Idle,
             Self::HostExited(_) => EventKind::HostExited,
         }
-    }
-    /// The subject this event is published on for account `acct`.
-    pub fn subject(&self, acct: &str) -> Result<String, InvalidValue> {
-        subject(acct, self.kind())
     }
     /// The exact payload bytes: compact JSON, fields in wire order, absent optional fields
     /// left out. Every value an event can hold is valid by construction, so whatever this
