@@ -74,7 +74,7 @@ export THALAMUS_SUBCONSCIOUS_BIN="$WORK/bin/ck-subc" THALAMUS_STAGING_CK_BIN="$W
 printf 'pinned daemon source: %s (%s)\n' "$PIN" "$(git -C "$THALAMUS_SUBCONSCIOUS_ROOT" status --porcelain)"
 
 build_card() {
-  local source=$1 label=$2 output=$WORK/bin/$2/ck-thalamus-harness
+  local source=$1 output=$WORK/bin/$2/ck-thalamus-harness
   build_in_own_target "$source" -p thalamus-harness-module --bin ck-thalamus-harness
   mkdir -p "$(dirname "$output")"
   cp "$(target_directory "$source")/release/ck-thalamus-harness" "$output"
