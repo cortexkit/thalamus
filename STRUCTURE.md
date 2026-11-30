@@ -118,10 +118,10 @@ Tests marked `#[ignore]` that name `THALAMUS_OPENCODE2_BIN`, `PI_BIN` or
 `THALAMUS_CLAUDE_CODE_BIN` drive a real OpenCode 2, Pi or Claude Code with a loopback
 stand-in model. Each needs its pinned version:
 
-- **OpenCode 2.4.2:** `probes/opencode-linux/fetch.sh <folder> 2.4.2` fetches the Linux
-  build and checks its digests; set `THALAMUS_OPENCODE2_BIN=<folder>/opencode`. The
-  script's default is 2.4.2; 2.4.1 is still accepted for rollback. Pass `2.3.2`
-  explicitly for probes that name that version.
+- **OpenCode 2.4.3:** `probes/opencode-linux/fetch.sh <folder>` fetches the default
+  Linux build and checks its digests; set `THALAMUS_OPENCODE2_BIN=<folder>/opencode`.
+  Pass `2.4.2` explicitly for rollback; `2.4.1` is still accepted, and probes that
+  name `2.3.2` need that version explicitly.
 - **Pi 1.7.0:** `npm ci` in `pi-extension/thalamus`, then
   `PI_BIN=$PWD/pi-extension/thalamus/node_modules/.bin/pi`. Hosted heads still
   accept Pi 1.6.1 and 1.6.0 for rollback.
@@ -132,7 +132,7 @@ stand-in model. Each needs its pinned version:
   `THALAMUS_CC_MID_TURN_RESUME_BIN=<rollback-folder>/claude`.
 
 Run the ones covering a change to a host, its plugin or its extension. For example,
-set `OPENCODE_BIN` to the staged OpenCode 2.4.2 executable and run:
+set `OPENCODE_BIN` to the staged OpenCode 2.4.3 executable and run:
 
 ```sh
 THALAMUS_OPENCODE2_BIN="$OPENCODE_BIN" cargo test --locked -p thalamus-harness-module \

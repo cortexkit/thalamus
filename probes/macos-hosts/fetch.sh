@@ -6,9 +6,9 @@ ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 MODE=${1:?usage: fetch.sh download <bundle> [version] | stage <bundle> <destination> [version]}
 BUNDLE=${2:?bundle folder}
 case "$MODE" in
-  download) OC_VERSION=${3:-${MACOS_OPENCODE_VERSION:-2.4.2}} ;;
+  download) OC_VERSION=${3:-${MACOS_OPENCODE_VERSION:-2.4.3}} ;;
   # The restart-survival runner can select a non-default bundle through its environment.
-  stage) OC_VERSION=${4:-${MACOS_OPENCODE_VERSION:-2.4.2}} ;;
+  stage) OC_VERSION=${4:-${MACOS_OPENCODE_VERSION:-2.4.3}} ;;
   *) echo "unknown mode: $MODE" >&2; exit 2 ;;
 esac
 case "$OC_VERSION" in
@@ -23,6 +23,10 @@ case "$OC_VERSION" in
   2.4.2)
     OC_INTEGRITY='sha512-vQr0GEmoWTqtd1u0JTmakB9Gy4E1gXGssEPTNc4rJAcXpWhcjnXaDqJ8VgD8cuC/qLz9BTC8aiGhEALMJ32GcA=='
     OC_SHA256=9b6f58a81c3f151496f7001fd355020e9e92e9b89681fade4c6f100e09bc8e2e
+    ;;
+  2.4.3)
+    OC_INTEGRITY='sha512-KFNPhfu4arZQU2wbR0pSfXzzuMuwXHp0WyVnsxAk/RPiVtkDxFbtJFGmBa7+TREyvpCER3on0W/US7eqo4HZEw=='
+    OC_SHA256=2e6df47d81d3e5783a4d559ae9d502efe6f62c0a29a9497daa931106366c10f8
     ;;
   *) echo "Unsupported OpenCode version: $OC_VERSION" >&2; exit 2 ;;
 esac

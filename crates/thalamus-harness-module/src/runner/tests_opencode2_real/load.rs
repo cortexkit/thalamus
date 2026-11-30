@@ -23,7 +23,7 @@ fn percentile(values: &mut [u64], p: usize) -> u64 {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "measurement: needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "measurement: needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn opencode2_server_cost_by_concurrent_capped_sessions() {
     let counts: Vec<usize> = std::env::var("THALAMUS_LOAD_SESSIONS")
         .unwrap_or_else(|_| "8".into())

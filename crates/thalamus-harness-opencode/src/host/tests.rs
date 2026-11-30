@@ -792,7 +792,7 @@ fn launch_disables_automations_using_the_versions_config_schema() {
     let older = launch_settings(None, "2.3.2").unwrap();
     assert!(older.get("automations").is_none());
     assert_eq!(older["experimental"]["automations"], false);
-    for version in ["2.4.1", "2.4.2"] {
+    for version in ["2.4.1", "2.4.2", "2.4.3"] {
         let newer = launch_settings(None, version).unwrap();
         assert_eq!(newer["experimental"]["automations"], false);
         assert_eq!(newer["automations"], false);
@@ -800,8 +800,8 @@ fn launch_disables_automations_using_the_versions_config_schema() {
 }
 
 #[test]
-fn launch_keeps_assistant_parts_inline_on_both_pinned_versions() {
-    for version in ["2.3.2", "2.4.1", "2.4.2"] {
+fn launch_keeps_assistant_parts_inline_on_pinned_versions() {
+    for version in ["2.3.2", "2.4.1", "2.4.2", "2.4.3"] {
         let settings = launch_settings(None, version).unwrap();
         assert_eq!(settings["experimental"]["part_rows"], false, "{version}");
     }

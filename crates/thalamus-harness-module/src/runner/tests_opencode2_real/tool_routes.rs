@@ -2,7 +2,7 @@ use super::*;
 use crate::runner::test_fakes::{record_tool_routes_sample, ROUTED_TEST_PROVIDER};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_tool_routes_reach_the_model_and_readers() {
     let rig = Rig::start("real-opencode2-tool-routes").await;
     let binding = rig.binding("ses_routedtool01");

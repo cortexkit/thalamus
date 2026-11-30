@@ -268,7 +268,7 @@ async fn check_view(label: &str, replacement: Replacement, below_marker: bool) {
 /// A view can summarize a screenshot's text and leave its image out. The output
 /// replacement must not make the following attachments replacement stale.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_tool_result_view_replaces_output_then_removes_attachments() {
     check_view(
         "real-oc2-view-output-images",
@@ -279,20 +279,20 @@ async fn real_opencode2_tool_result_view_replaces_output_then_removes_attachment
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_tool_result_view_removes_attachments_only() {
     check_view("real-oc2-view-images", Replacement::NoImages, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_tool_result_view_replaces_output_only() {
     // A newly applied view replaces only text: the stored image must stay.
     check_view("real-oc2-view-output", Replacement::Output, false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_tool_result_view_replaces_output_then_keeps_one_attachment() {
     check_view(
         "real-oc2-view-keep-image",
@@ -303,7 +303,7 @@ async fn real_opencode2_tool_result_view_replaces_output_then_keeps_one_attachme
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_tool_result_view_restores_both_edits_below_a_marker() {
     check_view("real-oc2-view-marker", Replacement::OutputAndNoImages, true).await;
 }

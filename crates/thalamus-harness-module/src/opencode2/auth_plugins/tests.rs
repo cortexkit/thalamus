@@ -154,14 +154,14 @@ async fn check_relay_families(sign_in_update: bool) {
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN"]
+#[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN"]
 async fn real_opencode2_relay_grant_matches_the_servers_configured_plugins() {
     check_relay_families(false).await;
 }
 
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN"]
+#[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN"]
 async fn real_opencode2_sign_in_update_gets_a_grant_for_only_the_plugins_it_checks() {
     check_relay_families(true).await;
 }

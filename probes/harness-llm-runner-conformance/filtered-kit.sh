@@ -118,7 +118,7 @@ export THALAMUS_SUBCONSCIOUS_ROOT="$work/sub"
 # KIT_HOST=claude-code runs the kit's sessions on Claude Code instead of OpenCode 2.
 case "${KIT_HOST:-opencode2}" in
 opencode2)
-    "$root/probes/opencode-linux/fetch.sh" "$work/opencode" "${KIT_OPENCODE_VERSION:-2.4.2}"
+    "$root/probes/opencode-linux/fetch.sh" "$work/opencode" "${KIT_OPENCODE_VERSION:-2.4.3}"
     export THALAMUS_OPENCODE2_BIN="$work/opencode/opencode"
     ;;
 claude-code)

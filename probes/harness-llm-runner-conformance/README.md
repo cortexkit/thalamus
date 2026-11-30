@@ -2,7 +2,7 @@
 
 `real_runner_conformance` (`tests/live.rs`) runs the pinned conformance kit against the real
 `ck-thalamus-harness`, running as the `thalamus-harness` module and hosting its sessions
-on a stock OpenCode **2.4.2** server, or, with `KIT_HOST=claude-code`, on real Claude
+on a stock OpenCode **2.4.3** server, or, with `KIT_HOST=claude-code`, on real Claude
 Code **2.1.332** (see [Claude Code](#claude-code)), or, with `KIT_HOST=pi`, on real
 Pi **1.7.0** for [send-created sessions](#pi). It is an opt-in, Linux-only test
 (`#[ignore]`d, and compiled only on Linux), not a CI job. `real_runner_preflight_spawn` only checks
@@ -33,7 +33,8 @@ the tool providers `conformance-tools` (`conformance_echo`) and `conformance-com
 through `cortexkit_test_support::ckdev_binary`.
 
 The module's configuration names the OpenCode binary (`THALAMUS_OPENCODE2_BIN`,
-whose `--version` must be `opencode v2.4.2`, `opencode v2.4.1`, or `opencode v2.3.2`) and the repository's
+whose `--version` must be `opencode v2.4.3`, `opencode v2.4.2`, `opencode v2.4.1`, or
+`opencode v2.3.2`) and the repository's
 `opencode2-plugin/thalamus`. The server's providers point at a loopback model in the
 test process that answers the kit's scripts over both the OpenAI-compatible and the
 Anthropic Messages protocols, so no provider account or network is used. Routes are
@@ -297,10 +298,10 @@ export PI_BIN="$PWD/pi-extension/thalamus/node_modules/.bin/pi"
 To run with OpenCode:
 
 ```sh
-probes/opencode-linux/fetch.sh "$CARGO_TARGET_DIR/opencode-linux-2.4.2"
+probes/opencode-linux/fetch.sh "$CARGO_TARGET_DIR/opencode-linux-2.4.3"
 probes/harness-llm-runner-conformance/linux-kit.sh \
   "$SUBC_REPO" \
-  "$CARGO_TARGET_DIR/opencode-linux-2.4.2/opencode"
+  "$CARGO_TARGET_DIR/opencode-linux-2.4.3/opencode"
 ```
 
 To test Claude Code instead of OpenCode, stage Claude Code 2.1.332 and pass its `claude` binary:
@@ -312,7 +313,7 @@ KIT_HOST=claude-code probes/harness-llm-runner-conformance/linux-kit.sh \
   "$CARGO_TARGET_DIR/claude-code-linux-2.1.332/claude"
 ```
 
-`probes/opencode-linux/fetch.sh` downloads OpenCode 2.4.2's Linux x64 package by default and
+`probes/opencode-linux/fetch.sh` downloads OpenCode 2.4.3's Linux x64 package by default and
 checks the archive's and the binary's SHA-256 before staging it. `linux-kit.sh` takes
 the subconscious repository, the selected host executable and, optionally, the daemon
 commit it expects. It extracts the pinned daemon commit into job storage without touching the
@@ -347,7 +348,7 @@ KIT_CASES=attachments_restart_gone,crash_at_Terminal \
 
 The kit has no case-selection API, so the script extracts the kit crate the lockfile
 pins, checks its checksum and filters only the loop over its cases; case bodies and
-assertions are unchanged. It fetches OpenCode 2.4.2 by default, or Claude Code 2.1.332 with
+assertions are unchanged. It fetches OpenCode 2.4.3 by default, or Claude Code 2.1.332 with
 `KIT_HOST=claude-code`. For OpenCode, `KIT_OPENCODE_VERSION` can select 2.3.2 or 2.4.1
 instead. The fetcher also accepts 2.4.3, but the conformance rig rejects that version.
 The daemon source defaults to a checkout of subconscious beside

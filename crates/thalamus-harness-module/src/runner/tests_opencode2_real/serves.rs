@@ -1,7 +1,7 @@
 use super::*;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN and a private stand-in provider"]
+#[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN and a private stand-in provider"]
 async fn real_opencode2_serves_uses_the_catalog_and_excludes_an_unsupported_driver() {
     let root = crate::tests::scratch::scratch("real-opencode2-serves");
     let (store, ledger) = crate::tests::open(&root.join("store.db"));
@@ -9,7 +9,7 @@ async fn real_opencode2_serves_uses_the_catalog_and_excludes_an_unsupported_driv
     let (_model, port) = stand_in_model(&repo, false);
     let config = crate::opencode2::Config {
         executable: std::env::var_os("THALAMUS_OPENCODE2_BIN")
-            .expect("set THALAMUS_OPENCODE2_BIN to OpenCode 2.4.2")
+            .expect("set THALAMUS_OPENCODE2_BIN to OpenCode 2.4.3")
             .into(),
         plugin: repo.join("opencode2-plugin/thalamus"),
         loader: None,

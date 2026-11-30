@@ -291,7 +291,7 @@ async fn raw_reads(rig: &mut Rig, id: &str) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "real OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN background-fill measurement; release, alone, --nocapture"]
+#[ignore = "real OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN background-fill measurement; release, alone, --nocapture"]
 async fn opencode2_number_fill_host_cost() {
     if cfg!(debug_assertions) {
         panic!("measure a release build");

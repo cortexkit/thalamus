@@ -974,19 +974,19 @@ async fn measure(size: usize) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "measurement: real OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN, Linux, release, run alone with output"]
+#[ignore = "measurement: real OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN, Linux, release, run alone with output"]
 async fn opencode2_runner_cost_at_48000_messages() {
     measure(48_000).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "measurement: real OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN, Linux, release, run alone with output"]
+#[ignore = "measurement: real OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN, Linux, release, run alone with output"]
 async fn opencode2_runner_cost_at_123000_messages() {
     measure(123_000).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "measurement: real OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN, Linux, release, run alone with output"]
+#[ignore = "measurement: real OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN, Linux, release, run alone with output"]
 async fn opencode2_runner_cost_at_240000_messages() {
     measure(240_000).await;
 }
@@ -1152,7 +1152,7 @@ async fn measure_moved_rows(size: usize) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "measurement: real OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN, Linux, release, run alone with output"]
+#[ignore = "measurement: real OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN, Linux, release, run alone with output"]
 async fn opencode2_moved_rows_intake_cost_at_123000_messages() {
     measure_moved_rows(123_000).await;
 }

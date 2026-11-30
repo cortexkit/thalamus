@@ -131,7 +131,7 @@ export default {id: 'test-claude-instructions', setup() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_does_not_load_a_plugin_from_the_private_project() {
     let reporter = crate::tests::scratch::scratch("real-opencode2-project-seal-reporter");
     let report = reporter.join("flags.json");

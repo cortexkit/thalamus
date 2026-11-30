@@ -144,10 +144,11 @@ folder. A plugin, including an auth plugin, can act for every session on its own
 server, not only the one whose request it handles. Both servers use the same module
 identity and can have the same auth plugins; they are not separate credential principals.
 Inherited `OPENCODE_*`, `SUBC_*` and `THALAMUS_*` variables and common provider
-keys are cleared, both OpenCode 2.4.2 project-config switches are pinned, external
-skills are off, and every
-built-in tool is removed. The module runs the plan's tools through their providers
-under the session's scope. The plugin token stays out of the
+keys are cleared. To prevent OpenCode from loading project configuration, the
+module sets `OPENCODE_DISABLE_PROJECT_CONFIG` and `OPENCODE_CONFIG_PROJECT_DISABLE`
+to `true`. External skills are off, and every built-in tool is removed.
+The module runs tools from the session's plan through their providers under the
+session's scope. The plugin token stays out of the
 shell the model's tools run in (`bridge_token_reaches_bridge_only_through_inherited_fd`
 and `real_opencode2_bridge_token_stays_out_of_tool_shell` in
 `thalamus-harness-opencode`). The holder copies a host's output into its host log.

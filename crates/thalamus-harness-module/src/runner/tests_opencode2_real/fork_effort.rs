@@ -5,7 +5,7 @@ use crate::runner::fork::effort::RecordedModel;
 /// carries the head's request as its prefix and one inline effort change before the question,
 /// and keeps the head's top-level effort, so the head's cached prefix still matches.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN and python3"]
+#[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN and python3"]
 async fn real_opencode2_fork_effort_handoff_lowers_the_question_variant() {
     let rig = Rig::start_claude("real-opencode2-fork-effort").await;
     let binding = rig.binding("fork-effort");

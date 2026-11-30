@@ -16,7 +16,7 @@ fn part(entry: &Value) -> Option<&Value> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_recounts_after_an_unrun_tool() {
     let reports = super::super::moved_script_marker::Reports::default();
     tracing::subscriber::set_global_default(tracing_subscriber::registry().with(reports.clone()))

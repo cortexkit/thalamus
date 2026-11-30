@@ -67,7 +67,7 @@ class Selection(unittest.TestCase):
             write("Cargo.toml", f'[workspace.metadata.subc-test-daemon]\nrev = "{pin}"\n')
             write("pi-extension/thalamus/package.json", '{"devDependencies":{"@earendil-works/pi-coding-agent":"1.7.0"}}')
             pi = write("bin/pi", "#!/bin/sh\necho 1.7.0\n", 0o755)
-            opencode = write("bin/opencode", "#!/bin/sh\necho 'opencode v2.4.2'\n", 0o755)
+            opencode = write("bin/opencode", "#!/bin/sh\necho 'opencode v2.4.3'\n", 0o755)
             claude = write("bin/claude", "#!/bin/sh\necho '2.1.332 (Claude Code)'\n", 0o755)
             for name, executable in [("opencode", opencode), ("claude-code", claude)]:
                 write(f"probes/{name}-linux/fetch.sh", f'mkdir -p "$1"; cp "{executable}" "$1/"\n')

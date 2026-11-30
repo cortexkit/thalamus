@@ -57,7 +57,7 @@ fn snapshot(rig: &Rig, binding: &super::super::Binding) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_run_started_behind_a_waiting_steer_is_active_while_its_turn_runs() {
     let rig = Rig::start("real-oc-steer-before-start").await;
     let binding = rig.binding("ses_steerbeforestart1");

@@ -364,7 +364,7 @@ async fn seed(rig: &mut Rig, id: &str, size: usize) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; a probe of the holder's connections, Linux only"]
+#[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; a probe of the holder's connections, Linux only"]
 async fn real_opencode2_probe_subscribe_replay_and_the_holders_connections() {
     const ID: &str = "ses_replayreach";
     let size: usize = std::env::var("SUBSCRIBE_REPLAY_MESSAGES")

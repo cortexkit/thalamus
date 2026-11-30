@@ -7,7 +7,7 @@ use super::*;
 /// session's request in the same server process teaches the class, as another agent's
 /// does on a shared server, rather than refusing the step at once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_first_request_after_a_marker_on_a_fresh_server_keeps_the_photo() {
     use base64::Engine;
     use cortexkit_role_compaction::read::Role;

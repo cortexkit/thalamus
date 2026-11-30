@@ -23,7 +23,7 @@ fn rows(rig: &Rig, native: &str) -> Vec<Value> {
 /// is refused (`thalamus_rows_unavailable`), no turn reaches the model, and so OpenCode
 /// never gets to complete the reply either: the session stays stuck.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_marker_after_a_killed_servers_reply_answers_its_rows() {
     use cortexkit_role_compaction::read::Role;
     use cortexkit_role_compaction::view::{Edit, EditOp, InsertAt, InsertedMessage, View};

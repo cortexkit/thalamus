@@ -6,7 +6,7 @@ use subc_protocol::manifest::ExecutionMode;
 /// A mutating call recorded just before the module stops never reaches its provider.
 /// When the same server reconnects, its turn can continue despite the long call deadline.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN and a holder image; loopback stand-in model and provider"]
+#[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN and a holder image; loopback stand-in model and provider"]
 async fn real_opencode2_an_undelivered_dispatch_is_answered_after_restart() {
     let mut rig = Rig::start("real-opencode2-undelivered-tool").await;
     *rig.provider.execution_modes.lock().unwrap() =

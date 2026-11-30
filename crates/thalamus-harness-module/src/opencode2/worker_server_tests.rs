@@ -98,7 +98,7 @@ fn assert_answered(step: &StepExchange) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_worker_burst_keeps_head_exchanges_on_their_own_endpoint() {
     let rig = dual_rig("real-opencode2-worker-burst").await;
     let head = head_binding(&rig);
@@ -251,7 +251,7 @@ async fn real_opencode2_worker_burst_keeps_head_exchanges_on_their_own_endpoint(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_both_held_servers_finish_their_in_flight_turns_after_restart() {
     let rig = dual_rig("real-opencode2-two-held-servers").await;
     let head = head_binding(&rig);

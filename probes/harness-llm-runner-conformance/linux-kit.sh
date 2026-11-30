@@ -14,7 +14,7 @@ if [[ -n ${KIT_CASES:-} ]]; then
 fi
 
 # KIT_HOST=claude-code runs the kit's sessions on Claude Code; HOST_BINARY is then Claude
-# Code 2.1.332 (probes/claude-code-linux/fetch.sh) instead of OpenCode 2.3.2, 2.4.1 or 2.4.2.
+# Code 2.1.332 (probes/claude-code-linux/fetch.sh) instead of OpenCode.
 if [[ $# -lt 2 || $# -gt 3 || $(uname -s) != Linux ]]; then
     echo "Usage (Linux only): PI_BIN=PI_BINARY [KIT_HOST=claude-code] $0 SUBCONSCIOUS_REPOSITORY HOST_BINARY [DAEMON_PIN]" >&2
     exit 2
@@ -28,8 +28,8 @@ case "$KIT_HOST" in
 opencode2)
     export THALAMUS_OPENCODE2_BIN="$host_binary"
     case $("$host_binary" --version) in
-        'opencode v2.3.2'|'opencode v2.4.1'|'opencode v2.4.2') ;;
-        *) echo "Expected OpenCode 2.3.2, 2.4.1 or 2.4.2: $host_binary" >&2; exit 2 ;;
+        'opencode v2.3.2'|'opencode v2.4.1'|'opencode v2.4.2'|'opencode v2.4.3') ;;
+        *) echo "Expected OpenCode 2.3.2, 2.4.1, 2.4.2 or 2.4.3: $host_binary" >&2; exit 2 ;;
     esac
     real_tests='test(/^runner::tests_opencode2_real::/) and not test(/::(long_session_cost::|opencode2_turn_cost_at_1k_and_150k_messages$|opencode2_turn_cost_by_turns_taken$|opencode2_unasked_step_cost_by_window_size$|opencode2_server_cost_by_concurrent_capped_sessions$)/)'
     real_label=OpenCode
@@ -84,7 +84,7 @@ if [[ $KIT_HOST == claude-code ]]; then
     rollback_dir="$root/target/claude-code-linux-2.1.331"
     bash "$root/probes/claude-code-linux/fetch.sh" "$rollback_dir" 2.1.331
     export THALAMUS_CC_MID_TURN_RESUME_BIN="$rollback_dir/claude"
-    opencode_version=${KIT_OPENCODE_VERSION:-2.4.2}
+    opencode_version=${KIT_OPENCODE_VERSION:-2.4.3}
     opencode_dir="$root/target/opencode-linux-$opencode_version"
     bash "$root/probes/opencode-linux/fetch.sh" "$opencode_dir" "$opencode_version"
     THALAMUS_OPENCODE2_BIN="$opencode_dir/opencode"

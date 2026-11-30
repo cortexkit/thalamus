@@ -131,7 +131,7 @@ async fn loaded(rig: &Rig, plugin: &Path) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; real loader and loopback model"]
+#[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; real loader and loopback model"]
 async fn real_opencode2_auth_plugins_update_and_rollback_keep_the_server() {
     let folder = crate::tests::scratch::scratch("auth-swap-plugins");
     let report = folder.join("report.jsonl");
@@ -188,7 +188,7 @@ async fn real_opencode2_auth_plugins_update_and_rollback_keep_the_server() {
 /// records its launch facts, so the next start applies a sign-in plugin update in place
 /// rather than replacing the server.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; real loader and loopback model"]
+#[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; real loader and loopback model"]
 async fn real_opencode2_auth_plugins_update_in_place_on_a_server_launched_before_the_sidecar() {
     let folder = crate::tests::scratch::scratch("auth-swap-no-sidecar");
     let report = folder.join("report.jsonl");
@@ -223,7 +223,7 @@ async fn real_opencode2_auth_plugins_update_in_place_on_a_server_launched_before
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; real loader and loopback model"]
+#[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; real loader and loopback model"]
 async fn real_opencode2_auth_plugins_failed_load_keeps_config_and_names_health() {
     let folder = crate::tests::scratch::scratch("auth-fail-plugins");
     let report = folder.join("report.jsonl");
@@ -261,7 +261,7 @@ async fn real_opencode2_auth_plugins_failed_load_keeps_config_and_names_health()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; real loader and loopback model"]
+#[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; real loader and loopback model"]
 async fn real_opencode2_auth_plugins_interrupted_commit_rewrites_the_earlier_config() {
     let folder = crate::tests::scratch::scratch("auth-interrupted-plugins");
     let report = folder.join("report.jsonl");

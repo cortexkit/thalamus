@@ -1336,7 +1336,7 @@ async fn check_handed_back_turn(captures: impl Fn() -> Vec<Value>, key: &str, me
 /// completes, and when the work finishes its result reaches the model as a notice from
 /// the provider naming the call.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_the_persons_steer_hands_back_a_waiting_call() {
     use super::tests_opencode2_real::{model, plan, Rig};
     let rig = Rig::start("real-opencode2-call-yield").await;
@@ -1398,7 +1398,7 @@ const URGENT_ASK_SECONDS: u64 = cortexkit_role_tool_provider::CALL_YIELD_DEADLIN
 /// it, the run completes, and when the work finishes its result reaches the model as a
 /// notice from the provider naming the call.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_the_owners_urgent_message_hands_back_a_waiting_call() {
     use super::tests_opencode2_real::{model, plan, Rig};
     let rig = Rig::start("real-opencode2-notice-yield").await;
@@ -1453,7 +1453,7 @@ fn check_stop_reply(reply: &Value) {
 /// a call is out, then asks each provider of the plan to stop its work, and a repeat of
 /// the request answers the same reply without asking again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_stop_all_ends_the_turn_and_stops_every_provider() {
     use super::tests_opencode2_real::{model, plan, Rig};
     let rig = Rig::start("real-opencode2-stop-all").await;

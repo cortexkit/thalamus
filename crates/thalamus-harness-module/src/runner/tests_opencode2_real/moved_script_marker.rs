@@ -682,7 +682,7 @@ async fn moved_turn(with_marker: bool, size: usize, reports: &Reports) -> Option
 /// A hand-written checkpoint must not substitute its summary for the provider's view;
 /// the module's later marker must preserve both numbering and the provider cache prefix.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.4.2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_moved_head_with_a_script_marker() {
     let reports = Reports::default();
     let subscriber = tracing_subscriber::registry().with(reports.clone()).with(
