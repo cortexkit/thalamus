@@ -94,13 +94,12 @@ python3 probes/rollback_floor_check.py \
   --rollback <rollback copy>
 ```
 
-- Exit `0`: safe for the store. By the chains each binary reports, the staged build can
-  open the store, and the rollback copy can open it after the staged build has migrated
-  it.
+- Exit `0`: the chain, removals-journal and pruned-history checks all passed. This is
+  a preflight, not a trial open of the store by either binary.
 - Exit `1`: refused. The report names each namespace, and ends with one line per
-  refusal, `REFUSAL <namespace> <required version> <code>`. Do not deploy: either the
-  staged build cannot open the store, or it would migrate the store past what the
-  rollback copy can read.
+  refusal, `REFUSAL <namespace> <required version> <code>`. Do not deploy: a migration
+  chain is incompatible, the removals journal is missing or incomplete, or a binary
+  cannot handle the store's pruned runner history.
 - Exit `2`: could not measure. Treat it as refused. This includes a rollback copy that
   can't report its chains: missing, not runnable, too slow, or printing something else.
 

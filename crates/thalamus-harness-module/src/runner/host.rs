@@ -1080,16 +1080,6 @@ pub trait Host: Send + Sync {
     ) -> Result<bool, crate::Error> {
         Ok(false)
     }
-    /// Store host messages verbatim in the host's own history: OpenCode's native
-    /// compaction marker. A host without one refuses.
-    async fn write_marker(
-        &self,
-        _key: &str,
-        _session: &SessionId,
-        _messages: &[Value],
-    ) -> Result<(), crate::Error> {
-        Err("native marker unsupported".into())
-    }
     /// Write the session's history, as the host itself keeps or exports it, into `file`, a
     /// staged owner-only file in the import folder (`session.export`). `content` is where
     /// the runner recorded the session's messages live, and `newest` the newest message

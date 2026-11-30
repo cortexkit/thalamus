@@ -133,4 +133,4 @@ tokio = { workspace = true, features = ["test-util"] }
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
 # Process CPU time (`ClockId::ProcessCPUTime`) for the step-cost measurements.
-rustix = { version = "1", features = ["fs", "time"] }
+rustix = { version = "1", features = ["time"] }
