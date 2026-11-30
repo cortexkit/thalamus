@@ -8,10 +8,10 @@
 //! The conformance rig arms one point by writing its exact name (one of
 //! `cortexkit_role_llm_runner::points`) to `arm` in the owner-only directory named by
 //! [`CRASH_DIR_ENV`]. When the runner reaches that point, immediately after the durable
-//! write that defines it, the process stops itself with SIGSTOP. Only then does a
-//! helper publish `reached`, holding the point, PID and kernel creation identity. The rig answers by
-//! killing the stopped process with SIGKILL, so nothing after the point can reach
-//! storage, and then restarts the runner on the same state root.
+//! write that defines it, a helper stops the process before publishing `reached`, which
+//! holds the point, PID and kernel creation identity. The rig kills the stopped runner
+//! and restarts it on the same state root. At `RELEASE_PENDING` the marker is published
+//! without stopping, so the pending reply can reach the rig before it kills the runner.
 
 use std::{
     io::Write,

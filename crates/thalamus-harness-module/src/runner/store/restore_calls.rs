@@ -1,8 +1,8 @@
-//! The host messages a restored store didn't hold when a held session was repaired
-//! (design §6, restore step 6). A held host outlives a restart, so its history can hold
-//! messages the restored copy of the store lost, or that the host wrote while the module
-//! was away. A tool call in one of them may have been sent to its provider before the
-//! restore, and the record that would say so went with it. So an `execute` whose key names
+//! The host messages a restored store didn't hold when a held session was repaired.
+//! A held host can outlive a restart, so its history can hold messages the restored
+//! copy lost, or messages the host wrote while the module was away. A tool call in one
+//! of them may have been sent to its provider before the restore without leaving a record
+//! in the restored copy. So an `execute` whose key names
 //! one of these messages, and that the restored store has no record of, is answered that
 //! the call may have run, and is never sent.
 //!

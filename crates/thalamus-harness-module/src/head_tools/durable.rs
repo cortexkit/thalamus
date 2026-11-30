@@ -556,7 +556,7 @@ impl HeadTools {
         }
         // A call in a host message the store lacked when a restore's repair checked the
         // session may have been sent before the restore, whose record went with it: it is
-        // answered that it may have run, and never sent (design §6, restore step 6).
+        // answered that it may have run, and never sent.
         match self.runner.call_before_restore(reference, key) {
             Ok(false) => {}
             Ok(true) => {

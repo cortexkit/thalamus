@@ -1,22 +1,22 @@
-//! Descriptor reads (`session.read` and `session.resolve` with `media: "descriptors"`),
-//! computed once when a runner takes a message in.
+//! Payload references and digests for descriptor reads (`session.read` and
+//! `session.resolve` with `media: "descriptors"`).
 //!
 //! A descriptors read serves each message with its large payloads replaced in place by
 //! references (`media_ref`, `text_ref`, `args_ref`, `reasoning_ref`), and carries the
 //! message's and every top-level part's content digest over the *inline* bytes. Both
-//! the digests and the references need the full payload bytes, so they are computed
-//! here at intake and stored with the entry. A later read never decodes or hashes a
-//! payload again: it starts from [`Described::base`], which already has every media
-//! payload and every payload over [`PART_INLINE_MAX`] replaced, and only applies the
+//! the digests and the references need the full payload bytes. Normally intake computes
+//! and stores them; a read reuses them to rebuild [`Described::base`], which replaces
+//! media payloads and payloads over [`PART_INLINE_MAX`]. The read then applies the
 //! per-message fallback (smaller payloads described largest first until the message
-//! fits [`DESCRIPTOR_MESSAGE_MAX`]) using references that were hashed at intake.
+//! fits [`DESCRIPTOR_MESSAGE_MAX`]). A read can fill a missing record from an older
+//! entry, or describe a cleaned reply afresh if its record still describes the old body.
 //!
 //! Splitting [`descriptors::describe`] into these two calls gives exactly the answer of
 //! one call over the inline message: its first pass replaces the same payloads, and its
 //! fallback then sees the same sizes and the same payload order.
 //!
-//! The schema adapters (which JSON locations hold payloads) live with each runner; the
-//! helpers below are the pieces both of them use.
+//! The harness-specific entry codecs identify which JSON locations hold payloads.
+//! They share the helpers below.
 
 use base64::Engine as _;
 pub use cortexkit_role_llm_runner::read::descriptors::{

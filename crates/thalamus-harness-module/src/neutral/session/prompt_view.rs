@@ -8,12 +8,11 @@
 //! make the next request rewrite the prompt cache a second time. So the reading names the
 //! view its request was rendered with.
 //!
-//! Every model request of a compacting session is rendered from the runner's step answer.
-//! Each step answer records the view version it rendered with, and the ordinal of the
-//! newest stored message when it answered. The request's reply is stored after that
-//! message, so the step that produced a reply is the latest one recorded whose ordinal is
-//! below the reply's. The records live in memory only: after a restart, or once a reply's
-//! step has rolled out of the list, a reading names no view rather than a guessed one.
+//! For requests rendered from a runner step answer, the runner records the applied view
+//! version and the ordinal of the newest message stored when it answered. The reply is
+//! stored after that message, so a lookup takes the latest recorded step whose ordinal
+//! is below the reply's. These records live in memory only. If no such step remains,
+//! the lookup returns no view.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;

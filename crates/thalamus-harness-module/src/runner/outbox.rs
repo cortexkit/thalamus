@@ -1,14 +1,14 @@
-//! The plugins' report queues (design §3, "Outbox"). A plugin that can't reach the module
-//! keeps its step refusals and render reports in a durable queue, keyed by run, step and
-//! attempt, and sends the queue to the module first when it attaches again. The module
-//! applies each entry once and acknowledges it; an entry made before the store was
-//! restored is acknowledged as discarded and never applied.
+//! A plugin that can't reach the module keeps its step refusals and render reports in a
+//! durable queue, keyed by run, step and attempt, and sends the queue to the module first
+//! when it attaches again. The module skips an entry if its acknowledgement is still
+//! stored. The store's epoch changes on restore, so the module discards reports that
+//! carry an epoch token that no longer matches.
 //!
 //! A plugin says whether it keeps a queue: Pi's extension in its open, OpenCode 2's plugin
-//! in every request. Only for a session whose plugin said so does this instance's recovery
-//! of the session wait for the queue to drain, so that no run is sealed and nothing is
-//! dispatched before the reports the plugin holds are applied. A plugin that says nothing
-//! (an older one, or a rolled-back one) is served as before and never waited for.
+//! in every request. Recovery waits for a declared queue on an attached host with a live
+//! run. It can proceed without a drain after the wait expires, or immediately if the
+//! OpenCode 2 queue is already empty. Older plugins that do not declare a queue do not
+//! trigger the wait.
 use super::*;
 use std::collections::{BTreeSet, HashMap};
 

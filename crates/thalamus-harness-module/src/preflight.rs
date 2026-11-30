@@ -1,5 +1,4 @@
-//! The start's compatibility preflight (design §2 step 4, which revision 6 rule 4 moves
-//! before anything changes; the chair ruling on store operations).
+//! Startup compatibility checks before opening the store or attaching to held hosts.
 //!
 //! A start runs it after the daemon handshake and before it opens the store, so a build
 //! that can't serve what an earlier instance left behind refuses before it displaces

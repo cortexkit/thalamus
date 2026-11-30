@@ -1,10 +1,10 @@
-//! Restore reconcile for sessions on held hosts (design §6, restore steps 2-4).
+//! Reconciling restored sessions with the history of their held hosts.
 //!
 //! When a start finds its store restored from an older copy while a held host outlived the
 //! restart, the host's history may be ahead of the store, behind it, or on another line.
 //! Each such session is gated until it is reconciled: its host's message ids are read
-//! newest first, in bounded pages, and only back to the store's newest message id, so the
-//! cost follows the divergence and not the history's length. Then:
+//! newest first, in bounded pages, until the first id the store holds or until the host's
+//! history ends. Then:
 //! - **in sync**: the host's newest message is the store's newest;
 //! - **ahead**: the store's newest is found further back, so the host's newer messages are
 //!   caught up as any observation does;

@@ -16,9 +16,9 @@
 //! in between, a queued send is judged again on every pass, and only this record says a
 //! tool result is still to be sent.
 //!
-//! Kept in memory, not in the store: a call runs in this process, and the host's process
-//! (OpenCode 2's server, Pi's) stops with the module, so after a restart no call is out
-//! and an empty record is the truth.
+//! This map tracks dispatches in the current module instance. A held host can outlive a
+//! module restart, even though the map starts empty. Durable call records and the host's
+//! own history are separate sources of evidence during recovery.
 //!
 //! A session's calls are dropped on what the runner reads of its host: the host is idle,
 //! or a finished reply is stored. The runner makes those reads with the session's lock

@@ -1,16 +1,15 @@
-//! Plugin requests answered once per request id ([`store::request_answers`]).
+//! Replay of recent stored answers to plugin requests ([`store::request_answers`]).
 use super::*;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{LazyLock, Weak};
 
-/// The request ids being answered now, so a duplicate that arrives while its first is
-/// still being answered waits for that answer rather than running the route a second
-/// time. Keyed by session, route and request id.
+/// Serialize concurrent attempts with the same session, route and request id so a retry
+/// can check for the first attempt's stored answer before trying the route itself.
 type InFlight = HashMap<(String, String, String), Weak<tokio::sync::Mutex<()>>>;
 static IN_FLIGHT: LazyLock<std::sync::Mutex<InFlight>> = LazyLock::new(Default::default);
 
-/// A request id a plugin may send: 1 to 128 characters, none of them a control character.
+/// A request id a plugin may send: 1 to 128 UTF-8 bytes and no control characters.
 pub(crate) fn request_id(value: &Value) -> Option<&str> {
     value["request_id"]
         .as_str()
@@ -18,12 +17,12 @@ pub(crate) fn request_id(value: &Value) -> Option<&str> {
 }
 
 impl Runner {
-    /// `handler`'s answer to the session's request `request_id` on `route`, run at most
-    /// once while the store's restore epoch and the session's plan generation stay as they
-    /// are: a repeat of the request id, a retry after a lost reply or a duplicate in
-    /// flight, gets the answer kept for it. After a restore or a plan change the request
-    /// is computed again. A refusal is never kept, so a refused request runs in full when
-    /// it comes again. An answer that can't be kept is still given.
+    /// Reuse a kept answer to `request_id` for this session and route, provided the
+    /// restore epoch and plan generation still match. Concurrent attempts with the same
+    /// key wait for the attempt in progress, then check the store again. An attempt runs
+    /// `handler` if no matching answer is readable, including after pruning, restore, or
+    /// a plan change. Handler errors are not saved here, and a failure to save a successful
+    /// answer does not prevent returning it.
     pub(crate) async fn answer_once<E, Fut>(
         &self,
         session_ref: &str,

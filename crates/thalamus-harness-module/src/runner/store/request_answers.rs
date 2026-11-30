@@ -1,12 +1,7 @@
-//! The answers to plugin requests that carry a request id, kept per session, route and
-//! request id, so a repeat of one request (a retry after a lost reply, or a duplicate in
-//! flight) is answered with the answer the module gave, without running its route again
-//! (design §3, "Request ids"; rule 7). Each answer is kept with the store's restore epoch
-//! and the session's plan generation (its plan identity) at the time, and is answered
-//! again only while both are unchanged: an answer from before a restore, or from an
-//! earlier plan, is never replayed, and the request is computed again. Payloads are never
-//! compared. Its own namespace, so a build without it still opens the store and never
-//! reads it.
+//! Recent plugin answers, kept per session, route and request id. A retry or duplicate
+//! reuses an answer that is still stored and matches the current restore epoch and plan
+//! identity. Otherwise the route runs again. Request payloads are not compared. The
+//! table has its own namespace so a build without it can still open the store.
 //!
 //! The same table keeps each `session.promote` answer (llm-runner §9.24) under a route
 //! naming its caller, with no epoch or plan, and never prunes it

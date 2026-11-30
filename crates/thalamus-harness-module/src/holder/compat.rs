@@ -1,5 +1,4 @@
-//! Whether this build can serve a host an earlier module instance left under its holder
-//! (design §2 step 4, with revision 6 rule 4: the check runs before anything changes).
+//! Whether this build can serve a host an earlier module instance left under its holder.
 //!
 //! A holder outlives the module build that launched it, so each record says what the host
 //! and its holder speak: the holder's control protocol, the keeper protocol it speaks with

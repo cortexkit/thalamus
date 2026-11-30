@@ -1,10 +1,9 @@
-//! `session.read`, `session.head`, `run.status` and `run.result`, all read from the
-//! host's own message rows.
+//! `session.read`, `session.head`, `run.status` and `run.result`, backed by transcript
+//! rows and the runner's stored facts about sessions and runs.
 //!
-//! Each page entry is one host message: the envelope (`ordinal`, `mid`, `role`, `time`,
-//! `tool_calls`, and `run` where the runner knows it) is filled from the row, and the
-//! row itself rides as `message`, byte for byte as the host stored it. The ordinal is
-//! the row's position in the host's history and `mid` is the host's message id.
+//! Each page entry has a runner envelope and a `message` body. The body uses the raw row
+//! when no read-time projection applies. A read can also render attachments, suppress
+//! Pi image notes, or replace payloads with references.
 use super::*;
 use cortexkit_role_llm_runner::{
     read::{
@@ -1352,9 +1351,8 @@ impl Runner {
                 _ => None,
             };
             let message = shown.clone().unwrap_or(message);
-            // Entries are served as the host stored them; inline reads put attachments
-            // in place. Display rows project a row's media from the stored message as
-            // references the reader fetches, so the read feeding them keeps it.
+            // Inline reads can put attachments in place. Display rows project media
+            // references themselves, so the read feeding them skips that inlining.
             let keep_media = options.display_rows;
             let inline_media = || {
                 self.host_for(session)
@@ -1800,11 +1798,9 @@ impl Runner {
             .collect())
     }
 
-    /// Reuse intake-time digests for blocks and descriptors. Older entries acquire a
-    /// descriptor record once, so later reads never hash their messages again.
-    /// `stored`'s descriptor record (an entry read with its body), computed once from the
-    /// entry when it has none. `rebuild` also rebuilds the described message from that
-    /// body (see `described_entry`).
+    /// Load the descriptor record for `stored`, backfilling it when absent. `rebuild`
+    /// also reconstructs the described message from the entry body. A cleaned reply whose
+    /// record still describes its old body is described afresh (see `described_entry`).
     fn stored_description(
         &self,
         session_ref: &str,

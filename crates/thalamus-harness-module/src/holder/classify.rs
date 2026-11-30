@@ -1,5 +1,4 @@
-//! How a module start judges a host an earlier instance left under its holder (design §2
-//! step 3; revision 6 rules 1 and 3).
+//! How a module start classifies a host an earlier instance left under its holder.
 //!
 //! - **Live:** the holder answers `hello` at this instance's generation, and the keeper and
 //!   host it records run with their full recorded identities.

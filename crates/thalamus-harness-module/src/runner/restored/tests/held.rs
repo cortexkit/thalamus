@@ -1,7 +1,7 @@
-//! Sessions of a restored store on a host its holder kept across the restart (design §6,
-//! case 8): the open leaves each listed and waiting, and its recovery checks it against the
-//! host's history before anything else acts on it. In sync, ahead or behind, it keeps its
-//! history line; only a divergence moves it to a new one.
+//! Sessions of a restored store on a host its holder kept across the restart: the open
+//! leaves each listed and waiting. Recovery checks it against the host's history before
+//! anything else acts on it. In sync, ahead or behind, it keeps its history line; only
+//! a divergence moves it to a new one.
 
 use crate::high_water::runner_state::{settle_lost_sessions, OWNER};
 use crate::runner::stand_in::{fixture, owner, Fixture};
@@ -379,7 +379,7 @@ fn bash_runs(f: &Fixture) -> usize {
 /// A tool call in a host message the restored store lacked may have been sent to its
 /// provider before the restore, and the record that would say so went with the restore. Its
 /// `execute` is answered that it may have run, and it is never sent, also when the module
-/// started again between the repair and the `execute` (design §6, restore step 6).
+/// started again between the repair and the `execute`.
 #[tokio::test]
 async fn a_call_in_a_message_the_restored_store_lacked_is_never_sent_after_another_restart() {
     let mut f = held_fixture();

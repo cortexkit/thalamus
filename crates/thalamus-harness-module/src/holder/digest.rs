@@ -1,4 +1,4 @@
-//! The launch and plugin digests a holder records for its host (design §1, `launch_digest`),
+//! The launch and plugin digests a holder records for its host,
 //! so a later build can tell whether it would launch the host the same way.
 //!
 //! The two digests are judged differently ([`Verdict`]). The plugin digest (the content of
