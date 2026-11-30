@@ -344,7 +344,13 @@ impl Changed {
     /// Claim the one running task, or `None` while another runs. The claim ends when
     /// the returned value is dropped.
     pub(crate) fn start(&self) -> Option<Running<'_>> {
-        (!self.running.swap(true, Ordering::SeqCst)).then_some(Running(self))
+        // Build the claim only after winning the flag: a `Running` made and dropped on the
+        // losing path would clear the flag the running task still holds.
+        if self.running.swap(true, Ordering::SeqCst) {
+            None
+        } else {
+            Some(Running(self))
+        }
     }
     #[cfg(test)]
     pub(crate) fn count_query(&self) {

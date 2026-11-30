@@ -492,3 +492,21 @@ async fn a_sweep_with_no_line_changed_reads_nothing_for_dead_lines() {
     .expect("the raised session's dead line was not deleted");
     assert!(store.lines_changed.queries() > before);
 }
+
+/// A refused claim leaves the running task's claim in place: while one task runs, every
+/// further start is refused, and the claim frees only when that task's value drops.
+#[test]
+fn a_refused_start_leaves_the_running_claim_held() {
+    let changed = Changed::default();
+    let running = changed.start().expect("the first start claims the task");
+    assert!(changed.start().is_none(), "a second start while one runs");
+    assert!(
+        changed.start().is_none(),
+        "a third start while one still runs"
+    );
+    drop(running);
+    assert!(
+        changed.start().is_some(),
+        "the claim frees once the task ends"
+    );
+}
