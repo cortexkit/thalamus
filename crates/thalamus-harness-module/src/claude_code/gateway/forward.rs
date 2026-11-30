@@ -288,8 +288,9 @@ impl Sender {
                     })?;
                 client.request(request).await
             }
-            .map_err(|error| {
-                Refusal::upstream(&format!("the provider could not be reached: {error}"))
+            .map_err(|error| Refusal {
+                upstream_unreachable: error.is_connect(),
+                ..Refusal::upstream(&format!("the provider could not be reached: {error}"))
             })
         };
         match tokio::time::timeout(RESPONSE_HEADER_TIMEOUT, sent).await {

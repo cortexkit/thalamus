@@ -476,11 +476,17 @@ there is one, and otherwise places the note according to the provider's message-
   carries no headers or origin; a limit or refused-key report for another account is
   dropped. A rate limit becomes `account_limit_exhausted`: every 429 the Claude
   Code gateway sees, and an auth plugin's `exhausted` report. A run that ends on a
-  transient provider failure that is no rate limit (an overloaded provider, a 5xx, a
-  connection lost after the host's own retries) becomes `transient_backoff` on the run's
-  most recent admission. Its `retry_at_ms` is the run's recorded end plus the wait the
-  provider asked for, or plus 5 seconds when it named none, read only from the error's
-  structured class, status and wait, never from its text. That holds for every sign-in
+  transient provider failure that is no rate limit (an overloaded provider, a 5xx, or a
+  stream cut after the response started) becomes `transient_backoff` on the run's most
+  recent admission unless the last request is known to have received no HTTP answer from
+  the provider. An OpenCode 2 `provider.transport` error without an HTTP status, or the
+  Claude Code gateway's own 502 carrying the detail code
+  `thalamus.claude_code.upstream_unreachable`, sends only the ordinary `run_finished`.
+  A genuine upstream 502 and response-header timeouts keep their backoff. Pi's behavior
+  is unchanged because its errors don't distinguish a failed connect from a cut stream.
+  Missing or unknown evidence otherwise keeps the backoff. Its `retry_at_ms` is the run's
+  recorded end plus the wait the provider asked for, or plus 5 seconds when it named none.
+  The relay reads only structured error fields, never the message, for every sign-in
   method. A run that ends on a rate limit (an HTTP 429, or OpenCode 2's rate-limit type)
   sends nothing more when routing already heard of it as `account_limit_exhausted` on
   that admission. When it didn't, as when an auth plugin reports no limit for a plain

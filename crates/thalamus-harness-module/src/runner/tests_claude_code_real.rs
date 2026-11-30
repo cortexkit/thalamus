@@ -1149,26 +1149,37 @@ struct Routed {
 
 impl Rig {
     async fn route_through_gateway(&self) -> Routed {
+        let upstream = crate::claude_code::gateway::tests::provider().await;
+        let (fake, gateway) = self.route_gateway_to(&upstream.authority).await;
+        Routed {
+            fake,
+            upstream,
+            _gateway: gateway,
+        }
+    }
+
+    async fn route_gateway_to(
+        &self,
+        authority: &str,
+    ) -> (
+        Arc<crate::routing::tests::Fake>,
+        crate::claude_code::gateway::Gateway,
+    ) {
         use crate::claude_code::gateway::{self, tests as stand_in};
         let fake = crate::routing::tests::Fake::new();
         *fake.answer.lock().unwrap() =
             Ok(json!({"account": {"account_id": "acct-2", "credential_id": stand_in::TWO}}));
         self.runner
             .set_routing(crate::routing::Relay::new(fake.clone()));
-        let upstream = stand_in::provider().await;
         let gateway = gateway::Gateway::start(gateway::GatewayConfig {
-            upstream: gateway::Upstream::plain_http(&upstream.authority).unwrap(),
+            upstream: gateway::Upstream::plain_http(authority).unwrap(),
             sessions: self.host.clone(),
             vault: gateway::Vault::new(Arc::new(stand_in::FakeVault::new())),
         })
         .await
         .unwrap();
         self.host.set_gateway(gateway.base_url());
-        Routed {
-            fake,
-            upstream,
-            _gateway: gateway,
-        }
+        (fake, gateway)
     }
 }
 
@@ -1258,6 +1269,77 @@ fn refusal(
             json!({"type": "error", "error": {"type": kind, "message": format!("stand-in {kind}")}})
                 .to_string()
                 .into_bytes(),
+    }
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_gateway_backs_off_an_upstream_502_but_not_a_refused_connect() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let executable = std::fs::canonicalize(
+        std::env::var_os("THALAMUS_CLAUDE_CODE_BIN").expect("the pinned Claude Code executable"),
+    )
+    .unwrap();
+    for upstream_answered in [false, true] {
+        let root = crate::tests::scratch::scratch("real-claude-code-connect-backoff");
+        // Limit retries in this child, without changing the gateway or its HTTP response.
+        std::os::unix::fs::symlink(&executable, root.join("claude-real")).unwrap();
+        let wrapper = root.join("claude-no-retries");
+        std::fs::write(
+            &wrapper,
+            "#!/bin/sh\nexport CLAUDE_CODE_MAX_RETRIES=0\nexec \"${0%/*}/claude-real\" \"$@\"\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let rig = Rig::start_running(root, None, &json!({}), wrapper).await;
+
+        let closed = crate::tests::model_failure::refused_socket().await;
+        let upstream = crate::claude_code::gateway::tests::provider().await;
+        let authority = if upstream_answered {
+            upstream
+                .replies
+                .lock()
+                .unwrap()
+                .push_back(refusal(502, "api_error", &[]));
+            upstream.authority.clone()
+        } else {
+            closed.local_addr().unwrap().to_string()
+        };
+        let (fake, _gateway) = rig.route_gateway_to(&authority).await;
+        let binding = rig.binding("cc-502-backoff");
+        let run = rig
+            .start_run(
+                &binding,
+                json!({"prompt":"Say hello.", "send_id":"cc-502",
+            "model":model(), "plan":plan()}),
+            )
+            .await;
+        let status = settle(&rig.runner, &binding, &run, 120).await;
+        assert_eq!(status["state"], "error", "{status}");
+        let error = &status["error"];
+        assert_eq!(error["class"], "transient", "{error}");
+        assert_eq!(error["provider_code"], "provider_error", "{error}");
+        assert_eq!(error["status"], 502, "{error}");
+        let (detail, expected): (_, &[_]) = if upstream_answered {
+            (
+                "api_error",
+                &["admission_started", "transient_backoff", "run_finished"],
+            )
+        } else {
+            (
+                "thalamus.claude_code.upstream_unreachable",
+                &["admission_started", "run_finished"],
+            )
+        };
+        assert_eq!(error["provider_detail_code"], detail, "{error}");
+        let observations = fake.observations(expected.len()).await;
+        let kinds: Vec<_> = observations
+            .iter()
+            .map(|o| o["kind"].as_str().unwrap())
+            .collect();
+        assert_eq!(kinds, expected, "{observations:?}");
     }
 }
 

@@ -991,6 +991,97 @@ pub(super) fn plan(providers: &[&str]) -> Value {
     plan
 }
 
+async fn observe_transport_backoff(addr: std::net::SocketAddr, status: Option<u64>) {
+    let label = if status.is_some() {
+        "real-opencode2-cut-backoff"
+    } else {
+        "real-opencode2-connect-backoff"
+    };
+    let plugin = crate::tests::scratch::scratch(label).join("auth");
+    std::fs::create_dir_all(&plugin).unwrap();
+    std::fs::write(
+        plugin.join("package.json"),
+        r#"{"name":"backoff-auth-stand-in","private":true,"type":"module","main":"./index.mjs"}"#,
+    )
+    .unwrap();
+    // Every retry uses the same test account, so one admission covers the run.
+    std::fs::write(
+        plugin.join("index.mjs"),
+        r#"
+export default {
+  id: "backoff-auth-stand-in",
+  async setup(ctx) {
+    let admitted = false;
+    await ctx.session.hook("http.request", async (draft) => {
+      if (draft.kind !== "primary" || admitted) return;
+      const handle = globalThis[Symbol.for("cortexkit.routing")]?.(draft.sessionID);
+      admitted = Boolean(await handle?.accountFor({ provider: "probe", modelId: "probe" }));
+    }, { providerID: "probe" });
+  },
+};
+"#,
+    )
+    .unwrap();
+    let rig = Rig::start_configured(
+        label,
+        None,
+        crate::opencode2::Hosts {
+            plugins: vec![plugin],
+            ..Default::default()
+        },
+        false,
+        None,
+        (None, None),
+        |_, config| {
+            config["provider"]["probe"]["options"]["baseURL"] = json!(format!("http://{addr}/v1"));
+        },
+    )
+    .await;
+    let fake = crate::routing::tests::Fake::new();
+    rig.runner
+        .set_routing(crate::routing::Relay::new(fake.clone()));
+    let binding = rig.binding("ses_transport_backoff");
+    let run = rig
+        .turn(
+            &binding,
+            json!({"prompt":"Say hello.", "send_id":"test", "model":model()}),
+        )
+        .await;
+    assert_eq!(run["state"], "error", "{run}");
+    assert_eq!(run["error"]["provider_code"], "provider.transport", "{run}");
+    assert_eq!(run["error"]["status"].as_u64(), status, "{run}");
+    let expected: &[_] = if status.is_some() {
+        &["admission_started", "transient_backoff", "run_finished"]
+    } else {
+        &["admission_started", "run_finished"]
+    };
+    let observations = fake.observations(expected.len()).await;
+    let kinds: Vec<_> = observations
+        .iter()
+        .map(|o| o["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(kinds, expected, "{observations:?}");
+    rig.running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_refused_connect_ends_without_backoff() {
+    let socket = crate::tests::model_failure::refused_socket().await;
+    observe_transport_backoff(socket.local_addr().unwrap(), None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_cut_after_http_200_ends_with_backoff() {
+    let endpoint = crate::tests::model_failure::CutStream::start().await;
+    observe_transport_backoff(endpoint.addr, Some(200)).await;
+    assert!(
+        endpoint.requests() > 0,
+        "no model request reached the endpoint"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_session_runs_a_turn_and_stores_it() {

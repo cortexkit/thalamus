@@ -307,6 +307,9 @@ pub fn continues_cut_answer(sent: &Value) -> bool {
 /// plan it can't render over the request. The runner's own refusals carry their own code.
 pub const COMPACTION_UNAVAILABLE: &str = "compaction_unavailable";
 
+/// Run-error detail reserved for a 502 the gateway generated after a failed connection.
+pub(crate) const UPSTREAM_UNREACHABLE: &str = "thalamus.claude_code.upstream_unreachable";
+
 /// One message of a request on a session whose plan names a compaction provider, as the
 /// session's history knows it ([`GatewaySessions::known_messages`]).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -391,6 +394,10 @@ pub trait GatewaySessions: Send + Sync {
     /// for `retry_after_secs` before the next try when it said so. Called once for every
     /// request the provider answered, before its response is streamed back.
     fn provider_answered(&self, _session_ref: &str, _status: u16, _retry_after_secs: Option<f64>) {}
+
+    /// The gateway generated a 502. A failed upstream connection is different from a
+    /// provider that actually answered with 502, even though Claude Code sees the same status.
+    fn gateway_bad_gateway(&self, _session_ref: &str, _upstream_unreachable: bool) {}
 
     /// The provider refused one of the session's requests as too long (HTTP 400), saying
     /// so in `message`, its own text, which states the request's size when the provider
@@ -708,6 +715,11 @@ async fn handle(
         Err(refusal) => (Err(refusal), true),
     };
     result.unwrap_or_else(|refusal| {
+        if refusal.status == StatusCode::BAD_GATEWAY {
+            state
+                .sessions
+                .gateway_bad_gateway(&hosted.session_ref, refusal.upstream_unreachable);
+        }
         tracing::info!(target: "claude_code", session = %hosted.session_ref,
             status = refusal.status.as_u16(), reason = %refusal.message, "the gateway refused a request");
         #[cfg(test)]
@@ -1505,6 +1517,7 @@ struct Refusal {
     /// Whether Claude Code may send the request again. When it may not, the response
     /// says so (`x-should-retry: false`), which Claude Code's client honours.
     retry: bool,
+    upstream_unreachable: bool,
 }
 
 impl Refusal {
@@ -1514,6 +1527,7 @@ impl Refusal {
             kind,
             message: message.to_owned(),
             retry,
+            upstream_unreachable: false,
         }
     }
 

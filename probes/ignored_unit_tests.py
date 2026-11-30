@@ -319,6 +319,8 @@ LOCAL_HOST_BINARY = {
     # shared OpenCode 2 server, creates sessions, runs turns with each session's own plan
     # tools, and reads them back.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_session_runs_a_turn_and_stores_it",
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_refused_connect_ends_without_backoff",
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_cut_after_http_200_ends_with_backoff",
     "thalamus-harness-module opencode2::servers::tests::real_opencode2_enabling_workers_keeps_the_held_heads_server",
     "thalamus-harness-module runner::tests_opencode2_real::plugin_loader::real_opencode2_plugin_loader_keeps_the_host_and_names_the_new_version",
     "thalamus-harness-module runner::tests_opencode2_real::plugin_loader::real_opencode2_plugin_loader_starts_with_the_vault_relay_on",
@@ -819,6 +821,7 @@ LOCAL_HOST_BINARY = {
     # routing for the account it chose.
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_runs_first_request_goes_out_on_the_account_routing_chose",
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_turns_ending_on_a_provider_refusal_carry_its_class",
+    "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_gateway_backs_off_an_upstream_502_but_not_a_refused_connect",
     # The same gateway rig with routing refusing the account, or unreachable: the gateway
     # forwards nothing and each run ends with routing's answer as its error.
     "thalamus-harness-module runner::tests_claude_code_real::account_wait::real_claude_code_runs_refused_an_account_end_with_routings_answer",

@@ -3945,6 +3945,27 @@ fn only_a_transient_failure_that_is_no_rate_limit_backs_off() {
     assert_eq!(RunEnd::default().backoff_until(), None);
 }
 
+#[test]
+fn only_the_gateway_connect_failure_tuple_excludes_a_502_from_backoff() {
+    let unreachable = "thalamus.claude_code.upstream_unreachable";
+    for (code, status, detail, until) in [
+        ("provider_error", 502, unreachable, None),
+        ("provider_error", 502, "api_error", Some(15_000)),
+        ("provider_error", 502, "upstream_unreachable", Some(15_000)),
+        ("provider_error", 504, unreachable, Some(15_000)),
+        ("other_error", 502, unreachable, Some(15_000)),
+    ] {
+        let error = json!({"class": "transient", "status": status, "provider_code": code,
+            "provider_detail_code": detail, "message": "the provider could not be reached"});
+        let end = RunEnd {
+            state: "error".into(),
+            error: Some(error.clone()),
+            ended_at_ms: Some(10_000),
+        };
+        assert_eq!(end.backoff_until(), until, "{error}");
+    }
+}
+
 /// Which run endings count as a rate limit the account backs off for when routing never
 /// heard of it as `account_limit_exhausted`, and until when: exactly the transient failures
 /// [`RunEnd::backoff_until`] leaves out, timed the same way, from the error's structured

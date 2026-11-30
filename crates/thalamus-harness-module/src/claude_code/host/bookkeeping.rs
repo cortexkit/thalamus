@@ -186,6 +186,17 @@ pub(super) fn apply(state: &mut State, generation: u64, event: Event) {
                     error.retry_after_secs = Some(wait);
                 }
             }
+            if let (TurnEnding::Failed(error), true) =
+                (&mut ending, std::mem::take(&mut state.upstream_unreachable))
+            {
+                if error.status == Some(502)
+                    && error.provider_code
+                        == cortexkit_role_llm_runner::errors::provider_codes::PROVIDER_ERROR
+                {
+                    error.provider_detail_code =
+                        Some(crate::claude_code::gateway::UPSTREAM_UNREACHABLE.into());
+                }
+            }
             if let (TurnEnding::Failed(error), Some(message)) = (&mut ending, state.too_long.take())
             {
                 if error.status == Some(400)

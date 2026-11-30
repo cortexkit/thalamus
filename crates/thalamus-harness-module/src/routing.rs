@@ -341,10 +341,10 @@ pub(crate) struct RunEnd {
 
 impl RunEnd {
     /// Until when routing should keep the run's account off new admissions, when the run
-    /// ended on a transient provider failure; `None` for any other ending. Only the
-    /// error's structured class, status and retry wait are read, never its message, which
-    /// can quote anything. The failure's time is the run's `ended_at`: the hosts keep no
-    /// receipt time for the final attempt, and the runner records the end on its own
+    /// ended on a transient provider failure; `None` for a failure known to have no HTTP
+    /// answer, or for any other ending. Only structured error fields are read, never the
+    /// message, which can quote anything. The failure's time is the run's `ended_at`: the
+    /// hosts keep no receipt time for the final attempt, and the runner records the end on its own
     /// clock right after that attempt came back, which is close enough for a wait
     /// measured in seconds.
     fn backoff_until(&self) -> Option<u64> {
@@ -354,7 +354,7 @@ impl RunEnd {
         // same refusal again as a backoff would tell routing of one event twice. One no
         // limit report covered is backed off at the release instead
         // ([`Self::rate_limit_until`]).
-        if rate_limited(&error) {
+        if rate_limited(&error) || unanswered(&error) {
             return None;
         }
         self.wait_over(&error)
@@ -430,6 +430,16 @@ impl RunEnd {
 /// rate-limit type, which it sets even when it keeps no status.
 fn rate_limited(error: &cortexkit_role_llm_runner::run::RunError) -> bool {
     error.status == Some(429) || error.provider_code == "provider.rate-limit"
+}
+
+fn unanswered(error: &cortexkit_role_llm_runner::run::RunError) -> bool {
+    // OpenCode 2 retains the HTTP status when a transport failure follows a response.
+    error.provider_code == "provider.transport" && error.status.is_none()
+        // Claude Code sees a 502 from our gateway even when no upstream answered.
+        || (error.status == Some(502)
+            && error.provider_code == cortexkit_role_llm_runner::errors::provider_codes::PROVIDER_ERROR
+            && error.provider_detail_code.as_deref()
+                == Some(crate::claude_code::gateway::UPSTREAM_UNREACHABLE))
 }
 
 #[derive(Clone)]
@@ -2336,10 +2346,10 @@ impl Relay {
 
     /// `run` ended as `end` says, its terminal record committed. Routing first hears why
     /// on the run's most recent admission, the one its final attempt went out on. A run
-    /// that ended on a transient provider failure sends `transient_backoff`, so no runner
-    /// is admitted to that account until the provider's wait is over. So does a run that
-    /// ended on a rate limit routing hasn't heard of as `account_limit_exhausted` for that
-    /// admission. A run whose API
+    /// that ended on a transient provider failure sends `transient_backoff` unless the
+    /// provider is known not to have answered. So does a run that ended on a rate limit
+    /// routing hasn't heard of as `account_limit_exhausted` for that admission. The account
+    /// stays off new admissions until the wait is over. A run whose API
     /// key the provider refused sends `credential_refused`, so routing stops handing that
     /// key out to anyone. Then the run's admissions are released as
     /// [`Relay::run_finished`] does. A run routing admitted nothing for, such as one

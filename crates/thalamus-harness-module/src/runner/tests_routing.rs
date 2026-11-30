@@ -261,6 +261,29 @@ async fn a_transient_failure_backs_the_account_off_for_the_providers_wait() {
     );
 }
 
+#[tokio::test]
+async fn opencode2_transport_failure_backs_off_only_after_an_http_answer() {
+    for status in [None, Some(200)] {
+        let (f, _binding, session, fake) = started(true).await;
+        // The same text in the two cases makes status the only distinguishing field.
+        let mut error = json!({"type": "provider.transport", "message": "connection reset"});
+        if let Some(status) = status {
+            error["status"] = json!(status);
+        }
+        let ended = fail(&f, &session, error).await;
+        let error = ended.error.unwrap();
+        assert_eq!(error["class"], "transient", "{error}");
+        assert_eq!(error["status"].as_u64(), status, "{error}");
+        let expected: &[_] = if status.is_some() {
+            &["admission_started", "transient_backoff", "run_finished"]
+        } else {
+            &["admission_started", "run_finished"]
+        };
+        let observations = observed(&fake, expected.len()).await;
+        assert_eq!(kinds(&observations), expected, "{observations:?}");
+    }
+}
+
 /// A transient failure that names no wait, such as an overloaded provider that sent no
 /// `retry-after`, backs the account off for routing's own default of 5 seconds.
 #[tokio::test]

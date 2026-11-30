@@ -370,6 +370,8 @@ struct State {
     /// same status takes the wait from here. A later answer replaces it, and a turn's end
     /// clears it.
     refusal: Option<(u16, Option<f64>)>,
+    /// Whether the latest 502 came from the gateway after an upstream connect failure.
+    upstream_unreachable: bool,
     /// The provider's own text of its last refusal of one of the session's requests as too
     /// long, as the gateway read it. Claude Code ends such a turn with only "Prompt is too
     /// long", so a turn ending on a provider's context overflow takes the provider's words
@@ -3599,11 +3601,19 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
 
     fn provider_answered(&self, session_ref: &str, status: u16, retry_after_secs: Option<f64>) {
         if let Some(session) = self.by_reference(session_ref) {
+            let mut state = session.state.lock().unwrap_or_else(|p| p.into_inner());
+            state.refusal = (!(200..300).contains(&status)).then_some((status, retry_after_secs));
+            state.upstream_unreachable = false;
+        }
+    }
+
+    fn gateway_bad_gateway(&self, session_ref: &str, upstream_unreachable: bool) {
+        if let Some(session) = self.by_reference(session_ref) {
             session
                 .state
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .refusal = (!(200..300).contains(&status)).then_some((status, retry_after_secs));
+                .upstream_unreachable = upstream_unreachable;
         }
     }
 
