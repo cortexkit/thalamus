@@ -2,8 +2,8 @@
 
 `ck-thalamus-harness` runs as one daemon module, `thalamus-harness`, which hosts
 OpenCode 2 sessions, Pi heads and Claude Code sessions. The subconscious daemon starts
-it and appends `--subc <connection-file>`. It is not meant to be run by hand except for
-the offline commands below.
+the module with `--subc <connection-file>`. Operators run the other commands below
+directly. Some work offline; `restore-agents` contacts the running module.
 
 Requests reach a module through the daemon as `{"method": "<op>", "params": {...}}`. A
 successful reply is `{"result": ...}`; a refusal is an error frame whose body is

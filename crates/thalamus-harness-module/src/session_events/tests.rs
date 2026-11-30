@@ -7,6 +7,7 @@ use subc_protocol::{
 use thalamus_harness::{
     contract::*,
     ledger::{HoldLimit, Ledger},
+    session_events::{self as contract, Observation, SessionBinding},
 };
 
 type Published = (String, BTreeMap<String, String>, String);
@@ -29,6 +30,25 @@ impl Bus for FakeBus {
         Ok(())
     }
 }
+
+impl Publisher {
+    fn observe(
+        &self,
+        binding: Option<&SessionBinding>,
+        scope: Option<crate::management::SessionScope>,
+        agent: Option<String>,
+        event: &AdapterEvent,
+        observed: &Observation,
+    ) {
+        let Some(binding) = binding else {
+            return;
+        };
+        if let Some(event) = contract::from_adapter_event(binding, event, observed) {
+            self.enqueue(Notice::new(&event, agent, scope));
+        }
+    }
+}
+
 fn fixture() -> (
     tempfile::TempDir,
     Arc<cortexkit_store::SqliteStore>,

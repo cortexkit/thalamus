@@ -34,10 +34,11 @@ node --test opencode2-plugin/thalamus/test/*.test.ts
 node --test claude-code-plugin/thalamus/test/*.test.mjs
 ```
 
-The daemon starts the binary with `--subc <connection file>`; it is not run by hand
-except for its offline commands. The
-integration tests that start a real daemon need a `cortexkit/subconscious` checkout
-at the commit in `Cargo.toml`'s `[workspace.metadata.subc-test-daemon]`:
+The daemon starts the module with `--subc <connection file>`. Operators run the binary
+directly for [administrative commands](docs/module-surface.md#1-command-line), some of
+which contact the running module. The integration tests that start a real daemon need a
+`cortexkit/subconscious` checkout at the commit in `Cargo.toml`'s
+`[workspace.metadata.subc-test-daemon]`:
 
 ```sh
 THALAMUS_SUBCONSCIOUS_ROOT=/path/to/subconscious \

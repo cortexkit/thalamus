@@ -43,12 +43,13 @@ global Ctrl+G command closes it. Built-in slash completion needs a second Enter
 to execute a selected command. A single Enter after a plugin command with
 arguments executes that command directly.
 
-Keep captures in `target/evidence/light-stack/`. Run `verify.py --redact` with all
-required captures present and check that it reports redaction before sharing them.
-Never commit them. OpenCode captures hold the password generated for the fixture's
-own local service. It is no person's credential, but it has no place in a shared
-file. `verify.py` checks the recorded observations; it is not an exhaustive claim
-about what a host supports.
+Keep captures in `target/evidence/light-stack/` and never commit them. With all
+required captures present, `verify.py --redact` checks the observations and masks
+the fixture password in the captured OpenCode `service.json` entries. The reported
+count is not a scan for secrets or paths in the rest of the captures. For example,
+Pi's capture includes its launch arguments and working directory. Review the files
+for local details before sharing them. The verifier checks only the recorded
+observations, not everything a host supports.
 
 A green driver exit means recording completed, not that every interaction was
 supported. Type declarations alone do not show whether an interaction works.

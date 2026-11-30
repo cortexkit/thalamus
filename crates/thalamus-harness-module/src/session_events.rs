@@ -18,10 +18,7 @@ use std::{
 };
 pub(crate) use store::session_agent;
 pub use store::Bodies;
-use thalamus_harness::{
-    contract::AdapterEvent,
-    session_events::{self as contract, Observation, SessionBinding, SessionEvent},
-};
+use thalamus_harness::session_events::SessionEvent;
 
 pub const EVENT_NAMES: [&str; 4] = ["turn_started", "turn_ended", "idle", "host_exited"];
 /// The events also sent as live hints (`ck.{acct}.live.{module}.{event}.v1`).
@@ -351,23 +348,6 @@ impl Publisher {
                 }
             }
         });
-    }
-    /// Mapping, one SQLite insert and a memory push: the bus never runs on a turn.
-    /// A missing v1 binding publishes nothing.
-    pub fn observe(
-        &self,
-        binding: Option<&SessionBinding>,
-        scope: Option<crate::management::SessionScope>,
-        agent: Option<String>,
-        event: &AdapterEvent,
-        observed: &Observation,
-    ) {
-        let Some(binding) = binding else {
-            return;
-        };
-        if let Some(event) = contract::from_adapter_event(binding, event, observed) {
-            self.enqueue(Notice::new(&event, agent, scope));
-        }
     }
     /// Store the notice's body, then queue it for the bus. The stored body is the copy of
     /// record: a notice the memory queue has no room for waits in the store, and

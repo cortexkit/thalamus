@@ -193,18 +193,18 @@ with its `turn_ended`. It is stable for one turn of one session and differs betw
 Do not parse it: the module hashes the session reference and the runner's run id, not the
 host's own turn id.
 
-A `turn_started` may have no `turn_ended`. That happens when the host's turn-end signal was
-`weak` or `none` and the harness module could not reconcile the outcome (see "The outcome
-rule"). For a subscriber, such a turn is over at the session's next `turn_started`, `idle` or
-`host_exited`, whichever comes first.
+A subscriber can receive a `turn_started` with no matching `turn_ended`. For example, a
+publisher using host signals omits an end it cannot reconcile (see "The outcome rule"). A
+subscriber can treat such a turn as over at the session's next `turn_started`, `idle` or
+`host_exited`, whichever comes first. Thalamus publishes turn ends from recorded run ends,
+not directly from host signals.
 
 ## The outcome rule
 
-A weak signal never decides a turn's outcome. When a turn end is `strong`, `outcome` is the
-host's report. When it is `weak` or `none`, `outcome` is the value the harness module
-reconciled from a definite source, such as the transcript. If it could not reconcile one, no
-`turn_ended` is published for that turn. So every published `outcome` is either the host's
-definite report or a reconciled value, never a guess.
+A weak signal never decides a turn's outcome. The v1 event mapper accepts the reported
+outcome for a `strong` signal. For `weak` or `none`, it requires the publisher to supply an
+outcome reconciled from a definite source, such as the transcript, and otherwise omits the
+event. Thalamus supplies the runner's recorded outcome as a `strong` fact.
 
 ## Identity
 
