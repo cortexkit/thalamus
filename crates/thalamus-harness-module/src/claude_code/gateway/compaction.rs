@@ -252,17 +252,25 @@ async fn refuse(sessions: &dyn GatewaySessions, session: &str, why: String) -> R
     }
 }
 
+struct Known {
+    messages: Vec<KnownMessage>,
+    asks: u32,
+    /// The start of the unknown suffix on the first ask, if every unknown message
+    /// was at the end. The render comparison uses this to test counting on.
+    #[cfg(test)]
+    newest_unknown: Option<usize>,
+}
+
 /// What the session's history knows of each of `hashes`, asked again until it knows them
-/// all or [`NEWEST_WAIT`] has passed, with how many times it was asked and the first
-/// message the first ask didn't know, when it didn't know the request's newest ones
-/// (none when it didn't know one amid known ones). `Err` names why not.
+/// all or [`NEWEST_WAIT`] has passed. `Err` names why not.
 async fn known(
     sessions: &dyn GatewaySessions,
     session: &str,
     hashes: &[String],
-) -> Result<(Vec<KnownMessage>, u32, Option<usize>), String> {
+) -> Result<Known, String> {
     let started = Instant::now();
     let mut asks = 0u32;
+    #[cfg(test)]
     let mut newest_unknown = None;
     loop {
         asks = asks.saturating_add(1);
@@ -271,11 +279,17 @@ async fn known(
             return Err("the session's history answered for another number of messages".into());
         }
         let unknown = known.iter().position(Option::is_none);
+        #[cfg(test)]
         if asks == 1 {
             newest_unknown = unknown.filter(|from| known[*from..].iter().all(Option::is_none));
         }
         let Some(unknown) = unknown else {
-            return Ok((known.into_iter().flatten().collect(), asks, newest_unknown));
+            return Ok(Known {
+                messages: known.into_iter().flatten().collect(),
+                asks,
+                #[cfg(test)]
+                newest_unknown,
+            });
         };
         if started.elapsed() >= NEWEST_WAIT {
             return Err(format!(
@@ -338,7 +352,7 @@ struct Ready {
     /// The first of the request's newest messages the session file didn't hold when the
     /// gateway first asked; `None` when it held them all. Only tests use it, to check the
     /// request numbered by counting on ([`compare_counted`]).
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     newest_unknown: Option<usize>,
 }
 
@@ -389,9 +403,9 @@ async fn restored(
         })
         .collect::<Result<Vec<_>, _>>()?;
     spent.hash = lap(&mut mark);
-    let (known, asks, newest_unknown) = known(sessions, session, &hashes).await?;
+    let known = known(sessions, session, &hashes).await?;
     spent.known = lap(&mut mark);
-    spent.asks = asks;
+    spent.asks = known.asks;
     // The tools and messages as the model sees them, and on a session whose host-text
     // rules say so, without the continuations a run's output cap held and Claude Code's
     // image notes, as the history reads the messages.
@@ -434,12 +448,13 @@ async fn restored(
         body,
         span,
         messages,
-        known,
+        known: known.messages,
         plan,
         render_epoch,
         view_version,
         spent,
-        newest_unknown,
+        #[cfg(test)]
+        newest_unknown: known.newest_unknown,
     }))
 }
 
@@ -508,7 +523,7 @@ async fn rendered(
 
 /// The request rendered once from `ready`'s plan.
 fn render_once(
-    #[cfg_attr(not(test), allow(unused_variables))] session: &str,
+    _session: &str,
     ready: &Ready,
     rendering: &Rendering,
 ) -> Result<Compacted, anthropic::RenderFailed> {
@@ -529,12 +544,10 @@ fn render_once(
         .unwrap_or_else(|| br#"{"type":"ephemeral"}"#.to_vec());
     anthropic::cache_markers(&mut out, anthropic::run_start(&ready.messages), &marker)?;
     let messages: Vec<Vec<u8>> = out.into_iter().map(|message| message.bytes).collect();
-    // The comparison renders the whole request a second time, so it runs in tests only:
-    // live, it compared 37 requests between 16 and 24 Nov and found every one that it
-    // could count the same, apart from the rides counting can't know of.
+    // The comparison renders the whole request a second time, so it runs only in tests.
     #[cfg(test)]
     if let Some(from) = ready.newest_unknown {
-        compare_counted(session, ready, from, rendering, &marker, &messages);
+        compare_counted(_session, ready, from, rendering, &marker, &messages);
     }
     let body = spliced(&ready.body, &ready.span, &messages)?;
     Ok(Compacted {

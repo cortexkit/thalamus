@@ -31,6 +31,7 @@ use serde_json::{json, Value};
 use std::{
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    sync::OnceLock,
     time::Duration,
 };
 use subc_protocol::{Flags, Frame, FrameType, Priority};
@@ -556,6 +557,31 @@ impl Drop for Rig {
     }
 }
 
+/// The revision recorded in the workspace metadata for the test daemon.
+fn pinned_revision() -> &'static str {
+    static REVISION: OnceLock<String> = OnceLock::new();
+    REVISION
+        .get_or_init(|| {
+            let output = Command::new(env!("CARGO"))
+                .current_dir(env!("CARGO_MANIFEST_DIR"))
+                .args(["metadata", "--locked", "--format-version", "1", "--no-deps"])
+                .output()
+                .expect("read the workspace daemon pin from cargo metadata");
+            assert!(
+                output.status.success(),
+                "cargo metadata failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let metadata: Value = serde_json::from_slice(&output.stdout)
+                .expect("cargo metadata returned invalid JSON");
+            metadata["metadata"]["subc-test-daemon"]["rev"]
+                .as_str()
+                .expect("workspace metadata omits the test daemon revision")
+                .to_owned()
+        })
+        .as_str()
+}
+
 /// The daemon at the pin in `Cargo.toml`, after checking that the subconscious checkout
 /// the tests build it from is at that commit.
 fn pinned_daemon_exe() -> PathBuf {
@@ -569,7 +595,7 @@ fn pinned_daemon_exe() -> PathBuf {
     assert!(head.status.success(), "git rev-parse HEAD in {checkout:?}");
     assert_eq!(
         String::from_utf8_lossy(&head.stdout).trim(),
-        pinned_daemon::pinned_revision(),
+        pinned_revision(),
         "{} is not at the daemon pin in Cargo.toml",
         checkout.display()
     );

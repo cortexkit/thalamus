@@ -97,8 +97,9 @@ launch check clears that health reason. Managed bearer tokens and `apiKeyHelper`
 allowed: they do not authenticate a request without the gateway's launch key and their credential
 headers are removed before forwarding.
 
-For policy invisible in those documents, a process exiting before a gateway request reports
-`host_policy_refused` with its first stderr line retained in diagnostics and health.
+If the process exits before a gateway request, diagnostics and health report
+`host_policy_refused` with the fixed reason `process_exited_before_gateway: no gateway request`.
+Thalamus discards the child's stderr because it can contain credentials or other private data.
 Model output without a gateway request, or a request offering none of the plan's tools,
 also refuses the run and stops the process. These guards reuse stdout, process exit and
 first-request signals rather than adding a launch timer.

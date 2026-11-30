@@ -939,29 +939,28 @@ fn the_stored_outbox_is_unchanged_without_running_entries_and_readable_by_older_
 
     // The outbox's shape in a build from before running entries were kept.
     #[derive(serde::Deserialize, Debug)]
-    #[allow(dead_code)]
     struct Before {
         seq: u64,
-        #[serde(default)]
-        in_flight: bool,
-        #[serde(default)]
-        dirty: bool,
-        #[serde(default)]
-        sent_newest: Option<Cursor>,
-        #[serde(default)]
-        sending_newest: Option<Cursor>,
-        #[serde(default)]
-        sending_changed_from: Option<u64>,
-        #[serde(default)]
-        changed_from: Option<u64>,
-        #[serde(default)]
-        events: Vec<Event>,
-        #[serde(default)]
-        sending: Vec<Event>,
-        #[serde(default)]
-        sent_context: Option<super::NoticeContext>,
-        #[serde(default)]
-        sending_context: Option<super::NoticeContext>,
+        #[serde(default, rename = "in_flight")]
+        _in_flight: bool,
+        #[serde(default, rename = "dirty")]
+        _dirty: bool,
+        #[serde(default, rename = "sent_newest")]
+        _sent_newest: Option<Cursor>,
+        #[serde(default, rename = "sending_newest")]
+        _sending_newest: Option<Cursor>,
+        #[serde(default, rename = "sending_changed_from")]
+        _sending_changed_from: Option<u64>,
+        #[serde(default, rename = "changed_from")]
+        _changed_from: Option<u64>,
+        #[serde(default, rename = "events")]
+        _events: Vec<Event>,
+        #[serde(default, rename = "sending")]
+        _sending: Vec<Event>,
+        #[serde(default, rename = "sent_context")]
+        _sent_context: Option<super::NoticeContext>,
+        #[serde(default, rename = "sending_context")]
+        _sending_context: Option<super::NoticeContext>,
     }
     let mut keeping = outbox.clone();
     keeping.sent_running = vec![Cursor::new(1, "m1", "d1")];

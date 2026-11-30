@@ -653,13 +653,14 @@ pub(super) fn listed(tool: &Value) -> Option<Value> {
         .filter(|schema| schema.is_object())
         .cloned()
         .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
-    #[allow(unused_mut)]
-    let mut listed = json!({
+    let listed = json!({
         "name": name,
         "description": tool["description"].as_str().unwrap_or_default(),
         "inputSchema": schema,
         "_meta": {"anthropic/maxResultSizeChars": RESULT_CHARS},
     });
+    #[cfg(test)]
+    let mut listed = listed;
     #[cfg(test)]
     if tool["test_read_only"] == true {
         listed["annotations"] = json!({"readOnlyHint": true});

@@ -569,13 +569,22 @@ pub async fn read_grant(
     let (mut reader, mut writer, protocol, proof) = open(credentials).await?;
     protocol::send(&mut writer, &ToHolder::ReadGrant { protocol, proof }).await?;
     match expect(&mut reader, credentials).await? {
-        FromHolder::Granted { grant, .. } => Ok((grant, ReadGrantConnection(reader, writer))),
+        FromHolder::Granted { grant, .. } => Ok((
+            grant,
+            ReadGrantConnection {
+                _reader: reader,
+                _writer: writer,
+            },
+        )),
         other => Err(ClientError::Unexpected(format!("{other:?}"))),
     }
 }
 
 /// The connection a read-only grant lasts for.
-pub struct ReadGrantConnection(#[allow(dead_code)] Reader, #[allow(dead_code)] Writer);
+pub struct ReadGrantConnection {
+    _reader: Reader,
+    _writer: Writer,
+}
 
 /// A fenced stop on a connection of its own, at `generation`.
 pub async fn stop_once(

@@ -1177,6 +1177,7 @@ fn shared_client(
         crate::opencode2::Reach::Held(held) => {
             format!("{}#{}#{:?}", held.base_url, held.token, held.generation)
         }
+        #[cfg(test)]
         crate::opencode2::Reach::Direct(direct) => {
             format!("{}#{}", direct.base_url, direct.password)
         }

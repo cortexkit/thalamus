@@ -19,8 +19,8 @@ const VECTORS: &str = include_str!("vectors/session-events-v1.json");
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct File {
-    #[allow(dead_code)]
-    contract: String,
+    #[serde(rename = "contract")]
+    _contract: String,
     planted: Planted,
     vectors: Vec<Vector>,
     refused: Vec<Refused>,

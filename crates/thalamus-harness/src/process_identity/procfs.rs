@@ -13,8 +13,8 @@ pub(super) trait ProcSource {
     fn read(&self, path: &str) -> io::Result<String>;
     /// The owner of a procfs file. Production never trusts this as a task's user: Linux reports
     /// root as the owner of `/proc/<pid>/*` while a task is exiting, before it is a zombie. It
-    /// stays on the trait so tests can present that root owner and show it is not used.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// is available in tests so they can present that root owner and show it is not used.
+    #[cfg(test)]
     fn file_owner(&self, path: &str) -> io::Result<u32>;
 }
 
@@ -28,6 +28,7 @@ impl ProcSource for LiveProc {
         std::fs::read_to_string(path)
     }
 
+    #[cfg(test)]
     fn file_owner(&self, path: &str) -> io::Result<u32> {
         use std::os::unix::fs::MetadataExt;
         Ok(std::fs::metadata(path)?.uid())

@@ -41,11 +41,9 @@ use thalamus_harness::{
     ledger::{DeliveryRequest, HostDeliveryMetadata, LandedEvidence, Receipt, ReceiptState},
     read_surface::{ReadError, Usage},
 };
-use thalamus_harness_opencode::{
-    host as launcher,
-    http::{HolderEndpoint, ServerEndpoint},
-    v2::Client,
-};
+#[cfg(test)]
+use thalamus_harness_opencode::http::ServerEndpoint;
+use thalamus_harness_opencode::{host as launcher, http::HolderEndpoint, v2::Client};
 
 mod attachments;
 mod drain;
@@ -769,7 +767,7 @@ impl Attached {
 #[derive(Clone)]
 pub(crate) enum Reach {
     Held(HolderEndpoint),
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     Direct(ServerEndpoint),
 }
 
@@ -777,6 +775,7 @@ impl Reach {
     pub(crate) fn client(&self) -> Result<Client, thalamus_harness_opencode::http::ClientError> {
         match self {
             Self::Held(endpoint) => Client::through_holder(endpoint.clone()),
+            #[cfg(test)]
             Self::Direct(endpoint) => Client::new(endpoint.clone()),
         }
     }

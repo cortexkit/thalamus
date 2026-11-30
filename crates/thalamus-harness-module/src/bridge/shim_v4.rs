@@ -103,7 +103,6 @@ const MAX_PRE_USER_BLOCKS: usize = 256;
 pub const MAX_MESSAGE_BYTES: u64 = 256 * 1024 * 1024;
 pub const CHUNK_BYTES: usize = 1024 * 1024 - 4096;
 
-#[cfg_attr(not(unix), allow(dead_code))]
 pub(crate) fn open_bounds(state: &mut Value) {
     state["bounds"] = json!({"max_message_bytes":MAX_MESSAGE_BYTES,"queue_bytes":64*1024*1024,
         "queue_messages":1024,"chunk_bytes":CHUNK_BYTES});

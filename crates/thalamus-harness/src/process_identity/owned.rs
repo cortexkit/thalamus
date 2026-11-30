@@ -39,6 +39,7 @@ pub enum ProcessEvent {
 }
 
 #[derive(Debug)]
+// The spawn methods can only construct an owned child on Linux and macOS.
 #[cfg_attr(windows, allow(dead_code, clippy::large_enum_variant))]
 enum Child {
     Sync(std::process::Child),

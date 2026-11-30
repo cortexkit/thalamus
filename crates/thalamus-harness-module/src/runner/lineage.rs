@@ -23,7 +23,7 @@ pub(super) enum LineMove {
     Restore,
     /// Any other move, which leaves the session's compaction state as it is. Only tests
     /// move a line this way today.
-    #[cfg_attr(not(test), allow(dead_code))]
+    #[cfg(test)]
     Plain,
 }
 

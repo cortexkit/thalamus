@@ -251,8 +251,7 @@ struct SessionLane {
 impl PlanTools for SessionLane {
     async fn list(&self) -> Result<Vec<Value>, &'static str> {
         // The tools the host has the process list while it puts a change on it.
-        #[allow(unused_mut)]
-        let mut listing = match self.keys.listing() {
+        let listing = match self.keys.listing() {
             Some(listing) => listing,
             // The host confirms plan changes between runs before they go in effect.
             None => self
@@ -265,6 +264,8 @@ impl PlanTools for SessionLane {
                 .cloned()
                 .unwrap_or_default(),
         };
+        #[cfg(test)]
+        let mut listing = listing;
         #[cfg(test)]
         if super::READ_ONLY_LISTINGS
             .lock()

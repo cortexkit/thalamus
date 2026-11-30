@@ -26,7 +26,7 @@ const TEST_BOOT_IDENTITY: &str = "thalamus-high-water-test-boot-identity-v1";
 const TEST_BOOT_IDENTITY_OVERRIDE: &str = "test-boot-identity-override:";
 
 #[cfg(target_os = "macos")]
-#[cfg_attr(all(feature = "test-support", not(test)), allow(dead_code))]
+#[cfg(any(not(feature = "test-support"), test))]
 fn platform() -> Option<String> {
     // The boot session UUID is new on every boot. Older systems without it still have
     // the boot time, which also changes on every boot.
@@ -51,6 +51,7 @@ fn platform() -> Option<String> {
 }
 
 #[cfg(target_os = "macos")]
+#[cfg(any(not(feature = "test-support"), test))]
 fn sysctl(name: &std::ffi::CStr) -> Option<Vec<u8>> {
     let mut size: libc::size_t = 0;
     // SAFETY: a null output buffer asks only for the value's size, written to `size`.
@@ -86,7 +87,7 @@ fn sysctl(name: &std::ffi::CStr) -> Option<Vec<u8>> {
 }
 
 #[cfg(target_os = "linux")]
-#[cfg_attr(all(feature = "test-support", not(test)), allow(dead_code))]
+#[cfg(any(not(feature = "test-support"), test))]
 fn platform() -> Option<String> {
     let id = std::fs::read_to_string("/proc/sys/kernel/random/boot_id").ok()?;
     let id = id.trim();
@@ -94,7 +95,7 @@ fn platform() -> Option<String> {
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-#[cfg_attr(all(feature = "test-support", not(test)), allow(dead_code))]
+#[cfg(any(not(feature = "test-support"), test))]
 fn platform() -> Option<String> {
     None
 }

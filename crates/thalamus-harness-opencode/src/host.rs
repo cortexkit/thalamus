@@ -1072,7 +1072,7 @@ fn random_token() -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 type InitialIdentityReader =
     Box<dyn FnOnce(u32) -> Result<Option<ProcessIdentity>, HostError> + Send>;
 

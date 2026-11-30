@@ -40,13 +40,14 @@ use serde::Deserialize;
 use std::path::PathBuf;
 
 // Read only by builds with debug assertions or the `test-support` feature.
-#[cfg_attr(not(any(debug_assertions, feature = "test-support")), allow(dead_code))]
+#[cfg(any(debug_assertions, feature = "test-support"))]
 pub const VARIABLE: &str = "THALAMUS_TEST_HOLDER_OVERRIDE";
 
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
-#[cfg_attr(not(any(debug_assertions, feature = "test-support")), allow(dead_code))]
 pub struct Override {
+    // Windows test builds accept the same override keys, but only Unix holders
+    // use the request recorder, grant witness, and evidence arming settings.
     #[cfg(all(feature = "test-support", debug_assertions))]
     #[serde(default)]
     #[cfg_attr(windows, allow(dead_code))]
@@ -59,8 +60,10 @@ pub struct Override {
     #[serde(default)]
     #[cfg_attr(windows, allow(dead_code))]
     pub evidence_arming: Option<String>,
+    #[cfg_attr(not(any(debug_assertions, feature = "test-support")), allow(dead_code))]
     #[serde(default)]
     pub pause_at: Option<String>,
+    #[cfg_attr(not(any(debug_assertions, feature = "test-support")), allow(dead_code))]
     #[serde(default)]
     pub marker_dir: Option<PathBuf>,
     #[serde(default)]

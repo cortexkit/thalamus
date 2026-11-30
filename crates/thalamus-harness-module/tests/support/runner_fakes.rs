@@ -4,9 +4,8 @@
 //!
 //! Included by the crate's unit tests as `use crate as hm;`, so it names the module only
 //! through `hm`.
-#![allow(dead_code)]
 use super::hm::{
-    management::{OpenModel, SessionScope},
+    management::SessionScope,
     native_tools::{OpenedRoute, Outcome, Provider, Route, RouteOpenError},
 };
 use async_trait::async_trait;
@@ -731,12 +730,5 @@ impl ProviderHandle {
             }),
             pushes,
         })
-    }
-}
-
-pub fn model() -> OpenModel {
-    OpenModel {
-        id: "claude-opus-5".into(),
-        provider: "anthropic".into(),
     }
 }
