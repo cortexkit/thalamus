@@ -73,7 +73,8 @@ The module also serves the `compaction-runner/v1` ops (`session.entries`,
 `session.apply_view`, `session.applied_view`) to a session's own compaction provider
 (see [Compaction](#compaction)). A group joins a host's list only once that host serves
 it end to end; anything else is refused when a send or plan asks for it.
-`session.export` is a Thalamus extension, not an llm-runner op (see
+OpenCode 2 and Pi advertise `session.export` in `ops` as a Thalamus-specific
+operation outside the llm-runner contract (see
 [Moving a head to Broca](#moving-a-head-to-broca-sessionexport)). `thalamus-harness` adds
 `cache_policy` to an OpenCode 2 or Pi session's capabilities only while its configuration
 lists, for that host, a provider whose auth plugin reads the policy, which none does by

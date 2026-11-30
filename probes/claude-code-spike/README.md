@@ -34,18 +34,20 @@ probes/claude-code-spike/run-linux.sh /tmp/ccspike-out.tar.xz            # every
 probes/claude-code-spike/run-linux.sh /tmp/out.tar.xz compact- auto-      # scenarios by name prefix
 ```
 
-The tarball holds one folder per scenario (`runs/<name>/out/`): the requests
-the stand-in received (`requests.jsonl`), Claude Code's stream-json output and
-debug logs, the mod's event files, the final session files, a timeline of
-when the session file grew (`file-timeline.jsonl`), and `runs/analysis.txt`.
+The tarball holds one folder per scenario (`runs/<name>/`) and a shared
+`runs/analysis.txt`. Each scenario's `out/` holds the stand-in's requests
+(`requests.jsonl`), Claude Code's stream-json output and debug logs, the probe
+plugin's event files, and the session-file timeline (`file-timeline.jsonl`).
+The final session files are under the scenario's `home/cfg/projects/`.
 Scenario names are listed in `scenarios()` in `probe.py`; the `types`
 scenario has Claude Code write the mod API's TypeScript declarations
 (`out/types/claude-code/index.d.ts`), which are Claude Code's own and are not
 committed here.
 
-Every run uses a dummy API key, a loopback ANTHROPIC_BASE_URL and fresh config
-folders, so the captures hold no personal data. They do hold temporary paths
-and generated ids.
+Each scenario uses fresh config folders and points Claude Code at the loopback
+model stub with `ANTHROPIC_BASE_URL` and a dummy API key. The tarball contains
+unredacted output, including temporary paths and generated IDs. Review it before
+sharing.
 
 For the parity spikes, supply an independently obtained and verified Claude Code
 2.1.318 Linux binary as `CLAUDE_BIN`; the current Linux fetcher does not stage it.

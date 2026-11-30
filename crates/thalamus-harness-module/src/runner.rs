@@ -605,7 +605,7 @@ pub const OPS_PI: &[&str] = &[
     ops::SESSION_REFRESH_POLICY,
     ops::SESSION_FLUSH_PREFIX,
     ops::RUN_TOOL_CALLS,
-    // A Thalamus extension, not an llm-runner op: core moves a held head to Broca with it.
+    // A Thalamus-specific op outside the llm-runner contract, for moving a held head to Broca.
     export::SESSION_EXPORT,
     ops::SESSION_STOP_ALL,
     ops::SESSION_PROMOTE,
@@ -620,10 +620,7 @@ pub const OPS_PI: &[&str] = &[
 ];
 
 /// OpenCode 2's groups: what its host, its plugin and the shared runner serve end to end
-/// for a session on the shared OpenCode 2 server. A group joins this list only once its
-/// OpenCode 2 path is built: held calls and structured output read OpenCode 1's message
-/// shape or need plugin behaviour OpenCode 2's plugin doesn't have yet, so they aren't
-/// declared.
+/// for a session on an OpenCode 2 server.
 pub const GROUPS_OPENCODE2: &[&str] = &[
     groups::TOOL_ROUTES,
     groups::SESSION_RETENTION,
@@ -822,7 +819,7 @@ pub const OPS_OPENCODE2: &[&str] = &[
     ops::SESSION_OUTPUT_REFS,
     ops::SESSION_OUTPUT_REF_READ,
     ops::RUN_TOOL_CALLS,
-    // A Thalamus extension, not an llm-runner op: core moves a held head to Broca with it.
+    // A Thalamus-specific op outside the llm-runner contract, for moving a held head to Broca.
     export::SESSION_EXPORT,
     ops::SESSION_STOP_ALL,
     ops::SESSION_PROMOTE,
@@ -839,7 +836,8 @@ pub const OPS_OPENCODE2: &[&str] = &[
 /// for one of its own commands goes in marked and reaches the model and every reader as
 /// sent (`claude_code::stream::prompt_text`). The host reports each turn's end from
 /// Claude Code's `result` event, and reads serve the messages of Claude Code's own model
-/// requests from its session file. Compaction isn't served yet, so it isn't declared.
+/// requests from its session file. Compaction uses a separate role: when the plan names
+/// a provider, the gateway renders main-thread requests from the session's applied view.
 ///
 /// A head starts as OpenCode 2's does: `harness.host_start` applies the plan and
 /// registers the session with no process and no turn, `session.adopt` makes its first
@@ -1010,11 +1008,9 @@ pub const GROUPS_CLAUDE_CODE: &[&str] = &[
     // hour has passed since it was marked done (`claude_code::billing`), checked again on
     // every retention sweep, after a module restart as well.
     groups::RETENTION,
-    // The gateway asks routing for each model request's account through the runner's
-    // relay (`route.account_for`), and routing hears what blocks it from the runner: the
-    // gateway's `account_limit_exhausted` for every 429, and `transient_backoff` when a
-    // run ends on a transient failure (`crate::routing::Relay`). The gateway signs in only
-    // with subscriptions, which never send `credential_refused`.
+    // The gateway uses the account selected through the routing relay. It reports account
+    // limits and matching company-gateway credential refusals to routing; a subscription
+    // auth failure follows its own vault handling instead (`crate::routing::Relay`).
     groups::ADMISSION_REPORTS,
     // A tool result's pictures are listed under its call on an exact read that asks for
     // `tool_media: "refs"`; the bytes stay in the host's store and `session.media_read`
