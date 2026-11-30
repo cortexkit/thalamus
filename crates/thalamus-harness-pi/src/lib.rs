@@ -3,6 +3,6 @@
 //! journal's header, and `content` reads its entries without changing the file.
 
 pub mod content;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub mod host;
 pub mod session_file;

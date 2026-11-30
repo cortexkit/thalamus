@@ -19,6 +19,8 @@ struct KeeperSpec {
     env: BTreeMap<String, String>,
     env_clear: bool,
     cwd: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    token_pipe_fd3: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -185,6 +187,7 @@ pub(super) fn launch_host(
             env,
             env_clear: spec.env_clear,
             cwd: spec.cwd.clone(),
+            token_pipe_fd3: spec.kind == "pi",
         }),
     )?;
     let Notice::Host(host) = watch.receive()? else {
@@ -305,35 +308,37 @@ fn run_keeper(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
     command.envs(spec.env);
     super::super::isolate_environment(&mut command);
     if let Some((variable, handle)) = &token {
-        command.env(variable, pipes::handle_argument(handle));
+        configure_token(&mut command, variable, handle, spec.token_pipe_fd3);
     }
     let environment = windows_launch_environment(&command, spec.env_clear)?;
     let args: Vec<_> = spec.args.into_iter().map(OsString::from).collect();
-    let inherited: Vec<_> = token.iter().map(|(_, handle)| handle.as_handle()).collect();
-    let mut host = WindowsOwnedChild::spawn_recorded(
-        WindowsLaunch {
-            executable: &program,
-            args: &args,
-            environment: Some(&environment),
-            working_dir: spec.cwd.as_deref(),
-            stdio: WindowsStdio {
-                stdin: stdin.as_handle(),
-                stdout: stdout.as_handle(),
-                stderr: stderr.as_handle(),
-            },
-            inherited_handles: &inherited,
+    let pipe = token.as_ref().map(|(_, handle)| handle.as_handle());
+    let launch = WindowsLaunch {
+        executable: &program,
+        args: &args,
+        environment: Some(&environment),
+        working_dir: spec.cwd.as_deref(),
+        stdio: WindowsStdio {
+            stdin: stdin.as_handle(),
+            stdout: stdout.as_handle(),
+            stderr: stderr.as_handle(),
         },
-        |identity| {
-            send(&mut output, &Notice::Host(identity.clone()))?;
-            let start = requests.recv_timeout(crate::holder::client::READY_WITHIN);
-            if !matches!(start, Ok(Ok(Request::Start))) || owner.has_exited()? {
-                return Err(io::Error::other(
-                    "holder did not release the suspended host",
-                ));
-            }
-            Ok(())
-        },
-    )
+        inherited_handles: pipe.as_slice(),
+    };
+    let record = |identity: &ProcessIdentity| {
+        send(&mut output, &Notice::Host(identity.clone()))?;
+        let start = requests.recv_timeout(crate::holder::client::READY_WITHIN);
+        if !matches!(start, Ok(Ok(Request::Start))) || owner.has_exited()? {
+            return Err(io::Error::other(
+                "holder did not release the suspended host",
+            ));
+        }
+        Ok(())
+    };
+    let mut host = match pipe.filter(|_| spec.token_pipe_fd3) {
+        Some(pipe) => WindowsOwnedChild::spawn_recorded_with_pipe_fd3(launch, pipe, record),
+        None => WindowsOwnedChild::spawn_recorded(launch, record),
+    }
     .map_err(io::Error::other)?;
     // The duplicates were for CreateProcess. The original inherited stdout/stderr
     // handles close with this keeper; only the holder follows those streams, and neither
@@ -364,9 +369,52 @@ fn run_keeper(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
     send(&mut output, &Notice::Exited(code as u32))
 }
 
+fn configure_token(
+    command: &mut Command,
+    variable: &std::ffi::OsStr,
+    handle: &OwnedHandle,
+    fd: bool,
+) {
+    // Node's fs API reads C runtime descriptors; Bun's OpenCode plugin reads the Win32 HANDLE.
+    if fd {
+        command.env(variable, "3");
+    } else {
+        command.env(variable, pipes::handle_argument(handle));
+    }
+}
+
 fn forward(arg: Option<OsString>) -> io::Result<OwnedHandle> {
     let value = arg
         .and_then(|arg| arg.to_str()?.parse().ok())
         .ok_or_else(|| io::Error::other("missing or invalid keeper pipe argument"))?;
     windows_forward_pipe(value)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn opencode2_keeper_still_passes_the_raw_token_handle() {
+        let token = pipes::token_pipe("fixture token").unwrap();
+        let mut command = Command::new("opencode.exe");
+        command.args(["serve", "--port", "0"]);
+        configure_token(
+            &mut command,
+            "THALAMUS_BRIDGE_TOKEN_FD".as_ref(),
+            &token,
+            false,
+        );
+        assert_eq!(
+            command.get_args().collect::<Vec<_>>(),
+            ["serve", "--port", "0"]
+        );
+        assert_eq!(
+            windows_launch_environment(&command, true).unwrap(),
+            vec![(
+                "THALAMUS_BRIDGE_TOKEN_FD".into(),
+                pipes::handle_argument(&token).into()
+            )],
+        );
+    }
 }

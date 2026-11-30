@@ -4,11 +4,13 @@ use super::supervise::{
     anthropic_auth_package, failures_after, launch_for, reconcile, restart_delay, start_with,
     Change, Settings, ATTACH_WITHIN, MAX_RESTART_DELAY, STABLE_RUN,
 };
+#[cfg(windows)]
+use super::supervise::{start_with, Settings, ATTACH_WITHIN};
 use super::*;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use crate::config::HostedHeadsConfig;
 use serde_json::json;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 use std::time::Duration;
 
 const PLACEHOLDER: &str = "common-auth-placeholder.anthropic";
@@ -2058,7 +2060,7 @@ while :; do /bin/sleep 1; done
     }
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 mod real;
 mod reply_order;
 

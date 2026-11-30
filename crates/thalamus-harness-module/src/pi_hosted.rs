@@ -34,22 +34,22 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod billing;
 pub mod rpc;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub mod sessions;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod supervise;
-#[cfg(all(unix, test))]
+#[cfg(all(any(unix, windows), test))]
 pub(crate) use supervise::head_digests;
-#[cfg(any(unix, test))]
+#[cfg(any(unix, windows, test))]
 mod held_rpc;
 #[cfg(test)]
 pub(crate) use held_rpc::held_rpc;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) use supervise::launch_digests;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) use supervise::sweep_session_launches;
 
 /// The nine-hex commit prefix used in the extension folder name, for a clean build.
@@ -69,7 +69,7 @@ fn commit_of(revision: &str, state: &str) -> Option<String> {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)))
     .then(|| revision[..9].to_owned())
 }
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub use supervise::{on_demand, recovering, start, Hosted};
 
 pub const SUBCOMMAND: &str = "pi-head";
@@ -80,7 +80,7 @@ pub const SUBCOMMAND: &str = "pi-head";
 /// an attach to the RPC pipe of the Pi that was started with it.
 pub const LAUNCH_ENV: &str = "THALAMUS_HEAD_LAUNCH";
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) const RELAY_PLUGINS: &[crate::vault_relay::share::Plugin] =
     &[crate::vault_relay::share::Plugin::Anthropic];
 
@@ -544,10 +544,10 @@ pub fn run(args: Vec<OsString>) -> i32 {
 
 /// Hosted heads need the Pi launcher's process control, which exists on Linux and macOS
 /// only; elsewhere the listed heads are reported and none is started.
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub enum Hosted {}
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 impl Hosted {
     pub async fn shutdown(self) {
         match self {}
@@ -560,10 +560,10 @@ impl Hosted {
     }
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub(crate) const UNSUPPORTED: &str = "Hosted Pi is not supported on Windows yet";
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 pub(crate) fn launch_digests(
     root: &Path,
     hosted: Option<&crate::config::HostedHeadsConfig>,
@@ -588,7 +588,7 @@ pub(crate) fn launch_digests(
         .collect()
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 #[allow(clippy::too_many_arguments)]
 pub fn start(
     _data: PathBuf,

@@ -72,7 +72,7 @@ fn earlier_attempts_proven(
 
 impl Runner {
     #[cfg(test)]
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(crate) fn hold_host_handover_for_test(&self, reference: &str) {
         assert!(self.begin_intake(reference));
     }

@@ -520,14 +520,14 @@ pub(crate) fn runner(f: &Fixture) -> Arc<Runner> {
     f.endpoint.runner.clone()
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) async fn journal_updated(f: &Fixture, session: &str) {
     head_request(&f.endpoint, session, shim_v4::PI_WROTE, json!({}))
         .await
         .expect("the runner took in Pi's journal update");
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) async fn on_demand_request(
     f: &Fixture,
     reference: &str,
@@ -538,19 +538,19 @@ pub(crate) async fn on_demand_request(
     f.endpoint.request(reference, native, path, value).await
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) fn hold_submit_acceptance(f: &Fixture) -> Arc<tokio::sync::Semaphore> {
     let gate = Arc::new(tokio::sync::Semaphore::new(0));
     *f.endpoint.intake.submit_gate.lock().unwrap() = Some(gate.clone());
     gate
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) fn sqlite(f: &Fixture) -> Arc<cortexkit_store::SqliteStore> {
     f.store.clone()
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) fn listed_plan_calls(f: &Fixture) -> usize {
     f.source.calls.load(Ordering::SeqCst)
 }
@@ -559,19 +559,19 @@ pub(crate) fn host(f: &Fixture) -> Arc<PiHeadHost> {
     f.endpoint.host.clone()
 }
 /// Makes every plan fetch fail, so an attach is refused (`fetch_unavailable`).
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) fn refuse_plans(f: &Fixture) {
     f.provider.down.lock().unwrap().insert("aft".into());
 }
 /// Makes the plan `f`'s plan source answers at attach name senders, among them
 /// `stopper`, which may stop a turn.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) fn name_senders(f: &Fixture) {
     f.source.senders.store(true, Ordering::SeqCst);
 }
 
 /// Supplies the same custom plan at attach that the owner will send at adoption.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) fn set_attach_plan(f: &Fixture, plan: Value) {
     f.source.plan_override.set(plan).unwrap();
 }
@@ -612,7 +612,7 @@ pub(crate) async fn reopened(f: Fixture) -> Fixture {
     fixture_in(_dir, |handle| Arc::new(handle))
 }
 /// The lease epoch of `f`'s store.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) fn epoch(f: &Fixture) -> u64 {
     f.store.epoch()
 }
@@ -645,7 +645,7 @@ pub(crate) fn boot(f: &Fixture) -> &str {
     &f.endpoint.boot
 }
 /// Whether a Pi has attached `session` to `f`'s endpoint.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) fn attached(f: &Fixture, session: &str) -> bool {
     attached_to(&f.endpoint, session)
 }
@@ -1595,6 +1595,28 @@ async fn start_real_pi_in(f: &Fixture, extra: &[std::ffi::OsString], cwd: Option
     start_real_pi_on(f, extra, cwd, ("probe", "probe")).await
 }
 
+pub(crate) fn pi_python() -> Command {
+    #[cfg(unix)]
+    let python = "python3";
+    #[cfg(windows)]
+    let python = "python";
+    Command::new(python)
+}
+
+#[cfg(windows)]
+pub(crate) fn windows_pi_command(node: &Path, pi: &Path, home: &Path, temp: &Path) -> Command {
+    let mut command = Command::new(std::fs::canonicalize(node).expect("node.exe"));
+    command
+        .arg(std::fs::canonicalize(pi).expect("Pi npm CLI entry"))
+        .env("USERPROFILE", home)
+        .env("TMP", temp)
+        .env("TEMP", temp);
+    if let Some(system_root) = std::env::var_os("SystemRoot") {
+        command.env("SystemRoot", system_root);
+    }
+    command
+}
+
 /// [`start_real_pi_in`], with Pi on `model` (provider, id): `probe`'s models answer over
 /// OpenAI completions, and `claude`'s, Claude model ids, over Anthropic Messages, where
 /// the stand-in writes signed reasoning.
@@ -1604,10 +1626,6 @@ async fn start_real_pi_on(
     cwd: Option<&Path>,
     model: (&str, &str),
 ) -> RealPi {
-    #[cfg(windows)]
-    if cfg!(windows) {
-        panic!("{}", crate::pi_hosted::UNSUPPORTED);
-    }
     let pi = std::env::var("PI_BIN").expect("PI_BIN names the pi binary");
     // The module's warnings, such as a refused Pi request, print with the test output.
     let _ = tracing_subscriber::fmt()
@@ -1618,7 +1636,7 @@ async fn start_real_pi_on(
     record_steps(root.path());
 
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let mut mock = Command::new("python3")
+    let mut mock = pi_python()
         .arg(repo.join("probes/pi/mock_provider.py"))
         .stdout(Stdio::piped())
         .spawn()
@@ -1669,7 +1687,21 @@ async fn start_real_pi_on(
         uuid::Uuid::new_v4().simple(),
         uuid::Uuid::new_v4().simple()
     );
+    #[cfg(unix)]
     let mut command = Command::new(&pi);
+    #[cfg(windows)]
+    let mut command = {
+        let node = std::env::split_paths(&std::env::var_os("PATH").expect("PATH"))
+            .map(|dir| dir.join("node.exe"))
+            .find(|exe| exe.is_file())
+            .expect("node.exe on PATH");
+        windows_pi_command(
+            &node,
+            Path::new(&pi),
+            &root.path().join("home"),
+            &root.path().join("tmp"),
+        )
+    };
     command
         .args(["--mode", "rpc", "--session-dir"])
         .arg(root.path().join("sessions"))
@@ -9174,24 +9206,18 @@ fn the_extension_renders_by_the_modules_render_epochs() {
 
 #[cfg(windows)]
 #[tokio::test]
-async fn windows_pi_head_attach_is_refused_before_dispatch() {
+async fn windows_pi_head_rejects_an_unbound_holder_link() {
     let f = fixture();
     let (status, body) = f
         .endpoint
         .exchange_held_headers(
             "a held launch hash",
             "example head",
-            shim_v4::PI_OPEN,
+            shim_v4::PI_STEP,
             &[],
             json!({}),
         )
         .await;
-    assert_eq!(status, StatusCode::NOT_IMPLEMENTED);
-    assert_eq!(
-        body,
-        json!({
-            "error": "host_platform_unsupported",
-            "message": "Hosted Pi is not supported on Windows yet",
-        })
-    );
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body, json!({"error": "not_admitted"}));
 }

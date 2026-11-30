@@ -555,7 +555,7 @@ pub(crate) fn open_runner(
     if let Some(config) = opencode2_config {
         runner.configure_opencode2_fork_tools(config);
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     if let Some((host, config)) = &pi {
         let rows = runner.seed_pi_session_files(host)?;
         runner.set_fork_tools_on(crate::pi_head::HARNESS, config.fork_tools);
@@ -644,7 +644,7 @@ struct Pi {
 /// Start the holder-facing Pi attach endpoint for `host`, and then the heads listed
 /// with `pi-head add`, which attach through their holders. Plans for attaching heads
 /// come from core, reached through the daemon under this module's attested identity.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[allow(clippy::too_many_arguments)]
 async fn start_pi(
     runner: &Arc<crate::runner::Runner>,
@@ -705,7 +705,7 @@ async fn start_pi(
     Ok(Pi { hosted, endpoint })
 }
 
-#[cfg(not(unix))]
+#[cfg(not(any(unix, windows)))]
 #[allow(clippy::too_many_arguments)]
 async fn start_pi(
     runner: &Arc<crate::runner::Runner>,
@@ -1255,7 +1255,7 @@ async fn run_inner(
                     )?;
                     runner.set_carry_containment(carry_containment);
                     observe(events.clone());
-                    #[cfg(unix)]
+                    #[cfg(any(unix, windows))]
                     crate::pi_hosted::sessions::check_at_start(&root, &health);
                     disabled_hosts::stop(
                         &root,
@@ -1600,9 +1600,9 @@ async fn run_inner(
     if let Some(hosted) = take_pi() {
         match row {
             crate::drain::Row::KeepHosts => hosted.let_go(),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             crate::drain::Row::StopHosts => drop(hosted),
-            #[cfg(windows)]
+            #[cfg(not(any(unix, windows)))]
             crate::drain::Row::StopHosts => match hosted {},
         }
     }

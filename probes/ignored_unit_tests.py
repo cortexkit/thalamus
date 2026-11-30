@@ -1174,6 +1174,10 @@ LOCAL_STRESS = {
     "thalamus-harness test_support::executable_tests::executable_writer_survives_concurrent_fork_exec_stress",
 }
 
+WINDOWS_ONLY = {
+    "thalamus-harness process_identity::owned_windows::tests::node22_reads_the_inherited_token_from_descriptor_three",
+}
+
 
 REGISTERED = (
     CORPUS_REPLAYS | LOCAL_ROLLBACK_PROBES | LOCAL_HOST_BINARY | LOCAL_BENCHMARKS | LOCAL_CAPACITY | MODULE_PROCESSES | LIVE_CANARIES | LOCAL_STRESS
@@ -1186,7 +1190,6 @@ LINUX_ONLY_MODULES = (
     "thalamus-harness test_support::executable_tests::executable_writer_survives_concurrent_fork_exec_stress",
     "harness-llm-runner-conformance::live ",
     "thalamus-harness-module pi_hosted::tests::identity::",
-    "thalamus-harness-module pi_hosted::tests::real::",
     "thalamus-harness-module vault_relay::identity_tests::",
     "thalamus-harness-opencode host::tests::",
 )
@@ -1196,6 +1199,19 @@ if sys.platform != "linux":
     REGISTERED = {
         name for name in REGISTERED if not name.startswith(LINUX_ONLY_MODULES)
     }
+
+PI_HOSTED = "thalamus-harness-module pi_hosted::tests::real::"
+PI_HOSTED_UNIX_ONLY = tuple(PI_HOSTED + name for name in (
+    "real_hosted_pi_head_runs_restarts_and_stops",
+    "real_hosted_pi_with_closed_stdin_retries_once_then_reads_not_delivered",
+    "real_hosted_pi_head_runs_a_run_without_a_variant_at_the_default_level_after_a_restart",
+    "plugin_loader::",
+))
+if sys.platform == "win32":
+    REGISTERED = {name for name in REGISTERED if not name.startswith(PI_HOSTED_UNIX_ONLY)}
+    REGISTERED |= WINDOWS_ONLY
+elif sys.platform != "linux":
+    REGISTERED = {name for name in REGISTERED if not name.startswith(PI_HOSTED)}
 
 
 def listed(run_ignored: str) -> set[str]:

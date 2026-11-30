@@ -234,7 +234,7 @@ impl Health {
         }
         r.host = r.host_errors.values().next().cloned();
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(crate) fn pi_billing(&self, kept: usize, error: Option<String>) {
         self.readiness
             .write()

@@ -577,7 +577,7 @@ impl Tx<'_> {
 impl Runner {
     /// A private Pi can report a new id before the runner records its replacement
     /// handle. Keep payer attribution current for the same owner before answering open.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(crate) fn rebind_pi_payer(
         &self,
         reference: &str,

@@ -549,14 +549,23 @@ fn program_facts(hosted: &HostedHeadsConfig, home: &Path) -> Result<Value, Strin
         .map(|file| file_digest(&file).map_err(|error| error.to_string()))
         .transpose()?;
     let auth = anthropic_auth_package(home)?;
-    Ok(serde_json::json!({
+    let facts = serde_json::json!({
         "executable": file_digest(&pi).map_err(|error| format!("Pi's executable: {error}"))?,
         "package": package,
         "auth_package": {
             "path": auth,
             "content": content_digest(&auth).map_err(|error| format!("anthropic-auth: {error}"))?,
         },
-    }))
+    });
+    #[cfg(windows)]
+    let facts = {
+        let mut facts = facts;
+        facts["node_executable"] = file_digest(&hosted.node.join("node.exe"))
+            .map_err(|error| format!("Pi's Node executable: {error}"))?
+            .into();
+        facts
+    };
+    Ok(facts)
 }
 
 pub(crate) fn launch_facts(

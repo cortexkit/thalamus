@@ -24,7 +24,7 @@ pub(crate) const HOLDER_LOST: &str = "holder_lost";
 pub(crate) const KEEPER_LOST: &str = "keeper_lost";
 /// A line to a held Pi's stdin may be partly written, so no other command could reach that
 /// Pi: the module stopped it through its holder, and starts a fresh one.
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 pub(crate) const HOST_STDIN_BROKEN: &str = "host_stdin_broken";
 /// The module replaced the host for a changed plugin or at the bound of a launch update.
 pub(crate) const PLUGIN_REPLACED: &str = "plugin_replaced";
@@ -198,7 +198,7 @@ impl Runner {
     /// The holder has proved its private host gone. Unlike a requested park, this
     /// transition must also settle a busy session. Match the stored host identity,
     /// not the native session id (which the replacement can reuse).
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(crate) async fn park_exited_generation(
         &self,
         reference: &str,

@@ -269,7 +269,7 @@ impl Runner {
         self.read_or_write_window_state(session_ref, view_after, acked_override, true)
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(crate) fn pi_open_window(&self, session_ref: &str) -> Result<Value, &'static str> {
         let (_, state) = self.read_or_write_window_state(session_ref, Some(None), None, false)?;
         serde_json::to_value(state).map_err(|_| "shim_unavailable")

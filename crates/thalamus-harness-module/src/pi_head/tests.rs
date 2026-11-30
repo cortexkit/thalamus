@@ -221,7 +221,7 @@ thread_local! {
 impl PiHeadHost {
     /// The RPC pipe of the Pi session `key` is bound to, for tests that drive Pi past
     /// the module, as the extension does when it aborts a turn.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(crate) fn rpc_of(&self, key: &str) -> Option<Arc<PiRpc>> {
         self.attached
             .lock()
@@ -633,10 +633,7 @@ async fn launch_resumes_an_attached_pi_and_refuses_a_detached_one() {
         .await
         .unwrap_err();
     assert_eq!(refusal["ok"], false);
-    #[cfg(unix)]
     assert_eq!(refusal["error"], "pi_sessions_not_configured");
-    #[cfg(windows)]
-    assert_eq!(refusal["error"], "host_platform_unsupported");
     assert!(crate::runner::recovery_refusal_is_permanent(&refusal));
 }
 

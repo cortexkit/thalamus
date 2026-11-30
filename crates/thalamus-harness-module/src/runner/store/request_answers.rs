@@ -22,7 +22,7 @@ fn promote_route(caller: &str) -> String {
 }
 
 impl Tx<'_> {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(crate) fn holds_pi_step_answer(&self) -> rusqlite::Result<bool> {
         self.tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM harness_runner_request_answers WHERE session_ref=?1 AND route=?2)",

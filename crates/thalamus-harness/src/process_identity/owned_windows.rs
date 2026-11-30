@@ -13,6 +13,7 @@ use windows_sys::Win32::Foundation::{DuplicateHandle, DUPLICATE_SAME_ACCESS, HAN
 use windows_sys::Win32::Globalization::{
     CompareStringOrdinal, CSTR_EQUAL, CSTR_GREATER_THAN, CSTR_LESS_THAN,
 };
+use windows_sys::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_PIPE};
 use windows_sys::Win32::System::Console::{GenerateConsoleCtrlEvent, CTRL_BREAK_EVENT};
 use windows_sys::Win32::System::JobObjects::{
     CreateJobObjectW, JobObjectBasicAccountingInformation, JobObjectExtendedLimitInformation,
@@ -72,11 +73,30 @@ impl WindowsOwnedChild {
         launch: WindowsLaunch<'_>,
         record: impl FnOnce(&ProcessIdentity) -> io::Result<()>,
     ) -> Result<Self, IdentityError> {
+        Self::spawn_recorded_inner(launch, None, record)
+    }
+
+    /// Like [`Self::spawn_recorded`], but also exposes `pipe` as C runtime (CRT)
+    /// descriptor 3 in the child. All four descriptors must be inheritable pipe handles.
+    pub fn spawn_recorded_with_pipe_fd3(
+        launch: WindowsLaunch<'_>,
+        pipe: BorrowedHandle<'_>,
+        record: impl FnOnce(&ProcessIdentity) -> io::Result<()>,
+    ) -> Result<Self, IdentityError> {
+        Self::spawn_recorded_inner(launch, Some(pipe), record)
+    }
+
+    fn spawn_recorded_inner(
+        launch: WindowsLaunch<'_>,
+        pipe_fd3: Option<BorrowedHandle<'_>>,
+        record: impl FnOnce(&ProcessIdentity) -> io::Result<()>,
+    ) -> Result<Self, IdentityError> {
         let job = create_job()?;
         let (process, thread, pid) = spawn_process(
             launch,
             Some(&job),
             CREATE_NEW_PROCESS_GROUP | CREATE_SUSPENDED,
+            pipe_fd3,
         )?;
         if pid <= 4 {
             return Err(IdentityError::Mismatch(pid));
@@ -120,7 +140,7 @@ pub struct WindowsHelperChild {
 impl WindowsHelperChild {
     /// Start a helper with only its standard streams and the explicit inherited handles.
     pub fn spawn(launch: WindowsLaunch<'_>) -> io::Result<Self> {
-        let (process, _, pid) = spawn_process(launch, None, 0)?;
+        let (process, _, pid) = spawn_process(launch, None, 0, None)?;
         Ok(Self { process, pid })
     }
 
@@ -159,7 +179,6 @@ pub fn windows_inheritable(handle: BorrowedHandle<'_>) -> io::Result<OwnedHandle
 /// rather than adopting it means a bad argument cannot close some unrelated live handle.
 pub fn windows_forward_pipe(value: usize) -> io::Result<OwnedHandle> {
     use windows_sys::Win32::Foundation::{GetHandleInformation, HANDLE_FLAG_INHERIT};
-    use windows_sys::Win32::Storage::FileSystem::{GetFileType, FILE_TYPE_PIPE};
     let handle = value as HANDLE;
     let mut flags = 0;
     // SAFETY: these Win32 queries accept raw untrusted values and fail for invalid handles.
@@ -192,6 +211,7 @@ fn spawn_process(
     launch: WindowsLaunch<'_>,
     job: Option<&OwnedHandle>,
     flags: u32,
+    pipe_fd3: Option<BorrowedHandle<'_>>,
 ) -> io::Result<(OwnedHandle, OwnedHandle, u32)> {
     if !launch.executable.is_absolute() {
         return Err(invalid("host executable path must be absolute"));
@@ -204,16 +224,17 @@ fn spawn_process(
         .map(|dir| wide_z(dir.as_os_str()))
         .transpose()?;
     let jobs = job.map(|job| [job.as_raw_handle()]);
-    let stdin = launch.stdio.stdin.as_raw_handle();
-    let stdout = launch.stdio.stdout.as_raw_handle();
-    let stderr = launch.stdio.stderr.as_raw_handle();
+    let stdio = [launch.stdio.stdin, launch.stdio.stdout, launch.stdio.stderr];
+    let crt_fds = pipe_fd3
+        .map(|pipe| crt_pipe_descriptors([stdio[0], stdio[1], stdio[2], pipe]))
+        .transpose()?;
     let mut handles = Vec::new();
-    for raw in [stdin, stdout, stderr].into_iter().chain(
-        launch
-            .inherited_handles
-            .iter()
-            .map(AsRawHandle::as_raw_handle),
-    ) {
+    for raw in stdio
+        .iter()
+        .chain(launch.inherited_handles)
+        .chain(pipe_fd3.iter())
+        .map(AsRawHandle::as_raw_handle)
+    {
         if !handles.contains(&raw) {
             handles.push(raw);
         }
@@ -223,17 +244,12 @@ fn spawn_process(
         attributes.add(PROC_THREAD_ATTRIBUTE_JOB_LIST, jobs)?;
     }
     attributes.add(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, &handles)?;
-    let mut startup = STARTUPINFOEXW::default();
-    startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
-    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
-    startup.StartupInfo.hStdInput = stdin;
-    startup.StartupInfo.hStdOutput = stdout;
-    startup.StartupInfo.hStdError = stderr;
-    startup.lpAttributeList = attributes.raw;
+    let mut crt_fds = crt_fds;
+    let startup = startup_info(stdio, attributes.raw, crt_fds.as_mut());
     let mut info = PROCESS_INFORMATION::default();
     // SAFETY: strings and environment are terminated, the command line is writable, and
-    // the attributes and their handle arrays stay live throughout the call. Win32 validates
-    // that the borrowed handles are inheritable. `info` is writable and owned by this call.
+    // the attributes, handle arrays and optional CRT table stay live throughout the call.
+    // Win32 validates that the borrowed handles are inheritable. `info` is writable.
     let created = unsafe {
         CreateProcessW(
             executable.as_ptr(),
@@ -261,6 +277,50 @@ fn spawn_process(
         )
     };
     Ok((process, thread, info.dwProcessId))
+}
+
+const CRT_TABLE_SIZE: usize = size_of::<i32>() + 4 + 4 * size_of::<HANDLE>();
+
+fn crt_pipe_descriptors(pipes: [BorrowedHandle<'_>; 4]) -> io::Result<[u8; CRT_TABLE_SIZE]> {
+    // Match libuv's Windows child stdio table (src/win/process-stdio.c): an int
+    // count, a byte of CRT flags per descriptor, then packed HANDLEs in fd order.
+    // FOPEN | FPIPE is the flag byte libuv uses for a connected pipe.
+    let mut table = [0; CRT_TABLE_SIZE];
+    let (count, rest) = table.split_at_mut(size_of::<i32>());
+    count.copy_from_slice(&4_i32.to_ne_bytes());
+    let (flags, handles) = rest.split_at_mut(4);
+    flags.fill(0x01 | 0x08);
+    for (pipe, slot) in pipes
+        .into_iter()
+        .zip(handles.chunks_exact_mut(size_of::<HANDLE>()))
+    {
+        let handle = pipe.as_raw_handle();
+        // SAFETY: the borrowed handle is live and GetFileType only inspects it.
+        if unsafe { GetFileType(handle) } != FILE_TYPE_PIPE {
+            return Err(invalid("CRT descriptors require pipe handles"));
+        }
+        slot.copy_from_slice(&(handle as usize).to_ne_bytes());
+    }
+    Ok(table)
+}
+
+fn startup_info(
+    stdio: [BorrowedHandle<'_>; 3],
+    attributes: LPPROC_THREAD_ATTRIBUTE_LIST,
+    crt_fds: Option<&mut [u8; CRT_TABLE_SIZE]>,
+) -> STARTUPINFOEXW {
+    let mut startup = STARTUPINFOEXW::default();
+    startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+    startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    startup.StartupInfo.hStdInput = stdio[0].as_raw_handle();
+    startup.StartupInfo.hStdOutput = stdio[1].as_raw_handle();
+    startup.StartupInfo.hStdError = stdio[2].as_raw_handle();
+    startup.lpAttributeList = attributes;
+    if let Some(table) = crt_fds {
+        startup.StartupInfo.cbReserved2 = CRT_TABLE_SIZE as u16;
+        startup.StartupInfo.lpReserved2 = table.as_mut_ptr();
+    }
+    startup
 }
 
 fn try_wait(process: &OwnedHandle) -> io::Result<Option<ExitStatus>> {

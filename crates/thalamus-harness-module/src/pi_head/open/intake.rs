@@ -289,7 +289,7 @@ impl Endpoint {
         let Some(ContentLocator::Pi { file, session }) = record.content else {
             return Err("journal_unknown");
         };
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         if record
             .launch
             .private_host_paths

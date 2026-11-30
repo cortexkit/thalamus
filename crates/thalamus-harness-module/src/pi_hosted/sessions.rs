@@ -273,5 +273,5 @@ fn publish_agent(_stage: &Path, _path: &Path) -> io::Result<()> {
     ))
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests;

@@ -8,9 +8,9 @@ use crate::holder::{compat::Compat, record};
 use crate::runner::{held_ends::HeldHost, Runner};
 
 fn private_pi(id: &str) -> bool {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     return crate::pi_hosted::sessions::is_session_holder(id);
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = id;
         false
@@ -69,7 +69,7 @@ pub(crate) async fn stop(
             health.host(Some(format!("{id}: disabled held host could not be retired")));
         }
     })).await;
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     if pi_disabled {
         match runner.private_host_launches(crate::pi_head::HARNESS) {
             Ok(launches) => crate::pi_hosted::sweep_session_launches(root, &launches),
@@ -142,7 +142,7 @@ async fn stop_one(
         }
     };
     if private_pi(&found.host_id) {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         if let Some(pi) = &found.pi {
             if let Some(launch) = runner
                 .private_host_launches(crate::pi_head::HARNESS)?

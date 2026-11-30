@@ -317,7 +317,7 @@ impl Attached {
     }
 
     /// Why the attachment ended, once it has, however long that takes.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(crate) async fn wait_end(&self) -> End {
         let mut ended = self.ended.clone();
         let found = ended

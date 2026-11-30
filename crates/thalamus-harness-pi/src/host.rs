@@ -82,7 +82,7 @@ impl From<identity::IdentityError> for HostError {
 }
 
 // The shared process-identity functions, with errors in this host's own terms.
-fn current_uid() -> Result<u32, HostError> {
+fn current_uid() -> Result<identity::ProcessOwner, HostError> {
     Ok(identity::current_uid()?)
 }
 fn read_identity(pid: u32) -> Result<Option<ProcessIdentity>, HostError> {
@@ -109,7 +109,40 @@ pub struct HostRecord {
 
 /// Variables a hosted head's environment sets itself, which [`HeadLaunch::env`] may not
 /// replace.
+#[cfg(unix)]
 pub const HEAD_FIXED_ENV: &[&str] = &["PATH", "HOME", "PI_CODING_AGENT_DIR"];
+#[cfg(windows)]
+pub const HEAD_FIXED_ENV: &[&str] = &[
+    "PATH",
+    "HOME",
+    "PI_CODING_AGENT_DIR",
+    "USERPROFILE",
+    "SystemRoot",
+    "TEMP",
+    "TMP",
+];
+
+#[cfg(unix)]
+pub fn owns_head_env(name: &str) -> bool {
+    HEAD_FIXED_ENV.contains(&name)
+}
+
+#[cfg(windows)]
+pub fn owns_head_env(name: &str) -> bool {
+    HEAD_FIXED_ENV
+        .iter()
+        .any(|fixed| fixed.eq_ignore_ascii_case(name))
+}
+
+#[cfg(windows)]
+pub const WINDOWS_PI_ENTRY_HINT: &str = "expected Pi's npm CLI JavaScript entry (node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js), not a shell shim";
+
+#[cfg(windows)]
+pub fn is_windows_pi_entry(path: &Path) -> bool {
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("js"))
+}
 /// Prefixes [`HeadLaunch::env`] may not use. The Thalamus extension reads a variable with
 /// either prefix as a launch descriptor and takes its module-launched path instead of
 /// attaching as a head (`pi-extension/thalamus/index.ts`).
@@ -187,6 +220,9 @@ pub async fn prepare_held_head(launch: HeadLaunch) -> Result<HeldHeadLaunch, Hos
         .get(3)
         .map(PathBuf::from)
         .ok_or_else(|| HostError::Worker("the head's arguments name no session file".into()))?;
+    let (executable, arguments) = (prepared.executable, prepared.arguments);
+    #[cfg(windows)]
+    let (executable, arguments) = held_command(executable, &prepared.node_dir, arguments)?;
     let launch = random_hex(32);
     let inventory_path = prepared
         .inventory_dir
@@ -195,8 +231,8 @@ pub async fn prepare_held_head(launch: HeadLaunch) -> Result<HeldHeadLaunch, Hos
         "module": MODULE,
         "schema": 1,
         "launch": launch,
-        "executable": prepared.executable,
-        "arguments": prepared.arguments,
+        "executable": executable,
+        "arguments": arguments,
         "working_dir": prepared.project_dir,
         "session_id": prepared.session_id,
         "launch_dir": prepared.launch_dir,
@@ -204,8 +240,8 @@ pub async fn prepare_held_head(launch: HeadLaunch) -> Result<HeldHeadLaunch, Hos
         "session_dir": prepared.session_dir,
     });
     Ok(HeldHeadLaunch {
-        executable: prepared.executable,
-        arguments: prepared.arguments,
+        executable,
+        arguments,
         env,
         working_dir: prepared.project_dir,
         session_file,
@@ -286,6 +322,8 @@ pub async fn prepare_held_session(
             private_dir(&launch_dir)?;
             let launch_dir = fs::canonicalize(&launch_dir)?;
             let arguments = head_arguments(&launch.session_file, &launch.extensions)?;
+            #[cfg(windows)]
+            let (executable, arguments) = held_command(executable, &node_dir, arguments)?;
             let env = held_env(head_env(&node_dir, launch.home, &agent_dir, launch.env)?)?;
             let stderr_log = launch_dir.join("stderr.log");
             rotate_stderr(&stderr_log, &launch_dir.join("stderr.previous.log"))?;
@@ -358,7 +396,7 @@ fn validate_head_inputs<'a>(
         if name.is_empty() || name.contains(['=', '\0']) {
             return invalid(format!("{name:?} is not a variable name"));
         }
-        if HEAD_FIXED_ENV.contains(&name.as_str()) {
+        if owns_head_env(name) {
             return invalid(format!("{name} is set by the launch itself"));
         }
         if HEAD_REFUSED_ENV_PREFIXES
@@ -425,6 +463,8 @@ fn prepare_head(launch: HeadLaunch) -> Result<Prepared, HostError> {
     )?;
     Ok(Prepared {
         executable,
+        #[cfg(windows)]
+        node_dir,
         inventory_dir,
         project_dir,
         launch_dir,
@@ -450,6 +490,27 @@ fn head_program(executable: &Path, node_dir: &Path) -> Result<(PathBuf, PathBuf)
         ));
     }
     Ok((executable, node_dir))
+}
+
+#[cfg(windows)]
+fn held_command(
+    executable: PathBuf,
+    node_dir: &Path,
+    mut arguments: Vec<String>,
+) -> Result<(PathBuf, Vec<String>), HostError> {
+    if !is_windows_pi_entry(&executable) {
+        return Err(HostError::InvalidLaunch(WINDOWS_PI_ENTRY_HINT.into()));
+    }
+    let entry = executable
+        .into_os_string()
+        .into_string()
+        .map_err(|_| HostError::InvalidLaunch("Pi's CLI JavaScript path must be UTF-8".into()))?;
+    arguments.insert(0, entry);
+    let node = fs::canonicalize(node_dir.join("node.exe"))?;
+    if !node.is_file() {
+        return Err(HostError::InvalidLaunch("node.exe is not a file".into()));
+    }
+    Ok((node, arguments))
 }
 
 fn head_arguments(session_file: &Path, extensions: &[PathBuf]) -> Result<Vec<String>, HostError> {
@@ -484,13 +545,30 @@ fn head_env(
     agent_dir: &Path,
     extra: Vec<(String, OsString)>,
 ) -> Result<Vec<(OsString, OsString)>, HostError> {
-    let mut path = node_dir.as_os_str().to_owned();
-    if path.to_string_lossy().contains(':') {
-        return Err(HostError::InvalidLaunch(
-            "Node directory must not contain ':'".into(),
-        ));
-    }
-    path.push(":/usr/bin:/bin");
+    #[cfg(unix)]
+    let path = {
+        let mut path = node_dir.as_os_str().to_owned();
+        if path.to_string_lossy().contains(':') {
+            return Err(HostError::InvalidLaunch(
+                "Node directory must not contain ':'".into(),
+            ));
+        }
+        path.push(":/usr/bin:/bin");
+        path
+    };
+    #[cfg(windows)]
+    let system_root = std::env::var_os("SystemRoot");
+    #[cfg(windows)]
+    let path = std::env::join_paths(
+        std::iter::once(node_dir.to_path_buf()).chain(
+            system_root
+                .as_ref()
+                .map(|root| Path::new(root).join("System32")),
+        ),
+    )
+    .map_err(|error| HostError::InvalidLaunch(error.to_string()))?;
+    #[cfg(windows)]
+    let profile = home.as_os_str().to_owned();
     let mut env: Vec<(OsString, OsString)> = vec![
         ("PATH".into(), path),
         ("HOME".into(), home.into_os_string()),
@@ -499,6 +577,13 @@ fn head_env(
             agent_dir.as_os_str().to_owned(),
         ),
     ];
+    #[cfg(windows)]
+    {
+        env.extend(["USERPROFILE", "TEMP", "TMP"].map(|key| (key.into(), profile.clone())));
+        if let Some(root) = system_root {
+            env.push(("SystemRoot".into(), root));
+        }
+    }
     env.extend(extra.into_iter().map(|(name, value)| (name.into(), value)));
     Ok(env)
 }
@@ -526,6 +611,8 @@ fn valid_session_id(id: &str) -> bool {
 /// Canonical paths, arguments and environment for a hosted head.
 struct Prepared {
     executable: PathBuf,
+    #[cfg(windows)]
+    node_dir: PathBuf,
     inventory_dir: PathBuf,
     project_dir: PathBuf,
     launch_dir: PathBuf,
@@ -541,6 +628,7 @@ fn random_hex(bytes: usize) -> String {
     buffer.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+#[cfg(unix)]
 fn private_dir(path: &Path) -> Result<(), HostError> {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     fs::create_dir_all(path)?;
@@ -554,6 +642,13 @@ fn private_dir(path: &Path) -> Result<(), HostError> {
         return Err(HostError::InvalidRecord("foreign directory owner".into()));
     }
     fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+    Ok(())
+}
+
+#[cfg(windows)]
+fn private_dir(path: &Path) -> Result<(), HostError> {
+    broca_owner_only::create_dir_all(path)?;
+    broca_owner_only::repair(path)?;
     Ok(())
 }
 
@@ -581,37 +676,53 @@ pub struct SweepReport {
 }
 
 fn is_our_record(path: &Path, record: &HostRecord) -> bool {
+    #[cfg(unix)]
+    let owner_matches = record.process.uid == current_uid().unwrap_or(u32::MAX);
+    #[cfg(windows)]
+    let owner_matches = current_uid().is_ok_and(|uid| record.process.uid == uid);
+    #[cfg(unix)]
+    let arguments = &record.arguments[..];
+    #[cfg(windows)]
+    let Some(arguments) = record
+        .arguments
+        .split_first()
+        .filter(|(entry, _)| {
+            let entry = Path::new(entry);
+            entry.is_absolute() && is_windows_pi_entry(entry)
+        })
+        .map(|(_, arguments)| arguments)
+    else {
+        return false;
+    };
     let session_dir = record.session_dir.to_str();
     let in_session_dir =
         |file: &String| Path::new(file).parent() == Some(record.session_dir.as_path());
     // A module launch names its session directory, then the session by id or file.
     let launched = session_dir.is_some()
-        && record.arguments.iter().map(String::as_str).take(4).eq([
+        && arguments.iter().map(String::as_str).take(4).eq([
             "--mode",
             "rpc",
             "--session-dir",
             session_dir.unwrap_or_default(),
         ])
-        && (record.arguments.get(4).map(String::as_str) == Some("--session-id")
-            && record.arguments.get(5) == Some(&record.session_id)
-            || record.arguments.get(4).map(String::as_str) == Some("--session")
-                && record.arguments.get(5).is_some_and(in_session_dir));
+        && (arguments.get(4).map(String::as_str) == Some("--session-id")
+            && arguments.get(5) == Some(&record.session_id)
+            || arguments.get(4).map(String::as_str) == Some("--session")
+                && arguments.get(5).is_some_and(in_session_dir));
     // A hosted head names only its session file.
-    let head =
-        record
-            .arguments
-            .iter()
-            .map(String::as_str)
-            .take(3)
-            .eq(["--mode", "rpc", "--session"])
-            && record.arguments.get(3).is_some_and(in_session_dir);
+    let head = arguments
+        .iter()
+        .map(String::as_str)
+        .take(3)
+        .eq(["--mode", "rpc", "--session"])
+        && arguments.get(3).is_some_and(in_session_dir);
     record.module == MODULE
         && record.schema == 1
         && record.launch.len() == 64
         && record.launch.bytes().all(|b| b.is_ascii_hexdigit())
         && path.file_name().and_then(|s| s.to_str())
             == Some(format!("{RECORD_PREFIX}{}.json", record.launch).as_str())
-        && record.process.uid == current_uid().unwrap_or(u32::MAX)
+        && owner_matches
         && record.owner.uid == record.process.uid
         && record.process.pid > 1
         && record.executable.is_absolute()
@@ -639,6 +750,7 @@ fn sweep_sync(inventory_dir: &Path) -> Result<SweepReport, HostError> {
             continue;
         }
         let record = (|| -> Result<HostRecord, HostError> {
+            #[cfg(unix)]
             use std::os::unix::fs::MetadataExt;
             let metadata = fs::symlink_metadata(&path)?;
             if !metadata.is_file()
@@ -649,9 +761,12 @@ fn sweep_sync(inventory_dir: &Path) -> Result<SweepReport, HostError> {
                     "record must be a small regular file".into(),
                 ));
             }
+            #[cfg(unix)]
             if metadata.uid() != current_uid()? {
                 return Err(HostError::InvalidRecord("foreign record owner".into()));
             }
+            #[cfg(windows)]
+            broca_owner_only::validate(&path)?;
             serde_json::from_slice(&fs::read(&path)?)
                 .map_err(|e| HostError::InvalidRecord(e.to_string()))
         })();
@@ -696,5 +811,5 @@ fn sweep_sync(inventory_dir: &Path) -> Result<SweepReport, HostError> {
     Ok(report)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) mod tests;

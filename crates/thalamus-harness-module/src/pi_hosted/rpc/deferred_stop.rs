@@ -51,7 +51,7 @@ async fn finish(
 }
 
 impl PiRpc {
-    #[cfg(any(unix, test))]
+    #[cfg(any(unix, windows, test))]
     pub(crate) fn bind_holder(&self, holder: Arc<crate::holder::attached::Attached>) {
         let _ = self.held.set(holder);
     }

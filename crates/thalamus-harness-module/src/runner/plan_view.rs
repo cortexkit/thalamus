@@ -33,7 +33,7 @@ impl Runner {
             .await
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(crate) async fn report_pi_tool_order_bound(
         &self,
         session_ref: &str,

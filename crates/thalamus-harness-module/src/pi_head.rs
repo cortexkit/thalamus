@@ -100,7 +100,7 @@ impl OpenRequest {
 pub(crate) mod attachments;
 pub mod core_plan;
 mod export;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod on_demand;
 pub mod open;
 pub(crate) mod structured;
@@ -255,10 +255,10 @@ pub struct PiHeadHost {
     attached: Arc<Mutex<BTreeMap<String, Attached>>>,
     /// The Pis the module started, by launch token, until each is stopped or gone.
     hosted: Mutex<BTreeMap<String, HostedPi>>,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     session_supervisor: Mutex<std::sync::Weak<crate::pi_hosted::on_demand::Supervisor>>,
     /// Token routing is independent of the supervisor's room lock.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     session_generations:
         Mutex<BTreeMap<String, std::sync::Weak<crate::pi_hosted::on_demand::Generation>>>,
     /// Each held Pi's process identity, by its session file, kept until that process is
@@ -455,9 +455,9 @@ impl PiHeadHost {
             ledger,
             attached: Arc::default(),
             hosted: Mutex::new(BTreeMap::new()),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             session_supervisor: Mutex::default(),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             session_generations: Mutex::default(),
             held_identities: Mutex::new(BTreeMap::new()),
             held_keys: Mutex::new(BTreeMap::new()),
@@ -477,12 +477,12 @@ impl PiHeadHost {
         })
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub fn session_supervisor(&self) -> Option<Arc<crate::pi_hosted::on_demand::Supervisor>> {
         self.session_supervisor.lock().unwrap().upgrade()
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(crate) fn set_session_supervisor(
         &self,
         supervisor: &Arc<crate::pi_hosted::on_demand::Supervisor>,
@@ -490,7 +490,7 @@ impl PiHeadHost {
         *self.session_supervisor.lock().unwrap() = Arc::downgrade(supervisor);
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(crate) fn register_session_generation(
         &self,
         generation: &Arc<crate::pi_hosted::on_demand::Generation>,
@@ -501,14 +501,14 @@ impl PiHeadHost {
             .insert(generation.id().to_owned(), Arc::downgrade(generation));
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(crate) fn forget_session_generation(&self, hash: &str) {
         self.session_generations.lock().unwrap().remove(hash);
     }
 
     /// Look up the hash of the token carried by the open, not its session key
     /// or file. The room lock is not part of token acceptance.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(crate) fn session_generation(
         &self,
         hash: &str,
@@ -578,14 +578,14 @@ impl PiHeadHost {
         self.session_files.lock().unwrap().insert(key.into(), file);
     }
 
-    #[cfg(any(unix, test))]
+    #[cfg(any(unix, windows, test))]
     pub(crate) fn pi_adoption_unknown(&self, hash: &str) {
         if let Some(pi) = self.hosted.lock().unwrap().get_mut(hash) {
             pi.classification = crate::runner::host::HeldClassification::Unknown;
         }
     }
 
-    #[cfg(any(unix, test))]
+    #[cfg(any(unix, windows, test))]
     pub(crate) fn pi_file_adoption_unknown(&self, file: &std::path::Path) {
         let file = std::fs::canonicalize(file).unwrap_or_else(|_| file.into());
         for pi in self
@@ -762,7 +762,7 @@ impl PiHeadHost {
     /// The RPC pipe of every Pi this host drives, attached or not: a test reaches a Pi
     /// whose attach was refused through it.
     #[cfg(test)]
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(crate) fn hosted_pipes_for_test(&self) -> Vec<Arc<PiRpc>> {
         self.hosted
             .lock()
@@ -809,7 +809,7 @@ impl PiHeadHost {
 
     /// Where each hosted Pi's attach stands, for a test.
     #[cfg(test)]
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(crate) fn attach_states(&self) -> Vec<AttachState> {
         self.hosted
             .lock()
@@ -1282,7 +1282,7 @@ impl PiHeadHost {
         );
         #[cfg(test)]
         let held = self.handoff_hold.lock().unwrap().clone();
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         let billing = self
             .on_demand_for(&key, &request.session)
             .map(|generation| {
@@ -1299,7 +1299,7 @@ impl PiHeadHost {
                 // A closed gate lets every message through.
                 let _ = gate.acquire().await;
             }
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             let marked = match &billing {
                 Some((Some(supervisor), generation, session)) => {
                     supervisor.mark_prompt(generation, session)
@@ -1307,7 +1307,7 @@ impl PiHeadHost {
                 Some((None, _, _)) => Err("Pi supervisor is no longer available".into()),
                 None => Ok(false),
             };
-            #[cfg(not(unix))]
+            #[cfg(not(any(unix, windows)))]
             let marked = Ok::<bool, String>(false);
             let sent = match &marked {
                 Ok(_) => rpc.deliver(&id, &text, &images, steer).await,
@@ -1329,7 +1329,7 @@ impl PiHeadHost {
             match sent {
                 Ok(()) => given(&attached),
                 Err(RpcError::NotWritten) => {
-                    #[cfg(unix)]
+                    #[cfg(any(unix, windows))]
                     if matches!(marked, Ok(true)) {
                         if let Some((Some(supervisor), generation, session)) = &billing {
                             if let Err(error) = supervisor.undo_prompt_mark(generation, session) {
@@ -1954,7 +1954,7 @@ impl PiHeadHost {
         rpc.busy() == Some(false) && !self.unstored(key, rpc)
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(crate) fn quiet_for_update(&self, rpc: &Arc<PiRpc>) -> bool {
         let key = self
             .attached
@@ -2371,7 +2371,7 @@ fn live_held_identity(
 impl PiHeadHost {
     pub(crate) const STARTS_SESSIONS: bool = cfg!(unix);
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn is_on_demand_reference(&self, reference: &str, data: Option<&Path>) -> bool {
         !data.is_some_and(|data| on_demand::listed_reference(data, reference))
             && !self
@@ -2408,7 +2408,7 @@ impl Host for PiHeadHost {
                     .is_some_and(Vec::is_empty))
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn journal_ordered_submits(&self, reference: &str, launch: Option<&Launch>) -> bool {
         match launch {
             Some(launch) => launch.private_host_paths.is_some(),
@@ -2429,7 +2429,7 @@ impl Host for PiHeadHost {
         true
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn session_run_limit_support(
         &self,
         reference: &str,
@@ -2452,7 +2452,7 @@ impl Host for PiHeadHost {
         }
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn checks_launch_model(&self, reference: &str) -> bool {
         self.session_supervisor().is_some_and(|supervisor| {
             self.is_on_demand_reference(reference, Some(supervisor.data()))
@@ -2664,11 +2664,11 @@ impl Host for PiHeadHost {
     }
 
     fn starts_sessions(&self) -> bool {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         {
             self.session_supervisor().is_some()
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         {
             false
         }
@@ -2731,11 +2731,11 @@ impl Host for PiHeadHost {
         launch: &Launch,
         _stamp: Option<&subc_protocol::scope::ScopeStamp>,
     ) -> Result<Launched, Value> {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         if let Some(launched) = self.launch_on_demand(key, launch).await? {
             return Ok(launched);
         }
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         let _ = launch;
         let attached = self
             .attached
@@ -2762,19 +2762,19 @@ impl Host for PiHeadHost {
                 private_host_paths: None,
                 commit: Default::default(),
             }),
-            #[cfg(not(unix))]
+            #[cfg(not(any(unix, windows)))]
             None => Err(json!({
                 "ok": false,
                 "error": "host_platform_unsupported",
                 "message": crate::pi_hosted::UNSUPPORTED,
             })),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             None if launch.native_id.is_none() && !self.starts_sessions() => Err(json!({
                 "ok": false,
                 "error": "pi_sessions_not_configured",
                 "message": "starting a Pi session requires pi.hosted_heads in the deployment configuration"
             })),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             None => Err(
                 json!({"ok":false,"error":"resume_unsupported","message":"the Pi head is not attached; it resumes when its Pi attaches"}),
             ),
@@ -2888,7 +2888,7 @@ impl Host for PiHeadHost {
         if receipt.state != ReceiptState::Accepted {
             return Ok(receipt);
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         if self
             .on_demand_for(key, &request.session)
             .is_some_and(|generation| !generation.is_active())
@@ -3140,20 +3140,20 @@ impl Host for PiHeadHost {
             }))
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn serves_generation(&self, key: &str, session: &SessionId, id: &str) -> bool {
         self.session_generation(id)
             .is_some_and(|generation| generation.serves(key, &session.0))
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn may_park_generation(&self, key: &str, session: &SessionId, id: &str) -> bool {
         // Pi's held calls and deliveries are in the runner record. There is
         // no separate host call queue that requires an unlocked probe.
         self.serves_generation(key, session, id)
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     async fn stop_generation(
         &self,
         key: &str,
@@ -3170,7 +3170,7 @@ impl Host for PiHeadHost {
     }
 
     async fn stop(&self, key: &str, session: &SessionId) -> Result<(), crate::Error> {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         if let Some(generation) = self.on_demand_for(key, session) {
             return generation.stop_owned().await;
         }
@@ -3185,7 +3185,7 @@ impl Host for PiHeadHost {
         if !launched.created {
             return;
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         if let Some(generation) = self.session_generation(&launched.session.host.id.0) {
             if let Err(error) = generation.abandon().await {
                 tracing::warn!(target: "pi_head", %error, "the refused Pi launch could not be stopped");
@@ -3196,7 +3196,7 @@ impl Host for PiHeadHost {
     }
 
     async fn delete_recorded(&self, key: &str, session: &SessionId, launch: &Launch) -> bool {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         if launch.private_host_paths.is_some() {
             return match self.session_supervisor() {
                 Some(supervisor) => supervisor.delete_recorded(key, launch).await,

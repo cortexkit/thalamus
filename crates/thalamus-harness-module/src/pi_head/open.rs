@@ -7,7 +7,7 @@ use rand::RngCore;
 use std::path::Path;
 
 pub(super) mod intake;
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 mod session;
 
 pub(crate) const PROTOCOL_VERSION: u64 = 4;
@@ -137,7 +137,7 @@ fn tool_refused_at_step_limit() -> Value {
 }
 
 impl Endpoint {
-    #[cfg(any(unix, test))]
+    #[cfg(any(unix, windows, test))]
     pub(crate) fn configure_loader(
         &self,
         loader: &std::path::Path,
@@ -370,7 +370,7 @@ impl Endpoint {
         headers: &[(String, String)],
         value: Value,
     ) -> (StatusCode, Value) {
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         if cfg!(not(unix)) {
             return (
                 StatusCode::NOT_IMPLEMENTED,
@@ -421,7 +421,7 @@ impl Endpoint {
             return (StatusCode::NOT_FOUND, json!({"error":"unknown_route"}));
         }
         let session = value["session_id"].as_str().unwrap_or_default();
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         if self.host.session_generation(hash).is_some() {
             if path == shim_v4::PI_OPEN
                 && !value["launch"]
@@ -480,7 +480,7 @@ impl Endpoint {
 
     /// A request already admitted by its credential.
     async fn admitted(&self, path: &str, value: Value, hash: Option<&str>) -> (StatusCode, Value) {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         let generation = if let Some(hash) = hash {
             self.host.session_generation(hash)
         } else if path == shim_v4::PI_OPEN {
@@ -491,11 +491,11 @@ impl Endpoint {
         } else {
             None
         };
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         let _ = hash;
         // A holder may exit between the first lookup and admission. An old route
         // must not fall through to a different session once its generation is gone.
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         if hash.is_some() && generation.is_none() {
             return (StatusCode::UNAUTHORIZED, json!({"error":"not_admitted"}));
         }
@@ -503,11 +503,11 @@ impl Endpoint {
             .admitted_request(
                 path,
                 value,
-                #[cfg(unix)]
+                #[cfg(any(unix, windows))]
                 generation.as_deref(),
             )
             .await;
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         if let Some(generation) = generation.filter(|_| path == shim_v4::PI_OPEN) {
             let (status, body) = &reply;
             if !status.is_success() || body["accepted"] == false {
@@ -526,7 +526,7 @@ impl Endpoint {
         &self,
         path: &str,
         value: Value,
-        #[cfg(unix)] generation: Option<&crate::pi_hosted::on_demand::Generation>,
+        #[cfg(any(unix, windows))] generation: Option<&crate::pi_hosted::on_demand::Generation>,
     ) -> (StatusCode, Value) {
         let arrived = std::time::Instant::now();
         let session = value["session_id"].as_str().unwrap_or_default();
@@ -555,7 +555,7 @@ impl Endpoint {
                 harness: crate::pi_head::HARNESS,
                 session,
             });
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         let reference = if let Some(generation) = generation {
             if path != shim_v4::PI_OPEN {
                 if generation.native_id().as_deref() != Some(session) {
@@ -587,10 +587,10 @@ impl Endpoint {
             }
             return (StatusCode::OK, json!({}));
         }
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         let provisional_open =
             path == shim_v4::PI_OPEN && generation.is_some_and(|g| !g.is_active());
-        #[cfg(not(unix))]
+        #[cfg(not(any(unix, windows)))]
         let provisional_open = false;
         if !provisional_open && self.runner.pending_native_stop(&reference).unwrap_or(true) {
             return (
@@ -599,12 +599,12 @@ impl Endpoint {
             );
         }
         let result = if path == shim_v4::PI_OPEN {
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             let result = match generation {
                 Some(generation) => self.open_session(generation, &value).await,
                 None => self.open(value.clone()).await,
             };
-            #[cfg(not(unix))]
+            #[cfg(not(any(unix, windows)))]
             let result = self.open(value.clone()).await;
             result
         } else {
@@ -628,7 +628,7 @@ impl Endpoint {
             let handled = std::sync::atomic::AtomicU64::new(0);
             let handle = || async {
                 let started = std::time::Instant::now();
-                #[cfg(unix)]
+                #[cfg(any(unix, windows))]
                 if let Some(generation) = generation.filter(|_| path == shim_v4::WATCH) {
                     if value["after_seq"].as_u64().is_some() && generation.take_first_watch() {
                         return self.committed_session_watch(&reference, &value).await;

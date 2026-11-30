@@ -39,7 +39,7 @@ impl Lifecycle {
 }
 
 impl Runner {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(crate) fn private_host_launches(
         &self,
         harness: &str,
@@ -60,7 +60,7 @@ impl Runner {
 
     /// An already running private process may survive a restart only if the
     /// current lineage still has a turn or a message to finish on it.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(crate) fn private_host_has_work(
         &self,
         reference: &str,
@@ -91,7 +91,7 @@ impl Runner {
         })
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(crate) fn pi_took_nothing(&self, reference: &str) -> Result<bool, Error> {
         self.store.snapshot(reference, |tx| {
             let Some(record) = tx.session::<SessionRecord>()? else {
@@ -109,7 +109,7 @@ impl Runner {
         })
     }
 
-    #[cfg(any(unix, test))]
+    #[cfg(any(unix, windows, test))]
     pub(crate) fn seed_pi_session_files(
         &self,
         host: &crate::pi_head::PiHeadHost,
@@ -843,7 +843,7 @@ impl Runner {
 
     /// A scheduling hint only. The claim can lose to a send; the guarded park
     /// checks quiescence again before it stops anything.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(crate) fn room_idle_since(
         &self,
         reference: &str,
@@ -864,7 +864,7 @@ impl Runner {
         Some(self.quiet_since(reference, session.last_activity))
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     fn serves_generation(&self, session: &SessionRecord, generation: &str) -> bool {
         session.host.as_ref().is_some_and(|handle| {
             self.host_for(session)
@@ -874,7 +874,7 @@ impl Runner {
 
     /// Order a room claim against a send on the same session. No caller-supplied
     /// snapshot can authorize stopping a replacement process.
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(crate) async fn park_host_generation(
         &self,
         reference: &str,
@@ -885,7 +885,7 @@ impl Runner {
             .await
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(crate) async fn park_idle_host_generation(
         &self,
         reference: &str,

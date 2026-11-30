@@ -2309,7 +2309,7 @@ impl Store {
     }
     /// Startup's Pi adoption index reads each Pi session row once, never its
     /// entries or journal. Malformed records remain for per-session recovery.
-    #[cfg(any(unix, test))]
+    #[cfg(any(unix, windows, test))]
     pub(crate) fn pi_session_files(&self) -> Result<Vec<(String, std::path::PathBuf)>, Error> {
         Ok(self.db.with_read(|c| {
             let mut query = c.prepare("SELECT json_extract(record,'$.key'), json_extract(record,'$.content.file') FROM harness_runner_session WHERE CASE WHEN json_valid(record) THEN json_extract(record,'$.harness')='pi' AND json_extract(record,'$.content.harness')='pi' AND json_type(record,'$.key')='text' AND json_type(record,'$.content.file')='text' ELSE 0 END ORDER BY session_ref")?;

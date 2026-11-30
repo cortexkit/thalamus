@@ -37,7 +37,7 @@ impl PiHeadHost {
         self.store.read(reference, |tx| tx.runs()).unwrap()
     }
     #[cfg(test)]
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     pub(crate) fn hold_replays_for_test(&self) -> Arc<tokio::sync::Semaphore> {
         let gate = Arc::new(tokio::sync::Semaphore::new(0));
         *self.replay_hold.lock().unwrap() = Some(gate.clone());

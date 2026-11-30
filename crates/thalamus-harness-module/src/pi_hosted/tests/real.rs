@@ -5,7 +5,9 @@ use super::*;
 use crate::pi_head::open::tests as open_tests;
 use crate::runner::host::Host;
 use std::io::{BufRead, Write};
-use std::process::{Command, Stdio};
+#[cfg(unix)]
+use std::process::Command;
+use std::process::Stdio;
 use std::sync::mpsc;
 use std::time::Instant;
 use thalamus_harness::process_identity::read_identity;
@@ -32,7 +34,7 @@ impl Mock {
     }
 
     fn start_script(script: &Path) -> Self {
-        let mut child = Command::new("python3")
+        let mut child = open_tests::pi_python()
             .arg(script)
             .stdout(Stdio::piped())
             .spawn()
@@ -54,8 +56,12 @@ impl Drop for Mock {
 
 /// The folder on `PATH` holding `node`, which the hosted head's Pi runs on.
 fn node_dir() -> PathBuf {
+    #[cfg(unix)]
+    const NODE: &str = "node";
+    #[cfg(windows)]
+    const NODE: &str = "node.exe";
     std::env::split_paths(&std::env::var_os("PATH").expect("PATH"))
-        .find(|dir| dir.join("node").is_file())
+        .find(|dir| dir.join(NODE).is_file())
         .map(|dir| std::fs::canonicalize(dir).unwrap())
         .expect("node on PATH")
 }
@@ -65,7 +71,15 @@ fn node_dir() -> PathBuf {
 fn first_session(pi: &Path, node: &Path, home: &Path, agent: &Path, work: &Path) -> PathBuf {
     let sessions = work.parent().unwrap().join("sessions");
     std::fs::create_dir_all(&sessions).unwrap();
-    let mut child = Command::new(pi)
+    #[cfg(unix)]
+    let mut command = Command::new(pi);
+    #[cfg(windows)]
+    let mut command = open_tests::windows_pi_command(&node.join("node.exe"), pi, home, home);
+    #[cfg(unix)]
+    command.env("PATH", format!("{}:/usr/bin:/bin", node.display()));
+    #[cfg(windows)]
+    command.env("PATH", node);
+    let mut child = command
         .args(["--mode", "rpc", "--session-dir"])
         .arg(&sessions)
         .args([
@@ -81,7 +95,6 @@ fn first_session(pi: &Path, node: &Path, home: &Path, agent: &Path, work: &Path)
         ])
         .current_dir(work)
         .env_clear()
-        .env("PATH", format!("{}:/usr/bin:/bin", node.display()))
         .env("HOME", home)
         .env("PI_CODING_AGENT_DIR", agent)
         .env("PI_OFFLINE", "1")
@@ -151,6 +164,7 @@ fn running_pid(data: &Path) -> Option<u32> {
 }
 
 /// Every process whose command line names `file`.
+#[cfg(unix)]
 fn processes_naming(file: &Path) -> Vec<String> {
     let needle = file.display().to_string();
     #[cfg(target_os = "macos")]
@@ -256,8 +270,16 @@ async fn rig() -> Rig {
     let commit = commit_of(
         env!("CK_THALAMUS_HARNESS_BUILD_GIT_SHA"),
         env!("CK_THALAMUS_HARNESS_BUILD_TREE_STATE"),
-    )
-    .expect("this test needs a clean build: its extension folder is named by the commit");
+    );
+    #[cfg(windows)]
+    let commit = commit.or_else(|| {
+        // The Windows builder exports sources without .git. Pin only the test rig's
+        // staged extension name; production still requires real build provenance.
+        (env!("CK_THALAMUS_HARNESS_BUILD_TREE_STATE") == "no_git_dir")
+            .then(|| "000000000".to_owned())
+    });
+    let commit =
+        commit.expect("this test needs a clean build: its extension folder is named by the commit");
     rig_with_commit(commit).await
 }
 
@@ -346,11 +368,17 @@ export default function anthropicAuthStandIn() {
     let session = header["id"].as_str().unwrap().to_owned();
 
     // This build's extension, placed as the staging script places it.
+    #[cfg(unix)]
     std::os::unix::fs::symlink(
         repo.join("pi-extension/thalamus"),
         data.join(format!("pi-extension-{commit}")),
     )
     .unwrap();
+    #[cfg(windows)]
+    stage_windows_extension(
+        &repo.join("pi-extension/thalamus"),
+        &data.join(format!("pi-extension-{commit}")),
+    );
     assert_eq!(
         run(args(&[
             "add",
@@ -387,6 +415,24 @@ export default function anthropicAuthStandIn() {
         loader,
         generation: std::sync::atomic::AtomicU64::new(1),
         relay: std::sync::Mutex::new(None),
+    }
+}
+
+#[cfg(windows)]
+fn stage_windows_extension(source: &Path, destination: &Path) {
+    std::fs::create_dir_all(destination).unwrap();
+    for entry in std::fs::read_dir(source).unwrap() {
+        let entry = entry.unwrap();
+        let name = entry.file_name();
+        if name == "node_modules" {
+            continue;
+        }
+        let target = destination.join(name);
+        if entry.file_type().unwrap().is_dir() {
+            stage_windows_extension(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
     }
 }
 
@@ -616,6 +662,7 @@ async fn ended(
 /// must be clean, since the extension folder is named by the build's commit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
+#[cfg(unix)]
 async fn real_hosted_pi_head_runs_restarts_and_stops() {
     let rig = rig().await;
     let settings = rig.settings(open_tests::host(&rig.f));
@@ -716,6 +763,7 @@ async fn real_hosted_pi_head_runs_restarts_and_stops() {
 /// Resuming Pi, replacing it and reopening the module never puts the prompt in its journal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
+#[cfg(unix)]
 async fn real_hosted_pi_with_closed_stdin_retries_once_then_reads_not_delivered() {
     #[cfg(not(feature = "test-support"))]
     panic!("closed-stdin fault injection needs --features test-support");
@@ -1040,6 +1088,7 @@ fn head_holder(data: &std::path::Path) -> crate::holder::record::HolderRecord {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
 async fn real_hosted_pi_head_turn_survives_a_restart_and_runs_end_by_holder_evidence() {
+    #[cfg(unix)]
     use thalamus_harness::process_identity::{proven_gone, signal_process};
     let mut rig = rig().await;
     let hosted = rig.start().await;
@@ -1090,42 +1139,63 @@ async fn real_hosted_pi_head_turn_survives_a_restart_and_runs_end_by_holder_evid
     assert!(status["reason"].is_null(), "{status}");
     assert_eq!(running_pid(&rig.data), Some(pi), "a second Pi started");
 
-    // Pi is killed mid-turn: its holder reports Pi's exit.
-    let run = open_tests::went_out(
-        &runner,
-        &core,
-        &json!({"send_id": "pi-killed", "prompt": "HOLD_TURN while Pi is killed"}),
-    )
-    .await;
-    rig.requested("HOLD_TURN while Pi").await;
-    assert!(matches!(signal_process(&identity, libc::SIGKILL), Ok(true)));
-    let status = ended(&runner, &core, &run["run_id"], 60).await;
-    assert_eq!(status["state"], "interrupted", "{status}");
-    assert_eq!(status["reason"], "host_exited", "{status}");
+    #[cfg(windows)]
+    {
+        // Removal goes through the adopted holder. It must leave the recorded Pi,
+        // keeper and holder gone, not just remove the head's listing.
+        let record = head_holder(&rig.data);
+        remove(&folder(&rig.data), "demo").unwrap();
+        until(
+            "the removed head and its holder to stop",
+            30,
+            &rig.stderr,
+            || {
+                crate::holder::record::absence(&record) == crate::holder::record::Absence::Gone
+                    && running_pid(&rig.data).is_none()
+            },
+        )
+        .await;
+    }
 
-    // The holder is killed mid-turn: its keeper stops Pi.
-    until("the head's Pi to start again", 60, &rig.stderr, || {
-        running_pid(&rig.data).is_some_and(|now| now != pi)
-            && open_tests::attached(&rig.f, &rig.session)
-    })
-    .await;
-    let record = head_holder(&rig.data);
-    let second = record.host.clone().unwrap().identity;
-    let run = open_tests::went_out(
-        &runner,
-        &core,
-        &json!({"send_id": "holder-killed", "prompt": "HOLD_TURN while its holder is killed"}),
-    )
-    .await;
-    rig.requested("HOLD_TURN while its holder").await;
-    assert!(matches!(
-        signal_process(&record.holder.identity, libc::SIGKILL),
-        Ok(true)
-    ));
-    let status = ended(&runner, &core, &run["run_id"], 60).await;
-    assert_eq!(status["state"], "interrupted", "{status}");
-    assert_eq!(status["reason"], "holder_lost", "{status}");
-    assert!(proven_gone(&second), "the run ended before its Pi was gone");
+    #[cfg(unix)]
+    {
+        // Pi is killed mid-turn: its holder reports Pi's exit.
+        let run = open_tests::went_out(
+            &runner,
+            &core,
+            &json!({"send_id": "pi-killed", "prompt": "HOLD_TURN while Pi is killed"}),
+        )
+        .await;
+        rig.requested("HOLD_TURN while Pi").await;
+        assert!(matches!(signal_process(&identity, libc::SIGKILL), Ok(true)));
+        let status = ended(&runner, &core, &run["run_id"], 60).await;
+        assert_eq!(status["state"], "interrupted", "{status}");
+        assert_eq!(status["reason"], "host_exited", "{status}");
+
+        // The holder is killed mid-turn: its keeper stops Pi.
+        until("the head's Pi to start again", 60, &rig.stderr, || {
+            running_pid(&rig.data).is_some_and(|now| now != pi)
+                && open_tests::attached(&rig.f, &rig.session)
+        })
+        .await;
+        let record = head_holder(&rig.data);
+        let second = record.host.clone().unwrap().identity;
+        let run = open_tests::went_out(
+            &runner,
+            &core,
+            &json!({"send_id": "holder-killed", "prompt": "HOLD_TURN while its holder is killed"}),
+        )
+        .await;
+        rig.requested("HOLD_TURN while its holder").await;
+        assert!(matches!(
+            signal_process(&record.holder.identity, libc::SIGKILL),
+            Ok(true)
+        ));
+        let status = ended(&runner, &core, &run["run_id"], 60).await;
+        assert_eq!(status["state"], "interrupted", "{status}");
+        assert_eq!(status["reason"], "holder_lost", "{status}");
+        assert!(proven_gone(&second), "the run ended before its Pi was gone");
+    }
     hosted.shutdown().await;
 }
 
@@ -2029,6 +2099,7 @@ async fn real_hosted_pi_head_streams_live_after_a_template_send() {
 /// starts the model at: Pi's own default, since the head's settings name none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
+#[cfg(unix)]
 async fn real_hosted_pi_head_runs_a_run_without_a_variant_at_the_default_level_after_a_restart() {
     let rig = rig().await;
     let hosted = rig.start().await;
@@ -2609,4 +2680,5 @@ async fn promoted_send_joins_the_turn(delivery: Value) {
     hosted.shutdown().await;
 }
 mod host_update_drain;
+#[cfg(unix)]
 mod plugin_loader;

@@ -18,7 +18,7 @@ use crate::runner::{host::Launch, Runner};
 
 #[path = "on_demand/restart.rs"]
 mod restart;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 #[path = "on_demand/tests.rs"]
 mod tests;
 

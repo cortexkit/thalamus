@@ -127,6 +127,98 @@ fn helper_reexec_inherits_only_the_listed_pipes() {
     assert!(status.success(), "{diagnostics}");
 }
 
+#[test]
+fn opencode2_launch_keeps_legacy_startup_info_arguments_and_environment() {
+    let (a, b) = io::pipe().unwrap();
+    let (_, c) = io::pipe().unwrap();
+    let startup = startup_info(
+        [a.as_handle(), b.as_handle(), c.as_handle()],
+        null_mut(),
+        None,
+    );
+    let info = startup.StartupInfo;
+    assert_eq!(info.cb, size_of::<STARTUPINFOEXW>() as u32);
+    assert_eq!(info.dwFlags, STARTF_USESTDHANDLES);
+    assert_eq!(info.hStdInput, a.as_raw_handle());
+    assert_eq!(info.hStdOutput, b.as_raw_handle());
+    assert_eq!(info.hStdError, c.as_raw_handle());
+    assert_eq!(info.cbReserved2, 0);
+    assert!(info.lpReserved2.is_null());
+
+    let exe = Path::new(r"C:\Program Files\OpenCode\opencode.exe");
+    let args = ["serve".into(), "--port".into(), "0".into()];
+    let expected = "\"C:\\Program Files\\OpenCode\\opencode.exe\" \"serve\" \"--port\" \"0\"\0";
+    assert_eq!(
+        command_line(exe, &args).unwrap(),
+        expected.encode_utf16().collect::<Vec<_>>()
+    );
+    let env = [
+        ("THALAMUS_BRIDGE_URL".into(), "http://127.0.0.1:8000".into()),
+        ("THALAMUS_BRIDGE_TOKEN_FD".into(), "128".into()),
+    ];
+    let expected = "THALAMUS_BRIDGE_TOKEN_FD=128\0THALAMUS_BRIDGE_URL=http://127.0.0.1:8000\0\0";
+    assert_eq!(
+        environment_block(&env).unwrap(),
+        expected.encode_utf16().collect::<Vec<_>>()
+    );
+}
+
+#[test]
+#[ignore = "needs a native Windows Node 22 executable (THALAMUS_TEST_NODE22)"]
+fn node22_reads_the_inherited_token_from_descriptor_three() {
+    let node = std::fs::canonicalize(std::env::var_os("THALAMUS_TEST_NODE22").unwrap()).unwrap();
+    let (stdin, mut writer) = io::pipe().unwrap();
+    writer.write_all(b"RPC input").unwrap();
+    drop(writer);
+    let stdin = windows_inheritable(stdin.as_handle()).unwrap();
+    let (mut output, writer) = io::pipe().unwrap();
+    let stdout = windows_inheritable(writer.as_handle()).unwrap();
+    drop(writer);
+    let (mut errors, writer) = io::pipe().unwrap();
+    let stderr = windows_inheritable(writer.as_handle()).unwrap();
+    drop(writer);
+    let (token, mut writer) = io::pipe().unwrap();
+    writer.write_all(b"descriptor three token").unwrap();
+    drop(writer);
+    let token = windows_inheritable(token.as_handle()).unwrap();
+    let script = r#"
+        const assert = require('node:assert/strict');
+        const fs = require('node:fs');
+        assert.match(process.versions.node, /^22\./);
+        assert.equal(fs.readFileSync(0, 'utf8'), 'RPC input');
+        assert.equal(fs.readFileSync(3, 'utf8'), 'descriptor three token');
+        fs.closeSync(3);
+        process.stdout.write('RPC output');
+        process.stderr.write('RPC errors');
+    "#;
+    let child = WindowsOwnedChild::spawn_recorded_with_pipe_fd3(
+        WindowsLaunch {
+            executable: &node,
+            args: &["-e".into(), script.into()],
+            environment: None,
+            working_dir: None,
+            stdio: WindowsStdio {
+                stdin: stdin.as_handle(),
+                stdout: stdout.as_handle(),
+                stderr: stderr.as_handle(),
+            },
+            inherited_handles: &[token.as_handle()],
+        },
+        token.as_handle(),
+        |_| Ok(()),
+    )
+    .unwrap();
+    drop((stdout, stderr));
+    let status = child.wait().unwrap();
+    let mut error = String::new();
+    std::io::Read::read_to_string(&mut errors, &mut error).unwrap();
+    assert!(status.success(), "{error}");
+    let mut answer = String::new();
+    std::io::Read::read_to_string(&mut output, &mut answer).unwrap();
+    assert_eq!(answer, "RPC output");
+    assert_eq!(error, "RPC errors");
+}
+
 fn inheritable(handle: BorrowedHandle<'_>) {
     // SAFETY: this fixture owns the handle and keeps it live during the call.
     check(unsafe {

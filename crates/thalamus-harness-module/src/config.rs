@@ -66,12 +66,13 @@ impl HeadLaunchEnv {
     pub(crate) const AUTH_FILE: &'static str = "PI_ANTHROPIC_AUTH_FILE";
 
     pub(crate) fn owns(&self, name: &str) -> bool {
-        #[cfg(unix)]
-        let fixed = thalamus_harness_pi::host::HEAD_FIXED_ENV;
-        #[cfg(not(unix))]
-        // Read the deployment config with the same reserved names even without a launcher.
-        let fixed = &["PATH", "HOME", "PI_CODING_AGENT_DIR"];
-        fixed.contains(&name) || name == Self::AUTH_FILE || name.starts_with("THALAMUS_")
+        #[cfg(windows)]
+        let upper = name.to_ascii_uppercase();
+        #[cfg(windows)]
+        let name = upper.as_str();
+        thalamus_harness_pi::host::owns_head_env(name)
+            || name == Self::AUTH_FILE
+            || name.starts_with("THALAMUS_")
     }
 }
 
@@ -87,6 +88,13 @@ impl HostedHeadsConfig {
                     "path must be absolute",
                 ));
             }
+        }
+        #[cfg(windows)]
+        if !thalamus_harness_pi::host::is_windows_pi_entry(&self.pi) {
+            return Err(Problem::new(
+                "/pi/hosted_heads/pi",
+                thalamus_harness_pi::host::WINDOWS_PI_ENTRY_HINT,
+            ));
         }
         for name in self.env.keys() {
             let reason = if name.is_empty() || name.contains(['=', '\0']) {
