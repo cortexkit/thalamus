@@ -833,7 +833,7 @@ async fn real_hosted_pi_with_closed_stdin_retries_once_then_reads_not_delivered(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
 async fn real_hosted_pi_heads_busy_and_idle_come_from_rpc() {
-    let rig = rig().await;
+    let rig = rig_with_commit("012345678".into()).await;
     let hosted = rig.start().await;
     let (runner, host) = (open_tests::runner(&rig.f), open_tests::host(&rig.f));
     let core = rig.core();
@@ -853,6 +853,8 @@ async fn real_hosted_pi_heads_busy_and_idle_come_from_rpc() {
         assert!(Instant::now() < deadline, "Pi's state was never read");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    let reported = pi_state(&rig, &runner).await;
+    assert_eq!(reported["autoCompactionEnabled"], false, "{reported}");
     let turn = open_tests::went_out(
         &runner,
         &core,

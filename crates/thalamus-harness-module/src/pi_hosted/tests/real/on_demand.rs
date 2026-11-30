@@ -543,6 +543,13 @@ async fn real_pi_session_starts_from_a_worker_plan() {
     report_attach_time(&rig, &session);
     let end = ended(&runner, &owner, &sent["run_id"], 30).await;
     assert_eq!(end["state"], "completed", "{end}");
+    let state = open_tests::host(&rig.f)
+        .rpc_of(&session.key)
+        .unwrap()
+        .get_state()
+        .await
+        .unwrap();
+    assert_eq!(state["autoCompactionEnabled"], false, "{state}");
     let body: Vec<Value> = open_tests::captures(rig.mock.1)
         .into_iter()
         .map(|capture| capture["body"].clone())

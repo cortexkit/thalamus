@@ -658,8 +658,6 @@ fn drain_pushes(mut pushes: mpsc::Receiver<Value>, module_id: String, ended: wat
 
 pub struct Lane {
     entries: Vec<Arc<OwnerLane>>,
-    #[cfg(test)]
-    registrations: Vec<Registration>,
     routes: tool_routes::OfferedRoutes,
     routed: std::sync::Mutex<HashMap<(String, String), Arc<OwnerLane>>>,
 }
@@ -2704,8 +2702,6 @@ impl Lane {
     ) -> Result<Arc<Self>, FreezeError> {
         let (away, session) = recovery;
         let mut entries = Vec::new();
-        #[cfg(test)]
-        let mut registrations = Vec::new();
         let mut names = HashSet::new();
         let mut catalog_cache = HashMap::new();
         let calls = Calls::default();
@@ -2753,8 +2749,6 @@ impl Lane {
                 offered,
                 &plan.routes,
             )?;
-            #[cfg(test)]
-            let selected: Vec<_> = entry.tools.iter().map(|t| t.name.clone()).collect();
             for name in entry.tools.iter().map(|tool| &tool.name) {
                 if !names.insert(name.clone()) {
                     return Err(
@@ -2762,28 +2756,10 @@ impl Lane {
                     );
                 }
             }
-            #[cfg(test)]
-            let dropped = match &selection.allow {
-                Allow::Names(allow) => allow
-                    .iter()
-                    .filter(|name| !selected.contains(name))
-                    .cloned()
-                    .collect(),
-                Allow::All(_) => vec![],
-            };
-            #[cfg(test)]
-            registrations.push(Registration {
-                module_id,
-                preset: selection.preset.clone(),
-                names: selected,
-                dropped,
-            });
             entries.push(entry);
         }
         Ok(Arc::new(Self {
             entries,
-            #[cfg(test)]
-            registrations,
             routes: plan.routes,
             routed: Default::default(),
         }))

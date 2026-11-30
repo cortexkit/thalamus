@@ -314,8 +314,8 @@ each such session the runner:
   OpenCode 2 through its compact operation, with the plugin's `compaction` hook taking
   the summary from the module, Pi through a `compaction` entry the extension appends,
   and Claude Code through a `/compact <marker>` line on stdin, which the module's Claude
-  Code plugin answers with the marker as the whole compaction, without a model call. The hosts' own compaction is
-  switched off. A host may write the marker long
+  Code plugin answers with the marker as the whole compaction, without a model call. The
+  hosts' own automatic compaction is switched off. A host may write the marker long
   after it was asked for (OpenCode 2 waits until the session's turn is over), so the
   module hands it over only while the applied view still cuts where it was asked for;
   otherwise it refuses that compaction and asks for a marker at the cut applied by then.

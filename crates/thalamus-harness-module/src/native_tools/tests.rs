@@ -640,6 +640,28 @@ fn cached_catalog_drops_schemas_and_reads_the_same() {
     );
 }
 
+// Project the test selection and the frozen entry into the summary asserted below.
+fn lane_registration(lane: &Lane, selection: &Selection) -> Registration {
+    let [entry] = lane.entries.as_slice() else {
+        panic!("expected one owner lane");
+    };
+    let names: Vec<_> = entry.tools.iter().map(|tool| tool.name.clone()).collect();
+    let dropped = match &selection.allow {
+        Allow::Names(allow) => allow
+            .iter()
+            .filter(|name| !names.contains(name))
+            .cloned()
+            .collect(),
+        Allow::All(_) => Vec::new(),
+    };
+    Registration {
+        module_id: entry.module_id.clone(),
+        preset: selection.preset.clone(),
+        names,
+        dropped,
+    }
+}
+
 #[tokio::test]
 async fn native_allow_filter_drops_unknown_names() {
     let (_root, ledger) = freeze_ledger();
@@ -647,9 +669,15 @@ async fn native_allow_filter_drops_unknown_names() {
     let policy =
         serde_json::from_value(json!({"module_id":"aft","allow":["read","bash","missing"]}))
             .unwrap();
-    let lane = Lane::freeze(provider, ledger, scope(), &[policy], test_bind())
-        .await
-        .unwrap();
+    let lane = Lane::freeze(
+        provider,
+        ledger,
+        scope(),
+        std::slice::from_ref(&policy),
+        test_bind(),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         lane.entries
             .iter()
@@ -660,8 +688,8 @@ async fn native_allow_filter_drops_unknown_names() {
     );
     assert_eq!(lane.entries[0].module_id, "aft");
     assert_eq!(
-        serde_json::to_value(&lane.registrations).unwrap(),
-        json!([{"module_id":"aft","preset":null,"names":["read","bash"],"dropped":["missing"]}])
+        serde_json::to_value(lane_registration(&lane, &policy)).unwrap(),
+        json!({"module_id":"aft","preset":null,"names":["read","bash"],"dropped":["missing"]})
     );
 }
 
@@ -695,11 +723,17 @@ async fn native_zero_tools_is_not_an_error() {
     let (_root, ledger) = freeze_ledger();
     let provider = FakeAft::new(1000);
     let policy = serde_json::from_value(json!({"module_id":"aft","allow":["missing"]})).unwrap();
-    let lane = Lane::freeze(provider, ledger, scope(), &[policy], test_bind())
-        .await
-        .unwrap();
+    let lane = Lane::freeze(
+        provider,
+        ledger,
+        scope(),
+        std::slice::from_ref(&policy),
+        test_bind(),
+    )
+    .await
+    .unwrap();
     assert!(lane.entries.iter().all(|entry| entry.tools.is_empty()));
-    assert_eq!(lane.registrations[0].dropped, ["missing"]);
+    assert_eq!(lane_registration(&lane, &policy).dropped, ["missing"]);
 }
 
 #[tokio::test]
@@ -838,14 +872,14 @@ async fn native_named_module_selection_registers_that_module() {
         provider.clone(),
         ledger.clone(),
         scope(),
-        &[named],
+        std::slice::from_ref(&named),
         test_bind(),
     )
     .await
     .expect("a named module was not fetched directly");
     assert_eq!(
-        serde_json::to_value(&lane.registrations).unwrap(),
-        json!([{"module_id":"repository","preset":"worker","names":["repo_read"],"dropped":[]}])
+        serde_json::to_value(lane_registration(&lane, &named)).unwrap(),
+        json!({"module_id":"repository","preset":"worker","names":["repo_read"],"dropped":[]})
     );
     assert_eq!(*provider.targets.lock().unwrap(), ["repository"]);
     // A failed fetch of the named module refuses by that module's name.

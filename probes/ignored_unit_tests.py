@@ -113,7 +113,6 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::marker_after_cut_reply::real_opencode2_a_marker_after_a_killed_servers_reply_answers_its_rows",
     "thalamus-harness-module runner::tests_opencode2_real::marker_unseen::real_opencode2_a_marker_the_kept_window_missed_still_answers_its_rows",
     # Private pinned hosts expose the effective bootstrap config/runtime; no operator state or quota.
-    "thalamus-harness-pi host::tests::real_pi_bootstrap_config",
     "thalamus-harness-module pi_head::open::tests::real_pi_head_attaches_runs_plan_tools_and_takes_a_delivery",
     "thalamus-harness-module pi_head::open::tests::attachments::real_pi_uploads_a_photo_to_the_model_and_reads_it_back",
     # PI_BIN (the pinned Pi) and python3 (loopback model): records a reply to the app message that sent a photo.
@@ -1038,9 +1037,6 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-opencode host::tests::real_opencode2_private_host",
     "thalamus-harness-opencode host::tests::real_opencode2_bridge_token_stays_out_of_tool_shell",
     "thalamus-harness-opencode host::tests::real_opencode2_kill_escalation_reports_tool_groups",
-    # THALAMUS_PI_BIN: the pinned Pi 1.3.0 release, on a private agent dir against the probes'
-    # loopback fake provider (probes/pi/mock_provider.py); never the operator's ~/.pi.
-    "thalamus-harness-pi host::tests::real_pi_private_host",
     # THALAMUS_CLAUDE_CODE_BIN: Claude Code 2.1.332 with private HOME and data, cache, state and config folders, a
     # dummy key, and the spike's stand-in model (probes/claude-code-spike/standin.py, python3):
     # a plan tool runs through the module's MCP server and tool lane, and every request carries
