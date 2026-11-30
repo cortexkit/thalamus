@@ -35,12 +35,12 @@ the vault, Claustrum, which the module reads under its own principal,
 - OpenCode 2 and Pi make their model requests themselves, through the auth plugins
   they load (for the OpenCode 2 server, those `opencode2.hosts.plugins` names). Those
   plugins read their credentials from the vault only through the module's vault relay
-  (below), which passes the vault's replies through. The relay checks that the plugin
-  named on each request is on that launch's allowlist before it calls the vault. For
-  allowed plugins it keeps to the plugin's share of the `llm-provider` rows; a request
-  for a credential outside that share gets the vault's own `not_found`. This is a
-  boundary between host launches, not between plugins inside a host: a hostile plugin
-  can still name another plugin on the same launch's allowlist and read its share.
+  (below). The relay checks that the plugin named on each request is on that launch's
+  allowlist. It passes through replies to allowed credential reads, but filters
+  listings and usage to the plugin's share of the `llm-provider` rows. For a credential
+  outside that share the relay returns `not_found` without forwarding the request. This
+  is a boundary between host launches, not between plugins inside a host: a hostile
+  plugin can still name another plugin on the same launch's allowlist and read its share.
   The credential is then in the host's memory.
   When routing chooses an account, the module tells the plugin only the
   account and credential ids, never a secret.
@@ -151,10 +151,11 @@ The module runs tools from the session's plan through their providers under the
 session's scope. The plugin token stays out of the
 shell the model's tools run in (`bridge_token_reaches_bridge_only_through_inherited_fd`
 and `real_opencode2_bridge_token_stays_out_of_tool_shell` in
-`thalamus-harness-opencode`). The holder copies a host's output into its host log.
-It masks whichever launch secrets apply: the OpenCode password and its Basic
-authorization form, the plugin token, the Pi launch token and the vault relay token
-(`holder::host_log::tests::secrets_never_reach_the_log`). Other credentials and
+`thalamus-harness-opencode`). The holder copies OpenCode's output into its host log.
+For hosted Pi it uses stdout for its control protocol and copies stderr into a separate log.
+The holder masks whichever launch secrets apply to these logs: the OpenCode password
+and its Basic authorization form, the plugin token, the Pi launch token and the vault relay
+token (`holder::host_log::tests::secrets_never_reach_the_log`). Other credentials and
 conversation content the host prints can remain in the log; review it before sharing it.
 
 Unattended OpenCode sign-ins discard both output streams. The module logs and reports

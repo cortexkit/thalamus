@@ -122,13 +122,14 @@ THALAMUS_HARNESS_CONFIG=<deployment file the staged build will start with> \
   --holders <module data folder>/holders --data <module data folder>
 ```
 
-It reads only the holders' records and the configuration: the deployment file that
+It reads the holders' records and the configuration: the deployment file that
 `THALAMUS_HARNESS_CONFIG` names (`config.json` in the `--data` folder without it), and
 the user settings file `<config home>/cortexkit/thalamus-harness.jsonc` as it is on disk,
 not the settings the daemon's config gate ([module
-surface](module-surface.md#user-settings)) delivers to a running module. It never
-contacts a holder, opens the store or starts a host. It prints one JSON object whose
-`placement` is:
+surface](module-surface.md#user-settings)) delivers to a running module. It checks process
+identities to skip records whose processes are gone, and reads the configured host assets
+for their digests. It never contacts a holder, opens the store or starts a host. It prints
+one JSON object whose `placement` is:
 
 - `restart`: the staged build serves every kept host's protocols, so a restart keeps the
   hosts (§3.2). It compares, by content, the folder each host loaded and the settings it

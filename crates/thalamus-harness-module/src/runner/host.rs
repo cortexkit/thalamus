@@ -1010,25 +1010,6 @@ pub trait Host: Send + Sync {
     /// The newest native messages, used only to recover an unfinished crash tail.
     async fn newest(&self, key: &str, session: &SessionId)
         -> Result<Vec<Box<RawValue>>, ReadError>;
-    /// A bounded host page and whether another older row exists. No history is cached.
-    async fn history_page(
-        &self,
-        _key: &str,
-        _session: &SessionId,
-        _before: Option<&str>,
-        _limit: usize,
-    ) -> Result<(Vec<Box<RawValue>>, bool), ReadError> {
-        Err(ReadError::Unsupported)
-    }
-    /// Resolve a history anchor without loading its neighbours.
-    async fn history_message(
-        &self,
-        _key: &str,
-        _session: &SessionId,
-        _mid: &str,
-    ) -> Result<Option<Box<RawValue>>, ReadError> {
-        Err(ReadError::Unsupported)
-    }
     async fn state(
         &self,
         key: &str,

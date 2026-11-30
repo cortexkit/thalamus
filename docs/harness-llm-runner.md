@@ -921,8 +921,8 @@ is set up again at the next request, since its calls were refused until the plug
 confirmed it had installed the change's tools and system text for that request. Once
 Setup answers `ready`, requests render the existing history unreduced until the
 provider applies its first view. The runner requests a new view (`compaction.ride`
-with cause `over_limit`) after a model provider rejects a request for its length,
-not on the basis of its own size estimate.
+with cause `over_limit`) after a model provider rejects a request for its length or
+Claude Code's own context guard refuses it, not on the basis of the runner's size estimate.
 The flow is described in the
 [architecture](../ARCHITECTURE.md#compaction).
 
