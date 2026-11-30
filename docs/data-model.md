@@ -133,8 +133,9 @@ live journal onto a restored copy before placing it.
 
 ## 4. Restore detection
 
-Engram backs up `store.db` and can install an older copy over it. Every counter in the
-store then rewinds, but some numbers have already been seen outside it: tag numbers
+Engram backs up `store.db` and restores copies to a directory the operator chooses.
+When the operator puts an older copy in place, the counters in the store rewind,
+but some numbers have already been seen outside it: tag numbers
 the model read, notice and event sequence numbers consumers deduplicate on, and
 history-line numbers. `store.high-water`, an owner-only file beside the store that the
 backup catalog excludes, records how far each counter family has been handed out.

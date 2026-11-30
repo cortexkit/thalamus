@@ -1163,9 +1163,10 @@ may call it, and `session_ref` must be the route's own session.
 
 ## Claude Code notes
 
-How a Claude Code 2.1.318 session meets the parts of the runner contract where Claude
-Code does something of its own. The conformance kit runs against it with
-`KIT_HOST=claude-code` (`probes/harness-llm-runner-conformance/README.md`).
+How a Claude Code session meets the parts of the runner contract where Claude Code
+does something of its own. The conformance kit runs against Claude Code 2.1.332 with
+`KIT_HOST=claude-code` (see the [conformance probe](../probes/harness-llm-runner-conformance/README.md#claude-code)).
+The observations below that explicitly name 2.1.318 were made on that earlier release.
 
 - **A plan with no system text.** Claude Code is launched with an empty system prompt,
   and its requests then carry only its own two fixed lines, the billing header and its SDK

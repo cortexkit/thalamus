@@ -106,8 +106,10 @@ use up another's opportunity to stop. The deadline a drain notice names is not t
 how long the daemon waits for the module's routes to go quiet before it ends the
 connection. At the next start, a carried host that is now disabled is stopped through
 its holder, ending its runs `interrupted`/`runner_shutdown` and accepting no new sends.
-An enabled carried host whose launch settings changed is drained and replaced, and one
-whose loaded plugin or loader folder changed is replaced at once.
+A change to a carried host's loaded plugin or loader folder replaces it at once.
+Changed launch settings generally drain and replace it; a sign-in-only OpenCode 2
+update can apply in place after a trial launch, as described in the [placement
+guide](deploy-and-rollback.md#22-the-live-hosts-compatibility).
 
 `payer.declare` selects which hosts' sessions the module declares in the
 [payer store](data-model.md#6-the-payer-store). The billing feed still spells Claude
@@ -156,7 +158,7 @@ layer. A missing file means no host is installed. The format-2 file has only the
 | `pi.hosted_heads.loader`, `pi.hosted_heads.node`, `pi.hosted_heads.pi` | The loader folder, Node binary's folder, and Pi executable for hosted heads (§3.2). |
 | `pi.hosted_heads.cache_policy`, `pi.hosted_heads.env` | Cache policy providers and deployment variables for hosted heads. |
 | `claude_code.executable`, `claude_code.version` | The Claude Code executable and version. Required in the `claude_code` section. |
-| `claude_code.plugin` | Optional Claude Code plugin folder. |
+| `claude_code.plugin` | Absolute path to the Claude Code plugin folder containing `hooks/hooks.json`. A missing or invalid plugin path leaves the module's other hosts available, but Claude Code sessions are refused. |
 
 Unknown deployment keys are refused. The OpenCode 2 server runs with a private home,
 configuration and temporary folder, with project configuration and external skills
@@ -545,8 +547,9 @@ When the runner is ready, the metrics also report `message_numbers_differ`: how 
 messages, since the module started, held part numbers in the runner's index that
 differ from the ones a read of the session's entries mapped for them. Each such message
 is also logged once per module run, as a WARN `message numbers differ` with the
-session, the message id and both lowest/highest pairs, and no content. The index's
-numbers answer no read yet, so a difference never degrades health. Proven by
+session, the message id and both lowest/highest pairs, and no content. The check
+compares numbers within the window; reads before the window use the index's
+numbers. A difference never degrades health. Proven by
 `health::tests::message_numbers_differ_is_reported_without_degrading_health` and
 `runner::compaction::numbers_tests::a_row_that_differs_from_the_mapped_numbers_is_logged_and_counted_once`.
 

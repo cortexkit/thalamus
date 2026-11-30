@@ -223,19 +223,23 @@ terminal (§3.3).
      file the staged build will start with.
    - The extension for hosted Pi processes: `pi-extension/thalamus/` as `<module data folder>/pi-extension-<first
      nine hex digits of the commit>/`, a folder of its own for each commit.
+   - If Claude Code is enabled, stage `claude-code-plugin/thalamus/` and name its
+     absolute path in `claude_code.plugin`. The module refuses Claude Code sessions
+     without the plugin. Claude Code loads it at process launch; the held-host
+     compatibility check does not cover it.
 
-   These are the folders the hosts load directly when no loader is configured. With a
-   loader configured (`opencode2.loader` for the OpenCode 2 server,
+   OpenCode 2 and Pi load their plugin or extension directly when no loader is
+   configured. With a loader configured (`opencode2.loader` for OpenCode 2,
    `pi.hosted_heads.loader` for the Pi heads), the host loads the loader folder's
    `index.ts` instead, and the loader loads the version the module names: the
    `opencode2.plugin` folder, or the Pi extension folder of the module's commit. Stage
    each version the same way, in a folder of its own; leave the loader folder as it is,
    since a change to its content replaces the hosts that load it (§2.2).
 
-A build compares the content of the folders the hosts load, not their paths, so a new
-folder whose content is unchanged doesn't count as a plugin change. The deployment file
-itself is put in place with the binary (§3.2, §3.3): the running module read its own at
-start.
+For held hosts, the build compares the content of the folders they load, not their
+paths, so a new folder whose content is unchanged doesn't count as a plugin change.
+The deployment file itself is put in place with the binary (§3.2, §3.3): the running
+module read its own at start.
 
 ### 3.2 When §2.2 answers `restart`
 
