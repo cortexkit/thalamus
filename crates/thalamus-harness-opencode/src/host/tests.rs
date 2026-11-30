@@ -816,6 +816,7 @@ fn version_output_is_accepted_only_in_its_measured_form() {
     assert_eq!(parse("opencode v2.3.2\n").unwrap(), "2.3.2");
     assert_eq!(parse("opencode v2.4.1\n").unwrap(), "2.4.1");
     assert_eq!(parse("opencode v2.4.2\n").unwrap(), "2.4.2");
+    assert_eq!(parse("opencode v2.4.3\n").unwrap(), "2.4.3");
     // OpenCode 1 printed a bare version; no OpenCode 1 build is accepted in any form.
     for refused in [
         "2.0.26",
@@ -824,9 +825,10 @@ fn version_output_is_accepted_only_in_its_measured_form() {
         "opencode v2.0.27",
         "opencode v2.3.1",
         "opencode v2.4.0",
-        "opencode v2.4.3",
+        "opencode v2.4.4",
         "2.4.1",
         "2.4.2",
+        "2.4.3",
         "",
         "opencode v",
     ] {
