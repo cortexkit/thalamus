@@ -8,7 +8,7 @@
 //! The relay holds only the outbox's oldest rows in memory, at most [`QUEUE_CAPACITY`]
 //! of them, in the order they were stored. Rows stored while that many are held stay in
 //! the store alone and are read back, in order, once the ones held are sent.
-use super::{Queued, QUEUE_CAPACITY};
+use super::{admissions::Change, Queued, QUEUE_CAPACITY};
 #[cfg(test)]
 use crate::sqlite_integer::read_u64;
 use crate::Error;
@@ -187,6 +187,7 @@ impl Outbox {
         now_ms: u64,
         advertised: bool,
         require_router_reply: bool,
+        change: Change<'_>,
     ) -> Result<Pushed, Error> {
         let mut pending = self.lock();
         let events = self
@@ -227,7 +228,9 @@ impl Outbox {
             if inserted == 1 && running {
                 crate::fact_events::route(tx, &observation.event_id, "route.account_observe", &observation.params)?;
             }
-            Ok((inserted == 1).then_some(seq))
+            let seq = (inserted == 1).then_some(seq);
+            change.apply(tx, seq)?;
+            Ok(seq)
         })?;
         let Some(seq) = seq else {
             return Ok(Pushed::Repeat);
@@ -561,12 +564,16 @@ mod tests {
         };
         let now = outbox.now_ms();
         assert_eq!(
-            outbox.push(&observation, now, true, false).unwrap(),
+            outbox
+                .push(&observation, now, true, false, Change::None)
+                .unwrap(),
             Pushed::Stored
         );
         for _ in 0..1025 {
             assert_eq!(
-                outbox.push(&observation, now, true, false).unwrap(),
+                outbox
+                    .push(&observation, now, true, false, Change::None)
+                    .unwrap(),
                 Pushed::Repeat
             );
         }
@@ -576,7 +583,9 @@ mod tests {
                 ..observation.clone()
             };
             assert_eq!(
-                outbox.push(&next, now, advertised, false).unwrap(),
+                outbox
+                    .push(&next, now, advertised, false, Change::None)
+                    .unwrap(),
                 Pushed::Stored
             );
         }
@@ -607,6 +616,7 @@ mod tests {
                     100,
                     false,
                     false,
+                    Change::None,
                 )
                 .unwrap()
         };
@@ -652,11 +662,15 @@ mod tests {
             params: serde_json::json!({"event_id":"admission:1:attempt","kind":"attempt","admission_id":"admission"}),
         };
         assert_eq!(
-            outbox.push(&observation, 100, false, false).unwrap(),
+            outbox
+                .push(&observation, 100, false, false, Change::None)
+                .unwrap(),
             Pushed::Stored
         );
         assert_eq!(
-            outbox.push(&observation, 101, false, false).unwrap(),
+            outbox
+                .push(&observation, 101, false, false, Change::None)
+                .unwrap(),
             Pushed::Repeat
         );
         let body: String = store
@@ -675,14 +689,18 @@ mod tests {
             event_id: "reject".into(),
             ..observation.clone()
         };
-        assert!(outbox.push(&rejected, 102, false, false).is_err());
+        assert!(outbox
+            .push(&rejected, 102, false, false, Change::None)
+            .is_err());
         let counts: (u64,u64) = store.with_read(|conn| conn.query_row("SELECT (SELECT count(*) FROM harness_runner_routing_outbox),(SELECT count(*) FROM harness_fact_outbox)", [], |r| Ok((read_u64(r, 0)?,read_u64(r, 1)?)))).unwrap();
         assert_eq!(counts, (1, 1));
         let mut large = observation.clone();
         large.event_id = "large".into();
         large.params["run_id"] = serde_json::json!("x".repeat(4096));
         assert_eq!(
-            outbox.push(&large, 103, false, false).unwrap(),
+            outbox
+                .push(&large, 103, false, false, Change::None)
+                .unwrap(),
             Pushed::Stored
         );
         assert_eq!(outbox.held(), 2);
@@ -720,6 +738,7 @@ mod tests {
                     100,
                     false,
                     false,
+                    Change::None,
                 )
                 .unwrap();
             let Next::Send(row) = outbox.next().unwrap() else {

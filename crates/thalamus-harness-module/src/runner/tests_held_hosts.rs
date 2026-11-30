@@ -97,6 +97,85 @@ fn held_fixture() -> Fixture {
 }
 
 #[tokio::test]
+async fn a_held_host_finishing_after_restart_releases_its_old_routing_admission() {
+    held_host_routing_finish_across_restart(false).await;
+}
+
+#[tokio::test]
+async fn a_held_host_finishing_while_the_module_is_down_releases_its_old_routing_admission() {
+    held_host_routing_finish_across_restart(true).await;
+}
+
+async fn held_host_routing_finish_across_restart(ended_while_down: bool) {
+    use crate::routing::{tests::Fake, Admission, Relay};
+    use std::time::Duration;
+    use tokio::time::Instant;
+
+    let mut f = held_fixture();
+    let binding = owner();
+    let session = binding.session_ref().unwrap();
+    let fake = Fake::new();
+    let relay = Relay::open(fake.clone(), f.store.clone(), None).unwrap();
+    f.runner.set_routing(relay.clone());
+    let sent = f
+        .call(
+            &binding,
+            "session.send",
+            json!({"prompt":"long turn","send_id":"first",
+        "model":{"provider":"anthropic","model":"opus"}}),
+        )
+        .await
+        .unwrap();
+    let run = &sent["run_id"];
+    f.handover_finished(&session).await;
+    f.observe(&session).await;
+    assert_eq!(run_state(&f, run), "active");
+    let admission = f
+        .runner
+        .admit_account(&session, "anthropic", "opus", None, Some("step-1"), false)
+        .await;
+    assert!(matches!(admission, Admission::Chosen(_)), "{admission:?}");
+    relay.drain(Instant::now() + Duration::from_secs(3)).await;
+    assert_eq!(relay.snapshot()["observations"]["held"], 0);
+    let observations = fake.observations(1).await;
+    let start = &observations[0];
+    assert_eq!(start["kind"], "admission_started");
+    assert_eq!(&start["run_id"], run);
+    let id = start["admission_id"].as_str().unwrap();
+    drop(relay);
+
+    let native = f.host.only();
+    // Keep the already-held native handle rather than allocating a fresh one.
+    *f.host.refuse.lock().unwrap() = Some(json!({"error":"resume_unsupported"}));
+    if ended_while_down {
+        f.host.answer(&native, "answer while the module is down");
+    }
+    f.restart();
+    let next = Fake::new();
+    let relay = Relay::open(next.clone(), f.store.clone(), None).unwrap();
+    f.runner.set_routing(relay.clone());
+    f.runner.recover().await.unwrap();
+    assert_eq!(f.host.only(), native);
+    if !ended_while_down {
+        assert_eq!(run_state(&f, run), "active");
+        f.host.answer(&native, "answer after restart");
+    }
+    f.observe(&session).await;
+    assert_eq!(run_state(&f, run), "completed");
+    relay.drain(Instant::now() + Duration::from_secs(3)).await;
+    let calls = next.calls.lock().unwrap();
+    assert_eq!(
+        calls.as_slice(),
+        [(
+            "router".to_owned(),
+            "route.account_observe".to_owned(),
+            json!({"kind":"run_finished","run_id":run,"admission_id":id,
+            "event_id":format!("{id}:end:run_finished")})
+        )]
+    );
+}
+
+#[tokio::test]
 async fn quiet_handed_receipts_do_not_open_writers_even_with_more_history() {
     let f = held_fixture();
     let sent = queued_behind_a_turn(&f).await;

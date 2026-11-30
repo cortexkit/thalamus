@@ -1,0 +1,113 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use cortexkit_store::SqliteStore;
+use rusqlite::{params, Connection};
+
+use super::Admitted;
+
+pub(super) type ByRun = BTreeMap<(String, String), Vec<Admitted>>;
+
+#[derive(Default)]
+pub(super) struct OpenAdmissions {
+    pub by_run: ByRun,
+    pub latest: BTreeMap<String, Admitted>,
+    pub limited: BTreeSet<String>,
+    pub ended: BTreeSet<(String, String)>,
+}
+
+impl OpenAdmissions {
+    pub(super) fn load(store: &SqliteStore) -> Result<Self, crate::Error> {
+        Ok(store.with_read(|conn| {
+            let mut statement = conn.prepare(
+                "SELECT a.session_ref,a.run_id,a.admission_id,a.module,a.provider,a.model,
+                        a.account,a.head_turn,a.origin,a.limited,
+                        json_extract(r.summary,'$.state') NOT IN ('pending','active')
+                 FROM harness_runner_routing_admissions a LEFT JOIN harness_runner_run r
+                 ON r.session_ref=a.session_ref AND r.run_id=a.run_id ORDER BY a.seq",
+            )?;
+            let mut rows = statement.query([])?;
+            let mut open = Self::default();
+            while let Some(row) = rows.next()? {
+                let session: String = row.get(0)?;
+                let account: String = row.get(6)?;
+                let admitted = Admitted {
+                    run: row.get(1)?,
+                    id: row.get(2)?,
+                    module: row.get(3)?,
+                    provider: row.get(4)?,
+                    model: row.get(5)?,
+                    account: serde_json::from_str(&account).map_err(|error| {
+                        rusqlite::Error::FromSqlConversionFailure(
+                            6,
+                            rusqlite::types::Type::Text,
+                            Box::new(error),
+                        )
+                    })?,
+                    head_turn: row.get(7)?,
+                    origin: row.get(8)?,
+                    // After a restart we cannot know whether the host sent the
+                    // request. Finish it normally rather than claiming it did not go out.
+                    used: true,
+                };
+                let key = (session.clone(), admitted.run.clone());
+                if row.get::<_, Option<bool>>(10)?.unwrap_or(false) {
+                    open.ended.insert(key.clone());
+                } else {
+                    open.latest.insert(session, admitted.clone());
+                }
+                if row.get::<_, bool>(9)? {
+                    open.limited.insert(admitted.id.clone());
+                }
+                open.by_run.entry(key).or_default().push(admitted);
+            }
+            Ok(open)
+        })?)
+    }
+}
+
+pub(super) enum Change<'a> {
+    None,
+    Start(&'a str, &'a Admitted),
+    Finish(&'a Admitted),
+    Limited(&'a Admitted),
+}
+
+impl Change<'_> {
+    pub(super) fn apply(self, tx: &Connection, seq: Option<i64>) -> rusqlite::Result<()> {
+        match self {
+            Self::Start(session, admission) => {
+                // A repeated start may be queued behind a finish. Do not recreate
+                // its row unless a new start was actually stored.
+                if let Some(seq) = seq {
+                    let account = serde_json::to_string(&admission.account)
+                        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+                    tx.execute(
+                        "INSERT INTO harness_runner_routing_admissions
+                         (seq,session_ref,run_id,admission_id,module,provider,model,account,head_turn,origin)
+                         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+                         ON CONFLICT(module,admission_id) DO NOTHING",
+                        params![seq, session, admission.run, admission.id, admission.module,
+                            admission.provider, admission.model, account, admission.head_turn,
+                            admission.origin],
+                    )?;
+                }
+            }
+            Self::Finish(admission) => {
+                tx.execute(
+                    "DELETE FROM harness_runner_routing_admissions
+                     WHERE module=?1 AND admission_id=?2 AND run_id=?3",
+                    params![admission.module, admission.id, admission.run],
+                )?;
+            }
+            Self::Limited(admission) => {
+                tx.execute(
+                    "UPDATE harness_runner_routing_admissions SET limited=1
+                     WHERE module=?1 AND admission_id=?2 AND run_id=?3",
+                    params![admission.module, admission.id, admission.run],
+                )?;
+            }
+            Self::None => {}
+        }
+        Ok(())
+    }
+}

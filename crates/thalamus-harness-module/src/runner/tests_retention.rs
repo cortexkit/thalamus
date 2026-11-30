@@ -8,20 +8,28 @@ mod withdrawals;
 
 #[tokio::test]
 async fn retirement_forgets_the_sessions_last_routing_admission() {
+    use crate::routing::{
+        tests::{flush_starts, stored_admissions, Fake},
+        Relay,
+    };
+
     let f = fixture();
     f.call(&owner(), "session.send", send("hello there", "first"))
         .await
         .unwrap();
     let reference = owner().session_ref().unwrap();
-    let relay = crate::routing::Relay::new(crate::routing::tests::Fake::new());
+    let relay = Relay::open(Fake::new(), f.store.clone(), None).unwrap();
     f.runner.set_routing(relay.clone());
     let _ = relay
         .account_for(&reference, "r", "anthropic", "opus", None, || 100)
         .await;
     assert!(relay.latest_admission(&reference).is_some());
+    flush_starts(&relay);
+    assert_eq!(stored_admissions(&f.store, &reference).len(), 1);
 
     let mut session = f.runner.session(&reference).unwrap().unwrap();
     f.runner.retire(&reference, &mut session, 1_000).unwrap();
+    assert!(stored_admissions(&f.store, &reference).is_empty());
     assert!(
         relay.latest_admission(&reference).is_none(),
         "a retired session cannot supply a fork account"

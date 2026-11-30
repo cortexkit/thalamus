@@ -285,6 +285,7 @@ mod tests {
                     ("thalamus", 1_u32),
                     ("thalamus_high_water", 1_u32),
                     ("thalamus_ledger", 1_u32),
+                    ("thalamus_routing_admissions", 1_u32),
                 ]
                 .into_iter()
                 .map(|(name, version)| (name.to_owned(), serde_json::Value::from(version)))

@@ -1,4 +1,4 @@
-//! The three migration chains for the module's main store and their adoption floor.
+//! Migration chains for the module's main store and their adoption floor.
 
 mod squash_point;
 #[cfg(test)]
@@ -11,10 +11,14 @@ const MODULE_MIGRATIONS: &[Migration] = &[Migration {
     version: 1,
     statements: include_str!("store_schema.sql"),
 }];
+const ROUTING_ADMISSION_MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    statements: include_str!("routing/admissions.sql"),
+}];
 
 pub(crate) const LEGACY_LEDGER: &str = "harness_ledger";
 
-pub(crate) const CHAINS: [(&str, &[Migration]); 3] = [
+pub(crate) const CHAINS: [(&str, &[Migration]); 4] = [
     (
         thalamus_high_water::NAMESPACE,
         thalamus_high_water::MIGRATIONS,
@@ -24,6 +28,7 @@ pub(crate) const CHAINS: [(&str, &[Migration]); 3] = [
         thalamus_harness::ledger::MIGRATIONS,
     ),
     ("thalamus", MODULE_MIGRATIONS),
+    ("thalamus_routing_admissions", ROUTING_ADMISSION_MIGRATIONS),
 ];
 
 pub(crate) fn migrate(store: &SqliteStore) -> Result<(), VerifyError> {

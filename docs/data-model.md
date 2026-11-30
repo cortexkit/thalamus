@@ -60,11 +60,11 @@ large backlog is deleted offline with `reclaim-lines`
 
 ## 2. Migration chains
 
-The main store has three migration chains. Each has a namespace and records its
-applied versions in `cortexkit_schema_version`. A start applies all three chains,
+The main store has four migration chains. Each has a namespace and records its
+applied versions in `cortexkit_schema_version`. A start applies all four chains,
 regardless of which features are configured. There are no down migrations. A build
 refuses a version ahead of a chain it knows and otherwise ignores unknown namespaces.
-`ck-thalamus-harness --migration-chains` prints the three chains and their highest
+`ck-thalamus-harness --migration-chains` prints the chains and their highest
 versions as JSON, without opening a store.
 
 | Chain | Owning crate | Version 1 schema |
@@ -72,15 +72,17 @@ versions as JSON, without opening a store.
 | `thalamus_ledger` | `thalamus-harness` | [Ledger, runner base, windows and agent data](../crates/thalamus-harness/src/schema.sql) |
 | `thalamus_high_water` | `thalamus-high-water` | [Restore marker, counters, floors and repair records](../crates/thalamus-high-water/src/schema.sql) |
 | `thalamus` | `thalamus-harness-module` | [Other runner, compaction, event and module state](../crates/thalamus-harness-module/src/store_schema.sql) |
+| `thalamus_routing_admissions` | `thalamus-harness-module` | [Open routing admissions](../crates/thalamus-harness-module/src/routing/admissions.sql) |
 
-Version 1 reproduces the schema of the squash point: the 59 chains as builds `d298bf681`
+Version 1 of the first three chains reproduces the schema of the squash point: the 59 chains as builds `d298bf681`
 through `fed625f31` record them (`fed625f31` is the placed release of that chain set). An
 existing store that records any of those 59 chains must record all of them at exactly
 those versions. Otherwise, startup and `restore-install` refuse with
 `store_before_squash_point`: run the squash-point build first. The squash leaves
-those records and the existing schema intact. A fresh install records only the three
-new chains; a start interrupted while applying them can finish on restart. The
-separate payer store (§6) is not part of the squash.
+those records and the existing schema intact. A fresh install records the three
+squashed chains and the separate routing admissions chain; a start interrupted while
+applying them can finish on restart. The separate payer store (§6) is not part of
+the squash.
 
 ### Stored data
 
@@ -94,6 +96,7 @@ separate payer store (§6) is not part of the squash.
 | Compaction replay | `runner_part_omission` keeps OpenCode 2 replay decisions keyed by `(session_ref, mid, part)`. A part is kept (`0`), omitted (`1`), or was shown still running (`2`). Only the running observation can change, once the part settles; omission also requires proof that no rendered number moves. |
 | Agent streams | Each streamed agent session's place in its Engram stream (`harness_runner_agent_stream`): the container, the durable end Engram acknowledged with the SHA-256 state there, the producer's position in the harness data, and every frame end admitted but not yet in the cloud, so a stream can be checked against Engram and resent from an end it holds. `harness_runner_agent_stream_id` lists the record ids an OpenCode 2 stream holds, with each payload's size and SHA-256. No message body is stored. The module starts the producer when the runner is ready. |
 | Routing relay | Account observations (`route.account_observe`) not yet sent to routing, keyed by event id and kept in the order they happened. A row is deleted once routing has it or routing itself refuses it, never on the daemon's refusal, and waits while routing is away, across a stop and across a crash. A row whose answer couldn't be read, that the daemon refuses for a reason no wait changes, or that can't be read back is kept, marked parked, and tried again at the next start. |
+| Open routing admissions | `harness_runner_routing_admissions` keeps the run, route and account assigned to each open step admission. The row commits with its `admission_started` observation and is removed in the same write that queues its `run_finished`. A module restart loads the open admissions so the run can finish them without making another model request. Session retention erases any rows left for the session. `move-sessions` leaves the admissions with the source module's routing identity and outbox. |
 | Restore detection | The store's restore marker (§4). |
 | Payer queue | OpenCode 2 and Pi `billing` reports waiting for the transcript row their reply became, Pi rows waiting for their report, and payer rows decided but not yet written to the payer store. |
 | Retired provider notices | `harness_runner_provider_notice_key`, keyed by `(session_ref, provider, notice_key)`. No current path reads or writes these receipts. Retention erases a session's rows with its runner content. |

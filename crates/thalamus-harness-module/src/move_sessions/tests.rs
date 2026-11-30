@@ -777,10 +777,14 @@ async fn every_session_keyed_table_is_classified() {
         unknown.is_empty(),
         "classified tables no store has: {unknown:?}"
     );
-    // A table keyed by `session_ref` holds only sessions' rows: they are moved, or the
-    // command refuses a session that has any. None is left behind unread.
+    // Session content is moved, or the command refuses the session. Routing grants
+    // are a source-only exception: only the granting module can finish them.
     for (table, columns) in &tables {
         if columns.iter().any(|column| column == "session_ref") {
+            if table == "harness_runner_routing_admissions" {
+                assert!(matches!(treatment(table), Some(Treatment::NotMoved(_))));
+                continue;
+            }
             assert!(
                 matches!(
                     treatment(table),

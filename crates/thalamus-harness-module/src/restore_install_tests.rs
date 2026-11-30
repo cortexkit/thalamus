@@ -149,6 +149,7 @@ fn a_harness_backup_is_placed_and_its_next_start_detects_the_restore() {
             ("thalamus".into(), 1),
             ("thalamus_high_water".into(), 1),
             ("thalamus_ledger".into(), 1),
+            ("thalamus_routing_admissions".into(), 1),
         ])
     );
     let report = handle.report();

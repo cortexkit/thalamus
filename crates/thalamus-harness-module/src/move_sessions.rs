@@ -160,8 +160,8 @@ pub(crate) enum Treatment {
     /// Content-addressed parts of session records (`$part` digests): the parts a moved
     /// record names are copied when the target doesn't hold them yet.
     SessionParts,
-    /// Not any session's: kept by the store, by another feature or by an older build, so
-    /// nothing is copied.
+    /// Source-only state, such as store metadata or grants from the source's router.
+    /// Nothing is copied.
     NotMoved(&'static str),
     /// Rows a moved session must not have: the command refuses when it finds any.
     Refused(&'static str),
@@ -244,6 +244,12 @@ pub(crate) const TABLES: &[(&str, Treatment)] = {
         ("harness_runner_step_refusals", SessionRef),
         ("harness_runner_run_request_facts", SessionRef),
         ("harness_runner_report_acks", SessionRef),
+        // The old module owns the routing grants and the order of its observation outbox.
+        // A run on the target obtains its own grants.
+        (
+            "harness_runner_routing_admissions",
+            NotMoved("open grants against the source module's routing identity"),
+        ),
         // This Stop still names a live process in the source module's containment.
         // Moving its terminal run must not strand the outstanding native interrupt.
         (

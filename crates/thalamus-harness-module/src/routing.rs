@@ -15,6 +15,7 @@ use std::{
     time::Duration,
 };
 
+mod admissions;
 mod live;
 pub(crate) mod outbox;
 #[cfg(test)]
@@ -201,7 +202,7 @@ impl CallFailure {
 
 /// An account routing admitted: routing's account id and the vault credential that
 /// serves it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Choice {
     pub account_id: String,
     pub credential_id: String,
@@ -865,7 +866,7 @@ pub(crate) struct Relay {
     provider: Arc<dyn Provider>,
     runner: std::sync::OnceLock<std::sync::Weak<crate::runner::Runner>>,
     latest: Mutex<BTreeMap<String, Admitted>>,
-    admissions: Mutex<BTreeMap<(String, String), Vec<Admitted>>>,
+    admissions: Mutex<admissions::ByRun>,
     /// Held across every outbox push, so observations are stored in the order they
     /// were decided. A selection never takes it. Lock order is `order`, then
     /// `admissions`, then `starts`/`limited`/outbox internals, never the reverse.
@@ -873,9 +874,9 @@ pub(crate) struct Relay {
     /// starts after it has read the admission and before it pushes.
     order: Mutex<()>,
     /// Starts decided but not yet stored, locked only to append or drain, never for
-    /// I/O. A process crash loses these starts: the run dies too, and routing lets
-    /// its unstarted reservation lapse after a minute.
-    starts: Mutex<Vec<Admitted>>,
+    /// I/O. A process crash loses these starts, and routing lets their unstarted
+    /// reservations lapse after a minute.
+    starts: Mutex<Vec<(String, Admitted)>>,
     start_flusher_pending: AtomicBool,
     /// The observations not yet sent to routing, stored in the order they happened.
     outbox: Arc<outbox::Outbox>,
@@ -943,7 +944,8 @@ impl Relay {
         store: Arc<cortexkit_store::SqliteStore>,
         parked: Option<ParkedSink>,
     ) -> Result<Arc<Self>, crate::Error> {
-        let outbox = Arc::new(outbox::Outbox::open(store, parked)?);
+        let outbox = Arc::new(outbox::Outbox::open(store.clone(), parked)?);
+        let open = admissions::OpenAdmissions::load(&store)?;
         let (stopping, deadline) = tokio::sync::watch::channel(None);
         let counters = Arc::new(Counters::default());
         let worker = tokio::spawn(send_observations(
@@ -958,11 +960,11 @@ impl Relay {
             // Missing identity, routing or a connection must never hold up module start.
             let _ = tokio::time::timeout(TIMEOUT, startup.discover()).await;
         });
-        Ok(Arc::new(Self {
+        let relay = Arc::new(Self {
             provider,
             runner: Default::default(),
-            latest: Mutex::new(BTreeMap::new()),
-            admissions: Mutex::new(BTreeMap::new()),
+            latest: Mutex::new(open.latest),
+            admissions: Mutex::new(open.by_run),
             order: Mutex::new(()),
             starts: Mutex::new(Vec::new()),
             start_flusher_pending: AtomicBool::new(false),
@@ -972,9 +974,15 @@ impl Relay {
             counters,
             no_choice_logged: Mutex::new(BTreeMap::new()),
             hint_wait_warned: Mutex::new(BTreeSet::new()),
-            limited: Mutex::new(BTreeSet::new()),
+            limited: Mutex::new(open.limited),
             account_events: Mutex::new(BTreeMap::new()),
-        }))
+        });
+        // The runner may have committed the end before the previous relay stored
+        // all of its finishes, or startup may have ended it before routing attached.
+        for (session, run) in open.ended {
+            relay.run_finished(&session, &run);
+        }
+        Ok(relay)
     }
 
     pub(crate) fn snapshot(&self) -> Value {
@@ -1546,7 +1554,7 @@ impl Relay {
                         self.starts
                             .lock()
                             .unwrap_or_else(|p| p.into_inner())
-                            .push(admitted.clone());
+                            .push((session.to_owned(), admitted.clone()));
                         if !self.start_flusher_pending.swap(true, Ordering::AcqRel) {
                             let relay = self.clone();
                             tokio::task::spawn_blocking(move || relay.flush_starts());
@@ -1745,19 +1753,21 @@ impl Relay {
     /// `starts` across any outbox write.
     fn store_starts(&self) {
         let starts = std::mem::take(&mut *self.starts.lock().unwrap_or_else(|p| p.into_inner()));
-        for admission in starts {
-            self.observe(
+        for (session, admission) in starts {
+            self.store_observation(
                 &admission,
                 "handed",
                 "admission_started",
                 json!({"run_id": admission.run}),
+                false,
+                Some(&session),
             );
         }
     }
 
     /// Stores one observation with `order` held by the caller.
     fn observe(&self, admission: &Admitted, sequence: &str, kind: &str, fields: Value) {
-        self.store_observation(admission, sequence, kind, fields, false);
+        self.store_observation(admission, sequence, kind, fields, false, None);
     }
 
     fn store_observation(
@@ -1767,6 +1777,7 @@ impl Relay {
         kind: &str,
         mut fields: Value,
         require_router_reply: bool,
+        start_session: Option<&str>,
     ) {
         let counters = &self.counters.observations;
         counters.total.fetch_add(1, Ordering::Relaxed);
@@ -1787,9 +1798,19 @@ impl Relay {
             .is_some_and(|names| {
                 names.contains(cortexkit_role_routing::capabilities::ROUTE_FACT_STREAM)
             });
-        let stored = self
-            .outbox
-            .push(&observation, now_ms, advertised, require_router_reply);
+        let change = match (kind, start_session) {
+            ("admission_started", Some(session)) => admissions::Change::Start(session, admission),
+            ("run_finished", _) => admissions::Change::Finish(admission),
+            ("account_limit_exhausted", _) => admissions::Change::Limited(admission),
+            _ => admissions::Change::None,
+        };
+        let stored = self.outbox.push(
+            &observation,
+            now_ms,
+            advertised,
+            require_router_reply,
+            change,
+        );
         if matches!(stored, Ok(Pushed::Repeat)) {
             counters.repeated.fetch_add(1, Ordering::Relaxed);
         }
@@ -2095,7 +2116,14 @@ impl Relay {
                     has_reset = report["resets_at"].as_u64().is_some(),
                     "an auth plugin's limit report is passed to routing");
                 self.store_starts();
-                self.store_observation(&admission, &seq, "account_limit_exhausted", fields, true);
+                self.store_observation(
+                    &admission,
+                    &seq,
+                    "account_limit_exhausted",
+                    fields,
+                    true,
+                    None,
+                );
             }
             // The provider refused the key itself for a reason that outlasts the request,
             // such as a prepaid balance that is spent. That is a fact about the
@@ -2172,7 +2200,7 @@ impl Relay {
                     }
                 }
                 self.store_starts();
-                self.store_observation(&admission, &seq, "transient_backoff", fields, true);
+                self.store_observation(&admission, &seq, "transient_backoff", fields, true, None);
             }
             _ => {}
         }

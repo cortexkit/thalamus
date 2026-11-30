@@ -1668,6 +1668,22 @@ fn stored(store: &cortexkit_store::SqliteStore) -> Vec<(String, Option<String>)>
         .unwrap()
 }
 
+pub(crate) fn stored_admissions(
+    store: &cortexkit_store::SqliteStore,
+    session: &str,
+) -> Vec<String> {
+    store
+        .with_read(|conn| {
+            conn.prepare(
+                "SELECT admission_id FROM harness_runner_routing_admissions
+                          WHERE session_ref=?1 ORDER BY seq",
+            )?
+            .query_map([session], |row| row.get(0))?
+            .collect()
+        })
+        .unwrap()
+}
+
 struct RouteFactBus(bool);
 
 #[async_trait]
@@ -1900,6 +1916,7 @@ async fn assert_filtered_route_fact(sample: &str, headers: Value, expected_heade
             100,
             false,
             false,
+            admissions::Change::None,
         )
         .unwrap();
     let direct: String = store
@@ -3020,6 +3037,161 @@ async fn a_crash_then_a_restart_resends_everything_outstanding() {
     assert_eq!(sent_event_ids(&fake), vec![start_id(&fake)]);
 }
 
+#[tokio::test]
+async fn a_restarted_relay_finishes_the_old_admission_without_another_step() {
+    let fake = Fake::new();
+    let store = scratch_store("routing-restart-no-step");
+    let (relay, _) = admitted(&fake, &store, None).await;
+    holding(&relay, 0).await;
+    let id = admission_id(&fake);
+    drop(relay);
+
+    let next = Fake::new();
+    let relay = Relay::open(next.clone(), store, None).unwrap();
+    // A delayed unused report cannot prove a pre-restart step wasn't sent.
+    relay.unused("s", &id);
+    relay.run_finished("s", "r");
+    holding(&relay, 0).await;
+    assert_eq!(sent_event_ids(&next), [format!("{id}:end:run_finished")]);
+    assert_eq!(
+        next.observations(1).await[0]["terminal_reason"],
+        Value::Null
+    );
+}
+
+#[tokio::test]
+async fn a_restarted_relay_finishes_admissions_on_both_sides_of_restart() {
+    let fake = Fake::new();
+    let store = scratch_store("routing-restart-more-steps");
+    let (relay, _) = admitted(&fake, &store, None).await;
+    holding(&relay, 0).await;
+    let first = admission_id(&fake);
+    drop(relay);
+
+    let next = Fake::new();
+    let (relay, _) = admitted(&next, &store, None).await;
+    let second = admission_id(&next);
+    assert_ne!(first, second);
+    relay.run_finished("s", "r");
+    holding(&relay, 0).await;
+    assert_eq!(
+        sent_event_ids(&next),
+        [
+            start_id(&next),
+            format!("{first}:end:run_finished"),
+            format!("{second}:end:run_finished"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_restarted_relay_finishes_admissions_for_a_run_already_terminal_at_open() {
+    let fake = Fake::new();
+    let store = scratch_store("routing-restart-ended-run");
+    let (relay, _) = admitted(&fake, &store, None).await;
+    holding(&relay, 0).await;
+    let id = admission_id(&fake);
+    drop(relay);
+    store
+        .with_conn_fenced(|tx| {
+            tx.execute(
+                "INSERT INTO harness_runner_run(session_ref,run_id,seq,record,summary)
+             VALUES ('s','r',1,?1,?1)",
+                [json!({"state":"completed"}).to_string()],
+            )
+        })
+        .unwrap();
+
+    let next = Fake::new();
+    let relay = Relay::open(next.clone(), store, None).unwrap();
+    holding(&relay, 0).await;
+    assert_eq!(sent_event_ids(&next), [format!("{id}:end:run_finished")]);
+}
+
+#[tokio::test]
+async fn a_restarted_relay_attributes_a_delayed_served_report() {
+    let fake = Fake::new();
+    let store = scratch_store("routing-restart-served-report");
+    let (relay, _) = admitted(&fake, &store, None).await;
+    holding(&relay, 0).await;
+    let id = admission_id(&fake);
+    drop(relay);
+
+    let next = Fake::new();
+    let relay = Relay::open(next.clone(), store, None).unwrap();
+    relay.report("s", 1, &json!({"account_id":"a","outcome":"served"}));
+    holding(&relay, 0).await;
+    assert_eq!(sent_event_ids(&next), [format!("{id}:1:attempt")]);
+}
+
+#[tokio::test]
+async fn a_restarted_relay_does_not_report_an_already_observed_limit_as_backoff() {
+    let fake = Fake::new();
+    let store = scratch_store("routing-restart-limit");
+    let (relay, limit_id) = admitted(&fake, &store, None).await;
+    relay.report("s", 1, &exhausted());
+    holding(&relay, 0).await;
+    assert_eq!(sent_event_ids(&fake), [start_id(&fake), limit_id(1)]);
+    let id = admission_id(&fake);
+    drop(relay);
+
+    let next = Fake::new();
+    let relay = Relay::open(next.clone(), store, None).unwrap();
+    let end = RunEnd {
+        state: "error".into(),
+        error: Some(
+            json!({"class":"transient","message":"rate limited","provider_code":"rate_limit","status":429,
+            "retry_after_secs":5.0}),
+        ),
+        ended_at_ms: Some(1000),
+    };
+    assert_eq!(end.rate_limit_until(), Some(6000));
+    relay.run_ended("s", "r", &end);
+    holding(&relay, 0).await;
+    assert_eq!(sent_event_ids(&next), [format!("{id}:end:run_finished")]);
+}
+
+#[tokio::test]
+async fn a_routing_finish_erases_its_admission_before_delivery() {
+    let fake = Fake::new();
+    fake.observation_pending.store(true, Ordering::Relaxed);
+    let store = scratch_store("routing-finish-erases-admission");
+    let (relay, _) = admitted(&fake, &store, None).await;
+    let id = admission_id(&fake);
+    assert_eq!(stored_admissions(&store, "s"), std::slice::from_ref(&id));
+    assert_eq!(stored(&store), [(start_id(&fake), None)]);
+
+    relay.run_finished("s", "r");
+    assert_eq!(
+        stored(&store),
+        [
+            (start_id(&fake), None),
+            (format!("{id}:end:run_finished"), None)
+        ]
+    );
+    assert!(stored_admissions(&store, "s").is_empty());
+}
+
+#[tokio::test]
+async fn an_unused_routing_finish_erases_its_admission_before_delivery() {
+    let fake = Fake::new();
+    fake.observation_pending.store(true, Ordering::Relaxed);
+    let store = scratch_store("routing-unused-erases-admission");
+    let (relay, _) = admitted(&fake, &store, None).await;
+    let id = admission_id(&fake);
+    assert_eq!(stored_admissions(&store, "s"), std::slice::from_ref(&id));
+
+    relay.unused("s", &id);
+    assert_eq!(
+        stored(&store),
+        [
+            (start_id(&fake), None),
+            (format!("{id}:end:run_finished"), None)
+        ]
+    );
+    assert!(stored_admissions(&store, "s").is_empty());
+}
+
 /// Routing's answer that it already has an observation counts as delivered: the row is
 /// deleted, and no later start sends it again.
 #[tokio::test(start_paused = true)]
@@ -3293,7 +3465,9 @@ fn outbox_write_cost_per_observation() {
         .map(|observation| {
             let started = std::time::Instant::now();
             assert_eq!(
-                outbox.push(observation, 0, false, false).unwrap(),
+                outbox
+                    .push(observation, 0, false, false, admissions::Change::None)
+                    .unwrap(),
                 outbox::Pushed::Stored
             );
             started.elapsed()

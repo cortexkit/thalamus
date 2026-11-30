@@ -27,7 +27,8 @@ fn versions(conn: &Connection) -> BTreeMap<String, u32> {
 fn old_rows(conn: &Connection) -> Vec<(String, u32, i64)> {
     conn.prepare(
         "SELECT namespace, version, applied_at_unix FROM cortexkit_schema_version
-         WHERE namespace NOT IN ('thalamus', 'thalamus_ledger', 'thalamus_high_water')
+         WHERE namespace NOT IN ('thalamus', 'thalamus_ledger', 'thalamus_high_water',
+                                 'thalamus_routing_admissions')
          ORDER BY namespace, version",
     )
     .unwrap()
@@ -87,6 +88,7 @@ fn new_chains() -> BTreeMap<String, u32> {
         ("thalamus".into(), 1),
         ("thalamus_ledger".into(), 1),
         ("thalamus_high_water".into(), 1),
+        ("thalamus_routing_admissions".into(), 1),
     ])
 }
 
@@ -111,9 +113,19 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
     expected.extend(new_chains());
     drop(conn);
     let opened = tests::started_schema(&path);
+    let (additions, retained): (Vec<_>, Vec<_>) = without_writer_metadata(&opened)
+        .into_iter()
+        .partition(|(_, name, _)| name.contains("harness_runner_routing_admissions"));
+    assert_eq!(retained, without_writer_metadata(&schema));
     assert_eq!(
-        without_writer_metadata(&opened),
-        without_writer_metadata(&schema)
+        additions
+            .iter()
+            .map(|(_, name, _)| name.as_str())
+            .collect::<Vec<_>>(),
+        [
+            "harness_runner_routing_admissions_session",
+            "harness_runner_routing_admissions",
+        ],
     );
     let conn = Connection::open(&path).unwrap();
     assert_eq!(versions(&conn), expected);
