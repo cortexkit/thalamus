@@ -34,8 +34,8 @@ export default function questionSurface(pi) {
       log("notify_returned");
       return;
     }
-    // A separate command can abort while the hook awaits a dialog. The optional
-    // signal distinguishes session cancellation from merely pressing Escape.
+    // The timer can abort while the hook awaits a dialog; the RPC driver can
+    // also send an abort. The optional signal lets a session abort end the wait.
     const options = action.includes("-signal") ? { signal: ctx.signal } : undefined;
     if (action.includes("-abort")) {
       setTimeout(() => { log("timer_abort_called", { action }); ctx.abort(); }, 5000);

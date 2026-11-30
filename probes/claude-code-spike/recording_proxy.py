@@ -1,18 +1,17 @@
 #!/usr/bin/env python3
 """Recording pass-through proxy for the Anthropic Messages API.
 
-Used only by real-haiku.sh on the operator's own machine. Claude Code is
-pointed at it with ANTHROPIC_BASE_URL; every request is forwarded unchanged
-to the upstream (https://api.anthropic.com unless --upstream says otherwise)
-and the response is streamed back as it arrives.
+Used by real-haiku.sh on the operator's own machine. Claude Code is pointed
+at it with ANTHROPIC_BASE_URL. It sends GET and POST bodies to the upstream
+(https://api.anthropic.com unless --upstream says otherwise), adjusts the
+transport headers, and streams the response back.
 
 Each exchange is appended to <out>/requests.jsonl: method, path, request
 headers, request body, response status, the response's request-id header
-and the response body (the server-sent events, as text). Credentials are
-never written: x-api-key, authorization, cookie and proxy-authorization
-values are replaced by their kind ("api-key", "bearer", ...). The bodies
-can still hold what the model was asked and said, so the output folder stays
-on the operator's machine.
+and the response body (the server-sent events, as text). The recorder masks
+x-api-key, authorization, cookie and proxy-authorization headers. Paths,
+other headers, and bodies are not redacted and can contain private data.
+Keep the output folder on the operator's machine.
 """
 
 from __future__ import annotations

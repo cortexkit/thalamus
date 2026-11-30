@@ -13,8 +13,8 @@
 #   * loads the spike's mod only through --plugin-dir (a copy in the scratch
 #     folder); nothing is installed into ~/.claude/skills or ~/.claude/plugins;
 #   * points ANTHROPIC_BASE_URL at recording_proxy.py, a local pass-through to
-#     the real API that records each request and response (credentials are
-#     masked, never written);
+#     the real API that records each request and response. The proxy masks
+#     known credential headers but does not redact paths, other headers or bodies;
 #   * runs one stream-json session of four prompts: a Bash `echo` tool call,
 #     a one-word reply, `/compact` (answered by the mod, so no summary request
 #     is made), and another one-word reply. Only `Bash(echo:*)` is allowed.
@@ -23,22 +23,20 @@
 #   1. Whether Claude Code sends your real sign-in through ANTHROPIC_BASE_URL
 #      and the API accepts it (a gateway in front of Claude Code depends on
 #      this); which credential kind is sent. The stand-in used a dummy API key.
-#   2. Whether account data (your e-mail, account id) appears anywhere in the
-#      request bodies; printed masked. A fresh API-key config has none.
-#   3. Whether the request journal in the session file (api-request entries)
-#      is still written, and still rebuilds every request, when Claude Code
-#      has fetched its real feature flags and the model returns real thinking
-#      blocks. The stand-in ran with non-essential traffic off and fake
-#      thinking signatures.
+#   2. Whether selected request-body fields contain email-like strings and
+#      which metadata.user_id fields are set in the first main request;
+#   3. Whether the session journal has matching api-request entries for the
+#      main requests and rebuilds their messages, even with real feature flags
+#      and real thinking blocks. The stand-in ran with non-essential traffic off
+#      and fake thinking signatures.
 #   4. Prompt-cache use across requests (cache_read_input_tokens), which only
 #      the real API reports.
 #   5. That the real API accepts the history the mod writes at /compact.
 #   6. The effective auto-compaction window for Haiku 5.5 with your account.
 #
-# It prints a short report. Full records stay in the scratch folder: they hold
-# the prompts and replies, so do not commit them. The session file Claude Code
-# writes lands in <config dir>/projects/<scratch folder name>/; the report
-# prints its path so you can delete it.
+# The report and scratch records can contain private data; do not commit them.
+# Claude Code writes the session file below <config dir>/projects/. The report
+# looks for the file using the session ID and prints its path if found.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
 CLAUDE=${CLAUDE_BIN:-$(command -v claude || true)}

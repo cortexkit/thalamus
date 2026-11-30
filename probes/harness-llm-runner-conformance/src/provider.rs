@@ -116,9 +116,10 @@ async fn follow_catalog_capabilities(
 }
 
 /// The tools provider's answer to a catalog request's `system_text` item: a fixed text
-/// composed for the tools this catalog serves. A request from a session the
-/// system-text default fixture is installed for is first reported to the test process
-/// with the item exactly as it arrived; `fixture` names that session.
+/// composed for the tools this catalog serves. An item carrying plan-note text
+/// gets that text back directly. Otherwise, when `fixture` names a session, the
+/// provider reports the item or its absence to the test process before deciding
+/// whether to return the default text.
 async fn system_text_answer(
     fixture: Option<&str>,
     arguments: &Value,

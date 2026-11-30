@@ -127,8 +127,9 @@ def archive_members(archive, target, files):
 
 
 def probe_host_files(scratch):
-    # Load from the extracted ZIP without npm or host credentials. The Wasm
-    # loaders also instantiate the vendored binaries using their relative paths.
+    # Check imports from the extracted ZIP without installing npm dependencies
+    # or signing in to a host. The Wasm loaders also instantiate the vendored
+    # binaries using their relative paths.
     env = {key: value for key, value in os.environ.items() if key not in {"NODE_PATH", "NODE_OPTIONS"}}
     subprocess.run([
         "node", "--input-type=module", "-e", """

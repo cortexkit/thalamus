@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Freeze synthetic capture files, not private homes, credentials, databases or skill caches."""
+"""Freeze a synthetic capture and the Codex session log it points to.
+
+This is not a redactor: it drops the parsed HTTP body field but leaves the
+other capture data intact. Review the inputs before exporting them.
+"""
 import argparse
 import hashlib
 import json

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Measure a pinned Pi release in RPC mode without touching the operator's Pi.
 
-Measured on Pi 1.1.0 and 1.3.0; `--expect-version` names the release under test (default
-1.3.0, the version the harness adapter accepts) and `--pi` its release executable.
+Measured on Pi 1.1.0 and 1.3.0. `--expect-version` names the release under test
+(default 1.3.0 for these historical checks) and `--pi` its release executable.
 
 Every Pi process gets a private HOME, agent directory, session directory and working
 directory under one temporary root, and an environment built from scratch (no inherited
@@ -301,7 +301,6 @@ class Pi:
     def __init__(self, scratch, label, session_id, extensions=None, env=None, extra=None, no_extensions=True,
                  pass_fds=()):
         self.scratch = scratch
-        self.label = label
         self.stderr_path = scratch.root / ("%s.stderr" % label)
         self.stderr = self.stderr_path.open("wb")
         self.argv = scratch.args(session_id, extensions, extra, no_extensions)
@@ -409,7 +408,8 @@ def report_survivors(stage, survivors):
 
 
 def run_turn(pi, command, settle_timeout=20.0):
-    """Send a prompt-like command, wait for agent_settled, return (response, event types, new requests)."""
+    """Send a prompt-like command and return the response, event types, new request
+    indexes, and whether agent_settled arrived before the wait ended."""
     before = requests_count()
     mark = pi.rpc.mark()
     response = pi.rpc.send(command)

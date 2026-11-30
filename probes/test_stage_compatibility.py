@@ -1,4 +1,7 @@
-"""Placement shell decisions, using private repositories and executables only."""
+"""Check placement decisions with scratch repositories and fake executables.
+
+The boundary metadata check reads the current checkout's manifest.
+"""
 import json
 import gzip
 from pathlib import Path
