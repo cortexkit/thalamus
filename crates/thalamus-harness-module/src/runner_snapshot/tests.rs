@@ -444,7 +444,42 @@ fn refuses_a_tool_result_ride_instead_of_losing_its_next_render() {
 }
 
 #[test]
-fn runner_snapshot_size_at_80k_messages() {
+fn runner_snapshot_accepts_the_user_command_policy_without_an_invocation() {
+    let mut conn = store();
+    let tx = conn.transaction().unwrap();
+    let reference = seed(&tx, "pi");
+    tx.execute(
+        "INSERT INTO harness_runner_user_command VALUES (?1,'','','true',NULL)",
+        [&reference],
+    )
+    .unwrap();
+    snapshot(&tx, &reference).unwrap();
+}
+
+#[test]
+fn runner_snapshot_refuses_a_pending_user_command_invocation() {
+    let mut conn = store();
+    let tx = conn.transaction().unwrap();
+    let reference = seed(&tx, "pi");
+    tx.execute(
+        "INSERT INTO harness_runner_user_command VALUES (?1,'invoke:pending','call','{}',NULL)",
+        [&reference],
+    )
+    .unwrap();
+    assert_eq!(
+        snapshot(&tx, &reference).unwrap_err().code(),
+        "command_pending"
+    );
+    tx.execute(
+        "UPDATE harness_runner_user_command SET terminal_ms=100 WHERE session_ref=?1",
+        [&reference],
+    )
+    .unwrap();
+    snapshot(&tx, &reference).unwrap();
+}
+
+#[tokio::test]
+async fn runner_snapshot_size_at_80k_messages() {
     let mut conn = store();
     let tx = conn.transaction().unwrap();
     let reference = seed(&tx, "opencode2");
@@ -484,7 +519,11 @@ fn runner_snapshot_size_at_80k_messages() {
         )
         .unwrap();
     assert_eq!(count, 80_000);
+    let start = std::time::Instant::now();
     let bytes = snapshot(&tx, &reference).unwrap();
     assert!((bytes.len() as u64) <= crate::agent_streams::frame::MAX_PAYLOAD);
-    println!("runner_state: {count} messages, {} JSON bytes, including {} raw output-reference bytes before base64", bytes.len(), output_bytes.len());
+    println!("runner_state: {count} messages, {} JSON bytes in {} ms, including {} raw output-reference bytes before base64", bytes.len(), start.elapsed().as_millis(), output_bytes.len());
+    drop(tx);
+    drop(conn);
+    crate::agent_streams::measure_runner_state_append(bytes).await;
 }

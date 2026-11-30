@@ -26,7 +26,8 @@ pub(super) fn idle(tx: &Transaction<'_>, reference: &str, record: &Value) -> Res
         ("session_ended", "SELECT 1 FROM runner_retention WHERE session=?1 AND retired<>0"),
         ("call_pending", "SELECT 1 FROM harness_runner_tool_call WHERE session_ref=?1 AND state IN ('dispatched','held')"),
         ("call_pending", "SELECT 1 FROM harness_runner_yielded_call WHERE session_ref=?1 AND noticed_at IS NULL"),
-        ("command_pending", "SELECT 1 FROM harness_runner_user_command WHERE session_ref=?1 AND terminal_ms IS NULL"),
+        // The empty invocation id stores the command policy, not an invocation.
+        ("command_pending", "SELECT 1 FROM harness_runner_user_command WHERE session_ref=?1 AND invocation_id<>'' AND terminal_ms IS NULL"),
             ("transition_pending", "SELECT 1 FROM harness_runner_transition WHERE session_ref=?1 AND completed=0"),
             ("tool_result_rides_unsupported", "SELECT 1 FROM harness_runner_send WHERE session_ref=?1 AND json_type(record,'$.ordered.tool_result')='object'"),
     ] {

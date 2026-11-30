@@ -6,11 +6,13 @@
 //! never takes a session's lock, and runs on this task, not on any step or turn path:
 //! hosts only [`super::note`] a change, which never blocks.
 use super::cursor::{Cursor, Cursors, IdChanges, Position, Unconfirmed};
-use super::door::{Door, DoorError, Offsets, Transport, OFFSETS_WATCH};
+use super::door::{Digest, Door, DoorError, Offsets, Transport, OFFSETS_WATCH};
 use super::frame::Kind;
+use super::runner_state::RunnerFrame;
 use super::sources::{Out, Produced, Source, SourceError};
 use super::writer::{Outcome, PendingFrame, Writer};
 use super::{Change, Pacing};
+use crate::agent_data::export::Journal;
 use cortexkit_store::SqliteStore;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, Weak};
@@ -144,19 +146,65 @@ pub struct Producer {
     pub(crate) cover: Cover,
 }
 
-type Waiter = tokio::sync::oneshot::Sender<Result<super::door::Digest, DoorError>>;
+type Waiter = tokio::sync::oneshot::Sender<Result<Digest, DoorError>>;
+
+struct Export {
+    cut: String,
+    base: Option<Digest>,
+    snapshot: Vec<u8>,
+}
+
+struct MoveRequest {
+    head: Head,
+    waiter: Waiter,
+    export: Option<Export>,
+}
+
+struct MoveStream<'a> {
+    key: String,
+    cursors: Arc<Cursors>,
+    stream: &'a mut Stream,
+}
 
 #[derive(Clone)]
-pub(crate) struct Cover(tokio::sync::mpsc::Sender<(Head, Waiter)>);
+pub(crate) struct Cover(tokio::sync::mpsc::Sender<MoveRequest>);
 
 impl Cover {
     /// Catch up the frozen head's stream, then wait for Engram to confirm it holds the
     /// admitted bytes durably at the returned end offset.
     /// The move request supplies the deadline for the whole cut, not one per head.
-    pub(crate) async fn session(&self, head: Head) -> Result<super::door::Digest, DoorError> {
+    pub(crate) async fn session(&self, head: Head) -> Result<Digest, DoorError> {
+        self.request(head, None).await
+    }
+
+    /// Append and cover one frozen runner snapshot. A retry uses the journaled stream
+    /// prefix instead of asking the harness producer to derive another frame there.
+    pub(crate) async fn runner_state(
+        &self,
+        head: Head,
+        cut: &str,
+        base: Option<Digest>,
+        snapshot: Vec<u8>,
+    ) -> Result<Digest, DoorError> {
+        self.request(
+            head,
+            Some(Export {
+                cut: cut.into(),
+                base,
+                snapshot,
+            }),
+        )
+        .await
+    }
+
+    async fn request(&self, head: Head, export: Option<Export>) -> Result<Digest, DoorError> {
         let (reply, result) = tokio::sync::oneshot::channel();
         self.0
-            .send((head, reply))
+            .send(MoveRequest {
+                head,
+                waiter: reply,
+                export,
+            })
             .await
             .map_err(|_| producer_gone())?;
         result.await.map_err(|_| producer_gone())?
@@ -171,6 +219,57 @@ pub(crate) fn move_container(session_ref: &str) -> String {
     // Moves report the runner sessionRef. The door still uses the backup container
     // until existing streams are re-keyed to use sessionRef directly.
     super::container_ref(session_ref)
+}
+
+async fn append_runner_state(
+    writer: &Writer<dyn Transport>,
+    cursor: &mut Cursor,
+    journal: Journal,
+    export: Export,
+    cover_window: u64,
+) -> Result<Digest, DoorError> {
+    let session = cursor.session_ref.clone();
+    let frame = RunnerFrame::new(export.snapshot)?;
+    let store_error = |error: crate::Error| DoorError::new("unavailable", error.to_string());
+    let prefix = match journal.prefix(&export.cut, &session).map_err(store_error)? {
+        Some(prefix) => prefix,
+        None => {
+            let Some(base) = export.base else {
+                return Err(DoorError::new(
+                    "unavailable",
+                    "there is no covered stream prefix for this export",
+                ));
+            };
+            if cursor.end != base.end
+                || cursor.cloud < base.end
+                || cursor.partial.is_some()
+                || super::hash::load(&cursor.hash).map_err(store_error)?.hex() != base.digest
+            {
+                return Err(DoorError::new(
+                    "unavailable",
+                    "the stream changed after catch-up; retry the export",
+                ));
+            }
+            let prefix = frame.journal_entry(cursor);
+            if !journal
+                .begin(&export.cut, &session, &prefix)
+                .map_err(store_error)?
+            {
+                return Err(DoorError::new(
+                    "runner_state_not_frozen",
+                    "the session is no longer frozen by this prepared cut",
+                ));
+            }
+            prefix
+        }
+    };
+    let digest = writer
+        .write_runner_state(cursor, &frame, &prefix, cover_window)
+        .await?;
+    journal
+        .covered(&export.cut, &session)
+        .map_err(store_error)?;
+    Ok(digest)
 }
 
 type CoverResult = (String, Cursor, Outcome, u64, Duration);
@@ -238,6 +337,8 @@ pub(crate) fn spawn(mut parts: Parts) -> Result<Producer, crate::Error> {
 
 fn task(parts: Parts) -> Result<Task, crate::Error> {
     let cursors = Arc::new(Cursors::open(parts.store.clone())?);
+    let export_journal = Journal(parts.store);
+    let suspended_exports = export_journal.suspended()?;
     let (inbox, wake) = super::subscribe();
     Ok(Task {
         writer: Writer {
@@ -256,6 +357,9 @@ fn task(parts: Parts) -> Result<Task, crate::Error> {
         covers: tokio::task::JoinSet::new(),
         cover_requests: None,
         move_covers: BTreeMap::new(),
+        move_exports: Vec::new(),
+        export_journal,
+        suspended_exports,
         inbox,
         wake,
         swept: None,
@@ -330,8 +434,11 @@ struct Task {
     /// Streams whose cursor is checked against Engram before their next pass.
     recheck: BTreeSet<String>,
     covers: tokio::task::JoinSet<CoverResult>,
-    cover_requests: Option<tokio::sync::mpsc::Receiver<(Head, Waiter)>>,
+    cover_requests: Option<tokio::sync::mpsc::Receiver<MoveRequest>>,
     move_covers: BTreeMap<String, Vec<Waiter>>,
+    move_exports: Vec<MoveRequest>,
+    export_journal: Journal,
+    suspended_exports: BTreeSet<String>,
     inbox: Arc<Mutex<Vec<(String, Change)>>>,
     wake: Arc<tokio::sync::Notify>,
     swept: Option<Instant>,
@@ -354,12 +461,12 @@ impl Task {
                 Some(Ok((session, cursor, outcome, bytes, took))) = self.covers.join_next() => {
                     self.covered(&session, cursor, outcome, bytes, took);
                 }
-                Some((head, waiter)) = async {
+                Some(request) = async {
                     match &mut self.cover_requests {
                         Some(requests) => requests.recv().await,
                         None => std::future::pending().await,
                     }
-                } => self.request_cover(head, waiter),
+                } => self.move_request(request),
                 _ = tokio::time::sleep(wait) => {}
             }
         }
@@ -369,10 +476,8 @@ impl Task {
     /// pass. Answers whether anything ran.
     async fn round(&mut self) -> bool {
         let now = Instant::now();
-        while let Some((head, waiter)) =
-            self.cover_requests.as_mut().and_then(|r| r.try_recv().ok())
-        {
-            self.request_cover(head, waiter);
+        while let Some(request) = self.cover_requests.as_mut().and_then(|r| r.try_recv().ok()) {
+            self.move_request(request);
         }
         self.move_covers.retain(|_, waiters| {
             waiters.retain(|waiter| !waiter.is_closed());
@@ -388,6 +493,16 @@ impl Task {
             self.sweep().await;
             self.swept = Some(now);
         }
+        if !self.suspended_exports.is_empty() {
+            if let Ok(on_disk) = self.export_journal.suspended() {
+                self.suspended_exports.retain(|key| {
+                    on_disk.contains(key) || self.streams.get(key).is_some_and(|s| s.covering)
+                });
+            }
+        }
+        for request in std::mem::take(&mut self.move_exports) {
+            self.request_export(request);
+        }
         self.take_notes();
         self.check(now).await;
         let mut worked = self.ended_watches();
@@ -397,6 +512,7 @@ impl Task {
             .iter()
             .filter(|(key, stream)| {
                 !self.recheck.contains(*key)
+                    && !self.suspended_exports.contains(*key)
                     && stream.covered()
                     && stream.ready(now)
                     && self.has_work(stream)
@@ -414,6 +530,97 @@ impl Task {
         worked |= self.ended_watches();
         worked |= self.release_watches();
         worked
+    }
+
+    fn move_request(&mut self, request: MoveRequest) {
+        if request.export.is_some() {
+            self.move_exports.push(request);
+        } else {
+            self.request_cover(request.head, request.waiter);
+        }
+    }
+
+    fn request_export(&mut self, request: MoveRequest) {
+        if request.waiter.is_closed() {
+            return;
+        }
+        let MoveStream {
+            key,
+            cursors,
+            stream,
+        } = match self.move_stream_cursor(&request.head) {
+            Ok(Some(selected)) => selected,
+            Ok(None) => {
+                let _ = request.waiter.send(Err(DoorError::new(
+                    "unavailable",
+                    "the stream cursor does not name the move container",
+                )));
+                return;
+            }
+            Err(error) => {
+                let _ = request
+                    .waiter
+                    .send(Err(DoorError::new("unavailable", error.to_string())));
+                return;
+            }
+        };
+        if stream.covering {
+            self.move_exports.push(request);
+            return;
+        }
+        let MoveRequest {
+            mut waiter, export, ..
+        } = request;
+        let export = export.expect("only snapshot appends are queued");
+        let cursor = stream.cursor.clone().expect("move stream has a cursor");
+        stream.covering = true;
+        stream.offsets_watch = None;
+        self.suspended_exports.insert(key.clone());
+        self.recheck.remove(&key);
+        let journal = self.export_journal.clone();
+        let writer = Writer {
+            door: self.writer.door.clone(),
+            cursors,
+        };
+        let cover_window = self.pacing.steady_window;
+        self.covers.spawn(async move {
+            let started = Instant::now();
+            let mut cursor = cursor;
+            // A caller can go away while Engram holds bytes ahead of the cursor.
+            // Drop its payload; the next request reconciles from the durable prefix.
+            let result = tokio::select! {
+                biased;
+                _ = waiter.closed() => None,
+                result = append_runner_state(&writer, &mut cursor, journal, export, cover_window) => Some(result),
+            };
+            if let Some(result) = result {
+                let _ = waiter.send(result);
+            }
+            (key, cursor, Outcome::Done, 0, started.elapsed())
+        });
+    }
+
+    fn move_stream_cursor(&mut self, head: &Head) -> Result<Option<MoveStream<'_>>, crate::Error> {
+        let key = head.session_ref.clone();
+        let stream = self
+            .streams
+            .entry(key.clone())
+            .or_insert_with(|| Stream::new(head.clone()));
+        if stream.cursor.is_none() {
+            stream.cursor = self.cursors.load(&key)?;
+        }
+        if stream
+            .cursor
+            .as_ref()
+            .is_none_or(|cursor| cursor.container != move_container(&head.session_ref))
+        {
+            return Ok(None);
+        }
+        Ok(Some(MoveStream {
+            key,
+            cursors: self.cursors.clone(),
+            stream,
+        }))
     }
 
     fn request_cover(&mut self, head: Head, waiter: Waiter) {
@@ -462,6 +669,7 @@ impl Task {
                 .get(key)
                 .is_some_and(|stream| !stream.covered() && stream.ready(now))
                 && !self.recheck.contains(key)
+                && !self.suspended_exports.contains(key)
             {
                 return Some(key.clone());
             }
@@ -472,7 +680,10 @@ impl Task {
             .streams
             .iter()
             .filter(|(key, stream)| {
-                !self.recheck.contains(*key) && !stream.covered() && stream.ready(now)
+                !self.recheck.contains(*key)
+                    && !self.suspended_exports.contains(*key)
+                    && !stream.covered()
+                    && stream.ready(now)
             })
             .max_by_key(|(_, stream)| stream.head.last_activity)
             .map(|(key, _)| key.clone())?;
@@ -1143,7 +1354,7 @@ impl Task {
         let keys: Vec<_> = self
             .recheck
             .iter()
-            .filter(|key| self.streams[*key].ready(now))
+            .filter(|key| !self.suspended_exports.contains(*key) && self.streams[*key].ready(now))
             .cloned()
             .collect();
         for key in keys {

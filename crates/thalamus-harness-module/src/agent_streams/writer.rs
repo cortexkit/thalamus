@@ -230,7 +230,7 @@ impl<T: Transport + ?Sized> Writer<T> {
     /// One `session.admit` at the cursor's end. On success the cursor moves to the new
     /// end in the same store transaction that records it, with the producer's position
     /// when the admit completes a frame (`completes`), or the frame it stops inside.
-    async fn admit(
+    pub(super) async fn admit(
         &self,
         cursor: &mut Cursor,
         bytes: &[u8],

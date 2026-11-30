@@ -163,15 +163,17 @@ impl Streaming {
     }
 }
 
-/// Freeze a real host's idle session, check the last byte Engram uploaded and the
-/// digest at that offset, then unfreeze it.
+/// Freeze a real host's idle session, check its covered stream and exported runner
+/// snapshot against the frozen store, then unfreeze it.
 pub(crate) async fn check_move_cut(
     runner: &Arc<Runner>,
     binding: &crate::runner::Binding,
     ref_kind: &str,
     hosts: Arc<dyn Hosts>,
 ) {
-    use cortexkit_role_agent_data::{errors::RefusalCode, prepare::PrepareReply, request::Request};
+    use cortexkit_role_agent_data::{
+        errors::RefusalCode, export::ExportReply, prepare::PrepareReply, request::Request,
+    };
     use serde_json::json;
 
     let reference = binding.session_ref().unwrap();
@@ -185,11 +187,9 @@ pub(crate) async fn check_move_cut(
         .unwrap();
     assert!(super::is_agent_head(&record));
 
-    let dir = tempfile::tempdir().unwrap();
-    let (store, _ledger) = crate::tests::open(&dir.path().join("producer.db"));
     let door = Arc::new(StandInDoor::new());
     let producer = super::producer::spawn(Parts {
-        store,
+        store: runner.move_store_for_test(),
         door: door.clone(),
         heads: Listed::new(runner, &[&reference]),
         hosts,
@@ -240,6 +240,35 @@ pub(crate) async fn check_move_cut(
         .unwrap_err();
     assert_eq!(refusal.code, "session_moving");
     assert_eq!(refusal.detail.unwrap(), json!({"cutId":cut}));
+
+    let expected = runner.move_snapshot_for_test(&reference);
+    let exported: ExportReply =
+        serde_json::from_value(runner.agent_data(req("agent_data.export")).await.unwrap()).unwrap();
+    let [exported] = exported.items.as_slice() else {
+        panic!("expected one exported item")
+    };
+    assert_eq!(exported.session_ref, reference);
+    assert_eq!(
+        exported.end_offset,
+        item.end_offset + super::frame::HEADER_LEN as u64 + expected.len() as u64
+    );
+    let offsets = door.offsets(&container).await.unwrap();
+    assert_eq!(offsets.covered(), exported.end_offset);
+    let mut runner_frames = Vec::new();
+    super::restore::read_stream(&door, &container, |frame| {
+        if frame.kind == super::frame::Kind::RunnerState {
+            runner_frames.push(frame);
+        }
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let [frame] = runner_frames.as_slice() else {
+        panic!("expected exactly one runner_state frame")
+    };
+    assert_eq!(frame.start, item.end_offset);
+    assert_eq!(frame.payload, expected);
+
     assert_eq!(
         runner.agent_data(req("agent_data.abort")).await.unwrap(),
         json!({})

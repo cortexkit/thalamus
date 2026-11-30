@@ -24,6 +24,9 @@ pub mod refusals;
 pub mod restore;
 #[cfg(test)]
 pub(crate) mod round_trip;
+mod runner_state;
+#[cfg(test)]
+pub(crate) use runner_state::measure_runner_state_append;
 pub(crate) mod server;
 pub(crate) mod sources;
 #[cfg(any(test, feature = "test-support"))]

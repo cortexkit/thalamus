@@ -108,9 +108,19 @@ impl Cuts {
             .map_err(store_error)
     }
 
+    pub(crate) fn finish_export(&self, request: &Request, reply: &Value) -> Result<(), ErrorBody> {
+        self.db
+            .with_conn_fenced(|tx| {
+                clear_export(tx, request.cut_id().expect("export has a cut").as_str())?;
+                finish(tx, request, Step::Exported, reply)
+            })
+            .map_err(store_error)
+    }
+
     pub(crate) fn finish_abort(&self, request: &Request, reply: &Value) -> Result<(), ErrorBody> {
         let id = request.cut_id().expect("abort has a cut").as_str();
         self.finish_thaw(id, request.refs().expect("abort has refs"), |tx| {
+            clear_export(tx, id)?;
             finish(tx, request, Step::Aborted, reply)
         })
     }
@@ -152,6 +162,13 @@ impl Cuts {
         );
         Ok(())
     }
+}
+
+fn clear_export(conn: &Connection, cut: &str) -> rusqlite::Result<()> {
+    if !super::export::clear(conn, cut)? {
+        return Err(rusqlite::Error::ExecuteReturnedResults);
+    }
+    Ok(())
 }
 
 pub(crate) fn begin<'a>(

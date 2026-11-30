@@ -1,0 +1,170 @@
+use super::*;
+use crate::agent_streams::{
+    door::{DoorError, Transport, PAYLOAD_CAP},
+    frame::HEADER_LEN,
+};
+use std::sync::Mutex;
+
+enum HaltAt {
+    BeforeAdmit(u64),
+    AfterAdmit(u64),
+    BeforeCover(u64),
+}
+
+struct CrashDoor {
+    inner: Arc<StandInDoor>,
+    halt: Mutex<Option<HaltAt>>,
+    reached: tokio::sync::Notify,
+}
+
+#[async_trait::async_trait]
+impl Transport for CrashDoor {
+    async fn call(&self, method: &str, params: Value) -> Result<Value, DoorError> {
+        let from = params["fromOffset"].as_u64();
+        let stop = match *self.halt.lock().unwrap() {
+            Some(HaltAt::BeforeAdmit(at)) if method == "session.admit" && from == Some(at) => {
+                Some(false)
+            }
+            Some(HaltAt::AfterAdmit(at)) if method == "session.admit" && from == Some(at) => {
+                Some(true)
+            }
+            Some(HaltAt::BeforeCover(at)) if method == "session.cover" => {
+                let container = params["sessionRef"].as_str().unwrap();
+                (self.inner.records(container).last().map(|(_, end)| *end) == Some(at))
+                    .then_some(false)
+            }
+            _ => None,
+        };
+        if let Some(admit) = stop {
+            if admit {
+                self.inner.call(method, params).await.unwrap();
+            }
+            self.reached.notify_one();
+            return std::future::pending().await;
+        }
+        self.inner.call(method, params).await
+    }
+}
+
+enum Crash {
+    First,
+    Middle,
+    Last,
+    Ahead,
+}
+
+async fn crash_and_resume(crash: Crash, abort: bool) {
+    let (mut f, binding, reference) = idle_export().await;
+    let mut record = f.runner.session(&reference.r#ref).unwrap().unwrap();
+    record.change.notes.push(
+        serde_json::from_value(json!({
+            "generation": 2, "run_id": "old-run", "after": "user", "form":"turn_system",
+            "route": "openai", "at_ms": 5, "texts": ["x".repeat(2 * PAYLOAD_CAP + 71)]
+        }))
+        .unwrap(),
+    );
+    f.runner
+        .store
+        .write(&reference.r#ref, |tx| {
+            tx.put_session(&record, f.runner.now())
+        })
+        .unwrap();
+
+    let door = Arc::new(StandInDoor::new());
+    let transport = Arc::new(CrashDoor {
+        inner: door.clone(),
+        halt: Mutex::new(None),
+        reached: Default::default(),
+    });
+    let producer = stream_with(&f, transport.clone());
+    let prepared: PrepareReply =
+        serde_json::from_value(cut(&f.runner, "prepare", &reference).await.unwrap()).unwrap();
+    let expected = f.runner.move_snapshot_for_test(&reference.r#ref);
+    let start = prepared.items[0].end_offset;
+    let end = start + HEADER_LEN as u64 + expected.len() as u64;
+    let first = start + PAYLOAD_CAP as u64;
+    let middle = first + PAYLOAD_CAP as u64;
+    assert!((middle + 1..middle + PAYLOAD_CAP as u64).contains(&end));
+    let (halt, stored, admitted) = match crash {
+        Crash::First => (HaltAt::BeforeAdmit(first), first, first),
+        Crash::Middle => (HaltAt::BeforeAdmit(middle), middle, middle),
+        Crash::Last => (HaltAt::BeforeCover(end), end, end),
+        Crash::Ahead => (HaltAt::AfterAdmit(first), first, middle),
+    };
+    *transport.halt.lock().unwrap() = Some(halt);
+    let mut export = Box::pin(cut(&f.runner, "export", &reference));
+    tokio::select! {
+        reached = tokio::time::timeout(Duration::from_secs(30), transport.reached.notified()) => reached.unwrap(),
+        result = &mut export => panic!("export answered before the simulated crash: {result:?}"),
+    }
+    drop(export);
+    drop(producer);
+
+    let store_end = f
+        .store
+        .with_read(|conn| {
+            conn.query_row(
+                "SELECT stream_end FROM harness_runner_agent_stream WHERE session_ref=?1",
+                [&reference.r#ref],
+                |row| row.get::<_, i64>(0),
+            )
+        })
+        .unwrap();
+    assert_eq!(store_end as u64, stored);
+    let container = producer::move_container(&reference.r#ref);
+    assert_eq!(door.records(&container).last().unwrap().1, admitted);
+    assert!(Journal(f.store.clone())
+        .unfinished(CUT, &reference.r#ref)
+        .unwrap());
+    f.restart();
+    assert_send_refused(&f, &binding).await;
+    let _resumed = stream(&f, &door);
+    if abort {
+        assert_eq!(
+            cut(&f.runner, "abort", &reference).await.unwrap(),
+            json!({})
+        );
+        f.runner.check_move_write(&reference.r#ref).unwrap();
+    } else {
+        let reply = cut(&f.runner, "export", &reference).await.unwrap();
+        assert_eq!(reply["items"][0]["endOffset"], end);
+        assert_send_refused(&f, &binding).await;
+    }
+    assert_export_frame(&door, &reference, start, &expected);
+    assert_eq!(
+        Door::new(door.clone())
+            .offsets(&container)
+            .await
+            .unwrap()
+            .covered(),
+        end
+    );
+    assert_eq!(
+        door.records(&container)
+            .into_iter()
+            .filter(|(at, _)| *at >= start)
+            .collect::<Vec<_>>(),
+        vec![(start, first), (first, middle), (middle, end)]
+    );
+    assert!(Journal(f.store.clone())
+        .prefix(CUT, &reference.r#ref)
+        .unwrap()
+        .is_none());
+}
+
+#[tokio::test]
+async fn export_resumes_after_first_middle_and_last_chunks() {
+    for crash in [Crash::First, Crash::Middle, Crash::Last] {
+        crash_and_resume(crash, false).await;
+    }
+}
+
+#[tokio::test]
+async fn export_reconciles_engram_one_chunk_ahead_of_its_journaled_cursor() {
+    crash_and_resume(Crash::Ahead, false).await;
+}
+
+#[tokio::test]
+async fn abort_completes_an_interrupted_export_before_thawing() {
+    crash_and_resume(Crash::Middle, true).await;
+}

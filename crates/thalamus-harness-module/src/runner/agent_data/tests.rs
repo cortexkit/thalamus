@@ -10,6 +10,8 @@ use crate::{
 use serde_json::json;
 use std::sync::Arc;
 
+mod export_recovery;
+
 const CUT: &str = "0123456789abcdef0123456789abcdef";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -218,10 +220,32 @@ async fn idle() -> (Fixture, Binding, Ref) {
     (f, binding, reference)
 }
 
+async fn idle_export() -> (Fixture, Binding, Ref) {
+    let (f, binding, reference) = idle().await;
+    // The stand-in host doesn't resolve output references after the turn.
+    f.runner
+        .store
+        .write(&reference.r#ref, |tx| {
+            for (mid, _) in tx.owed_output_refs()? {
+                tx.finish_output_ref_request(&mid)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    (f, binding, reference)
+}
+
 fn stream(f: &Fixture, door: &Arc<StandInDoor>) -> agent_streams::Producer {
+    stream_with(f, door.clone())
+}
+
+fn stream_with(
+    f: &Fixture,
+    door: Arc<dyn agent_streams::door::Transport>,
+) -> agent_streams::Producer {
     let producer = producer::spawn(producer::Parts {
         store: f.store.clone(),
-        door: door.clone(),
+        door,
         heads: Arc::new(producer::RunnerHeads::new(f.store.clone(), &f.runner)),
         hosts: Arc::new(FileHosts("fixture".into())),
         pacing: Pacing::default(),
@@ -330,12 +354,145 @@ async fn busy_names_compaction_and_tool_requests_in_flight() {
         let activity = f.runner.move_activity(&reference.r#ref, work).unwrap();
         let busy = cut(&f.runner, "busy", &reference).await.unwrap();
         assert_eq!(busy["refs"][0]["reason_code"], code);
+        assert!(busy["refs"][0].get("detail").is_none());
         drop(activity);
     }
     assert_eq!(
         cut(&f.runner, "busy", &reference).await.unwrap(),
         json!({"refs":[{"state":"idle"}]})
     );
+}
+
+#[tokio::test]
+async fn busy_and_prepare_distinguish_a_user_command_from_its_policy() {
+    let (f, _, reference) = idle().await;
+    f.runner
+        .store
+        .write(&reference.r#ref, |tx| tx.reset_user_commands(true))
+        .unwrap();
+    assert_eq!(
+        cut(&f.runner, "busy", &reference).await.unwrap(),
+        json!({"refs":[{"state":"idle"}]})
+    );
+    f.store.with_conn_fenced(|tx| {
+        tx.execute("INSERT INTO harness_runner_user_command VALUES (?1,'invoke:pending','call','{}',NULL)", [&reference.r#ref])
+    }).unwrap();
+    let busy = cut(&f.runner, "busy", &reference).await.unwrap();
+    assert_eq!(busy["refs"][0]["reason_code"], "command_pending");
+    let error = cut(&f.runner, "prepare", &reference).await.unwrap_err();
+    assert_eq!(error.code, RefusalCode::Busy);
+    assert_eq!(
+        error.detail.unwrap()["refs"][0]["reason_code"],
+        "command_pending"
+    );
+    f.runner.check_move_write(&reference.r#ref).unwrap();
+}
+
+#[tokio::test]
+async fn export_replays_a_durable_reply_without_touching_engram() {
+    let (mut f, _, reference) = idle_export().await;
+    let door = Arc::new(StandInDoor::new());
+    let producer = stream(&f, &door);
+    let prepared: PrepareReply =
+        serde_json::from_value(cut(&f.runner, "prepare", &reference).await.unwrap()).unwrap();
+    let expected = f.runner.move_snapshot_for_test(&reference.r#ref);
+    assert_eq!(f.runner.move_snapshot_for_test(&reference.r#ref), expected);
+
+    let first = cut(&f.runner, "export", &reference).await.unwrap();
+    assert_eq!(
+        first,
+        json!({"items":[{"sessionRef":reference.r#ref,"endOffset":prepared.items[0].end_offset+16+expected.len() as u64}]})
+    );
+    assert_export_frame(&door, &reference, prepared.items[0].end_offset, &expected);
+
+    drop(producer);
+    f.restart();
+    assert_eq!(
+        cut(&f.runner, "status", &reference).await.unwrap(),
+        json!({"step":"exported"})
+    );
+    assert_eq!(cut(&f.runner, "export", &reference).await.unwrap(), first);
+    let different = f
+        .runner
+        .agent_data(request("export", &[]))
+        .await
+        .unwrap_err();
+    assert_eq!(different.code, RefusalCode::IdReused);
+    assert_export_frame(&door, &reference, prepared.items[0].end_offset, &expected);
+}
+
+#[tokio::test]
+async fn export_refuses_a_cut_without_its_own_freeze() {
+    let (f, _, reference) = idle().await;
+    let door = Arc::new(StandInDoor::new());
+    let _producer = stream(&f, &door);
+    let error = cut(&f.runner, "export", &reference).await.unwrap_err();
+    assert_eq!(error.code, RefusalCode::CutUnknown);
+    cut(&f.runner, "prepare", &reference).await.unwrap();
+    let admits = door.calls("session.admit");
+    f.store
+        .with_conn_fenced(|tx| {
+            tx.execute(
+                "DELETE FROM runner_move_freeze WHERE session_ref=?1",
+                [&reference.r#ref],
+            )
+        })
+        .unwrap();
+    let error = cut(&f.runner, "export", &reference).await.unwrap_err();
+    assert_eq!(error.code, RefusalCode::InvalidState);
+    assert!(error.message.contains("is not frozen by this cut"));
+    assert_eq!(door.calls("session.admit"), admits);
+}
+
+#[tokio::test]
+async fn export_preserves_snapshot_refusal_reasons() {
+    for (sql, reason) in [
+        ("UPDATE harness_runner_send SET record=json_set(record,'$.ordered.tool_result',json('{}')) WHERE session_ref=?1", "tool_result_rides_unsupported"),
+        ("INSERT INTO harness_runner_resync VALUES (?1,'{}')", "resync_pending"),
+        ("INSERT INTO future_runner_rows VALUES (?1)", "unclassified_runner_table"),
+    ] {
+        let (f, _, reference) = idle_export().await;
+        f.store.with_conn_fenced(|tx| {
+            tx.execute_batch("CREATE TABLE future_runner_rows(session_ref TEXT PRIMARY KEY NOT NULL)")?;
+            assert_ne!(tx.execute(sql, [&reference.r#ref])?, 0);
+            Ok(())
+        }).unwrap();
+        let door = Arc::new(StandInDoor::new());
+        let _producer = stream(&f, &door);
+        cut(&f.runner, "prepare", &reference).await.unwrap();
+        let admits = door.calls("session.admit");
+        let error = cut(&f.runner, "export", &reference).await.unwrap_err();
+        assert_eq!(error.code, RefusalCode::ParticipantFailed);
+        assert_eq!(error.participant_failed_detail().unwrap().unwrap().reason.as_deref(), Some(reason));
+        assert_eq!(door.calls("session.admit"), admits);
+        assert_eq!(cut(&f.runner, "status", &reference).await.unwrap(), json!({"step":"prepared"}));
+        cut(&f.runner, "abort", &reference).await.unwrap();
+    }
+}
+
+fn assert_export_frame(door: &StandInDoor, reference: &Ref, start: u64, expected: &[u8]) {
+    use crate::agent_streams::{
+        door::PAYLOAD_CAP,
+        frame::{Decoder, Kind},
+    };
+    let container = producer::move_container(&reference.r#ref);
+    let (floor, bytes) = door.stream(&container);
+    let mut decoder = Decoder::new(floor);
+    let mut frames = decoder
+        .feed(&bytes)
+        .unwrap()
+        .into_iter()
+        .filter(|frame| frame.kind == Kind::RunnerState);
+    decoder.finish().unwrap();
+    let frame = frames.next().expect("one runner_state frame");
+    assert_eq!(frame.start, start);
+    assert_eq!(frame.payload, expected);
+    assert!(frames.next().is_none());
+    assert!(door
+        .records(&container)
+        .into_iter()
+        .filter(|(from, _)| *from >= start)
+        .all(|(from, to)| to - from <= PAYLOAD_CAP as u64));
 }
 
 #[tokio::test]

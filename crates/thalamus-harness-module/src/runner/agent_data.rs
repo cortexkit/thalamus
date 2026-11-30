@@ -2,6 +2,7 @@ use super::{ops, Binding, Refusal, Runner, SessionRecord, HOST_START_EXTENSION};
 use crate::{
     agent_data::{
         self as data, cuts,
+        export::Journal,
         freeze::{Activity, Blocked, Work},
     },
     agent_streams::{
@@ -12,11 +13,17 @@ use crate::{
 };
 use cortexkit_role_agent_data::{
     busy::{reason_codes, BusyEntry, BusyReply, BusyState},
-    errors::{BusyDetail, BusyRef, Detail, ErrorBody, UnknownRefDetail},
+    errors::{
+        BusyDetail, BusyRef, Detail, ErrorBody, InvalidStateDetail, ParticipantFailedDetail,
+        RefusalCode, UnknownRefDetail,
+    },
+    export::{ExportReply, ExportedItem},
     prepare::{PrepareReply, PreparedItem},
     refs::{Ref, Refs},
+    release::ReleaseTarget,
     request::{CutRequest, Request},
     status::StatusReply,
+    step::Step,
     EmptyReply,
 };
 use rusqlite::Connection;
@@ -35,6 +42,21 @@ const TOOL_BUSY: (&str, &str) = (
 impl Runner {
     pub(crate) fn set_move_cover(&self, cover: Cover) {
         let _ = self.move_cover.set(cover);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn move_store_for_test(&self) -> std::sync::Arc<cortexkit_store::SqliteStore> {
+        self.store.cuts.db.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn move_snapshot_for_test(&self, reference: &str) -> Vec<u8> {
+        self.store
+            .snapshot(reference, |tx| {
+                Ok(crate::runner_snapshot::snapshot(tx.tx, reference))
+            })
+            .unwrap()
+            .unwrap()
     }
 
     /// Refuse known writes before waiting for recovery. The dispatcher must not own an
@@ -95,6 +117,12 @@ impl Runner {
                 )))
             }
             Request::Diverged(_) => return Err(data::unsupported(request.op())),
+            Request::Release(req) if !matches!(req.target, ReleaseTarget::Holder { .. }) => {
+                return Err(ErrorBody::new(
+                    RefusalCode::InvalidRequest,
+                    "this participant only accepts a holder release target",
+                ));
+            }
             _ => {}
         }
         let cut_id = request.cut_id().expect("state-changing cut op").as_str();
@@ -104,15 +132,13 @@ impl Runner {
         }
         match &request {
             Request::Prepare(req) => self.move_prepare(&request, req).await,
-            Request::Abort(_) => {
+            Request::Abort(req) => {
+                self.finish_started_exports(req).await?;
                 let reply = data::value(EmptyReply::new());
                 cuts.finish_abort(&request, &reply)?;
                 Ok(reply)
             }
-            Request::Export(req) => {
-                self.move_sessions(&req.refs)?;
-                Err(data::unsupported(request.op()))
-            }
+            Request::Export(req) => self.move_export(&request, req).await,
             Request::Release(req) => {
                 self.move_sessions(&req.refs)?;
                 Err(data::unsupported(request.op()))
@@ -266,6 +292,87 @@ impl Runner {
         }
     }
 
+    async fn move_export(&self, request: &Request, req: &CutRequest) -> Result<Value, ErrorBody> {
+        let cut = req.cut_id.as_str();
+        let job = async {
+            let mut items = Vec::with_capacity(req.refs.len());
+            for reference in req.refs.as_slice() {
+                let end = self.export_move_session(cut, reference).await?;
+                items.push(ExportedItem::new(&reference.r#ref, end));
+            }
+            Ok(data::value(ExportReply::new(items)))
+        };
+        let reply = tokio::time::timeout(COVER_LIMIT, job)
+            .await
+            .map_err(|_| data::unavailable("agent-data export did not finish in 10 minutes"))??;
+        self.store.cuts.finish_export(request, &reply)?;
+        Ok(reply)
+    }
+
+    async fn finish_started_exports(&self, req: &CutRequest) -> Result<(), ErrorBody> {
+        let cut = req.cut_id.as_str();
+        let journal = Journal(self.store.cuts.db.clone());
+        tokio::time::timeout(COVER_LIMIT, async {
+            for reference in req.refs.as_slice() {
+                if journal
+                    .unfinished(cut, &reference.r#ref)
+                    .map_err(cuts::store_error)?
+                {
+                    // Finish any partial frame before the freeze can lift. A normal
+                    // harness write cannot follow a truncated runner-state frame.
+                    self.export_move_session(cut, reference)
+                        .await
+                        .map_err(|error| {
+                            data::unavailable(format!(
+                                "cannot finish a started export: {}",
+                                error.message
+                            ))
+                        })?;
+                }
+            }
+            Ok(())
+        })
+        .await
+        .map_err(|_| data::unavailable("finishing a started export did not finish in 10 minutes"))?
+    }
+
+    async fn export_move_session(&self, cut: &str, reference: &Ref) -> Result<u64, ErrorBody> {
+        let journal = Journal(self.store.cuts.db.clone());
+        let store = self.store.clone();
+        let cut_owned = cut.to_owned();
+        let reference_owned = reference.clone();
+        let (head, snapshot) = tokio::task::spawn_blocking(move || {
+            snapshot_for_export(&store, &cut_owned, &reference_owned)
+        })
+        .await
+        .map_err(cuts::store_error)??;
+        let cover = self
+            .move_cover
+            .get()
+            .ok_or_else(|| data::unavailable("the agent-stream producer is not running"))?;
+        let base =
+            if journal
+                .prefix(cut, &reference.r#ref)
+                .map_err(cuts::store_error)?
+                .is_some()
+            {
+                None
+            } else {
+                Some(cover.session(head.clone()).await.map_err(|error| {
+                    data::unavailable(format!("{}: {}", error.code, error.message))
+                })?)
+            };
+        let result = cover
+            .runner_state(head, cut, base, snapshot)
+            .await
+            .map_err(|error| match error.code.as_str() {
+                "unavailable" => data::unavailable(error.message),
+                "runner_state_not_frozen" => not_frozen(reference),
+                _ => export_refusal(&error.code, error.message),
+            })?;
+        Ok(result.end)
+    }
+
     async fn cover_move_sessions(&self, refs: &Refs, heads: Vec<Head>) -> Result<Value, ErrorBody> {
         let items = futures_util::future::try_join_all(refs.as_slice().iter().zip(heads).map(
             |(reference, head)| async move {
@@ -291,6 +398,52 @@ impl Runner {
         .await?;
         Ok(data::value(PrepareReply::new(items, Vec::new())))
     }
+}
+
+fn snapshot_for_export(
+    store: &super::store::Store,
+    cut: &str,
+    reference: &Ref,
+) -> Result<(Head, Vec<u8>), ErrorBody> {
+    let key = &reference.r#ref;
+    store
+        .snapshot(key, |tx| {
+            let session = match held_session(reference, tx.session::<SessionRecord>()?) {
+                Ok(session) => session,
+                Err(error) => return Ok(Err(error)),
+            };
+            let frozen: bool = tx.tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runner_move_freeze WHERE session_ref=?1 AND cut_id=?2)",
+            rusqlite::params![key, cut],
+            |row| row.get(0),
+        )?;
+            if !frozen {
+                return Ok(Err(not_frozen(reference)));
+            }
+            let Some(head) = producer::head_of(key, &session) else {
+                return Ok(Err(data::unavailable(
+                    "the session's harness history is not available",
+                )));
+            };
+            Ok(crate::runner_snapshot::snapshot(tx.tx, key)
+                .map(|snapshot| (head, snapshot))
+                .map_err(|error| match error {
+                    crate::runner_snapshot::Error::Sql(error) => cuts::store_error(error),
+                    _ => export_refusal(error.code(), error.to_string()),
+                }))
+        })
+        .map_err(cuts::store_error)?
+}
+
+fn not_frozen(reference: &Ref) -> ErrorBody {
+    ErrorBody::with_typed_detail(
+        Detail::InvalidState(InvalidStateDetail::new(Step::Prepared)),
+        format!("session {} is not frozen by this cut", reference.r#ref),
+    )
+}
+
+fn export_refusal(code: &str, message: impl Into<String>) -> ErrorBody {
+    ErrorBody::with_participant_failed_detail(ParticipantFailedDetail::new(code), message)
 }
 
 fn unknown_ref(reference: &Ref) -> ErrorBody {
@@ -354,7 +507,8 @@ fn durable_reason(conn: &Connection, session: &str) -> rusqlite::Result<Option<B
               OR EXISTS(SELECT 1 FROM harness_runner_call WHERE session_ref=?1 AND outcome='pending') THEN 1
             WHEN EXISTS(SELECT 1 FROM harness_runner_run WHERE session_ref=?1 AND json_extract(summary,'$.state') IN ('active','pending')) THEN 2
             WHEN EXISTS(SELECT 1 FROM harness_runner_send WHERE session_ref=?1 AND json_extract(record,'$.state')='accepted'
-              AND (COALESCE(json_extract(record,'$.delivered.as'),'pending')='pending' OR json_extract(record,'$.reconcile_deadline_ms') IS NOT NULL)) THEN 3
+               AND (COALESCE(json_extract(record,'$.delivered.as'),'pending')='pending' OR json_extract(record,'$.reconcile_deadline_ms') IS NOT NULL)) THEN 3
+            WHEN EXISTS(SELECT 1 FROM harness_runner_user_command WHERE session_ref=?1 AND invocation_id<>'' AND terminal_ms IS NULL) THEN 4
             ELSE 0 END",
         [session], |row| row.get(0),
     )?;
@@ -368,6 +522,7 @@ fn durable_reason(conn: &Connection, session: &str) -> rusqlite::Result<Option<B
             reason_codes::SEND_QUEUED,
             "a send is waiting to be delivered",
         )),
+        4 => Some(("command_pending", "a user command is still in flight")),
         _ => None,
     })
 }
