@@ -437,9 +437,9 @@ pub(crate) fn sweep_in_flight(
     Ok(())
 }
 
-/// What [`open_runner`] assembles after the ledger opens: the runner, its session-event
-/// publisher and routing relay, and adapters for the OpenCode 2, Claude Code and Pi
-/// hosts named by the configuration.
+/// What [`open_runner`] assembles: the runner, its session-event publisher and routing
+/// relay, and adapters for the OpenCode 2, Claude Code and Pi hosts named by the
+/// configuration.
 pub(crate) struct OpenedRunner {
     pub runner: Arc<crate::runner::Runner>,
     pub events: Arc<crate::session_events::Publisher>,

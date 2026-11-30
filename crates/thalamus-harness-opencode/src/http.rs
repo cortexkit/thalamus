@@ -22,7 +22,7 @@ pub struct ServerEndpoint {
 /// server's address and password: this names the listener and a bearer token the holder
 /// issued for one module instance's generation (or, with no generation, a read-only grant).
 /// Mutations carry an operation ID. The holder checks it against retained records;
-/// a retry of a durably keyed operation reuses its original ID.
+/// when the caller supplies the saved ID for a retry, the client sends it unchanged.
 #[derive(Clone)]
 pub struct HolderEndpoint {
     pub base_url: String,
