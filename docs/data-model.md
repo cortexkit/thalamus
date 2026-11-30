@@ -73,6 +73,7 @@ versions as JSON, without opening a store.
 | `thalamus_high_water` | `thalamus-high-water` | [Restore marker, counters, floors and repair records](../crates/thalamus-high-water/src/schema.sql) |
 | `thalamus` | `thalamus-harness-module` | [Other runner, compaction, event and module state](../crates/thalamus-harness-module/src/store_schema.sql) |
 | `thalamus_routing_admissions` | `thalamus-harness-module` | [Open routing admissions](../crates/thalamus-harness-module/src/routing/admissions.sql) |
+| `thalamus_agent_data` | `thalamus-harness-module` | [Agent-data cuts, freezes and first replies](../crates/thalamus-harness-module/src/agent_data/schema.sql) |
 
 Version 1 of the first three chains reproduces the schema of the squash point: the 59 chains as builds `d298bf681`
 through `fed625f31` record them (`fed625f31` is the placed release of that chain set). An

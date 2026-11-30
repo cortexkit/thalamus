@@ -162,3 +162,86 @@ impl Streaming {
         assert_eq!(again["sessions"][0]["action"], "present", "{again}");
     }
 }
+
+/// Freeze a real host's idle session, check the last byte Engram uploaded and the
+/// digest at that offset, then unfreeze it.
+pub(crate) async fn check_move_cut(
+    runner: &Arc<Runner>,
+    binding: &crate::runner::Binding,
+    ref_kind: &str,
+    hosts: Arc<dyn Hosts>,
+) {
+    use cortexkit_role_agent_data::{errors::RefusalCode, prepare::PrepareReply, request::Request};
+    use serde_json::json;
+
+    let reference = binding.session_ref().unwrap();
+    let mut record = runner.session(&reference).unwrap().unwrap();
+    // The host rigs stand in for Prefrontal's agent registration. The real host
+    // already ran its initial turn and wrote the history that this move covers.
+    record.launch.agent = Some("real-host-move-test".into());
+    runner
+        .store_for_test()
+        .write(&reference, |tx| tx.put_session(&record, crate::now().0))
+        .unwrap();
+    assert!(super::is_agent_head(&record));
+
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _ledger) = crate::tests::open(&dir.path().join("producer.db"));
+    let door = Arc::new(StandInDoor::new());
+    let producer = super::producer::spawn(Parts {
+        store,
+        door: door.clone(),
+        heads: Listed::new(runner, &[&reference]),
+        hosts,
+        pacing: Pacing::default(),
+        restored: false,
+        stops: Arc::new(|_| {}),
+    })
+    .unwrap();
+    runner.set_move_cover(producer.cover.clone());
+
+    let cut = "0123456789abcdef0123456789abcdef";
+    let params = json!({"cutId":cut, "refs": [{"ref_kind":ref_kind,"ref":reference}]});
+    let req = |op| Request::decode(op, &params).unwrap();
+    let until = tokio::time::Instant::now() + Duration::from_secs(15);
+    let prepared = loop {
+        match runner.agent_data(req("agent_data.prepare")).await {
+            Ok(reply) => break serde_json::from_value::<PrepareReply>(reply).unwrap(),
+            Err(error)
+                if error.code == RefusalCode::Busy && tokio::time::Instant::now() < until =>
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Err(error) => panic!("idle {ref_kind} prepare refused: {error:?}"),
+        }
+    };
+    assert!(prepared.external.is_empty());
+    let [item] = prepared.items.as_slice() else {
+        panic!("expected one cut item: {prepared:?}")
+    };
+    let container = super::producer::move_container(&reference);
+    let door = Door::new(door);
+    let digest = door.digest(&container, None).await.unwrap();
+    assert!(item.frozen && item.end_offset > 0);
+    assert_eq!(item.session_ref, reference);
+    assert_eq!(
+        (item.end_offset, &item.digest),
+        (digest.end, &digest.digest)
+    );
+    assert_eq!(
+        door.offsets(&container).await.unwrap().cloud_offset,
+        item.end_offset
+    );
+
+    let send = json!({"method":"session.send","params":{"prompt":"Must not reach the model", "send_id":"frozen-send"}});
+    let body = send.to_string();
+    let refusal = Box::pin(runner.dispatch(binding, body.as_bytes()))
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.code, "session_moving");
+    assert_eq!(refusal.detail.unwrap(), json!({"cutId":cut}));
+    assert_eq!(
+        runner.agent_data(req("agent_data.abort")).await.unwrap(),
+        json!({})
+    );
+}

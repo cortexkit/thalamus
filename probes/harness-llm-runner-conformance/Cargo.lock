@@ -407,6 +407,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "cortexkit-role-agent-data"
+version = "0.3.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1c882c242ba7426eef6f9cfba6743e586e9d5cb2d5cbcb08427f679571acdcf1"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "cortexkit-role-compaction"
 version = "0.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2427,6 +2437,7 @@ dependencies = [
  "cortexkit-length-refusal",
  "cortexkit-log",
  "cortexkit-paths",
+ "cortexkit-role-agent-data",
  "cortexkit-role-compaction",
  "cortexkit-role-llm-runner",
  "cortexkit-role-routing",

@@ -141,7 +141,39 @@ impl Drop for OffsetsWatch {
 pub struct Producer {
     task: tokio::task::JoinHandle<()>,
     pub(crate) stopped: Arc<Mutex<Option<String>>>,
+    pub(crate) cover: Cover,
 }
+
+type Waiter = tokio::sync::oneshot::Sender<Result<super::door::Digest, DoorError>>;
+
+#[derive(Clone)]
+pub(crate) struct Cover(tokio::sync::mpsc::Sender<(Head, Waiter)>);
+
+impl Cover {
+    /// Catch up the frozen head's stream, then wait for Engram to confirm it holds the
+    /// admitted bytes durably at the returned end offset.
+    /// The move request supplies the deadline for the whole cut, not one per head.
+    pub(crate) async fn session(&self, head: Head) -> Result<super::door::Digest, DoorError> {
+        let (reply, result) = tokio::sync::oneshot::channel();
+        self.0
+            .send((head, reply))
+            .await
+            .map_err(|_| producer_gone())?;
+        result.await.map_err(|_| producer_gone())?
+    }
+}
+
+fn producer_gone() -> DoorError {
+    DoorError::new("unavailable", "the agent-stream producer stopped")
+}
+
+pub(crate) fn move_container(session_ref: &str) -> String {
+    // Moves report the runner sessionRef. The door still uses the backup container
+    // until existing streams are re-keyed to use sessionRef directly.
+    super::container_ref(session_ref)
+}
+
+type CoverResult = (String, Cursor, Outcome, u64, Duration);
 
 impl Drop for Producer {
     fn drop(&mut self) {
@@ -195,9 +227,12 @@ pub(crate) fn spawn(mut parts: Parts) -> Result<Producer, crate::Error> {
         sink(reason);
     });
     let mut task = task(parts)?;
+    let (tx, rx) = tokio::sync::mpsc::channel(256);
+    task.cover_requests = Some(rx);
     Ok(Producer {
         task: tokio::spawn(async move { task.run().await }),
         stopped,
+        cover: Cover(tx),
     })
 }
 
@@ -219,6 +254,8 @@ fn task(parts: Parts) -> Result<Task, crate::Error> {
         restored: parts.restored,
         recheck: BTreeSet::new(),
         covers: tokio::task::JoinSet::new(),
+        cover_requests: None,
+        move_covers: BTreeMap::new(),
         inbox,
         wake,
         swept: None,
@@ -292,7 +329,9 @@ struct Task {
     restored: bool,
     /// Streams whose cursor is checked against Engram before their next pass.
     recheck: BTreeSet<String>,
-    covers: tokio::task::JoinSet<(String, Cursor, Outcome, u64, Duration)>,
+    covers: tokio::task::JoinSet<CoverResult>,
+    cover_requests: Option<tokio::sync::mpsc::Receiver<(Head, Waiter)>>,
+    move_covers: BTreeMap<String, Vec<Waiter>>,
     inbox: Arc<Mutex<Vec<(String, Change)>>>,
     wake: Arc<tokio::sync::Notify>,
     swept: Option<Instant>,
@@ -315,6 +354,12 @@ impl Task {
                 Some(Ok((session, cursor, outcome, bytes, took))) = self.covers.join_next() => {
                     self.covered(&session, cursor, outcome, bytes, took);
                 }
+                Some((head, waiter)) = async {
+                    match &mut self.cover_requests {
+                        Some(requests) => requests.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => self.request_cover(head, waiter),
                 _ = tokio::time::sleep(wait) => {}
             }
         }
@@ -324,6 +369,15 @@ impl Task {
     /// pass. Answers whether anything ran.
     async fn round(&mut self) -> bool {
         let now = Instant::now();
+        while let Some((head, waiter)) =
+            self.cover_requests.as_mut().and_then(|r| r.try_recv().ok())
+        {
+            self.request_cover(head, waiter);
+        }
+        self.move_covers.retain(|_, waiters| {
+            waiters.retain(|waiter| !waiter.is_closed());
+            !waiters.is_empty()
+        });
         while let Some(Ok((session, cursor, outcome, bytes, took))) = self.covers.try_join_next() {
             self.covered(&session, cursor, outcome, bytes, took);
         }
@@ -360,6 +414,38 @@ impl Task {
         worked |= self.ended_watches();
         worked |= self.release_watches();
         worked
+    }
+
+    fn request_cover(&mut self, head: Head, waiter: Waiter) {
+        if waiter.is_closed() {
+            return;
+        }
+        let key = head.session_ref.clone();
+        if !self.streams.contains_key(&key) {
+            let mut stream = Stream::new(head.clone());
+            match self.cursors.load(&key) {
+                Ok(cursor) => {
+                    if self.restored && cursor.is_some() {
+                        self.recheck.insert(key.clone());
+                    }
+                    stream.cursor = cursor;
+                }
+                Err(error) => {
+                    let _ = waiter.send(Err(DoorError::new("unavailable", error.to_string())));
+                    return;
+                }
+            }
+            self.streams.insert(key.clone(), stream);
+        }
+        let stream = self.streams.get_mut(&key).expect("stream installed");
+        if let Some((code, message)) = &stream.stopped {
+            let _ = waiter.send(Err(DoorError::new(code, message.clone())));
+            return;
+        }
+        stream.head = head;
+        stream.dirty = true;
+        stream.retry_at = None;
+        self.move_covers.entry(key).or_default().push(waiter);
     }
 
     fn has_work(&self, stream: &Stream) -> bool {
@@ -753,6 +839,9 @@ impl Task {
             }
             room = self.room(key);
             if room == 0 {
+                if self.move_covers.contains_key(key) && cursor.cloud < cursor.end {
+                    self.start_cover(key, false);
+                }
                 return false;
             }
         }
@@ -790,12 +879,13 @@ impl Task {
         let worked = self.settle(key, outcome) || moved;
         // A first fill covers once: when it is fully admitted, or its window is full.
         let stream = &self.streams[key];
-        if !stream.covered()
-            && stream.stopped.is_none()
-            && (caught_up || self.room(key) == 0)
-            && !stream.covering
-        {
-            self.start_cover(key);
+        let moving = self.move_covers.contains_key(key);
+        let final_cover = moving && caught_up && cursor.partial.is_none();
+        let should_cover = final_cover
+            || (!stream.covered() && caught_up)
+            || ((!stream.covered() || moving) && self.room(key) == 0 && cursor.cloud < cursor.end);
+        if stream.stopped.is_none() && !stream.covering && should_cover {
+            self.start_cover(key, final_cover);
         }
         worked || (had_frames && moved)
     }
@@ -884,7 +974,7 @@ impl Task {
         }
     }
 
-    fn start_cover(&mut self, key: &str) {
+    fn start_cover(&mut self, key: &str, final_cover: bool) {
         let stream = self.streams.get_mut(key).expect("present");
         let Some(cursor) = stream.cursor.clone() else {
             return;
@@ -898,11 +988,51 @@ impl Task {
             cursors: self.cursors.clone(),
         };
         let key = key.to_owned();
+        let container = self
+            .move_covers
+            .contains_key(&key)
+            .then(|| move_container(&key));
+        let waiters = if final_cover {
+            self.move_covers.remove(&key).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let bytes = cursor.end.saturating_sub(cursor.cloud);
         self.covers.spawn(async move {
             let started = Instant::now();
             let mut cursor = cursor;
-            let outcome = writer.cover(&mut cursor).await;
+            let outcome = if container.as_ref().is_some_and(|id| id != &cursor.container) {
+                Outcome::Retry(DoorError::new(
+                    "unavailable",
+                    "the stream cursor names a different Engram container",
+                ))
+            } else {
+                writer.cover(&mut cursor).await
+            };
+            if !waiters.is_empty() {
+                let covered = match &outcome {
+                    Outcome::Done if cursor.cloud >= cursor.end => {
+                        writer
+                            .door
+                            .digest(
+                                container
+                                    .as_deref()
+                                    .expect("move cover mapped its container"),
+                                Some(cursor.end),
+                            )
+                            .await
+                    }
+                    Outcome::Retry(error) => Err(error.clone()),
+                    Outcome::Stop { code, message } => Err(DoorError::new(code, message.clone())),
+                    _ => Err(DoorError::new(
+                        "unavailable",
+                        "Engram did not cover the requested stream end",
+                    )),
+                };
+                for waiter in waiters {
+                    let _ = waiter.send(covered.clone());
+                }
+            }
             (key, cursor, outcome, bytes, started.elapsed())
         });
     }
@@ -954,6 +1084,9 @@ impl Task {
             }
             Outcome::Stop { code, message } => {
                 tracing::error!(target: "agent_streams", session = %key, %code, %message, "stream stopped");
+                for waiter in self.move_covers.remove(key).unwrap_or_default() {
+                    let _ = waiter.send(Err(DoorError::new(&code, message.clone())));
+                }
                 stream.stopped = Some((code, message));
                 stream.retry_at = None;
                 self.report_stops();

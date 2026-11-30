@@ -24,6 +24,7 @@ pub(super) fn ready(
         claude_code_version,
         restored,
     )?;
+    runner.set_move_cover(producer.cover.clone());
     Ok((
         Serving::Ready {
             runner: runner.clone(),

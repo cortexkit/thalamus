@@ -21,6 +21,7 @@ use tokio::{
     sync::mpsc,
 };
 
+mod agent_data;
 mod upgrade;
 
 const HELLO_TIMEOUT: Duration = Duration::from_secs(30);
@@ -59,11 +60,11 @@ pub(crate) fn manifest_with_harnesses(
                 subc_protocol::scope::SCOPE_WORKDIR_CAPABILITY.into(),
                 subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY.into(),
                 cortexkit_role_compaction::COMPACTION_RUNNER_PROVIDES.into(),
-            ],
+            ].into_iter().chain(agent_data::capability()).collect(),
             requires: vec![],
             must_never_reach: vec![],
         }))
-        .provides(vec![ProviderRole::ManagementSurface {
+        .provides(std::iter::once(ProviderRole::ManagementSurface {
             operations: vec![
                 ManagementOperation {
                     name: "events_get".into(),
@@ -87,7 +88,7 @@ pub(crate) fn manifest_with_harnesses(
             observability: vec![],
             identity_scope: vec![IdentityScope::Project, IdentityScope::Session],
             concurrency: Concurrency::ModuleManaged,
-        }])
+        }).chain(agent_data::role()).collect())
         .bindings(Some(Bindings {
             storage: StorageBinding {
                 kind: StorageKind::Sqlite,
@@ -2160,6 +2161,29 @@ async fn serve_control<R: AsyncRead + Unpin>(
                     let binding = routes
                         .get(&(frame.header.channel, frame.header.epoch))
                         .cloned();
+                    if agent_data::is_route(binding.as_ref()) {
+                        let principal = binding.as_ref().and_then(|(principal, ..)| principal.as_ref());
+                        let request = match crate::agent_data::admit(principal)
+                            .and_then(|()| crate::agent_data::decode(&frame.body)) {
+                            Ok(request) => request,
+                            Err(refusal) => {
+                                send(tx, agent_data::refusal(&frame, refusal)?).await?;
+                                continue;
+                            }
+                        };
+                        while runner_jobs.try_join_next().is_some() {}
+                        if runner_jobs.len().saturating_sub(subscriptions.len()) >= QUEUE_CAPACITY {
+                            send(tx, agent_data::refusal(&frame, crate::agent_data::unavailable("bounded runner queue full"))?).await?;
+                            continue;
+                        }
+                        let (serving, egress) = (serving.clone(), tx.clone());
+                        runner_jobs.spawn(async move {
+                            if let Ok(response) = agent_data::answer(serving, &frame, request).await {
+                                let _ = send(&egress, response).await;
+                            }
+                        });
+                        continue;
+                    }
                     #[cfg(feature = "test-support")]
                     if frame.body.len() <= MAX_REQUEST_BYTES && test_grants::is_request(&frame.body)
                     {

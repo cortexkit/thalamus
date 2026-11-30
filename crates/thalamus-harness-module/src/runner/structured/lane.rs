@@ -195,6 +195,9 @@ impl Runner {
         value: &Value,
         order: Option<SubmitOrder>,
     ) -> Result<Option<Value>, &'static str> {
+        let _move_activity = self
+            .move_activity(reference, crate::agent_data::freeze::Work::Tool)
+            .map_err(|_| crate::agent_data::freeze::CODE)?;
         let _guard = self.lock(reference).await;
         let run = self
             .store

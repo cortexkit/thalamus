@@ -9,6 +9,33 @@ use std::sync::Arc;
 
 const EDIT: &str = "mcp__thalamus__edit";
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_agent_data_freeze_blocks_send_until_abort() {
+    let rig = Rig::start_with("move-freeze-claude-code", None, &json!({})).await;
+    let binding = rig.binding("cc-move-freeze");
+    let first = rig
+        .turn(
+            &binding,
+            json!({"prompt":"First turn", "send_id":"first", "model":model(), "plan":plan()}),
+        )
+        .await;
+    assert_eq!(first["state"], "completed", "{first}");
+    crate::agent_streams::round_trip::check_move_cut(
+        &rig.runner,
+        &binding,
+        "claude-code-session",
+        Arc::new(FileHosts(
+            crate::claude_code::process::PINNED_VERSION.into(),
+        )),
+    )
+    .await;
+    let after = rig
+        .turn(&binding, json!({"prompt":"After abort", "send_id":"after"}))
+        .await;
+    assert_eq!(after["state"], "completed", "{after}");
+}
+
 /// [`plan`] offering `edit` beside `echo`, both served by the plan's provider.
 fn edit_plan() -> Value {
     let mut plan = plan();

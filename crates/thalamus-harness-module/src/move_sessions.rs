@@ -189,6 +189,14 @@ pub(crate) const TABLES: &[(&str, Treatment, SnapshotTreatment)] =
         use Treatment::*;
         &[
         ("harness_runner_session", SessionRecord, Session),
+        ("runner_move_cut", NotMoved("the source's agent-data cut state"), Local),
+        ("runner_move_reply", NotMoved("the source's agent-data replies"), Local),
+        (
+            "runner_move_freeze",
+            Refused("the session is frozen for an agent-data cut"),
+            // A snapshot is taken under its own freeze, which stays on the source.
+            Local,
+        ),
         ("runner_retention", RetentionFence, Keep),
         ("harness_runner_session_part", SessionParts, Local),
         ("harness_runner_pending_import", Refused("a pending computer import"), Local),

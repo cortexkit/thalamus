@@ -1291,6 +1291,11 @@ impl Runner {
         guard: &mut Option<super::session_lock::SessionGuard>,
         holds_send_gate: bool,
     ) -> Result<host::HostState, Error> {
+        let _move_activity = self
+            .store
+            .cuts
+            .gate
+            .enter(session_ref, crate::agent_data::freeze::Work::Write)?;
         #[cfg(test)]
         let load = super::tests_sweep_cost::work("observe initial full record load");
         let session = self

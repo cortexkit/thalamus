@@ -1986,6 +1986,8 @@ impl Runner {
         request: RequestFacts<'_>,
     ) -> Result<Option<StepPlan>, Refusal> {
         let RequestFacts { thinking, account } = request;
+        let _move_activity =
+            self.move_activity(session_ref, crate::agent_data::freeze::Work::Compaction)?;
         let preview = self.take_plan_note_preview(session_ref);
         // Whatever an earlier step left in the session's slot isn't this step's.
         self.forget_step_waits(session_ref);

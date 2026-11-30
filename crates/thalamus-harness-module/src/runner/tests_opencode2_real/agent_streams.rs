@@ -13,6 +13,35 @@ use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_agent_data_freeze_blocks_send_until_abort() {
+    let rig = Rig::start("move-freeze-opencode2").await;
+    let binding = rig.binding("ses_move_freeze");
+    let first = rig
+        .turn(
+            &binding,
+            json!({"prompt":"First turn", "send_id":"first", "model":model(),
+        "plan":plan(&["aft", "prefrontal-core"])}),
+        )
+        .await;
+    assert_eq!(first["state"], "completed", "{first}");
+    crate::agent_streams::round_trip::check_move_cut(
+        &rig.runner,
+        &binding,
+        "opencode2-session",
+        Arc::new(LiveHosts {
+            opencode2: Some(rig.running.host().clone()),
+            claude_code_version: None,
+        }),
+    )
+    .await;
+    let after = rig
+        .turn(&binding, json!({"prompt":"After abort", "send_id":"after"}))
+        .await;
+    assert_eq!(after["state"], "completed", "{after}");
+}
+
 /// A rig whose stand-in tool provider answers `bash` and `edit` calls.
 async fn rig(label: &str) -> Rig {
     let rig = Rig::start(label).await;

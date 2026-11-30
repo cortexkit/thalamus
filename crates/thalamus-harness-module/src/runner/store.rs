@@ -351,6 +351,7 @@ const LINE_CHANGED_FROM: &str = "SELECT MIN(ordinal) FROM (
 #[derive(Clone)]
 pub(crate) struct Store {
     db: Arc<SqliteStore>,
+    pub(super) cuts: crate::agent_data::cuts::Cuts,
     pub(crate) routing: Arc<std::sync::RwLock<Option<Arc<crate::routing::Relay>>>>,
     discovery_runner: std::sync::Weak<super::Runner>,
     /// The payer store, once the module opened it (`Runner::enable_payer`).
@@ -1430,6 +1431,7 @@ impl Store {
         let native_sessions = Arc::new(Mutex::new(native_sessions::Index::load(&store)?));
         let refusal_health = Arc::new(Mutex::new(refusal_health::Index::load(&store)?));
         let opened = Self {
+            cuts: crate::agent_data::cuts::Cuts::open(store.clone())?,
             db: store,
             content,
             high_water: None,
@@ -1596,6 +1598,7 @@ impl Store {
         let line_changed = std::cell::Cell::new(false);
         let timing = WriterTiming::new(session_ref);
         let launch_commits = std::cell::RefCell::new(Vec::new());
+        let move_write = self.cuts.gate.writer(session_ref)?;
         let result = self
             .db
             .with_conn_fenced(|tx| {
@@ -1685,6 +1688,7 @@ impl Store {
                 ))
             })
             .map_err(|error| typed_store_error(changed.into_inner(), error));
+        drop(move_write);
         drop(timing);
         let (
             value,

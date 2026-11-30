@@ -1,0 +1,84 @@
+//! Agent Runner's internal move participant.
+
+use cortexkit_role_agent_data::{
+    self as role,
+    describe::{sync_class, DescribeReply, Store},
+    errors::{ErrorBody, RefusalCode},
+    request::Request,
+    Op,
+};
+use serde_json::Value;
+use subc_protocol::Principal;
+
+pub(crate) mod cuts;
+mod fences;
+pub(crate) mod freeze;
+
+/// Advertise and serve moves only in builds used to prove the move end to end.
+pub(crate) const DECLARED: bool = cfg!(feature = "test-support");
+
+pub(crate) const REF_KINDS: [(&str, &str); 3] = [
+    (crate::opencode2::HARNESS, "opencode2-session"),
+    (crate::pi_head::HARNESS, "pi-session"),
+    (crate::claude_code::HARNESS, "claude-code-session"),
+];
+pub(crate) const STREAM_FORMAT: &str = "thalamus-agent-stream/v1";
+
+pub(crate) fn describe() -> DescribeReply {
+    DescribeReply::new(
+        REF_KINDS.iter().map(|(_, kind)| (*kind).into()).collect(),
+        [
+            ("conversation", sync_class::AGENT),
+            ("runner_rows", sync_class::AGENT),
+            ("credentials", sync_class::MACHINE_LOCAL),
+            ("plugin_folders", sync_class::MACHINE_LOCAL),
+            ("routing_state", sync_class::MACHINE_LOCAL),
+            ("payer_records", sync_class::MACHINE_LOCAL),
+        ]
+        .into_iter()
+        .map(|(name, class)| Store::new(name, class))
+        .collect(),
+        false,
+    )
+}
+
+pub(crate) fn admit(principal: Option<&Principal>) -> Result<(), ErrorBody> {
+    if let Some(Principal::Reserved { module_id }) = principal {
+        if role::caller_admitted(&format!("reserved:{module_id}")) {
+            return Ok(());
+        }
+    }
+    Err(ErrorBody::new(
+        RefusalCode::CallerForbidden,
+        "agent-data is for the daemon-stamped Entorhinal principal only",
+    ))
+}
+
+pub(crate) fn decode(body: &[u8]) -> Result<Request, ErrorBody> {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Envelope {
+        method: String,
+        params: Value,
+    }
+
+    let envelope: Envelope = serde_json::from_slice(body)
+        .map_err(|error| ErrorBody::new(RefusalCode::InvalidRequest, error.to_string()))?;
+    Request::decode(&envelope.method, &envelope.params)
+}
+
+pub(crate) fn unavailable(message: impl Into<String>) -> ErrorBody {
+    ErrorBody::new(RefusalCode::Unavailable, message)
+}
+
+pub(crate) fn unsupported(op: Op) -> ErrorBody {
+    // Unavailable is retryable on purpose: a later build serves this operation.
+    unavailable(format!(
+        "{} is not supported by this build yet",
+        op.method()
+    ))
+}
+
+pub(crate) fn value(result: impl serde::Serialize) -> Value {
+    serde_json::to_value(result).expect("agent-data replies serialize")
+}

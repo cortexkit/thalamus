@@ -4,6 +4,35 @@
 use super::*;
 use crate::agent_streams::round_trip::{FileHosts, Listed, Streaming};
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs Pi 1.7.0 in PI_BIN and python3; loopback stand-in model"]
+async fn real_pi_agent_data_freeze_blocks_send_until_abort() {
+    let f = fixture();
+    let mut pi = start_real_pi(&f).await;
+    let runner = &f.endpoint.runner;
+    let binding = head_binding(&pi.session, "prefrontal-core");
+    let plan = head_plan(false, false, false);
+    let identity = crate::runner::plan::identity(plan.as_object().unwrap()).unwrap();
+    call_as(
+        runner,
+        &binding,
+        "session.adopt",
+        json!({"send_id":format!("adopt:{identity}"), "plan":plan}),
+    )
+    .await
+    .unwrap();
+    core_turn(runner, &binding, &mut pi, "first", "First turn").await;
+    crate::agent_streams::round_trip::check_move_cut(
+        runner,
+        &binding,
+        "pi-session",
+        Arc::new(FileHosts("1.7.0".into())),
+    )
+    .await;
+    core_turn(runner, &binding, &mut pi, "after", "After abort").await;
+    pi.stop().await;
+}
+
 /// The body of every model request the stand-in on `port` received, as the JSON text it
 /// recorded, with each object's keys in the order the request carried them.
 fn sent(port: u16) -> Vec<String> {

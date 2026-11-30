@@ -526,6 +526,10 @@ impl HeadTools {
         op: ToolOp,
         value: &Value,
     ) -> Result<Value, &'static str> {
+        let _move_activity = self
+            .runner
+            .move_activity(reference, crate::agent_data::freeze::Work::Tool)
+            .map_err(|_| crate::agent_data::freeze::CODE)?;
         let target = self.notice_target(reference);
         let call = value["call_id"]
             .as_str()

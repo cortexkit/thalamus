@@ -20,6 +20,7 @@ pub(crate) mod compaction;
 mod send_clock;
 // Test-only crash points for the conformance kit; see the module's doc.
 mod admission;
+mod agent_data;
 pub(crate) mod call_identity;
 mod call_records;
 #[cfg(feature = "runner-crash-hooks")]
@@ -1343,6 +1344,9 @@ impl Refusal {
 }
 impl From<Error> for Refusal {
     fn from(error: Error) -> Self {
+        if let Some(frozen) = error.downcast_ref::<crate::agent_data::freeze::Frozen>() {
+            return crate::agent_data::freeze::Frozen(frozen.0.clone()).into();
+        }
         // A message the harness changed under a served id is refused by name, with only
         // its id, so the caller reads it again under a new lineage instead of retrying.
         let mut source: Option<&(dyn std::error::Error + 'static)> = Some(error.as_ref());
@@ -1945,6 +1949,7 @@ pub struct Runner {
     /// Each session's plan tool calls handed out since its newest stored reply.
     dispatched_calls: dispatched_calls::DispatchedCalls,
     pub(crate) daemon_upgrade: Arc<daemon_upgrade::Upgrade>,
+    move_cover: std::sync::OnceLock<crate::agent_streams::producer::Cover>,
     /// Sessions whose recorded scope moved since their tool lane was frozen
     /// ([`Runner::rescoped`]).
     rescoped: Mutex<std::collections::BTreeSet<String>>,
@@ -2407,6 +2412,7 @@ impl Runner {
             restart_display_gaps,
             dispatched_calls: Default::default(),
             daemon_upgrade,
+            move_cover: Default::default(),
             rescoped: Default::default(),
             cache: Default::default(),
             effort_catalog: Default::default(),
@@ -3015,6 +3021,7 @@ impl Runner {
         if !params.is_object() {
             return Err(Refusal::invalid("params"));
         }
+        let _move_activity = self.enter_move_operation(binding, method)?;
         // A compaction provider's own route carries only its three ops, admitted to the
         // session's provider alone (compaction contract W2.5).
         if binding.serves_compaction_provider() {

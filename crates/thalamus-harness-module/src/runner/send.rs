@@ -979,6 +979,8 @@ impl Runner {
         catch_up: bool,
     ) -> Result<Value, Refusal> {
         let session_ref = binding.session_ref()?;
+        let _move_activity =
+            self.move_activity(&session_ref, crate::agent_data::freeze::Work::Write)?;
         if !provider_notice
             && !super::recovery_reads::local_only()
             && params.get("template").is_none_or(Value::is_null)
@@ -3138,6 +3140,8 @@ impl Runner {
     }
 
     async fn hand_over_accepted(&self, session_ref: &str, send_id: &str) -> Result<(), Refusal> {
+        let _move_activity =
+            self.move_activity(session_ref, crate::agent_data::freeze::Work::Write)?;
         let mut guard = Some(self.lock(session_ref).await);
         let (session, send, run) = self.store.read(session_ref, |tx| {
             let send: Option<SendRecord> = tx.send(send_id)?;

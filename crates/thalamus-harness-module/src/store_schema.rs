@@ -15,9 +15,16 @@ const ROUTING_ADMISSION_MIGRATIONS: &[Migration] = &[Migration {
     version: 1,
     statements: include_str!("routing/admissions.sql"),
 }];
-const RUNNER_IMPORT_MIGRATIONS: &[Migration] = &[Migration {
+/// Agent moves: the participant's cut, reply and freeze state, and a receiver's staged
+/// import with the display facts and media it carries. Both first ship in the same build,
+/// so they share one chain.
+const AGENT_DATA_MIGRATIONS: &[Migration] = &[Migration {
     version: 1,
-    statements: include_str!("runner_snapshot/pending.sql"),
+    statements: concat!(
+        include_str!("agent_data/schema.sql"),
+        "\n",
+        include_str!("runner_snapshot/pending.sql")
+    ),
 }];
 
 pub(crate) const LEGACY_LEDGER: &str = "harness_ledger";
@@ -33,7 +40,7 @@ pub(crate) const CHAINS: [(&str, &[Migration]); 5] = [
     ),
     ("thalamus", MODULE_MIGRATIONS),
     ("thalamus_routing_admissions", ROUTING_ADMISSION_MIGRATIONS),
-    ("thalamus_runner_import", RUNNER_IMPORT_MIGRATIONS),
+    ("thalamus_agent_data", AGENT_DATA_MIGRATIONS),
 ];
 
 pub(crate) fn migrate(store: &SqliteStore) -> Result<(), VerifyError> {

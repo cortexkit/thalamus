@@ -432,11 +432,34 @@ pub struct Restorer {
 /// Where each streamed session's harness data belongs, from the runner's records.
 pub(crate) trait RestoreHeads: Send + Sync {
     fn head(&self, session_ref: &str) -> Option<super::producer::Head>;
+
+    fn begin_restore(
+        &self,
+        _session_ref: &str,
+    ) -> Result<Option<crate::agent_data::freeze::Activity>, (String, String)> {
+        Ok(None)
+    }
 }
 
 pub(crate) struct RunnerRecords(pub Weak<crate::runner::Runner>);
 
 impl RestoreHeads for RunnerRecords {
+    fn begin_restore(
+        &self,
+        session_ref: &str,
+    ) -> Result<Option<crate::agent_data::freeze::Activity>, (String, String)> {
+        let runner = self.0.upgrade().ok_or_else(|| {
+            (
+                "unavailable".into(),
+                "the runner stopped before the restore".into(),
+            )
+        })?;
+        runner
+            .move_activity(session_ref, crate::agent_data::freeze::Work::Write)
+            .map(Some)
+            .map_err(|refusal| (refusal.code, refusal.message))
+    }
+
     fn head(&self, session_ref: &str) -> Option<super::producer::Head> {
         let runner = self.0.upgrade()?;
         let record = runner.session(session_ref).ok()??;
@@ -539,6 +562,7 @@ impl Restorer {
         if dry_run {
             return Ok("rebuild");
         }
+        let _move_activity = self.heads.begin_restore(&cursor.session_ref)?;
         let mut replay = Replay::default();
         read_stream(&self.door, &cursor.container, |frame| replay.apply(frame))
             .await

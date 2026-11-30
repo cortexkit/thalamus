@@ -42,6 +42,7 @@ pub mod logging;
 #[path = "../../../tests/support/tracing.rs"]
 mod test_tracing;
 
+mod agent_data;
 pub mod agent_streams;
 mod billing_roots;
 pub mod bridge;

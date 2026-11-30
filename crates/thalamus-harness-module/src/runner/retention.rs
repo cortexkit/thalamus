@@ -397,6 +397,11 @@ impl Runner {
         mut session: SessionRecord,
         guard: &mut Option<super::session_lock::SessionGuard>,
     ) -> Result<(), Error> {
+        let _move_activity = self
+            .store
+            .cuts
+            .gate
+            .enter(session_ref, crate::agent_data::freeze::Work::Write)?;
         self.forget_display(session_ref);
         self.forget_host_activity(session_ref);
         let expired_at = session
