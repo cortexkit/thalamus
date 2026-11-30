@@ -1,5 +1,4 @@
-//! A stand-in for Engram's `session-door`, for tests, faithful to its contract
-//! (`SESSION_WRITER_CONTRACT.md`, "Participant door"): one stream per container, admitted
+//! A stand-in for Engram's `session-door`, for tests: one stream per container, admitted
 //! only at its durable end and at most 1 MiB a call; offsets, digests from the record
 //! index, flat reads, checkpoints over record boundaries and trims to a declared,
 //! cloud-covered checkpoint start, each refusing with the code and detail Engram sends.

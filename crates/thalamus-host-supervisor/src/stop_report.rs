@@ -100,8 +100,8 @@ fn escape(value: &str) -> String {
     escaped
 }
 
-/// Write `bytes` to `path` readable by this user alone, under a temporary name renamed into
-/// place.
+/// Write `bytes` under a partial name, then rename it into place. A newly created
+/// partial uses mode `0600`; an existing partial retains its permissions.
 fn write_atomically(path: &Path, bytes: &[u8]) -> io::Result<()> {
     use std::os::unix::fs::OpenOptionsExt;
     let name = path

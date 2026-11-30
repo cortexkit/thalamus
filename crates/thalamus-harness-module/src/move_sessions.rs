@@ -54,7 +54,7 @@ pub(crate) struct Args {
     pub harness: String,
     /// The host session ids of the sessions to move.
     pub sessions: Vec<String>,
-    /// Report what would be copied and every refusal, and write nothing.
+    /// Report the planned copy after read-only checks, without running write-time checks.
     pub dry_run: bool,
 }
 

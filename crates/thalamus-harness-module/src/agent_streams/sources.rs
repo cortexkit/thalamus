@@ -37,15 +37,6 @@ pub(crate) enum SourceError {
     Unsupported { code: &'static str, message: String },
 }
 
-impl std::fmt::Display for SourceError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            SourceError::Busy(why) => write!(f, "harness data busy: {why}"),
-            SourceError::Unsupported { code, message } => write!(f, "{code}: {message}"),
-        }
-    }
-}
-
 /// Where a streamed session's harness data lives.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Source {

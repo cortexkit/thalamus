@@ -54,8 +54,8 @@ pub struct RefusedView {
 /// transcript when `window` is `None`, else the window after `window`'s cut. `counting`
 /// counts the entries a page carries ([`read`]). `floor` is the session's signed floor as
 /// a view's check takes it. `Ok(None)` when the window can't answer
-/// (a read of entries before it, a view naming one), and nothing changed: answer again
-/// from the whole transcript.
+/// (a read of entries before it, a view naming one), and nothing changed. The caller
+/// can then read the history needed to answer.
 #[allow(clippy::too_many_arguments)]
 pub fn serve(
     caller: &str,

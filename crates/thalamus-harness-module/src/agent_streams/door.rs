@@ -1,6 +1,6 @@
 //! Engram's `session-door` methods, as the producer and the restore call them. The door
 //! moves opaque bytes: admit at the durable end, read flat ranges, and report offsets,
-//! digests, checkpoints and trims (`SESSION_WRITER_CONTRACT.md`, "Participant door").
+//! digests, checkpoints and trims.
 //! What a refusal means is decided by [`super::refusals`], from Engram's own table.
 use super::refusals::{self, Next};
 use serde::Deserialize;

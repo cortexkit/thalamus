@@ -1,24 +1,15 @@
-//! Test-only, process-wide counters of the work the module does for each model step of an
-//! OpenCode session, for the scaling benchmark (`runner::scaling_tests`).
+//! Test-only, process-wide counters for measuring runner work. The Pi step-cost test
+//! records work around a `runner.batch` ingest; the bridge does not record shim requests.
 //!
-//! The store's own cost counters (`runner::store::entries::Visits`) are thread-local, which
-//! suits a unit test that calls the store on its own thread, but a real step arrives as a
-//! bridge request whose work hops between tokio workers and blocking threads. These totals
-//! add every thread's work into one place, and the bridge's shim step route records, per
-//! request, how much each total moved while that request was being served.
-//!
-//! The counters sit at seams meant to outlast a rebuild of the runner: the bytes the
-//! plugin's shim sends for a step (the bridge route), and the runner store's entry rows
-//! read and written (the store's own row reader and writer). The read of OpenCode's whole
-//! history (`Host::rows`, counted where the runner calls it) is counted only while the
-//! runner still makes it.
+//! Unlike the store's thread-local `runner::store::entries::Visits`, these totals can
+//! include work from Tokio workers and blocking threads. Each record captures how much
+//! the totals changed while the measured operation ran.
 //!
 //! None of this exists outside `cfg(test)`: shipped builds compile no counter and no
 //! recording. Inside test builds nothing is recorded until a test calls [`start`].
 //!
-//! The totals are process-wide, so a step's movement also includes any other module work
-//! that ran while the step was being served (the runner's history watcher, say). The
-//! benchmark runs one session, so that is the same session's background work.
+//! A record can include unrelated work from the same process, such as a history watcher
+//! running concurrently with the measured operation.
 
 use serde::Serialize;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -42,13 +33,12 @@ pub(crate) struct Totals {
     pub store_media_rows: u64,
     /// Write (and read-through-write) transactions on the runner store.
     pub store_write_transactions: u64,
-    /// Reads of the host's whole message list, with no page limit. The next two totals
-    /// count the rows and bytes they returned, which is where a step whose work grows
-    /// with session length shows.
+    /// Full host-history reads and, in the next two totals, their rows and bytes.
+    /// These fields are not currently populated by the host adapters.
     pub host_history_reads: u64,
     pub host_rows_read: u64,
     pub host_bytes_read: u64,
-    /// Calls from the model-step hook that wait for the module's reply.
+    /// Synchronous calls recorded by the recorder's unit-test shim path.
     pub shim_sync_calls: u64,
     /// Send, run, and call records touched at the metadata store seams.
     pub metadata_decoded: [u64; 3],
@@ -105,29 +95,25 @@ impl Totals {
     }
 }
 
-/// One shim step request the bridge served while recording.
+/// One operation measured by the recorder.
 #[derive(Clone, Debug, Serialize)]
 pub(crate) struct StepRecord {
-    /// Wall-clock start, in Unix nanoseconds, so it lines up with the model's and the
-    /// plugin's clocks on the same machine.
+    /// Wall-clock start, in Unix nanoseconds.
     pub start_ns: u64,
     pub elapsed_ns: u64,
-    /// The request was a step's last page: the one that runs the runner's step.
+    /// Whether this was a final step page. An ingest batch is always marked final.
     #[serde(rename = "final")]
     pub last: bool,
-    /// The request body the plugin's shim sent, in bytes.
+    /// The request body size, in bytes.
     pub request_bytes: u64,
-    /// The bridge's answer: its HTTP status and body size.
+    /// The status and response body size reported by the caller.
     pub status: u16,
     pub response_bytes: u64,
     pub counters: Totals,
 }
 
-/// The indexes of `steps` that ran a model step to completion (a final page the bridge
-/// answered 200) yet recorded no runner work. Today's runner reads the host's history on
-/// every step and a step always stores at least the messages it was sent, so such a step
-/// means the counters are not connected to the step path, and every counter in the run is
-/// then meaningless.
+/// Find final records with a 200 status and no measured runner work. The recorder's
+/// unit test uses this to flag a simulated successful step with no counter updates.
 pub(crate) fn unwired(steps: &[StepRecord]) -> Vec<usize> {
     steps
         .iter()

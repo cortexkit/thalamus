@@ -52,9 +52,9 @@ struct Row {
 }
 
 /// The frames a pass sends, in order: the session info when it changed, then each edited
-/// or new finished message (its blobs first), then a removal. When the stream since its
-/// last snapshot has grown past `snapshot_ratio` times the session's message bytes, a
-/// single `record_snapshot` holding the info and every current message instead.
+/// or new finished message (its blobs first), then any removals. When the bytes since the
+/// last snapshot exceed `snapshot_ratio` times the estimated snapshot size, try to send a
+/// single `record_snapshot` instead.
 pub(crate) fn produce(input: Input<'_>) -> Result<Produced, SourceError> {
     let Position::Records {
         seq,
@@ -408,9 +408,10 @@ fn parts_refused(
     Ok(())
 }
 
-/// The whole session as one `record_snapshot` frame: `{info, messages}` in OpenCode's
-/// import shape, every finished message in `seq` order. A session with media held by
-/// reference isn't snapshotted: the frames that sent its blobs would be trimmed away.
+/// A `record_snapshot` frame in OpenCode's `{info, messages}` import shape. It includes
+/// messages in `seq` order up to, but not including, the first unfinished assistant row.
+/// A session with media held by reference isn't snapshotted: the frames that sent its
+/// blobs would be trimmed away.
 fn snapshot(
     reader: &crate::host_db::Reader,
     input: &Input<'_>,

@@ -4,13 +4,12 @@
 //! than one read. A database whose write-ahead log and shared-memory files are both
 //! present is live: it is opened normally, read-only. One with neither is closed: it
 //! is opened with `immutable=1`, so SQLite reads it without creating either file, and
-//! every read checks afterwards that the file is unchanged and no log appeared. One
-//! with only one of the two files is mid-change, and opening it is refused with
-//! `database_wal_pair_incomplete`. A read that sees the file replaced or rewritten
-//! under it is refused with `database_read_busy`, and the caller reads again.
+//! reads check that the database's identity, length and modification time match the
+//! opening stamp and that neither companion has appeared. Live reads compare the
+//! identities of the database and both companions, not their sizes or timestamps.
+//! Opening with exactly one companion fails with `database_wal_pair_incomplete`; a read
+//! whose validation fails returns `database_read_busy`.
 use rusqlite::{Connection, OpenFlags};
-use serde::{Deserialize, Serialize};
-use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -66,7 +65,7 @@ fn escape(value: &[u8]) -> String {
     result
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct FileStamp {
     dev: u64,
     ino: u64,
@@ -212,11 +211,5 @@ impl Reader {
         let value = op(&self.conn);
         self.validate()?;
         value
-    }
-}
-impl Deref for Reader {
-    type Target = Connection;
-    fn deref(&self) -> &Connection {
-        &self.conn
     }
 }

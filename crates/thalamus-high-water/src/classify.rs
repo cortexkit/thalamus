@@ -27,18 +27,17 @@ pub enum Case {
     /// A clean stop, then a start on the same file. A clock below its recorded value
     /// means the file was rewritten in place, and the deficit is exact.
     CleanRestart,
-    /// A clean stop, then a start on a different file: a restore or a copy. The
-    /// deficit is exact, because the clean stop recorded every clock.
+    /// A clean stop, then a start on a different file or with an earlier store
+    /// generation. The clean stop recorded each known clock.
     Replaced,
     /// The process died; the same file on the same boot. SQLite keeps every committed
     /// transaction across a process crash, so nothing was lost.
     ProcessCrash,
-    /// The process died and the machine has rebooted since: commits after the drive's
-    /// last flush may be gone. The deficit is bounded by the reservation.
+    /// The process died and the current boot differs or cannot be identified. Commits
+    /// after the drive's last flush may be gone; the reservation bounds the deficit.
     MachineCrash,
-    /// The process died and the store file is not the one it ran on, or its clocks went
-    /// below the last reservation: replaced after a crash, or under a running module.
-    /// The deficit is bounded by the reservation.
+    /// The process died and the file identity changed, the store generation went back,
+    /// or a clock fell below its last reservation. The reservation bounds the deficit.
     ReplacedAfterCrash,
     /// The store has lived with a sidecar and is now opened without a usable one: it was
     /// restored onto another machine or a fresh data directory, the file was deleted, or

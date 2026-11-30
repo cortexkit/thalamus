@@ -1,10 +1,6 @@
-//! Engram's refusal tables for the session-door methods, copied verbatim from
-//! `SESSION_WRITER_CONTRACT.md` ("Stream method refusals" and "Retention method
-//! refusals"), which mirror `STREAM_REFUSALS` and `RETENTION_REFUSALS` in Engram's
-//! `session_door.rs`. Every refusal is classified from these rows, never from a list of
-//! our own. Engram rewrites any code its table doesn't list for a method to
-//! `unavailable` before it leaves the door, so an unlisted code is treated as
-//! `unavailable`: retried.
+//! Refusal handling for Engram's session-door methods. The stream and retention tables
+//! classify codes by method. Engram uses `unavailable` when a code is not listed for that
+//! method; this client likewise retries an unlisted code.
 
 /// What the producer does after a refusal, as Engram's table says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -243,9 +239,8 @@ pub const RETENTION_REFUSALS: &[Row] = &[
     },
 ];
 
-/// What to do after `method` was refused with `code`. A code the tables don't list for
-/// the method is one Engram never sends from it (it sends `unavailable` instead), so it
-/// is classified as `unavailable` is: retried.
+/// What to do after `method` was refused with `code`. Retry codes not listed for the
+/// method, just as for `unavailable`.
 pub fn next(method: &str, code: &str) -> Next {
     let table = if STREAM_METHODS.contains(&method) {
         STREAM_REFUSALS
@@ -262,9 +257,7 @@ pub fn next(method: &str, code: &str) -> Next {
 mod tests {
     use super::*;
 
-    /// The tables as Engram's `SESSION_WRITER_CONTRACT.md` states them. When Engram adds
-    /// or reclassifies a code, this pin is where the change shows up; update it from the
-    /// contract.
+    /// Pin the method, code and outcome combinations expected at the Engram door.
     #[test]
     fn the_tables_match_engrams_contract() {
         let render = |table: &[Row]| {

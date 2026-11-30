@@ -84,8 +84,8 @@ pub fn remove(dir: &Path, session: &str) -> Result<(), String> {
     }
 }
 
-/// Put `bytes`, a checked provider answer, in the folder for `session`, owner-only. A
-/// view already waiting for the session is never replaced.
+/// Put `bytes`, a checked provider answer, in the folder for `session`, owner-only.
+/// Refuses a view already waiting at the initial existence check.
 fn put(dir: &Path, session: &str, bytes: &[u8]) -> Result<PathBuf, String> {
     use std::io::Write;
     let path = file(dir, session)?;

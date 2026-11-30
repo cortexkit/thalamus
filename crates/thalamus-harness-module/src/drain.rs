@@ -10,7 +10,8 @@
 //! the same arguments as `ModuleHandler::on_draining`.
 //!
 //! When the control connection ends, the notice and the module's `carry_containment`
-//! setting ([`crate::config::carry_containment`]) pick one of two stop rows ([`row`]):
+//! setting ([`crate::settings::Settings::carry_containment`]) pick one of two stop rows
+//! ([`row`]):
 //! - [`Row::KeepHosts`]: a `restart` while the setting says the daemon carries this
 //!   module's containment across a restart. The held hosts (the OpenCode 2 server and the
 //!   hosted Pi heads) and their runs are left alone. Claude Code never survives a restart,
