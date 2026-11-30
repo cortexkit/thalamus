@@ -6,7 +6,9 @@ export default function surfaces(pi) {
   let mode = "hook", active, ticks = 0, timer;
   pi.on("session_start", (_event, ctx) => {
     active = ctx;
-    log("start", { hasUI: ctx.hasUI, tools: pi.getActiveTools() });
+    log("start", { hasUI: ctx.hasUI, tools: pi.getActiveTools(),
+      sessionID: ctx.sessionManager.getSessionId(), cwd: ctx.cwd,
+      model: ctx.model && { provider: ctx.model.provider, id: ctx.model.id } });
     ctx.ui.setWidget("measurement", ["LS_WIDGET: module panel", "Two persistent lines beside the editor"]);
     ctx.ui.setStatus("measurement", "LS_STATUS tick=0");
     timer = setInterval(() => ctx.ui.setStatus("measurement", `LS_STATUS tick=${++ticks}`), 1000);

@@ -23,6 +23,24 @@ def screens(case):
     return '\n'.join(capture['screen'] for capture in case['captures'])
 
 
+def tool_completed(case):
+    events = [json.loads(line.removeprefix('data: ')) for line in case['event_lines'] if line.startswith('data: ')]
+    starts = {tuple(event['data'][key] for key in ('sessionID', 'assistantMessageID', 'id'))
+              for event in events if event['type'] == 'session.tool.input.started'
+              and event['data']['name'] == 'head_fixture_image'}
+    completed = {event['data']['id'] for event in events if event['type'] == 'session.tool.success'
+                 and tuple(event['data'][key] for key in ('sessionID', 'assistantMessageID', 'id')) in starts
+                 and {'type': 'text', 'text': 'LS_TOOL_RESULT'} in event['data']['content']}
+    # The terminal summarizes the tool by count; the events and next request identify it.
+    visible = any(capture['step'] == 'added tool' and 'HEAD_FIXTURE' in capture['screen']
+                  and '+ 1 thought, 1 tool' in capture['screen'] for capture in case['captures'])
+    tails = [request['body']['messages'][-1] for request in case['model_requests']]
+    return visible and any(current['role'] == 'user' and current['content'] == 'HEAD_FIXTURE'
+                           and following['role'] == 'tool' and following.get('tool_call_id') in completed
+                           and following['content'] == 'LS_TOOL_RESULT'
+                           for current, following in zip(tails, tails[1:]))
+
+
 pi = load('pi')
 supplement = load('pi-supplement')
 termination = load('pi-termination')
@@ -69,7 +87,7 @@ check(any('session.' in line for line in oc['event_lines']), 'OpenCode live sess
 registry = next(reply for query, reply in tool['plugin_locations'].items() if query.startswith('location%5B'))
 check(any(item.get('id') == 'light-stack-server' and item['state']['status'] == 'active' and item['features'].get('tui')
           for item in json.loads(registry['body'])['data']), 'OpenCode plugin name features state')
-check('✓ head_fixture_image' in screens(tool) and any('session.tool.success' in line and 'LS_TOOL_RESULT' in line for line in tool['event_lines']), 'OpenCode added tool completed')
+check(tool_completed(tool), 'OpenCode added tool completed')
 check(any('LS_APPENDED_SYSTEM' in json.dumps(request['body']) and 'You are an AI agent running in OpenCode' in json.dumps(request['body'])
           for request in tool['model_requests']), 'OpenCode system append preserved original')
 check('compaction_hook' not in tool['plugin_log'] and 'Session failed' in screens(tool), 'OpenCode overflow with auto false did not compact')
