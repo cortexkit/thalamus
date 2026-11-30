@@ -1501,12 +1501,14 @@ fn now_nanos() -> u128 {
 fn a_lost_keeper_has_the_holder_stop_the_host_and_report_keeper_lost() {
     let rig = Rig::new("holder-keeper-lost");
     let term_at = rig.root.join("term-at");
+    // The sleep keeps the shell in `wait` so it can trap SIGTERM without exiting.
+    // The holder stops only the shell, so disconnect the sleep from both host output pipes.
     let spec = LaunchSpec {
         program: "/bin/sh".into(),
         args: vec![
             "-c".into(),
             format!(
-                "trap 'date +%s%N >> {}' TERM; {} 600 & while true; do wait; done",
+                "trap 'date +%s%N >> {}' TERM; {} 600 >/dev/null 2>&1 & while true; do wait; done",
                 term_at.display(),
                 rig.host.display()
             ),
@@ -1562,6 +1564,11 @@ fn a_lost_keeper_has_the_holder_stop_the_host_and_report_keeper_lost() {
     wait_until(stop_bound(), "the holder's exit", || {
         record::absence(&record) == Absence::Gone
     });
+    let log = rig.holder_log();
+    assert!(
+        !log.contains("holder_host_output_cut_short:"),
+        "the fixture kept a host output pipe open after the host exited: {log}"
+    );
     assert!(
         !rig.ours().iter().any(|(_, _, exe)| *exe == rig.image),
         "a holder or keeper still runs: {:?}",
