@@ -340,7 +340,7 @@ unreduced until the provider's first view applies.
 The module opens its main SQLite store at the path the daemon gives in `HELLO_ACK`,
 through `cortexkit-store` under the daemon's single-writer lease. The separate payer
 store records who paid for each model request.
-The main store has three migration chains; `--migration-chains` prints them, and a
+The main store has four migration chains; `--migration-chains` prints them, and a
 test requires a fresh start to record exactly those. In-place upgrades from the old
 chains require the complete squash-point versions. Migrations only go forward, and a
 migration that has shipped is never edited: a test starts a store from a committed
