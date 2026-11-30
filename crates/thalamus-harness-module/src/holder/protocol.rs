@@ -369,7 +369,6 @@ pub mod code {
     pub const STALE_GENERATION: &str = "stale_generation";
     pub const NOT_ATTACHED: &str = "not_attached";
     pub const BAD_REQUEST: &str = "bad_request";
-    pub const ENDING: &str = "ending";
     /// An earlier op naming the same conflict key is `unknown`.
     pub const BLOCKED_BY_UNKNOWN: &str = "blocked_by_unknown_op";
     /// The op id is taken by an op with another fingerprint.

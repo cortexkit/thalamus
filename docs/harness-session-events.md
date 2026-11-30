@@ -15,8 +15,9 @@ inputs that produce them and payloads a decoder must refuse, are in
 Turn events come from the runner's own run records: a run starting is a turn starting, and
 a run ending is the turn ending with the run's outcome (`completed`, `stopped` when the run
 was cancelled or interrupted, `failed` otherwise). The runner's record is definite, so these
-events are `strong` and come from `protocol`. The runners publish `turn_started` and
-`turn_ended` only; `idle` and `host_exited` keep their schema for other publishers.
+events are `strong` and publish `source: "protocol_event"` (the adapter source is
+`protocol`). The module publishes `turn_started` and `turn_ended` only; `idle` and
+`host_exited` keep their schema for other publishers.
 `codex` remains a valid v1 wire value, but Thalamus does not host Codex or publish its events.
 
 ## Subjects

@@ -120,7 +120,10 @@ from real Claude Code 2.1.318 are in
   (`workdir`). A route with no scope stamp is refused
   `invalid_params {field: "scope", problem: "scope_required"}`, and a stamp without a
   folder `problem: "workdir_required"`. Only the owner of a plain scope, one that names
-  no flow or run, may start a session under it.
+  no flow or run, may start a session under that scope. OpenCode 2 refuses creation of a new
+  native session if the scope's folder cannot be resolved (`invalid_params {field:
+  "scope", problem: "workdir_missing"}`); a missing folder does not prevent attaching to
+  an existing native session.
 - **OpenCode 2 workers.** The first `session.send` admits the session: the runner checks
   and fetches the plan (below), creates the native session and freezes the plan in its
   record. With `opencode2.worker_server` enabled, new worker sessions use the workers
@@ -146,11 +149,11 @@ from real Claude Code 2.1.318 are in
   plan's named senders may send and read send status, its named readers may read, and
   the session's compaction provider may read through its own route.
 - **Model.** A send's model is `{provider, model, variant?}`; a provider the host does not
-  load is refused naming `model`. On both hosts a plan's model selects the model of later
-  runs, and a send may name its own run's model (`head_selection`). On OpenCode 2 a model a
-  person picks in the server's own interface selects it too; on Pi the selection starts as
-  the model Pi reported at attach, and the module has Pi switch to a run's model over its
-  RPC pipe before the run's first prompt.
+  load is refused naming `model`. A plan's model can select the model of later runs,
+  and a send may name its own run's model (`head_selection`). OpenCode 2 also honors a
+  model selected in the server's own interface. On Pi the selection starts as the model
+  Pi reported at attach; the module tells Pi over RPC which model to use before each
+  run's first prompt.
 
 ## Plans
 
@@ -215,12 +218,12 @@ hours after the oldest change still pending was accepted. Until then each reques
 keeps the system text and tools in effect byte for byte, so the provider's prompt cache
 holds. An undo or restore is not a reconcile point by itself: it keeps the first
 message. `session.refresh_policy` moves the change to another policy, and
-`session.flush_prefix` applies it at the next run boundary. A change never applies
-inside a run. On both hosts the plugin or extension installs the new tools and system
-text in place at the first model request of the next run, and the change takes effect
-once it confirms the install. A change it cannot install stays pending and
-`session.baseline` reports the failure; a `required` change that fails ends the
-starting run `error` with `host_relaunch_failed`.
+`session.flush_prefix` applies it at the next run boundary, not between requests in
+an active run. On OpenCode 2 and Pi the plugin or extension installs the new tools and
+system text in place at the first model request of the next run. The change takes effect
+after the plugin or extension confirms the install. A failed install leaves the change
+pending and `session.baseline` reports the failure; a `required` change that fails ends
+the starting run `error` with `host_relaunch_failed`.
 
 A change may add a `compaction_item` to a session that has none. The item waits with
 the rest of the change and applies at the same run start; from then on the session is
@@ -233,14 +236,16 @@ change to whether the session is interactive is refused on its own, as
 compaction provider is admitted on OpenCode 2, Pi and Claude Code alike: each host
 renders its steps from a compaction view.
 
-On OpenCode 2 and Pi the owner may also choose `notes_until_rebuild` (`plan_notes`).
-A short `system_note` is required if the system text differs from the last plan the
-owner sent. Delivery compares the new plan with the applied plan plus delivered
-notes: undoing a delivered change appends a correction, while undoing an undelivered
-change that restores the applied surface needs no new note. Even an unchanged
+On OpenCode 2, Pi and Claude Code the owner may also choose `notes_until_rebuild`
+(`plan_notes`).
+A refresh must include a short `system_note` if its system text differs from the last
+accepted plan, even if that plan is still pending. To decide whether to show a note to
+the model, the runner instead compares with the applied plan plus delivered notes.
+Undoing a delivered change appends a correction; undoing an undelivered change that
+restores the applied surface sends no note to the model. Even an unchanged
 surface waits if applying would retire a delivered note. The change waits for the
-reconcile point as above, and the model is told of it meanwhile: the first request of the next
-run carries a plan note, a system message right after the run's prompt holding the
+reconcile point as above. On a route that supports notes, the first request of the next
+run carries a plan note right after the run's prompt, holding the
 owner's note and `Tool "{name}" is no longer available. Do not call it.` for each tool
 the new plan drops. The note is a runner record, never a stored message: every later
 request, after a module restart too, carries it at the same place with the same bytes
@@ -251,8 +256,10 @@ or later, and as a `developer` item on OpenAI Responses; on any other route it w
 reach the model as the person's text, so there a change to the system text applies at
 the next run's start (`no_note_form`) if that would not drop a delivered note; a change
 to tools alone keeps waiting, with no note. Pi would fold a system message into the
-leading prompt, so on Pi the note goes out through anthropic-auth, which places it in
-the request it signs.
+leading prompt, so on Pi anthropic-auth places the note in the request it signs.
+The Claude Code gateway uses the same Anthropic model rule as
+OpenCode 2. It adds the note to Claude Code's system message after the prompt when
+there is one, and otherwise places the note according to the provider's message-order rules.
 
 ## Sends and runs
 
@@ -955,10 +962,11 @@ transcript instead; only a `tags` read whose numbers no request recorded still d
 
 ## Retention
 
-On OpenCode 2 a send may set `retention` in seconds, at most one year. An idle session
-expires at its last activity plus its retention; the removal is journaled outside the
-store and the session's records are erased within five minutes. Reads of an expired
-session are refused `expired`.
+A send starting an OpenCode 2, Claude Code or on-demand Pi session may set `retention`
+in seconds, at most one year. Listed Pi heads refuse this field. An idle session expires
+at its last activity plus its retention; the removal is journaled outside the store and
+the session's records are erased within five minutes. Reads of an expired session are
+refused `expired`.
 
 OpenCode 2 and Claude Code also serve `session_retention`. A send can set a
 `retention_policy` instead of `retention`, and the session's owner can end it

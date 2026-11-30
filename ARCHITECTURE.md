@@ -456,8 +456,9 @@ the [data model](docs/data-model.md) and [deploy and roll back](docs/deploy-and-
 - **Named and side-effect free.** A role refusal carries a code and the field or
   subject it concerns, and records nothing of the refused request.
 - **Uncertainty is never resent.** A delivery whose landing can't be established is
-  `outcome_unknown`; only the host's history can settle it, and receipts only move
-  forward.
+  `outcome_unknown`. Host history can prove it landed; confirmed host exit and no
+  matching history after the recorded anchor can prove it was not sent. Receipts only
+  move forward; see the [delivery receipt contract](docs/delivery-receipt-contract.md).
 - **A newer store is refused.** A chain recorded above the binary's version stops the
   store from opening.
 - **Only the plan's tools.** Host built-ins are removed or denied; the model is offered

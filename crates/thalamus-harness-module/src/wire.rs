@@ -1895,31 +1895,6 @@ pub(crate) async fn serve_with_drain<R: AsyncRead + Unpin>(
     runner: Option<Arc<crate::runner::Runner>>,
     drain: &crate::drain::Drain,
 ) -> Result<(), Error> {
-    serve_with_services_and_drain(reader, tx, health, events, runner, None, drain).await
-}
-
-/// [`serve_with_runner`], also serving `agent_streams.restore` when given a restorer.
-pub async fn serve_with_services<R: AsyncRead + Unpin>(
-    reader: &mut R,
-    tx: &mpsc::Sender<Frame>,
-    health: Arc<Health>,
-    events: Option<Arc<crate::session_events::Publisher>>,
-    runner: Option<Arc<crate::runner::Runner>>,
-    restorer: Option<Arc<crate::agent_streams::Restorer>>,
-) -> Result<(), Error> {
-    let drain = crate::drain::Drain::default();
-    serve_with_services_and_drain(reader, tx, health, events, runner, restorer, &drain).await
-}
-
-async fn serve_with_services_and_drain<R: AsyncRead + Unpin>(
-    reader: &mut R,
-    tx: &mpsc::Sender<Frame>,
-    health: Arc<Health>,
-    events: Option<Arc<crate::session_events::Publisher>>,
-    runner: Option<Arc<crate::runner::Runner>>,
-    restorer: Option<Arc<crate::agent_streams::Restorer>>,
-    drain: &crate::drain::Drain,
-) -> Result<(), Error> {
     let mut recovery_jobs = tokio::task::JoinSet::<()>::new();
     if let Some(runner) = &runner {
         health.runner(runner);
@@ -1929,7 +1904,7 @@ async fn serve_with_services_and_drain<R: AsyncRead + Unpin>(
         Some(runner) => Serving::Ready {
             runner,
             events,
-            restorer,
+            restorer: None,
             #[cfg(feature = "test-support")]
             opencode2: None,
         },

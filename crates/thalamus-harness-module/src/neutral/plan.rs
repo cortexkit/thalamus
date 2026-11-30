@@ -84,8 +84,7 @@ pub fn rendered_tokens(
     rendered_tokens_sized(entries, view, window, rules, None, floor)
 }
 
-/// [`rendered_tokens`], counting each part's size from `sizes` when they are given for
-/// `entries` ([`plan_tokens_sized`]).
+/// [`rendered_tokens`], reusing encoded part sizes when `sizes` belongs to `entries`.
 pub fn rendered_tokens_sized(
     entries: &[Entry],
     view: Option<&View>,
@@ -105,17 +104,9 @@ pub fn rendered_tokens_sized(
     plan_tokens_sized(entries, &plan, sizes)
 }
 
-/// [`rendered_tokens`] of a request rendered from `plan`, a plan over `entries` under
-/// any plan version.
-pub fn plan_tokens(entries: &[Entry], plan: &HostPlan) -> u64 {
-    plan_tokens_sized(entries, plan, None)
-}
-
-/// [`plan_tokens`], taking each part's encoded size from `sizes`, the sizes kept with
-/// `entries` when they were mapped, rather than encoding every part again: the same
-/// count, at a cost that follows the messages mapped since the last request. Sizes that
-/// aren't for `entries` are not used.
-pub fn plan_tokens_sized(entries: &[Entry], plan: &HostPlan, sizes: Option<&PartSizes>) -> u64 {
+/// Count the tokens of the request rendered from `plan`. Reuse encoded part sizes
+/// when `sizes` belongs to `entries`; otherwise encode the parts to count them.
+fn plan_tokens_sized(entries: &[Entry], plan: &HostPlan, sizes: Option<&PartSizes>) -> u64 {
     request_tokens_sized(entries, plan, sizes, NoteSize::default())
 }
 

@@ -1159,7 +1159,7 @@ fn describe_pi_with(cleared: bool) -> Value {
 }
 
 fn describe_pi_contract(cleared: bool) -> cortexkit_role_llm_runner::describe::RoleDescribe {
-    let described = cortexkit_role_llm_runner::describe::RoleDescribe::new(
+    cortexkit_role_llm_runner::describe::RoleDescribe::new(
         vec![Major::new(
             cortexkit_role_llm_runner::PROVIDES,
             as_declared(OPS_PI),
@@ -1171,17 +1171,13 @@ fn describe_pi_contract(cleared: bool) -> cortexkit_role_llm_runner::describe::R
     .with_max_bytes(MAX_BYTES_DEFAULT, MAX_BYTES_MAXIMUM)
     .with_session_capabilities_from(groups::source::ADMISSION)
     .with_delivery_order_modes(note_taking_delivery_modes(cleared))
+    .with_retention(RETENTION_MAX_SECONDS, RETENTION_DELETE_WITHIN_MS)
     .with_fork_idle_s(fork::FORK_IDLE_S)
     .with_step_events(step_events::policy())
     // `pre_user` runs on every prompt the runner writes and every message the person
     // types into Pi (the extension's input hook), as on OpenCode. Pi heads are started by
     // their own Pi attaching, never by `harness.host_start`, so they list no extension.
-    .with_step_hooks(STEP_HOOKS.iter().copied());
-    if declares_group(crate::pi_head::HARNESS, groups::RETENTION) {
-        described.with_retention(RETENTION_MAX_SECONDS, RETENTION_DELETE_WITHIN_MS)
-    } else {
-        described
-    }
+    .with_step_hooks(STEP_HOOKS.iter().copied())
 }
 
 /// The `role.describe` of the module serving Claude Code sessions. A head is started
@@ -1237,10 +1233,6 @@ pub(crate) fn delivery_describe_for(
     }
 }
 
-/// Recognized role methods that must get a role refusal, not another management
-/// dialect's unknown-method reply. None is advertised until its group works.
-const UNSERVED_OPS: &[&str] = &[];
-
 /// Whether `method` belongs to this surface. The wire layer asks this before it looks at
 /// the route's harness, and answers "unknown management method" for anything it doesn't
 /// recognize. So every op a host's list declares has to be recognized here, whichever
@@ -1251,7 +1243,6 @@ pub fn serves(method: &str, _params: Option<&Value>) -> bool {
         || OPS_OPENCODE2.contains(&method)
         || OPS_CLAUDE_CODE.contains(&method)
         || OPS_PI.contains(&method)
-        || UNSERVED_OPS.contains(&method)
         || method == HOST_START_EXTENSION
         || method == export::SESSION_EXPORT
         || fork::OPS.contains(&method)

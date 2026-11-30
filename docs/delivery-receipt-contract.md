@@ -135,7 +135,7 @@ A closed set:
 | `no_longer_current` | The currentness check said the delivery no longer applies. |
 | `adapter_refused` | The adapter refused it; carries the typed `refusal`. After handoff, a receipt may also carry `not_forwarded` proof that the prompt never went to the host, with a `cause` and, if blocked by an earlier delivery, its `blocked_by` id. |
 | `withdrawn_by_interrupt` | Handed to the host, then removed from the host's queue by an interrupt before reaching the model. |
-| `host_exited_before_landing` | The host is confirmed dead and its history after the recorded anchor lacks the delivery. The only reason that settles `outcome_unknown`. |
+| `host_exited_before_landing` | The host is confirmed dead and its history after the recorded anchor lacks the delivery. The only reason that settles `outcome_unknown` as `not_sent`. |
 
 Proven by `ledger::tests::pre_handoff_adapter_refusal_keeps_its_typed_reason` and
 `ledger::tests::handed_over_delivery_withdrawn_by_interrupt_is_not_sent`.
@@ -164,13 +164,12 @@ and `ledger::tests::failed_receipt_write_rolls_back_and_reports_no_change`.
   runs a sweep and waits for the whole sweep to finish before it waits again
   (`Runner::spawn_watcher` and `Runner::sweep`,
   `crates/thalamus-harness-module/src/runner/events.rs`). A sweep in progress is not
-  cut short by a notification: the sweep visits its sessions one after another, and
-  an outcome that arrives meanwhile starts the next sweep as soon as this one ends. So
-  the one-second figure bounds the idle wait, not the time between sweeps. After a
-  start, the runner's recovery scans every stored session and the watcher's first
-  sweep visits every session, so a session whose delivery got an outcome while no
-  runner listened is looked at again then; later sweeps retry any session whose
-  recovery is still pending.
+  cut short by a notification: it visits only the sessions selected for that sweep,
+  one after another. An outcome that arrives meanwhile starts the next sweep as soon
+  as this one ends. The one-second figure bounds the idle wait, not the time between
+  sweeps. After a start, the runner's recovery scans every stored session and the
+  watcher's first sweep visits every session, including one whose delivery got an
+  outcome while no runner listened. Later sweeps retry sessions whose recovery is pending.
 - Receipts survive reopening the store:
   `ledger::tests::every_receipt_state_survives_reopening`.
 

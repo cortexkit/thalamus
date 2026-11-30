@@ -686,13 +686,6 @@ impl Compaction {
             .map_err(|e| e.to_string())
     }
 
-    /// Store a session's empty provider state, as a session whose provider has been
-    /// called holds, for tests of what erasing the session removes.
-    #[cfg(test)]
-    pub fn hold_for_test(&self, session_ref: &str) {
-        self.store.put(session_ref, &Stored::default()).unwrap();
-    }
-
     #[cfg(test)]
     pub(crate) fn store_for_test(&self) -> &CompactionStore {
         &self.store
@@ -2421,8 +2414,8 @@ impl Compaction {
         Ok(self.read(session_ref)?.views.base.clone())
     }
 
-    /// [`Self::window_base`], [`Self::view_cut`] and the applied view's name, from one
-    /// read of the session's state.
+    /// The window base, candidate cut and applied view's name, from one read of the
+    /// session's state.
     pub fn window_state(&self, session_ref: &str) -> Result<WindowState, String> {
         let views = self.read(session_ref)?.views;
         Ok(WindowState {
@@ -2570,18 +2563,6 @@ impl Compaction {
         }
         self.save(session_ref, &mut stored)?;
         Ok(true)
-    }
-
-    /// The cut a window could start at when the session has no window yet: the applied
-    /// view's cut, else the pending view's. The pending view's holds only if it applies
-    /// at the next step boundary ([`STALE_WINDOW`]).
-    pub fn view_cut(&self, session_ref: &str) -> Result<Option<String>, String> {
-        let views = self.read(session_ref)?.views;
-        Ok(views
-            .rendered()
-            .and_then(super::views::cut_through)
-            .or_else(|| views.pending.as_ref().and_then(super::views::cut_through))
-            .cloned())
     }
 
     /// The lowest and highest part numbers earlier requests showed for message `mid`.
@@ -2733,7 +2714,8 @@ pub struct Dropped {
 pub struct WindowState {
     /// Where the window starts ([`Compaction::window_base`]).
     pub base: Option<WindowBase>,
-    /// The cut a window could start at without one ([`Compaction::view_cut`]).
+    /// The rendered view's cut, or the pending view's cut if it applies at the next
+    /// step boundary ([`STALE_WINDOW`]).
     pub cut: Option<String>,
     /// The applied view's name.
     pub view: Option<AppliedView>,

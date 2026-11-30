@@ -1,9 +1,9 @@
 # Deploy and roll back
 
 This guide replaces a running `ck-thalamus-harness` with a new build, and puts the
-previous build back if needed. The executable runs as one module, `thalamus-harness`,
-with one store. Paths are placeholders: `<placed binary>` is the `program` path in the
-daemon's module entry, and `<store>` is the module's `store.db`, by default
+previous build back if needed. The executable runs as one module, `thalamus-harness`.
+Paths are placeholders: `<placed binary>` is the `program` path in the daemon's module
+entry, and `<store>` is the module's main `store.db`, by default
 `<data home>/cortexkit/thalamus-harness/store.db`.
 
 The checks below read the binary that will actually run and the store it will open. A

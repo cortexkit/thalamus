@@ -54,7 +54,6 @@ struct Readiness {
     held_settings: Option<String>,
     host_errors: std::collections::BTreeMap<String, String>,
     pi_billing_kept_folders: Option<usize>,
-    bridge_errors: std::collections::BTreeMap<String, String>,
     sessions: std::collections::BTreeMap<String, Value>,
     session_events: Option<Weak<crate::session_events::Publisher>>,
     fact_events: Vec<Arc<crate::fact_events::Publisher>>,
@@ -101,7 +100,6 @@ impl Default for Health {
                 held_settings: None,
                 host_errors: Default::default(),
                 pi_billing_kept_folders: None,
-                bridge_errors: Default::default(),
                 sessions: Default::default(),
                 session_events: None,
                 fact_events: Vec::new(),
@@ -275,20 +273,6 @@ impl Health {
             .host_errors
             .get(caller)
             .cloned()
-    }
-    pub fn bridge_for(&self, caller: &str, error: Option<String>) {
-        let mut r = self.readiness.write().unwrap_or_else(|p| p.into_inner());
-        log_error_change(
-            "bridge_handshake",
-            &r.bridge_errors.get(caller).cloned(),
-            &error,
-        );
-        if let Some(error) = error {
-            r.bridge_errors.insert(caller.to_owned(), error);
-        } else {
-            r.bridge_errors.remove(caller);
-        }
-        r.bridge = r.bridge_errors.values().next().cloned();
     }
     pub fn observation(&self, error: Option<String>) {
         // Loss is cumulative for a launch; later successful delivery cannot repair missing events.
