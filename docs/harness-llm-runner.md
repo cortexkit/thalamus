@@ -121,9 +121,11 @@ from real Claude Code 2.1.318 are in
   `invalid_params {field: "scope", problem: "scope_required"}`, and a stamp without a
   folder `problem: "workdir_required"`. Only the owner of a plain scope, one that names
   no flow or run, may start a session under that scope. OpenCode 2 refuses creation of a new
-  native session if the scope's folder cannot be resolved (`invalid_params {field:
-  "scope", problem: "workdir_missing"}`); a missing folder does not prevent attaching to
-  an existing native session.
+  native session if the scope's folder cannot be resolved. It checks before admitting
+  the plan, and again before creating the native session. A missing folder does not
+  prevent attaching to an existing OpenCode 2 native session. Claude Code requires the
+  folder to resolve when registering the session with the host. A folder refusal is
+  `invalid_params {field: "scope", problem: "workdir_missing"}`.
 - **OpenCode 2 workers.** The first `session.send` admits the session: the runner checks
   and fetches the plan (below), creates the native session and freezes the plan in its
   record. With `opencode2.worker_server` enabled, new worker sessions use the workers
@@ -482,6 +484,9 @@ there is one, and otherwise places the note according to the provider's message-
   `antigravity`) needs signing in again and sends nothing, and so does an admission whose
   answer named no method, since its kind can't be told. The run's end then releases each
   of its admissions with `run_finished`. A run routing admitted nothing for sends nothing.
+  A committed start survives module restart. The module treats a recovered admission as
+  used, since it cannot know whether the request went out. If the run already ended, the
+  module queues any remaining finishes at startup.
   Since every admission is the runner's own and routing hears each of these from it,
   OpenCode 2, Pi and Claude Code sessions declare `admission_reports` (llm-runner
   contract §9.3.3, in `cortexkit-role-llm-runner`'s CONTRACT.md), so the session's owner need not report them or wall the accounts off itself.

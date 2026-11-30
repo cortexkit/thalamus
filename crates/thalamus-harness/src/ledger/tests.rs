@@ -1707,51 +1707,6 @@ fn emulated_landing_requires_provider_completion_and_a_persisted_steer() {
 }
 
 #[test]
-fn revert_removes_steers_past_host_anchors_but_keeps_receipts() {
-    let mut connection = scratch_store();
-    let mut ledger = open(&mut connection);
-    for (id, tail, sequence) in [
-        ("keep", "host-1", 1),
-        ("remove", "host-2", 2),
-        ("handed", "host-2", 2),
-    ] {
-        ledger.accept(request(id), Timestamp(0)).unwrap();
-        ledger
-            .record_emulated(&DeliveryId(id.into()), b"bytes", anchor(tail, sequence))
-            .unwrap();
-    }
-    let id = DeliveryId("handed".into());
-    let record = ledger.emulated_record(&id).unwrap().unwrap();
-    ledger
-        .hand_over(&id, &record.message_id, &record.bytes)
-        .unwrap();
-    assert_eq!(
-        ledger
-            .revert_to_branch(&SessionId("s".into()), &[MessageId("host-1".into())])
-            .unwrap(),
-        2
-    );
-    assert!(ledger.emulated_record(&id).unwrap().is_none());
-    assert!(ledger.record(&id).unwrap().is_some());
-    assert_eq!(
-        ledger.steers_to_reinsert(&SessionId("s".into())).unwrap()[0]
-            .delivery_id
-            .0,
-        "keep"
-    );
-    assert_eq!(
-        ledger
-            .revert_to_branch(&SessionId("s".into()), &[])
-            .unwrap(),
-        1
-    );
-    assert!(ledger
-        .steers_to_reinsert(&SessionId("s".into()))
-        .unwrap()
-        .is_empty());
-}
-
-#[test]
 fn migration_namespace_is_independent_and_newer_schema_is_refused() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("ledger.sqlite");

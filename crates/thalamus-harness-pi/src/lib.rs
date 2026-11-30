@@ -12,7 +12,6 @@
 //! supplies host lifecycle control for the generic runner.
 
 pub mod content;
-pub mod history;
 #[cfg(unix)]
 pub mod host;
 pub mod rpc;

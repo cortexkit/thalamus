@@ -69,7 +69,8 @@ that only moves forward; a build refuses a store that records a version above th
 knows. `--migration-chains` prints the chains a build applies.
 
 The schema squash replaces the old 59 chains with `thalamus_ledger`,
-`thalamus_high_water`, and `thalamus`. On an existing installation, first run build
+`thalamus_high_water`, and `thalamus`. The current build also applies the separate
+`thalamus_routing_admissions` chain. On an existing installation, first run build
 `fed625f31` (the squash point), and keep that binary as the rollback copy. The squash
 build refuses to start or install a backup if any of those 59 chains is present but
 their set or versions don't match the squash point. The refusal

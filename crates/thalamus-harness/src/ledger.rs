@@ -1089,10 +1089,11 @@ impl Ledger {
     }
 }
 
+#[cfg(test)]
 impl Ledger {
     /// The adapter supplies the exact rendered message bytes and the newest host message's id.
     /// Repeating insertion returns the original record; neither bytes nor anchor can change.
-    pub fn record_emulated(
+    fn record_emulated(
         &mut self,
         id: &DeliveryId,
         bytes: &[u8],
@@ -1131,13 +1132,9 @@ impl Ledger {
         })
     }
 
-    pub fn emulated_record(&self, id: &DeliveryId) -> Result<Option<EmulatedSteer>> {
-        self.read(|connection| load_emulated(connection, id))
-    }
-
     /// A read-back of the same host message resolves a crash between host write and ledger update.
     /// Recording the hand-over twice is refused, even if the caller repeats the same bytes.
-    pub fn hand_over(
+    fn hand_over(
         &mut self,
         id: &DeliveryId,
         message_id: &MessageId,
@@ -1161,7 +1158,7 @@ impl Ledger {
         })
     }
 
-    pub fn steers_to_reinsert(&self, session: &SessionId) -> Result<Vec<EmulatedSteer>> {
+    fn steers_to_reinsert(&self, session: &SessionId) -> Result<Vec<EmulatedSteer>> {
         self.read(|connection| {
             Ok(emulated_for_session(connection, session)?
                 .into_iter()
@@ -1169,33 +1166,11 @@ impl Ledger {
                 .collect())
         })
     }
-
-    /// Supply the complete retained host branch, not transformed or paged history.
-    /// Steers whose host anchor was reverted disappear; receipts remain durable.
-    pub fn revert_to_branch(
-        &mut self,
-        session: &SessionId,
-        retained_host_messages: &[MessageId],
-    ) -> Result<usize> {
-        self.fenced(|tx| {
-            crate::agent_data::writable(tx, session)?;
-            let records = emulated_for_session(tx, session)?;
-            let mut removed = 0;
-            for record in records {
-                if !retained_host_messages.contains(&record.anchor.after_message) {
-                    removed += tx.execute(
-                        "DELETE FROM harness_emulated_steer WHERE delivery_id = ?1",
-                        [record.delivery_id.0],
-                    )?;
-                }
-            }
-            Ok(removed)
-        })
-    }
 }
 
 /// A domain-separated hash yields a stable id without host-specific escaping or truncation.
-pub fn emulated_message_id(id: &DeliveryId) -> MessageId {
+#[cfg(test)]
+fn emulated_message_id(id: &DeliveryId) -> MessageId {
     let mut hash = Sha256::new();
     hash.update(b"thalamus-harness/emulated-steer/v1\0");
     hash.update(id.0.as_bytes());
@@ -1242,6 +1217,7 @@ fn load_emulated(connection: &Connection, id: &DeliveryId) -> Result<Option<Emul
     json.map(|v| serde_json::from_str(&v).map_err(Into::into))
         .transpose()
 }
+#[cfg(test)]
 fn emulated_for_session(
     connection: &Connection,
     session: &SessionId,

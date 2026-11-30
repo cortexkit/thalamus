@@ -275,7 +275,6 @@ fn check_namespace(
 #[derive(Debug)]
 pub struct Scrub {
     generation: u64,
-    case: Case,
     raises: BTreeMap<&'static str, Raise>,
 }
 
@@ -283,10 +282,6 @@ impl Scrub {
     /// The open's generation, which the scrub record carries.
     pub fn generation(&self) -> u64 {
         self.generation
-    }
-
-    pub fn case(&self) -> Case {
-        self.case
     }
 
     /// How to move the family's per-session counters. `By(0)` for a family that lost
@@ -385,15 +380,6 @@ fn new_epoch() -> Result<String, Error> {
 impl Opening {
     pub fn case(&self) -> Case {
         self.classified.case
-    }
-
-    pub fn deficit(&self, family: &str) -> Option<Deficit> {
-        self.classified.deficits.get(family).copied()
-    }
-
-    /// True when [`Self::finish`] will run a scrub.
-    pub fn needs_scrub(&self) -> bool {
-        self.classified.needs_scrub()
     }
 
     /// Repair the store if it needs it, record this open, then reserve fresh blocks.
@@ -503,7 +489,6 @@ impl Opening {
                     tx,
                     &Scrub {
                         generation,
-                        case: self.classified.case,
                         raises: raises.clone(),
                     },
                 )?;

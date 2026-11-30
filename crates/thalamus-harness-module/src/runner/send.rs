@@ -1739,13 +1739,14 @@ impl Runner {
         let open_id = launch_id(session_ref, lineage_no, 0);
         // A host can check a new session's project folder before admission asks that
         // folder for its model catalog.
-        if let Some(check) = folder.as_deref().and_then(|project_root| {
+        let scoped_folder = folder.as_deref().zip(binding.stamp.as_ref());
+        if let Some(check) = scoped_folder.and_then(|(project_root, stamp)| {
             selected_host.check_new_session_project_root(
                 project_root,
                 head.as_ref(),
                 &open_id,
                 server.as_deref(),
-                binding.stamp.as_ref(),
+                stamp,
             )
         }) {
             self.session_io_host(session_ref, guard, check)

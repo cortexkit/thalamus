@@ -295,21 +295,6 @@ pub struct HostHandle {
     endpoint: ServerEndpoint,
     version: String,
     process: Option<OwnedProcess>,
-    login_outcomes: std::sync::Arc<[LoginOutcome]>,
-}
-
-/// A server paused by [`HostHandle::pause`]; it runs again when this drops.
-#[cfg(all(feature = "test-support", unix))]
-pub struct Paused(identity::ProcessIdentity);
-
-#[cfg(all(feature = "test-support", unix))]
-impl Drop for Paused {
-    fn drop(&mut self) {
-        assert!(
-            matches!(identity::signal_process(&self.0, libc::SIGCONT), Ok(true)),
-            "the paused server could not be resumed"
-        );
-    }
 }
 
 struct OwnedProcess {
@@ -323,9 +308,6 @@ struct OwnedProcess {
 }
 
 impl HostHandle {
-    pub fn login_outcomes(&self) -> std::sync::Arc<[LoginOutcome]> {
-        self.login_outcomes.clone()
-    }
     pub fn endpoint(&self) -> &ServerEndpoint {
         &self.endpoint
     }
@@ -351,27 +333,6 @@ impl HostHandle {
     pub fn session_directory(&self) -> Option<PathBuf> {
         let process = self.process.as_ref()?;
         Some(session_directory(&process.record.state_dir))
-    }
-
-    /// Pause the server process this handle owns until the returned guard drops, so it
-    /// stops answering while staying alive, as a server busy with a large request does.
-    /// `None` when the handle owns no process.
-    #[cfg(all(feature = "test-support", unix))]
-    pub fn pause(&self) -> Option<Paused> {
-        // SIGSTOP and SIGCONT go to the server itself, by its verified identity: its
-        // supervisor relays SIGSTOP but not SIGCONT, so it couldn't resume the server.
-        let server = self.process.as_ref()?.record.process.clone();
-        identity::signal_process(&server, libc::SIGSTOP)
-            .ok()?
-            .then_some(Paused(server))
-    }
-
-    /// Whether the server process this handle owns has exited, without reaping it. A
-    /// handle that owns no process (an external server) never reports an exit.
-    pub fn has_exited(&self) -> bool {
-        self.process
-            .as_ref()
-            .is_some_and(|process| !matches!(process.child.peek_exit(), Ok(None)))
     }
 
     /// Waits for termination and removes the inventory only after the owned process is gone.
@@ -1894,14 +1855,7 @@ fn prepare_spawn_mode(
         // Logins run before the host serves, under its own private roots and its plugins'
         // variables, so they land in the database it serves from: on a first start, and on
         // a resume for any login added since that hasn't run in this folder yet.
-        let mut login_outcomes = Vec::new();
-        login(
-            &executable,
-            &state_dir,
-            &config,
-            &version,
-            &mut login_outcomes,
-        )?;
+        login(&executable, &state_dir, &config, &version, &mut Vec::new())?;
         let inherited_fds: Vec<_> = token_fd.iter().map(AsRawFd::as_raw_fd).collect();
         let spawned = identity::OwnedChild::spawn_watched_with(
             &mut command,
@@ -1959,7 +1913,6 @@ fn prepare_spawn_mode(
                 password,
             },
             version,
-            login_outcomes: login_outcomes.into(),
             process: Some(OwnedProcess {
                 child,
                 record,

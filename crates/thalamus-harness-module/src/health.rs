@@ -2,7 +2,7 @@ use cortexkit_store::SqliteStore;
 use serde_json::{json, Value};
 use std::{
     sync::{
-        atomic::{AtomicBool, AtomicU64, Ordering},
+        atomic::{AtomicBool, Ordering},
         Arc, Mutex, RwLock, Weak,
     },
     time::Duration,
@@ -25,12 +25,6 @@ struct Readiness {
     /// cannot write the file still serves, and a degraded report can drive a restart
     /// that would cut off live sessions.
     catalog: Option<String>,
-    /// Why head backup's scan cache is not ready: its one-time move out of
-    /// `store.db` is running or failed. Head backup and agent-data operations
-    /// wait meanwhile. Kept out of the aggregate verdict like the catalog: a
-    /// degraded report could get the module restarted mid-move, and the move
-    /// resumes on its own.
-    scan_cache: Option<String>,
     lease: Option<String>,
     settings: Option<String>,
     settings_warnings: Vec<String>,
@@ -38,7 +32,6 @@ struct Readiness {
     vault_relay: Option<String>,
     migration: Option<String>,
     host: Option<String>,
-    bridge: Option<String>,
     observation: Option<String>,
     /// Why the start's compatibility preflight refused (`crate::preflight`), while it does.
     preflight: Option<String>,
@@ -62,7 +55,6 @@ struct Readiness {
 
 pub struct Health {
     control: AtomicBool,
-    observed: AtomicU64,
     pub(crate) bus: Arc<bus::Reachability>,
     readiness: RwLock<Readiness>,
     /// The store whose writer fence [`Health::check_lease`] reads. Weak, so health never
@@ -77,14 +69,12 @@ impl Default for Health {
     fn default() -> Self {
         Self {
             control: AtomicBool::new(false),
-            observed: AtomicU64::new(0),
             bus: Arc::default(),
             readiness: RwLock::new(Readiness {
                 high_water: None,
                 agent_streams: Weak::new(),
                 store: Some("store not opened".into()),
                 catalog: None,
-                scan_cache: None,
                 lease: Some("writer lease not acquired".into()),
                 settings: None,
                 settings_warnings: Vec::new(),
@@ -92,7 +82,6 @@ impl Default for Health {
                 vault_relay: None,
                 migration: Some("ledger migrations not ready".into()),
                 host: None,
-                bridge: None,
                 observation: None,
                 preflight: None,
                 restore_retention: None,
@@ -226,21 +215,10 @@ impl Health {
         log_error_change("engram_catalog", &r.catalog, &error);
         r.catalog = error;
     }
-    /// Record whether head backup's scan cache is ready (`None`) or why not.
-    pub fn scan_cache(&self, error: Option<String>) {
-        let mut r = self.readiness.write().unwrap_or_else(|p| p.into_inner());
-        log_error_change("scan_cache", &r.scan_cache, &error);
-        r.scan_cache = error;
-    }
     pub fn host(&self, error: Option<String>) {
         let mut r = self.readiness.write().unwrap_or_else(|p| p.into_inner());
         log_error_change("host_readiness", &r.host, &error);
         r.host = error;
-    }
-    pub fn bridge(&self, error: Option<String>) {
-        let mut r = self.readiness.write().unwrap_or_else(|p| p.into_inner());
-        log_error_change("bridge_handshake", &r.bridge, &error);
-        r.bridge = error;
     }
     pub fn host_for(&self, caller: &str, error: Option<String>) {
         let mut r = self.readiness.write().unwrap_or_else(|p| p.into_inner());
@@ -281,9 +259,6 @@ impl Health {
             log_error_change("observation_quality", &r.observation, &error);
             r.observation = error;
         }
-    }
-    pub fn observed(&self) {
-        self.observed.fetch_add(1, Ordering::Relaxed);
     }
     /// Record why the start's compatibility preflight refused, or `None` once it passes.
     /// A refused instance serves nothing, so the refusal leads the reported reasons.
@@ -409,7 +384,6 @@ impl Health {
             &control,
             &daemon_features,
             &r.host,
-            &r.bridge,
             &r.observation,
             &billing,
             &held_runs,
@@ -431,6 +405,8 @@ impl Health {
         let component = |error: &Option<String>| json!({"ready":error.is_none(), "reason":error});
         // Report the reason separately from the aggregate so operators can see
         // which independent component needs repair without expanding every metric.
+        // Keep the retired scan_cache, bridge_handshake and observations fields in
+        // the reply with their existing values for health readers.
         let mut metrics = json!({"reason":detail,"components":{
             "store":component(&r.store),"lease":component(&r.lease),
             "settings":{"ready":r.settings.is_none(),"reason":r.settings,"warnings":r.settings_warnings},
@@ -438,12 +414,12 @@ impl Health {
             "preflight":component(&r.preflight),
             "restore_retention":component(&r.restore_retention),
             "engram_catalog":component(&r.catalog),
-            "scan_cache":component(&r.scan_cache),
+            "scan_cache":component(&None),
             "high_water":r.high_water,
             "control":component(&control),
             "daemon_features":{"ready":daemon_features.is_none(),"reason":daemon_features,"missing_ops":r.missing_daemon_ops},
             "bus":component(&bus),
-            "host_readiness":component(&r.host),"bridge_handshake":component(&r.bridge),
+            "host_readiness":component(&r.host),"bridge_handshake":component(&None),
             "observation_quality":component(&r.observation),
             "routing_outbox":component(&r.routing_outbox),
             "vault_relay":component(&r.vault_relay),
@@ -453,7 +429,7 @@ impl Health {
             "refusing_steps":component(&refusing_steps),
             "opencode_sign_in":component(&sign_in),
             "moved_rows":component(&moved_rows),
-        },"sessions":r.sessions,"observations":self.observed.load(Ordering::Relaxed),
+        },"sessions":r.sessions,"observations":0,
             "bus_unreachable_age_ms":bus_unreachable_age_ms});
         if let Some(stopped) = r.agent_streams.upgrade() {
             let reason = stopped.lock().unwrap_or_else(|p| p.into_inner());

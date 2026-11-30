@@ -6,8 +6,7 @@ publish = false
 description = "OpenCode 2 adapter for the harness module: host process lifecycle and the server's HTTP API"
 
 [features]
-# Test-only: lets a test pause the server a handle owns, so it stops answering.
-# Shipped builds never enable it.
+# Test-only HTTP request recording; shipped builds never enable it.
 test-support = []
 
 [dependencies]

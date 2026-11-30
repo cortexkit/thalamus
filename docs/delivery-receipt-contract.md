@@ -76,7 +76,7 @@ The rule is enforced twice: by the Rust check in `transition_in` and by the
 still refused (`harness_invalid_transition`). Proven by
 `ledger::tests::only_declared_forward_edges_are_allowed_in_api_and_sql`,
 `ledger::tests::outcome_unknown_moves_to_not_sent_only_when_the_host_exited_before_landing`
-and `ledger::tests::migrated_trigger_admits_only_the_host_exit_edge_out_of_outcome_unknown`.
+and `ledger::tests::trigger_admits_only_the_host_exit_edge_out_of_outcome_unknown`.
 
 Two sweeps move receipts without a host event:
 
@@ -121,9 +121,9 @@ wrote the message into the host's history itself) or `interrupt_restart`.
 A system notice may land natively; core must not assume notices are always
 emulated: `ledger::tests::system_notice_lands_natively_with_host_history_evidence`.
 
-An emulated steer's bytes and anchor are fixed when first recorded, and its
-hand-over into host history is recorded exactly once, after which it is no longer
-re-inserted: `ledger::tests::hand_over_is_recorded_exactly_once_and_stops_reinsertion`.
+The current hosts do not emulate steers by inserting messages directly into host
+history. The ledger still checks emulated landing evidence against a stored record,
+and those records can be read and restored with agent data.
 
 ## 6. Not-sent reasons
 
@@ -131,8 +131,8 @@ A closed set:
 
 | Reason | Meaning |
 |---|---|
-| `recheck_unavailable` | The currentness check before handoff could not answer, or the hold limit passed. |
-| `no_longer_current` | The currentness check said the delivery no longer applies. |
+| `recheck_unavailable` | The delivery was still pending before handoff when its hold limit passed or the host was found ended. Older builds also used this for an unavailable currentness check. |
+| `no_longer_current` | The delivery no longer applies, for example because its session was retired or the delivery was retracted. |
 | `adapter_refused` | The adapter refused it; carries the typed `refusal`. After handoff, a receipt may also carry `not_forwarded` proof that the prompt never went to the host, with a `cause` and, if blocked by an earlier delivery, its `blocked_by` id. |
 | `withdrawn_by_interrupt` | Handed to the host, then removed from the host's queue by an interrupt before reaching the model. |
 | `host_exited_before_landing` | The host is confirmed dead and its history after the recorded anchor lacks the delivery. The only reason that settles `outcome_unknown` as `not_sent`. |
@@ -179,13 +179,6 @@ Nothing receives those callbacks any more, so the ledger neither writes nor read
 them. The tables stay, so the schema is unchanged and a rollback build still opens
 the store; rows an older build wrote are left as they are:
 `ledger::tests::callback_rows_an_older_build_wrote_are_left_untouched`.
-
-The currentness check before each handoff is answered inside `ck-thalamus-harness`:
-the runner's own deliveries and tool providers' notices are current, and any other
-delivery is not (`unknown_effect`):
-`runner::tests::runner_deliveries_and_provider_notices_are_current_and_nothing_else_is`.
-A provider that wants to withdraw a notice needs a contract op that does not exist
-yet.
 
 ## 8. Schema and moves
 

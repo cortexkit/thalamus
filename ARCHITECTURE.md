@@ -81,15 +81,15 @@ Paths are under `crates/thalamus-harness-module/` unless they name another folde
 
 The module:
 
-- serve the `llm-runner/v1` ops on session-bound management routes. The ops and
+- serves the `llm-runner/v1` ops on session-bound management routes. The ops and
   capability groups differ by host; see [the llm-runner surface](docs/harness-llm-runner.md);
-- declare `compaction-runner/v1` and serve their sessions' compaction provider
+- declares `compaction-runner/v1` and serves each session's compaction provider
   `session.entries`, `session.apply_view` and `session.applied_view`;
-- publish session events and serve `events_get`; see
+- publishes session events and serves `events_get`; see
   [session events](docs/harness-session-events.md);
-- declare a `routing/v1` runner entry and relay each account choice to routing
+- declares a `routing/v1` runner entry and relays each account choice to routing
   (`route.account_for`);
-- call tool providers (`tool-provider/v1`) for the plan's catalogs and tool calls,
+- calls tool providers (`tool-provider/v1`) for the plan's catalogs and tool calls,
   step-transform providers for `pre_user` hooks, and Fusiform (`catalog.get`,
   `catalog.status`) for whether a model keeps its prompt cache across effort changes.
 
@@ -112,8 +112,8 @@ For a Pi head, it also asks Prefrontal core for the head's plan when the head at
    first. The server starts the first time a session needs it. OpenCode runs the model
    loop.
 3. **Model request.** When the plugin's `context` hook needs a fresh plan, it asks the
-   module via `POST /oc2/surface` on its loopback endpoint, with a token the module
-   passed on an inherited pipe. The module answers
+   module via `POST /oc2/surface` on the holder's loopback listener, with a token the
+   holder passed on an inherited pipe. The module answers
    from its in-memory copy of the session's window, which the driver keeps current from
    OpenCode's event stream, so a step makes no request to the server. It answers the
    session's system text and tools from the frozen plan and, when the plan names a
@@ -340,8 +340,9 @@ unreduced until the provider's first view applies.
 The module opens its main SQLite store at the path the daemon gives in `HELLO_ACK`,
 through `cortexkit-store` under the daemon's single-writer lease. The separate payer
 store records who paid for each model request.
-The main store has four migration chains; `--migration-chains` prints them, and a
-test requires a fresh start to record exactly those. In-place upgrades from the old
+The main store has four migration chains: three from the schema squash and a separate
+chain for open routing admissions. `--migration-chains` prints them, and a test
+requires a fresh store to record exactly those. In-place upgrades from the old
 chains require the complete squash-point versions. Migrations only go forward, and a
 migration that has shipped is never edited: a test starts a store from a committed
 schema baseline and requires the same schema a fresh store gets.
@@ -429,12 +430,13 @@ the [data model](docs/data-model.md) and [deploy and roll back](docs/deploy-and-
   a restart (`runner/daemon_upgrade.rs`).
 - **Stop.** Stop the agent streams producer before closing the store. The daemon's drain
   notice says why the module stops. On a `restart`, the user setting `carry_containment`
-  tells the module to keep its held hosts for the next instance. The daemon must also be
-  configured to keep the containment. Claude Code's
+  allows the module to keep its held hosts for the next instance. The daemon must also
+  be configured to keep the containment, and the next build must be able to adopt every
+  held host. When those conditions hold, Claude Code's
   active runs end `interrupted`/`runner_shutdown` and each `claude` is stopped; every other
-  session's runs stay open, and the OpenCode 2 server and the hosted Pi heads are let go
-  to their holders for the next instance to adopt with their turns in flight. Any other
-  reason, a reason this build doesn't know, or no notice ends the hosts: the Pi heads are closed
+  session's runs stay open, and the OpenCode 2 servers and the hosted Pi heads are let go
+  to their holders for the next instance to adopt with their turns in flight. A restart
+  that cannot keep its hosts, or any other stop, ends the hosts: the Pi heads are closed
   to new runs and dispatch, every active run ends `interrupted`/`runner_shutdown` (the
   seal takes at most 5 s), and only then is each host stopped, for a held host through
   a stop its holder accepts only from the newest module instance; a run the seal didn't reach ends `runner_shutdown` at the
@@ -453,8 +455,9 @@ the [data model](docs/data-model.md) and [deploy and roll back](docs/deploy-and-
 
 - **Never substituted.** When the module cannot plan a model request, the request is
   refused; the host's own system text, tools or history are never sent in its place.
-- **Named and side-effect free.** A role refusal carries a code and the field or
-  subject it concerns, and records nothing of the refused request.
+- **Named refusal.** A role refusal carries a code and can name the field or subject it
+  concerns. A refused session start does not admit a session or send, but can have
+  contacted the host or a plan provider before the refusal.
 - **Uncertainty is never resent.** A delivery whose landing can't be established is
   `outcome_unknown`. Host history can prove it landed; confirmed host exit and no
   matching history after the recorded anchor can prove it was not sent. Receipts only

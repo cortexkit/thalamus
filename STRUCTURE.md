@@ -25,7 +25,7 @@ A map of the repository, where new code belongs, and the checks a change must pa
 | `thalamus-harness-module` | The `ck-thalamus-harness` binary: the `thalamus-harness` module and its offline commands. |
 | `thalamus-harness` | Host-independent parts: shared harness types, the delivery ledger and the runner's base chain (`ledger.rs`, `schema.sql`), process identity, session-event v1 types and vectors, and the agent-data store. |
 | `thalamus-harness-opencode` | Launches private OpenCode 2 servers and checks their versions (`host`), and the client for the OpenCode 2 server's API (`v2`, over the loopback client in `http`). |
-| `thalamus-harness-pi` | Pi launch and stop ladder, the RPC client, and read-only readers of Pi's session journal (`content`, `history`). |
+| `thalamus-harness-pi` | Pi launch and stop ladder, the RPC client, and the read-only session journal reader (`content`). |
 | `thalamus-high-water` | `store.high-water`: detects an older store put back in place and keeps never-reused numbers unused; also the shared `restore-install` command. |
 | `thalamus-host-supervisor` | The supervisor the module re-executes itself as to launch and own a host process, and the executable pin that keeps host launches working after a deploy replaces the binary. |
 
@@ -38,10 +38,10 @@ Inside `crates/thalamus-harness-module/src/`:
 | `runner.rs`, `runner/` | The llm-runner role: admission, sends, runs, reads, subscriptions, plan changes, retention, forks (`runner/fork*`), session exports (`runner/export.rs`) and stop everything (`runner/stop_all.rs`); `runner/store/` holds its records and the message index. |
 | `neutral/`, `runner/compaction.rs`, `compaction/` | The compaction contract: per-host entry mapping, Setup, notices, rides, views, render plans. |
 | `opencode2.rs`, `opencode2/` | The OpenCode 2 host: the heads and optional workers servers, their message intake drivers, and the endpoints their plugins call. |
-| `holder.rs`, `holder/` | Holders: the process that keeps a host (the OpenCode 2 server, each hosted Pi head) across module restarts, its control protocol, its host-call listener and plugin listener, and the module's attachment to it (`holder/attached.rs`). |
+| `holder.rs`, `holder/` | Holders: one process per OpenCode 2 server and hosted Pi, with a control protocol, host-call and plugin listeners, and the module's attachment to it (`holder/attached.rs`). |
 | `pi_head.rs`, `pi_head/`, `pi_hosted.rs`, `pi_hosted/` | Pi's host and attach endpoint, journal intake (`pi_head/open/intake.rs`), and core's plan at listed-head attach. `pi_hosted/on_demand.rs` supervises Pi processes started by a send; `pi_hosted/sessions.rs` chooses their journal paths and prepares the shared agent folder; `pi_hosted/billing.rs` maintains their folder declarations. |
 | `head_tools.rs`, `native_tools.rs`, `native_tools/` | Plan tool catalogs and on-demand calls through tool providers, with the late-results feed and handed-back call notices. Tool-route pushes are drained and dropped. |
-| `routing.rs`, `routing/` | The routing relay for account choices. |
+| `routing.rs`, `routing/` | The routing relay for account choices, its observation outbox and its record of open admissions. |
 | `session_events.rs`, `session_events/` | Session-event publication and `events_get`. |
 | `agent_streams.rs`, `agent_streams/` | Per-agent chat history streams to Engram's session-door: the frame format, the OpenCode 2 record and Pi/Claude Code file producers, the durable cursor, pacing, and the `agent_streams.restore` operation. |
 | `high_water.rs`, `removals.rs`, `restore_install.rs`, `engram_catalog.rs` | Restore detection, the removals journal, `restore-install` and the backup catalog. |

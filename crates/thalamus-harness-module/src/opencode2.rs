@@ -3818,10 +3818,10 @@ impl Host for Opencode2Host {
         native_id: Option<&NativeSessionId>,
         open_id: &uuid::Uuid,
         server: Option<&str>,
-        stamp: Option<&subc_protocol::scope::ScopeStamp>,
+        stamp: &subc_protocol::scope::ScopeStamp,
     ) -> Option<ProjectRootCheck<'a>> {
         let missing = canonicalize_project_root(project_root).err()?;
-        let server = self.launch_server(server, native_id, stamp);
+        let server = self.launch_server(server, native_id, Some(stamp));
         let native = Self::launch_native_id(native_id, open_id);
         Some(Box::pin(async move {
             let server = server?;

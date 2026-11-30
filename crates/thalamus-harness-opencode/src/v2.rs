@@ -228,16 +228,6 @@ impl Client {
             .ok_or(ClientError::Gone)
     }
 
-    /// Whether the server answers its authenticated info route.
-    pub async fn healthy(&self) -> bool {
-        matches!(
-            self.http
-                .json("GET", "/api/info", None, Duration::from_secs(2))
-                .await,
-            Ok(Some(_))
-        )
-    }
-
     /// Remove the session and its history. `true` when it is gone.
     pub async fn remove(&self, session: &str) -> Result<(), ClientError> {
         self.http
