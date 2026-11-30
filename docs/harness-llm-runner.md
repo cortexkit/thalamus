@@ -485,7 +485,10 @@ there is one, and otherwise places the note according to the provider's message-
   `auth_required` with an HTTP 401 or 403, or OpenCode 2's `provider.auth` type) becomes
   `credential_refused` on that same admission, only when routing's `account_for` answer
   named the admitted credential's method as `apikey` (pooled keys included), so routing
-  stops handing that key out. A refused subscription sign-in (`oauth`, `chatgpt`,
+  stops handing that key out. Separately, the Claude Code gateway reports HTTP 401 or
+  403 on a matching `gateway` admission as `credential_refused` (see [gateway
+  upstreams](claude-code-gateway-upstreams.md#forwarding-errors-and-pricing)). A refused
+  subscription sign-in (`oauth`, `chatgpt`,
   `antigravity`) needs signing in again and sends nothing, and so does an admission whose
   answer named no method, since its kind can't be told. The run's end then releases each
   of its admissions with `run_finished`. A run routing admitted nothing for sends nothing.
@@ -516,16 +519,14 @@ there is one, and otherwise places the note according to the provider's message-
   time routing didn't name is absent, never zero. `status` is absent, except for the
   gateway's 429. The message is one fixed sentence per code. The error stays the host's
   when anything shows the run went on after the account event: a later account routing
-  chose, an auth plugin's `served` report for the session, or a finished answer of the
-  run stored. Only Claude Code's gateway sends nothing when routing gives it no account.
-  On OpenCode 2 the auth plugin, given no account, sends on one of its own choosing, so a
-  refusal there never explains how the run ends, and the run keeps the host's error. On
-  Pi nothing asks routing for an account, so a Pi auth plugin's `exhausted` report
-  belongs to no admission and is dropped: a Pi run that ends on the provider's account
-  limit reads as Pi's own provider error. What routing hears at the run's end is still
-  read from the host's error, so it doesn't change. On Claude Code the run also counts
-  one step whose usage nobody reported: Claude Code writes its own error row for the
-  request the gateway answered itself.
+  chose, an auth plugin's `served` report for the session, or a stored finished answer
+  of the run. Claude Code's gateway withholds a request on a routing refusal. OpenCode 2
+  and Pi auth plugins can opt into typed refusals with `refusals: true` and withhold the
+  request too. Without that opt-in, they receive a null choice, so a routing refusal
+  does not replace the host's own error. A Pi `exhausted` report can explain a run's
+  end when it matches an admission; without an admission it is dropped. On Claude Code
+  a request refused by the gateway also counts a step without usage: Claude Code
+  writes its own error row for the request the gateway answered itself.
 
 ## Structured results (`structured_output`)
 
@@ -599,10 +600,10 @@ the host process exited.
 ## Auth-plugin account questions
 
 OpenCode 2 and Pi auth plugins ask their session's routing accessor with
-`accountFor({provider, modelId, warm_credential?, candidates?, refusals?})`; OpenCode 2 also
-accepts `hold_wait_max_s`. The accessor relays these to the module's
+`accountFor({provider, modelId, warm_credential?, candidates?, refusals?, waits_for_capacity?})`;
+OpenCode 2 also accepts `hold_wait_max_s`. The accessor relays these to the module's
 `/oc2/routing` or `/pi/routing` endpoint as
-`{op: "account_for", provider, model, warm_credential?, hold_wait_max_s?, refusals?}`
+`{op: "account_for", provider, model, warm_credential?, candidates?, hold_wait_max_s?, refusals?, waits_for_capacity?}`
 (OpenCode 2 also includes `session_id`; Pi uses its attached session scope).
 A non-empty string `warm_credential` is relayed as it is; other values
 are silently omitted by the accessor. The module accepts only a non-empty string
