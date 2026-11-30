@@ -459,6 +459,9 @@ pub(super) fn start(
     let (tx, pushes) = mpsc::channel(64);
     let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let ended = closed.clone();
+    // Weak, so that a route dropped without `close` still drops its consumer, whose
+    // drop closes the connection.
+    let connection = Arc::downgrade(&consumer);
     tokio::spawn(async move {
         while let Some(event) = events.recv().await {
             if let Ok(body) = serde_json::from_slice(&event.body) {
@@ -468,6 +471,13 @@ pub(super) fn start(
             }
         }
         ended.store(true, Ordering::Release);
+        // The route has ended: the daemon closed it (its scope ended, say) or we did.
+        // Every route has a consumer connection of its own, and a lane may hold an
+        // ended route in its slot until the session's next call, which may never come.
+        // The daemon caps a module's open connections, so close this one now.
+        if let Some(consumer) = connection.upgrade() {
+            consumer.close().await;
+        }
     });
     Ok(OpenedRoute {
         route: Arc::new(Transport {

@@ -402,6 +402,40 @@ async fn daemon_route_close_settles_held_call_without_waiting_for_deadline() {
     .await;
 }
 
+/// A lane keeps a route in its slot until the session's next call, which may never come
+/// once the daemon has ended the route (its scope ended). The route's own consumer
+/// connection must close then: the daemon caps a module's open connections, and
+/// connections left open with no route had filled the cap, so every new route failed.
+#[tokio::test]
+async fn a_route_the_daemon_ends_closes_its_connection_while_still_held() {
+    io_watchdog(async {
+        let bind = test_bind();
+        let (opened, mut owner, _, _connection) =
+            sdk::opened("aft", Some(&bind.identity), &scope()).await;
+        let goodbye = Frame::build(
+            FrameType::Goodbye,
+            Flags::new(false, Priority::Interactive, false),
+            7,
+            1,
+            0,
+            vec![],
+        )
+        .unwrap();
+        write_frame(&mut owner, &goodbye).await.unwrap();
+        let closed = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Ok(Some(_)) = read_frame(&mut owner).await {}
+        })
+        .await;
+        assert!(
+            closed.is_ok(),
+            "the connection stayed open after its route ended"
+        );
+        assert!(opened.route.is_closed());
+        drop(opened);
+    })
+    .await;
+}
+
 pub(super) fn freeze_ledger() -> (tempfile::TempDir, SharedLedger) {
     let root = tempfile::tempdir().unwrap();
     let (_, ledger) = crate::tests::open(&root.path().join("ledger.db"));
