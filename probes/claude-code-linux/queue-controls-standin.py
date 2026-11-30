@@ -68,15 +68,20 @@ class Tool(BaseHTTPRequestHandler):
 
 
 class GatedWriter:
-    def __init__(self, writer, out):
+    def __init__(self, writer, out, *, hold_tool_stream=False):
         self.writer = writer
         self.out = out
         self.held = False
+        self.hold_tool_stream = hold_tool_stream
 
     def write(self, data):
+        if self.hold_tool_stream and data.startswith(b"event: message_delta\n"):
+            # Claude Code has the tool-use block but not the model reply's ending.
+            (self.out / "tool-stream-held").touch()
+            wait_for(self.out, "release-tool-stream")
         result = self.writer.write(data)
         self.writer.flush()
-        if not self.held and b"content_block_delta" in data:
+        if not self.hold_tool_stream and not self.held and b"content_block_delta" in data:
             self.held = True
             (self.out / "stream-started").touch()
             wait_for(self.out, "release-stream")
@@ -91,6 +96,10 @@ class Model(standin.Handler):
         writer = self.wfile
         if any(block.get("text") == "QUEUE_STREAM" for block in blocks):
             self.wfile = GatedWriter(writer, self.st.out)
+        elif (self.st.out / "hold-tool-stream").exists() and any(
+            block.get("text") == "QUEUE_TOOL" for block in blocks
+        ):
+            self.wfile = GatedWriter(writer, self.st.out, hold_tool_stream=True)
         try:
             super().stream(msg_id, model, blocks, stop, usage)
         finally:

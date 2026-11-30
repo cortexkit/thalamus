@@ -7,6 +7,7 @@ const FIRST: &str = "11111111-1111-4111-8111-111111111111";
 const WAITING: &str = "ABCDEFAB-2222-4222-8222-222222222222";
 const RESENT: &str = "33333333-3333-4333-8333-333333333333";
 const WORDS: &str = "QUEUE_WAITING_WORDS";
+const DEBUG_LOG: &str = "claude-debug.log";
 
 struct Probe {
     root: PathBuf,
@@ -21,6 +22,10 @@ struct Probe {
 
 impl Probe {
     async fn start(name: &str) -> Self {
+        Self::start_with_debug(name, false).await
+    }
+
+    async fn start_with_debug(name: &str, debug: bool) -> Self {
         use std::io::BufRead;
         let root = crate::tests::scratch::scratch(name);
         let out = root.join("standin");
@@ -39,8 +44,23 @@ impl Probe {
         let ports: Value = serde_json::from_str(&line).unwrap();
         let project = root.join("project");
         std::fs::create_dir_all(&project).unwrap();
+        let executable = PathBuf::from(std::env::var_os("THALAMUS_CLAUDE_CODE_BIN").unwrap());
+        #[cfg(unix)]
+        let executable = if debug {
+            let path = executable.canonicalize().unwrap();
+            let path = path.to_str().unwrap().replace('\'', "'\"'\"'");
+            crate::claude_code::process::tests::script(
+                &root,
+                "claude-with-debug",
+                &format!("exec '{path}' --debug-file ../{DEBUG_LOG} \"$@\""),
+            )
+        } else {
+            executable
+        };
+        #[cfg(not(unix))]
+        let _ = debug;
         let spec = crate::claude_code::process::Spec {
-            executable: std::env::var_os("THALAMUS_CLAUDE_CODE_BIN").unwrap().into(),
+            executable,
             folder: root.join("session"),
             project,
             session: uuid::Uuid::new_v4(),
@@ -148,6 +168,21 @@ impl Probe {
 
     fn release(&self, name: &str) {
         std::fs::write(self.out.join(name), "go").unwrap();
+    }
+
+    async fn tool_stream_settled(&self) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        let log = self.root.join(DEBUG_LOG);
+        while !std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .contains("hooks module thalamus@inline turn.step stream settled in")
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "Claude Code did not finish the tool-call reply's turn.step stream"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     fn requests(&self) -> Vec<Value> {
@@ -399,12 +434,18 @@ async fn real_claude_code_queue_cancel_pending_and_taken() {
 }
 
 async fn send_now(streaming: bool) {
-    let mut p = Probe::start(if streaming {
-        "cc-queue-now-stream"
-    } else {
-        "cc-queue-now-tool"
-    })
+    let mut p = Probe::start_with_debug(
+        if streaming {
+            "cc-queue-now-stream"
+        } else {
+            "cc-queue-now-tool"
+        },
+        !streaming,
+    )
     .await;
+    if !streaming {
+        p.release("hold-tool-stream");
+    }
     p.user(
         FIRST,
         if streaming {
@@ -422,19 +463,16 @@ async fn send_now(streaming: bool) {
     })
     .await;
     if !streaming {
-        // Claude Code 2.1.326 starts a tool while its reply may still be streaming, and an
-        // interrupt in that window ends the turn as `aborted_streaming`. This case is about
-        // a running tool, so it waits until the reply with the call is written.
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
-        while !p.journal().contains(r#""name":"mcp__queue-probe__wait""#) {
-            assert!(
-                std::time::Instant::now() < deadline,
-                "the reply with the tool call was never written"
-            );
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-        }
+        p.gate("tool-stream-held").await;
     }
     p.queued().await;
+    if !streaming {
+        // The MCP tool can start before the model reply ends. Even the raw message_stop
+        // event can arrive before Claude Code finishes forwarding the reply through the
+        // plugin's turn.step hook. Wait for the hook to settle with the MCP response held.
+        p.release("release-tool-stream");
+        p.tool_stream_settled().await;
+    }
     let response = p
         .control(
             "send-now",
@@ -448,7 +486,6 @@ async fn send_now(streaming: bool) {
         json!([WAITING])
     );
     p.release("release-stream");
-    p.release("release-tool");
     p.release("release-end");
     let first = p.result().await;
     assert_eq!(
@@ -460,6 +497,7 @@ async fn send_now(streaming: bool) {
         }
     );
     assert_eq!(first["subtype"], "error_during_execution");
+    p.release("release-tool");
     assert_eq!(p.result().await["is_error"], false);
     assert_eq!(p.requests().len(), 2);
     assert!(p.journal().contains(if streaming {
