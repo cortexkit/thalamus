@@ -1,9 +1,9 @@
-//! The harness adapter for OpenCode 2: it launches the private shared OpenCode 2 server,
-//! verifies its version, and drives its sessions over the server's HTTP API.
+//! The harness adapter for OpenCode 2: it prepares private OpenCode 2 servers and
+//! provides a client for their HTTP API.
 //!
-//! `host` owns the private `opencode serve` process (spawn, version check, credential,
-//! process inventory and identity-checked shutdown), `http` is the authenticated
-//! loopback client every call goes through, and `v2` drives sessions on the server.
+//! `host` checks the executable version and prepares launch settings and inventory.
+//! In production the harness module's holder launches and owns `opencode serve`.
+//! `v2` drives sessions through the authenticated loopback client in `http`.
 
 pub mod host;
 pub mod http;

@@ -202,17 +202,18 @@ A Pi head runs the same runner with a different host:
   and the held request can be joined, the hook renders locally and reports the step
   afterwards. If a fresh answer is needed and the module can't provide it, the request
   is refused.
-- **History.** Pi is the only writer of its session journal, and writes each entry
-  there as it appends it. The module reads the journal itself, read-only, as it follows
-  OpenCode's store: when a step asks for a fresh plan, when the extension says a turn ended
+- **History.** Pi writes its session journal. The module reads it without writing to
+  it: when a step asks for a fresh plan, when the extension says a turn ended
   (`POST /pi/wrote`, which names no entry), when Pi's run state changes, and at attach.
-  Each read takes the entries after the newest one taken before, in bounded store
-  writes, so its cost follows what is new. When the journal changes an entry the
-  module already holds (Pi's `context_edit`, written to hide a reply whose stream
-  failed, say) or its active path moves to another branch, the stored history is cut
-  back in place to the last entry both agree on and the journal's entries after it are
-  stored again. A journal that shares no entry with the stored history is refused,
-  never used to replace it. The extension sends no entry.
+  Ordinary catch-up takes new entries after the last cursor in bounded store writes.
+  The first read after attach rechecks the newest stored entries. When the journal
+  changes an entry the module already holds (Pi's `context_edit`, written to hide a
+  reply whose stream failed, say) or its active path moves to another branch, the stored history is cut
+  back in place to the last entry both agree on, which can require reading older
+  entries. The journal's entries after that point are stored again. A journal that shares
+  no entry with the stored history is refused,
+  never used to replace it. The extension sends live text deltas separately; journal
+  intake reads entries from the file rather than from the extension's turn-end notice.
 - **Tools and bodies.** Plan tools run in the module (`/pi/tools/execute`). The module
   keeps each entry's id, number and digest, and reads its body back from the journal.
 

@@ -14,8 +14,8 @@ fail-fast = true
 # it. The real-daemon tests build the sibling supervisor binary on first use, so on
 # a cold cache several of them genuinely exceed the reporting period while that
 # build happens, and they serialize on the shared build lock. A cap tuned to
-# observed durations would turn a slow machine into a failing gate; this one only
-# trips on something that has actually stopped making progress.
+# observed durations would turn a slow machine into a failing gate. The timeout
+# measures elapsed time, not progress; the longer budget leaves room for cold builds.
 slow-timeout = { period = "60s", terminate-after = 15 }
 
 [test-groups]

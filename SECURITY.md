@@ -28,9 +28,10 @@ compromised account.
 
 ### Provider credentials
 
-The module writes no provider credential to its stores or files. Credentials stay in
-the vault, Claustrum, which the module reads under its own principal,
-`reserved:thalamus-harness`.
+Thalamus reads provider credentials from the vault, Claustrum, under its own principal,
+`reserved:thalamus-harness`. The runner and payer stores do not hold those credentials.
+OpenCode's own sign-in methods can save login state in its private data folder; do not
+include that folder in a diagnostic bundle.
 
 - OpenCode 2 and Pi make their model requests themselves, through the auth plugins
   they load (for the OpenCode 2 server, those `opencode2.hosts.plugins` names). Those
@@ -155,8 +156,9 @@ and `real_opencode2_bridge_token_stays_out_of_tool_shell` in
 For hosted Pi it uses stdout for its control protocol and copies stderr into a separate log.
 The holder masks whichever launch secrets apply to these logs: the OpenCode password
 and its Basic authorization form, the plugin token, the Pi launch token and the vault relay
-token (`holder::host_log::tests::secrets_never_reach_the_log`). Other credentials and
-conversation content the host prints can remain in the log; review it before sharing it.
+token. The log copier's `secrets_never_reach_the_log` test checks the password and Basic
+authorization form. Other credentials and conversation content the host prints can
+remain in the log; review it before sharing it.
 
 Unattended OpenCode sign-ins discard both output streams. The module logs and reports
 fixed failure reasons, not command output that could include the vault relay bearer or

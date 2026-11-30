@@ -5,7 +5,7 @@
 //! it here ([`Endpoint::exchange`]). Only sessions the module hosts on that server are
 //! served; every other session is refused before any work.
 //!
-//! Routes, each a POST of JSON naming `session_id` (OpenCode's session id):
+//! Common routes, each a POST of JSON naming `session_id` (OpenCode's session id):
 //! - `/oc2/surface`: the system text and tools the session's next model request uses,
 //!   with `install: true` when a due plan change is offered (see `confirm`). A model
 //!   request's answer (`step: true`) also lists its turn notes, plan notes and the cache

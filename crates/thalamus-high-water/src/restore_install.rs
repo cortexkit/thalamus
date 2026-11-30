@@ -3,8 +3,8 @@
 //! Engram restores a module's store as a plain SQLite file (`store.db` with no `-wal`
 //! or `-shm`) into a directory the operator picks. Nothing places it automatically:
 //! the operator stops the module and runs `<binary> restore-install <restored-db>
-//! [--into <dir>]`. Both thalamus binaries call [`command_with_marker`] with a [`Module`] that
-//! describes their store, so the placement rules live in one place.
+//! [--into <dir>]`. The harness module calls [`command_with_marker`] with a [`Module`]
+//! that describes its store.
 //!
 //! The restore detection this crate does on open only works if placement leaves two
 //! things alone: the `store.high-water` sidecar must stay exactly as it is (it is the
@@ -30,14 +30,12 @@
 //!    the undo copy and placing journal support recovery, not power-loss durability
 //!    of directory entries.
 //!
-//! Every refusal leaves the live directory as it was, apart from what taking the lease
-//! itself does: it raises the epoch in the lease file, and creates the directory and
-//! the lease file when they do not exist yet. A failure after the live files moved
-//! puts them back; if that fails too, the refusal says so and the next run finishes
-//! it. A crash between the move and the rename leaves a `PLACING` file in the undo
-//! folder. The next run, once it has checked its restored file and taken the lease,
-//! puts those files back before it compares anything with the live store, and says
-//! so.
+//! Taking the lease raises its epoch and creates the directory and lease file if
+//! needed. The command can also repair an interrupted install before refusing the
+//! new copy. A failure after the live files move attempts to put them back and
+//! reports if that fails. An interrupted placement leaves a `PLACING` file in the
+//! undo folder. After checking the restored file and taking the lease, the next run
+//! uses that file to recover before comparing the new copy with the live store.
 //!
 //! The restore detection itself does not run here. It writes the sidecar, which this
 //! command must not touch, so it runs on the module's next start.

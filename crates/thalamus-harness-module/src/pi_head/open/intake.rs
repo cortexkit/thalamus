@@ -1,9 +1,9 @@
 //! Intake of a hosted Pi session's entries from Pi's own session file.
 //!
-//! Pi is the only writer of its session file (its journal) and writes each entry there as
-//! it appends it. The module reads the journal itself, as it follows OpenCode's store:
-//! each read takes the entries Pi appended after the newest one taken before, so its cost
-//! follows what is new, never the session's history. Nothing is sent by the extension.
+//! The module reads Pi's journal without writing to it. In ordinary append-only
+//! catch-up it reads after its last cursor. Without a cursor, such as on attach,
+//! it checks the newest stored entries again, and branch or edit reconciliation
+//! can look further back. The extension's live text deltas are not journal intake.
 //!
 //! The journal can also change what the runner's history line already holds:
 //! - a `context_edit` entry replaces or hides an earlier entry's content (Pi hides a

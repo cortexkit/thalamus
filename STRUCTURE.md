@@ -8,7 +8,7 @@ A map of the repository, where new code belongs, and the checks a change must pa
 | Path | What it holds |
 |---|---|
 | `crates/` | The Rust workspace (below). |
-| `opencode2-plugin/thalamus/` | The plugin the module loads into each OpenCode 2 server. TypeScript that OpenCode 2 runs as it is, with no build step; `npm run typecheck` checks it against the published plugin types (`@opencode/plugin`, pinned in its lockfile). `vendor/compaction-view/` is the compaction view library built to WebAssembly, which stays JavaScript. |
+| `opencode2-plugin/thalamus/` | The plugin the module loads into each OpenCode 2 server. TypeScript that OpenCode 2 runs as it is, with no build step; `npm run typecheck` checks it against the published plugin types (`@opencode/plugin`, pinned in its lockfile). `vendor/compaction-view/` contains the compaction view library built to WebAssembly and its JavaScript loader. |
 | `pi-extension/thalamus/` | The extension Pi heads load. TypeScript that Pi loads as it is, with no build step; `npm run typecheck` checks it against Pi 1.7.0's own declarations. `head/` is the head path: attach, step rendering, tools, markers, live events. `shim/` holds the live-event batcher and the deadline helper. The extension has a lockfile because its tests import Pi itself. |
 | `claude-code-plugin/thalamus/` | The plugin each Claude Code session loads: hooks that strip Claude Code's injected text, handle compaction markers, and apply the run's selected model and effort. |
 | `probes/` | Repository guards, operator checks and opt-in measurement rigs (below). |
@@ -22,7 +22,7 @@ A map of the repository, where new code belongs, and the checks a change must pa
 
 | Crate | What it holds |
 |---|---|
-| `thalamus-harness-module` | The `ck-thalamus-harness` binary: the `thalamus-harness` module and its offline commands. |
+| `thalamus-harness-module` | The `ck-thalamus-harness` binary: the `thalamus-harness` module and its [operator commands](docs/module-surface.md#1-command-line). |
 | `thalamus-harness` | Host-independent parts: shared harness types, the delivery ledger and the runner's base chain (`ledger.rs`, `schema.sql`), process identity, session-event v1 types and vectors, and compatibility with stored agent-data records. |
 | `thalamus-harness-opencode` | Prepares private OpenCode 2 servers for their holders and checks readiness (`host`); provides the OpenCode 2 API client (`v2`, over the loopback client in `http`). |
 | `thalamus-harness-pi` | Prepares Pi launches for holders and provides the read-only session journal reader (`content`). The module owns the hosted Pi RPC client. |
@@ -33,7 +33,7 @@ Inside `crates/thalamus-harness-module/src/`:
 
 | Path | What it holds |
 |---|---|
-| `main.rs`, `cli.rs`, `config.rs`, `settings.rs`, `settings/` | Command line, offline commands, deployment configuration, and the person's settings, which the daemon's config gate shows for approval before the module uses them. |
+| `main.rs`, `cli.rs`, `config.rs`, `settings.rs`, `settings/` | Command-line dispatch, deployment configuration, and the person's settings, which the daemon's config gate shows for approval before the module uses them. |
 | `wire.rs`, `wire/`, `health.rs`, `logging.rs` | Daemon handshake and manifest, the control connection's reconnect across an in-place daemon upgrade (`wire/upgrade.rs`), the config gate's settings operations, stream-service wiring, frame loop, health and logs. |
 | `runner.rs`, `runner/` | The llm-runner role: admission, sends, runs, reads, subscriptions, plan changes, retention, forks (`runner/fork*`), session exports (`runner/export.rs`) and stop everything (`runner/stop_all.rs`); `runner/store/` holds its records and the message index. |
 | `neutral/`, `runner/compaction.rs`, `compaction/` | The compaction contract: per-host entry mapping, Setup, notices, rides, views, render plans. |

@@ -1,7 +1,7 @@
 //! A store's never-reused numbers, kept unused across a restore of an older copy.
 //!
-//! Engram backs up a module's `store.db` and can later install an older copy over it.
-//! Every counter in the store then rewinds with its rows. That is harmless inside the
+//! Engram backs up a module's `store.db`. When an operator installs an older copy,
+//! every counter in the store rewinds with its rows. That is harmless inside the
 //! store, but some numbers have already been seen outside it: tag numbers the model
 //! read, notice sequence numbers the event bus deduplicates on. Handing those out again
 //! makes a drop hit the wrong part, or makes a consumer discard a new event as a

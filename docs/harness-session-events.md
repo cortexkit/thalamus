@@ -363,9 +363,10 @@ extra fields. The lifecycle notice headers are:
   reference and epoch, and authorize the Prefrontal owner. If it does not resolve an
   agent, the header is omitted and the event grants no same-agent visibility.
 
-Adapter observation maps the event and writes its exact body to SQLite before queueing
-its notice. It may wait for the SQLite writer, but it does not wait for a credential
-RPC, NATS or a publish acknowledgement. A separate worker publishes the notices.
+The runner builds turn notices from its run records. After the runner transaction
+commits, the publisher writes each notice's exact body to SQLite before queueing it.
+This may wait for the SQLite writer, but not for a credential RPC, NATS or a publish
+acknowledgement. A separate worker publishes the notices.
 The memory queue holds at most 256; stored notices beyond that limit wait in SQLite
 and are read back oldest first. After a restart the worker retries retained bodies
 without a recorded acknowledgement, using their original keys. If the body write

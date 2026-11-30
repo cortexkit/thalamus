@@ -1,7 +1,7 @@
-//! Harness session events, contract `v1`. The harness module publishes four kinds of event
-//! about each agent session it runs (a turn started, a turn ended, the session went idle,
-//! the host process went away), so other CortexKit modules and flows can follow sessions
-//! without watching harness hosts themselves. The public contract is
+//! Harness session events, contract `v1`. The schema defines four kinds of event:
+//! `turn_started`, `turn_ended`, `idle`, and `host_exited`. The harness module publishes
+//! only the two turn events, from the runner's recorded runs, so other CortexKit modules
+//! and flows can follow sessions without watching harness hosts themselves. The public contract is
 //! `docs/harness-session-events.md`; the test vectors are
 //! `crates/thalamus-harness/tests/vectors/session-events-v1.json`.
 //!
@@ -14,8 +14,9 @@
 //! - decoding refuses unknown fields and unknown enum values, so a consumer never acts on a
 //!   value this version does not define.
 //!
-//! The host's session id reaches the wire only inside the `session_ref` hash, and the
-//! host's turn id only inside the `turn_id` hash; the project root does not reach it at all.
+//! The bound session id is an input to `session_ref`. In the harness module's events the
+//! runner's run id is an input to `turn_id`. Neither id is a separate wire field, and
+//! the project root is not an input to either hash.
 pub use crate::contract::ExitReason;
 use crate::contract::{
     AdapterEvent, AdapterEventKind, FactSource, HarnessIdentity, Quality as AdapterQuality,
