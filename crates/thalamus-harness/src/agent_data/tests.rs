@@ -87,11 +87,11 @@ fn published_request_reply_and_checksum_vectors() {
     }
     for case in vectors("session-refs.json")["cases"].as_array().unwrap() {
         assert_eq!(
-            crate::frozen_ref::frozen_ref(
-                case["harness"].as_str().unwrap(),
-                case["project_root"].as_str().unwrap(),
-                case["session"].as_str().unwrap()
-            ),
+            cortexkit_role_llm_runner::session_ref(&cortexkit_role_llm_runner::SessionIdentity {
+                runner: case["runner"].as_str().unwrap(),
+                harness: case["harness"].as_str().unwrap(),
+                session: case["session"].as_str().unwrap(),
+            }),
             case["sessionRef"]
         );
     }
@@ -99,8 +99,23 @@ fn published_request_reply_and_checksum_vectors() {
 #[test]
 fn published_refusal_vectors() {
     let cases = vectors("op-refusals.json");
+    let additive = [
+        vectors("digest-mismatch.json"),
+        vectors("participant-failed.json"),
+    ];
+    let additions: Vec<_> = additive
+        .iter()
+        .flat_map(|file| file["op_additions"].as_array().unwrap())
+        .collect();
     for row in cases["ops"].as_array().unwrap() {
-        assert_eq!(json!(allowed_refusals(op(&row["op"]))), row["codes"]);
+        let mut codes = row["codes"].as_array().unwrap().clone();
+        codes.extend(
+            additions
+                .iter()
+                .filter(|extra| extra["op"] == row["op"])
+                .flat_map(|extra| extra["codes"].as_array().unwrap().iter().cloned()),
+        );
+        assert_eq!(json!(allowed_refusals(op(&row["op"]))), json!(codes));
     }
     for case in cases["cases"].as_array().unwrap() {
         assert_eq!(
@@ -109,6 +124,10 @@ fn published_refusal_vectors() {
                 &RefusalCode::from_code(case["code"].as_str().unwrap())
             ),
             case["allowed"].as_bool().unwrap()
+                || additions.iter().any(|extra| {
+                    extra["op"] == case["op"]
+                        && extra["codes"].as_array().unwrap().contains(&case["code"])
+                })
         );
     }
     let cases = vectors("refusals.json");

@@ -43,6 +43,7 @@ path = "tests/restart_survival_real.rs"
 required-features = ["restart-survival-real"]
 
 [dependencies]
+cortexkit-role-agent-data = { workspace = true }
 cortexkit-role-compaction = { workspace = true }
 cortexkit-tokens = { workspace = true }
 cortexkit-compaction-view = { workspace = true }
@@ -119,6 +120,7 @@ broca-owner-only = { git = "https://github.com/cortexkit/broca.git", rev = "7595
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation"] }
 
 [dev-dependencies]
+cortexkit-role-agent-data = { workspace = true, features = ["test-vectors"] }
 # The contract's published session_ref vectors, which head-backup stream names
 # are checked against.
 cortexkit-role-llm-runner = { workspace = true, features = ["test-vectors"] }
