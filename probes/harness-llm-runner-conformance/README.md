@@ -10,7 +10,7 @@ that the module and its private daemon start.
 
 This is a separate workspace with its own lockfile, so the kit and its fixtures never
 enter the production dependency graph. It pins the same runner contract as the
-production workspace (`cortexkit-role-llm-runner = 0.10.8`) and consumes
+production workspace (`cortexkit-role-llm-runner = 0.10.9`) and consumes
 `thalamus-harness-module` by path with its test-only `test-support` and
 `runner-crash-hooks` features. The `ck-thalamus-harness` it runs is built from the
 module's own `src/main.rs`, not a stand-in wire server.
@@ -377,7 +377,7 @@ OpenCode or daemon:
 
 ## Status
 
-This probe uses conformance kit 0.19.0, pinned in `Cargo.toml`. Run that kit against
+This probe uses conformance kit 0.19.2, pinned in `Cargo.toml`. Run that kit against
 the named host before quoting a result.
 
 The probe leaves `ZeroDrainStop` undeclared on all three hosts. A zero-budget
