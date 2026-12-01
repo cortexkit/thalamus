@@ -70,9 +70,10 @@ knows. `--migration-chains` prints the chains a build applies.
 
 The schema squash replaces the old 59 chains with `thalamus_ledger`,
 `thalamus_high_water`, and `thalamus`. The current build also applies the separate
-`thalamus_routing_admissions` and `thalamus_agent_data` chains. On an existing
-installation that has not crossed the squash point, first run build `fed625f31` and
-keep it as the rollback copy. That commit is the last release with all 59 old chains;
+`thalamus_routing_admissions`, `thalamus_agent_data`, and `thalamus_stream_discard`
+chains. On an existing installation that has not crossed the squash point, first run
+build `fed625f31` and keep it as the rollback copy. That commit is the last release with
+all 59 old chains;
 see the [migration chains](data-model.md#2-migration-chains). The squash build refuses to start or install a
 backup if any of those 59 chains is present but their set or versions don't match the
 squash point. The refusal

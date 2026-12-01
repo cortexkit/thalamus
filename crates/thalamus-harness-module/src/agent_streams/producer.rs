@@ -852,8 +852,9 @@ impl Task {
     }
 
     fn check_stream_handoff(&self, key: &str) -> Result<(), DoorError> {
-        if crate::agent_data::receive::stream_fenced(&self.export_journal.0, key)
-            .map_err(|error| DoorError::new("unavailable", error.to_string()))?
+        if (crate::agent_data::DECLARED || cfg!(test))
+            && crate::agent_data::receive::stream_fenced(&self.export_journal.0, key)
+                .map_err(|error| DoorError::new("unavailable", error.to_string()))?
         {
             return Err(DoorError::new(
                 "stream_handoff_pending",
@@ -872,12 +873,16 @@ impl Task {
                 return;
             }
         };
-        let moving = match crate::agent_data::receive::stream_fences(&self.export_journal.0) {
-            Ok(keys) => keys,
-            Err(error) => {
-                tracing::warn!(target: "agent_streams", %error, "couldn't read the moved-stream write fences");
-                return;
+        let moving = if crate::agent_data::DECLARED || cfg!(test) {
+            match crate::agent_data::receive::stream_fences(&self.export_journal.0) {
+                Ok(keys) => keys,
+                Err(error) => {
+                    tracing::warn!(target: "agent_streams", %error, "couldn't read the moved-stream write fences");
+                    return;
+                }
             }
+        } else {
+            BTreeSet::new()
         };
         for head in heads {
             if self.fenced.contains(&head.session_ref) || moving.contains(&head.session_ref) {

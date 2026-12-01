@@ -60,8 +60,8 @@ large backlog is deleted offline with `reclaim-lines`
 
 ## 2. Migration chains
 
-The main store has five migration chains. Each has a namespace and records its
-applied versions in `cortexkit_schema_version`. A start applies all five chains,
+The main store has six migration chains. Each has a namespace and records its
+applied versions in `cortexkit_schema_version`. A start applies all six chains,
 regardless of which features are configured. There are no down migrations. A build
 refuses a version ahead of a chain it knows and otherwise ignores unknown namespaces.
 `ck-thalamus-harness --migration-chains` prints the chains and their highest
@@ -73,7 +73,8 @@ versions as JSON, without opening a store.
 | `thalamus_high_water` | `thalamus-high-water` | [Restore marker, counters, floors and repair records](../crates/thalamus-high-water/src/schema.sql) |
 | `thalamus` | `thalamus-harness-module` | [Other runner, compaction, event and module state](../crates/thalamus-harness-module/src/store_schema.sql) |
 | `thalamus_routing_admissions` | `thalamus-harness-module` | [Open routing admissions](../crates/thalamus-harness-module/src/routing/admissions.sql) |
-| `thalamus_agent_data` | `thalamus-harness-module` | Agent moves: [cuts, freezes and first replies](../crates/thalamus-harness-module/src/agent_data/schema.sql), and a receiver's [staged import with its display facts and media](../crates/thalamus-harness-module/src/runner_snapshot/pending.sql) |
+| `thalamus_agent_data` | `thalamus-harness-module` | Agent moves: [cuts, freezes and first replies](../crates/thalamus-harness-module/src/agent_data/schema.sql), [receiver staging and import intent](../crates/thalamus-harness-module/src/agent_data/receive/schema.sql), [pending runner records with their display facts and media](../crates/thalamus-harness-module/src/runner_snapshot/pending.sql), and [session-ref stream cursors](../crates/thalamus-harness-module/src/agent_streams/session_ref.sql) |
+| `thalamus_stream_discard` | `thalamus-harness-module` | [Head stream discard state](../crates/thalamus-harness-module/src/agent_streams/discard.sql) |
 
 Version 1 of the first three chains reproduces the schema of the squash point: the 59 chains as builds `d298bf681`
 through `fed625f31` record them (`fed625f31` is the placed release of that chain set). An
@@ -81,7 +82,7 @@ existing store that records any of those 59 chains must record all of them at ex
 those versions. Otherwise, startup and `restore-install` refuse with
 `store_before_squash_point`: run the squash-point build first. The squash leaves
 those records and the existing schema intact. A fresh install records the three
-squashed chains and both separate chains; a start interrupted while
+squashed chains and the three separate chains; a start interrupted while
 applying them can finish on restart. The separate payer store (§6) is not part of
 the squash.
 
@@ -99,7 +100,7 @@ the squash.
 | Head stream discard | `harness_runner_stream_discard` records a released head's Entorhinal check, outstanding Engram containers, and retry state. After retirement is confirmed it also fences the producer across restart, so a discarded stream is never written again by that runner. It stays with the runner that owns the stream binding and is not copied by either move path. It stores no chat data and is in its own migration chain, `thalamus_stream_discard`, which older builds ignore. |
 | Routing relay | Account observations (`route.account_observe`) not yet sent to routing, keyed by event id and kept in the order they happened. A row is deleted once routing has it or routing itself refuses it, never on the daemon's refusal, and waits while routing is away, across a stop and across a crash. A row whose answer couldn't be read, that the daemon refuses for a reason no wait changes, or that can't be read back is kept, marked parked, and tried again at the next start. |
 | Open routing admissions | `harness_runner_routing_admissions` keeps the session, run, admission, routing module, provider, model and account, with the optional upstream origin, whether the session is a head, and whether the relay recorded an account limit. The row commits with its `admission_started` observation and is removed in the same write that queues its `run_finished`. On restart, the relay queues remaining finishes for runs already ended and restores admissions for runs that have not ended. Session retention erases any rows left for the session. `move-sessions` leaves the admissions with the source module's routing identity and outbox. |
-| Agent-data moves and runner imports | `runner_move_cut`, `runner_move_reply` and `runner_move_freeze` hold move state for the agent-data participant. `harness_runner_pending_import` holds a staged runner snapshot by session reference, separately from admitted session records. `harness_runner_imported_display` and `harness_runner_imported_media` hold imported display and media data. All six tables are in version 1 of `thalamus_agent_data`. |
+| Agent-data moves and runner imports | `runner_move_cut`, `runner_move_reply` and `runner_move_freeze` hold the runner's move state. `runner_move_receive` holds the receiver's staged cut metadata and native import intent and fences the moved stream until handoff. `harness_runner_pending_import` holds a staged runner snapshot by session reference, separately from admitted session records. `harness_runner_imported_display` and `harness_runner_imported_media` hold imported display and media data. These tables and the session-ref stream cursors are in version 1 of `thalamus_agent_data`. |
 | Restore detection | The store's restore marker (§4). |
 | Payer queue | OpenCode 2 and Pi `billing` reports waiting for the transcript row their reply became, Pi rows waiting for their report, and payer rows decided but not yet written to the payer store. |
 | Retired provider notices | `harness_runner_provider_notice_key`, keyed by `(session_ref, provider, notice_key)`. No current path reads or writes these receipts. Retention erases a session's rows with its runner content. |

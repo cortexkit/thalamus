@@ -29,7 +29,7 @@ fn old_rows(conn: &Connection) -> Vec<(String, u32, i64)> {
         "SELECT namespace, version, applied_at_unix FROM cortexkit_schema_version
          WHERE namespace NOT IN ('thalamus', 'thalamus_ledger', 'thalamus_high_water',
                                   'thalamus_routing_admissions', 'thalamus_agent_data',
-                                  'thalamus_stream_discard', 'thalamus_move_receive')
+                                  'thalamus_stream_discard')
          ORDER BY namespace, version",
     )
     .unwrap()
@@ -91,7 +91,6 @@ fn new_chains() -> BTreeMap<String, u32> {
         ("thalamus_high_water".into(), 1),
         ("thalamus_routing_admissions".into(), 1),
         ("thalamus_agent_data".into(), 1),
-        ("thalamus_move_receive".into(), 1),
         ("thalamus_stream_discard".into(), 1),
     ])
 }
