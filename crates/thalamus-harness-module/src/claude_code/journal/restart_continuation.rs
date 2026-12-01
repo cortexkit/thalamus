@@ -156,7 +156,7 @@ mod tests {
         };
         assert_eq!(
             run(true, true),
-            (original_id, vec![again.to_owned(), uuid.to_owned()])
+            (original_id.clone(), vec![again.to_owned(), uuid.to_owned()])
         );
         assert_eq!(run(false, true), (merged_id.clone(), vec![]));
         assert_eq!(run(true, false), (merged_id, vec![]));
