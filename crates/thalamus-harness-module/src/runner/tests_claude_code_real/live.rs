@@ -1012,7 +1012,10 @@ async fn resume_cut_step(name: &str, with_compaction: bool) {
     assert!(
         entries(&read)
             .iter()
-            .all(|e| e["mid"] != "msg_resume_partial"),
+            .all(|e| e["mid"] != "msg_resume_partial"
+                && !e["message"]
+                    .to_string()
+                    .contains("Continue from where you left off.")),
         "{read}"
     );
 }

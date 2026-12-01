@@ -35,6 +35,7 @@ pub mod held_continuation;
 pub mod host_parts;
 pub mod image_note;
 pub mod marker;
+mod restart_continuation;
 
 use crate::runner::DispatchMark;
 use serde_json::{json, Value};
@@ -441,6 +442,7 @@ pub struct Journal {
     /// Whether every message read has the continuations a run's output cap held taken out,
     /// on a session whose host-text rules say so ([`held_continuation`]).
     continuations_out: bool,
+    restart_continuations: Option<restart_continuation::Aliases>,
     /// The rule finding the session's image notes whether or not its reader takes them
     /// out, which [`Journal::host_blocks`] marks: `None` for a session file outside a
     /// private session folder, whose notes are never recognised.
@@ -830,6 +832,7 @@ impl Journal {
         Self {
             image_notes,
             continuations_out: held_continuation::applies(rules),
+            restart_continuations: None,
             note_marks,
             host_rows: HashMap::new(),
             user_stretch: Vec::new(),
@@ -1000,6 +1003,10 @@ impl Journal {
                     });
                     self.open_index.found(&hash);
                     if role == "user" {
+                        if let Some(resume) = &mut self.restart_continuations {
+                            let previous = self.latest.as_ref().ok().and_then(|path| path.last());
+                            resume.note_blob(hash, &entry["message"], previous.copied());
+                        }
                         if host_parts::is_wrapped_safety_note(&entry["message"]["content"]) {
                             self.wrapped_safety_blobs.insert(hash);
                         }
@@ -1064,6 +1071,12 @@ impl Journal {
                 }
             }
             Some(kind @ ("user" | "assistant")) => {
+                if let Some(resume) = &mut self.restart_continuations {
+                    if resume.note_row(&entry) {
+                        self.dequeues = 0;
+                        return;
+                    }
+                }
                 if kind == "user" {
                     let dequeues = std::mem::take(&mut self.dequeues);
                     if let Some(uuid) = entry["uuid"].as_str() {
@@ -1154,6 +1167,9 @@ impl Journal {
             }
         };
         self.index_no_visible_output();
+        if let Some(resume) = &mut self.restart_continuations {
+            resume.finish(self.latest.as_ref().ok().and_then(|path| path.last()));
+        }
         #[cfg(test)]
         if self.whole_path {
             let previous = std::mem::take(&mut self.latest_mids);
@@ -1177,12 +1193,15 @@ impl Journal {
         }
         let Ok(path) = &self.latest else { return };
         let first = path.first().map(|hash| self.shown_first(*hash));
+        let resume = &self.restart_continuations;
         let suffix = || {
             path[keep..].iter().enumerate().map(|(offset, hash)| {
                 if keep + offset == 0 {
                     first.unwrap()
                 } else {
-                    *hash
+                    resume
+                        .as_ref()
+                        .map_or(*hash, |aliases| aliases.original(*hash))
                 }
             })
         };
@@ -1705,6 +1724,11 @@ impl Journal {
         #[cfg(test)]
         self.work.copy_hashes(path.len());
         let mut shown = path.to_vec();
+        if let Some(resume) = &self.restart_continuations {
+            for hash in &mut shown {
+                *hash = resume.original(*hash);
+            }
+        }
         if segment > 0 {
             if let Some(first) = shown.first_mut() {
                 if let Some(unmerged) = self.unmerged.get(first) {
@@ -1716,6 +1740,10 @@ impl Journal {
     }
 
     fn shown_first(&self, hash: Hash) -> Hash {
+        let hash = self
+            .restart_continuations
+            .as_ref()
+            .map_or(hash, |aliases| aliases.original(hash));
         if self.boundaries.is_empty() {
             hash
         } else {

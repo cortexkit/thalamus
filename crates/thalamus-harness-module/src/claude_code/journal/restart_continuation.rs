@@ -1,0 +1,164 @@
+//! Claude Code writes an interrupted turn's resume prompt as a distinct meta row,
+//! but merges it with the original user message in the request journal. Keep the
+//! original transcript identity when reconciling that journal with the runner.
+
+use super::{message_hash, unhex, Hash, Journal};
+use serde_json::Value;
+use std::collections::{BTreeSet, HashMap};
+
+const CONTINUE: &str = "Continue from where you left off.";
+
+#[derive(Default)]
+pub(super) struct Aliases {
+    pending: Option<String>,
+    original_by_merge: HashMap<Hash, Hash>,
+    excluded: BTreeSet<String>,
+}
+
+impl Aliases {
+    pub(super) fn note_row(&mut self, entry: &Value) -> bool {
+        if entry["isSidechain"] == true {
+            return false;
+        }
+        self.pending = (entry["type"] == "user" && entry["isMeta"] == true)
+            .then(|| {
+                let [block] = entry["message"]["content"].as_array()?.as_slice() else {
+                    return None;
+                };
+                let uuid = entry["uuid"].as_str()?;
+                (continuation(block) && uuid::Uuid::parse_str(uuid).is_ok())
+                    .then(|| uuid.to_owned())
+            })
+            .flatten();
+        self.pending.is_some()
+    }
+
+    pub(super) fn note_blob(&mut self, merged: Hash, body: &Value, previous: Option<Hash>) {
+        let Some(previous) = previous.map(|hash| self.original(hash)) else {
+            return;
+        };
+        if self.pending.is_none() {
+            return;
+        }
+        let mut original = body.clone();
+        let Some(blocks) = original["content"].as_array_mut() else {
+            return;
+        };
+        if blocks.len() < 2 || !blocks.last().is_some_and(continuation) {
+            return;
+        }
+        blocks.pop();
+        // The start of this request must be the exact original from the request
+        // that was cut. A string match on the continuation alone is not enough.
+        if unhex(&message_hash(&original)) == Some(previous)
+            || without_merge_newline(&mut original, previous)
+        {
+            self.original_by_merge.insert(merged, previous);
+        }
+    }
+
+    pub(super) fn finish(&mut self, latest: Option<&Hash>) {
+        if let Some(uuid) = self.pending.take() {
+            if latest.is_some_and(|hash| self.original_by_merge.contains_key(hash)) {
+                self.excluded.insert(uuid);
+            }
+        }
+    }
+
+    pub(super) fn original(&self, hash: Hash) -> Hash {
+        self.original_by_merge.get(&hash).copied().unwrap_or(hash)
+    }
+}
+
+fn continuation(block: &Value) -> bool {
+    block["type"] == "text" && block["text"] == CONTINUE
+}
+
+fn without_merge_newline(original: &mut Value, previous: Hash) -> bool {
+    let Some(last) = original["content"]
+        .as_array_mut()
+        .and_then(|blocks| blocks.last_mut())
+        .filter(|last| last["type"] == "text")
+    else {
+        return false;
+    };
+    let Some(text) = last["text"]
+        .as_str()
+        .and_then(|text| text.strip_suffix('\n'))
+    else {
+        return false;
+    };
+    last["text"] = Value::String(text.to_owned());
+    unhex(&message_hash(original)) == Some(previous)
+}
+
+impl Journal {
+    pub(crate) fn recognizing_restart_continuations(mut self, enabled: bool) -> Self {
+        self.restart_continuations = enabled.then(Aliases::default);
+        self
+    }
+
+    pub(crate) fn restart_exclusions(&self) -> Vec<String> {
+        self.restart_continuations
+            .as_ref()
+            .map_or_else(Vec::new, |aliases| {
+                aliases.excluded.iter().cloned().collect()
+            })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn claude_restart_meta_rows_keep_the_original_user_id_and_text() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("session.jsonl");
+        let prompt = json!({"role":"user", "content":"original text\n"});
+        let merged = json!({"role":"user", "content":[
+            {"type":"text", "text":"original text\n\n"}, {"type":"text", "text": CONTINUE}
+        ]});
+        let original_id = message_hash(&prompt);
+        let merged_id = message_hash(&merged);
+        let uuid = "89742362-11ec-407c-9a29-b23e3009e662";
+        let again = "0174a1fd-9600-4eb1-b7b0-86752d3514b1";
+        let blob = |hash: &str, message: &Value| json!({"type":"api-request-blob", "hash":hash, "message":message});
+        let request = |id: &str, hash: &str| json!({"type":"api-request", "id":id, "tail":[hash]});
+        let continuation = |uuid: &str, meta: bool| {
+            json!({"type":"user", "uuid":uuid, "isMeta":meta,
+            "message":{"role":"user", "content":[{"type":"text", "text":CONTINUE}]}})
+        };
+        let run = |meta: bool, enabled: bool| {
+            let rows = [
+                blob(&original_id, &prompt),
+                request("req-first", &original_id),
+                continuation(uuid, meta),
+                blob(&merged_id, &merged),
+                request("req-resume", &merged_id),
+                continuation(again, meta),
+                request("req-resume-again", &merged_id),
+            ];
+            std::fs::write(
+                &file,
+                rows.iter()
+                    .map(|row| format!("{row}\n"))
+                    .collect::<String>(),
+            )
+            .unwrap();
+            let mut reader = Journal::new(&file).recognizing_restart_continuations(enabled);
+            reader.refresh().unwrap();
+            let history = reader.history(false).unwrap();
+            assert_eq!(history.len(), 1);
+            let mid = history.mid(0).to_owned();
+            (mid, reader.restart_exclusions())
+        };
+        assert_eq!(
+            run(true, true),
+            (original_id, vec![again.to_owned(), uuid.to_owned()])
+        );
+        assert_eq!(run(false, true), (merged_id.clone(), vec![]));
+        assert_eq!(run(true, false), (merged_id, vec![]));
+    }
+}

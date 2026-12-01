@@ -407,12 +407,26 @@ impl Runner {
         reference: &str,
         mid: &str,
     ) -> Result<(), Error> {
+        self.exclude_host_messages(reference, &[mid.to_owned()])
+            .await
+    }
+
+    pub(crate) async fn exclude_host_messages(
+        &self,
+        reference: &str,
+        mids: &[String],
+    ) -> Result<(), Error> {
+        if mids.is_empty() {
+            return Ok(());
+        }
         let _guard = self.lock(reference).await;
         self.store.write(reference, |tx| {
             let mut session = tx
                 .session::<SessionRecord>()?
                 .ok_or(rusqlite::Error::InvalidQuery)?;
-            if session.excluded_message_ids.insert(mid.to_owned()) {
+            let before = session.excluded_message_ids.len();
+            session.excluded_message_ids.extend(mids.iter().cloned());
+            if session.excluded_message_ids.len() != before {
                 tx.put_session(&session, self.now())?;
             }
             Ok(())

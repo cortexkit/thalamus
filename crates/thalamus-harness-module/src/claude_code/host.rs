@@ -2068,7 +2068,18 @@ impl ClaudeCodeHost {
             busy,
             taken: journal.latest_answered() == with_reply,
         };
+        let restart_exclusions = journal.restart_exclusions();
         drop(journal);
+        if let Err(error) = runner
+            .exclude_host_messages(&session.reference, &restart_exclusions)
+            .await
+        {
+            tracing::warn!(target: "claude_code", session = %session.reference, %error,
+                "the session's interrupted-turn continuation could not be recorded");
+            session.mark(|state| state.dirty = true);
+            session.retry_later();
+            return;
+        }
         if rewrite.is_some() {
             tracing::info!(target: "claude_code", session = %session.reference, kept = common, held = stored, "Claude Code rewrote the newest messages; keeping the ones before");
         }
@@ -4461,7 +4472,12 @@ impl Host for ClaudeCodeHost {
             // Every read of the file notes where the runner's hand-outs of plan tool calls
             // stood just before it, whichever reader makes it.
             journal: Arc::new(tokio::sync::Mutex::new(
-                Journal::for_session(&file, rules).noting_reads(self.read_marks()),
+                Journal::for_session(&file, rules)
+                    .recognizing_restart_continuations(
+                        self.runner()
+                            .is_some_and(|runner| runner.resume_after_restart()),
+                    )
+                    .noting_reads(self.read_marks()),
             )),
             handed: Mutex::new(None),
             syncing: tokio::sync::Mutex::new(()),
