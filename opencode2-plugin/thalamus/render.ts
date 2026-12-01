@@ -714,6 +714,27 @@ export function renderWithPlan(
   return out;
 }
 
+// `messages` without the stored messages `excluded` names, by id, and without the tool
+// results of a reply left out this way. OpenCode puts a reply's results in the tool
+// messages right after it, so those go with it. The module lists the messages a restart
+// left behind: the reply a stopped harness was writing, and the prompt the module stored
+// to start the run again (`Surface.excluded_message_ids`). The model never sees them, so
+// the request that resumes a run is the request the restart cut.
+export function withoutMessages(messages: readonly Message[], excluded: ReadonlySet<string> | undefined): readonly Message[] {
+  if (!excluded || excluded.size === 0 || !Array.isArray(messages)) return messages;
+  const out: Message[] = [];
+  let resultsLeftOut = false;
+  for (const message of messages) {
+    if (message.role === "tool") {
+      if (!resultsLeftOut) out.push(message);
+      continue;
+    }
+    resultsLeftOut = typeof message.id === "string" && excluded.has(message.id);
+    if (!resultsLeftOut) out.push(message);
+  }
+  return out.length === messages.length ? messages : out;
+}
+
 // `messages` without the parts `drop` names: by stored row id, the contract part ids that
 // row's messages leave out. Once the tools a session offers its model change, Anthropic
 // rejects the signed reasoning (thinking with a signature) written before the change, so

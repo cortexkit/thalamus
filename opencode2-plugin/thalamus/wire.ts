@@ -127,6 +127,9 @@ export type Surface = {
   // request it sends and names it back as `Held.tools`, so the module can tell when a
   // run's tools are no longer the kept request's.
   tools_digest?: string;
+  // The stored messages every request of the session leaves out, by id: the whole current
+  // list, or none when absent. A restart leaves them behind (`render.ts` `withoutMessages`).
+  excluded_message_ids?: string[];
   // A plan change offered for install on this request, which the plugin confirms.
   install?: boolean;
   plan?: HostPlan;

@@ -36,7 +36,7 @@ import type { Appended, Head, Held, Prepared, RenderedUnder } from "./stitch.ts"
 import type { Gathered, Recorder } from "./record.ts";
 import { compareWithPlan } from "./number.ts";
 import type { NumbersCompared } from "./number.ts";
-import { carriesRides, placePlanNotes, renderWithPlan, trace, UNRECORDED_RENDER_EPOCH, withoutParts, withoutUnsignedReasoning, withRides, withRidesByCall } from "./render.ts";
+import { carriesRides, placePlanNotes, renderWithPlan, trace, UNRECORDED_RENDER_EPOCH, withoutMessages, withoutParts, withoutUnsignedReasoning, withRides, withRidesByCall } from "./render.ts";
 import type { FailedEdit, Message } from "./render.ts";
 import { conversionFor, restoreRow } from "./restore.ts";
 import type { Conversion } from "./restore.ts";
@@ -761,6 +761,11 @@ export function createThalamus({
     const facts = lastAsked.get(session);
     if (facts) facts.cache = cache;
   };
+  // Per session, the stored messages its requests leave out, from the module's latest
+  // answer (`Surface.excluded_message_ids`). Only sessions a restart cut have any, so
+  // nothing is evicted: a request that goes out without asking must still leave them out.
+  // A plugin started anew asks at the session's first request and learns the list again.
+  const excluded = new Map<string, Set<string>>();
   // Per session, what the module said about which requests must ask it (asks.ts).
   const asks = createAsks();
   // Per session, the sends the module delivered with the results of the tool calls
@@ -1031,6 +1036,9 @@ export function createThalamus({
     const surface = answer as Surface | NotHosted | undefined;
     if (surface?.managed !== true) throw failure("thalamus_session_not_hosted");
     if (typeof surface.refused === "string") throw failure(surface.refused);
+    const leftOut = Array.isArray(surface.excluded_message_ids) ? surface.excluded_message_ids.filter((id) => typeof id === "string") : [];
+    if (leftOut.length > 0) excluded.set(sessionID, new Set(leftOut));
+    else excluded.delete(sessionID);
     const tools = Array.isArray(surface.tools) ? surface.tools.filter((tool) => typeof tool?.name === "string") : [];
     return { ...surface, tools };
   }
@@ -1149,8 +1157,13 @@ export function createThalamus({
   }
 
   async function render(ctx: HostContext, event: SessionContext, timing: Timing) {
-    // The request as OpenCode handed it over, before anything below replaces its messages.
-    const handed: readonly Message[] = event.messages;
+    // The request as OpenCode handed it over, without the messages a restart left behind
+    // (`withoutMessages`), so nothing below (stitching, counting numbers, the kept
+    // request) sees them. The list is the one the module last answered; an answer below
+    // can change it.
+    const given: readonly Message[] = event.messages;
+    let handed: readonly Message[] = withoutMessages(given, excluded.get(event.sessionID));
+    event.messages = asRequestMessages(handed);
     const forkRun = forkRuns.get(event.sessionID);
     if (forkRun) {
       timing.fork = true;
@@ -1197,6 +1210,17 @@ export function createThalamus({
     const surface = await surfaceOf(event.sessionID, true, event.model, newest, timing, recorded || "not" in prepared ? undefined : prepared.held,
       followsToolResult(appended), joinable ? appended.some((message) => message.role === "tool") : undefined);
     timing.wait_ms = now() - asked;
+    // An answer can change the list of messages a restart left behind: the first answer a
+    // plugin started anew gets lists them all. The request is then built without the
+    // messages the answer lists, before anything is rendered or kept. The module never
+    // answers short over a tail that holds a listed message, since the joined request
+    // would carry it.
+    const leftOut = withoutMessages(given, excluded.get(event.sessionID));
+    if (leftOut !== handed && (leftOut.length !== handed.length || leftOut.some((message, index) => message !== handed[index]))) {
+      if (!("not" in prepared) && surface.held?.same === true && surface.plan === undefined) throw failure("thalamus_short_answer_over_excluded");
+      handed = leftOut;
+      event.messages = asRequestMessages(leftOut);
+    }
     // A fork's request is rebuilt from its head's and never joined: it keeps nothing.
     asks.sent(event.sessionID, decided, surface.fork ? undefined : surface.asks, route);
     if (surface.fork) lastAsked.delete(event.sessionID);

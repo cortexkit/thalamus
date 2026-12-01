@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import type { StoredRow } from "../host.ts";
-import { RENDER_EPOCH_EFFORT_MARKERS, RENDER_EPOCH_ERROR_RESULTS, renderWithPlan, trace, UNRECORDED_RENDER_EPOCH, withoutParts, withoutUnsignedReasoning, withRides } from "../render.ts";
+import { RENDER_EPOCH_EFFORT_MARKERS, RENDER_EPOCH_ERROR_RESULTS, renderWithPlan, trace, UNRECORDED_RENDER_EPOCH, withoutMessages, withoutParts, withoutUnsignedReasoning, withRides } from "../render.ts";
 import type { Message, Part, ResultValue } from "../render.ts";
 import { load } from "../vendor/compaction-view/index.mjs";
 import type { HostPlan, PlanItem, PlanPart, Ride } from "../wire.ts";
@@ -54,6 +54,25 @@ test("each request message is traced to its row and parts", () => {
     ["a1", ["3"]],
     ["u2", ["text"]],
   ]);
+});
+
+test("messages a restart left behind are left out, with the cut reply's tool results", () => {
+  // a1 is the reply a stopped harness was writing, u2 the prompt the module stored to
+  // resume: the request goes out as u1 alone, OpenCode's own object.
+  const out = withoutMessages(messages, new Set(["a1", "u2"]));
+  assert.equal(out.length, 1);
+  assert.equal(out[0], messages[0]);
+  // Only the named reply's results go with it: a later reply's stay.
+  const later = fake<Message[]>([
+    ...messages,
+    { id: "a2", role: "assistant", content: [{ type: "tool-call", id: "call_2", name: "read", input: { path: "b" } }] },
+    { role: "tool", content: [{ type: "tool-result", id: "call_2", name: "read", result: { type: "text", value: "file b" } }] },
+  ]);
+  assert.deepEqual(withoutMessages(later, new Set(["a1"])), [later[0], later[3], later[4], later[5]]);
+  // Nothing listed: the messages as handed.
+  assert.equal(withoutMessages(messages, undefined), messages);
+  assert.equal(withoutMessages(messages, new Set()), messages);
+  assert.deepEqual(withoutMessages(messages, new Set(["gone"])), messages);
 });
 
 test("a signed floor's drop takes only the named parts out of OpenCode's own messages", () => {

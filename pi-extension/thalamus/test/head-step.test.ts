@@ -332,6 +332,39 @@ test("a session without a plan leaves out the signed reasoning its signed floor'
   assert.deepEqual(await step.render({ messages: pi }, manager(entries)), messages);
 });
 
+// A restart left behind the reply a stopped Pi was writing (`a`, with its call's result)
+// and the trigger that started the run again (`t`): no request carries either, so the
+// request that resumes the run is the one the restart cut.
+test("what a restart left behind reaches no request, planned or Pi's own", async () => {
+  const entries: TestEntry[] = [
+    message("u", null, "user", "go"),
+    { type: "message", id: "a", parentId: "u", message: { role: "assistant", timestamp: 100,
+      content: [{ type: "text", text: "half" }, { type: "toolCall", id: "toolu_1", name: "read", arguments: {} }] } },
+    result("r", "a", "toolu_1", "aborted"),
+    fake<TestEntry>({ type: "custom_message", id: "t", parentId: "r", customType: "thalamus_resume", content: "", display: false }),
+  ];
+  const pi = [
+    { role: "user", content: [{ type: "text", text: "go" }] },
+    structuredClone((entries[1] as Observed).message),
+    structuredClone((entries[2] as Observed).message),
+    { role: "custom", customType: "thalamus_resume", content: "", display: false, timestamp: 101 },
+  ];
+  let answer: object = { per_request: true, excluded_message_ids: ["a"] };
+  const module = connection({ answer: () => answer });
+  const step = makeStep({ connection: module, helpers: { toMessages }, clean });
+  assert.deepEqual(await step.render({ messages: pi }, manager(entries)), [pi[0]]);
+  // A trigger is left out by its type, before the module lists anything.
+  answer = { per_request: true };
+  assert.deepEqual(await step.render({ messages: pi }, manager(entries)), pi.slice(0, 3));
+  // Nothing left behind: the request goes out as Pi built it.
+  assert.equal(await step.render({ messages: pi.slice(0, 1) }, manager(entries.slice(0, 1))), undefined);
+  // A planned request renders from the entries without them.
+  answer = { per_request: true, excluded_message_ids: ["a"], view_version: 1,
+    plan: { items: [{ item: "keep", mid: "u", parts: [] }], drop: {}, through: "u", last_tag: 0 } };
+  const planned = await step.render({ messages: pi }, manager(entries));
+  assert.deepEqual(planned.map((m: Observed) => m.role), ["user"]);
+});
+
 test("a planned request carries exactly the rides its plan lists", async () => {
   const entries = [
     message("u", null, "user", "go"),

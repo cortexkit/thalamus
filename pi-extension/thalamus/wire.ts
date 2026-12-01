@@ -163,6 +163,9 @@ export type StepBody = { at_ms: number; model?: string; held?: StepHeld };
 // sent the provider a Setup (`set_up`).
 export type StepAsks = { every_step?: boolean; room_bytes?: number; rode?: string[]; set_up?: boolean; act?: boolean };
 export type StepAnswer = {
+  // The entries every request of the session leaves out, by id: the whole current list,
+  // or none when absent. A restart leaves them behind (head/step.ts `withoutLeftBehind`).
+  excluded_message_ids?: string[];
   // The host lowering rules recorded when this view first applied; absent means 1.
   render_epoch?: number;
   // The step's refusal code, such as `compaction_unavailable`.

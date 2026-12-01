@@ -225,6 +225,58 @@ function oldestOf(manager: EntryReader, ids: Iterable<string>): string | null | 
 // without meeting that entry names nothing, and the request asks in full.
 const WALK_AFTER_KEPT = 2_000;
 
+// The custom message the extension sends to start a run again after a restart cut it
+// (compose.ts `thalamus-resume`). Its only job is to start Pi's turn: no request carries
+// it.
+export const RESUME_TYPE = "thalamus_resume";
+
+// `rows` without what a restart left behind: every resume trigger, and the entries
+// `excluded` names (the module's list: the reply a stopped Pi was writing), each with the
+// tool results Pi stored right after it. So the request that resumes a run is the request
+// the restart cut. Answers `rows` itself when nothing is left out.
+export function withoutLeftBehind(rows: Row[], excluded: ReadonlySet<string>): Row[] {
+  const out: Row[] = [];
+  let resultsLeftOut = false;
+  for (const row of rows) {
+    const message = row.entry.type === "message" ? row.entry.message : undefined;
+    if (message?.role === "toolResult") {
+      if (!resultsLeftOut) out.push(row);
+      continue;
+    }
+    resultsLeftOut = excluded.has(row.id) || (row.entry.type === "custom_message" && row.entry.customType === RESUME_TYPE);
+    if (!resultsLeftOut) out.push(row);
+  }
+  return out.length === rows.length ? rows : out;
+}
+
+// The same for Pi's own messages, which a context handler gets as copies with no entry
+// id: a resume trigger by its type, and a listed reply by its role and the time Pi
+// stamped it with, read off its entry (one map lookup each). Answers undefined when
+// nothing is left out.
+export function withoutLeftBehindMessages(messages: readonly AgentMessage[], excluded: ReadonlySet<string>,
+  manager: EntryReader): AgentMessage[] | undefined {
+  const stamps = new Set<number>();
+  for (const id of excluded) {
+    const entry = manager.getEntry(id);
+    if (entry?.type === "message" && entry.message?.role === "assistant" && typeof entry.message.timestamp === "number") {
+      stamps.add(entry.message.timestamp);
+    }
+  }
+  const out: AgentMessage[] = [];
+  let resultsLeftOut = false;
+  for (const message of messages) {
+    if (message?.role === "toolResult") {
+      if (!resultsLeftOut) out.push(message);
+      continue;
+    }
+    const custom = message as { role?: unknown; customType?: unknown; timestamp?: unknown };
+    resultsLeftOut = (custom.role === "custom" && custom.customType === RESUME_TYPE)
+      || (custom.role === "assistant" && typeof custom.timestamp === "number" && stamps.has(custom.timestamp));
+    if (!resultsLeftOut) out.push(message);
+  }
+  return out.length === messages.length ? undefined : out;
+}
+
 // The entries after `at` on Pi's path, in path order, as the renderer reads them, for a
 // request joined from the one before it (head/stitch.ts), and the leaf the walk started
 // from. The walk from the leaf stops at `at`, so it follows only what Pi appended since.
@@ -497,6 +549,10 @@ export function createStep({ connection, helpers, clean = libraryClean, now = Da
   // session's requests come one at a time, so one of each is enough.
   const joiner = createJoiner(helpers.toMessages, withRides);
   let joinedReport: Joined | undefined;
+  // The entries a restart left behind, as the module's latest answer listed them
+  // (`StepAnswer.excluded_message_ids`). Requests that go out without asking leave them
+  // out too; an extension started anew learns them again from its first answer.
+  let excluded: ReadonlySet<string> = new Set();
   // Each ended outage restarts the module's answer window, while an ongoing outage keeps
   // its own deadline. The total wait is capped at one outage budget plus one answer window
   // so answers to other requests cannot keep a stuck step waiting indefinitely.
@@ -533,7 +589,10 @@ export function createStep({ connection, helpers, clean = libraryClean, now = Da
         prepared = { not: "recorded" };
       } else {
         try {
-          prepared = joiner.prepare((at) => rowsAfter(manager, at));
+          prepared = joiner.prepare((at) => {
+            const after = rowsAfter(manager, at);
+            return "not" in after ? after : { ...after, rows: withoutLeftBehind(after.rows, excluded) };
+          });
         } catch {
           prepared = { not: "not_held" };
         }
@@ -587,6 +646,9 @@ export function createStep({ connection, helpers, clean = libraryClean, now = Da
         throw Object.assign(failure(answer.refused), { fromModule: true });
       }
       if (decided && asks && session !== undefined) asks.sent(session, decided, answer?.asks, route);
+      const listed = Array.isArray(answer?.excluded_message_ids) ? answer.excluded_message_ids.filter((id) => typeof id === "string") : [];
+      const before = excluded;
+      excluded = new Set(listed);
       joinedReport = undefined;
       const epoch = Number.isSafeInteger(answer?.render_epoch) ? answer!.render_epoch! : UNRECORDED_RENDER_EPOCH;
       // The module has already taken the notes out of the plan's rides, so none is
@@ -598,6 +660,9 @@ export function createStep({ connection, helpers, clean = libraryClean, now = Da
       if (unmapped.length > 0) timing.plan_notes_missing = unmapped;
       const generation = Number.isSafeInteger(answer?.generation) ? answer!.generation! : null;
       if (!answer?.plan && answer?.held?.same === true && !("not" in prepared)) {
+        // The module never answers short over appended entries it lists, since the joined
+        // request would carry them; the extension left out only the ones listed before.
+        if (prepared.fresh.some((row) => excluded.has(row.id) && !before.has(row.id))) throw failure("thalamus_short_answer_over_excluded");
         // The request the session holds still stands, and the answer leaves out the plan:
         // what goes out is the kept messages, then the new entries rendered from the
         // module's items for them.
@@ -615,14 +680,17 @@ export function createStep({ connection, helpers, clean = libraryClean, now = Da
         // would now reject, leaves Pi's messages first, on this request and every later one.
         const drop = answer?.ride_plan?.drop;
         const strips = drop !== undefined && Object.keys(drop).length > 0;
-        if (!carriesRides(items) && !strips) return undefined;
-        const messages = strips ? withoutParts(event?.messages ?? [], drop, manager) : event?.messages ?? [];
+        // Pi's own messages lose what a restart left behind before anything else.
+        const left = withoutLeftBehindMessages(event?.messages ?? [], excluded, manager);
+        if (!carriesRides(items) && !strips && left === undefined) return undefined;
+        const own = left ?? event?.messages ?? [];
+        const messages = strips ? withoutParts(own, drop, manager) : own;
         return withRides(messages, items, contextOwners(messages, items, manager));
       }
       const cleaner = await clean();
       // The parts timed below start here, after the answer's notes were taken.
       mark = performance.now();
-      const rows = activeRows(manager, answer.plan);
+      const rows = withoutLeftBehind(activeRows(manager, answer.plan), excluded);
       part("rows");
       const rendered = renderWithPlan(rows, answer.plan, { clean: cleaner, toMessages: helpers.toMessages, epoch });
       part("plan");

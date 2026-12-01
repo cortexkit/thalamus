@@ -504,6 +504,37 @@ test("an Anthropic request leaves out reasoning Anthropic didn't sign", async ()
   assert.deepEqual(other.messages[1]!.content, [{ type: "reasoning", text: "thought" }, { type: "text", text: "done" }]);
 });
 
+test("a request leaves out the messages a restart left behind, while the module lists them", async () => {
+  // msg_a is the reply a stopped harness was writing, with a tool call, and msg_r the
+  // prompt the module stored to resume the run.
+  const ctx = context();
+  ctx.rows = [
+    { id: "msg_u", type: "user", text: "go" },
+    { id: "msg_a", type: "assistant", content: [{ type: "text", text: "half" }, { type: "tool", id: "call_1", name: "board", state: { status: "error", input: {}, content: [] } }] },
+    { id: "msg_r", type: "user", text: "resume" },
+  ];
+  let listed = ["msg_a", "msg_r"];
+  const thalamus = createThalamus({ call: module({ "/oc2/surface": () => ({ ...plan, excluded_message_ids: listed }) }).call });
+  const messages = () => [
+    { id: "msg_u", role: "user", content: [{ type: "text", text: "go" }] },
+    { id: "msg_a", role: "assistant", content: [{ type: "text", text: "half" }, { type: "tool-call", id: "call_1", name: "board", input: {} }] },
+    { role: "tool", content: [{ type: "tool-result", id: "call_1", name: "board", result: { type: "text", value: "cut" } }] },
+    { id: "msg_r", role: "user", content: [{ type: "text", text: "resume" }] },
+  ];
+  const resumed = request({ sessionID: "ses_1", tools: { board: {} }, messages: messages() });
+  await thalamus.context(ctx, resumed);
+  assert.deepEqual(resumed.messages.map((message) => message.id ?? message.role), ["msg_u"]);
+  // Known before the next request asks, the list is applied before anything else.
+  const next = request({ sessionID: "ses_1", tools: { board: {} }, messages: messages() });
+  await thalamus.context(ctx, next);
+  assert.deepEqual(next.messages.map((message) => message.id ?? message.role), ["msg_u"]);
+  // Once the module lists none, the session's requests carry every message again.
+  listed = [];
+  const later = request({ sessionID: "ses_1", tools: { board: {} }, messages: messages() });
+  await thalamus.context(ctx, later);
+  assert.deepEqual(later.messages.map((message) => message.id ?? message.role), ["msg_u", "msg_a", "tool", "msg_r"]);
+});
+
 test("a request leaves out the signed reasoning its signed floor's drop names", async () => {
   const ctx = context();
   ctx.rows = [
