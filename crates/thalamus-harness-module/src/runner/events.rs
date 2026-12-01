@@ -1454,16 +1454,15 @@ impl Runner {
         let mut sends: Vec<SendRecord> = self
             .store
             .read(session_ref, |tx| tx.live_sends_on(&session.lineage))?;
-        // A recovered interrupt must settle its native stop before any hand-over. An
-        // idle send with a required tool change also starts under the send gate so no
-        // other send can reach the old process. Neither path waits for the gate here.
-        let required_boundary = self.required_tools_at_run_start(&session)
+        // A recovered interrupt must finish stopping the previous turn before its prompt
+        // is delivered. A send with tools to install at run start also holds the send
+        // gate so no other prompt reaches the old process. Neither path waits for the gate.
+        let tool_boundary = self.tool_change_at_run_start(&session).is_some()
             && sends
                 .iter()
                 .any(|send| send.state == SendState::Accepted && send.delivered.is_none());
-        let needs_gate =
-            sends.iter().any(|send| send.interrupt_target.is_some()) || required_boundary;
-        let _send_gate = if needs_gate && !(holds_send_gate && required_boundary) {
+        let needs_gate = sends.iter().any(|send| send.interrupt_target.is_some()) || tool_boundary;
+        let _send_gate = if needs_gate && !(holds_send_gate && tool_boundary) {
             match self.send_mutex(session_ref).try_lock_owned() {
                 Ok(gate) => Some(gate),
                 Err(_) => return Ok(state),

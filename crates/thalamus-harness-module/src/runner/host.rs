@@ -537,9 +537,9 @@ pub trait Host: Send + Sync {
     fn applies_between_runs(&self) -> bool {
         false
     }
-    /// Defer installing a due required tool change until a delivery is about to start
-    /// the next run, rather than installing it as soon as the session is idle.
-    fn required_tools_at_run_start(&self) -> bool {
+    /// Whether a tool change must be installed at the delivery that starts the next
+    /// run, rather than depending on a visit while the session is quiescent.
+    fn tools_at_run_start(&self, _required: bool, _tools: &Value, _previous: &Value) -> bool {
         false
     }
     /// Put a due plan change's tools on the session's running process, between runs, for

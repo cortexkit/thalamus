@@ -473,6 +473,83 @@ async fn real_claude_code_takes_an_added_tool_without_a_relaunch() {
     assert!(baseline["baseline"].get("pending").is_none(), "{baseline}");
 }
 
+#[cfg(unix)]
+async fn queued_addition(stop_process: bool) {
+    let label = if stop_process {
+        "cc-queued-addition-after-exit"
+    } else {
+        "cc-queued-addition-while-running"
+    };
+    let rig = rig(label, None).await;
+    let _gateway = rig.through_gateway().await;
+    let binding = rig.binding(label);
+    let first = rig
+        .start_run(
+            &binding,
+            json!({"prompt": "[[script:cc-hold]] hold the first request", "send_id": "first",
+                "model": model(), "plan": plan()}),
+        )
+        .await;
+    rig.wait_for_request("hold the first request").await;
+    rig.wait_started(&binding, "first").await;
+    let reference = binding.session_ref().unwrap();
+    let starts = rig.host.process_starts(&reference);
+    rig.refresh(&binding, &["echo", "shout"], "immediately", false)
+        .await;
+    let second_prompt = "[[script:plain]] next run needs the added tool";
+    let queued = rig
+        .call(
+            &binding,
+            "session.send",
+            json!({"prompt": second_prompt, "send_id": "second", "delivery": "queue"}),
+        )
+        .await;
+    assert!(queued["delivered"].is_null(), "{queued}");
+    assert!(carrying(&rig, "next run needs the added tool").is_empty());
+
+    if stop_process {
+        rig.host.kill_process(&reference);
+    }
+    rig.release("release-hold");
+    let status = settle(&rig.runner, &binding, &first, 120).await;
+    let expected = if stop_process {
+        "interrupted"
+    } else {
+        "completed"
+    };
+    assert_eq!(status["state"], expected, "{status}");
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": second_prompt, "send_id": "second", "delivery": "queue"}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let requests = carrying(&rig, "next run needs the added tool");
+    let request = requests.first().expect("the queued run reached the model");
+    assert_eq!(tool_names(request), ["echo", "shout"], "{request}");
+    if stop_process {
+        assert_eq!(rig.host.process_starts(&reference), starts + 1);
+    }
+    let baseline = rig.call(&binding, "session.baseline", json!({})).await;
+    assert_eq!(baseline["baseline"]["applied_generation"], 1, "{baseline}");
+    assert!(baseline["baseline"].get("pending").is_none(), "{baseline}");
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_queued_addition_after_process_exit() {
+    queued_addition(true).await;
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_queued_addition_on_running_process() {
+    queued_addition(false).await;
+}
+
 /// A call of a tool a pending change removes is refused at the MCP gate, before the tool
 /// lane runs it, while Claude Code still offers the tool. At the change's reconcile point,
 /// a process that isn't told its tools changed is started again with `--resume` on the

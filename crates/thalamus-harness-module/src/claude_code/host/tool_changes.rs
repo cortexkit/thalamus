@@ -54,6 +54,11 @@ pub(super) fn keeps_names(tools: &Value, listed: &Value) -> bool {
         .all(|name| listed.contains_key(name))
 }
 
+/// Whether the request carries exactly the names of the runner's offered plan.
+pub(super) fn offers_plan_tools(sent: &Value, tools: &Value) -> bool {
+    offered_tools(sent).keys().eq(plan_tools(tools).keys())
+}
+
 /// Whether a request offering `offered` shows its process took the change to `tools` from
 /// `previous`: it offers every one of the change's names, and nothing but those and the
 /// ones the change replaces. Claude Code 2.1.318 keeps removed tools and retained tools'
@@ -73,6 +78,37 @@ fn took(
 }
 
 impl ClaudeCodeHost {
+    pub(super) async fn confirm_installed_tools(
+        &self,
+        runner: &Runner,
+        session: &Session,
+        generation: u64,
+        tools: &Value,
+    ) -> Result<(), crate::runner::Refusal> {
+        let reference = &session.reference;
+        runner
+            .confirm_surface(reference, generation, true, "")
+            .await?;
+        *session.installing.lock().unwrap_or_else(|p| p.into_inner()) = None;
+        if let Some(launched) = session
+            .launched
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_mut()
+        {
+            launched.tools = tools.clone();
+        }
+        if let Some(mcp) = self.mcp() {
+            let id = session.id.to_string();
+            mcp.lane.register_plan(&id, &plan_id(tools));
+            // A lane frozen before confirmation must read the plan again.
+            mcp.lane.plan_changed(&id);
+        }
+        tracing::info!(target: "claude_code", session = %reference, generation,
+            "the run's first request offers the plan change's tools; the change is in effect");
+        Ok(())
+    }
+
     /// The first request of a run that starts with `change`'s tools put on the process
     /// ([`ClaudeCodeHost::install_tools`]): what its tools say of them.
     /// - It offers them: the change goes in effect, and the request is rendered from it.
@@ -94,16 +130,8 @@ impl ClaudeCodeHost {
         let reference = &session.reference;
         let offered = offered_tools(request.sent);
         if took(&offered, &change.tools, &change.previous) {
-            runner
-                .confirm_surface(reference, change.generation, true, "")
+            self.confirm_installed_tools(runner, session, change.generation, &change.tools)
                 .await?;
-            *session.installing.lock().unwrap_or_else(|p| p.into_inner()) = None;
-            // The lane is frozen again from the plan now in effect.
-            if let Some(tools) = self.mcp() {
-                tools.lane.plan_changed(&session.id.to_string());
-            }
-            tracing::info!(target: "claude_code", session = %reference, generation = change.generation,
-                "the run's first request offers the plan change's tools; the change is in effect");
             return Ok(None);
         }
         let previous = offered.keys().eq(plan_tools(&change.previous).keys());

@@ -476,15 +476,24 @@ pub(super) fn identity_without_effort(plan: &Map<String, Value>) -> Result<Strin
 }
 
 impl Runner {
-    /// Whether a required tool change must wait for a send to start the next run, even
-    /// when the host is already idle.
-    pub(super) fn required_tools_at_run_start(&self, session: &SessionRecord) -> bool {
-        session.change.pending.as_ref().is_some_and(|pending| {
-            pending.required
-                && pending.tools_changed
-                && self
-                    .host_for(session)
-                    .is_ok_and(|host| host.required_tools_at_run_start())
+    /// A tool change the host installs before delivering the next run's prompt.
+    pub(super) fn tool_change_at_run_start<'a>(
+        &self,
+        session: &'a SessionRecord,
+    ) -> Option<&'a PendingPlan> {
+        session.change.pending.as_ref().filter(|pending| {
+            if !pending.tools_changed {
+                return false;
+            }
+            let (tools, previous) = if session.launch.no_tools {
+                (&Value::Null, &Value::Null)
+            } else {
+                let previous = session.frozen.get(HOST_TOOLS).unwrap_or(&Value::Null);
+                let tools = pending.tool_definitions.as_deref().unwrap_or(previous);
+                (tools, previous)
+            };
+            self.host_for(session)
+                .is_ok_and(|host| host.tools_at_run_start(pending.required, tools, previous))
         })
     }
 
@@ -1171,7 +1180,7 @@ impl Runner {
         let Some(session) = self.session(session_ref).map_err(|r| r.message)? else {
             return Ok(false);
         };
-        if self.required_tools_at_run_start(&session) {
+        if self.tool_change_at_run_start(&session).is_some() {
             return Ok(false);
         }
         if session.change.pending.is_none()
@@ -1230,7 +1239,7 @@ impl Runner {
         let Some(mut session) = self.session(session_ref).map_err(|r| r.message)? else {
             return Ok(false);
         };
-        if self.required_tools_at_run_start(&session) {
+        if self.tool_change_at_run_start(&session).is_some() {
             return Ok(false);
         }
         let declared_before = billing::declared_part(&session);
@@ -1359,14 +1368,26 @@ impl Runner {
 
     /// The send gate keeps other deliveries from starting a run while this one installs
     /// tools on the idle host. Steers joining an existing run never install tools.
-    pub(super) async fn required_tools_preflight(
+    pub(super) async fn run_start_tools_preflight(
         &self,
         session_ref: &str,
         guard: &mut Option<SessionGuard>,
         session: &SessionRecord,
         send: &SendRecord,
     ) -> Result<bool, Refusal> {
-        if !self.required_tools_at_run_start(session) {
+        let Some(pending) = self
+            .tool_change_at_run_start(session)
+            .filter(|pending| ready(session, pending, self.now()))
+        else {
+            return Ok(true);
+        };
+        // A prompt held because the process couldn't use an optional change gets one
+        // retry on the plan in effect. Reinstalling the failed change here would undo
+        // the host's fallback before the retry could start.
+        if !pending.required
+            && pending.failure.is_some()
+            && super::send::replays_aborted_start(send)
+        {
             return Ok(true);
         }
         let run = self.store.snapshot(session_ref, |tx| {
@@ -1390,14 +1411,6 @@ impl Runner {
         };
         if run.state != "pending" {
             return Ok(false);
-        }
-        let pending = session
-            .change
-            .pending
-            .as_ref()
-            .expect("required change checked above");
-        if !ready(session, pending, self.now()) {
-            return Ok(true);
         }
         let Some(host) = &session.host else {
             return Ok(false);
@@ -1432,6 +1445,7 @@ impl Runner {
         }
         match installed {
             Some(Ok(())) => Ok(true),
+            Some(Err(_)) if !pending.required => Ok(true),
             Some(Err(reason)) => {
                 let class =
                     cortexkit_role_llm_runner::errors::run_error_classes::HOST_RELAUNCH_FAILED;

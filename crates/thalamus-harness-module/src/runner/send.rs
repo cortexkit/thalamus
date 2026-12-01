@@ -345,6 +345,12 @@ pub(super) fn requeue_ordered_steer(send: &mut SendRecord, session_ref: &str) {
     send.delivery_id = format!("{stem}:r{}:start", order.requeued);
 }
 
+const ABORTED_START_SUFFIX: &str = ":again:start";
+
+pub(super) fn replays_aborted_start(send: &SendRecord) -> bool {
+    send.redelivered && send.delivery_id.ends_with(ABORTED_START_SUFFIX)
+}
+
 /// Make `send`, whose run its host stopped at the start before any model request reached
 /// the provider (`Host::redelivers_aborted_start`), the start of a new run: it gets a new
 /// run id and a fresh delivery id, so the host takes it as a prompt of its own, and its
@@ -362,7 +368,7 @@ pub(super) fn redeliver_aborted(
         .or_else(|| earlier.strip_suffix(":start"))
         .unwrap_or(&earlier);
     // A send goes again only once, so these name the one new delivery and run.
-    send.delivery_id = format!("{stem}:again:start");
+    send.delivery_id = format!("{stem}{ABORTED_START_SUFFIX}");
     send.run_id = format!(
         "run_{}",
         short(&format!(
@@ -2624,7 +2630,9 @@ impl Runner {
         // and the session stays for a later send to retry.
         let relaunch_failed = if let Some(reason) = &session.relaunch_failure {
             Some(reason.clone())
-        } else if self.required_tools_at_run_start(&session)
+        } else if self
+            .tool_change_at_run_start(&session)
+            .is_some_and(|pending| pending.required)
             || (self.host_for(&session)?.reinstalls_in_place()
                 && !self.host_for(&session)?.applies_between_runs())
         {
@@ -3919,8 +3927,8 @@ impl Runner {
         session: &SessionRecord,
         send: &SendRecord,
     ) -> Result<bool, Refusal> {
-        if self.required_tools_at_run_start(session)
-            && !Box::pin(self.required_tools_preflight(session_ref, guard, session, send)).await?
+        if session.change.pending.is_some()
+            && !Box::pin(self.run_start_tools_preflight(session_ref, guard, session, send)).await?
         {
             return Ok(false);
         }

@@ -4,10 +4,198 @@
 use super::live::played;
 use super::*;
 use crate::runner::session_change::{PendingPlan, HOST_TOOLS};
+use thalamus_harness::ledger::ReceiptState;
 
 fn tool(name: &str) -> Value {
     json!({"name": name, "description": format!("The {name} tool."),
         "input_schema": {"type": "object", "properties": {}}})
+}
+
+fn adding_change(rig: &Rig, policy: &str) {
+    rig.host.set_tools(crate::claude_code::host::Tools {
+        server: crate::claude_code::mcp::Server::new(),
+        url: "http://127.0.0.1:9".into(),
+        lane: crate::claude_code::mcp::ModuleLane::new(rig.runner.clone(), rig._f.ledger.clone()),
+    });
+    let reference = rig.reference();
+    let mut session = rig.runner.session(&reference).unwrap().unwrap();
+    session
+        .frozen
+        .make_mut()
+        .insert(HOST_TOOLS.into(), json!([tool("echo")]));
+    session.change.pending = Some(
+        serde_json::from_value(json!({
+            "generation": 1, "policy": policy, "plan_identity": "adding-shout",
+            "accepted_lineage": session.lineage, "selections": [],
+            "tools": [["prefrontal-core", ["echo", "shout"]]],
+            "baseline": session.baseline, "tools_changed": true,
+            "tool_definitions": [tool("echo"), tool("shout")],
+        }))
+        .unwrap(),
+    );
+    rig.runner
+        .store
+        .write(&reference, |tx| tx.put_session(&session, 1_000_000))
+        .unwrap();
+}
+
+fn first_request(prompt: Value, listed: &Value) -> Value {
+    let mut tools = listed.as_array().unwrap().clone();
+    for tool in &mut tools {
+        tool["name"] = json!(format!("mcp__thalamus__{}", tool["name"].as_str().unwrap()));
+    }
+    json!({"model": "claude-haiku-5-5", "messages": [prompt], "tools": tools})
+}
+
+async fn launch_with_adding_change(label: &str, policy: &str, applied: bool) {
+    let rig = played(label).await;
+    let reference = rig.reference();
+    adding_change(&rig, policy);
+    assert_eq!(rig.host.process_starts(&reference), 0);
+    let uuid = rig.send("first prompt", "first").await;
+    assert_eq!(rig.host.process_starts(&reference), 1);
+    let (tools, installing) = rig.host.tools_to_start_on(&reference);
+    let prompt = says("user", "first prompt");
+    rig.took(&uuid, &prompt, "first");
+    let request = first_request(prompt, &tools);
+    assert_eq!(
+        request["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "mcp__thalamus__shout"),
+        applied,
+        "{request}"
+    );
+    assert_eq!(installing, applied.then_some(1));
+    assert!(rig
+        .host
+        .played_run_start_plan(&reference, &tools, &request)
+        .await
+        .unwrap()
+        .is_none());
+    let baseline = rig.call("session.baseline", json!({})).await;
+    assert_eq!(
+        baseline["baseline"]["applied_generation"],
+        u64::from(applied),
+        "{baseline}"
+    );
+    let session = rig.runner.session(&reference).unwrap().unwrap();
+    assert_eq!(
+        session.change.pending.map(|plan| plan.generation),
+        (!applied).then_some(1)
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_due_addition_is_applied_in_the_first_request_after_launch() {
+    launch_with_adding_change("cc-tools-due-on-launch", "immediately", true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn launching_does_not_make_a_waiting_tool_addition_due() {
+    launch_with_adding_change("cc-tools-waiting-on-launch", "notes_until_rebuild", false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_queued_run_starts_with_an_addition_that_became_due_during_the_previous_run() {
+    let rig = played("cc-tools-queued-addition").await;
+    let reference = rig.reference();
+    let uuid = rig.send("first prompt", "first").await;
+    rig.took(&uuid, &says("user", "first prompt"), "first");
+    rig.catch_up().await;
+    assert!(rig.runner.active_run_start(&reference).is_some());
+    adding_change(&rig, "immediately");
+    let queued = rig
+        .call(
+            "session.send",
+            json!({"prompt": "queued prompt", "send_id": "second", "delivery": "queue"}),
+        )
+        .await;
+    assert!(queued["delivered"].is_null(), "{queued}");
+
+    rig.append(&[facts_row(
+        "msg_first",
+        json!([{"type": "text", "text": "First answer."}]),
+        1,
+        "end_turn",
+        10,
+        2,
+    )]);
+    rig.stdout(json!({"type": "result", "subtype": "success", "is_error": false}));
+    let delivery = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            rig.catch_up().await;
+            rig.runner.observe(&reference).await;
+            let receipts = {
+                rig._f
+                    .ledger
+                    .lock()
+                    .unwrap()
+                    .session_receipts(&rig.handle)
+                    .unwrap()
+            };
+            if let Some(receipt) = receipts.iter().find(|r| {
+                r.request.text == "queued prompt" && r.state == ReceiptState::HandedToHost
+            }) {
+                break crate::claude_code::host::delivery_uuid(&receipt.request.delivery_id);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the queued prompt was handed over after the first run ended");
+
+    let (tools, installing) = rig.host.tools_to_start_on(&reference);
+    let prompt = says("user", "queued prompt");
+    rig.took(&delivery, &prompt, "second");
+    let request = first_request(prompt, &tools);
+    assert_eq!(
+        request["tools"][1]["name"], "mcp__thalamus__shout",
+        "{request}"
+    );
+    assert_eq!(installing, Some(1));
+    assert!(rig
+        .host
+        .played_run_start_plan(&reference, &tools, &request)
+        .await
+        .unwrap()
+        .is_none());
+    let baseline = rig.call("session.baseline", json!({})).await;
+    assert_eq!(baseline["baseline"]["applied_generation"], 1, "{baseline}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_request_with_the_due_tools_supersedes_a_stale_install_attempt() {
+    let rig = played("cc-tools-late-list").await;
+    let reference = rig.reference();
+    adding_change(&rig, "immediately");
+    let uuid = rig.send("already listed", "first").await;
+    // The host remembers a different installation attempt, but the process already
+    // has exactly the tools the runner offers for this run.
+    let stale = json!([tool("echo"), tool("other")]);
+    host::Host::install_tools(
+        &*rig.host,
+        &rig.key,
+        &json!({"generation": 1, "tools": stale}),
+    )
+    .await
+    .unwrap();
+    let prompt = says("user", "already listed");
+    rig.took(&uuid, &prompt, "first");
+    let current = json!([tool("echo"), tool("shout")]);
+    let request = first_request(prompt, &current);
+    assert!(
+        rig.host
+            .played_run_start_plan(&reference, &stale, &request)
+            .await
+            .unwrap()
+            .is_none(),
+        "the request matched the runner's offer but was held"
+    );
+    let baseline = rig.call("session.baseline", json!({})).await;
+    assert_eq!(baseline["baseline"]["applied_generation"], 1, "{baseline}");
+    assert_eq!(rig.host.tools_to_start_on(&reference), (current, None));
 }
 
 /// An optional change whose tools the run's first request offers neither of, nor those

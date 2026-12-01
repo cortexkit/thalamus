@@ -58,7 +58,7 @@ mod session_keys;
 use session_keys::SessionKeys;
 mod structured;
 mod tool_changes;
-use tool_changes::{keeps_names, offered_tools, plan_tools};
+use tool_changes::{keeps_names, offered_tools, offers_plan_tools, plan_tools};
 
 #[cfg(test)]
 use bookkeeping::apply;
@@ -1601,8 +1601,7 @@ impl ClaudeCodeHost {
     /// - a change that keeps waiting is told in a plan note after the run's starting
     ///   message.
     ///
-    /// Answers why the request is held instead, when its tools say the process didn't
-    /// take a change it had to.
+    /// Returns a hold when the request's tools do not match the process or its change.
     async fn run_start_plan(
         &self,
         runner: &Runner,
@@ -1610,9 +1609,21 @@ impl ClaudeCodeHost {
         request: &super::gateway::MainRequest<'_>,
         launched: &LaunchedPlan,
         prompt: &str,
-    ) -> Result<Option<String>, crate::runner::Refusal> {
+    ) -> Result<Option<super::gateway::RenderPlan>, crate::runner::Refusal> {
+        use super::gateway::RenderPlan;
         use crate::runner::plan_notes::{note_form, First, Protocol, RunStart};
         let reference = &session.reference;
+        let missing_tools = || {
+            let listed = plan_tools(&launched.tools);
+            (!listed.is_empty()
+                && !offered_tools(request.sent)
+                    .keys()
+                    .any(|name| listed.contains_key(name)))
+            .then(|| RenderPlan::HeldForSelection {
+                reason: super::gateway::HOST_POLICY_REFUSED,
+                why: "the first request offers none of the plan's tools".into(),
+            })
+        };
         // `run_start_us` in the `gateway plan` line, in two parts: the wait for the run's
         // prompt to land in the session file, and the plan work after it.
         let begun = std::time::Instant::now();
@@ -1630,16 +1641,16 @@ impl ClaudeCodeHost {
                         .entry(reference.to_owned())
                         .or_default() += 1;
                 }
-                return Ok(None);
+                return Ok(missing_tools());
             }
             Landed::TimedOut => {
                 tracing::warn!(target: "claude_code", session = %reference, landed_us,
                     "a run's prompt didn't land in time; its first request waits on no plan change");
-                return Ok(None);
+                return Ok(missing_tools());
             }
         }
         if !runner.run_first_request(reference)? {
-            return Ok(None);
+            return Ok(missing_tools());
         }
         let route = format!("{PROVIDER}/{}", request.model);
         let form = note_form(Protocol::AnthropicMessages, request.model);
@@ -1680,40 +1691,52 @@ impl ClaudeCodeHost {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
-        match installing {
-            Some(change) if offered["install"] == true && change.generation == generation => {
-                if let Some(why) = self
-                    .installed_tools(runner, session, request, change)
-                    .await?
-                {
-                    return Ok(Some(why));
+        // A request can carry the due tools even when the host missed or recorded a
+        // different install attempt. Verify the runner's offer before the older list.
+        let took_due_tools = offered["install"] == true
+            && (installing.is_some() || offered["tools"] != launched.tools)
+            && offers_plan_tools(request.sent, &offered["tools"]);
+        if took_due_tools {
+            self.confirm_installed_tools(runner, session, generation, &offered["tools"])
+                .await?;
+        } else if let Some(hold) = missing_tools() {
+            return Ok(Some(hold));
+        } else {
+            match installing {
+                Some(change) if offered["install"] == true && change.generation == generation => {
+                    if let Some(why) = self
+                        .installed_tools(runner, session, request, change)
+                        .await?
+                    {
+                        return Ok(Some(RenderPlan::HeldForTools(why)));
+                    }
                 }
-            }
-            // The change the host put on the process is no longer the one due: the
-            // process lists the plan in effect's tools again, and the next run's start
-            // puts the change now due on it.
-            Some(change) => self.put_back(session, &change),
-            None if offered["install"] != true => {}
-            None if offered["tools"] == launched.tools => {
-                runner
-                    .confirm_surface(reference, generation, true, "")
-                    .await?;
-            }
-            // Every name the change offers is one the process already lists, so its calls
-            // dispatch as they are. The tool lane runs them on the change's definitions,
-            // and the gateway renders those into this request, which reaches the change's
-            // reconcile point: the prompt is being rebuilt here anyway.
-            None if keeps_names(&offered["tools"], &launched.tools) => {
-                runner
-                    .confirm_surface(reference, generation, true, "")
-                    .await?;
-                self.install_in_request(session, &offered["tools"]);
-                tracing::info!(target: "claude_code", session = %reference, generation,
+                // The change the host put on the process is no longer the one due: the
+                // process lists the plan in effect's tools again, and the next run's start
+                // puts the change now due on it.
+                Some(change) => self.put_back(session, &change),
+                None if offered["install"] != true => {}
+                None if offered["tools"] == launched.tools => {
+                    runner
+                        .confirm_surface(reference, generation, true, "")
+                        .await?;
+                }
+                // Every name the change offers is one the process already lists, so its calls
+                // dispatch as they are. The tool lane runs them on the change's definitions,
+                // and the gateway renders those into this request, which reaches the change's
+                // reconcile point: the prompt is being rebuilt here anyway.
+                None if keeps_names(&offered["tools"], &launched.tools) => {
+                    runner
+                        .confirm_surface(reference, generation, true, "")
+                        .await?;
+                    self.install_in_request(session, &offered["tools"]);
+                    tracing::info!(target: "claude_code", session = %reference, generation,
                     "a due plan change keeps the process's tool names; it applies in this run's first request");
-            }
-            None => {
-                tracing::info!(target: "claude_code", session = %reference, generation,
+                }
+                None => {
+                    tracing::info!(target: "claude_code", session = %reference, generation,
                     "a due plan change adds tools; this run goes ahead on the plan in effect, and the change applies before the next run");
+                }
             }
         }
         if offered["install"] != true {
@@ -2873,6 +2896,32 @@ impl ClaudeCodeHost {
         )
     }
 
+    /// Run the gateway's plan check for a request from a simulated Claude Code process.
+    pub(crate) async fn played_run_start_plan(
+        &self,
+        session_ref: &str,
+        tools: &Value,
+        sent: &Value,
+    ) -> Result<Option<super::gateway::RenderPlan>, crate::runner::Refusal> {
+        let session = self
+            .by_reference(session_ref)
+            .expect("the session is hosted");
+        let runner = self.runner().expect("the runner is attached");
+        let launched = LaunchedPlan {
+            system: String::new(),
+            tools: tools.clone(),
+        };
+        let body = serde_json::to_vec(sent).expect("a request body");
+        let request = super::gateway::MainRequest {
+            model: sent["model"].as_str().expect("the request model"),
+            body: &body,
+            sent,
+        };
+        let prompt = super::gateway::turn_prompt(sent).expect("the turn prompt");
+        self.run_start_plan(&runner, &session, &request, &launched, &prompt)
+            .await
+    }
+
     /// The call keys a launch of the process of the session the runner names `session_ref`
     /// hands its tool lane ([`SessionKeys`]), for tests.
     #[cfg(test)]
@@ -3417,22 +3466,12 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         let checks_us = lap();
         let run_start = super::gateway::turn_prompt(request.sent).is_some();
         if let Some(prompt) = super::gateway::turn_prompt(request.sent) {
-            if !plan_tools(&launched.tools).is_empty()
-                && !offered_tools(request.sent)
-                    .keys()
-                    .any(|name| plan_tools(&launched.tools).contains_key(name))
-            {
-                return RenderPlan::HeldForSelection {
-                    reason: super::gateway::HOST_POLICY_REFUSED,
-                    why: "the first request offers none of the plan's tools".into(),
-                };
-            }
             match self
                 .run_start_plan(&runner, &session, request, &launched, &prompt)
                 .await
             {
                 Ok(None) => {}
-                Ok(Some(why)) => return RenderPlan::HeldForTools(why),
+                Ok(Some(hold)) => return hold,
                 Err(refusal) => return unavailable(&refusal.message),
             }
         }
@@ -4004,16 +4043,16 @@ impl Host for ClaudeCodeHost {
         true
     }
 
-    /// A due plan change that adds tools applies between runs: it is put on the session's
-    /// process first ([`ClaudeCodeHost::install_tools`]) and goes in effect at the next
-    /// run's first request. One that keeps the process's tool names applies in the first
-    /// request of the run that reaches it ([`ClaudeCodeHost::run_start_plan`]), and a
-    /// change to the system text alone reaches the next request through the gateway.
+    /// A due plan change that adds tools is put on the process before the prompt
+    /// ([`ClaudeCodeHost::install_tools`]) and goes in effect at the run's first request.
+    /// If that request itself makes the change due, the addition waits until the next
+    /// run. A change that keeps the process's tool names can apply in the request that
+    /// makes it due ([`ClaudeCodeHost::run_start_plan`]).
     fn applies_between_runs(&self) -> bool {
         true
     }
-    fn required_tools_at_run_start(&self) -> bool {
-        true
+    fn tools_at_run_start(&self, required: bool, tools: &Value, previous: &Value) -> bool {
+        required || !keeps_names(tools, previous)
     }
 
     /// Put a due change's tools on the process before the next prompt. The MCP server

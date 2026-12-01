@@ -980,6 +980,8 @@ LOCAL_HOST_BINARY = {
     # a required change that can't be installed; the run's first request checked against
     # the change; a route change going ahead with a required tools change pending.
     "thalamus-harness-module runner::tests_claude_code_real::tools::real_claude_code_takes_an_added_tool_without_a_relaunch",
+    "thalamus-harness-module runner::tests_claude_code_real::tools::real_claude_code_queued_addition_after_process_exit",
+    "thalamus-harness-module runner::tests_claude_code_real::tools::real_claude_code_queued_addition_on_running_process",
     "thalamus-harness-module runner::tests_claude_code_real::tools::real_claude_code_tool_routes_reach_the_model",
     "thalamus-harness-module runner::tests_claude_code_real::tools::real_claude_code_applies_changed_tool_definitions_at_the_next_run",
     "thalamus-harness-module runner::tests_claude_code_real::tools::real_claude_code_applies_changed_tool_definitions_and_added_compaction_at_the_next_run",
