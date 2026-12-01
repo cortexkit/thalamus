@@ -29,7 +29,7 @@ fn old_rows(conn: &Connection) -> Vec<(String, u32, i64)> {
         "SELECT namespace, version, applied_at_unix FROM cortexkit_schema_version
          WHERE namespace NOT IN ('thalamus', 'thalamus_ledger', 'thalamus_high_water',
                                   'thalamus_routing_admissions', 'thalamus_agent_data',
-                                  'thalamus_stream_discard')
+                                  'thalamus_stream_discard', 'thalamus_move_receive')
          ORDER BY namespace, version",
     )
     .unwrap()
@@ -91,6 +91,7 @@ fn new_chains() -> BTreeMap<String, u32> {
         ("thalamus_high_water".into(), 1),
         ("thalamus_routing_admissions".into(), 1),
         ("thalamus_agent_data".into(), 1),
+        ("thalamus_move_receive".into(), 1),
         ("thalamus_stream_discard".into(), 1),
     ])
 }
@@ -143,6 +144,7 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
             "harness_runner_stream_discard_due",
             "harness_runner_stream_discard_warning",
             "runner_move_freeze_cut",
+            "runner_move_receive_cut",
             "harness_runner_imported_display",
             "harness_runner_imported_media",
             "harness_runner_move_stream",
@@ -152,6 +154,7 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
             "harness_runner_stream_discard",
             "runner_move_cut",
             "runner_move_freeze",
+            "runner_move_receive",
             "runner_move_reply",
         ],
     );

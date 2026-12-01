@@ -307,9 +307,34 @@ impl Client {
         limit: u32,
         bytes: usize,
     ) -> Result<(Vec<Value>, Value, usize), ClientError> {
+        self.message_page(session, order, cursor, limit, bytes)
+            .await
+    }
+
+    /// A bounded page with each record's JSON untouched, including tool-input key order.
+    pub async fn messages_text(
+        &self,
+        session: &str,
+        cursor: Option<&str>,
+        limit: u32,
+    ) -> Result<(Vec<Box<serde_json::value::RawValue>>, Value), ClientError> {
+        let (data, cursor, _) = self
+            .message_page(session, "asc", cursor, limit, MESSAGE_BYTES)
+            .await?;
+        Ok((data, cursor))
+    }
+
+    async fn message_page<T: serde::de::DeserializeOwned>(
+        &self,
+        session: &str,
+        order: &str,
+        cursor: Option<&str>,
+        limit: u32,
+        bytes: usize,
+    ) -> Result<(Vec<T>, Value, usize), ClientError> {
         #[derive(serde::Deserialize)]
-        struct Page {
-            data: Vec<Value>,
+        struct Page<T> {
+            data: Vec<T>,
             #[serde(default)]
             cursor: Value,
         }

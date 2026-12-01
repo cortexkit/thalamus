@@ -379,6 +379,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::agent_streams::real_opencode2_session_is_rebuilt_exactly_from_its_stream",
     "thalamus-harness-module runner::tests_opencode2_real::agent_streams::real_opencode2_a_turn_never_waits_on_a_stalled_stream",
     "thalamus-harness-module runner::tests_opencode2_real::agent_streams::real_opencode2_agent_data_freeze_blocks_send_until_abort",
+    "thalamus-harness-module runner::tests_opencode2_real::agent_streams::real_opencode2_moves_between_servers_and_renders_the_same_next_request",
     "thalamus-harness-module pi_head::open::tests::agent_streams::real_pi_agent_data_freeze_blocks_send_until_abort",
     "thalamus-harness-module runner::tests_claude_code_real::agent_streams::real_claude_code_agent_data_freeze_blocks_send_until_abort",
     # A moved session's history taken in from its rows file on OpenCode 2 (in

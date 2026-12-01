@@ -81,7 +81,7 @@ fn key(table: &str) -> &'static str {
     }
 }
 
-fn schema(tx: &Transaction<'_>, table: &str) -> Result<Vec<Column>, Error> {
+fn schema(tx: &Connection, table: &str) -> Result<Vec<Column>, Error> {
     let columns: Vec<Column> = tx
         .prepare("SELECT name,upper(type),\"notnull\",pk FROM pragma_table_info(?1) ORDER BY cid")?
         .query_map([table], |row| {
@@ -158,7 +158,7 @@ pub(super) fn read(tx: &Transaction<'_>, reference: &str, table: &str) -> Result
     Ok(Table { columns, rows })
 }
 
-pub(super) fn check(tx: &Transaction<'_>, table: &str, data: &Table) -> Result<(), Error> {
+pub(super) fn check(tx: &Connection, table: &str, data: &Table) -> Result<(), Error> {
     let expected = schema(tx, table)?;
     if !expected.iter().map(|column| &column.name).eq(&data.columns) {
         return Err(invalid(format!("{table} has incompatible columns")));

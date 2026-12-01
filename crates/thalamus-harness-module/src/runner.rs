@@ -1955,6 +1955,7 @@ pub struct Runner {
     dispatched_calls: dispatched_calls::DispatchedCalls,
     pub(crate) daemon_upgrade: Arc<daemon_upgrade::Upgrade>,
     move_cover: std::sync::OnceLock<crate::agent_streams::producer::Cover>,
+    move_receiver: std::sync::OnceLock<crate::agent_data::receive::Receiver>,
     /// Sessions whose recorded scope moved since their tool lane was frozen
     /// ([`Runner::rescoped`]).
     rescoped: Mutex<std::collections::BTreeSet<String>>,
@@ -2420,6 +2421,7 @@ impl Runner {
             dispatched_calls: Default::default(),
             daemon_upgrade,
             move_cover: Default::default(),
+            move_receiver: Default::default(),
             rescoped: Default::default(),
             cache: Default::default(),
             effort_catalog: Default::default(),

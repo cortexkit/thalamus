@@ -644,6 +644,10 @@ impl Task {
             let _ = request.waiter.send(Err(stream_discarded()));
             return;
         }
+        if let Err(error) = self.check_stream_handoff(&request.head.session_ref) {
+            let _ = request.waiter.send(Err(error));
+            return;
+        }
         let MoveStream {
             key,
             cursors,
@@ -733,6 +737,10 @@ impl Task {
         }
         if self.fenced.contains(&head.session_ref) {
             let _ = waiter.send(Err(stream_discarded()));
+            return;
+        }
+        if let Err(error) = self.check_stream_handoff(&head.session_ref) {
+            let _ = waiter.send(Err(error));
             return;
         }
         if self.naming != ContainerNaming::SessionRef {
@@ -843,6 +851,18 @@ impl Task {
         wait.max(Duration::from_millis(10))
     }
 
+    fn check_stream_handoff(&self, key: &str) -> Result<(), DoorError> {
+        if crate::agent_data::receive::stream_fenced(&self.export_journal.0, key)
+            .map_err(|error| DoorError::new("unavailable", error.to_string()))?
+        {
+            return Err(DoorError::new(
+                "stream_handoff_pending",
+                "the moved stream cannot be written here until Engram hands it off",
+            ));
+        }
+        Ok(())
+    }
+
     /// Find new agent heads, and streams whose harness data grew.
     async fn sweep(&mut self) {
         let heads = match self.heads.heads().await {
@@ -852,8 +872,15 @@ impl Task {
                 return;
             }
         };
+        let moving = match crate::agent_data::receive::stream_fences(&self.export_journal.0) {
+            Ok(keys) => keys,
+            Err(error) => {
+                tracing::warn!(target: "agent_streams", %error, "couldn't read the moved-stream write fences");
+                return;
+            }
+        };
         for head in heads {
-            if self.fenced.contains(&head.session_ref) {
+            if self.fenced.contains(&head.session_ref) || moving.contains(&head.session_ref) {
                 continue;
             }
             match self.streams.get_mut(&head.session_ref) {

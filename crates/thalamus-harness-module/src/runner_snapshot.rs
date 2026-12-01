@@ -11,7 +11,7 @@ mod tests;
 mod validate;
 
 use crate::move_sessions::{self, SnapshotTreatment, TABLES};
-use rusqlite::{params, OptionalExtension, Transaction};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::collections::BTreeMap;
@@ -77,6 +77,16 @@ struct Snapshot {
     session_ref: String,
     session: Map<String, Value>,
     tables: BTreeMap<String, rows::Table>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source: Option<Source>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Source {
+    pub agent_id: String,
+    pub harness: String,
+    pub host_version: String,
 }
 
 pub(crate) fn snapshot_treatment(table: &str) -> Option<SnapshotTreatment> {
@@ -88,6 +98,14 @@ pub(crate) fn snapshot_treatment(table: &str) -> Option<SnapshotTreatment> {
 /// Read a deterministic JSON document in the caller's read transaction. The caller
 /// must freeze the session and rule out in-memory work before taking the snapshot.
 pub fn snapshot(tx: &Transaction<'_>, session_ref: &str) -> Result<Vec<u8>, Error> {
+    snapshot_with_source(tx, session_ref, None)
+}
+
+pub(crate) fn snapshot_with_source(
+    tx: &Transaction<'_>,
+    session_ref: &str,
+    source: Option<Source>,
+) -> Result<Vec<u8>, Error> {
     let raw =
         session::read(tx, session_ref)?.ok_or_else(|| refuse("session_not_found", session_ref))?;
     let record = session::portable(&raw);
@@ -99,6 +117,7 @@ pub fn snapshot(tx: &Transaction<'_>, session_ref: &str) -> Result<Vec<u8>, Erro
         session_ref: session_ref.into(),
         session: record,
         tables: BTreeMap::new(),
+        source,
     };
     for table in move_sessions::tables_of(tx)? {
         match snapshot_treatment(&table) {
@@ -142,6 +161,55 @@ fn decode(bytes: &[u8]) -> Result<Snapshot, Error> {
         ));
     }
     Ok(serde_json::from_slice(bytes)?)
+}
+
+/// Verify that the portable runner records belong to the requested head, and find its
+/// latest indexed native entry on the current lineage (runner-only entries have no host id).
+pub(crate) fn inspect_move(
+    tx: &Connection,
+    bytes: &[u8],
+    reference: &str,
+) -> Result<(Source, Option<String>), Error> {
+    let snapshot = decode(bytes)?;
+    validate::document(tx, &snapshot)?;
+    if snapshot.session_ref != reference {
+        return Err(invalid("runner state belongs to another session reference"));
+    }
+    let newest = match snapshot.tables.get("harness_runner_entry") {
+        Some(entries) => {
+            let (line, origin, ordinal, mid) = (
+                entries.column("lineage")?,
+                entries.column("origin")?,
+                entries.column("ordinal")?,
+                entries.column("mid")?,
+            );
+            entries
+                .rows
+                .iter()
+                .filter(|row| {
+                    row[line].text() == snapshot.session["lineage"].as_str()
+                        && row[origin].text() == Some("host")
+                })
+                .max_by_key(|row| row[ordinal].integer())
+                .and_then(|row| row[mid].text().map(str::to_owned))
+        }
+        None => None,
+    };
+    let source = snapshot.source.ok_or_else(|| {
+        refuse(
+            "runner_move_source_missing",
+            "the cut does not name its agent and host version",
+        )
+    })?;
+    if source.agent_id.is_empty()
+        || source.host_version.is_empty()
+        || snapshot.session["harness"].as_str() != Some(&source.harness)
+    {
+        return Err(invalid(
+            "the move source has no agent, version, or matching harness",
+        ));
+    }
+    Ok((source, newest))
 }
 
 /// Validate and stage the snapshot in the caller's write transaction. No session

@@ -12,7 +12,13 @@ fn client(server: &str) -> Result<thalamus_harness_opencode::v2::Client, String>
 /// The version of the running server whose state folder is `server`, as its authenticated
 /// `/api/info` reports it.
 pub(crate) async fn version(server: &str) -> Result<String, String> {
-    let body = client(server)?
+    client_version(&client(server)?).await
+}
+
+pub(crate) async fn client_version(
+    client: &thalamus_harness_opencode::v2::Client,
+) -> Result<String, String> {
+    let body = client
         .get_bytes("/api/info")
         .await
         .map_err(|error| error.to_string())?;

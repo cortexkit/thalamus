@@ -42,6 +42,204 @@ async fn real_opencode2_agent_data_freeze_blocks_send_until_abort() {
     assert_eq!(after["state"], "completed", "{after}");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_moves_between_servers_and_renders_the_same_next_request() {
+    use crate::agent_data::receive::{test_root, Receiver, TestInventory};
+    use crate::agent_streams::{producer, ContainerNaming};
+    use cortexkit_role_agent_data::{errors::RefusalCode, request::Request};
+
+    let source = rig("opencode-move-source").await;
+    let receiver = rig("opencode-move-receiver").await;
+    let binding = |rig: &Rig| {
+        let mut binding = rig.binding("ses_move_across_folders");
+        let stamp = binding.stamp.as_mut().unwrap();
+        stamp.kind = subc_protocol::scope::ScopeKind::Head;
+        stamp.owner_authorized = true;
+        stamp.attributes.agent_id = Some("agent-1".into());
+        stamp.project_id = Some("the-project".into());
+        binding
+    };
+    let from = binding(&source);
+    let to = binding(&receiver);
+    let folder = to.project_root().unwrap();
+    assert_ne!(from.project_root().unwrap(), folder);
+    let source_host = source.running.host().clone();
+    let destination_host = receiver.running.host().clone();
+    for host in [&source_host, &destination_host] {
+        let client = host.running_client().await.unwrap();
+        assert_eq!(
+            crate::agent_streams::server::client_version(&client)
+                .await
+                .unwrap(),
+            "2.4.3"
+        );
+    }
+    let surface = plan(&["aft", "prefrontal-core"]);
+    for (send, prompt) in [
+        ("t1", "Start this chat."),
+        ("t2", "EDIT_TURN Edit the notes."),
+    ] {
+        let mut params = json!({"prompt":prompt,"send_id":send});
+        if send == "t1" {
+            params["model"] = model();
+            params["plan"] = surface.clone();
+        }
+        let reply = source.turn(&from, params).await;
+        assert_eq!(reply["state"], "completed", "{reply}");
+    }
+    let reference = from.session_ref().unwrap();
+    assert_eq!(to.session_ref().unwrap(), reference);
+    assert!(crate::agent_streams::is_agent_head(
+        &source.runner.session(&reference).unwrap().unwrap()
+    ));
+    let native = native(&source, &reference);
+    let door = Arc::new(StandInDoor::uploading());
+    let producer = producer::spawn(producer::Parts {
+        store: source.runner.move_store_for_test(),
+        door: door.clone(),
+        heads: Listed::new(&source.runner, &[&reference]),
+        hosts: Arc::new(LiveHosts {
+            opencode2: Some(source_host),
+            claude_code_version: None,
+        }),
+        pacing: Pacing::default(),
+        restored: false,
+        naming: ContainerNaming::SessionRef,
+        stops: Arc::new(|_| {}),
+    })
+    .unwrap();
+    source.runner.set_move_cover(producer.cover.clone());
+    let cut = "3ca04221932c46e1bddce3c22c15ad97";
+    let params = json!({"cutId":cut, "refs":[{"ref_kind":"opencode2-session","ref":reference}]});
+    let req = |op| Request::decode(op, &params).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        match source.runner.agent_data(req("agent_data.prepare")).await {
+            Ok(_) => break,
+            Err(error) if error.code == RefusalCode::Busy && Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(50)).await
+            }
+            Err(error) => panic!("source prepare refused: {error:?}"),
+        }
+    }
+    let exported = source
+        .runner
+        .agent_data(req("agent_data.export"))
+        .await
+        .unwrap();
+    door.seal_for_move(
+        cut,
+        &reference,
+        exported["items"][0]["endOffset"].as_u64().unwrap(),
+    );
+    receiver.runner.set_move_receiver(Receiver::new(
+        &receiver.root,
+        door,
+        Arc::new(TestInventory {
+            roots: vec![test_root(folder, "bound")],
+            resolves: "the-project",
+        }),
+        Some(destination_host.clone()),
+    ));
+    receiver
+        .runner
+        .agent_data(req("agent_data.import"))
+        .await
+        .unwrap();
+    let client = destination_host.running_client().await.unwrap();
+    assert!(
+        client.session(&native).await.unwrap().is_none(),
+        "staging touched OpenCode"
+    );
+    receiver
+        .runner
+        .agent_data(req("agent_data.activate"))
+        .await
+        .unwrap();
+    assert!(
+        receiver.runner.session(&reference).unwrap().is_none(),
+        "activation admitted a runner session"
+    );
+    assert_eq!(
+        client.session(&native).await.unwrap().unwrap()["location"]["directory"],
+        folder.to_str().unwrap()
+    );
+
+    let started = receiver
+        .call(
+            &to,
+            "harness.host_start",
+            json!({"send_id":"start-moved","plan":surface,"model":model()}),
+        )
+        .await;
+    assert_eq!(started["started"], true, "{started}");
+    receiver
+        .call(
+            &to,
+            "session.adopt",
+            json!({"send_id":"adopt-moved","plan":surface}),
+        )
+        .await;
+    let adopted = receiver.runner.session(&reference).unwrap().unwrap();
+    let original = source.runner.session(&reference).unwrap().unwrap();
+    assert_eq!(adopted.lineage, original.lineage);
+    let render_seq = |rig: &Rig| {
+        rig.store.with_read(|conn| conn.query_row(
+            "SELECT json_extract(record,'$.render_seq') FROM harness_runner_session WHERE session_ref=?1",
+                [&reference], |row| row.get::<_, i64>(0),
+        )).unwrap()
+    };
+    assert_eq!(render_seq(&receiver), render_seq(&source));
+    assert_eq!(adopted.project_root, folder.to_str().unwrap());
+    assert_eq!(self::native(&receiver, &reference), native);
+
+    source
+        .runner
+        .agent_data(req("agent_data.abort"))
+        .await
+        .unwrap();
+    let next = "What comes after the move?";
+    for (rig, binding) in [(&source, &from), (&receiver, &to)] {
+        let turn = rig
+            .turn(binding, json!({"prompt":next, "send_id":"after-move"}))
+            .await;
+        assert_eq!(turn["state"], "completed", "{turn}");
+    }
+    assert_eq!(sent_with(&receiver, next), sent_with(&source, next));
+
+    // Give the receiver's producer an empty door: an unfenced head would try a first
+    // fill here. The adopted head must wait for Engram's writer handoff instead.
+    let receiver_door = Arc::new(StandInDoor::uploading());
+    let mut driver = producer::Driver::new(producer::Parts {
+        store: receiver.runner.move_store_for_test(),
+        door: receiver_door.clone(),
+        heads: Listed::new(&receiver.runner, &[&reference]),
+        hosts: Arc::new(LiveHosts {
+            opencode2: Some(destination_host),
+            claude_code_version: None,
+        }),
+        pacing: Pacing::default(),
+        restored: false,
+        naming: ContainerNaming::SessionRef,
+        stops: Arc::new(|_| {}),
+    })
+    .unwrap();
+    driver.settle().await;
+    assert_eq!(receiver_door.calls("session.admit"), 0);
+    assert!(driver.cursors().load(&reference).unwrap().is_none());
+    let head = producer::head_of(&reference, &adopted).unwrap();
+    let refused = tokio::time::timeout(Duration::from_secs(5), driver.request_cover(head))
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(refused.code, "stream_handoff_pending");
+
+    source.running.shutdown().await;
+    receiver.running.shutdown().await;
+}
+
 /// A rig whose stand-in tool provider answers `bash` and `edit` calls.
 async fn rig(label: &str) -> Rig {
     let rig = Rig::start(label).await;

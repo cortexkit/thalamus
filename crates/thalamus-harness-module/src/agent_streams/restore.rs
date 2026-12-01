@@ -674,7 +674,7 @@ fn with(mut entry: Value, key: &str, value: Value) -> Value {
 /// each message exactly as the stream holds them. Each is checked to be one JSON value but
 /// never decoded into a `Value`, which would sort its keys: OpenCode keeps a tool call's
 /// input in the order it was stored, and sends the model that order.
-fn import_body(
+pub(crate) fn import_body(
     info: &[u8],
     records: &[(String, Vec<u8>)],
     directory: &str,

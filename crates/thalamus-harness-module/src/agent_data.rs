@@ -15,6 +15,7 @@ pub(crate) mod cuts;
 pub(crate) mod export;
 mod fences;
 pub(crate) mod freeze;
+pub(crate) mod receive;
 
 /// Advertise and serve moves only in builds used to prove the move end to end.
 pub(crate) const DECLARED: bool = cfg!(feature = "test-support");

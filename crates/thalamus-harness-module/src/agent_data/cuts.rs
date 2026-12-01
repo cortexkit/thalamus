@@ -118,7 +118,11 @@ impl Cuts {
     pub(crate) fn finish_abort(&self, request: &Request, reply: &Value) -> Result<(), ErrorBody> {
         let id = request.cut_id().expect("abort has a cut").as_str();
         self.finish_thaw(id, request.refs().expect("abort has refs"), |tx| {
-            finish_after_export(tx, request, Step::Aborted, reply)
+            let outcome = finish_after_export(tx, request, Step::Aborted, reply)?;
+            if matches!(outcome, Finish::Done) {
+                tx.execute("DELETE FROM runner_move_receive WHERE cut_id=?1", [id])?;
+            }
+            Ok(outcome)
         })
     }
 
@@ -214,7 +218,12 @@ pub(crate) fn begin<'a>(
     fences::install(conn, id)
 }
 
-fn finish(conn: &Connection, request: &Request, step: Step, reply: &Value) -> rusqlite::Result<()> {
+pub(super) fn finish(
+    conn: &Connection,
+    request: &Request,
+    step: Step,
+    reply: &Value,
+) -> rusqlite::Result<()> {
     let id = request.cut_id().expect("cut operation").as_str();
     conn.execute(
         "INSERT INTO runner_move_cut VALUES (?1,?2,?3) ON CONFLICT(cut_id) DO UPDATE SET step=excluded.step",
@@ -259,7 +268,7 @@ pub(super) fn active_freezes(db: &SqliteStore) -> Result<BTreeMap<String, String
     })?)
 }
 
-fn read_json<T: serde::de::DeserializeOwned>(
+pub(super) fn read_json<T: serde::de::DeserializeOwned>(
     row: &rusqlite::Row<'_>,
     col: usize,
 ) -> rusqlite::Result<T> {

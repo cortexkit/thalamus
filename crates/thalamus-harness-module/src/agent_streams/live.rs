@@ -113,13 +113,8 @@ impl SubcDoor {
             }
         }
     }
-}
-
-#[async_trait::async_trait]
-impl Resolver for SubcDoor {
-    async fn resolve(&self, agent: &str) -> Result<Resolution, DoorError> {
-        const METHOD: &str = "agent.resolve";
-        let body = json!({"method": METHOD, "params": {"agent_id": agent}})
+    pub(crate) async fn entorhinal(&self, method: &str, params: Value) -> Result<Value, DoorError> {
+        let body = json!({"method": method, "params": params})
             .to_string()
             .into_bytes();
         let reply = self
@@ -149,7 +144,16 @@ impl Resolver for SubcDoor {
             )
             .await
             .map_err(|error| call_failure(&error))?;
-        reply_result(METHOD, &reply).map(|result| Resolution::from_result(&result))
+        reply_result(method, &reply)
+    }
+}
+
+#[async_trait::async_trait]
+impl Resolver for SubcDoor {
+    async fn resolve(&self, agent: &str) -> Result<Resolution, DoorError> {
+        self.entorhinal("agent.resolve", json!({"agent_id": agent}))
+            .await
+            .map(|result| Resolution::from_result(&result))
     }
 }
 

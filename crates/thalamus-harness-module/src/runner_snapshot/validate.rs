@@ -45,7 +45,7 @@ pub(super) fn dangling(table: &str, key: impl std::fmt::Debug) -> Error {
     )
 }
 
-pub(super) fn document(tx: &Transaction<'_>, snapshot: &Snapshot) -> Result<(), Error> {
+pub(super) fn document(tx: &Connection, snapshot: &Snapshot) -> Result<(), Error> {
     let record = Value::Object(snapshot.session.clone());
     session::check_members(&record)?;
     session::check_identity(&snapshot.session_ref, &snapshot.session)?;

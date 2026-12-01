@@ -1447,7 +1447,7 @@ async fn run_inner(
                 events,
                 store.clone(),
                 door.clone(),
-                opencode2_host,
+                opencode2_host.clone(),
                 claude_code
                     .as_ref()
                     .map(|_| crate::claude_code::process::PINNED_VERSION.to_owned()),
@@ -1455,6 +1455,15 @@ async fn run_inner(
                 crate::agent_data::STREAM_NAMING,
             ) {
                 Ok((ready, mut producer)) => {
+                    if crate::agent_data::DECLARED {
+                        runner.set_move_receiver(crate::agent_data::receive::Receiver::new(
+                            &root,
+                            door.clone(),
+                            door.clone(),
+                            opencode2_host
+                                .map(|host| host as Arc<dyn crate::agent_data::receive::Host>),
+                        ));
+                    }
                     producer.discard = Some(crate::agent_streams::discard::Service::start(
                         store,
                         door.clone(),

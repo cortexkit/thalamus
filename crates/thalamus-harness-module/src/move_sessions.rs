@@ -190,6 +190,7 @@ pub(crate) const TABLES: &[(&str, Treatment, SnapshotTreatment)] =
         ("harness_runner_session", SessionRecord, Session),
         ("runner_move_cut", NotMoved("the source's agent-data cut state"), Local),
         ("runner_move_reply", NotMoved("the source's agent-data replies"), Local),
+        ("runner_move_receive", Refused("a staged computer import"), Local),
         (
             "runner_move_freeze",
             Refused("the session is frozen for an agent-data cut"),

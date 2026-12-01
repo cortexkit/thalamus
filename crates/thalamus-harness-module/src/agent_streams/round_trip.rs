@@ -191,6 +191,17 @@ pub(crate) async fn check_move_cut(
         .unwrap();
     assert!(super::is_agent_head(&record));
 
+    let source = if ref_kind == "opencode2-session" {
+        let head = super::producer::head_of(&reference, &record).unwrap();
+        Some(crate::runner_snapshot::Source {
+            agent_id: "real-host-move-test".into(),
+            harness: crate::opencode2::HARNESS.into(),
+            host_version: hosts.version(&head).await.unwrap(),
+        })
+    } else {
+        None
+    };
+
     let door = Arc::new(StandInDoor::new());
     let producer = super::producer::spawn(Parts {
         store: runner.move_store_for_test(),
@@ -248,7 +259,7 @@ pub(crate) async fn check_move_cut(
     assert_eq!(refusal.code, "session_moving");
     assert_eq!(refusal.detail.unwrap(), json!({"cutId":cut}));
 
-    let expected = runner.move_snapshot_for_test(&reference);
+    let expected = runner.move_snapshot_with_source_for_test(&reference, source);
     let exported: ExportReply =
         serde_json::from_value(runner.agent_data(req("agent_data.export")).await.unwrap()).unwrap();
     let [exported] = exported.items.as_slice() else {

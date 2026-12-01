@@ -44,6 +44,10 @@ impl Runner {
         let _ = self.move_cover.set(cover);
     }
 
+    pub(crate) fn set_move_receiver(&self, receiver: data::receive::Receiver) {
+        let _ = self.move_receiver.set(receiver);
+    }
+
     #[cfg(test)]
     pub(crate) fn move_store_for_test(&self) -> std::sync::Arc<cortexkit_store::SqliteStore> {
         self.store.cuts.db.clone()
@@ -51,9 +55,20 @@ impl Runner {
 
     #[cfg(test)]
     pub(crate) fn move_snapshot_for_test(&self, reference: &str) -> Vec<u8> {
+        self.move_snapshot_with_source_for_test(reference, None)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn move_snapshot_with_source_for_test(
+        &self,
+        reference: &str,
+        source: Option<crate::runner_snapshot::Source>,
+    ) -> Vec<u8> {
         self.store
             .snapshot(reference, |tx| {
-                Ok(crate::runner_snapshot::snapshot(tx.tx, reference))
+                Ok(crate::runner_snapshot::snapshot_with_source(
+                    tx.tx, reference, source,
+                ))
             })
             .unwrap()
             .unwrap()
@@ -128,17 +143,56 @@ impl Runner {
         let cut_id = request.cut_id().expect("state-changing cut op").as_str();
         let _cut = cuts.lock(cut_id).await;
         if let Some(reply) = cuts.next(&request)? {
+            if matches!(
+                request.op(),
+                cortexkit_role_agent_data::Op::Activate | cortexkit_role_agent_data::Op::Abort
+            ) {
+                if let Some(receiver) = self.move_receiver.get() {
+                    receiver.remove_files(cut_id);
+                }
+            }
             return Ok(reply);
         }
         match &request {
             Request::Prepare(req) => self.move_prepare(&request, req).await,
             Request::Abort(req) => {
                 self.finish_started_exports(req).await?;
+                if let Some(receiver) = self.move_receiver.get() {
+                    receiver.check_abort(cuts, cut_id).await?;
+                }
                 let reply = data::value(EmptyReply::new());
                 cuts.finish_abort(&request, &reply)?;
+                if let Some(receiver) = self.move_receiver.get() {
+                    receiver.remove_files(cut_id);
+                }
                 Ok(reply)
             }
             Request::Export(req) => self.move_export(&request, req).await,
+            Request::Import(req) | Request::Activate(req) => {
+                let receiver = self
+                    .move_receiver
+                    .get()
+                    .ok_or_else(|| data::unsupported(request.op()))?;
+                // A first head start and a move must not both create the same session.
+                // Lock in ref order so concurrent cuts with overlapping sets cannot deadlock.
+                let mut keys: Vec<_> = req
+                    .refs
+                    .as_slice()
+                    .iter()
+                    .map(|reference| reference.r#ref.as_str())
+                    .collect();
+                keys.sort_unstable();
+                keys.dedup();
+                let mut gates = Vec::with_capacity(keys.len());
+                for key in keys {
+                    gates.push(self.send_gate(key).await);
+                }
+                if matches!(request, Request::Import(_)) {
+                    receiver.import(cuts, &request, req).await
+                } else {
+                    receiver.activate(cuts, &request, req).await
+                }
+            }
             Request::Release(req) => {
                 self.move_sessions(&req.refs)?;
                 Err(data::unsupported(request.op()))
@@ -150,14 +204,16 @@ impl Runner {
     fn move_sessions(&self, refs: &Refs) -> Result<Vec<SessionRecord>, ErrorBody> {
         refs.as_slice()
             .iter()
-            .map(|reference| {
-                let session = self
-                    .store
-                    .snapshot(&reference.r#ref, |tx| tx.session::<SessionRecord>())
-                    .map_err(cuts::store_error)?;
-                held_session(reference, session)
-            })
+            .map(|reference| self.move_session(reference))
             .collect()
+    }
+
+    fn move_session(&self, reference: &Ref) -> Result<SessionRecord, ErrorBody> {
+        let session = self
+            .store
+            .snapshot(&reference.r#ref, |tx| tx.session::<SessionRecord>())
+            .map_err(cuts::store_error)?;
+        held_session(reference, session)
     }
 
     fn move_busy(&self, refs: &Refs) -> Result<Value, ErrorBody> {
@@ -440,12 +496,30 @@ fn snapshot_for_export(
                     "the session's harness history is not available",
                 )));
             };
-            Ok(crate::runner_snapshot::snapshot(tx.tx, key)
-                .map(|snapshot| (head, snapshot))
-                .map_err(|error| match error {
-                    crate::runner_snapshot::Error::Sql(error) => cuts::store_error(error),
-                    _ => export_refusal(error.code(), error.to_string()),
-                }))
+            let source = if matches!(head.source, agent_streams::sources::Source::Records { .. }) {
+                // The cursor keeps the stream header's version even after a checkpoint
+                // trims the header. It also keeps a resumed export byte-for-byte stable.
+                let host_version: String = tx.tx.query_row(
+                    "SELECT host_version FROM harness_runner_move_stream WHERE session_ref=?1",
+                    [key],
+                    |row| row.get(0),
+                )?;
+                Some(crate::runner_snapshot::Source {
+                    agent_id: session.launch.agent.expect("held head has an agent"),
+                    harness: session.harness,
+                    host_version,
+                })
+            } else {
+                None
+            };
+            Ok(
+                crate::runner_snapshot::snapshot_with_source(tx.tx, key, source)
+                    .map(|snapshot| (head, snapshot))
+                    .map_err(|error| match error {
+                        crate::runner_snapshot::Error::Sql(error) => cuts::store_error(error),
+                        _ => export_refusal(error.code(), error.to_string()),
+                    }),
+            )
         })
         .map_err(cuts::store_error)?
 }

@@ -1673,6 +1673,34 @@ impl Runner {
         let folder = binding
             .project_root()
             .map(|root| root.to_string_lossy().into_owned());
+        let moving = if crate::agent_data::DECLARED || cfg!(test) {
+            self.store.read(session_ref, |tx| {
+                crate::agent_data::receive::admission(tx.tx, session_ref)
+            })?
+        } else {
+            None
+        };
+        let head = if let Some((activated, pending)) = &moving {
+            let matches_scope = binding.stamp.as_ref().is_some_and(|stamp| {
+                stamp.kind == subc_protocol::scope::ScopeKind::Head
+                    && stamp.attributes.agent_id.as_deref() == Some(&pending.agent)
+                    && stamp.project_id.as_deref() == Some(&pending.folder.project)
+            });
+            if !activated
+                || head.is_none()
+                || !matches_scope
+                || !binding
+                    .attested()
+                    .is_some_and(crate::module_identity::is_prefrontal)
+                || folder.as_deref() != Some(&pending.folder.path)
+            {
+                return Err(Refusal::new("session_moving",
+                    "the imported head must be activated and started by its owner in its staged project folder", None));
+            }
+            Some(NativeSessionId(pending.native.clone()))
+        } else {
+            head
+        };
         let no_folder = || {
             let problem = if binding.stamp.is_none() {
                 "scope_required"
@@ -2180,6 +2208,16 @@ impl Runner {
             let written = self.store.write(session_ref, |tx| {
                 tx.activate_setup_lifetime(&session.lineage)?;
                 tx.put_session(&session, now)?;
+                // Prefrontal's head start creates the receiver record with its local plan.
+                // The portable indexes must land with it, before any driver can ingest.
+                let lineage = if moving.is_some() {
+                    crate::agent_data::receive::take_pending(tx.tx, session_ref)?;
+                    tx.session::<SessionRecord>()?
+                        .ok_or(rusqlite::Error::InvalidQuery)?
+                        .lineage
+                } else {
+                    session.lineage.clone()
+                };
                 tx.save_tool_catalogs(
                     self.discovers_tools_on(&session.harness),
                     session.baseline.applied_generation,
@@ -2192,7 +2230,7 @@ impl Runner {
                     &reference_slots,
                 )?;
                 tx.reset_user_commands(interactive)?;
-                tx.event(json!({"event": "host_started", "lineage_id": session.lineage}));
+                tx.event(json!({"event": "host_started", "lineage_id": lineage}));
                 Ok(())
             });
             if let Err(error) = written {

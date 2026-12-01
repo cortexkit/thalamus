@@ -43,6 +43,7 @@ impl Container {
 #[derive(Default)]
 struct Inner {
     containers: HashMap<String, Container>,
+    cuts: HashMap<(String, String), Cut>,
     /// Refusals to answer, in order, for the next calls of their method.
     refusals: VecDeque<(String, String, Value)>,
     stalled: HashSet<String>,
@@ -56,6 +57,13 @@ struct Inner {
     /// `session.cover` say `cloudBackup: false`, and retention calls are refused
     /// `cloud_backup_off`.
     backup_off: bool,
+}
+
+struct Cut {
+    bytes: Vec<u8>,
+    floor: u64,
+    midstate: super::door::Midstate,
+    digest: String,
 }
 
 #[derive(Default)]
@@ -161,6 +169,29 @@ impl StandInDoor {
         self.lock().calls.iter().filter(|m| *m == method).count()
     }
 
+    #[cfg(test)]
+    pub(crate) fn seal_for_move(&self, cut: &str, reference: &str, end: u64) {
+        let mut inner = self.lock();
+        let container = &inner.containers[reference];
+        assert!(end <= container.cloud);
+        let item = Cut {
+            bytes: container.bytes[..(end - container.floor) as usize].to_vec(),
+            floor: container.floor,
+            midstate: hash::midstate(&container.floor_state),
+            digest: container.state_at(end).unwrap().hex(),
+        };
+        inner.cuts.insert((cut.into(), reference.into()), item);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn misreport_cut_digest(&self, cut: &str, reference: &str) {
+        self.lock()
+            .cuts
+            .get_mut(&(cut.into(), reference.into()))
+            .unwrap()
+            .digest = "0".repeat(64);
+    }
+
     fn execute(&self, method: &str, params: &Value) -> Result<Value, DoorError> {
         let mut inner = self.lock();
         inner.calls.push(method.into());
@@ -173,6 +204,28 @@ impl StandInDoor {
             .filter(|reference| reference.len() == 32 && unhex(reference).is_some())
             .ok_or_else(|| refusal("invalid_request", json!({"field": "sessionRef"})))?
             .to_owned();
+        if method == "session.read" {
+            if let Some(cut) = params["cutId"].as_str() {
+                let cut = inner
+                    .cuts
+                    .get(&(cut.to_owned(), container))
+                    .ok_or_else(|| refusal("cut_import_pending", Value::Null))?;
+                let from = params["fromOffset"].as_u64().unwrap();
+                let limit = params["limit"].as_u64().unwrap();
+                assert!(limit <= PAYLOAD_CAP as u64);
+                let end = cut.floor + cut.bytes.len() as u64;
+                if from < cut.floor {
+                    return Err(refusal("below_floor", json!({"floor": cut.floor})));
+                }
+                if from > end {
+                    return Err(refusal("offset_out_of_range", json!({"streamEnd": end})));
+                }
+                let to = (from + limit).min(end);
+                let page = &cut.bytes[(from - cut.floor) as usize..(to - cut.floor) as usize];
+                return Ok(json!({"bytes":hex(page), "fromOffset":from, "endOffset":to,
+                    "streamEnd":end, "digest":cut.digest, "floor":cut.floor, "midstate":cut.midstate}));
+            }
+        }
         let instant_cloud = inner.instant_cloud;
         let backup_off = inner.backup_off;
         let c = inner.containers.entry(container).or_default();

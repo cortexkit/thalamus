@@ -1,0 +1,370 @@
+use super::*;
+use crate::agent_streams::{
+    frame::{encode, Kind},
+    stand_in::StandInDoor,
+};
+use serde_json::{json, value::RawValue};
+use std::sync::{
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+    Mutex,
+};
+
+const CUT: &str = "00000000000000000000000000000042";
+const NATIVE: &str = "ses_incoming";
+const VERSION: &str = "2.4.3";
+
+#[derive(Default)]
+struct Server {
+    info: Mutex<Option<Value>>,
+    messages: Mutex<Vec<String>>,
+    imports: AtomicUsize,
+    stop_after_write: AtomicBool,
+    written: tokio::sync::Notify,
+}
+
+struct HostFixture(Arc<Server>);
+
+#[async_trait::async_trait]
+impl Host for HostFixture {
+    async fn connect(&self) -> Result<Arc<dyn host::Server>, ErrorBody> {
+        Ok(self.0.clone())
+    }
+}
+
+#[async_trait::async_trait]
+impl host::Server for Server {
+    async fn version(&self) -> Result<String, ErrorBody> {
+        Ok(VERSION.into())
+    }
+
+    async fn session_info(&self, native: &str) -> Result<Option<Value>, ErrorBody> {
+        assert_eq!(native, NATIVE);
+        Ok(self.info.lock().unwrap().clone())
+    }
+
+    async fn import(&self, bytes: Vec<u8>) -> Result<Value, ErrorBody> {
+        #[derive(Deserialize)]
+        struct Body {
+            info: Value,
+            location: Value,
+            messages: Vec<Box<RawValue>>,
+        }
+        let body: Body = serde_json::from_slice(&bytes).unwrap();
+        self.imports.fetch_add(1, Ordering::SeqCst);
+        let mut info = body.info;
+        info["location"] = body.location;
+        *self.info.lock().unwrap() = Some(info.clone());
+        *self.messages.lock().unwrap() = body
+            .messages
+            .iter()
+            .map(|message| message.get().to_owned())
+            .collect();
+        if self.stop_after_write.load(Ordering::SeqCst) {
+            self.written.notify_one();
+            std::future::pending::<()>().await;
+        }
+        Ok(info)
+    }
+
+    async fn messages(
+        &self,
+        _: &str,
+        cursor: Option<&str>,
+    ) -> Result<(Vec<Box<RawValue>>, Option<String>), ErrorBody> {
+        let at = cursor.map_or(0, |cursor| cursor.parse::<usize>().unwrap());
+        let messages = self.messages.lock().unwrap();
+        let page = messages
+            .get(at)
+            .map(|row| RawValue::from_string(row.clone()).unwrap())
+            .into_iter()
+            .collect();
+        let next = (at + 1 < messages.len()).then(|| (at + 1).to_string());
+        Ok((page, next))
+    }
+}
+
+struct Fixture {
+    local: crate::runner::stand_in::Fixture,
+    door: Arc<StandInDoor>,
+    server: Arc<Server>,
+    reference: String,
+    end: u64,
+    project: PathBuf,
+}
+
+impl Fixture {
+    async fn new(version: &str, trimmed: bool) -> Self {
+        let local = crate::runner::stand_in::fixture();
+        let reference = crate::move_sessions::session_ref(crate::MODULE_ID, "opencode2", NATIVE);
+        let mut source_db = Connection::open_in_memory().unwrap();
+        for (_, chain) in crate::store_schema::CHAINS {
+            for migration in chain {
+                source_db.execute_batch(migration.statements).unwrap();
+            }
+        }
+        let source = source_db.transaction().unwrap();
+        let session = json!({"harness":"opencode2", "session":NATIVE,"lineage":"line","lineage_no":1,"last_activity":100});
+        source
+            .execute(
+                "INSERT INTO harness_runner_session VALUES (?1,?2,100)",
+                params![reference, session.to_string()],
+            )
+            .unwrap();
+        source.execute("INSERT INTO harness_runner_lineage(session_ref,lineage,entry_count) VALUES (?1,'line',1)", [&reference]).unwrap();
+        source.execute("INSERT INTO harness_runner_window(session_ref,lineage,first_ordinal) VALUES (?1,'line',1)", [&reference]).unwrap();
+        let snapshot = runner_snapshot::snapshot_with_source(
+            &source,
+            &reference,
+            Some(runner_snapshot::Source {
+                agent_id: "agent-1".into(),
+                harness: "opencode2".into(),
+                host_version: version.into(),
+            }),
+        )
+        .unwrap();
+
+        let door = Arc::new(StandInDoor::uploading());
+        let transport = Door::new(door.clone());
+        let header = json!({"format":1, "harness":"opencode2", "session_ref":reference,"native_session":NATIVE,"host_version":version});
+        let info = json!({"id":NATIVE, "location":{"directory":"/sender"}});
+        let messages = json!([{"id":"m1","type":"user","text":"hi"},{"id":"m2","type":"assistant","text":"done"}]);
+        let frames = [
+            encode(Kind::Header, &serde_json::to_vec(&header).unwrap()),
+            encode(
+                Kind::RecordSnapshot,
+                &serde_json::to_vec(&json!({"info":info,"messages":messages})).unwrap(),
+            ),
+            encode(Kind::RunnerState, &snapshot),
+        ];
+        let mut end = 0;
+        for frame in &frames {
+            end = transport
+                .admit(&reference, end, frame)
+                .await
+                .unwrap()
+                .durable_offset;
+        }
+        if trimmed {
+            let floor = frames[0].len() as u64;
+            transport
+                .checkpoint(&reference, floor, floor + frames[1].len() as u64)
+                .await
+                .unwrap();
+            assert_eq!(transport.trim(&reference, floor).await.unwrap().1, floor);
+        }
+        door.seal_for_move(CUT, &reference, end);
+        let project = local._dir.path().join("project-on-receiver");
+        fs::create_dir(&project).unwrap();
+        let rig = Self {
+            local,
+            door,
+            server: Arc::default(),
+            reference,
+            end,
+            project,
+        };
+        rig.configure();
+        rig
+    }
+
+    fn configure(&self) {
+        self.local.runner.set_move_receiver(Receiver::new(
+            self.local._dir.path(),
+            self.door.clone(),
+            Arc::new(TestInventory {
+                roots: vec![test_root(&self.project, "bound")],
+                resolves: "the-project",
+            }),
+            Some(Arc::new(HostFixture(self.server.clone()))),
+        ));
+    }
+
+    fn request(&self, op: &str) -> Request {
+        Request::decode(
+            &format!("agent_data.{op}"),
+            &json!({"cutId":CUT,"refs":[{"ref_kind":REF_KIND,"ref":self.reference}]}),
+        )
+        .unwrap()
+    }
+
+    async fn call(&self, op: &str) -> Result<Value, ErrorBody> {
+        self.local.runner.agent_data(self.request(op)).await
+    }
+
+    fn writes(&self) -> (bool, bool) {
+        self.local.store.with_read(|conn| conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM harness_runner_pending_import WHERE session_ref=?1),
+             EXISTS(SELECT 1 FROM harness_runner_session WHERE session_ref=?1)", [&self.reference], |r| Ok((r.get(0)?, r.get(1)?)),
+        )).unwrap()
+    }
+
+    fn stage_exists(&self) -> bool {
+        self.local
+            ._dir
+            .path()
+            .join("agent-move-staging")
+            .join(CUT)
+            .exists()
+    }
+}
+
+#[test]
+fn only_a_proven_version_pair_is_accepted() {
+    check_version("2.4.3", "2.4.3").unwrap();
+    let refused = check_version("2.4.2", "2.4.3").unwrap_err();
+    assert_eq!(refused.code, RefusalCode::IncompatibleVersion);
+    assert_eq!(
+        refused.detail.unwrap(),
+        serde_json::json!({"found":"2.4.2","required":"2.4.3"})
+    );
+}
+
+#[tokio::test]
+async fn version_refusal_does_not_leave_staging() {
+    let rig = Fixture::new("2.4.2", true).await;
+    assert_eq!(
+        rig.call("import").await.unwrap_err().code,
+        RefusalCode::IncompatibleVersion
+    );
+    assert_eq!(rig.call("status").await.unwrap(), json!({"step":"none"}));
+    assert!(!rig.stage_exists());
+    assert_eq!(rig.writes(), (false, false));
+    assert_eq!(rig.server.imports.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn wrong_engram_digest_refuses_before_importing() {
+    let rig = Fixture::new(VERSION, false).await;
+    rig.door.misreport_cut_digest(CUT, &rig.reference);
+    assert_eq!(
+        rig.call("import").await.unwrap_err().code,
+        RefusalCode::DigestMismatch
+    );
+    assert_eq!(rig.call("status").await.unwrap(), json!({"step":"none"}));
+    assert!(!rig.stage_exists());
+    assert_eq!(rig.writes(), (false, false));
+}
+
+#[tokio::test]
+async fn repeat_import_and_activate_after_restart_do_not_use_the_door_or_post_twice() {
+    let mut rig = Fixture::new(VERSION, true).await;
+    let imported = rig.call("import").await.unwrap();
+    assert_eq!(imported["items"][0]["endOffset"], rig.end);
+    let read = rig.door.calls("session.read");
+    assert!(read >= 2, "must have discovered the trimmed floor");
+    assert_eq!(rig.writes(), (false, false));
+    assert_eq!(rig.server.imports.load(Ordering::SeqCst), 0);
+    rig.local.restart();
+    rig.configure();
+    assert_eq!(rig.call("import").await.unwrap(), imported);
+    assert_eq!(rig.door.calls("session.read"), read);
+    let activated = rig.call("activate").await.unwrap();
+    assert_eq!(activated, json!({}));
+    assert_eq!(rig.writes(), (true, false));
+    assert!(!rig.stage_exists());
+    rig.local.restart();
+    rig.configure();
+    assert_eq!(rig.call("activate").await.unwrap(), activated);
+    assert_eq!(rig.call("import").await.unwrap(), imported);
+    assert_eq!(
+        rig.call("status").await.unwrap(),
+        json!({"step":"activated"})
+    );
+    assert_eq!(rig.server.imports.load(Ordering::SeqCst), 1);
+    assert_eq!(rig.door.calls("session.read"), read);
+}
+
+#[tokio::test]
+async fn abort_before_native_intent_drops_only_the_private_staging() {
+    let rig = Fixture::new(VERSION, false).await;
+    rig.call("import").await.unwrap();
+    assert!(rig.stage_exists());
+    assert_eq!(rig.call("abort").await.unwrap(), json!({}));
+    assert_eq!(rig.call("abort").await.unwrap(), json!({}));
+    assert_eq!(
+        rig.call("activate").await.unwrap_err().code,
+        RefusalCode::InvalidState
+    );
+    assert!(!rig.stage_exists());
+    assert_eq!(rig.writes(), (false, false));
+    assert_eq!(rig.server.imports.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn crash_after_native_write_rolls_forward_to_one_clean_pending_import() {
+    let mut rig = Fixture::new(VERSION, false).await;
+    rig.call("import").await.unwrap();
+    rig.server.stop_after_write.store(true, Ordering::SeqCst);
+    {
+        let activate = rig.call("activate");
+        tokio::pin!(activate);
+        tokio::select! {
+            result = &mut activate => panic!("activation answered before the crash: {result:?}"),
+            _ = tokio::time::timeout(std::time::Duration::from_secs(5), rig.server.written.notified()) => {
+                assert_eq!(rig.server.imports.load(Ordering::SeqCst), 1);
+            }
+        }
+    }
+    rig.local.restart();
+    rig.configure();
+    assert_eq!(rig.writes(), (false, false));
+    assert_eq!(
+        rig.call("status").await.unwrap(),
+        json!({"step":"imported"})
+    );
+    assert_eq!(
+        rig.call("abort").await.unwrap_err().code,
+        RefusalCode::Unavailable
+    );
+    assert!(rig.stage_exists());
+    assert_eq!(rig.call("activate").await.unwrap(), json!({}));
+    assert_eq!(rig.writes(), (true, false));
+    assert_eq!(rig.server.imports.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn changed_staging_refuses_activate_and_abort_before_touching_native_data() {
+    let rig = Fixture::new(VERSION, false).await;
+    rig.call("import").await.unwrap();
+    fs::write(
+        rig.local
+            ._dir
+            .path()
+            .join("agent-move-staging")
+            .join(CUT)
+            .join(&rig.reference),
+        b"corrupt",
+    )
+    .unwrap();
+    assert_eq!(
+        rig.call("activate").await.unwrap_err().code,
+        RefusalCode::DigestMismatch
+    );
+    assert_eq!(
+        rig.call("abort").await.unwrap_err().code,
+        RefusalCode::DigestMismatch
+    );
+    assert_eq!(
+        rig.call("status").await.unwrap(),
+        json!({"step":"imported"})
+    );
+    assert_eq!(rig.writes(), (false, false));
+    assert_eq!(rig.server.imports.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_native_copy_without_this_cuts_intent_is_not_taken_over() {
+    let rig = Fixture::new(VERSION, false).await;
+    rig.call("import").await.unwrap();
+    *rig.server.info.lock().unwrap() = Some(json!({"id":NATIVE}));
+    let error = rig.call("activate").await.unwrap_err();
+    assert_eq!(error.code, RefusalCode::LocalAdvanced);
+    assert!(error.message.contains("moving back"));
+    assert_eq!(rig.writes(), (false, false));
+    assert_eq!(rig.server.imports.load(Ordering::SeqCst), 0);
+    rig.call("abort").await.unwrap();
+    assert_eq!(
+        rig.server.info.lock().unwrap().as_ref().unwrap()["id"],
+        NATIVE
+    );
+}

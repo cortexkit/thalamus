@@ -120,7 +120,7 @@ impl Offsets {
 
 /// `session.digest`'s answer: SHA-256 over `[0, end)`, and the committed trim floor with
 /// the hash state there.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize, serde::Serialize)]
 pub struct Digest {
     pub end: u64,
     pub digest: String,
@@ -143,6 +143,39 @@ pub struct Page {
     pub from_offset: u64,
     pub end_offset: u64,
     pub stream_end: u64,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReadReply {
+    bytes: String,
+    from_offset: u64,
+    end_offset: u64,
+    stream_end: u64,
+}
+
+impl ReadReply {
+    fn page(self, from: u64, limit: u64) -> Result<Page, DoorError> {
+        let bytes = unhex(&self.bytes)
+            .ok_or_else(|| DoorError::malformed("session.read", "bytes are not lowercase hex"))?;
+        if self.from_offset != from
+            || self.end_offset.checked_sub(from) != Some(bytes.len() as u64)
+            || bytes.len() as u64 > limit
+            || self.end_offset > self.stream_end
+            || (bytes.is_empty() && from != self.stream_end)
+        {
+            return Err(DoorError::malformed(
+                "session.read",
+                "the page doesn't match its request",
+            ));
+        }
+        Ok(Page {
+            bytes,
+            from_offset: from,
+            end_offset: self.end_offset,
+            stream_end: self.stream_end,
+        })
+    }
 }
 
 /// The door's methods over a [`Transport`], each checking its reply's shape.
@@ -246,40 +279,53 @@ impl<T: Transport + ?Sized> Door<T> {
 
     /// One page of at most `limit` bytes from `from`.
     pub async fn read(&self, container: &str, from: u64, limit: u64) -> Result<Page, DoorError> {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Reply {
-            bytes: String,
-            from_offset: u64,
-            end_offset: u64,
-            stream_end: u64,
-        }
         let limit = limit.clamp(1, PAYLOAD_CAP as u64);
-        let reply: Reply = self
+        let reply: ReadReply = self
             .call(
                 "session.read",
                 json!({"sessionRef": container, "fromOffset": from, "limit": limit}),
             )
             .await?;
-        let bytes = unhex(&reply.bytes)
-            .ok_or_else(|| DoorError::malformed("session.read", "bytes are not lowercase hex"))?;
-        if reply.from_offset != from
-            || reply.end_offset.checked_sub(from) != Some(bytes.len() as u64)
-            || bytes.len() as u64 > limit
-            || reply.end_offset > reply.stream_end
-            || (bytes.is_empty() && from != reply.stream_end)
-        {
+        reply.page(from, limit)
+    }
+
+    /// Read one page under a sealed cut; the door authenticates the cut's digest and floor.
+    pub(crate) async fn read_cut(
+        &self,
+        cut: &str,
+        container: &str,
+        from: u64,
+    ) -> Result<(Page, Digest), DoorError> {
+        #[derive(Deserialize)]
+        struct CutReply {
+            #[serde(flatten)]
+            data: ReadReply,
+            digest: String,
+            floor: u64,
+            midstate: Midstate,
+        }
+        let limit = PAYLOAD_CAP as u64;
+        let reply: CutReply = self
+            .call(
+                "session.read",
+                json!({
+                    "cutId": cut, "sessionRef": container, "fromOffset": from, "limit": limit,
+                }),
+            )
+            .await?;
+        if !is_digest(&reply.digest) || reply.floor > from {
             return Err(DoorError::malformed(
                 "session.read",
-                "the page doesn't match its request",
+                "invalid cut digest or floor",
             ));
         }
-        Ok(Page {
-            bytes,
-            from_offset: reply.from_offset,
-            end_offset: reply.end_offset,
-            stream_end: reply.stream_end,
-        })
+        let digest = Digest {
+            end: reply.data.stream_end,
+            digest: reply.digest,
+            floor: reply.floor,
+            midstate: reply.midstate,
+        };
+        Ok((reply.data.page(from, limit)?, digest))
     }
 
     /// Declare `[start, end)` a self-contained checkpoint. Engram keeps the larger end

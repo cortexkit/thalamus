@@ -32,10 +32,14 @@ const AGENT_DATA_MIGRATIONS: &[Migration] = &[Migration {
         include_str!("agent_streams/session_ref.sql")
     ),
 }];
+const MOVE_RECEIVE_MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    statements: include_str!("agent_data/receive/schema.sql"),
+}];
 
 pub(crate) const LEGACY_LEDGER: &str = "harness_ledger";
 
-pub(crate) const CHAINS: [(&str, &[Migration]); 6] = [
+pub(crate) const CHAINS: [(&str, &[Migration]); 7] = [
     (
         thalamus_high_water::NAMESPACE,
         thalamus_high_water::MIGRATIONS,
@@ -47,6 +51,7 @@ pub(crate) const CHAINS: [(&str, &[Migration]); 6] = [
     ("thalamus", MODULE_MIGRATIONS),
     ("thalamus_routing_admissions", ROUTING_ADMISSION_MIGRATIONS),
     ("thalamus_agent_data", AGENT_DATA_MIGRATIONS),
+    ("thalamus_move_receive", MOVE_RECEIVE_MIGRATIONS),
     ("thalamus_stream_discard", STREAM_DISCARD_MIGRATIONS),
 ];
 
