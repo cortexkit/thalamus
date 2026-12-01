@@ -1416,6 +1416,7 @@ async fn cause_noncompacting_requests_capture_zero_view_and_the_existing_floor()
                 through_mid: "floor-entry".into(),
                 through_ordinal: 0,
                 tools_digest: "stored-tools".into(),
+                signed_parts: None,
             })
         })
         .unwrap();

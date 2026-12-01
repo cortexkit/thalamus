@@ -1,5 +1,4 @@
 use cortexkit_role_compaction::read::{Detail, Entry, ReadRequest, Select};
-use cortexkit_role_compaction::setup::ModelRef;
 use cortexkit_role_compaction::view::{Edit, EditOp, View};
 use cortexkit_role_compaction::wire::codes;
 use serde_json::json;
@@ -22,7 +21,7 @@ fn entries() -> Vec<Entry> {
 }
 
 fn opus_rules() -> cortexkit_role_compaction::rules::ProviderRules {
-    rules(&ModelRef::new("anthropic", "claude-opus-5-5"))
+    rules("claude-opus-5-5", None)
 }
 
 /// The module the daemon attested for the route these calls come on.

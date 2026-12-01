@@ -292,8 +292,13 @@ pub fn host_plan(
         None => std::borrow::Cow::Borrowed(&[][..]),
     };
     let checked = signed_floor::check_floor(floor);
-    if let Some(floor) = floor.filter(|_| signed_floor::strips_under(rules)) {
-        let drops = signed_floor::drop_edits(entries, &floor.through_mid, &edits);
+    if let Some(floor) = floor {
+        let drops = signed_floor::drop_edits(
+            entries,
+            &floor.through_mid,
+            &edits,
+            floor.signed_parts.is_some(),
+        );
         edits.to_mut().extend(drops);
     }
     let items = {
@@ -307,9 +312,18 @@ pub fn host_plan(
         match view.filter(|view| strips_new_signed(view)) {
             // Most steps invalidate no signed part: the edits' own plan is the plan.
             Some(view)
-                if !cortexkit_compaction_view::rules::invalid_signed_parts(
-                    entries, &edits, rules, checked,
+                if !cortexkit_compaction_view::rules::invalid_signed_parts_at(
+                    plan_version,
+                    entries,
+                    &edits,
+                    rules,
+                    checked,
                 )
+                .unwrap_or_else(|| {
+                    cortexkit_compaction_view::rules::invalid_signed_parts(
+                        entries, &edits, rules, checked,
+                    )
+                })
                 .is_empty() =>
             {
                 let planning = planning_view(view, edits);

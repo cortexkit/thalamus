@@ -322,6 +322,9 @@ impl Runner {
                 unavailable(format!("the session's signed floor is unreadable: {error}"))
             })?;
         let model = model.ok_or_else(|| unavailable("the session has no model"))?;
+        let preserved_reasoning = self
+            .preserved_reasoning(&model.provider, &model.model)
+            .await;
         let host_model = crate::management::OpenModel {
             provider: model.provider.clone(),
             id: model.model.clone(),
@@ -354,6 +357,7 @@ impl Runner {
                 provider: item.provider.clone(),
                 preset: item.preset.clone(),
                 model,
+                preserved_reasoning,
                 context_window,
                 output_reserve,
                 surface: None,
@@ -2015,15 +2019,19 @@ impl Runner {
             }
             // No compaction provider means a known zero view, not an unknown view.
             // Only read the existing floor here: telemetry must not add request writes.
+            if offered.is_some() {
+                self.refresh_session_reasoning(&session).await;
+            }
+            let bound = self.session_binds_reasoning(&session);
             let catalog_moves_floor = self
                 .offered_catalog(session_ref, &session, offered)?
                 .is_some_and(|catalog| {
-                    super::signed_floor::definitions_move(&session, &catalog.tools)
+                    super::signed_floor::definitions_move(&session, &catalog.tools, bound)
                 });
             if let Ok(floor) = self.store.snapshot(session_ref, |tx| {
                 let moves_floor = session.change.pending.as_ref().is_some_and(|pending| {
                     Some(pending.generation) == offered
-                        && super::signed_floor::change_moves(&session, pending)
+                        && super::signed_floor::change_moves(&session, pending, bound)
                 });
                 if moves_floor || catalog_moves_floor {
                     if let Some((mid, _)) = tx.newest_assistant_entry(&session.lineage, None)? {

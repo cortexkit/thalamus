@@ -49,7 +49,7 @@ pub const SIGNED_FLOOR_UNAVAILABLE: &str = "signed_floor_unavailable";
 /// the newest entry would, and it names an entry every host's mapping holds: a trailing
 /// control row (OpenCode 2's idle and compaction rows) is no entry the strip or the
 /// compaction provider sees.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Floor {
     /// The stable id of the entry the floor goes through. Signed parts in it and in every
     /// entry before it on the active path are left out of every request; a mid the path
@@ -64,6 +64,9 @@ pub struct Floor {
     pub through_ordinal: u64,
     /// The [`ToolSet::digest`] of the tool set in effect from the floor on.
     pub tools_digest: String,
+    /// The rule in effect when the floor was set. Legacy floors cover signed parts only.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed_parts: Option<SignedParts>,
 }
 
 impl Floor {
@@ -72,31 +75,54 @@ impl Floor {
     pub fn contract(&self) -> cortexkit_role_compaction::SignedFloor {
         cortexkit_role_compaction::SignedFloor::new(self.through_mid.clone())
     }
+
+    pub(crate) fn strips(&self, model: Option<&str>) -> bool {
+        self.signed_parts
+            .as_ref()
+            .map_or_else(|| binds(model, None), |rule| *rule != SignedParts::None)
+    }
+
+    pub(crate) fn promoted(&self, rules: &ProviderRules) -> Option<Self> {
+        self.signed_parts.is_none().then(|| Self {
+            signed_parts: Some(rules.signed_parts.clone()),
+            ..self.clone()
+        })
+    }
 }
 
 /// Whether a model's route binds signed reasoning to the request prefix, by the view
 /// library's defaults for the model (the rules every compaction Setup of this runner
 /// declares). An unknown model counts as bound: recording a floor there only ever leaves
 /// out more, never sends a signature the provider rejects.
-pub fn binds(model: Option<&str>) -> bool {
+pub fn binds(model: Option<&str>, preserved_reasoning: Option<bool>) -> bool {
     model.is_none_or(|model| {
-        cortexkit_compaction_view::rules::defaults(model).signed_parts != SignedParts::None
+        crate::neutral::setup::rules(model, preserved_reasoning).signed_parts != SignedParts::None
     })
 }
 
 /// The model a session's requests go to now, as far as its record knows: the route of its
 /// latest request, else the model its host reported, else the one it was launched with.
-fn session_model(session: &super::SessionRecord) -> Option<String> {
+fn session_route(session: &super::SessionRecord) -> Option<(&str, &str)> {
     let routed = session
         .change
         .last_request
         .as_ref()
         .and_then(|mark| mark.route.as_deref())
-        .and_then(|route| route.split_once('/'))
-        .map(|(_, model)| model.to_owned());
+        .and_then(|route| route.split_once('/'));
     routed
-        .or_else(|| session.host_model.as_ref().map(|model| model.id.clone()))
-        .or_else(|| session.launch.model.as_ref().map(|model| model.id.clone()))
+        .or_else(|| {
+            session
+                .host_model
+                .as_ref()
+                .map(|model| (model.provider.as_str(), model.id.as_str()))
+        })
+        .or_else(|| {
+            session
+                .launch
+                .model
+                .as_ref()
+                .map(|model| (model.provider.as_str(), model.id.as_str()))
+        })
 }
 
 /// The tools a session's model is offered by the plan in effect: the definitions its host
@@ -120,18 +146,23 @@ pub(crate) fn offered_tools(session: &super::SessionRecord) -> ToolSet {
 pub(crate) fn change_moves(
     session: &super::SessionRecord,
     pending: &super::session_change::PendingPlan,
+    bound: bool,
 ) -> bool {
-    if !binds(session_model(session).as_deref()) {
+    if !bound {
         return false;
     }
     let Some(definitions) = pending.tool_definitions.as_deref() else {
         return pending.tools_changed;
     };
-    definitions_move(session, definitions)
+    definitions_move(session, definitions, bound)
 }
 
-pub(super) fn definitions_move(session: &super::SessionRecord, definitions: &Value) -> bool {
-    if !binds(session_model(session).as_deref()) {
+pub(super) fn definitions_move(
+    session: &super::SessionRecord,
+    definitions: &Value,
+    bound: bool,
+) -> bool {
+    if !bound {
         return false;
     }
     let after = if session.launch.no_tools {
@@ -160,6 +191,7 @@ pub(crate) fn record(
         through_mid,
         through_ordinal,
         tools_digest,
+        signed_parts: Some(SignedParts::Bound),
     })?;
     Ok(true)
 }
@@ -407,6 +439,10 @@ fn covered<'a>(entries: &'a [Entry], mid: &str) -> &'a [Entry] {
         .map_or(&[][..], |at| &entries[..=at])
 }
 
+fn covered_seal(encrypted: bool, part: &cortexkit_role_compaction::part::Part) -> bool {
+    !part.omitted && (part.seal == Seal::Signed || (encrypted && part.seal == Seal::Encrypted))
+}
+
 /// The view library's `Drop` edit for every signed part of the entries a floor through
 /// `mid` covers, in transcript order, to plan after `edits`, the
 /// view's own edits over `entries` (none without a view). They are the strip
@@ -418,7 +454,7 @@ fn covered<'a>(entries: &'a [Entry], mid: &str) -> &'a [Entry] {
 /// leaving out a covered part would take the last part, or the last tool call, out of an
 /// entry a request must end on, that entry's parts stay. Rendering a view never fails
 /// because of a floor.
-pub fn drop_edits(entries: &[Entry], mid: &str, edits: &[Edit]) -> Vec<Edit> {
+pub fn drop_edits(entries: &[Entry], mid: &str, edits: &[Edit], encrypted: bool) -> Vec<Edit> {
     let named: BTreeSet<(&str, &str)> = edits
         .iter()
         .filter_map(|edit| match &edit.op {
@@ -436,7 +472,7 @@ pub fn drop_edits(entries: &[Entry], mid: &str, edits: &[Edit]) -> Vec<Edit> {
             entry
                 .parts
                 .iter()
-                .filter(|part| !part.omitted && part.seal == Seal::Signed)
+                .filter(|part| covered_seal(encrypted, part))
                 .filter(|part| !named.contains(&(entry.mid.as_str(), part.id.as_str())))
                 .map(|part| {
                     Edit::new(
@@ -503,6 +539,14 @@ struct DropsKey {
     history_version: u64,
 }
 
+struct CachedDrops {
+    key: DropsKey,
+    drops: FloorDropMap,
+    // Recorded only when the final-turn rule retained a covered part. An append can
+    // then let us drop more; it can never make an already-dropped part final again.
+    protected_tail: Option<u64>,
+}
+
 /// The parts each session's floor leaves out of a request rendered without a view, by
 /// session, kept with what they were read from ([`DropsKey`]), and the sessions whose
 /// floor this module start has checked against their tools ([`super::Runner::render_floor`]).
@@ -510,7 +554,7 @@ struct DropsKey {
 /// entries it covers.
 #[derive(Default)]
 pub(crate) struct FloorDrops {
-    drops: std::sync::Mutex<BTreeMap<String, (DropsKey, FloorDropMap)>>,
+    drops: std::sync::Mutex<BTreeMap<String, CachedDrops>>,
     checked: std::sync::Mutex<BTreeSet<String>>,
 }
 
@@ -518,6 +562,21 @@ pub(crate) struct FloorDrops {
 pub(crate) type FloorDropMap = std::sync::Arc<BTreeMap<String, Vec<String>>>;
 
 impl super::Runner {
+    pub(super) async fn refresh_session_reasoning(&self, session: &super::SessionRecord) {
+        if let Some((provider, model)) = session_route(session) {
+            self.preserved_reasoning(provider, model).await;
+        }
+    }
+
+    pub(super) fn session_binds_reasoning(&self, session: &super::SessionRecord) -> bool {
+        session_route(session).is_none_or(|(provider, model)| {
+            binds(
+                Some(model),
+                self.cached_preserved_reasoning(provider, model),
+            )
+        })
+    }
+
     /// The signed floor a request of `session` renders under: the one the store holds, or,
     /// for a run's first request offered a pending change for install (`offered`: OpenCode
     /// 2's plugin confirms an install only once it has rendered that request), the floor
@@ -549,7 +608,7 @@ impl super::Runner {
                 .is_ok_and(|host| host.observes_offered_tools());
         let stored = if first {
             let digest = offered_tools(session).digest();
-            let bound = binds(session_model(session).as_deref());
+            let bound = self.session_binds_reasoning(session);
             let (floor, caught) = self.store.write(session_ref, |tx| {
                 let Some(floor) = tx.signed_floor()? else {
                     return Ok((None, false));
@@ -583,12 +642,15 @@ impl super::Runner {
             .as_ref()
             .filter(|pending| offered.is_some() && Some(pending.generation) == offered);
         let candidate = self.offered_catalog(session_ref, session, offered)?;
+        let bound = self.session_binds_reasoning(session);
         let tools = if let Some(candidate) = candidate {
-            if !definitions_move(session, &candidate.tools) {
+            if !definitions_move(session, &candidate.tools, bound) {
                 return Ok(stored);
             }
             ToolSet::of_plan(&candidate.tools)
-        } else if let Some(pending) = pending.filter(|pending| change_moves(session, pending)) {
+        } else if let Some(pending) =
+            pending.filter(|pending| change_moves(session, pending, bound))
+        {
             match (&pending.tool_definitions, session.launch.no_tools) {
                 (Some(definitions), false) => ToolSet::of_plan(definitions),
                 _ => offered_tools(session),
@@ -606,6 +668,7 @@ impl super::Runner {
             through_mid,
             through_ordinal,
             tools_digest: tools.digest(),
+            signed_parts: Some(SignedParts::Bound),
         }))
     }
 
@@ -619,7 +682,7 @@ impl super::Runner {
     /// after this build first sees it, keeps its set and moves nothing, so a deploy costs
     /// no session its cache; one after a build that kept no set compares against the last
     /// set this build saw, kept beside the floor, and so catches a change made meanwhile.
-    pub(crate) fn observe_offered_tools(
+    pub(crate) async fn observe_offered_tools(
         &self,
         session_ref: &str,
         sent: &Value,
@@ -638,7 +701,14 @@ impl super::Runner {
         let Some(session) = self.session(session_ref)? else {
             return Ok(());
         };
-        let bound = binds(sent["model"].as_str());
+        let model = sent["model"].as_str();
+        let fact = match (session_route(&session), model) {
+            (Some((provider, _)), Some(model)) if previous.is_some() => {
+                self.preserved_reasoning(provider, model).await
+            }
+            _ => None,
+        };
+        let bound = binds(model, fact);
         // Whether anything else the request carries names `name`: its messages, its
         // system text, another tool.
         let referenced = |name: &str| {
@@ -705,10 +775,13 @@ impl super::Runner {
         let Some(session) = self.session(session_ref)? else {
             return Ok(Default::default());
         };
+        if offered.is_some() {
+            self.refresh_session_reasoning(&session).await;
+        }
         let Some(floor) = self.render_floor(session_ref, &session, offered)? else {
             return Ok(Default::default());
         };
-        if !binds(session_model(&session).as_deref()) {
+        if !floor.strips(session_route(&session).map(|(_, model)| model)) {
             return Ok(Default::default());
         }
         let key = DropsKey {
@@ -716,22 +789,47 @@ impl super::Runner {
             lineage: session.lineage.clone(),
             history_version: session.history_version,
         };
-        if let Some((kept, drops)) = self
+        let latest_ordinal = || {
+            self.store.snapshot(session_ref, |tx| {
+                Ok(tx
+                    .host_entries_between(&session.lineage, 0, i64::MAX as u64, 1)?
+                    .first()
+                    .map(|entry| entry.ordinal))
+            })
+        };
+        let cached = self
             .floor_drops
             .drops
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .get(session_ref)
-        {
-            if *kept == key {
-                return Ok(drops.clone());
+            .filter(|cached| cached.key == key)
+            .map(|cached| (cached.drops.clone(), cached.protected_tail));
+        if let Some((drops, protected_tail)) = cached {
+            if protected_tail.is_none() || latest_ordinal()? == protected_tail {
+                return Ok(drops);
             }
         }
-        let Some(rows) = self.host_rows(session_ref, &session, None).await? else {
-            return Ok(Default::default());
+        let latest = latest_ordinal()?;
+        let entries = self
+            .indexed_floor_entries(session_ref, &session, &key.floor)
+            .await?;
+        let drops = drop_edits(
+            &entries,
+            &key.floor.through_mid,
+            &[],
+            key.floor.signed_parts.is_some(),
+        );
+        let candidates = covered(&entries, &key.floor.through_mid)
+            .iter()
+            .flat_map(|entry| &entry.parts)
+            .filter(|part| covered_seal(key.floor.signed_parts.is_some(), part))
+            .count();
+        let protected_tail = if candidates > drops.len() {
+            latest
+        } else {
+            None
         };
-        let entries = self.map_rows(session_ref, &session, &rows, None).await?;
-        let drops = drop_edits(&entries, &key.floor.through_mid, &[]);
         let drops: FloorDropMap = std::sync::Arc::new(drop_map(&drops));
         // A floor whose entry the history doesn't hold covers nothing now, but the entry
         // can come back by an append that changes neither the line nor its version, and
@@ -746,7 +844,120 @@ impl super::Runner {
             .drops
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .insert(session_ref.to_owned(), (key, drops.clone()));
+            .insert(
+                session_ref.to_owned(),
+                CachedDrops {
+                    key,
+                    drops: drops.clone(),
+                    protected_tail,
+                },
+            );
         Ok(drops)
+    }
+
+    /// Read the assistant messages the floor covers and the end of the active path
+    /// (which determines whether the final-turn rule protects one of those messages).
+    /// Neither the host nor the runner needs to materialize the whole transcript.
+    async fn indexed_floor_entries(
+        &self,
+        session_ref: &str,
+        session: &super::SessionRecord,
+        floor: &Floor,
+    ) -> Result<Vec<Entry>, super::Refusal> {
+        const PAGE: usize = 64;
+        let Some(through) = self.store.snapshot(session_ref, |tx| {
+            tx.entry_ordinal(&session.lineage, &floor.through_mid)
+        })?
+        else {
+            return Ok(Vec::new());
+        };
+        let mut tail = BTreeMap::new();
+        let mut before = i64::MAX as u64;
+        // The last entry with parts is protected; when it's a system delivery, the
+        // last non-system entry with parts is protected as well.
+        'tail: loop {
+            let page = self.store.snapshot(session_ref, |tx| {
+                tx.host_entries_between(&session.lineage, 0, before, PAGE)
+            })?;
+            let Some(last) = page.last() else {
+                break;
+            };
+            before = last.ordinal;
+            let page: Vec<_> = page.into_iter().map(|row| (row.ordinal, row.mid)).collect();
+            for entry in self
+                .read_floor_page(session_ref, session, &page)
+                .await?
+                .into_iter()
+                .rev()
+            {
+                if entry.parts.iter().all(|part| part.omitted) {
+                    continue;
+                }
+                let non_system = entry.role != cortexkit_role_compaction::read::Role::System;
+                if tail.is_empty() || non_system {
+                    tail.insert(entry.ordinal, entry);
+                }
+                if non_system {
+                    break 'tail;
+                }
+            }
+        }
+        let mut before = through.saturating_add(1);
+        loop {
+            let page = self.store.snapshot(session_ref, |tx| {
+                tx.floor_candidates(&session.lineage, before, PAGE)
+            })?;
+            let Some((last, _)) = page.last() else {
+                break;
+            };
+            before = *last;
+            for entry in self.read_floor_page(session_ref, session, &page).await? {
+                if entry.mid == floor.through_mid
+                    || entry
+                        .parts
+                        .iter()
+                        .any(|part| covered_seal(floor.signed_parts.is_some(), part))
+                {
+                    tail.entry(entry.ordinal).or_insert(entry);
+                }
+            }
+        }
+        Ok(tail.into_values().collect())
+    }
+
+    async fn read_floor_page(
+        &self,
+        session_ref: &str,
+        session: &super::SessionRecord,
+        newest_first: &[(u64, String)],
+    ) -> Result<Vec<Entry>, super::Refusal> {
+        let mids: Vec<_> = newest_first
+            .iter()
+            .rev()
+            .map(|(_, mid)| mid.clone())
+            .collect();
+        let mut rows = self
+            .host_messages(session_ref, session, &mids)
+            .await
+            .map_err(super::Refusal::transient)?;
+        let rows: Vec<_> = mids
+            .iter()
+            .filter_map(|mid| rows.remove(mid))
+            .map(std::sync::Arc::new)
+            .collect();
+        let mut entries = self.map_rows(session_ref, session, &rows, None).await?;
+        let ordinals: BTreeMap<_, _> = newest_first
+            .iter()
+            .map(|(ordinal, mid)| (mid.as_str(), *ordinal))
+            .collect();
+        entries.retain_mut(|entry| {
+            if let Some(ordinal) = ordinals.get(entry.mid.as_str()) {
+                entry.ordinal = *ordinal;
+                true
+            } else {
+                false
+            }
+        });
+        Ok(entries)
     }
 }

@@ -38,6 +38,52 @@ fn drop(since: u64, mid: &str, part: &str) -> Edit {
 }
 
 #[test]
+fn applied_v4_view_replays_pre_pin_bytes_despite_a_new_catalog_fact() {
+    use cortexkit_role_compaction::part::{Part, PartBody, Seal};
+
+    let mut entries = entries();
+    entries[1].parts.push(
+        Part::new(
+            "encrypted",
+            PartBody::Reasoning {
+                text: None,
+                text_bytes: None,
+            },
+        )
+        .with_seal(Seal::Encrypted),
+    );
+    let view = View::seal_with_policy(
+        1,
+        vec![drop(1, "u1", "text")],
+        Some("u1".into()),
+        Some("strip".into()),
+    );
+    let stored = json!({"applied": view, "plan_version": 4});
+    let views: Views = serde_json::from_value(stored).unwrap();
+    let current = crate::neutral::setup::rules("claude-opus-5-5", Some(false));
+    let rules = views.rendering_rules("claude-opus-5-5", &current);
+    let plan = crate::neutral::plan::host_plan(
+        &entries,
+        views.applied.as_ref(),
+        views.applied_plan_version(),
+        None,
+        &rules,
+        None,
+    )
+    .unwrap();
+    assert_eq!(plan.drop.get("a1").unwrap(), &["0"]);
+    let bytes = serde_json::to_vec(&plan).unwrap();
+    // Recorded from the runner's version 4 renderer with the previous library pin.
+    let before = concat!(
+        r#"{"items":[{"item":"entry","ordinal":2,"mid":"a1","parts":[{"id":"1","prefix":false},{"id":"encrypted","prefix":false}]},"#,
+        r#"{"item":"entry","ordinal":3,"mid":"u2","parts":[{"id":"text","prefix":false}]},"#,
+        r#"{"item":"entry","ordinal":4,"mid":"a2","parts":[{"id":"0","prefix":false}]}],"#,
+        r#""drop":{"a1":["0"]},"through":"a2","last_tag":0}"#,
+    );
+    assert_eq!(bytes, before.as_bytes());
+}
+
+#[test]
 fn an_accepted_view_waits_for_the_next_step_boundary() {
     let entries = entries();
     let mut views = Views::default();
@@ -487,6 +533,7 @@ fn a_view_sealed_for_this_runners_setup_keeps_its_anchor_and_applies() {
         &crate::neutral::setup::Session {
             preset: "head",
             model: &model,
+            preserved_reasoning: None,
             context_window: 1_000_000,
             output_reserve: 32_000,
             detects_cache_expiry: false,

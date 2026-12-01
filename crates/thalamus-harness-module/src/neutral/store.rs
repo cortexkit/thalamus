@@ -60,11 +60,19 @@ pub struct Stored {
 #[derive(Debug)]
 pub struct Loaded {
     stored: Stored,
+    /// A legacy floor adopts the new view's rule in the same commit as the view.
+    pub(super) promote_floor: Option<crate::runner::signed_floor::Floor>,
     /// The views the store holds; the empty views when it holds none.
     saved_views: Arc<Views>,
     /// What `runner_compaction_progress` holds of the session; `None` while only an older
     /// build's row holds its outbox and Setup status, which the next save moves there.
     saved_state: Option<State>,
+}
+
+#[derive(Default)]
+struct ExtraWrites<'a> {
+    omissions: OmissionWrite<'a>,
+    floor: Option<&'a crate::runner::signed_floor::Floor>,
 }
 
 impl std::ops::Deref for Loaded {
@@ -305,6 +313,7 @@ impl CompactionStore {
     pub fn load_to_change(&self, session_ref: &str) -> Result<Loaded, crate::Error> {
         let (stored, state_stored) = self.fetch(session_ref)?;
         Ok(Loaded {
+            promote_floor: None,
             saved_views: stored.views.clone(),
             saved_state: state_stored.then(|| State::of(&stored)),
             stored,
@@ -435,7 +444,12 @@ impl CompactionStore {
             .saved_state
             .as_ref()
             .is_none_or(|saved| !saved.holds(&loaded.stored));
-        if !views_changed && !state_changed && numbers.is_empty() && omissions.parts.is_empty() {
+        if !views_changed
+            && !state_changed
+            && numbers.is_empty()
+            && omissions.parts.is_empty()
+            && loaded.promote_floor.is_none()
+        {
             return Ok(());
         }
         self.write(
@@ -444,8 +458,12 @@ impl CompactionStore {
             state_changed.then_some(&loaded.stored),
             at_ms,
             numbers,
-            omissions,
+            ExtraWrites {
+                omissions,
+                floor: loaded.promote_floor.as_ref(),
+            },
         )?;
+        loaded.promote_floor = None;
         if views_changed {
             loaded.saved_views = loaded.stored.views.clone();
         }
@@ -465,7 +483,7 @@ impl CompactionStore {
             Some(stored),
             0,
             &[],
-            OmissionWrite::default(),
+            ExtraWrites::default(),
         )
     }
 
@@ -479,7 +497,7 @@ impl CompactionStore {
         state: Option<&Stored>,
         at_ms: u64,
         numbers: &[(u64, String, String)],
-        omissions: OmissionWrite<'_>,
+        extra: ExtraWrites<'_>,
     ) -> Result<(), crate::Error> {
         let encoded_views = views
             .map(|views| serde_json::to_string(views.as_ref()))
@@ -516,9 +534,12 @@ impl CompactionStore {
         self.store.with_conn_fenced(|tx| {
             drop(waiting);
             insert_numbers(tx, session_ref, at_ms, numbers)?;
-            omissions::insert(tx, session_ref, omissions.parts)?;
-            if let Some(reseed) = omissions.reseed {
+            omissions::insert(tx, session_ref, extra.omissions.parts)?;
+            if let Some(reseed) = extra.omissions.reseed {
                 reseed.write(tx, session_ref)?;
+            }
+            if let Some(floor) = extra.floor {
+                crate::runner::store::signed_floor::write_floor_binding(tx, session_ref, floor)?;
             }
             if let Some(views) = &encoded_views {
                 tx.execute(
@@ -717,7 +738,7 @@ impl CompactionStore {
             None,
             at_ms,
             numbers,
-            OmissionWrite::default(),
+            ExtraWrites::default(),
         )
     }
 

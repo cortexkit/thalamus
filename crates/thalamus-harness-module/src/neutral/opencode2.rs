@@ -312,7 +312,8 @@ fn assistant_parts(row: &Value, known: &Known) -> Vec<Part> {
 /// What the model provider checks when the part is sent back (contract W4.3). OpenCode 2
 /// keeps the provider's replay data in `native`: Anthropic's thinking `signature` or
 /// `redactedData` and Gemini's `thoughtSignature` bind the part to the history before it;
-/// OpenAI's `reasoningEncryptedContent` does not.
+/// OpenAI's `reasoningEncryptedContent` is an opaque replay token. The serving model's
+/// rules decide whether it binds to earlier history.
 fn seal(native: &Value) -> Seal {
     if !native["signature"].is_null()
         || !native["redactedData"].is_null()

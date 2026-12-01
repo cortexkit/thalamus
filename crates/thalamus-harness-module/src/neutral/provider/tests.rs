@@ -62,7 +62,7 @@ fn opus() -> ModelRef {
 }
 
 fn conditions() -> Conditions {
-    Conditions::new(opus(), 1_000_000, 32_000, rules(&opus()))
+    Conditions::new(opus(), 1_000_000, 32_000, rules(&opus().model, None))
 }
 
 fn notice_request() -> NoticeRequest {
@@ -79,6 +79,7 @@ async fn setup_goes_out_as_the_contracts_op_and_reports_each_outcome() {
     let session = Session {
         preset: "head",
         model: &model,
+        preserved_reasoning: None,
         context_window: 1_000_000,
         output_reserve: 32_000,
         detects_cache_expiry: false,

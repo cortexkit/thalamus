@@ -1162,7 +1162,7 @@ impl Runner {
     /// the host one by one, or from the harness's store for a host that doesn't serve a
     /// message (Pi, whose extension hands messages over as they finish). `Err` when one
     /// can't be read, or isn't there.
-    async fn host_messages(
+    pub(in crate::runner) async fn host_messages(
         &self,
         session_ref: &str,
         session: &SessionRecord,

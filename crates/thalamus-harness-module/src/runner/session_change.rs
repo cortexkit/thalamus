@@ -1276,6 +1276,9 @@ impl Runner {
         }
         // A host that takes changes between runs is not restarted: it puts the new tools
         // on its process before the next prompt reaches it.
+        if pending.tools_changed {
+            self.refresh_session_reasoning(&session).await;
+        }
         if pending.tools_changed && !between_runs {
             match self.restart_with(session_ref, &mut session, &pending).await {
                 Ok(registrations) => {
@@ -1509,7 +1512,11 @@ impl Runner {
         let moves_floor = !self
             .host_for(&session)
             .is_ok_and(|host| host.observes_offered_tools())
-            && super::signed_floor::change_moves(&session, pending);
+            && super::signed_floor::change_moves(
+                &session,
+                pending,
+                self.session_binds_reasoning(&session),
+            );
         session.launch.bootstrap.make_mut().system = pending.system.as_deref().cloned();
         session.launch.selections = pending.selections.clone();
         crate::native_tools::tool_routes::freeze(session.frozen.make_mut(), &pending.routes);
@@ -1936,6 +1943,14 @@ impl Runner {
             .session(session_ref)?
             .ok_or_else(|| Refusal::invalid("session_id"))?;
         let catalog = self.offered_catalog(session_ref, &session, Some(generation))?;
+        if verified
+            && (catalog.is_some()
+                || session.change.pending.as_ref().is_some_and(|pending| {
+                    pending.generation == generation && pending.tools_changed
+                }))
+        {
+            self.refresh_session_reasoning(&session).await;
+        }
         if let Some(catalog) = &catalog {
             if !verified {
                 self.store
@@ -1944,8 +1959,11 @@ impl Runner {
             }
             if due_in_place(&session, self.now()).is_none() {
                 if verified {
-                    let moves_floor =
-                        super::signed_floor::definitions_move(&session, &catalog.tools);
+                    let moves_floor = super::signed_floor::definitions_move(
+                        &session,
+                        &catalog.tools,
+                        self.session_binds_reasoning(&session),
+                    );
                     session
                         .frozen
                         .make_mut()

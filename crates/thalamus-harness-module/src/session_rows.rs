@@ -218,7 +218,7 @@ fn pi_head(rows: &[Value]) -> Result<Value, String> {
             ))
         });
     Ok(json!({
-        "rules": model.as_ref().map(crate::neutral::setup::rules),
+        "rules": model.as_ref().map(|model| crate::neutral::setup::rules(&model.model, None)),
         "model": model,
         "newest": newest,
     }))

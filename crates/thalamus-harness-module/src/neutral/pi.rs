@@ -282,6 +282,9 @@ fn part(
         "image" => (key.to_owned(), Seal::None, PartBody::File(image(block))),
         "thinking" => {
             let visible = block["thinking"].as_str().unwrap_or_default();
+            // Pi's OpenAI reasoning still uses `signed`. The seal feeds the entry digest
+            // Magic Context holds, so reclassifying stored reasoning as `encrypted`
+            // would require coordinating those changed digests with Magic Context.
             let signed = block["thinkingSignature"]
                 .as_str()
                 .is_some_and(|s| !s.is_empty())

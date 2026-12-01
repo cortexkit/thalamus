@@ -78,6 +78,49 @@ async fn a_pi_only_sessions_setup_names_no_child_harness() {
     assert!(setup.get("child_harness").is_none(), "{setup}");
 }
 
+#[tokio::test]
+async fn pi_setup_declares_the_serving_models_catalog_rule() {
+    use crate::runner::effort_catalog::{tests::Fusiform, Catalog};
+    use std::sync::{atomic::Ordering, Arc};
+
+    for (provider, id, fact, expected) in [
+        ("openai", "gpt-6.2-sol", Some(true), "bound"),
+        ("anthropic", "claude-opus-5", Some(false), "none"),
+        ("anthropic", "claude-opus-5-5", Some(false), "none"),
+        ("anthropic", "claude-opus-5-5", None, "bound"),
+    ] {
+        let shape = Shape::Pi;
+        let mut rig = Rig::new(shape, shape.turns(0, 2, 1, 1_000)).await;
+        let mut session = rig.runner.session(&rig.key).unwrap().unwrap();
+        session.host_model = Some(crate::management::OpenModel {
+            provider: provider.into(),
+            id: id.into(),
+        });
+        rig.runner
+            .store
+            .write(&rig.key, |tx| tx.put_session(&session, 1_000_000))
+            .unwrap();
+        let fusiform = Arc::new(Fusiform::default());
+        *fusiform.preserved_reasoning.lock().unwrap() = fact;
+        rig.runner
+            .set_effort_catalog(Catalog::new(fusiform.clone()));
+        rig.mc.unrecorded.store(false, Ordering::Relaxed);
+        let (system, tools) = surface();
+        rig.step(&system, &tools).await;
+        let setups = rig.mc.setup_bodies.lock().unwrap();
+        let setup: Value = serde_json::from_slice(&setups[0]).unwrap();
+        assert_eq!(setup["params"]["model"]["model"], id);
+        assert_eq!(
+            setup["params"]["rules"]["signed_parts"], expected,
+            "{setup}"
+        );
+        let calls = fusiform.calls.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["arguments"]["provider_id"], provider);
+        assert_eq!(calls[0]["arguments"]["model_id"], id);
+    }
+}
+
 #[derive(Debug)]
 struct SetupWarning {
     level: tracing::Level,

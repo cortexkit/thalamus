@@ -236,6 +236,7 @@ fn server_fallback_signed_floor_drops_all_three_reasoning_parts() {
         through_mid: MID.into(),
         through_ordinal: 2,
         tools_digest: "fixture-tools".into(),
+        signed_parts: None,
     };
     let plan = host_plan(
         &transcript(),
@@ -272,6 +273,7 @@ fn server_fallback_render_plans_match_plugin_vectors() {
         through_mid: MID.into(),
         through_ordinal: 2,
         tools_digest: "fixture-tools".into(),
+        signed_parts: None,
     };
     let mut edits = input_edit(&entries).edits;
     edits.extend(dropping(&["4"]).edits);

@@ -303,6 +303,9 @@ fn the_fallback_is_stored_as_an_optional_member_of_the_views() {
 #[test]
 fn the_recorded_stored_views_are_what_the_runner_stores() {
     let mut views = applied();
+    // The published record describes an applied version 4 view, which still replays
+    // using the rules it was first served with.
+    views.plan_version = Some(4);
     failed(&mut views, 7, &at(Some("a1"), Some("1"), None)).unwrap();
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("test-vectors/render-failed-v1/stored-views-skip.json");

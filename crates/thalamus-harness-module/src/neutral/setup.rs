@@ -24,6 +24,7 @@ use super::rides::detects;
 pub struct Session<'a> {
     pub preset: &'a str,
     pub model: &'a ModelRef,
+    pub preserved_reasoning: Option<bool>,
     pub context_window: u64,
     pub output_reserve: u64,
     /// Whether the runner can prove the session's prompt cache expired, so Setup lists
@@ -53,7 +54,7 @@ pub fn request(
         session.model.clone(),
         session.context_window,
         session.output_reserve,
-        rules(session.model),
+        rules(&session.model.model, session.preserved_reasoning),
         detects(session.detects_cache_expiry, session.detects_account_change),
         now_ms,
     );
@@ -82,11 +83,11 @@ pub fn request(
     request.with_view_anchor(true)
 }
 
-/// The rules a model's route imposes on a view: the view library's defaults for the
-/// model. Our runners can't tell whether an auth plugin chains requests, so they never
+/// The rules a model's route imposes on a view. Our runners can't tell whether an
+/// auth plugin chains requests, so they never
 /// override `history_edit_cost` to `full_resend`.
-pub fn rules(model: &ModelRef) -> ProviderRules {
-    cortexkit_compaction_view::rules::defaults(&model.model)
+pub fn rules(model: &str, preserved_reasoning: Option<bool>) -> ProviderRules {
+    cortexkit_compaction_view::rules::for_model(model, preserved_reasoning)
 }
 
 #[cfg(test)]

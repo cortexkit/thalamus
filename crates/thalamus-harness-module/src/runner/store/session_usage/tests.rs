@@ -52,6 +52,7 @@ fn floor(f: &Fixture, key: &str, mid: &str) {
                 through_mid: mid.into(),
                 through_ordinal: 0,
                 tools_digest: "synthetic-tools".into(),
+                signed_parts: None,
             })
         })
         .unwrap();

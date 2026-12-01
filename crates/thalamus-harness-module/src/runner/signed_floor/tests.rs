@@ -146,7 +146,7 @@ fn dropped(edits: &[Edit]) -> Vec<(String, String)> {
 #[test]
 fn a_floor_drops_every_signed_part_through_its_entry_and_none_after() {
     let entries = transcript();
-    let drops = drop_edits(&entries, "u3", &[]);
+    let drops = drop_edits(&entries, "u3", &[], false);
     assert_eq!(
         dropped(&drops),
         [("a1".into(), "0".into()), ("a2".into(), "0".into())]
@@ -177,15 +177,15 @@ fn a_floor_drops_every_signed_part_through_its_entry_and_none_after() {
         ]
     );
     // The same entries and floor give the same drops every time.
-    assert_eq!(drops, drop_edits(&entries, "u3", &[]));
+    assert_eq!(drops, drop_edits(&entries, "u3", &[], false));
 }
 
 #[test]
 fn a_floor_whose_entry_the_entries_dont_hold_covers_nothing() {
     let entries = transcript();
     // A window that starts after the floor's entry holds nothing it covers.
-    assert!(drop_edits(&entries[4..], "u3", &[]).is_empty());
-    assert!(drop_edits(&entries, "gone", &[]).is_empty());
+    assert!(drop_edits(&entries[4..], "u3", &[], false).is_empty());
+    assert!(drop_edits(&entries, "gone", &[], false).is_empty());
 }
 
 #[test]
@@ -199,7 +199,7 @@ fn a_part_a_view_already_edits_is_left_to_that_edit() {
         },
     )];
     assert_eq!(
-        dropped(&drop_edits(&entries, "u3", &view)),
+        dropped(&drop_edits(&entries, "u3", &view, false)),
         [("a2".into(), "0".into())]
     );
 }
@@ -210,7 +210,7 @@ fn the_entry_a_request_ends_on_keeps_its_only_part() {
     // request must still end on it (PR6), so its part stays.
     let mut entries = transcript();
     entries.push(Entry::new(7, "a4", Role::Assistant, 0, vec![thinking("0")]));
-    let drops = drop_edits(&entries, "a4", &[]);
+    let drops = drop_edits(&entries, "a4", &[], false);
     assert_eq!(
         dropped(&drops),
         [
@@ -224,11 +224,11 @@ fn the_entry_a_request_ends_on_keeps_its_only_part() {
 
 #[test]
 fn only_bound_models_record_or_strip() {
-    assert!(binds(Some("claude-fable-5-2")));
-    assert!(binds(Some("claude-mythos-5-2")));
-    assert!(binds(Some("claude-opus-5-5")));
-    assert!(binds(None));
-    assert!(!binds(Some("gpt-6.1-sol")));
+    assert!(binds(Some("claude-fable-5-2"), None));
+    assert!(binds(Some("claude-mythos-5-2"), None));
+    assert!(binds(Some("claude-opus-5-5"), None));
+    assert!(binds(None, None));
+    assert!(!binds(Some("gpt-6.1-sol"), None));
     assert!(strips_under(&cortexkit_compaction_view::rules::defaults(
         "claude-fable-5-2"
     )));
@@ -271,6 +271,7 @@ fn the_contract_names_the_floor_by_its_entry_id() {
         through_mid: "u3".into(),
         through_ordinal: 5,
         tools_digest: "sha256:x".into(),
+        signed_parts: None,
     };
     assert_eq!(floor.contract().through, "u3");
 }

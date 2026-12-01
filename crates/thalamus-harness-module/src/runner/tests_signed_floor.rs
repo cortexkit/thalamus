@@ -67,17 +67,43 @@ fn key() -> String {
 /// of the answer's message.
 async fn thought(f: &Fixture, plan: Option<Value>, send_id: &str, marker: &str) -> String {
     let mut params = bound_send(&format!("prompt {marker}"), send_id);
+    let native = json!({"signature": format!("SIG_{marker}")});
+    answer_with_reasoning(f, plan, &mut params, marker, native).await
+}
+
+async fn encrypted_thought(f: &Fixture) -> String {
+    let mut params = json!({"prompt":"first prompt", "send_id":"first",
+        "model":{"provider":"openai", "model":"gpt-6.2-sol"}});
+    answer_with_reasoning(
+        f,
+        Some(compacted_plan()),
+        &mut params,
+        "ONE",
+        json!({"reasoningEncryptedContent":"OPAQUE"}),
+    )
+    .await
+}
+
+async fn answer_with_reasoning(
+    f: &Fixture,
+    plan: Option<Value>,
+    params: &mut Value,
+    marker: &str,
+    native: Value,
+) -> String {
     if let Some(plan) = plan {
         params["plan"] = plan;
     }
-    f.call(&owner(), "session.send", params).await.unwrap();
+    f.call(&owner(), "session.send", params.clone())
+        .await
+        .unwrap();
     f.handover_finished(&key()).await;
     f.observe(&key()).await;
     f.host.reply(
         &f.host.only(),
         json!([
             {"type": "reasoning", "text": format!("thought {marker}"),
-                "native": {"signature": format!("SIG_{marker}")}},
+                "native": native},
             {"type": "text", "text": format!("said {marker}")},
         ]),
     );
@@ -88,6 +114,143 @@ async fn thought(f: &Fixture, plan: Option<Value>, send_id: &str, marker: &str) 
             .unwrap()
             .to_owned()
     })
+}
+
+fn catalog_binds(f: &Fixture) {
+    let fusiform = Arc::new(super::effort_catalog::tests::Fusiform::default());
+    *fusiform.preserved_reasoning.lock().unwrap() = Some(true);
+    f.runner
+        .set_effort_catalog(super::effort_catalog::Catalog::new(fusiform));
+}
+
+#[tokio::test]
+async fn opencode_catalog_bound_encrypted_reasoning_drops_after_view_rebuild() {
+    let (f, _) = compacting(false);
+    catalog_binds(&f);
+    let mid = encrypted_thought(&f).await;
+    assert!(dropped(&step(&f).await, &mid).is_empty());
+    let view = View::seal_with_policy(
+        1,
+        dropping_first(&f).edits,
+        Some(listed(&f)[0].clone()),
+        Some("strip".into()),
+    );
+    let answer = f
+        .call(&provider(), "session.apply_view", json!({"view":view}))
+        .await
+        .unwrap();
+    assert_eq!(answer["answer"], "accepted", "{answer}");
+    assert_eq!(dropped(&step(&f).await, &mid), ["0"]);
+}
+
+#[tokio::test]
+async fn opencode_catalog_bound_encrypted_reasoning_drops_at_tool_change() {
+    let (f, _) = compacting(false);
+    catalog_binds(&f);
+    let mid = encrypted_thought(&f).await;
+    assert!(dropped(&step(&f).await, &mid).is_empty());
+    apply(&f, without_tool(compacted_plan(), "bash"), 1).await;
+    let floor = f.runner.stored_floor(&key()).unwrap();
+    assert_eq!(floor.through_mid, mid);
+    assert_eq!(dropped(&step(&f).await, &mid), ["0"]);
+    let whole = f.runner.transcript_reads_from_start.load(Ordering::Relaxed);
+    let raw_drops = f.runner.floor_drops(&key(), None).await.unwrap();
+    assert_eq!(raw_drops[&mid], ["0"]);
+    assert_eq!(
+        f.runner.transcript_reads_from_start.load(Ordering::Relaxed),
+        whole
+    );
+    // The session record still decodes with the same type the previous build used.
+    let raw = f
+        .runner
+        .store
+        .read(&key(), |tx| tx.session::<Value>())
+        .unwrap()
+        .unwrap();
+    assert_eq!(raw["reasoning_floor"]["through_mid"], mid);
+    assert_eq!(
+        serde_json::from_value::<SessionRecord>(raw)
+            .unwrap()
+            .session,
+        owner().identity.session
+    );
+}
+
+#[tokio::test]
+async fn opencode_catalog_false_keeps_opus_reasoning_after_rebuilding_the_prefix() {
+    for model in ["claude-opus-5", "claude-opus-5-5"] {
+        let (f, _) = compacting(false);
+        let fusiform = Arc::new(super::effort_catalog::tests::Fusiform::default());
+        *fusiform.preserved_reasoning.lock().unwrap() = Some(false);
+        f.runner
+            .set_effort_catalog(super::effort_catalog::Catalog::new(fusiform));
+        let mut params = bound_send("first prompt", "first");
+        params["model"]["model"] = json!(model);
+        let mid = answer_with_reasoning(
+            &f,
+            Some(compacted_plan()),
+            &mut params,
+            "ONE",
+            json!({"signature":"opaque"}),
+        )
+        .await;
+        assert!(dropped(&step(&f).await, &mid).is_empty());
+        apply(&f, without_tool(compacted_plan(), "bash"), 1).await;
+        assert!(f.runner.stored_floor(&key()).is_none());
+        let answer = f
+            .call(
+                &provider(),
+                "session.apply_view",
+                json!({"view":dropping_first(&f)}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(answer["answer"], "accepted", "{answer}");
+        assert!(dropped(&step(&f).await, &mid).is_empty());
+    }
+}
+
+#[tokio::test]
+async fn opencode_legacy_floor_only_promotes_at_new_view() {
+    let (f, _) = compacting(false);
+    catalog_binds(&f);
+    let mid = encrypted_thought(&f).await;
+    let session = f.runner.session(&key()).unwrap().unwrap();
+    f.runner
+        .store
+        .write(&key(), |tx| {
+            let (_, ordinal) = tx.newest_assistant_entry(&session.lineage, None)?.unwrap();
+            tx.put_signed_floor(&super::signed_floor::Floor {
+                through_mid: mid.clone(),
+                through_ordinal: ordinal,
+                tools_digest: super::signed_floor::offered_tools(&session).digest(),
+                signed_parts: None,
+            })
+        })
+        .unwrap();
+    let legacy = f.runner.stored_floor(&key()).unwrap();
+    assert_eq!(legacy.signed_parts, None);
+    let before = step(&f).await;
+    assert!(dropped(&before, &mid).is_empty());
+    assert_eq!(f.runner.stored_floor(&key()), Some(legacy.clone()));
+    let answer = f
+        .call(
+            &provider(),
+            "session.apply_view",
+            json!({"view":dropping_first(&f)}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(answer["answer"], "accepted", "{answer}");
+    assert_eq!(f.runner.stored_floor(&key()), Some(legacy.clone()));
+    assert_eq!(dropped(&step(&f).await, &mid), ["0"]);
+    assert_eq!(
+        f.runner.stored_floor(&key()),
+        Some(super::signed_floor::Floor {
+            signed_parts: Some(cortexkit_role_compaction::rules::SignedParts::Bound),
+            ..legacy
+        })
+    );
 }
 
 /// The ids of the host's messages, oldest first.
@@ -342,7 +505,11 @@ async fn only_a_change_the_model_sees_moves_the_floor() {
     let moves = |session: &SessionRecord, definitions: Value| {
         let mut pending = pending.clone();
         pending.tool_definitions = Some(Shared::new(definitions));
-        crate::runner::signed_floor::change_moves(session, &pending)
+        crate::runner::signed_floor::change_moves(
+            session,
+            &pending,
+            f.runner.session_binds_reasoning(session),
+        )
     };
     // The same set, in another order, or offered as it was: no floor.
     assert!(!moves(

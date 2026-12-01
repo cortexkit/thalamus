@@ -27,7 +27,7 @@ fn signed_parts_are_bound_only_on_the_anthropic_families_the_contract_names() {
         ("google", "gemini-3-pro", false),
         ("openai", "gpt-6.1", false),
     ] {
-        let rules = rules(&model(provider, name));
+        let rules = rules(&model(provider, name).model, None);
         let expected = if bound {
             SignedParts::Bound
         } else {
@@ -44,6 +44,7 @@ fn setup_carries_limits_rules_detected_causes_view_and_newest_entry() {
     let session = Session {
         preset: "head",
         model: &opus,
+        preserved_reasoning: None,
         context_window: 1_000_000,
         output_reserve: 32_000,
         detects_cache_expiry: false,
@@ -90,6 +91,7 @@ fn setup_names_the_child_harness_only_when_it_has_one() {
     let session = Session {
         preset: "head",
         model: &opus,
+        preserved_reasoning: None,
         context_window: 1_000_000,
         output_reserve: 32_000,
         detects_cache_expiry: false,

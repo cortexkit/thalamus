@@ -3410,7 +3410,7 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
             Ok(forwarded) => forwarded,
             Err(why) => return unavailable(&why),
         };
-        if let Err(refusal) = runner.observe_offered_tools(session_ref, &forwarded) {
+        if let Err(refusal) = runner.observe_offered_tools(session_ref, &forwarded).await {
             return unavailable(&refusal.message);
         }
         let tools_us = lap();

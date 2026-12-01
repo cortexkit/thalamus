@@ -1,4 +1,4 @@
-//! Cache the Fusiform model catalog's effort fact between runs, not during a live run.
+//! Cache the Fusiform model catalog's effort and reasoning facts together.
 
 use super::{Refusal, RunRecord, Runner, SendRecord, SendState, SessionRecord};
 use crate::compaction::client::Transport;
@@ -8,34 +8,76 @@ use serde_json::{json, Value};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const FACT: &str = "capability.effort_change_cache";
+const PRESERVED_REASONING: &str = "capability.preserved_reasoning";
 pub(crate) const MODULE: &str = "fusiform";
 const POLL: Duration = Duration::from_secs(15 * 60);
 const READ_BUDGET: Duration = Duration::from_secs(2);
+const RETRY: Duration = Duration::from_secs(15);
 
 pub(crate) struct Catalog {
     transport: Arc<dyn Transport>,
     state: Mutex<State>,
 }
 
+#[derive(Clone, Copy, Default)]
+struct ModelFacts {
+    effort_change_cache: bool,
+    preserved_reasoning: Option<bool>,
+}
+
+#[derive(Default)]
+struct ModelRow {
+    current: Option<u64>,
+    facts: ModelFacts,
+    retry: Option<(u64, Instant)>,
+    read: Arc<tokio::sync::Mutex<()>>,
+}
+
 #[derive(Default)]
 struct State {
     version: Option<i64>,
     revision: u64,
-    facts: HashMap<String, HashMap<String, bool>>,
+    rows: HashMap<String, HashMap<String, ModelRow>>,
 }
 
 impl State {
-    fn cached(&self, provider: &str, model: &str) -> Option<bool> {
-        self.facts.get(provider)?.get(model).copied()
+    fn row(&self, provider: &str, model: &str) -> Option<&ModelRow> {
+        self.rows.get(provider)?.get(model)
+    }
+
+    fn row_mut(&mut self, provider: &str, model: &str) -> &mut ModelRow {
+        self.rows
+            .entry(provider.to_owned())
+            .or_default()
+            .entry(model.to_owned())
+            .or_default()
+    }
+
+    fn reusable(&self, row: &ModelRow, retry_if_away: bool) -> Option<ModelFacts> {
+        if row.current == Some(self.revision) {
+            Some(row.facts)
+        } else if !retry_if_away
+            && row
+                .retry
+                .is_some_and(|(revision, at)| revision == self.revision && Instant::now() < at)
+        {
+            // An outage must not delay every step. Only reasoning can use the last
+            // successful value; an effort change still assumes a cache miss.
+            Some(ModelFacts {
+                effort_change_cache: false,
+                ..row.facts
+            })
+        } else {
+            None
+        }
     }
 
     fn clear(&mut self) {
         self.revision = self.revision.wrapping_add(1);
-        self.facts.clear();
     }
 
     fn invalidate(&mut self, version: Option<i64>) {
@@ -73,18 +115,48 @@ impl Catalog {
     }
 
     pub(super) fn cached(&self, provider: &str, model: &str) -> Option<bool> {
-        self.state
-            .lock()
-            .unwrap()
-            .cached(catalog_provider(provider, model), model)
+        let state = self.state.lock().unwrap();
+        let row = state.row(catalog_provider(provider, model), model)?;
+        (row.current == Some(state.revision)).then_some(row.facts.effort_change_cache)
     }
 
     pub(super) async fn supports(&self, provider: &str, model: &str) -> bool {
+        // A new run can retry an unavailable effort read just as before. Only
+        // repeated reads during steps honor the outage backoff.
+        self.model_facts(provider, model, true)
+            .await
+            .effort_change_cache
+    }
+
+    fn preserved(&self, provider: &str, model: &str) -> Option<bool> {
+        self.state
+            .lock()
+            .unwrap()
+            .row(catalog_provider(provider, model), model)?
+            .facts
+            .preserved_reasoning
+    }
+
+    async fn model_facts(&self, provider: &str, model: &str, retry_if_away: bool) -> ModelFacts {
         let provider = catalog_provider(provider, model);
+        let reader = {
+            let mut state = self.state.lock().unwrap();
+            if let Some(facts) = state
+                .row(provider, model)
+                .and_then(|row| state.reusable(row, retry_if_away))
+            {
+                return facts;
+            }
+            Arc::clone(&state.row_mut(provider, model).read)
+        };
+        let _read = reader.lock().await;
         let revision = {
             let state = self.state.lock().unwrap();
-            if let Some(fact) = state.cached(provider, model) {
-                return fact;
+            if let Some(facts) = state
+                .row(provider, model)
+                .and_then(|row| state.reusable(row, retry_if_away))
+            {
+                return facts;
             }
             state.revision
         };
@@ -94,38 +166,48 @@ impl Catalog {
             .call::<CatalogGetResponse>(
                 "catalog.get",
                 json!({
-                    "provider_id": provider, "model_id": model, "fact_prefixes": [FACT],
+                    "provider_id": provider, "model_id": model, "fact_prefixes": [FACT, PRESERVED_REASONING],
                 }),
             )
             .await
         else {
-            return false;
+            let mut state = self.state.lock().unwrap();
+            let row = state.row_mut(provider, model);
+            row.retry = Some((revision, Instant::now() + RETRY));
+            return ModelFacts { effort_change_cache: false, ..row.facts };
         };
-        let fact = reply
-            .models
-            .get(&format!("{provider}/{model}"))
-            .and_then(|facts| facts.get(FACT))
-            .and_then(Value::as_bool)
-            == Some(true);
+        let facts = reply.models.get(&format!("{provider}/{model}"));
+        let fact = |key| {
+            facts
+                .and_then(|facts| facts.get(key))
+                .and_then(Value::as_bool)
+        };
+        let facts = ModelFacts {
+            effort_change_cache: fact(FACT) == Some(true),
+            preserved_reasoning: fact(PRESERVED_REASONING),
+        };
         let mut state = self.state.lock().unwrap();
         // A poll or event can invalidate an in-flight read. Never give a run a true
         // answer from before the latest known catalog version.
         if state
             .version
             .is_some_and(|seen| reply.catalog_version < seen)
+            || (state.revision != revision && state.version != Some(reply.catalog_version))
         {
-            return false;
-        }
-        if state.revision != revision && state.version != Some(reply.catalog_version) {
-            return false;
+            return ModelFacts {
+                effort_change_cache: false,
+                preserved_reasoning: state
+                    .row(provider, model)
+                    .and_then(|row| row.facts.preserved_reasoning),
+            };
         }
         state.invalidate(Some(reply.catalog_version));
-        state
-            .facts
-            .entry(provider.to_owned())
-            .or_default()
-            .insert(model.to_owned(), fact);
-        fact
+        let current = state.revision;
+        let row = state.row_mut(provider, model);
+        row.current = Some(current);
+        row.facts = facts;
+        row.retry = None;
+        facts
     }
 
     async fn poll(&self) {
@@ -157,6 +239,18 @@ impl Catalog {
 impl Runner {
     pub(crate) fn set_effort_catalog(&self, catalog: Arc<Catalog>) {
         let _ = self.effort_catalog.set(catalog);
+    }
+
+    pub(super) fn cached_preserved_reasoning(&self, provider: &str, model: &str) -> Option<bool> {
+        self.effort_catalog.get()?.preserved(provider, model)
+    }
+
+    pub(super) async fn preserved_reasoning(&self, provider: &str, model: &str) -> Option<bool> {
+        self.effort_catalog
+            .get()?
+            .model_facts(provider, model, false)
+            .await
+            .preserved_reasoning
     }
 
     /// Whether the run `session_ref`'s next request belongs to froze

@@ -819,11 +819,15 @@ impl Runner {
         // (llm-runner §11.1.1). That also retires reasoning from before a tool change this
         // build never saw. The route only counts as switched against one a request of this
         // session went to before, so a restart or a deploy never moves the floor.
-        let switched = previous.is_some()
-            && previous.as_deref() != route
-            && route
-                .and_then(|route| route.split_once('/'))
-                .is_some_and(|(_, model)| super::signed_floor::binds(Some(model)));
+        let switched = if let Some((provider, model)) = route
+            .filter(|_| route_changed)
+            .and_then(|route| route.split_once('/'))
+        {
+            let fact = self.preserved_reasoning(provider, model).await;
+            super::signed_floor::binds(Some(model), fact)
+        } else {
+            false
+        };
         let standalone_flush =
             discovers && session.change.flush_requested && session.change.pending.is_none();
         if standalone_flush {

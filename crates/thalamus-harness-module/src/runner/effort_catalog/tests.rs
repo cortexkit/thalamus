@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 #[derive(Default)]
 pub(crate) struct Fusiform {
     pub fact: Mutex<Option<bool>>,
+    pub preserved_reasoning: Mutex<Option<bool>>,
     pub down: AtomicBool,
     version: AtomicI64,
     pub calls: Mutex<Vec<Value>>,
@@ -23,17 +24,20 @@ impl Transport for Fusiform {
         let version = self.version.load(Ordering::SeqCst);
         let response = match body["name"].as_str() {
             Some("catalog.get") => {
-                assert_eq!(args["fact_prefixes"], json!([FACT]));
+                assert_eq!(args["fact_prefixes"], json!([FACT, PRESERVED_REASONING]));
                 let key = format!(
                     "{}/{}",
                     args["provider_id"].as_str().unwrap(),
                     args["model_id"].as_str().unwrap()
                 );
-                let facts = self
+                let mut facts = self
                     .fact
                     .lock()
                     .unwrap()
                     .map_or(json!({}), |fact| json!({(FACT):fact}));
+                if let Some(preserved) = *self.preserved_reasoning.lock().unwrap() {
+                    facts[PRESERVED_REASONING] = json!(preserved);
+                }
                 json!({"source":"models.dev", "resolved_at_ms":1, "catalog_version":version,
                     "models": {(key):facts}})
             }
@@ -71,6 +75,55 @@ async fn effort_change_cache_drops_answers_when_status_moves() {
         "all model rows were invalidated"
     );
     assert_eq!(fusiform.calls.lock().unwrap().len(), 6);
+}
+
+#[tokio::test]
+async fn one_model_read_serves_both_facts_and_reasoning_survives_an_outage() {
+    let fusiform = Arc::new(Fusiform::default());
+    *fusiform.fact.lock().unwrap() = Some(true);
+    *fusiform.preserved_reasoning.lock().unwrap() = Some(false);
+    let catalog = Catalog::new(fusiform.clone());
+    let (a, b) = tokio::join!(
+        catalog.model_facts("p", "m", false),
+        catalog.model_facts("p", "m", false)
+    );
+    assert!(a.effort_change_cache);
+    assert_eq!(b.preserved_reasoning, Some(false));
+    assert_eq!(fusiform.calls.lock().unwrap().len(), 1);
+    fusiform.version.store(1, Ordering::SeqCst);
+    catalog.poll().await;
+    fusiform.down.store(true, Ordering::SeqCst);
+    let stale = catalog.model_facts("p", "m", false).await;
+    assert!(!stale.effort_change_cache);
+    assert_eq!(stale.preserved_reasoning, Some(false));
+    assert_eq!(
+        catalog
+            .model_facts("p", "m", false)
+            .await
+            .preserved_reasoning,
+        Some(false)
+    );
+    assert_eq!(fusiform.calls.lock().unwrap().len(), 3);
+    assert_eq!(
+        catalog
+            .model_facts("p", "new", false)
+            .await
+            .preserved_reasoning,
+        None
+    );
+
+    // A successful new snapshot with no fact replaces the stale false.
+    *fusiform.preserved_reasoning.lock().unwrap() = None;
+    fusiform.down.store(false, Ordering::SeqCst);
+    // A fresh run may retry effort without waiting for the step backoff to expire.
+    assert!(catalog.supports("p", "m").await);
+    assert_eq!(
+        catalog
+            .model_facts("p", "m", false)
+            .await
+            .preserved_reasoning,
+        None
+    );
 }
 
 async fn start(f: &stand_in::Fixture) -> RunRecord {
@@ -280,7 +333,7 @@ async fn effort_change_catalog_failure_is_frozen_as_false() {
     assert_eq!(
         fusiform.calls.lock().unwrap().as_slice(),
         [json!({"name":"catalog.get", "arguments":{
-        "provider_id":"anthropic", "model_id":"claude-opus-5-5", "fact_prefixes":[FACT]}})]
+        "provider_id":"anthropic", "model_id":"claude-opus-5-5", "fact_prefixes":[FACT, PRESERVED_REASONING]}})]
     );
 }
 

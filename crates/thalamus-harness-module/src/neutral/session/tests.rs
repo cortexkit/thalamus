@@ -91,6 +91,7 @@ fn facts() -> Facts {
         provider: "magic-context".into(),
         preset: "head".into(),
         model: opus(),
+        preserved_reasoning: None,
         context_window: 200_000,
         output_reserve: 32_000,
         surface: None,

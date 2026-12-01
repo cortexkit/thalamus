@@ -34,11 +34,11 @@ use std::borrow::Cow;
 use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
-use cortexkit_compaction_view::render::{check_carried, plan_view};
+use cortexkit_compaction_view::render::{check_carried, plan_view, plan_view_at};
 use cortexkit_compaction_view::rules::Floor;
 use cortexkit_compaction_view::PLAN_VERSION;
 use cortexkit_role_compaction::read::Entry;
-use cortexkit_role_compaction::rules::ProviderRules;
+use cortexkit_role_compaction::rules::{ProviderRules, SignedParts};
 use cortexkit_role_compaction::view::{AppliedView, Edit, EditOp, InsertAt, View, ViewRefusal};
 use serde::{Deserialize, Serialize};
 
@@ -94,6 +94,10 @@ pub struct Views {
     /// Builds that didn't record it rendered under [`UNRECORDED_PLAN_VERSION`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub plan_version: Option<u32>,
+    /// Binding rule the applied view first rendered under. Older views used the
+    /// library's model-family fallback and keep using it when this is absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signed_parts: Option<SignedParts>,
     /// The host lowering rules ([`RENDER_EPOCH`]) the applied view was first served
     /// under. A host renders the view's requests by those rules until the next view
     /// applies, so a change in how the host lowers a request reaches only views applied
@@ -372,6 +376,17 @@ impl Views {
         }
     }
 
+    pub fn rendering_rules(&self, model: &str, current: &ProviderRules) -> ProviderRules {
+        if self.applied.is_none() {
+            return current.clone();
+        }
+        let mut rules = super::setup::rules(model, None);
+        if let Some(signed_parts) = &self.signed_parts {
+            rules.signed_parts = signed_parts.clone();
+        }
+        rules
+    }
+
     /// The host lowering rules the applied view is served under: the ones it was first
     /// served under. A session with no applied view keeps the rules its requests have gone
     /// out under so far, [`UNRECORDED_RENDER_EPOCH`], until its next view applies.
@@ -442,7 +457,14 @@ impl Views {
             (Some(RenderFallback::NoView { .. }), _, _) => return None,
             (None, Some(mid), Some(part)) if replaces(applied, mid, part) => {
                 let candidate = without_replaces(applied, mid, part);
-                match fits(&candidate, entries, window, rules, floor) {
+                match fits_at(
+                    self.applied_plan_version(),
+                    &candidate,
+                    entries,
+                    window,
+                    rules,
+                    floor,
+                ) {
                     Ok(()) => RenderFallback::Skip {
                         version,
                         mid: mid.clone(),
@@ -556,6 +578,7 @@ impl Views {
     /// return it.
     pub fn take_applied(&mut self) -> Option<View> {
         self.applied_by = None;
+        self.signed_parts = None;
         self.render_fallback = None;
         self.applied.take()
     }
@@ -748,7 +771,7 @@ impl Views {
         let pending = self.pending.take()?;
         let fit = fits(&pending, entries, window, rules, floor)
             .and_then(|()| self.reaches_the_move(&pending, entries, window));
-        self.finish_boundary(pending, fit)
+        self.finish_boundary(pending, fit, rules)
     }
 
     /// At a step boundary, drop the pending view if it doesn't cut through
@@ -784,19 +807,21 @@ impl Views {
         }
         let current = Arc::make_mut(current);
         let pending = current.pending.take().expect("checked pending view");
-        current.finish_boundary(pending, fit)
+        current.finish_boundary(pending, fit, rules)
     }
 
     fn finish_boundary(
         &mut self,
         pending: View,
         fit: Result<(), Fit>,
+        rules: &ProviderRules,
     ) -> Option<(u64, ViewRefusal)> {
         match fit {
             Ok(()) => {
                 self.applied = Some(pending);
                 self.applied_by = self.pending_by.take();
                 self.plan_version = Some(PLAN_VERSION);
+                self.signed_parts = Some(rules.signed_parts.clone());
                 self.render_epoch = Some(RENDER_EPOCH);
                 // A new version starts rendering whole.
                 self.render_fallback = None;
@@ -1052,8 +1077,21 @@ fn fits(
     rules: &ProviderRules,
     floor: Floor<'_>,
 ) -> Result<(), Fit> {
+    fits_at(PLAN_VERSION, view, entries, window, rules, floor)
+}
+
+fn fits_at(
+    version: u32,
+    view: &View,
+    entries: &[Entry],
+    window: Option<&WindowBase>,
+    rules: &ProviderRules,
+    floor: Floor<'_>,
+) -> Result<(), Fit> {
     let edits = window_edits(view, entries, window).map_err(Fit::Outside)?;
-    plan_view(entries, &planning_view(view, edits), rules, floor)?;
+    let planning = planning_view(view, edits);
+    plan_view_at(version, entries, &planning, rules, floor)
+        .unwrap_or_else(|| plan_view(entries, &planning, rules, floor))?;
     Ok(())
 }
 

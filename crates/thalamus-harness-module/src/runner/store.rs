@@ -877,10 +877,15 @@ impl Tx<'_> {
             self.put_content_locator(&locator)?;
         }
         self.store_parts(parts)?;
+        // The signed-floor rule is written separately with its boundary. A typed
+        // session snapshot never replaces that rule, even if it predates the floor.
         self.change_session_record(
             self.session_ref,
             "INSERT INTO harness_runner_session(session_ref,record,updated_at) VALUES (?1,?2,?3)
-             ON CONFLICT(session_ref) DO UPDATE SET record=excluded.record, updated_at=excluded.updated_at",
+             ON CONFLICT(session_ref) DO UPDATE SET record=CASE
+                WHEN json_type(harness_runner_session.record,'$.reasoning_floor') IS NULL THEN excluded.record
+                ELSE json_set(excluded.record,'$.reasoning_floor',json_extract(harness_runner_session.record,'$.reasoning_floor'))
+             END, updated_at=excluded.updated_at",
             &[&encode(&next)?, &(now as i64)],
         )?;
         let native = native_sessions::Association::of(&next);
