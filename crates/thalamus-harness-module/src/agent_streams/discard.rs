@@ -17,7 +17,10 @@ use std::{
 };
 use tokio::sync::Notify;
 
+mod watch;
+
 const CONFIRM_MS: u64 = 60_000;
+const CLOSED_POLL_MS: u64 = 3_600_000;
 const MAX_FAILURES: u32 = 12;
 const FIRST_BACKOFF_MS: u64 = 5_000;
 const MAX_BACKOFF_MS: u64 = 300_000;
@@ -39,6 +42,26 @@ pub(crate) fn enqueue(
         params![session, agent, active, sql_time(now)],
     )?;
     Ok(())
+}
+
+pub(crate) fn enqueue_closed(
+    tx: &Connection,
+    session: &str,
+    agent: &str,
+    now: u64,
+) -> rusqlite::Result<()> {
+    let jitter = session
+        .get(..8)
+        .and_then(|prefix| u64::from_str_radix(prefix, 16).ok())
+        .unwrap_or_default()
+        % CLOSED_POLL_MS;
+    enqueue(
+        tx,
+        session,
+        agent,
+        ContainerNaming::SessionRef,
+        now.saturating_add(jitter),
+    )
 }
 
 fn sql_time(ms: u64) -> i64 {
@@ -65,6 +88,7 @@ pub(super) fn fenced(store: &SqliteStore) -> Result<BTreeSet<String>, crate::Err
 pub(crate) enum Resolution {
     Deleted,
     Live,
+    Archived,
     Merged,
     Unknown,
 }
@@ -75,6 +99,7 @@ impl Resolution {
         match (result["status"].as_str(), gone["reason"].as_str()) {
             (Some("retired"), Some("deleted")) => Self::Deleted,
             (Some("live"), None) if gone.is_null() => Self::Live,
+            (Some("archived"), _) if crate::agent_data::DECLARED || cfg!(test) => Self::Archived,
             (Some("merged"), Some("merged")) => Self::Merged,
             _ => Self::Unknown,
         }
@@ -84,6 +109,21 @@ impl Resolution {
 #[async_trait::async_trait]
 pub(crate) trait Resolver: Send + Sync {
     async fn resolve(&self, agent: &str) -> Result<Resolution, DoorError>;
+
+    async fn watch_fleet(
+        &self,
+        _token: Option<String>,
+        _notices: tokio::sync::mpsc::Sender<Value>,
+    ) -> Result<(), DoorError> {
+        std::future::pending().await
+    }
+
+    async fn fleet(&self) -> Result<Value, DoorError> {
+        Err(DoorError::new(
+            "unavailable",
+            "fleet identity is unavailable",
+        ))
+    }
 }
 
 struct Pending {
@@ -96,6 +136,7 @@ struct Pending {
     failures: u32,
     due: Option<u64>,
     warning: Option<String>,
+    closed: bool,
 }
 
 impl Pending {
@@ -108,8 +149,10 @@ impl Pending {
                  ORDER BY due_at_ms, session_ref LIMIT 1",
                 [],
                 |row| {
+                    let session: String = row.get(0)?;
+                    let closed = crate::agent_data::cuts::is_closed(conn, &session)?;
                     Ok(Self {
-                        session: row.get(0)?,
+                        session,
                         agent: row.get(1)?,
                         active: row.get(2)?,
                         legacy: row.get(3)?,
@@ -118,6 +161,7 @@ impl Pending {
                         failures: row.get(6)?,
                         due: read_time(row, 7)?,
                         warning: row.get(8)?,
+                        closed,
                     })
                 },
             )
@@ -130,7 +174,7 @@ impl Pending {
             tx.execute(
                 "UPDATE harness_runner_stream_discard SET active_container=?2, legacy_container=?3,
                      first_deleted_at_ms=?4, confirmed=?5, failures=?6, due_at_ms=?7, warning=?8
-                 WHERE session_ref=?1",
+                     WHERE session_ref=?1 AND (confirmed=0 OR ?5)",
                 params![
                     self.session,
                     self.active,
@@ -142,6 +186,15 @@ impl Pending {
                     self.warning,
                 ],
             )?;
+            if self.confirmed {
+                tx.execute(
+                    "UPDATE harness_runner_stream_discard SET confirmed=1, due_at_ms=?2, failures=0
+                     WHERE agent_id=?1 AND confirmed=0 AND session_ref IN (
+                     SELECT f.session_ref FROM runner_move_freeze f JOIN runner_move_cut c ON c.cut_id=f.cut_id
+                     WHERE c.step='released')",
+                    params![self.agent, sql_time(self.first_deleted_at.unwrap_or_default().saturating_add(CONFIRM_MS))],
+                )?;
+            }
             Ok(())
         })?;
         Ok(())
@@ -206,16 +259,27 @@ impl Service {
     ) -> Self {
         let warning = Arc::default();
         let wake = runner.stream_discard_wake.clone();
+        let watch_wake = runner.stream_discard_watch_wake.clone();
         let worker = Worker {
             store,
             door: Door::new(door),
             resolver,
             cover,
+            runner: Some(Arc::downgrade(&runner)),
             clock: Arc::new(move || runner.now()),
             warning: Arc::clone(&warning),
         };
         Self {
-            task: tokio::spawn(worker.run(wake)),
+            task: tokio::spawn(async move {
+                if crate::agent_data::DECLARED || cfg!(test) {
+                    tokio::select! {
+                        _ = worker.run(&wake) => {},
+                        _ = worker.watch_fleet(&wake, &watch_wake) => {},
+                    }
+                } else {
+                    worker.run(&wake).await;
+                }
+            }),
             warning,
         }
     }
@@ -228,10 +292,11 @@ struct Worker {
     cover: Cover,
     clock: Arc<dyn Fn() -> u64 + Send + Sync>,
     warning: Arc<Mutex<Option<String>>>,
+    runner: Option<std::sync::Weak<crate::runner::Runner>>,
 }
 
 impl Worker {
-    async fn run(self, wake: Arc<Notify>) {
+    async fn run(&self, wake: &Notify) {
         loop {
             let result = match self.one().await {
                 Ok(delay) => self.refresh_warning().map(|()| delay),
@@ -275,6 +340,24 @@ impl Worker {
         }
 
         if pending.confirmed {
+            if pending.closed {
+                if let Some(runner) = self.runner.as_ref().and_then(std::sync::Weak::upgrade) {
+                    match runner.erase_closed_move(&pending.session).await {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            pending.due = Some(now.saturating_add(CONFIRM_MS));
+                            pending.save(&self.store)?;
+                            return Ok(Some(0));
+                        }
+                        Err(error) => {
+                            tracing::warn!(target: "agent_streams", session = %pending.session, %error, "closed copy erasure will retry");
+                            pending.due = Some(now.saturating_add(CONFIRM_MS));
+                            pending.save(&self.store)?;
+                            return Ok(Some(0));
+                        }
+                    }
+                }
+            }
             self.discard(&mut pending).await;
         } else {
             match self.resolver.resolve(&pending.agent).await {
@@ -290,7 +373,12 @@ impl Worker {
                         pending.due = Some(ready_at);
                     }
                 }
-                Ok(status @ (Resolution::Live | Resolution::Merged)) => {
+                Ok(Resolution::Live | Resolution::Archived) if pending.closed => {
+                    pending.first_deleted_at = None;
+                    pending.failures = 0;
+                    pending.due = Some(now.saturating_add(CLOSED_POLL_MS));
+                }
+                Ok(status @ (Resolution::Live | Resolution::Merged | Resolution::Archived)) => {
                     tracing::info!(target: "agent_streams", session = %pending.session, ?status, "released head is not retired; keeping its stream");
                     self.store.with_conn_fenced(|tx| {
                         tx.execute(
@@ -311,11 +399,20 @@ impl Worker {
                     pending.first_deleted_at = None;
                     let stop = error.code == "invalid_request";
                     pending.refused((self.clock)(), "agent.resolve", &error, stop);
+                    if pending.closed && pending.due.is_none() {
+                        pending.due = Some(now.saturating_add(CLOSED_POLL_MS));
+                        pending.failures = 0;
+                    }
                 }
             }
         }
 
         pending.save(&self.store)?;
+        if pending.confirmed {
+            if let Some(runner) = self.runner.as_ref().and_then(std::sync::Weak::upgrade) {
+                runner.stream_discard_watch_wake.notify_one();
+            }
+        }
         Ok(Some(0))
     }
 

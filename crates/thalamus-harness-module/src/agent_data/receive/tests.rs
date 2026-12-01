@@ -69,6 +69,13 @@ impl host::Server for Server {
         Ok(info)
     }
 
+    async fn remove(&self, native: &str) -> Result<(), ErrorBody> {
+        assert_eq!(native, NATIVE);
+        *self.info.lock().unwrap() = None;
+        self.messages.lock().unwrap().clear();
+        Ok(())
+    }
+
     async fn messages(
         &self,
         _: &str,
@@ -362,7 +369,7 @@ async fn a_native_copy_without_this_cuts_intent_is_not_taken_over() {
     *rig.server.info.lock().unwrap() = Some(json!({"id":NATIVE}));
     let error = rig.call("activate").await.unwrap_err();
     assert_eq!(error.code, RefusalCode::LocalAdvanced);
-    assert!(error.message.contains("moving back"));
+    assert!(error.message.contains("cannot be proved to be at the cut"));
     assert_eq!(rig.writes(), (false, false));
     assert_eq!(rig.server.imports.load(Ordering::SeqCst), 0);
     rig.call("abort").await.unwrap();

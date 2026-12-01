@@ -237,6 +237,52 @@ pub fn apply(tx: &Transaction<'_>, bytes: &[u8]) -> Result<(), Error> {
     Ok(())
 }
 
+/// Keep the local admission and native attachment, updating only portable rows
+/// that differ. Display facts from the cut replace the old live receipts.
+pub(crate) fn reopen(tx: &Transaction<'_>, bytes: &[u8]) -> Result<(), Error> {
+    let snapshot = decode(bytes)?;
+    validate::document(tx, &snapshot)?;
+    let reference = &snapshot.session_ref;
+    let record =
+        session::read(tx, reference)?.ok_or_else(|| refuse("session_not_admitted", reference))?;
+    if session::portable(&record) != snapshot.session {
+        session::merge(tx, &snapshot)?;
+    }
+    for (table, _, treatment) in move_sessions::TABLES {
+        match treatment {
+            SnapshotTreatment::Keep
+            | SnapshotTreatment::Entry
+            | SnapshotTreatment::OutputContent => {
+                let current = rows::read(tx, reference, table)?;
+                let incoming = snapshot.tables.get(*table);
+                if incoming.map_or(current.rows.is_empty(), |data| data == &current) {
+                    continue;
+                }
+                rows::remove(tx, reference, table)?;
+                if let Some(data) = incoming {
+                    rows::insert(tx, reference, table, data)?;
+                }
+            }
+            SnapshotTreatment::Display => rows::remove(tx, reference, table)?,
+            _ => {}
+        }
+    }
+    rows::remove(tx, reference, "harness_runner_adopt")?;
+    Ok(())
+}
+
+pub(crate) fn clear_portable(tx: &Transaction<'_>, reference: &str) -> Result<(), Error> {
+    for (table, _, treatment) in move_sessions::TABLES {
+        if matches!(
+            treatment,
+            SnapshotTreatment::Keep | SnapshotTreatment::Entry | SnapshotTreatment::OutputContent
+        ) {
+            rows::remove(tx, reference, table)?;
+        }
+    }
+    Ok(())
+}
+
 /// Consume the pending import in the same transaction that inserts the receiver's
 /// session record, after writing that record but before ingesting any history. The
 /// caller must roll back admission if this returns an error.

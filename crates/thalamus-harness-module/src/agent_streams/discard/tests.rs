@@ -87,6 +87,84 @@ struct Rig {
     resolver: Arc<Resolve>,
 }
 
+#[tokio::test]
+async fn fleet_removed_wakes_closed_copy_retirement_only_after_two_deleted_answers() {
+    let mut rig = Rig::new(
+        true,
+        [Ok(Resolution::Deleted), Ok(Resolution::Deleted)],
+        false,
+    )
+    .await;
+    let cut = "ab".repeat(16);
+    let record = rig.runner.runner.session(&rig.session).unwrap().unwrap();
+    let native = &record.host.unwrap().native_id.0;
+    let refs = json!([{"ref_kind":"opencode2-session","ref":rig.session}]);
+    let release = json!({"cutId":cut,"refs":refs,"archive":"cd".repeat(16)});
+    let digest = json!([[rig.session,{"end":2,"digest":"11".repeat(32),"floor":0,"midstate":{"chaining":"00".repeat(32),"tail":""}}]]);
+    rig.runner.store.with_conn_fenced(|tx| {
+        tx.execute("INSERT INTO runner_move_cut VALUES (?1,?2,'released')", params![cut, refs.to_string()])?;
+        tx.execute("INSERT INTO runner_move_reply VALUES (?1,'agent_data.release',?2,'{\"enforced\":true}')", params![cut, release.to_string()])?;
+        tx.execute("INSERT INTO runner_move_reply VALUES (?1,'internal.export_digests','null',?2)", params![cut, digest.to_string()])?;
+        tx.execute("INSERT INTO runner_move_freeze VALUES (?1,?2,?3,?4)", params![rig.session, cut, record.session, native])?;
+        enqueue_closed(tx, &rig.session, AGENT, rig.runner.runner.now())
+    }).unwrap();
+    rig.runner.restart();
+    let producer = rig.producer(ContainerNaming::SessionRef, None);
+    let worker = rig.worker(&producer);
+    assert!(!worker.apply_notice(json!({"kind":"changes","token":"process:4","agents":[],"removed":[{"agentId":AGENT,"version":4}]})).await.unwrap());
+    assert_eq!(worker.one().await.unwrap(), Some(0));
+    assert_eq!(worker.one().await.unwrap(), Some(CONFIRM_MS));
+    assert_eq!(rig.resolver.calls.lock().unwrap().len(), 1);
+    assert!(rig
+        .runner
+        .runner
+        .session(&rig.session)
+        .unwrap()
+        .unwrap()
+        .expired_at
+        .is_none());
+    rig.advance(CONFIRM_MS);
+    assert_eq!(worker.one().await.unwrap(), Some(0));
+    assert_eq!(rig.resolver.calls.lock().unwrap().len(), 2);
+    rig.runner.host.retirement_reader_ready.store(false, SeqCst);
+    worker.one().await.unwrap();
+    assert!(rig
+        .runner
+        .runner
+        .session(&rig.session)
+        .unwrap()
+        .unwrap()
+        .expired_at
+        .is_none());
+    rig.runner.host.retirement_reader_ready.store(true, SeqCst);
+    rig.advance(CONFIRM_MS);
+    worker.one().await.unwrap();
+    assert!(rig
+        .runner
+        .runner
+        .session(&rig.session)
+        .unwrap()
+        .unwrap()
+        .expired_at
+        .is_some());
+    assert_eq!(
+        rig.door.discards.lock().unwrap().as_slice(),
+        [rig.session.as_str()]
+    );
+    let token: String = rig
+        .runner
+        .store
+        .with_read(|conn| {
+            conn.query_row(
+                "SELECT reply FROM runner_move_reply WHERE op='internal.fleet_identity_watch'",
+                [],
+                |row| row.get(0),
+            )
+        })
+        .unwrap();
+    assert_eq!(token, "process:4");
+}
+
 impl Rig {
     async fn new(
         head: bool,
@@ -161,6 +239,7 @@ impl Rig {
     fn worker(&self, producer: &producer::Producer) -> Worker {
         let clock = self.runner.clock.clone();
         Worker {
+            runner: Some(Arc::downgrade(&self.runner.runner)),
             store: self.runner.store.clone(),
             door: Door::new(self.door.clone()),
             resolver: self.resolver.clone(),

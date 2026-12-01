@@ -21,6 +21,15 @@ pub(super) struct PiHeaderLengths {
     receiver_bytes: usize,
 }
 
+impl PiHeaderLengths {
+    pub(super) fn unchanged(bytes: usize) -> Self {
+        Self {
+            source_bytes: bytes,
+            receiver_bytes: bytes,
+        }
+    }
+}
+
 pub(super) struct PiHeaderEdit {
     pub(super) lengths: PiHeaderLengths,
     cwd: std::ops::Range<usize>,
@@ -201,9 +210,16 @@ impl FileConnection {
     pub(super) fn target(&self, key: &str, pending: &Pending) -> Result<PathBuf, ErrorBody> {
         match self.kind {
             #[cfg(any(unix, windows))]
-            Kind::Pi => Ok(sessions::plan_paths(&self.root, key)
-                .map_err(io_error)?
-                .session_file),
+            Kind::Pi => {
+                if let Some(paths) = &pending.pi_paths {
+                    return sessions::stored_paths(&self.root, paths)
+                        .map(|paths| paths.session_file)
+                        .ok_or_else(occupied);
+                }
+                Ok(sessions::plan_paths(&self.root, key)
+                    .map_err(io_error)?
+                    .session_file)
+            }
             #[cfg(not(any(unix, windows)))]
             Kind::Pi => {
                 let _ = key;
@@ -256,8 +272,8 @@ fn io_error(error: impl std::fmt::Display) -> ErrorBody {
     unavailable(format!("receiver session journal: {error}"))
 }
 
-pub(super) fn write(path: &Path, bytes: &[u8]) -> Result<(), ErrorBody> {
-    if present(path)? {
+pub(super) fn write(path: &Path, bytes: &[u8], replace: bool) -> Result<(), ErrorBody> {
+    if present(path)? && !replace {
         return Err(occupied());
     }
     let parents: Vec<_> = path
@@ -272,7 +288,12 @@ pub(super) fn write(path: &Path, bytes: &[u8]) -> Result<(), ErrorBody> {
     let mut staged = crate::private_fs::temp_file_in(parent).map_err(io_error)?;
     staged.write_all(bytes).map_err(io_error)?;
     staged.as_file().sync_all().map_err(io_error)?;
-    staged.persist_noclobber(path).map_err(|error| {
+    let result = if replace {
+        staged.persist(path)
+    } else {
+        staged.persist_noclobber(path)
+    };
+    result.map_err(|error| {
         if error.error.kind() == io::ErrorKind::AlreadyExists {
             occupied()
         } else {

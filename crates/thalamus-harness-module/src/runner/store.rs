@@ -2446,9 +2446,12 @@ impl Store {
             // record here would prevent every other session from recovering.
             let mut query =
                 c.prepare("SELECT session_ref FROM harness_runner_session s WHERE CASE WHEN json_valid(record) THEN ((json_extract(record,'$.expired_at') IS NOT NULL AND NOT EXISTS(SELECT 1 FROM harness_runner_cleanup c WHERE c.session_ref=s.session_ref AND c.lineage=json_extract(s.record,'$.lineage') AND c.compaction=0 AND c.shim=0 AND c.host=0)) OR EXISTS(SELECT 1 FROM harness_runner_window w WHERE w.session_ref=s.session_ref AND w.lineage=json_extract(s.record,'$.lineage'))) ELSE 1 END ORDER BY session_ref")?;
-            let refs = query
+            let mut refs = query
                 .query_map([], |r| r.get::<_, String>(0))?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
+            if self.cuts.gate.has_freezes() {
+                refs.retain(|reference| !self.cuts.gate.closed(reference));
+            }
             Ok(refs)
         })?)
     }

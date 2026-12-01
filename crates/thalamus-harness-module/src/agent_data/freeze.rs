@@ -2,6 +2,9 @@
 
 use super::cuts;
 use crate::{runner::Refusal, Error};
+use cortexkit_role_llm_runner::{
+    errors::SESSION_HELD_ELSEWHERE, session_retention::SessionHeldElsewhereDetail,
+};
 use cortexkit_store::SqliteStore;
 use std::{
     collections::BTreeMap,
@@ -10,12 +13,30 @@ use std::{
 
 pub(crate) const CODE: &str = "session_moving";
 
-#[derive(Debug)]
-pub(crate) struct Frozen(pub String);
+#[derive(Clone, Debug)]
+pub(crate) enum Frozen {
+    Moving(String),
+    Closed(SessionHeldElsewhereDetail),
+}
+
+impl Frozen {
+    pub(crate) fn code(&self) -> &'static str {
+        match self {
+            Self::Moving(_) => CODE,
+            Self::Closed(_) => SESSION_HELD_ELSEWHERE,
+        }
+    }
+}
 
 impl std::fmt::Display for Frozen {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "session is frozen for agent-data cut {}", self.0)
+        match self {
+            Self::Moving(cut) => write!(f, "session is frozen for agent-data cut {cut}"),
+            Self::Closed(detail) if detail.archive.is_some() => {
+                write!(f, "session is held in an archive")
+            }
+            Self::Closed(_) => write!(f, "session lives on another computer"),
+        }
     }
 }
 
@@ -23,11 +44,13 @@ impl std::error::Error for Frozen {}
 
 impl From<Frozen> for Refusal {
     fn from(frozen: Frozen) -> Self {
-        Self::new(
-            CODE,
-            &frozen.to_string(),
-            Some(serde_json::json!({"cutId": frozen.0})),
-        )
+        let message = frozen.to_string();
+        let code = frozen.code();
+        let detail = match frozen {
+            Frozen::Moving(cut) => Some(serde_json::json!({"cutId": cut})),
+            Frozen::Closed(detail) => serde_json::to_value(detail).ok(),
+        };
+        Self::new(code, &message, detail)
     }
 }
 
@@ -44,6 +67,7 @@ pub(crate) struct Gate(Option<Arc<Mutex<State>>>);
 #[derive(Default)]
 struct State {
     frozen: BTreeMap<String, String>,
+    closed: BTreeMap<String, SessionHeldElsewhereDetail>,
     active: BTreeMap<Arc<str>, [usize; 3]>,
 }
 
@@ -66,10 +90,11 @@ impl State {
     }
 
     fn blocked(&self, session: &str, same_cut: Option<&str>) -> Option<Blocked> {
-        if self
-            .frozen
-            .get(session)
-            .is_some_and(|cut| Some(cut.as_str()) != same_cut)
+        if self.closed.contains_key(session)
+            || self
+                .frozen
+                .get(session)
+                .is_some_and(|cut| Some(cut.as_str()) != same_cut)
         {
             Some(Blocked::Frozen)
         } else {
@@ -78,9 +103,12 @@ impl State {
     }
 
     fn check(&self, session: &str) -> Result<(), Frozen> {
-        match self.frozen.get(session) {
-            Some(cut) => Err(Frozen(cut.clone())),
-            None => Ok(()),
+        if let Some(detail) = self.closed.get(session) {
+            Err(Frozen::Closed(detail.clone()))
+        } else if let Some(cut) = self.frozen.get(session) {
+            Err(Frozen::Moving(cut.clone()))
+        } else {
+            Ok(())
         }
     }
 }
@@ -94,6 +122,7 @@ impl Gate {
         }
         Ok(Self(Some(Arc::new(Mutex::new(State {
             frozen,
+            closed: cuts::closed_targets(store)?,
             active: Default::default(),
         })))))
     }
@@ -110,6 +139,23 @@ impl Gate {
 
     pub(crate) fn enabled(&self) -> bool {
         self.0.is_some()
+    }
+
+    pub(crate) fn closed(&self, session: &str) -> bool {
+        self.lock()
+            .is_some_and(|state| state.closed.contains_key(session))
+    }
+
+    pub(super) fn close(
+        &self,
+        sessions: &[cortexkit_role_agent_data::refs::Ref],
+        detail: SessionHeldElsewhereDetail,
+    ) {
+        if let Some(mut state) = self.lock() {
+            for session in sessions {
+                state.closed.insert(session.r#ref.clone(), detail.clone());
+            }
+        }
     }
 
     pub(crate) fn blocked(&self, session: &str, same_cut: Option<&str>) -> Option<Blocked> {
@@ -174,6 +220,7 @@ impl Gate {
             for session in sessions {
                 if state.frozen.get(session).is_some_and(|owner| owner == cut) {
                     state.frozen.remove(session);
+                    state.closed.remove(session);
                 }
             }
         }

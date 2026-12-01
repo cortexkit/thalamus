@@ -33,6 +33,11 @@ pub struct Row {
 }
 
 /// Engram's `STREAM_REFUSALS`.
+pub(super) fn ownership_stop(code: &str) -> bool {
+    (crate::agent_data::DECLARED || cfg!(test))
+        && matches!(code, "cut_pending_handoff" | "container_handed_off")
+}
+
 pub const STREAM_REFUSALS: &[Row] = &[
     Row {
         code: "invalid_request",

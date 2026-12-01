@@ -25,13 +25,174 @@ pub(crate) struct FileMove {
 
 impl FileMove {
     fn request(&self, operation: &str) -> cortexkit_role_agent_data::request::Request {
-        cortexkit_role_agent_data::request::Request::decode(
-            operation,
-            &serde_json::json!({
-                "cutId":FILE_MOVE_CUT,"refs":[{"ref_kind":self.kind,"ref":self.reference}]
-            }),
-        )
-        .unwrap()
+        self.request_at(operation, FILE_MOVE_CUT, serde_json::Value::Null)
+    }
+
+    fn request_at(
+        &self,
+        operation: &str,
+        cut: &str,
+        archive: serde_json::Value,
+    ) -> cortexkit_role_agent_data::request::Request {
+        let mut params =
+            serde_json::json!({"cutId":cut,"refs":[{"ref_kind":self.kind,"ref":self.reference}]});
+        if !archive.is_null() {
+            params["archive"] = archive;
+        }
+        cortexkit_role_agent_data::request::Request::decode(operation, &params).unwrap()
+    }
+
+    pub(crate) async fn return_copy(
+        &self,
+        source: &Runner,
+        binding: &crate::runner::Binding,
+        root: &std::path::Path,
+        host: crate::agent_data::receive::FileHost,
+        path: &std::path::Path,
+        peer: Option<(&Runner, &std::path::Path)>,
+    ) {
+        use crate::agent_data::receive::{test_root, Receiver, TestInventory};
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        const RESTORE: &str = "f5dd0b926aba4700a6389615b5e43a88";
+        const ARCHIVE: &str = "f5dd0b926aba4700a6389615b5e43a89";
+        let folder = binding.project_root().unwrap();
+        let (pi, claude_code) = match host {
+            #[cfg(any(unix, windows))]
+            crate::agent_data::receive::FileHost::Pi(_) => (Some(host), None),
+            crate::agent_data::receive::FileHost::ClaudeCode(_) => (None, Some(host)),
+            crate::agent_data::receive::FileHost::Fixture { .. } => {
+                unreachable!("real-host return requires a real host")
+            }
+        };
+        source.set_move_receiver(
+            Receiver::new(
+                root,
+                self.door.clone(),
+                Arc::new(TestInventory {
+                    roots: vec![test_root(folder, "bound")],
+                    resolves: "the-project",
+                }),
+                None,
+            )
+            .with_file_hosts(pi, claude_code),
+        );
+        let release = if peer.is_some() {
+            cortexkit_role_agent_data::request::Request::decode("agent_data.release", &serde_json::json!({"cutId":FILE_MOVE_CUT,"refs":[{"ref_kind":self.kind,"ref":self.reference}],"holder":"the-receiver"})).unwrap()
+        } else {
+            self.request_at(
+                "agent_data.release",
+                FILE_MOVE_CUT,
+                serde_json::json!(ARCHIVE),
+            )
+        };
+        for _ in 0..2 {
+            assert_eq!(
+                source.agent_data(release.clone()).await.unwrap(),
+                serde_json::json!({"enforced":true})
+            );
+        }
+        let body = serde_json::json!({"method":"session.send","params":{"prompt":"must not run","send_id":"closed"}}).to_string();
+        let error = Box::pin(source.dispatch(binding, body.as_bytes()))
+            .await
+            .unwrap_err();
+        assert_eq!(
+            error.code,
+            cortexkit_role_llm_runner::errors::SESSION_HELD_ELSEWHERE
+        );
+        if peer.is_none() {
+            assert_eq!(error.detail.unwrap()["archive"], ARCHIVE);
+        }
+        #[cfg(unix)]
+        let old = std::fs::metadata(path).unwrap();
+        let bytes = std::fs::read(path).unwrap();
+        let mut end = self.door.records(&self.reference).last().unwrap().1;
+        if let Some((runner, journal)) = peer {
+            let (harness, version) = if self.kind == "pi-session" {
+                ("pi", crate::agent_data::receive::PI_MOVE_VERSION)
+            } else {
+                (
+                    "claude-code",
+                    crate::agent_data::receive::CLAUDE_MOVE_VERSION,
+                )
+            };
+            let state = runner.move_snapshot_with_source_for_test(
+                &self.reference,
+                Some(crate::runner_snapshot::Source {
+                    harness: harness.into(),
+                    host_version: version.into(),
+                    agent_id: "agent-1".into(),
+                }),
+            );
+            end = self
+                .append_return(
+                    end,
+                    super::frame::Kind::FileSnapshot,
+                    &std::fs::read(journal).unwrap(),
+                    &state,
+                )
+                .await;
+        } else {
+            // Even when the archive retains no stream payload, equality is proven by
+            // the cut's end and digest, not by reading the bytes below the floor.
+            assert_eq!(
+                Door::new(self.door.clone())
+                    .discard(&self.reference)
+                    .await
+                    .unwrap(),
+                end
+            );
+        }
+        self.door.seal_for_move(RESTORE, &self.reference, end);
+        let payload_reads = self.door.cut_payload_reads();
+        for method in [
+            "agent_data.diverged",
+            "agent_data.import",
+            "agent_data.activate",
+        ] {
+            let reply = source
+                .agent_data(self.request_at(method, RESTORE, serde_json::Value::Null))
+                .await
+                .unwrap_or_else(|error| panic!("{method} refused: {error:?}"));
+            if method == "agent_data.diverged" {
+                assert_eq!(reply["refs"][0]["state"], "at_cut");
+            }
+            if peer.is_some() && method == "agent_data.activate" {
+                #[cfg(unix)]
+                assert_ne!(std::fs::metadata(path).unwrap().ino(), old.ino());
+                assert_ne!(std::fs::read(path).unwrap(), bytes);
+                assert!(source.session(&self.reference).unwrap().is_none());
+                continue;
+            }
+            #[cfg(unix)]
+            assert_eq!(
+                std::fs::metadata(path).unwrap().ino(),
+                old.ino(),
+                "{method} replaced the closed journal"
+            );
+            assert_eq!(
+                std::fs::read(path).unwrap(),
+                bytes,
+                "{method} changed the closed journal"
+            );
+        }
+        if peer.is_none() {
+            assert_eq!(
+                self.door.cut_payload_reads(),
+                payload_reads,
+                "an equal cut was downloaded"
+            );
+        }
+    }
+
+    async fn append_return(
+        &self,
+        end: u64,
+        kind: super::frame::Kind,
+        history: &[u8],
+        state: &[u8],
+    ) -> u64 {
+        append_return(&self.door, &self.reference, end, kind, history, state).await
     }
 
     pub(crate) async fn export(source: &Arc<Runner>, reference: &str, kind: &'static str) -> Self {
@@ -116,13 +277,6 @@ impl FileMove {
         );
     }
 
-    pub(crate) async fn thaw_source(&self, source: &Runner) {
-        source
-            .agent_data(self.request("agent_data.abort"))
-            .await
-            .unwrap();
-    }
-
     pub(crate) async fn assert_fenced(&self, receiver: &Arc<Runner>) {
         let door = Arc::new(StandInDoor::uploading());
         let mut driver = Driver::new(Parts {
@@ -140,6 +294,29 @@ impl FileMove {
         assert_eq!(door.calls("session.admit"), 0);
         assert!(driver.cursors().load(&self.reference).unwrap().is_none());
     }
+}
+
+/// A stand-in for the receiver writer: continue the first cut at its exact end
+/// with the real host's new history and the receiver's portable runner rows.
+pub(crate) async fn append_return(
+    door: &Arc<StandInDoor>,
+    reference: &str,
+    mut end: u64,
+    kind: super::frame::Kind,
+    history: &[u8],
+    state: &[u8],
+) -> u64 {
+    let door = Door::new(door.clone());
+    for (kind, payload) in [(kind, history), (super::frame::Kind::RunnerState, state)] {
+        for bytes in super::frame::encode(kind, payload).chunks(super::door::PAYLOAD_CAP) {
+            end = door
+                .admit(reference, end, bytes)
+                .await
+                .unwrap()
+                .durable_offset;
+        }
+    }
+    end
 }
 
 pub(crate) fn for_agent_move(mut binding: crate::runner::Binding) -> crate::runner::Binding {

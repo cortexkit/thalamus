@@ -534,9 +534,7 @@ impl HeadTools {
         value: &Value,
     ) -> Result<Value, &'static str> {
         if op != ToolOp::Wait {
-            self.runner
-                .check_move_write(reference)
-                .map_err(|_| crate::agent_data::freeze::CODE)?;
+            self.runner.check_move_write_code(reference)?;
         }
         let target = self.notice_target(reference);
         let call = value["call_id"]
@@ -725,8 +723,7 @@ impl HeadTools {
         reference: &str,
     ) -> Result<crate::agent_data::freeze::Activity, &'static str> {
         self.runner
-            .move_activity(reference, crate::agent_data::freeze::Work::Tool)
-            .map_err(|_| crate::agent_data::freeze::CODE)
+            .move_activity_code(reference, crate::agent_data::freeze::Work::Tool)
     }
 
     fn well_formed_id(id: &&str) -> bool {

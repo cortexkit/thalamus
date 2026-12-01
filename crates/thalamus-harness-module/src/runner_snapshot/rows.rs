@@ -7,7 +7,7 @@ use cortexkit_role_llm_runner::{
 };
 use rusqlite::types::{ToSqlOutput, Value as Sql};
 
-#[derive(Serialize, Deserialize)]
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Table {
     pub columns: Vec<String>,
@@ -79,6 +79,18 @@ fn key(table: &str) -> &'static str {
     } else {
         "session_ref"
     }
+}
+
+pub(super) fn remove(tx: &Transaction<'_>, reference: &str, table: &str) -> Result<(), Error> {
+    tx.execute(
+        &format!(
+            "DELETE FROM {} WHERE {}=?1",
+            move_sessions::quote(table),
+            move_sessions::quote(key(table))
+        ),
+        [reference],
+    )?;
+    Ok(())
 }
 
 fn schema(tx: &Connection, table: &str) -> Result<Vec<Column>, Error> {

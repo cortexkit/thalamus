@@ -51,6 +51,7 @@ struct Inner {
     held: usize,
     /// Every call, by method.
     calls: Vec<String>,
+    cut_payload_reads: usize,
     /// Upload every admit to the cloud at once.
     instant_cloud: bool,
     /// This computer has no cloud backup: nothing uploads, `session.offsets` and
@@ -170,6 +171,11 @@ impl StandInDoor {
     }
 
     #[cfg(test)]
+    pub(crate) fn cut_payload_reads(&self) -> usize {
+        self.lock().cut_payload_reads
+    }
+
+    #[cfg(test)]
     pub(crate) fn seal_for_move(&self, cut: &str, reference: &str, end: u64) {
         let mut inner = self.lock();
         let container = &inner.containers[reference];
@@ -222,8 +228,12 @@ impl StandInDoor {
                 }
                 let to = (from + limit).min(end);
                 let page = &cut.bytes[(from - cut.floor) as usize..(to - cut.floor) as usize];
-                return Ok(json!({"bytes":hex(page), "fromOffset":from, "endOffset":to,
-                    "streamEnd":end, "digest":cut.digest, "floor":cut.floor, "midstate":cut.midstate}));
+                let reply = json!({"bytes":hex(page), "fromOffset":from, "endOffset":to,
+                    "streamEnd":end, "digest":cut.digest, "floor":cut.floor, "midstate":cut.midstate});
+                if limit > 0 {
+                    inner.cut_payload_reads += 1;
+                }
+                return Ok(reply);
             }
         }
         let instant_cloud = inner.instant_cloud;

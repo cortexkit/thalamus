@@ -102,7 +102,10 @@ impl SubcDoor {
             }
             // Engram answers `lease_acquiring` at once while it takes the stream's lease,
             // as designed, and the caller logs its retry; it is no failure to warn about.
-            Err(error) if error.code == "lease_acquiring" => {
+            Err(error)
+                if error.code == "lease_acquiring"
+                    || super::refusals::ownership_stop(&error.code) =>
+            {
                 self.unavailable.store(false, Ordering::Relaxed);
             }
             result => {
@@ -154,6 +157,60 @@ impl Resolver for SubcDoor {
         self.entorhinal("agent.resolve", json!({"agent_id": agent}))
             .await
             .map(|result| Resolution::from_result(&result))
+    }
+
+    async fn fleet(&self) -> Result<Value, DoorError> {
+        self.entorhinal("agent.fleet_identity", json!({})).await
+    }
+
+    async fn watch_fleet(
+        &self,
+        token: Option<String>,
+        notices: tokio::sync::mpsc::Sender<Value>,
+    ) -> Result<(), DoorError> {
+        let method = "agent.fleet_identity_watch";
+        let params = token.map_or_else(|| json!({}), |token| json!({"token":token}));
+        let body = json!({"method":method, "params":params})
+            .to_string()
+            .into_bytes();
+        let mut subscription = self
+            .upgrade
+            .replay(
+                crate::runner::daemon_upgrade::Budget::Attempt(CALL_TIMEOUT),
+                true,
+                |budget| {
+                    let body = body.clone();
+                    async move {
+                        self.consumer()
+                            .await?
+                            .subscribe(
+                                RouteTarget::ManagementSurface {
+                                    module_id: "entorhinal".into(),
+                                },
+                                BindIdentity::new(crate::MODULE_ID, ""),
+                                body,
+                                SubscribeOptions {
+                                    route_open_timeout: budget,
+                                    ..SubscribeOptions::default()
+                                },
+                            )
+                            .await
+                    }
+                },
+            )
+            .await
+            .map_err(|error| call_failure(&error))?;
+        while let Some(bytes) = subscription.events().recv().await {
+            let notice =
+                serde_json::from_slice(&bytes).map_err(|why| DoorError::malformed(method, why))?;
+            if notices.send(notice).await.is_err() {
+                return Ok(());
+            }
+        }
+        subscription
+            .closed()
+            .await
+            .map_err(|error| call_failure(&error))
     }
 }
 

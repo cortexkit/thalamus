@@ -1,12 +1,15 @@
 use super::{fences, freeze::Gate, unavailable, value};
+use crate::agent_streams::door::Digest;
 use cortexkit_role_agent_data::{
     errors::{Detail, ErrorBody, InvalidStateDetail, RefusalCode},
     idempotency::{compare, Repeat},
     refs::Refs,
+    release::{ReleaseReply, ReleaseRequest, ReleaseTarget},
     request::Request,
     step::{self, Step, StepRefusal},
     Op,
 };
+use cortexkit_role_llm_runner::session_retention::SessionHeldElsewhereDetail;
 use cortexkit_store::SqliteStore;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::Value;
@@ -20,6 +23,162 @@ pub(crate) struct Cuts {
     pub db: Arc<SqliteStore>,
     pub gate: Gate,
     locks: Arc<Mutex<BTreeMap<String, Weak<tokio::sync::Mutex<()>>>>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub(super) struct Closed {
+    pub cut: String,
+    pub native: String,
+    pub digest: Digest,
+}
+
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
+pub(crate) struct ExportProof {
+    pub digest: Digest,
+    pub native: NativeStamp,
+    pub snapshot: String,
+    pub pi_header: Option<usize>,
+}
+
+#[derive(Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
+pub(crate) enum NativeStamp {
+    Records(Option<i64>),
+    File {
+        len: u64,
+        modified: std::time::SystemTime,
+    },
+}
+
+impl NativeStamp {
+    pub(crate) fn read(head: &crate::agent_streams::producer::Head) -> Result<Self, crate::Error> {
+        use crate::agent_streams::sources::Source;
+        match &head.source {
+            Source::Records {
+                database, native, ..
+            } => {
+                let db = crate::host_db::open_readonly(database)?;
+                let newest = db.read(|conn| {
+                    Ok(conn.query_row(
+                        "SELECT MAX(seq) FROM session_message WHERE session_id=?1",
+                        [native],
+                        |row| row.get::<_, Option<i64>>(0),
+                    )?)
+                })?;
+                Ok(Self::Records(newest))
+            }
+            Source::File { path } => {
+                let metadata = std::fs::symlink_metadata(path)?;
+                if !metadata.is_file() {
+                    return Err("the native journal is not a regular file".into());
+                }
+                Ok(Self::File {
+                    len: metadata.len(),
+                    modified: metadata.modified()?,
+                })
+            }
+        }
+    }
+
+    pub(crate) fn pi_header(
+        head: &crate::agent_streams::producer::Head,
+    ) -> Result<Option<usize>, crate::Error> {
+        use std::io::{BufRead, Read};
+        if head.harness != crate::pi_head::HARNESS {
+            return Ok(None);
+        }
+        let crate::agent_streams::sources::Source::File { path } = &head.source else {
+            return Ok(None);
+        };
+        let mut header = Vec::new();
+        let bytes = std::io::BufReader::new(std::fs::File::open(path)?.take(65_536))
+            .read_until(b'\n', &mut header)?;
+        if header.last() != Some(&b'\n') {
+            return Err("the Pi journal has no complete header".into());
+        }
+        Ok(Some(bytes))
+    }
+}
+
+pub(super) fn export_proof(
+    conn: &Connection,
+    cut: &str,
+    key: &str,
+) -> rusqlite::Result<Option<ExportProof>> {
+    conn.query_row(
+        "SELECT reply FROM runner_move_reply WHERE cut_id=?1 AND op=?2",
+        params![cut, format!("internal.export_proof:{key}")],
+        |row| read_json(row, 0),
+    )
+    .optional()
+}
+
+pub(super) fn closed(conn: &Connection, key: &str) -> rusqlite::Result<Option<Closed>> {
+    let row: Option<(String, String)> = conn
+        .query_row(
+            "SELECT f.cut_id, f.native_session FROM runner_move_freeze f
+         JOIN runner_move_cut c ON c.cut_id=f.cut_id
+         WHERE f.session_ref=?1 AND c.step='released'",
+            [key],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    row.map(|(cut, native)| {
+        let (_, digest) = export_digests(conn, &cut)?
+            .into_iter()
+            .find(|(r, _)| r == key)
+            .ok_or(rusqlite::Error::InvalidQuery)?;
+        Ok(Closed {
+            cut,
+            native,
+            digest,
+        })
+    })
+    .transpose()
+}
+
+/// A returning cut shares the session-ref container and the daemon-attested stream
+/// with the cut that closed the local copy. The backup service appends without
+/// rewinding offsets.
+pub(super) fn compare_closed(closed: &Closed, incoming: &Digest) -> Option<Return> {
+    match closed.digest.end.cmp(&incoming.end) {
+        std::cmp::Ordering::Less => Some(Return::Rebuild),
+        std::cmp::Ordering::Equal if closed.digest.digest == incoming.digest => {
+            Some(Return::Reopen)
+        }
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Return {
+    Reopen,
+    Rebuild,
+}
+
+pub(super) fn open_closed(conn: &Connection, key: &str, closed: &Closed) -> rusqlite::Result<()> {
+    fences::remove(conn, &closed.cut)?;
+    if conn.execute(
+        "DELETE FROM runner_move_freeze WHERE session_ref=?1 AND cut_id=?2",
+        params![key, closed.cut],
+    )? != 1
+    {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    fences::install(conn, &closed.cut)?;
+    erase_export_proof(conn, &closed.cut, key)?;
+    conn.execute(
+        "DELETE FROM harness_runner_stream_discard WHERE session_ref=?1",
+        [key],
+    )?;
+    Ok(())
+}
+
+fn erase_export_proof(conn: &Connection, cut: &str, key: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "DELETE FROM runner_move_reply WHERE cut_id=?1 AND op=?2",
+        params![cut, format!("internal.export_proof:{key}")],
+    )?;
+    Ok(())
 }
 
 impl Cuts {
@@ -108,11 +267,67 @@ impl Cuts {
             .map_err(store_error)
     }
 
-    pub(crate) fn finish_export(&self, request: &Request, reply: &Value) -> Result<(), ErrorBody> {
+    pub(crate) fn finish_export(
+        &self,
+        request: &Request,
+        reply: &Value,
+        proof: &[(&str, ExportProof)],
+    ) -> Result<(), ErrorBody> {
         self.db
-            .with_conn_fenced(|tx| finish_after_export(tx, request, Step::Exported, reply))
+            .with_conn_fenced(|tx| {
+                let result = finish_after_export(tx, request, Step::Exported, reply)?;
+                if matches!(result, Finish::Done) {
+                    let id = request.cut_id().expect("export has a cut").as_str();
+                    let digests: Vec<_> = proof.iter().map(|(key, proof)| (key, &proof.digest)).collect();
+                    tx.execute(
+                        "INSERT INTO runner_move_reply VALUES (?1, 'internal.export_digests', 'null', ?2)",
+                        params![id, value(digests).to_string()],
+                    )?;
+                    for (key, proof) in proof {
+                        tx.execute("INSERT INTO runner_move_reply VALUES (?1,?2,'null',?3)",
+                            params![id, format!("internal.export_proof:{key}"), value(proof).to_string()])?;
+                    }
+                }
+                Ok(result)
+            })
             .map_err(store_error)?
             .require_finished()
+    }
+
+    pub(crate) fn release(
+        &self,
+        request: &Request,
+        req: &ReleaseRequest,
+        agents: &[(&str, &str)],
+        now: u64,
+    ) -> Result<Value, ErrorBody> {
+        let id = req.cut_id.as_str();
+        let reply = value(ReleaseReply::new(true));
+        self.db.with_conn_fenced(|tx| {
+            let digests = export_digests(tx, id)?;
+            for reference in req.refs.as_slice() {
+                if !digests.iter().any(|(key, _)| key == &reference.r#ref) {
+                    return Ok(Err(unavailable(format!("the exported stream digest for {} was not recorded", reference.r#ref))));
+                }
+                let frozen = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM runner_move_freeze WHERE session_ref=?1 AND cut_id=?2)",
+                    params![reference.r#ref, id], |r| r.get::<_, bool>(0),
+                )?;
+                if !frozen {
+                    return Ok(Err(unavailable("the exported session no longer has its write fence")));
+                }
+            }
+            finish(tx, request, Step::Released, &reply)?;
+            fences::remove(tx, id)?;
+            fences::install(tx, id)?;
+            for &(reference, agent) in agents {
+                crate::agent_streams::discard::enqueue_closed(tx, reference, agent, now)?;
+            }
+            Ok(Ok(()))
+        }).map_err(store_error)??;
+        self.gate
+            .close(req.refs.as_slice(), release_detail(&req.target));
+        Ok(reply)
     }
 
     pub(crate) fn finish_abort(&self, request: &Request, reply: &Value) -> Result<(), ErrorBody> {
@@ -121,6 +336,9 @@ impl Cuts {
             let outcome = finish_after_export(tx, request, Step::Aborted, reply)?;
             if matches!(outcome, Finish::Done) {
                 tx.execute("DELETE FROM runner_move_receive WHERE cut_id=?1", [id])?;
+                for reference in request.refs().expect("abort has refs").as_slice() {
+                    erase_export_proof(tx, id, &reference.r#ref)?;
+                }
             }
             Ok(outcome)
         })
@@ -167,6 +385,26 @@ impl Cuts {
         );
         Ok(())
     }
+}
+
+pub(crate) fn is_closed(conn: &Connection, key: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runner_move_freeze f JOIN runner_move_cut c ON c.cut_id=f.cut_id
+         WHERE f.session_ref=?1 AND c.step='released')",
+        [key], |r| r.get(0),
+    )
+}
+
+pub(crate) fn retiring_closed(
+    conn: &Connection,
+    key: &str,
+    work: impl FnOnce() -> rusqlite::Result<()>,
+) -> rusqlite::Result<()> {
+    let closed = closed(conn, key)?.ok_or(rusqlite::Error::InvalidQuery)?;
+    fences::remove(conn, &closed.cut)?;
+    work()?;
+    erase_export_proof(conn, &closed.cut, key)?;
+    fences::install(conn, &closed.cut)
 }
 
 enum Finish {
@@ -266,6 +504,47 @@ pub(super) fn active_freezes(db: &SqliteStore) -> Result<BTreeMap<String, String
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect()
     })?)
+}
+
+fn release_detail(target: &ReleaseTarget) -> SessionHeldElsewhereDetail {
+    let detail = SessionHeldElsewhereDetail::new();
+    match target {
+        ReleaseTarget::Holder {
+            holder_box: Some(id),
+            ..
+        } => detail.with_holder(id),
+        ReleaseTarget::Archive { archive } => detail.with_archive(archive.as_str()),
+        _ => detail,
+    }
+}
+
+pub(super) fn closed_targets(
+    db: &SqliteStore,
+) -> Result<BTreeMap<String, SessionHeldElsewhereDetail>, crate::Error> {
+    Ok(db.with_read(|conn| {
+        conn.prepare(
+            "SELECT f.session_ref, r.request FROM runner_move_freeze f
+             JOIN runner_move_cut c ON c.cut_id=f.cut_id
+             JOIN runner_move_reply r ON r.cut_id=c.cut_id AND r.op='agent_data.release'
+             WHERE c.step='released'",
+        )?
+        .query_map([], |row| {
+            let request: ReleaseRequest = read_json(row, 1)?;
+            Ok((row.get(0)?, release_detail(&request.target)))
+        })?
+        .collect()
+    })?)
+}
+
+fn export_digests(conn: &Connection, cut: &str) -> rusqlite::Result<Vec<(String, Digest)>> {
+    Ok(conn
+        .query_row(
+            "SELECT reply FROM runner_move_reply WHERE cut_id=?1 AND op='internal.export_digests'",
+            [cut],
+            |row| read_json(row, 0),
+        )
+        .optional()?
+        .unwrap_or_default())
 }
 
 pub(super) fn read_json<T: serde::de::DeserializeOwned>(

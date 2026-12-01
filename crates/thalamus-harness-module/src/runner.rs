@@ -1349,7 +1349,7 @@ impl Refusal {
 impl From<Error> for Refusal {
     fn from(error: Error) -> Self {
         if let Some(frozen) = error.downcast_ref::<crate::agent_data::freeze::Frozen>() {
-            return crate::agent_data::freeze::Frozen(frozen.0.clone()).into();
+            return frozen.clone().into();
         }
         // A message the harness changed under a served id is refused by name, with only
         // its id, so the caller reads it again under a new lineage instead of retrying.
@@ -1365,6 +1365,15 @@ impl From<Error> for Refusal {
                 );
             }
             source = match current.downcast_ref::<rusqlite::Error>() {
+                Some(rusqlite::Error::SqliteFailure(_, Some(code)))
+                    if code == errors::SESSION_HELD_ELSEWHERE =>
+                {
+                    return Self::new(
+                        errors::SESSION_HELD_ELSEWHERE,
+                        "session lives on another computer or is archived",
+                        None,
+                    );
+                }
                 Some(rusqlite::Error::ToSqlConversionFailure(inner)) => Some(inner.as_ref()),
                 _ => current.source(),
             };
@@ -1927,6 +1936,7 @@ pub struct Runner {
     restore_pending: Mutex<BTreeMap<String, restored::Pending>>,
     wake: Arc<tokio::sync::Notify>,
     pub(crate) stream_discard_wake: Arc<tokio::sync::Notify>,
+    pub(crate) stream_discard_watch_wake: Arc<tokio::sync::Notify>,
     clock: Clock,
     compaction: std::sync::RwLock<Option<Arc<Compacting>>>,
     recovery: Mutex<events::Recovery>,
@@ -2415,6 +2425,7 @@ impl Runner {
             host_drains: host_drain::Drains::default(),
             wake,
             stream_discard_wake: Arc::default(),
+            stream_discard_watch_wake: Arc::default(),
             clock,
             compaction: std::sync::RwLock::new(None),
             recovery: Mutex::new(events::Recovery::default()),

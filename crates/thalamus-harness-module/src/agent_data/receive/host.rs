@@ -54,6 +54,7 @@ impl Target<'_> {
         &self,
         loaded: &super::Loaded,
         pending: &super::Pending,
+        replace: bool,
         record_intent: impl FnOnce() -> Result<(), ErrorBody>,
     ) -> Result<(), ErrorBody> {
         let replay = &loaded.stream.replay;
@@ -66,6 +67,9 @@ impl Target<'_> {
                 )
                 .map_err(|why| failed("invalid_cut_stream", why.to_string()))?;
                 record_intent()?;
+                if replace {
+                    server.remove(native).await?;
+                }
                 let reply = server.import(body).await?;
                 if reply["id"].as_str() != Some(native) {
                     return Err(failed(
@@ -79,7 +83,7 @@ impl Target<'_> {
                 record_intent()?;
                 let path = path.clone();
                 let file = loaded.file.clone();
-                tokio::task::spawn_blocking(move || super::journal::write(&path, &file))
+                tokio::task::spawn_blocking(move || super::journal::write(&path, &file, replace))
                     .await
                     .map_err(cuts::store_error)?
             }
@@ -126,6 +130,7 @@ pub(crate) trait Server: Send + Sync {
     async fn version(&self) -> Result<String, ErrorBody>;
     async fn session_info(&self, native: &str) -> Result<Option<Value>, ErrorBody>;
     async fn import(&self, body: Vec<u8>) -> Result<Value, ErrorBody>;
+    async fn remove(&self, native: &str) -> Result<(), ErrorBody>;
     async fn messages(
         &self,
         native: &str,
@@ -153,6 +158,10 @@ impl Server for Client {
                 ),
                 other => server_error(other),
             })
+    }
+
+    async fn remove(&self, native: &str) -> Result<(), ErrorBody> {
+        self.remove(native).await.map(|_| ()).map_err(server_error)
     }
 
     async fn messages(

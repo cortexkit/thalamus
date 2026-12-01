@@ -1082,8 +1082,8 @@ async fn a_snapshot_is_checkpointed_then_trimmed_once_the_cloud_holds_it() {
     assert_eq!(rig.replay("s1").file, std::fs::read(&path).unwrap());
 }
 
-/// Every Stop code in Engram's admit table stops the stream, names it on health, and is
-/// never sent again; a Retry code is retried.
+/// A Stop is never retried. Expected ownership changes stop without reporting an error;
+/// unexpected stops still name the affected stream on health.
 #[tokio::test]
 async fn stop_codes_are_never_retried() {
     let stops: Vec<&str> = refusals::STREAM_REFUSALS
@@ -1116,7 +1116,8 @@ async fn stop_codes_are_never_retried() {
         );
         assert_eq!(
             rig.stops.lock().unwrap().last().cloned().flatten(),
-            Some(format!("agent stream stopped: s1: {code}"))
+            (!matches!(code, "cut_pending_handoff" | "container_handed_off"))
+                .then(|| format!("agent stream stopped: s1: {code}"))
         );
     }
     for code in ["unavailable", "lease_acquiring", "lease_unavailable"] {

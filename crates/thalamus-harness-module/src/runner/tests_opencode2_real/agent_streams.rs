@@ -45,12 +45,31 @@ async fn real_opencode2_agent_data_freeze_blocks_send_until_abort() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_moves_between_servers_and_renders_the_same_next_request() {
+    opencode_move_and_return(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_rebuilds_after_return_and_renders_the_same_next_request() {
+    opencode_move_and_return(true).await;
+}
+
+async fn opencode_move_and_return(rebuild: bool) {
     use crate::agent_data::receive::{test_root, Receiver, TestInventory};
     use crate::agent_streams::{producer, ContainerNaming};
     use cortexkit_role_agent_data::{errors::RefusalCode, request::Request};
 
     let source = rig("opencode-move-source").await;
     let receiver = rig("opencode-move-receiver").await;
+    let astrocyte = Arc::new(super::Astrocyte {
+        response: std::sync::Mutex::new(Ok(json!({"watermark_ms":null}))),
+    });
+    if rebuild {
+        source
+            .runner
+            .enable_billing(&source.root, Some(astrocyte.clone()))
+            .unwrap();
+    }
     let binding = |rig: &Rig| {
         let mut binding = rig.binding("ses_move_across_folders");
         let stamp = binding.stamp.as_mut().unwrap();
@@ -100,7 +119,7 @@ async fn real_opencode2_moves_between_servers_and_renders_the_same_next_request(
         door: door.clone(),
         heads: Listed::new(&source.runner, &[&reference]),
         hosts: Arc::new(LiveHosts {
-            opencode2: Some(source_host),
+            opencode2: Some(source_host.clone()),
             claude_code_version: None,
         }),
         pacing: Pacing::default(),
@@ -135,7 +154,7 @@ async fn real_opencode2_moves_between_servers_and_renders_the_same_next_request(
     );
     receiver.runner.set_move_receiver(Receiver::new(
         &receiver.root,
-        door,
+        door.clone(),
         Arc::new(TestInventory {
             roots: vec![test_root(folder, "bound")],
             resolves: "the-project",
@@ -194,11 +213,186 @@ async fn real_opencode2_moves_between_servers_and_renders_the_same_next_request(
     assert_eq!(adopted.project_root, folder.to_str().unwrap());
     assert_eq!(self::native(&receiver, &reference), native);
 
-    source
-        .runner
-        .agent_data(req("agent_data.abort"))
+    let restored_cut = "3ca04221932c46e1bddce3c22c15ad98";
+    let archive = "3ca04221932c46e1bddce3c22c15ad99";
+    source.runner.set_move_receiver(Receiver::new(
+        &source.root,
+        door.clone(),
+        Arc::new(TestInventory {
+            roots: vec![test_root(from.project_root().unwrap(), "bound")],
+            resolves: "the-project",
+        }),
+        Some(source_host.clone()),
+    ));
+    let mut release = params.clone();
+    if rebuild {
+        release["holder"] = json!("the-receiver");
+    } else {
+        release["archive"] = json!(archive);
+    }
+    assert_eq!(
+        source
+            .runner
+            .agent_data(Request::decode("agent_data.release", &release).unwrap())
+            .await
+            .unwrap(),
+        json!({"enforced":true})
+    );
+    let body =
+        json!({"method":"session.send","params":{"prompt":"must not run","send_id":"closed"}})
+            .to_string();
+    let refused = Box::pin(source.runner.dispatch(&from, body.as_bytes()))
         .await
-        .unwrap();
+        .unwrap_err();
+    assert_eq!(
+        refused.code,
+        cortexkit_role_llm_runner::errors::SESSION_HELD_ELSEWHERE
+    );
+    if !rebuild {
+        assert_eq!(refused.detail.unwrap()["archive"], archive);
+    }
+    let source_client = source_host.running_client().await.unwrap();
+    let before_restore = source_client.session(&native).await.unwrap().unwrap();
+    let mut end = exported["items"][0]["endOffset"].as_u64().unwrap();
+    if rebuild {
+        let away = receiver
+            .turn(
+                &to,
+                json!({"prompt":"A turn on the other computer.", "send_id":"away"}),
+            )
+            .await;
+        assert_eq!(away["state"], "completed", "{away}");
+        let info = client.session(&native).await.unwrap().unwrap();
+        let mut messages = Vec::new();
+        let mut cursor = None;
+        loop {
+            let (page, cursors) = client
+                .messages_text(&native, cursor.as_deref(), 64)
+                .await
+                .unwrap();
+            messages.extend(page);
+            let next = cursors["next"].as_str().map(str::to_owned);
+            if next.is_none() {
+                break;
+            }
+            assert_ne!(cursor, next);
+            cursor = next;
+        }
+        #[derive(serde::Serialize)]
+        struct History {
+            info: Value,
+            messages: Vec<Box<serde_json::value::RawValue>>,
+        }
+        let history = serde_json::to_vec(&History { info, messages }).unwrap();
+        let state = receiver.runner.move_snapshot_with_source_for_test(
+            &reference,
+            Some(crate::runner_snapshot::Source {
+                harness: "opencode2".into(),
+                host_version: "2.4.3".into(),
+                agent_id: "agent-1".into(),
+            }),
+        );
+        end = crate::agent_streams::round_trip::append_return(
+            &door,
+            &reference,
+            end,
+            crate::agent_streams::frame::Kind::RecordSnapshot,
+            &history,
+            &state,
+        )
+        .await;
+    }
+    door.seal_for_move(restored_cut, &reference, end);
+    let payload_reads = door.cut_payload_reads();
+    let mut restore = params.clone();
+    restore["cutId"] = json!(restored_cut);
+    for method in [
+        "agent_data.diverged",
+        "agent_data.import",
+        "agent_data.activate",
+    ] {
+        if rebuild && method == "agent_data.activate" {
+            let refused = source
+                .runner
+                .agent_data(Request::decode(method, &restore).unwrap())
+                .await
+                .unwrap_err();
+            assert_eq!(refused.code, RefusalCode::Unavailable);
+            assert!(refused.message.contains("Astrocyte"), "{refused:?}");
+            assert_eq!(
+                source_client.session(&native).await.unwrap().unwrap(),
+                before_restore
+            );
+            *astrocyte.response.lock().unwrap() = Ok(json!({"watermark_ms":i64::MAX}));
+            source.runner.billing_watermark_forget().await;
+        }
+        let reply = source
+            .runner
+            .agent_data(Request::decode(method, &restore).unwrap())
+            .await
+            .unwrap();
+        if method == "agent_data.diverged" {
+            assert_eq!(reply["refs"][0]["state"], "at_cut");
+        }
+        let actual = source_client.session(&native).await.unwrap().unwrap();
+        if rebuild && method == "agent_data.activate" {
+            assert!(source.runner.session(&reference).unwrap().is_none());
+            assert_eq!(actual["id"], native);
+        } else {
+            assert_eq!(actual, before_restore);
+        }
+    }
+    if rebuild {
+        let started = source
+            .call(
+                &from,
+                "harness.host_start",
+                json!({"send_id":"start-returned","plan":surface,"model":model()}),
+            )
+            .await;
+        assert_eq!(started["started"], true, "{started}");
+        source
+            .call(
+                &from,
+                "session.adopt",
+                json!({"send_id":"adopt-returned","plan":surface}),
+            )
+            .await;
+    } else {
+        assert_eq!(
+            door.cut_payload_reads(),
+            payload_reads,
+            "an equal cut was downloaded"
+        );
+        let applied = source
+            .runner
+            .session(&reference)
+            .unwrap()
+            .unwrap()
+            .plan_identity
+            .unwrap();
+        let mut changed_plan = surface.clone();
+        changed_plan["senders"] = json!([]);
+        assert_ne!(
+            super::super::plan::identity(changed_plan.as_object().unwrap()).unwrap(),
+            applied
+        );
+        let adopted = source
+            .call(
+                &from,
+                "session.adopt",
+                json!({"send_id":"adopt-reopened","plan":changed_plan}),
+            )
+            .await;
+        assert_eq!(adopted["applied_plan_digest"], applied);
+        source
+            .call(
+                &from,
+                "session.refresh",
+                json!({"plan":changed_plan,"policy":"immediately","generation":1}),
+            )
+            .await;
+    }
     let next = "What comes after the move?";
     for (rig, binding) in [(&source, &from), (&receiver, &to)] {
         let turn = rig

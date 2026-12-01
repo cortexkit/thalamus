@@ -1728,7 +1728,7 @@ impl Runner {
                 .ok_or_else(|| Refusal::transient("the move receiver is not running"))?;
             Some((
                 receiver
-                    .pi_paths(session_ref)
+                    .pi_paths(session_ref, &moving.as_ref().expect("Pi move metadata").1)
                     .map_err(|why| Refusal::transient(&why.message))?,
                 self.store.read(session_ref, |tx| {
                     crate::agent_data::receive::pending_lineage(tx.tx, session_ref)
@@ -3651,17 +3651,24 @@ impl Runner {
         }
         let sent = plan::identity(&request.plan)?;
         let applied = record.as_ref().and_then(|r| r.plan_identity.clone());
-        check_drift(applied.as_deref(), &sent).map_err(|detail| {
-            Refusal::new(
-                errors::PLAN_DRIFT,
-                "the plan differs from the one applied at host start",
-                Some(json!(detail)),
-            )
-        })?;
+        let reopened = crate::agent_data::DECLARED
+            && applied.is_some()
+            && self.store.read(&session_ref, |tx| {
+                crate::agent_data::receive::reopen_adoption(tx.tx, &session_ref, binding)
+            })?;
+        if !reopened {
+            check_drift(applied.as_deref(), &sent).map_err(|detail| {
+                Refusal::new(
+                    errors::PLAN_DRIFT,
+                    "the plan differs from the one applied at host start",
+                    Some(json!(detail)),
+                )
+            })?;
+        }
         let mut record = record.expect("a plan was applied, so the session exists");
         record.check_released()?;
         let before = billing::declared_part(&record);
-        let mut reply = AdoptReply::new(&sent);
+        let mut reply = AdoptReply::new(applied.as_deref().unwrap_or(&sent));
         let catalog = self
             .store
             .read(&session_ref, |tx| tx.entry_catalog(&record.lineage))?;
@@ -3702,6 +3709,12 @@ impl Runner {
                 tx.put_session(&record, now)?;
             }
             tx.put_adopt(&adoption.request.send_id, &adoption)?;
+            if reopened {
+                tx.tx.execute(
+                    "UPDATE runner_move_receive SET started=1 WHERE session_ref=?1",
+                    [&session_ref],
+                )?;
+            }
             tx.event(json!({"event": "adopted", "send_id": adoption.request.send_id}));
             Ok(())
         })?;

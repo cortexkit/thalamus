@@ -528,7 +528,7 @@ impl Runner {
             )
             .await?;
         }
-        self.retire_with_calls(session_ref, session, expired_at, &calls)
+        self.retire_with_calls(session_ref, session, expired_at, &calls, false)
     }
 
     #[cfg(test)]
@@ -538,7 +538,7 @@ impl Runner {
         session: &mut SessionRecord,
         expired_at: u64,
     ) -> Result<(), Error> {
-        self.retire_with_calls(session_ref, session, expired_at, &[])
+        self.retire_with_calls(session_ref, session, expired_at, &[], false)
     }
 
     /// Journal the removal, then commit the tombstone, late-result fence and content
@@ -549,13 +549,16 @@ impl Runner {
         session: &mut SessionRecord,
         expired_at: u64,
         calls: &[AwaitedCall],
+        closed: bool,
     ) -> Result<(), Error> {
-        let reason =
-            if session.released.is_some() || session.ended_reason.as_deref() == Some("deleted") {
-                "deleted"
-            } else {
-                "expired"
-            };
+        let reason = if closed
+            || session.released.is_some()
+            || session.ended_reason.as_deref() == Some("deleted")
+        {
+            "deleted"
+        } else {
+            "expired"
+        };
         let journal_reason = match (session.has_session_retention(), reason) {
             (true, "deleted") => POLICY_RELEASE_REASON,
             (true, _) => POLICY_EXPIRY_REASON,
@@ -573,8 +576,16 @@ impl Runner {
                 if tx.cleanup_started(&session.lineage)? {
                     return Ok(());
                 }
-                tx.retire_late_results(calls, now)?;
-                retire_lifetime(tx, session, expired_at, reason, now)
+                let conn = tx.tx;
+                let mut retire = || {
+                    tx.retire_late_results(calls, now)?;
+                    retire_lifetime(tx, session, expired_at, reason, now)
+                };
+                if closed {
+                    crate::agent_data::cuts::retiring_closed(conn, session_ref, retire)
+                } else {
+                    retire()
+                }
             },
         )?;
         crate::routing::Relay::session_retired(&self.store, session_ref);
@@ -611,11 +622,76 @@ impl Runner {
         session: &SessionRecord,
         guard: &mut Option<super::session_lock::SessionGuard>,
     ) -> Result<(), Error> {
+        self.finish_cleanup_with(session_ref, session, guard, false)
+            .await
+    }
+
+    /// The discard worker runs this only after the agent registry confirmed deletion twice.
+    pub(crate) async fn erase_closed_move(&self, session_ref: &str) -> Result<bool, Error> {
+        let _gate = self.send_gate(session_ref).await;
+        let mut guard = Some(self.lock(session_ref).await);
+        if !self.store.cuts.gate.closed(session_ref) || !self.store.cuts.db.with_read(|conn| {
+            conn.query_row("SELECT EXISTS(SELECT 1 FROM harness_runner_stream_discard WHERE session_ref=?1 AND confirmed=1)",
+                [session_ref], |row| row.get::<_, bool>(0))
+        })? {
+            return Ok(true);
+        }
+        let mut session = self
+            .session(session_ref)
+            .map_err(|why| why.message)?
+            .ok_or("the retired move has no runner record")?;
+        if !self
+            .store
+            .snapshot(session_ref, |tx| tx.cleanup_started(&session.lineage))?
+        {
+            if !self
+                .retirement_reader_ready(session_ref, &session, &mut guard)
+                .await?
+            {
+                return Ok(false);
+            }
+            self.forget_display(session_ref);
+            self.forget_host_activity(session_ref);
+            let now = self.now();
+            session.released = Some(Released::new(now, now));
+            self.retire_with_calls(session_ref, &mut session, self.now(), &[], true)?;
+        }
+        self.finish_cleanup_with(session_ref, &session, &mut guard, true)
+            .await?;
+        self.cleanup_complete(session_ref, &session.lineage)
+    }
+
+    fn write_cleanup(
+        &self,
+        key: &str,
+        closed: bool,
+        write: impl FnOnce(&store::Tx<'_>) -> rusqlite::Result<()>,
+    ) -> Result<(), Error> {
+        if closed {
+            self.store.cuts.db.with_conn_fenced(|tx| {
+                if !crate::agent_data::cuts::is_closed(tx, key)? {
+                    return Err(rusqlite::Error::InvalidQuery);
+                }
+                write(&self.store.reading(tx, key))
+            })?;
+            Ok(())
+        } else {
+            self.store.write(key, |tx| write(tx))
+        }
+    }
+
+    async fn finish_cleanup_with(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        guard: &mut Option<super::session_lock::SessionGuard>,
+        closed: bool,
+    ) -> Result<(), Error> {
         self.cleanup_current(session_ref, session)?;
         let pending = self
             .store
             .snapshot(session_ref, |tx| tx.cleanup_pending(&session.lineage))?;
-        let exempt = session.exempts_host_from_retirement();
+        let exempt = !closed && session.exempts_host_from_retirement();
         // Stop native writers before removing shared content. A failed stop leaves
         // all cleanup receipts pending; the watcher will try again.
         if pending[2] && !exempt {
@@ -630,7 +706,7 @@ impl Runner {
             }
         }
         if pending[0] && self.erase_compaction(session_ref, session.history_version) {
-            self.store.write(session_ref, |tx| {
+            self.write_cleanup(session_ref, closed, |tx| {
                 tx.cleanup_done(&session.lineage, "compaction")
             })?;
         }
@@ -639,8 +715,9 @@ impl Runner {
                 .store
                 .erase_shim(session.host.as_ref().map(|host| host.native_id.0.as_str()));
             if erased.is_ok() {
-                self.store
-                    .write(session_ref, |tx| tx.cleanup_done(&session.lineage, "shim"))?;
+                self.write_cleanup(session_ref, closed, |tx| {
+                    tx.cleanup_done(&session.lineage, "shim")
+                })?;
             } else if let Err(error) = erased {
                 tracing::warn!(target: "runner", %error, "shim journal erasure will retry");
             }
@@ -657,7 +734,7 @@ impl Runner {
             // The session can no longer write: a private server has exited, and a shared
             // one no longer takes its prompts. Publish its final state before asking
             // whether Astrocyte committed a read covering that publication.
-            let permitted = if session.has_session_retention() {
+            let permitted = if closed || session.has_session_retention() {
                 self.retirement_reader_ready(session_ref, session, guard)
                     .await?
             } else {
@@ -686,7 +763,7 @@ impl Runner {
             };
             if deleted {
                 self.cleanup_current(session_ref, session)?;
-                self.store.write(session_ref, |tx| {
+                self.write_cleanup(session_ref, closed, |tx| {
                     tx.tombstone_deleted(&session.lineage)?;
                     tx.cleanup_done(&session.lineage, "host")
                 })?;
@@ -913,11 +990,26 @@ fn replay_removal_with_scope(
         POLICY_EXPIRY_REASON => "expired",
         reason => reason,
     };
-    retire_lifetime(&mut handle, &mut session, expired_at, reason, at_ms)?;
-    if session.lineage != *lineage {
-        handle.tombstone(lineage, expired_at)?;
+    let has_move_chain = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='runner_move_freeze')",
+        [], |row| row.get::<_, bool>(0),
+    )?;
+    let closed = has_move_chain && crate::agent_data::cuts::is_closed(tx, session_ref)?;
+    let mut retire = || {
+        if closed {
+            session.released = Some(Released::new(expired_at, expired_at));
+        }
+        retire_lifetime(&mut handle, &mut session, expired_at, reason, at_ms)?;
+        if session.lineage != *lineage {
+            handle.tombstone(lineage, expired_at)?;
+        }
+        Ok(())
+    };
+    if closed {
+        crate::agent_data::cuts::retiring_closed(tx, session_ref, retire)
+    } else {
+        retire()
     }
-    Ok(())
 }
 
 /// One journal record per lifetime retired before the store kept a removals journal:

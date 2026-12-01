@@ -15,12 +15,11 @@ use cortexkit_role_agent_data::{
     busy::{reason_codes, BusyEntry, BusyReply, BusyState},
     errors::{
         BusyDetail, BusyRef, Detail, ErrorBody, InvalidStateDetail, ParticipantFailedDetail,
-        RefusalCode, UnknownRefDetail,
+        UnknownRefDetail,
     },
     export::{ExportReply, ExportedItem},
     prepare::{PrepareReply, PreparedItem},
     refs::{Ref, Refs},
-    release::ReleaseTarget,
     request::{CutRequest, Request},
     status::StatusReply,
     step::Step,
@@ -40,6 +39,68 @@ const TOOL_BUSY: (&str, &str) = (
 );
 
 impl Runner {
+    pub(crate) async fn stop_closed_for_rebuild(
+        &self,
+        key: &str,
+        shared: bool,
+    ) -> Result<(), ErrorBody> {
+        let mut guard = Some(self.lock(key).await);
+        let session = self
+            .session(key)
+            .map_err(|why| data::unavailable(why.message))?
+            .ok_or_else(|| data::unavailable("the closed runner record is missing"))?;
+        if shared
+            && !self
+                .retirement_reader_ready(key, &session, &mut guard)
+                .await
+                .map_err(cuts::store_error)?
+        {
+            return Err(data::unavailable(
+                "Astrocyte has not yet read past the closed copy",
+            ));
+        }
+        if let Some(host) = &session.host {
+            self.host_for(&session)
+                .map_err(cuts::store_error)?
+                .stop(&session.key, &host.id)
+                .await
+                .map_err(cuts::store_error)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn drop_closed_for_rebuild<'a>(
+        &'a self,
+        tx: &'a rusqlite::Transaction<'a>,
+        key: &'a str,
+    ) -> rusqlite::Result<()> {
+        let runner = self.store.reading(tx, key);
+        let session = runner
+            .session::<SessionRecord>()?
+            .ok_or(rusqlite::Error::InvalidQuery)?;
+        runner.erase_content()?;
+        crate::runner_snapshot::clear_portable(tx, key)
+            .map_err(|why| rusqlite::Error::ToSqlConversionFailure(Box::new(why)))?;
+        runner.erase_delivery_content(session.host.as_ref().map(|host| host.id.0.as_str()))?;
+        for (table, column) in [
+            ("harness_runner_send", "session_ref"),
+            ("harness_runner_session", "session_ref"),
+        ] {
+            tx.execute(&format!("DELETE FROM {table} WHERE {column}=?1"), [key])?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish_return(&self, key: &str, rebuilt: bool) {
+        self.store.returned(key, rebuilt);
+        self.forget_display(key);
+        self.forget_host_activity(key);
+        self.forget_cache_facts(key);
+        self.dispatched_calls.forget(key);
+        self.wake.notify_one();
+        self.stream_discard_watch_wake.notify_one();
+    }
+
     pub(crate) fn set_move_cover(&self, cover: Cover) {
         let _ = self.move_cover.set(cover);
     }
@@ -69,10 +130,10 @@ impl Runner {
         }
         let key = &launch.session_ref;
         self.move_receiver.get().is_some_and(|receiver| {
-            receiver.pi_paths(key).is_ok_and(|expected| &expected == paths)
-                && self.store.snapshot(key, |tx| {
+            self.store.snapshot(key, |tx| {
                     let Some((true, pending)) = receive::admission(tx.tx, key)? else { return Ok(false); };
                     Ok(pending.kind == Kind::Pi
+                         && receiver.pi_paths(key, &pending).is_ok_and(|expected| &expected == paths)
                         && pending.folder.path == launch.project_root
                         && launch.native_id.as_ref().is_some_and(|id| id.0 == pending.native)
                         && tx.tx.query_row(
@@ -93,15 +154,18 @@ impl Runner {
         }
         let keys = self.store.cuts.db.with_read(|conn| {
             conn.prepare(
-                "SELECT move.session_ref FROM runner_move_receive move
+                "SELECT move.session_ref, json_extract(move.metadata, '$.pi_paths.session_dir') FROM runner_move_receive move
                  JOIN harness_runner_pending_import pending USING (session_ref)
                  WHERE json_extract(move.metadata, '$.kind') = 'pi'",
             )?
-            .query_map([], |row| row.get::<_, String>(0))?
+            .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()
         })?;
         keys.into_iter()
-            .map(|key| {
+            .map(|(key, retained)| {
+                if let Some(path) = retained {
+                    return Ok(std::path::PathBuf::from(path));
+                }
                 let paths = crate::pi_hosted::sessions::plan_paths(data_root, &key)?;
                 Ok(paths
                     .session_file
@@ -177,12 +241,32 @@ impl Runner {
         self.store.cuts.gate.check(reference).map_err(Into::into)
     }
 
+    pub(crate) fn check_move_write_code(&self, reference: &str) -> Result<(), &'static str> {
+        self.store
+            .cuts
+            .gate
+            .check(reference)
+            .map_err(|why| why.code())
+    }
+
     pub(crate) fn move_activity(&self, reference: &str, work: Work) -> Result<Activity, Refusal> {
         self.store
             .cuts
             .gate
             .enter(reference, work)
             .map_err(Into::into)
+    }
+
+    pub(crate) fn move_activity_code(
+        &self,
+        reference: &str,
+        work: Work,
+    ) -> Result<Activity, &'static str> {
+        self.store
+            .cuts
+            .gate
+            .enter(reference, work)
+            .map_err(|why| why.code())
     }
 
     pub(crate) async fn agent_data(&self, request: Request) -> Result<Value, ErrorBody> {
@@ -195,12 +279,8 @@ impl Runner {
                     cuts.status(req.cut_id.as_str())?,
                 )))
             }
-            Request::Diverged(_) => return Err(data::unsupported(request.op())),
-            Request::Release(req) if !matches!(req.target, ReleaseTarget::Holder { .. }) => {
-                return Err(ErrorBody::new(
-                    RefusalCode::InvalidRequest,
-                    "this participant only accepts a holder release target",
-                ));
+            Request::Diverged(req) => {
+                return data::receive::diverged(cuts, self.move_receiver.get(), req).await;
             }
             _ => {}
         }
@@ -253,14 +333,26 @@ impl Runner {
                     gates.push(self.send_gate(key).await);
                 }
                 if matches!(request, Request::Import(_)) {
-                    receiver.import(cuts, &request, req).await
+                    receiver.import(self, cuts, &request, req).await
                 } else {
-                    receiver.activate(cuts, &request, req).await
+                    receiver.activate(self, cuts, &request, req).await
                 }
             }
             Request::Release(req) => {
-                self.move_sessions(&req.refs)?;
-                Err(data::unsupported(request.op()))
+                let sessions = self.move_sessions(&req.refs)?;
+                let agents: Vec<_> = req
+                    .refs
+                    .as_slice()
+                    .iter()
+                    .zip(&sessions)
+                    .filter_map(|(reference, session)| {
+                        Some((reference.r#ref.as_str(), session.launch.agent.as_deref()?))
+                    })
+                    .collect();
+                let reply = cuts.release(&request, req, &agents, self.now())?;
+                self.stream_discard_wake.notify_one();
+                self.stream_discard_watch_wake.notify_one();
+                Ok(reply)
             }
             _ => Err(data::unsupported(request.op())),
         }
@@ -290,15 +382,22 @@ impl Runner {
                 refs.as_slice()
                     .iter()
                     .map(|reference| {
-                        let durable = durable_reason(conn, &reference.r#ref)?;
-                        Ok(
-                            match reason(cuts.gate.blocked(&reference.r#ref, None), durable) {
-                                Some((code, text)) => BusyEntry::new(BusyState::Busy)
-                                    .with_reason_code(code)
-                                    .with_reason(text),
-                                None => BusyEntry::new(BusyState::Idle),
-                            },
-                        )
+                        let (durable, run_id) = durable_reason(conn, &reference.r#ref)?;
+                        let Some((code, text)) =
+                            reason(cuts.gate.blocked(&reference.r#ref, None), durable)
+                        else {
+                            return Ok(BusyEntry::new(BusyState::Idle));
+                        };
+                        let entry = BusyEntry::new(BusyState::Busy)
+                            .with_reason_code(code)
+                            .with_reason(text);
+                        if let Some(run_id) = run_id.filter(|_| code == reason_codes::RUN_ACTIVE) {
+                            entry
+                                .with_detail(serde_json::json!({"run_id": run_id}))
+                                .map_err(|why| rusqlite::Error::ToSqlConversionFailure(why.into()))
+                        } else {
+                            Ok(entry)
+                        }
                     })
                     .collect::<rusqlite::Result<_>>()
             })
@@ -334,7 +433,7 @@ impl Runner {
                 }
                 let durable: Vec<_> = keys
                     .iter()
-                    .map(|key| durable_reason(tx, key))
+                    .map(|key| durable_reason(tx, key).map(|(reason, _)| reason))
                     .collect::<rusqlite::Result<_>>()?;
                 if durable.iter().any(Option::is_some) {
                     return Ok(Err(busy_reply(
@@ -417,16 +516,18 @@ impl Runner {
         let cut = req.cut_id.as_str();
         let job = async {
             let mut items = Vec::with_capacity(req.refs.len());
+            let mut digests = Vec::with_capacity(req.refs.len());
             for reference in req.refs.as_slice() {
-                let end = self.export_move_session(cut, reference).await?;
-                items.push(ExportedItem::new(&reference.r#ref, end));
+                let proof = self.export_move_session(cut, reference).await?;
+                items.push(ExportedItem::new(&reference.r#ref, proof.digest.end));
+                digests.push((reference.r#ref.as_str(), proof));
             }
-            Ok(data::value(ExportReply::new(items)))
+            Ok((data::value(ExportReply::new(items)), digests))
         };
-        let reply = tokio::time::timeout(COVER_LIMIT, job)
+        let (reply, digests) = tokio::time::timeout(COVER_LIMIT, job)
             .await
             .map_err(|_| data::unavailable("agent-data export did not finish in 10 minutes"))??;
-        self.store.cuts.finish_export(request, &reply)?;
+        self.store.cuts.finish_export(request, &reply, &digests)?;
         Ok(reply)
     }
 
@@ -457,13 +558,20 @@ impl Runner {
         .map_err(|_| data::unavailable("finishing a started export did not finish in 10 minutes"))?
     }
 
-    async fn export_move_session(&self, cut: &str, reference: &Ref) -> Result<u64, ErrorBody> {
+    async fn export_move_session(
+        &self,
+        cut: &str,
+        reference: &Ref,
+    ) -> Result<cuts::ExportProof, ErrorBody> {
         let journal = Journal(self.store.cuts.db.clone());
         let store = self.store.clone();
         let cut_owned = cut.to_owned();
         let reference_owned = reference.clone();
-        let (head, snapshot) = tokio::task::spawn_blocking(move || {
-            snapshot_for_export(&store, &cut_owned, &reference_owned)
+        let (head, snapshot, native, pi_header) = tokio::task::spawn_blocking(move || {
+            let (head, snapshot) = snapshot_for_export(&store, &cut_owned, &reference_owned)?;
+            let native = cuts::NativeStamp::read(&head).map_err(cuts::store_error)?;
+            let pi_header = cuts::NativeStamp::pi_header(&head).map_err(cuts::store_error)?;
+            Ok::<_, ErrorBody>((head, snapshot, native, pi_header))
         })
         .await
         .map_err(cuts::store_error)??;
@@ -484,14 +592,19 @@ impl Runner {
                 })?)
             };
         let result = cover
-            .runner_state(head, cut, base, snapshot)
+            .runner_state(head, cut, base, snapshot.clone())
             .await
             .map_err(|error| match error.code.as_str() {
                 "unavailable" => data::unavailable(error.message),
                 "runner_state_not_frozen" => not_frozen(reference),
                 _ => export_refusal(&error.code, error.message),
             })?;
-        Ok(result.end)
+        Ok(cuts::ExportProof {
+            digest: result,
+            native,
+            snapshot: String::from_utf8(snapshot).expect("runner snapshot is JSON"),
+            pi_header,
+        })
     }
 
     async fn cover_move_sessions(&self, refs: &Refs, heads: Vec<Head>) -> Result<Value, ErrorBody> {
@@ -716,21 +829,29 @@ fn reason(blocked: Option<Blocked>, durable: Option<BusyReason>) -> Option<BusyR
     }
 }
 
-fn durable_reason(conn: &Connection, session: &str) -> rusqlite::Result<Option<BusyReason>> {
-    let reason: u8 = conn.query_row(
-        "SELECT CASE
+fn durable_reason(
+    conn: &Connection,
+    session: &str,
+) -> rusqlite::Result<(Option<BusyReason>, Option<String>)> {
+    let (reason, run_id): (u8, Option<String>) = conn.query_row(
+        "WITH current_run AS (
+            SELECT run_id FROM harness_runner_run WHERE session_ref=?1
+              AND json_extract(summary,'$.state') IN ('active','pending')
+            ORDER BY json_extract(summary,'$.state')='active' DESC, seq LIMIT 1
+        )
+         SELECT CASE
             WHEN EXISTS(SELECT 1 FROM harness_runner_tool_call WHERE session_ref=?1 AND state IN ('dispatched','held'))
               OR EXISTS(SELECT 1 FROM harness_runner_live_call WHERE session_ref=?1)
               OR EXISTS(SELECT 1 FROM harness_runner_native_pending WHERE session_ref=?1)
               OR EXISTS(SELECT 1 FROM harness_runner_call WHERE session_ref=?1 AND outcome='pending') THEN 1
-            WHEN EXISTS(SELECT 1 FROM harness_runner_run WHERE session_ref=?1 AND json_extract(summary,'$.state') IN ('active','pending')) THEN 2
+            WHEN EXISTS(SELECT 1 FROM current_run) THEN 2
             WHEN EXISTS(SELECT 1 FROM harness_runner_send WHERE session_ref=?1 AND json_extract(record,'$.state')='accepted'
                AND (COALESCE(json_extract(record,'$.delivered.as'),'pending')='pending' OR json_extract(record,'$.reconcile_deadline_ms') IS NOT NULL)) THEN 3
             WHEN EXISTS(SELECT 1 FROM harness_runner_user_command WHERE session_ref=?1 AND invocation_id<>'' AND terminal_ms IS NULL) THEN 4
-            ELSE 0 END",
-        [session], |row| row.get(0),
+            ELSE 0 END, (SELECT run_id FROM current_run)",
+        [session], |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
-    Ok(match reason {
+    let reason = match reason {
         1 => Some(TOOL_BUSY),
         2 => Some((
             reason_codes::RUN_ACTIVE,
@@ -742,5 +863,6 @@ fn durable_reason(conn: &Connection, session: &str) -> rusqlite::Result<Option<B
         )),
         4 => Some(("command_pending", "a user command is still in flight")),
         _ => None,
-    })
+    };
+    Ok((reason, run_id))
 }

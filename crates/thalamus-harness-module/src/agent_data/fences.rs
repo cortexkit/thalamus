@@ -34,12 +34,25 @@ pub(super) fn restore(conn: &Connection) -> rusqlite::Result<()> {
 
 pub(super) fn install(conn: &Connection, cut: &str) -> rusqlite::Result<()> {
     let cut = checked_cut(cut)?;
-    let rows = conn.prepare("SELECT session_ref, runner_session, native_session FROM runner_move_freeze WHERE cut_id=?1")?
+    let rows = conn.prepare("SELECT f.session_ref, f.runner_session, f.native_session FROM runner_move_freeze f
+         JOIN runner_move_cut c ON c.cut_id=f.cut_id WHERE f.cut_id=?1 AND NOT (c.step='released' AND EXISTS (
+           SELECT 1 FROM harness_runner_cleanup h JOIN harness_runner_session s ON s.session_ref=h.session_ref
+           WHERE h.session_ref=f.session_ref AND h.lineage=json_extract(s.record,'$.lineage')))")?
         .query_map([cut], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     if rows.is_empty() {
         return Ok(());
     }
+    let closed = conn.query_row(
+        "SELECT step='released' FROM runner_move_cut WHERE cut_id=?1",
+        [cut],
+        |row| row.get::<_, bool>(0),
+    )?;
+    let code = if closed {
+        cortexkit_role_llm_runner::errors::SESSION_HELD_ELSEWHERE
+    } else {
+        super::freeze::CODE
+    };
     let refs = sql_values(rows.iter().map(|(r, _, _)| r));
     let native = sql_values(
         rows.iter()
@@ -50,7 +63,8 @@ pub(super) fn install(conn: &Connection, cut: &str) -> rusqlite::Result<()> {
         .prepare(
             "SELECT m.name FROM sqlite_schema m, pragma_table_info(m.name) p
          WHERE m.type='table' AND p.name='session_ref' AND m.name NOT IN
-         ('runner_move_freeze','harness_runner_agent_stream','harness_runner_agent_stream_id',
+         ('runner_move_freeze','runner_move_receive','harness_runner_stream_discard',
+           'harness_runner_agent_stream','harness_runner_agent_stream_id',
           'harness_runner_move_stream','harness_runner_move_stream_id')",
         )?
         .query_map([], |row| row.get::<_, String>(0))?
@@ -91,8 +105,7 @@ pub(super) fn install(conn: &Connection, cut: &str) -> rusqlite::Result<()> {
             let trigger = quote(&format!("{PREFIX}{cut}_{op}_{table}"));
             conn.execute_batch(&format!(
                 "CREATE TRIGGER IF NOT EXISTS {trigger} BEFORE {op} ON {table_sql}
-                 WHEN {predicate} BEGIN SELECT RAISE(ABORT, '{}'); END;",
-                super::freeze::CODE,
+                 WHEN {predicate} BEGIN SELECT RAISE(ABORT, '{code}'); END;",
             ))?;
         }
     }

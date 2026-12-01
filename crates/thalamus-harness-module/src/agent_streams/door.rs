@@ -296,6 +296,42 @@ impl<T: Transport + ?Sized> Door<T> {
         container: &str,
         from: u64,
     ) -> Result<(Page, Digest), DoorError> {
+        self.cut_page(cut, container, from, PAYLOAD_CAP as u64)
+            .await
+    }
+
+    /// Ask for the frozen cut item without reading its payload. The read at its
+    /// end works even when all preceding bytes have been trimmed.
+    pub(crate) async fn cut_metadata(
+        &self,
+        cut: &str,
+        container: &str,
+    ) -> Result<Digest, DoorError> {
+        const MAX_JSON_INTEGER: u64 = 9_007_199_254_740_991;
+        let end = match self.cut_page(cut, container, MAX_JSON_INTEGER, 0).await {
+            Ok((_, digest)) => return Ok(digest),
+            Err(error) if error.code == "offset_out_of_range" => error
+                .detail_u64("streamEnd")
+                .filter(|&end| end < MAX_JSON_INTEGER)
+                .ok_or_else(|| {
+                    DoorError::malformed("session.read", "missing or invalid streamEnd")
+                })?,
+            Err(error) => return Err(error),
+        };
+        let (_, digest) = self.cut_page(cut, container, end, 0).await?;
+        if digest.end != end {
+            return Err(DoorError::malformed("session.read", "the cut end changed"));
+        }
+        Ok(digest)
+    }
+
+    async fn cut_page(
+        &self,
+        cut: &str,
+        container: &str,
+        from: u64,
+        limit: u64,
+    ) -> Result<(Page, Digest), DoorError> {
         #[derive(Deserialize)]
         struct CutReply {
             #[serde(flatten)]
@@ -304,7 +340,6 @@ impl<T: Transport + ?Sized> Door<T> {
             floor: u64,
             midstate: Midstate,
         }
-        let limit = PAYLOAD_CAP as u64;
         let reply: CutReply = self
             .call(
                 "session.read",

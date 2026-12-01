@@ -50,7 +50,7 @@ pub(crate) fn describe() -> DescribeReply {
         .into_iter()
         .map(|(name, class)| Store::new(name, class))
         .collect(),
-        false,
+        true,
     )
 }
 

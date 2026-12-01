@@ -1537,7 +1537,11 @@ impl Task {
                 }
             }
             Outcome::Stop { code, message } => {
-                tracing::error!(target: "agent_streams", session = %key, %code, %message, "stream stopped");
+                if super::refusals::ownership_stop(&code) {
+                    tracing::debug!(target: "agent_streams", session = %key, %code, "stream handed off");
+                } else {
+                    tracing::error!(target: "agent_streams", session = %key, %code, %message, "stream stopped");
+                }
                 for waiter in self.move_covers.remove(key).unwrap_or_default() {
                     let _ = waiter.send(Err(DoorError::new(&code, message.clone())));
                 }
@@ -1576,6 +1580,7 @@ impl Task {
                 stream
                     .stopped
                     .as_ref()
+                    .filter(|(code, _)| !super::refusals::ownership_stop(code))
                     .map(|(code, _)| format!("{key}: {code}"))
             })
             .collect();

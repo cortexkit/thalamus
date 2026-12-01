@@ -7,6 +7,7 @@ use crate::{
         tests::send,
     },
 };
+use cortexkit_role_agent_data::errors::RefusalCode;
 use serde_json::json;
 use std::sync::Arc;
 
@@ -238,10 +239,15 @@ async fn an_open_idle_watch_does_not_block_prepare() {
 }
 
 async fn start() -> (Fixture, Binding, Ref) {
+    let (f, binding, reference, _) = start_with_receipt().await;
+    (f, binding, reference)
+}
+
+async fn start_with_receipt() -> (Fixture, Binding, Ref, Value) {
     let f = fixture();
     let binding = owner();
     let reference = binding.session_ref().unwrap();
-    Box::pin(f.call(&binding, ops::SESSION_SEND, send("First turn", "first")))
+    let receipt = Box::pin(f.call(&binding, ops::SESSION_SEND, send("First turn", "first")))
         .await
         .unwrap();
     f.handover_finished(&reference).await;
@@ -251,7 +257,31 @@ async fn start() -> (Fixture, Binding, Ref) {
         .store
         .write(&reference, |tx| tx.put_session(&record, f.runner.now()))
         .unwrap();
-    (f, binding, Ref::new("opencode2-session", reference))
+    (
+        f,
+        binding,
+        Ref::new("opencode2-session", reference),
+        receipt,
+    )
+}
+
+#[tokio::test]
+async fn busy_names_the_active_runs_wire_id() {
+    let (f, binding, reference, receipt) = start_with_receipt().await;
+    let busy = cut(&f.runner, "busy", &reference).await.unwrap();
+    let entry = &busy["refs"][0];
+    assert_eq!(entry["reason_code"], "run_active");
+    assert_eq!(entry["detail"]["run_id"], receipt["run_id"]);
+    assert!(entry["detail"]["run_id"].is_string());
+    let status = f
+        .call(
+            &binding,
+            ops::RUN_STATUS,
+            json!({"run_id":entry["detail"]["run_id"]}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status["state"], "active");
 }
 
 async fn idle() -> (Fixture, Binding, Ref) {
@@ -348,6 +378,138 @@ async fn assert_send_refused(f: &Fixture, binding: &Binding) {
     .unwrap_err();
     assert_eq!(refusal.code, "session_moving");
     assert_eq!(refusal.detail.unwrap(), json!({"cutId": CUT}));
+}
+
+#[tokio::test]
+async fn release_turns_the_freeze_into_a_durable_hidden_tombstone() {
+    let (mut f, binding, reference) = idle_export().await;
+    let door = Arc::new(StandInDoor::uploading());
+    let producer = stream(&f, &door, &reference).await;
+    let holder = "14".repeat(16);
+    let request = Request::decode(
+        "agent_data.release",
+        &json!({"cutId":CUT,"refs":[reference],"holder":"receiver-author","holderBox":holder}),
+    )
+    .unwrap();
+    let error = f.runner.agent_data(request.clone()).await.unwrap_err();
+    assert_eq!(error.code, RefusalCode::CutUnknown);
+    cut(&f.runner, "prepare", &reference).await.unwrap();
+    let exported = cut(&f.runner, "export", &reference).await.unwrap();
+    door.seal_for_move(
+        CUT,
+        &reference.r#ref,
+        exported["items"][0]["endOffset"].as_u64().unwrap(),
+    );
+    assert_eq!(
+        f.runner.agent_data(request.clone()).await.unwrap(),
+        json!({"enforced":true})
+    );
+    drop(producer);
+    f.restart();
+    assert_eq!(
+        cut(&f.runner, "status", &reference).await.unwrap(),
+        json!({"step":"released"})
+    );
+    assert_eq!(
+        f.runner.agent_data(request).await.unwrap(),
+        json!({"enforced":true})
+    );
+    let refusal = Box::pin(f.call(
+        &binding,
+        ops::SESSION_SEND,
+        send("Cannot be written", "frozen"),
+    ))
+    .await
+    .unwrap_err();
+    assert_eq!(
+        refusal.code,
+        cortexkit_role_llm_runner::errors::SESSION_HELD_ELSEWHERE
+    );
+    assert_eq!(refusal.detail, Some(json!({"holder":holder})));
+    assert!(!f
+        .runner
+        .store
+        .session_refs()
+        .unwrap()
+        .contains(&reference.r#ref));
+    let sql = f
+        .store
+        .with_conn_fenced(|tx| {
+            tx.execute(
+                "UPDATE harness_runner_session SET record=record WHERE session_ref=?1",
+                [&reference.r#ref],
+            )
+        })
+        .unwrap_err();
+    assert!(sql.to_string().contains("session_held_elsewhere"), "{sql}");
+    assert!(Journal(f.store.clone())
+        .suspended()
+        .unwrap()
+        .contains(&reference.r#ref));
+}
+
+#[tokio::test]
+async fn diverged_uses_only_the_named_cut_and_durable_closed_position() {
+    use crate::agent_data::receive::{Receiver, TestInventory};
+    let (f, _, reference) = idle_export().await;
+    let door = Arc::new(StandInDoor::uploading());
+    let _producer = stream(&f, &door, &reference).await;
+    cut(&f.runner, "prepare", &reference).await.unwrap();
+    let exported = cut(&f.runner, "export", &reference).await.unwrap();
+    let end = exported["items"][0]["endOffset"].as_u64().unwrap();
+    f.runner
+        .agent_data(
+            Request::decode(
+                "agent_data.release",
+                &json!({"cutId":CUT,"refs":[reference],"archive":"20".repeat(16)}),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    f.runner.set_move_receiver(Receiver::new(
+        f._dir.path(),
+        door.clone(),
+        Arc::new(TestInventory {
+            roots: Vec::new(),
+            resolves: "the-project",
+        }),
+        None,
+    ));
+    let incoming = "21".repeat(16);
+    let diverged = Request::decode(
+        "agent_data.diverged",
+        &json!({"cutId":incoming,"refs":[reference]}),
+    )
+    .unwrap();
+    assert_eq!(
+        f.runner
+            .agent_data(diverged.clone())
+            .await
+            .unwrap_err()
+            .code,
+        RefusalCode::CutNotReady
+    );
+    door.seal_for_move(&incoming, &reference.r#ref, end);
+    assert_eq!(
+        f.runner.agent_data(diverged.clone()).await.unwrap(),
+        json!({"refs":[{"state":"at_cut"}]})
+    );
+    door.misreport_cut_digest(&incoming, &reference.r#ref);
+    assert_eq!(
+        f.runner.agent_data(diverged.clone()).await.unwrap(),
+        json!({"refs":[{"state":"advanced"}]})
+    );
+    let extended = Door::new(door.clone())
+        .admit(&reference.r#ref, end, b"new remote bytes")
+        .await
+        .unwrap()
+        .durable_offset;
+    door.seal_for_move(&incoming, &reference.r#ref, extended);
+    assert_eq!(
+        f.runner.agent_data(diverged).await.unwrap(),
+        json!({"refs":[{"state":"at_cut"}]})
+    );
 }
 
 #[tokio::test]
@@ -612,7 +774,7 @@ async fn finishing_a_cut_while_export_is_writing_asks_entorhinal_to_retry() {
     for op in ["export", "abort"] {
         let request = request(op, std::slice::from_ref(&reference));
         let error = match op {
-            "export" => cuts.finish_export(&request, &json!({"items": []})),
+            "export" => cuts.finish_export(&request, &json!({"items": []}), &[]),
             _ => cuts.finish_abort(&request, &json!({})),
         }
         .unwrap_err();

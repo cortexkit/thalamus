@@ -121,10 +121,55 @@ pub(super) fn verified(path: &Path, digest: &Digest) -> Result<fs::File, ErrorBo
 }
 
 pub(super) fn replay(path: &Path, digest: &Digest, harness: Harness) -> Result<Stream, ErrorBody> {
-    let records = harness == Harness::OpenCode;
-    let mut file = verified(path, digest)?;
+    let file = verified(path, digest)?;
+    decode(file, digest.floor, harness)
+}
+
+/// Replay the closed cut from the retained bytes of the incoming cut. Verify the
+/// prefix too: a closed native copy must match that exact history before erasure.
+pub(super) fn replay_prefix(
+    path: &Path,
+    incoming: &Digest,
+    closed: &Digest,
+    harness: Harness,
+) -> Result<Stream, ErrorBody> {
+    let mut prefix = incoming.clone();
+    prefix.end = closed.end;
+    prefix.digest = closed.digest.clone();
+    let len = prefix.end.checked_sub(prefix.floor).ok_or_else(|| {
+        failed(
+            "return_cut_trimmed",
+            "the cut no longer retains the closed history",
+        )
+    })?;
+    let mut state = hasher(&prefix)?;
+    let file = || {
+        fs::File::open(path)
+            .map_err(io_error)
+            .map(|file| file.take(len))
+    };
+    let mut reader = file()?;
     let mut buffer = vec![0; PAYLOAD_CAP];
-    let mut decoder = Decoder::new(digest.floor);
+    loop {
+        let n = reader.read(&mut buffer).map_err(io_error)?;
+        if n == 0 {
+            break;
+        }
+        state.update(&buffer[..n]);
+    }
+    if reader.limit() != 0 || state.hex() != prefix.digest {
+        return Err(digest_mismatch(
+            "closed_cut_digest_mismatch",
+            "the cut does not contain the recorded closed history",
+        ));
+    }
+    decode(file()?, prefix.floor, harness)
+}
+
+fn decode(mut file: impl Read, floor: u64, harness: Harness) -> Result<Stream, ErrorBody> {
+    let records = harness == Harness::OpenCode;
+    let mut buffer = vec![0; PAYLOAD_CAP];
+    let mut decoder = Decoder::new(floor);
     let mut replay = Replay::default();
     let mut state = None;
     loop {
@@ -136,8 +181,8 @@ pub(super) fn replay(path: &Path, digest: &Digest, harness: Harness) -> Result<S
             .feed(&buffer[..len])
             .map_err(|why| malformed(why.to_string()))?
         {
-            if frame.start == digest.floor {
-                let expected = if digest.floor == 0 {
+            if frame.start == floor {
+                let expected = if floor == 0 {
                     Kind::Header
                 } else if records {
                     Kind::RecordSnapshot

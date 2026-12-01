@@ -88,6 +88,18 @@ impl Index {
 }
 
 impl Store {
+    pub(in crate::runner) fn returned(&self, reference: &str, rebuilt: bool) {
+        if rebuilt {
+            self.native_sessions
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .update(reference, None);
+        }
+        if let Some(facts) = self.session_record_commit(BTreeSet::from([reference.to_owned()])) {
+            facts.publish();
+        }
+    }
+
     pub(crate) fn live_native_session(&self, harness: &str, native: &str) -> Option<String> {
         self.native_sessions
             .lock()
@@ -104,10 +116,18 @@ impl Store {
         harness: &str,
         project_root: Option<&str>,
     ) -> Vec<String> {
-        self.native_sessions
+        let visible = self
+            .native_sessions
             .lock()
             .unwrap_or_else(|p| p.into_inner())
-            .in_folder(harness, project_root)
+            .in_folder(harness, project_root);
+        if self.cuts.gate.has_freezes() {
+            return visible
+                .into_iter()
+                .filter(|reference| !self.cuts.gate.closed(reference))
+                .collect();
+        }
+        visible
     }
 }
 

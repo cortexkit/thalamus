@@ -39,6 +39,16 @@ async fn real_claude_code_agent_data_freeze_blocks_send_until_abort() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_move_preserves_next_request_except_device_id() {
+    claude_move_and_return(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_rebuilds_after_return_preserving_request_except_device_id() {
+    claude_move_and_return(true).await;
+}
+
+async fn claude_move_and_return(rebuild: bool) {
     use crate::agent_data::receive::FileHost;
     use crate::agent_streams::round_trip::{change_cwd_for_measurement, for_agent_move, FileMove};
     use crate::claude_code::process::session_file;
@@ -134,7 +144,42 @@ async fn real_claude_code_move_preserves_next_request_except_device_id() {
         before.host.unwrap().native_id
     );
 
-    cut.thaw_source(&a.runner).await;
+    if rebuild {
+        for (rig, binding) in [(&b, &to), (&c, &control)] {
+            let done = rig
+                .turn(
+                    binding,
+                    json!({"send_id":"away","prompt":"A turn on the other computer."}),
+                )
+                .await;
+            assert_eq!(done["state"], "completed", "{done}");
+        }
+    }
+    cut.return_copy(
+        &a.runner,
+        &from,
+        &a.root,
+        FileHost::ClaudeCode(a.host.clone()),
+        file,
+        rebuild.then_some((b.runner.as_ref(), target.as_path())),
+    )
+    .await;
+    if rebuild {
+        let started = a
+            .call(
+                &from,
+                "harness.host_start",
+                json!({"send_id":"start-returned","plan":surface,"model":model()}),
+            )
+            .await;
+        assert_eq!(started["started"], true, "{started}");
+        a.call(
+            &from,
+            "session.adopt",
+            json!({"send_id":"adopt-returned","plan":surface}),
+        )
+        .await;
+    }
     let next = "What comes after the move?";
     for (rig, binding) in [(&a, &from), (&b, &to), (&c, &control)] {
         let done = rig

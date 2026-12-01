@@ -46,7 +46,9 @@ impl Journal {
     pub(crate) fn suspended(&self) -> Result<BTreeSet<String>, crate::Error> {
         Ok(self.0.with_read(|conn| {
             conn.prepare(
-                "SELECT substr(op, ?1 + 1) FROM runner_move_reply WHERE substr(op, 1, ?1)=?2",
+                "SELECT substr(op, ?1 + 1) FROM runner_move_reply WHERE substr(op, 1, ?1)=?2
+                 UNION SELECT f.session_ref FROM runner_move_freeze f
+                 JOIN runner_move_cut c ON c.cut_id=f.cut_id WHERE c.step IN ('exported','released')",
             )?
             .query_map(params![PREFIX.len() as i64, PREFIX], |row| row.get(0))?
             .collect()

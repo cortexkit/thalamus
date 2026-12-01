@@ -7,6 +7,16 @@ mod run_limits;
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs Pi 1.7.0 in PI_BIN, Node and python3; loopback stand-in model"]
 async fn real_pi_moves_between_folders_and_renders_the_same_next_request() {
+    pi_move_and_return(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs Pi 1.7.0 in PI_BIN, Node and python3; loopback stand-in model"]
+async fn real_pi_rebuilds_after_return_and_renders_the_same_next_request() {
+    pi_move_and_return(true).await;
+}
+
+async fn pi_move_and_return(rebuild: bool) {
     use crate::agent_data::receive::FileHost;
     use crate::agent_streams::round_trip::{for_agent_move, FileMove};
 
@@ -82,12 +92,48 @@ async fn real_pi_moves_between_folders_and_renders_the_same_next_request() {
         json!({"source_bytes":source_header.len()+1,"receiver_bytes":receiver_header.len()+1})
     );
 
-    cut.thaw_source(&source).await;
+    if rebuild {
+        let sent = open_tests::went_out(
+            &receiver,
+            &to,
+            &planned("away", "A turn on the other computer."),
+        )
+        .await;
+        assert_eq!(
+            ended(&receiver, &to, &sent["run_id"], 30).await["state"],
+            "completed"
+        );
+    }
+    cut.return_copy(
+        &source,
+        &from,
+        &a.data,
+        FileHost::Pi(open_tests::host(&a.f).session_supervisor().unwrap()),
+        &file,
+        rebuild.then_some((receiver.as_ref(), target.as_path())),
+    )
+    .await;
     let next = "What comes after the move?";
     let hidden_source = old_folder.with_extension("on-source-only");
     for (runner, binding, params) in [
-        (&source, &from, turn("after-move", next)),
-        (&receiver, &to, planned("after-move", next)),
+        (
+            &source,
+            &from,
+            if rebuild {
+                planned("after-move", next)
+            } else {
+                turn("after-move", next)
+            },
+        ),
+        (
+            &receiver,
+            &to,
+            if rebuild {
+                turn("after-move", next)
+            } else {
+                planned("after-move", next)
+            },
+        ),
     ] {
         let sent = open_tests::went_out(runner, binding, &params).await;
         let end = ended(runner, binding, &sent["run_id"], 30).await;
