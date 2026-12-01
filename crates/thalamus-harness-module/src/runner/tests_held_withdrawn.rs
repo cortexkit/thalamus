@@ -392,12 +392,9 @@ async fn held_ends_a_parked_steer_whose_turn_ended_starts_its_own_run() {
         .unwrap());
     let ended = end_through(&f, false).await;
     assert_eq!(ended, vec![turn.run_id.clone()]);
-    let ended = f
-        .call(&owner(), "run.status", json!({"run_id":turn.run_id}))
-        .await
-        .unwrap();
-    assert_eq!(ended["state"], "interrupted", "{ended}");
-    assert_eq!(ended["reason"], RUNNER_SHUTDOWN, "{ended}");
+    let ended = run(&f, &turn.run_id);
+    assert_eq!(ended.state, "interrupted");
+    assert_eq!(ended.reason.as_deref(), Some(RUNNER_SHUTDOWN));
     f.host.stop_turn(&f.host.only());
     let moved = stored_send(&f, "steer");
     assert_ne!(moved.run_id, turn.run_id);
