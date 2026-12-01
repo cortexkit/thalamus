@@ -173,7 +173,8 @@ impl Runner {
                     .move_receiver
                     .get()
                     .ok_or_else(|| data::unsupported(request.op()))?;
-                // A first head start and a move must not both create the same session.
+                // Prefrontal starting a brand-new head and a move arriving for the same
+                // session must not both create it.
                 // Lock in ref order so concurrent cuts with overlapping sets cannot deadlock.
                 let mut keys: Vec<_> = req
                     .refs

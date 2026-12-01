@@ -209,7 +209,8 @@ async fn real_opencode2_moves_between_servers_and_renders_the_same_next_request(
     assert_eq!(sent_with(&receiver, next), sent_with(&source, next));
 
     // Give the receiver's producer an empty door: an unfenced head would try a first
-    // fill here. The adopted head must wait for Engram's writer handoff instead.
+    // fill here. A moved head writes nothing until Engram hands its stream over to this
+    // computer, which a later step builds.
     let receiver_door = Arc::new(StandInDoor::uploading());
     let mut driver = producer::Driver::new(producer::Parts {
         store: receiver.runner.move_store_for_test(),
