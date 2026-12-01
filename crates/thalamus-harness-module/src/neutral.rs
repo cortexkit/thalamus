@@ -68,6 +68,9 @@ pub struct Known {
     pub speaks_for: HashMap<String, SpeaksFor>,
     /// OpenCode 2 parts the host omits, by stable message and part id.
     pub omitted: HashMap<String, HashSet<String>>,
+    /// Pi assistant messages whose API supplies encrypted reasoning and whose stored
+    /// ordinal is at or after the session's seal boundary.
+    pub pi_encrypted: HashSet<String>,
 }
 
 /// A host message that can't be mapped: the session's transcript can't be read as

@@ -287,6 +287,42 @@ fn pi_runner_snapshot_round_trip() {
 }
 
 #[test]
+fn pi_seal_boundary_moves_as_given_including_legacy_absence() {
+    for boundary in [None, Some(3)] {
+        let mut source = store();
+        let source = source.transaction().unwrap();
+        let reference = seed(&source, "pi");
+        if let Some(boundary) = boundary {
+            source.execute("UPDATE harness_runner_session SET record=json_set(record,'$.pi_seal_boundary',?2) WHERE session_ref=?1", params![reference, boundary]).unwrap();
+        }
+        let bytes = snapshot(&source, &reference).unwrap();
+        assert_eq!(
+            decode(&bytes)
+                .unwrap()
+                .session
+                .get("pi_seal_boundary")
+                .and_then(Value::as_u64),
+            boundary.map(|ordinal| ordinal as u64)
+        );
+
+        let mut receiver = store();
+        let admit = receiver.transaction().unwrap();
+        apply(&admit, &bytes).unwrap();
+        write_session(
+            &admit,
+            &reference,
+            &json!({"harness":"pi","session":NATIVE,"lineage":"receiver-line","pi_seal_boundary":0}),
+        );
+        assert!(take_pending(&admit, &reference).unwrap());
+        let saved = session::read(&admit, &reference).unwrap().unwrap();
+        assert_eq!(
+            saved.get("pi_seal_boundary").and_then(Value::as_u64),
+            boundary.map(|ordinal| ordinal as u64)
+        );
+    }
+}
+
+#[test]
 fn claude_code_runner_snapshot_round_trip() {
     round_trip("claude-code");
 }

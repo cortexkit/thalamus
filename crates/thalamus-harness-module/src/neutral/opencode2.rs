@@ -152,6 +152,7 @@ pub fn entry(
 /// each tool call's result, by the key [`tool`] reads them under.
 pub fn inputs<'a>(mid: &str, entry: Option<&Entry>, known: &'a Known) -> InputsRef<'a> {
     InputsRef {
+        pi_encrypted: false,
         omitted: known.omitted.get(mid),
         host_parts: None,
         host_frames: None,

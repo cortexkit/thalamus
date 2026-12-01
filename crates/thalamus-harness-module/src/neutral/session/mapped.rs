@@ -74,6 +74,7 @@ pub struct Inputs {
     pub host_parts: Option<Vec<cortexkit_role_llm_runner::read::HostPart>>,
     pub host_frames: Option<crate::neutral::FrameFacts>,
     pub sent: bool,
+    pub pi_encrypted: bool,
     pub notice: Option<NoticeOrigin>,
     pub speaks_for: Option<SpeaksFor>,
     pub generated_under: Option<AppliedView>,
@@ -88,6 +89,7 @@ pub struct InputsRef<'a> {
     pub host_parts: Option<&'a Vec<cortexkit_role_llm_runner::read::HostPart>>,
     pub host_frames: Option<&'a crate::neutral::FrameFacts>,
     pub sent: bool,
+    pub pi_encrypted: bool,
     pub notice: Option<&'a NoticeOrigin>,
     pub speaks_for: Option<&'a SpeaksFor>,
     pub generated_under: Option<&'a AppliedView>,
@@ -101,6 +103,7 @@ impl Inputs {
             && self.host_parts.as_ref() == now.host_parts
             && self.host_frames.as_ref() == now.host_frames
             && self.sent == now.sent
+            && self.pi_encrypted == now.pi_encrypted
             && self.speaks_for.as_ref() == now.speaks_for
             && self.generated_under.as_ref() == now.generated_under
             && self.calls.len() == now.calls.len()
@@ -119,6 +122,7 @@ impl InputsRef<'_> {
             host_parts: self.host_parts.cloned(),
             host_frames: self.host_frames.cloned(),
             sent: self.sent,
+            pi_encrypted: self.pi_encrypted,
             notice: self.notice.cloned(),
             speaks_for: self.speaks_for.cloned(),
             generated_under: self.generated_under.cloned(),

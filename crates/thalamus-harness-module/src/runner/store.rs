@@ -792,6 +792,15 @@ impl Tx<'_> {
             crate::runner::store::retention_fence::activate(self.tx, self.session_ref)?;
         }
         let old = self.session::<Value>()?.unwrap_or(Value::Null);
+        // The index owns this boundary. A typed rewrite may be older than the first
+        // indexed message; only a newly admitted Pi session starts at zero.
+        if next["harness"] == crate::pi_head::HARNESS {
+            if old.is_null() {
+                next["pi_seal_boundary"] = Value::from(0);
+            } else if let Some(boundary) = old.get("pi_seal_boundary") {
+                next["pi_seal_boundary"] = boundary.clone();
+            }
+        }
         // The signed floor names an entry the line holds, in the same write that moves the
         // session to a line without its entry (a revert).
         if let Some(lineage) = next["lineage"].as_str() {

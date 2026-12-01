@@ -1179,6 +1179,43 @@ impl Tx<'_> {
 }
 
 impl Tx<'_> {
+    pub(crate) fn pi_seal_boundary(&self) -> rusqlite::Result<Option<u64>> {
+        self.tx.query_row(
+            "SELECT json_extract(record,'$.pi_seal_boundary') FROM harness_runner_session WHERE session_ref=?1",
+            [self.session_ref],
+            |row| read_optional_u64(row, 0),
+        ).optional().map(Option::flatten)
+    }
+
+    fn set_pi_seal_boundary(&self, ordinal: u64) -> rusqlite::Result<()> {
+        self.tx.execute(
+            "UPDATE harness_runner_session SET record=json_set(record,'$.pi_seal_boundary',?2)
+             WHERE session_ref=?1 AND json_type(record,'$.pi_seal_boundary') IS NULL",
+            params![self.session_ref, sql_i64(ordinal)?],
+        )?;
+        Ok(())
+    }
+
+    /// Classify only the messages being mapped. A window's position in a host read
+    /// is not its message ordinal: markers and runner-only entries can shift it.
+    pub(crate) fn pi_api_sealed_messages(
+        &self,
+        mids: &[&str],
+    ) -> rusqlite::Result<std::collections::HashSet<String>> {
+        let Some(boundary) = self.pi_seal_boundary()? else {
+            return Ok(Default::default());
+        };
+        if boundary == 0 {
+            return Ok(mids.iter().map(|mid| (*mid).to_owned()).collect());
+        }
+        // Start from the requested ids and probe the index, rather than scan the
+        // session's part of the index to find the ids in this one window.
+        self.tx.prepare_cached(
+            "SELECT i.mid FROM json_each(?2) requested CROSS JOIN harness_runner_message_index i
+             WHERE i.session_ref=?1 AND i.mid=requested.value AND i.ordinal>=?3",
+        )?.query_map(params![self.session_ref, super::encode(&mids)?, sql_i64(boundary)?], |row| row.get(0))?.collect()
+    }
+
     /// Create a lineage's catalog and window rows. Lineage ids are never reused, so rows
     /// already present were made for this same lineage, by a moved session's adoption
     /// cut anchoring it before its first message, and are kept as they are.
@@ -1281,6 +1318,10 @@ impl Tx<'_> {
         }
         let catalog = self.entry_catalog(lineage)?;
         let start = catalog.end;
+        let mut needs_pi_boundary = decoded
+            .first()
+            .is_some_and(|entry| entry.codec.profile() == crate::compaction::PI_SERIALIZER_PROFILE)
+            && self.pi_seal_boundary()?.is_none();
         let cleans = self.cleans_replies()?;
         // Summaries that do not describe exactly the entries before this append (rows
         // stored before summaries existed, or a reset catalog) are rebuilt first.
@@ -1377,6 +1418,12 @@ impl Tx<'_> {
             // A message stored again after a move to a new line removed its entry takes its
             // new number here (`Tx::line_assignment`); a message keeping its number, as the
             // survivors of such a move do, keeps its row as it was.
+            // Rebuilding a line can reinsert already indexed messages; only the
+            // first new message fixes the seal boundary for a pre-upgrade session.
+            if needs_pi_boundary && self.message_assignment(input.mid)?.is_none() {
+                self.set_pi_seal_boundary(ordinal)?;
+                needs_pi_boundary = false;
+            }
             self.tx.execute("INSERT INTO harness_runner_message_index(session_ref,mid,ordinal,written_at) VALUES (?1,?2,?3,?4) ON CONFLICT(session_ref,mid) DO UPDATE SET ordinal=excluded.ordinal,written_at=excluded.written_at WHERE ordinal<>excluded.ordinal", params![self.session_ref,input.mid,sql_i64(ordinal)?,sql_i64(input.written_at)?])?;
             // An entry the runner wrote itself is no message of the host's transcript, so
             // none of its parts is numbered.

@@ -1190,6 +1190,18 @@ impl Runner {
         };
         // Only the messages being mapped can be notices here.
         let mids: Vec<&str> = rows.iter().filter_map(|row| row["id"].as_str()).collect();
+        if session.harness == crate::pi_head::HARNESS {
+            let encrypted: Vec<_> = rows
+                .iter()
+                .filter(|row| crate::neutral::pi::has_encrypted_reasoning_api(row))
+                .filter_map(|row| row["id"].as_str())
+                .collect();
+            if !encrypted.is_empty() {
+                known.pi_encrypted = self
+                    .store
+                    .read(session_ref, |tx| tx.pi_api_sealed_messages(&encrypted))?;
+            }
+        }
         let codec = super::store::entry_codec::for_session(session)
             .map_err(|_| unavailable("the entry codec is unreadable"))?;
         let mut journal_mids = Vec::new();
@@ -3196,6 +3208,8 @@ pub(crate) mod numbers;
 #[cfg(test)]
 mod numbers_tests;
 mod omissions;
+#[cfg(test)]
+mod pi_seal_tests;
 pub(crate) mod read_retry;
 #[cfg(test)]
 mod render_failed_tests;

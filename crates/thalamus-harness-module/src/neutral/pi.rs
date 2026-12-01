@@ -32,6 +32,17 @@ use super::session::mapped::{tool_parts, InputsRef};
 use super::{Known, Unreadable};
 use crate::compaction::pi as journal;
 
+pub(crate) fn has_encrypted_reasoning_api(row: &Value) -> bool {
+    journal::role(row) == Some("assistant")
+        && matches!(
+            row["message"]["api"].as_str(),
+            Some("openai-responses" | "openai-codex-responses")
+        )
+        && row["message"]["content"]
+            .as_array()
+            .is_some_and(|blocks| blocks.iter().any(|block| block["type"] == "thinking"))
+}
+
 /// Map `rows`, a session's served rows on Pi's active path in order, to entries. The
 /// first entry takes ordinal `first_ordinal`. Parts carry no numbers yet (see
 /// [`super::number`]).
@@ -235,6 +246,7 @@ pub fn inputs<'a>(
         host_parts: None,
         host_frames: None,
         sent: false,
+        pi_encrypted: known.pi_encrypted.contains(mid),
         notice: known.notices.get(mid),
         speaks_for: known.speaks_for.get(mid),
         generated_under: known.generated_under.get(mid),
@@ -282,16 +294,22 @@ fn part(
         "image" => (key.to_owned(), Seal::None, PartBody::File(image(block))),
         "thinking" => {
             let visible = block["thinking"].as_str().unwrap_or_default();
-            // Pi's OpenAI reasoning still uses `signed`. The seal feeds the entry digest
-            // Magic Context holds, so reclassifying stored reasoning as `encrypted`
-            // would require coordinating those changed digests with Magic Context.
+            // The seal feeds the digest Magic Context holds. Only messages at or
+            // after the session's seal boundary use the API's actual seal, so old
+            // entries keep their digests and an unchanged view keeps its bytes.
             let signed = block["thinkingSignature"]
                 .as_str()
                 .is_some_and(|s| !s.is_empty())
                 || block["redacted"] == true;
             (
                 key.to_owned(),
-                if signed { Seal::Signed } else { Seal::None },
+                if !signed {
+                    Seal::None
+                } else if known.pi_encrypted.contains(mid) {
+                    Seal::Encrypted
+                } else {
+                    Seal::Signed
+                },
                 PartBody::Reasoning {
                     text: (!visible.is_empty()).then(|| visible.into()),
                     text_bytes: Some(visible.len() as u64),
