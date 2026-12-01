@@ -130,7 +130,7 @@ impl Samples {
         if self.0.is_none() {
             return;
         }
-        // A cut's floor is always a frame boundary, so decoding starts there.
+        // The cut's starting offset is always a frame boundary, so decoding starts there.
         let mut decoder = frame::Decoder::new(cut.0);
         let frames = decoder.feed(&cut.1).unwrap();
         decoder.finish().unwrap();
