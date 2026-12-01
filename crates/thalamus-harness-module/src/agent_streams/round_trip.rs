@@ -332,18 +332,23 @@ impl StreamMove {
         let prepare = samples
             .prepare(source, moved.request("agent_data.prepare"), "prepare")
             .await;
+        // Seal with prepare's values before export, the strictest order Entorhinal may
+        // use: prepare's end already includes the runner state, so export must answer
+        // the same end without writing.
+        moved.end = prepare["items"][0]["endOffset"].as_u64().unwrap();
+        moved.takeover.seal(FILE_MOVE_CUT, reference, moved.end);
         let export = samples
             .call(source, moved.request("agent_data.export"), "export")
             .await
             .unwrap();
-        moved.end = export["items"][0]["endOffset"].as_u64().unwrap();
-        moved.takeover.seal(FILE_MOVE_CUT, reference, moved.end);
+        assert_eq!(export["items"][0]["endOffset"], moved.end);
         moved.cut = moved.takeover.door.stream(reference);
-        samples.runner_state(
-            &moved.cut,
-            prepare["items"][0]["endOffset"].as_u64().unwrap(),
+        assert_eq!(
+            moved.cut.0 + moved.cut.1.len() as u64,
             moved.end,
+            "export appended to the sealed stream"
         );
+        samples.runner_state(&moved.cut, moved.end);
         moved.source_admits = moved.takeover.source_admits();
         let mut restarted_source = Driver::new(parts).unwrap();
         restarted_source.settle().await;
@@ -875,10 +880,8 @@ pub(crate) async fn check_move_cut(
         panic!("expected one exported item")
     };
     assert_eq!(exported.session_ref, reference);
-    assert_eq!(
-        exported.end_offset,
-        item.end_offset + super::frame::HEADER_LEN as u64 + expected.len() as u64
-    );
+    // Prepare already wrote the runner state; export confirms the same end.
+    assert_eq!(exported.end_offset, item.end_offset);
     let offsets = door.offsets(container).await.unwrap();
     assert_eq!(offsets.covered(), exported.end_offset);
     let mut runner_frames = Vec::new();
@@ -890,10 +893,11 @@ pub(crate) async fn check_move_cut(
     })
     .await
     .unwrap();
-    let [frame] = runner_frames.as_slice() else {
-        panic!("expected exactly one runner_state frame")
+    // The aborted first cut's prepare left its frame; this cut's frame is the newest.
+    let [_aborted, frame] = runner_frames.as_slice() else {
+        panic!("expected the aborted cut's and this cut's runner_state frames")
     };
-    assert_eq!(frame.start, item.end_offset);
+    assert_eq!(frame.end(), item.end_offset);
     assert_eq!(frame.payload, expected);
 
     assert_eq!(

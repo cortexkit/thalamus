@@ -78,10 +78,11 @@ async fn crash_and_resume(crash: Crash, abort: bool) {
     });
     let producer = start_stream(&f, transport.clone());
     wait_for_first_fill(&f, &producer, &reference).await;
-    let prepared: PrepareReply =
-        serde_json::from_value(cut(&f.runner, "prepare", &reference).await.unwrap()).unwrap();
+    let container = producer::move_container(&reference.r#ref);
+    // The session is idle, so prepare's harness cover adds nothing and its runner-state
+    // frame starts where the first fill ended.
+    let start = door.records(&container).last().unwrap().1;
     let expected = f.runner.move_snapshot_for_test(&reference.r#ref);
-    let start = prepared.items[0].end_offset;
     let end = start + HEADER_LEN as u64 + expected.len() as u64;
     let first = start + PAYLOAD_CAP as u64;
     let middle = first + PAYLOAD_CAP as u64;
@@ -93,12 +94,12 @@ async fn crash_and_resume(crash: Crash, abort: bool) {
         Crash::Ahead => (HaltAt::AfterAdmit(first), first, middle),
     };
     *transport.halt.lock().unwrap() = Some(halt);
-    let mut export = Box::pin(cut(&f.runner, "export", &reference));
+    let mut prepare = Box::pin(cut(&f.runner, "prepare", &reference));
     tokio::select! {
         reached = tokio::time::timeout(Duration::from_secs(30), transport.reached.notified()) => reached.unwrap(),
-        result = &mut export => panic!("export answered before the simulated crash: {result:?}"),
+        result = &mut prepare => panic!("prepare answered before the simulated crash: {result:?}"),
     }
-    drop(export);
+    drop(prepare);
     drop(producer);
 
     let store_end = f
@@ -112,7 +113,6 @@ async fn crash_and_resume(crash: Crash, abort: bool) {
         })
         .unwrap();
     assert_eq!(store_end as u64, stored);
-    let container = producer::move_container(&reference.r#ref);
     assert_eq!(door.records(&container).last().unwrap().1, admitted);
     assert!(Journal(f.store.clone())
         .unfinished(CUT, &reference.r#ref)
@@ -127,11 +127,14 @@ async fn crash_and_resume(crash: Crash, abort: bool) {
         );
         f.runner.check_move_write(&reference.r#ref).unwrap();
     } else {
-        let reply = cut(&f.runner, "export", &reference).await.unwrap();
+        // The retried prepare finishes the journaled frame instead of starting another.
+        let reply = cut(&f.runner, "prepare", &reference).await.unwrap();
         assert_eq!(reply["items"][0]["endOffset"], end);
         assert_send_refused(&f, &binding).await;
+        let reply = cut(&f.runner, "export", &reference).await.unwrap();
+        assert_eq!(reply["items"][0]["endOffset"], end);
     }
-    assert_export_frame(&door, &reference, start, &expected);
+    assert_state_frame(&door, &reference, end, &expected);
     assert_eq!(
         Door::new(door.clone())
             .offsets(&container)
@@ -154,18 +157,18 @@ async fn crash_and_resume(crash: Crash, abort: bool) {
 }
 
 #[tokio::test]
-async fn export_resumes_after_first_middle_and_last_chunks() {
+async fn prepare_resumes_its_runner_state_after_first_middle_and_last_chunks() {
     for crash in [Crash::First, Crash::Middle, Crash::Last] {
         crash_and_resume(crash, false).await;
     }
 }
 
 #[tokio::test]
-async fn export_reconciles_engram_one_chunk_ahead_of_its_journaled_cursor() {
+async fn prepare_reconciles_engram_one_chunk_ahead_of_its_journaled_cursor() {
     crash_and_resume(Crash::Ahead, false).await;
 }
 
 #[tokio::test]
-async fn abort_completes_an_interrupted_export_before_thawing() {
+async fn abort_completes_an_interrupted_runner_state_frame_before_thawing() {
     crash_and_resume(Crash::Middle, true).await;
 }

@@ -300,7 +300,7 @@ impl Runner {
         match &request {
             Request::Prepare(req) => self.move_prepare(&request, req).await,
             Request::Abort(req) => {
-                self.finish_started_exports(req).await?;
+                self.finish_started_state_frames(req).await?;
                 if let Some(receiver) = self.move_receiver.get() {
                     receiver.check_abort(cuts, cut_id).await?;
                 }
@@ -492,13 +492,16 @@ impl Runner {
 
     async fn move_prepare(&self, request: &Request, req: &CutRequest) -> Result<Value, ErrorBody> {
         let heads = self.freeze_move_sessions(req)?;
-        let covered = tokio::time::timeout(COVER_LIMIT, self.cover_move_sessions(&req.refs, heads))
-            .await
-            .unwrap_or_else(|_| {
-                Err(data::unavailable(
-                    "agent-data stream cover did not finish in 10 minutes",
-                ))
-            });
+        let covered = tokio::time::timeout(
+            COVER_LIMIT,
+            self.seal_move_sessions(req.cut_id.as_str(), &req.refs, heads),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            Err(data::unavailable(
+                "agent-data stream cover did not finish in 10 minutes",
+            ))
+        });
         let cuts = &self.store.cuts;
         match covered.and_then(|reply| {
             cuts.finish_prepare(request, &reply)?;
@@ -512,26 +515,25 @@ impl Runner {
         }
     }
 
+    /// Export writes nothing: prepare already put the frozen runner state in the stream
+    /// and returned the end and digest that cover it. Export confirms that the frozen
+    /// snapshot still frames to those bytes, and records the evidence a later return
+    /// uses to reopen the closed local copy.
     async fn move_export(&self, request: &Request, req: &CutRequest) -> Result<Value, ErrorBody> {
         let cut = req.cut_id.as_str();
-        let job = async {
-            let mut items = Vec::with_capacity(req.refs.len());
-            let mut digests = Vec::with_capacity(req.refs.len());
-            for reference in req.refs.as_slice() {
-                let proof = self.export_move_session(cut, reference).await?;
-                items.push(ExportedItem::new(&reference.r#ref, proof.digest.end));
-                digests.push((reference.r#ref.as_str(), proof));
-            }
-            Ok((data::value(ExportReply::new(items)), digests))
-        };
-        let (reply, digests) = tokio::time::timeout(COVER_LIMIT, job)
-            .await
-            .map_err(|_| data::unavailable("agent-data export did not finish in 10 minutes"))??;
+        let mut items = Vec::with_capacity(req.refs.len());
+        let mut digests = Vec::with_capacity(req.refs.len());
+        for reference in req.refs.as_slice() {
+            let proof = self.confirm_move_state(cut, reference).await?;
+            items.push(ExportedItem::new(&reference.r#ref, proof.digest.end));
+            digests.push((reference.r#ref.as_str(), proof));
+        }
+        let reply = data::value(ExportReply::new(items));
         self.store.cuts.finish_export(request, &reply, &digests)?;
         Ok(reply)
     }
 
-    async fn finish_started_exports(&self, req: &CutRequest) -> Result<(), ErrorBody> {
+    async fn finish_started_state_frames(&self, req: &CutRequest) -> Result<(), ErrorBody> {
         let cut = req.cut_id.as_str();
         let journal = Journal(self.store.cuts.db.clone());
         tokio::time::timeout(COVER_LIMIT, async {
@@ -542,11 +544,11 @@ impl Runner {
                 {
                     // Finish any partial frame before the freeze can lift. A normal
                     // harness write cannot follow a truncated runner-state frame.
-                    self.export_move_session(cut, reference)
+                    self.write_move_state(cut, reference, None)
                         .await
                         .map_err(|error| {
                             data::unavailable(format!(
-                                "cannot finish a started export: {}",
+                                "cannot finish a started runner-state frame: {}",
                                 error.message
                             ))
                         })?;
@@ -555,10 +557,44 @@ impl Runner {
             Ok(())
         })
         .await
-        .map_err(|_| data::unavailable("finishing a started export did not finish in 10 minutes"))?
+        .map_err(|_| {
+            data::unavailable("finishing a started runner-state frame did not finish in 10 minutes")
+        })?
     }
 
-    async fn export_move_session(
+    /// Append the frozen runner snapshot after `base`, the stream end the harness cover
+    /// just reached. Without `base`, only resume or confirm a frame this cut already
+    /// journaled: the cursor and Engram's digest show how much of it is written, so a
+    /// retry never appends it twice.
+    async fn write_move_state(
+        &self,
+        cut: &str,
+        reference: &Ref,
+        base: Option<agent_streams::door::Digest>,
+    ) -> Result<agent_streams::door::Digest, ErrorBody> {
+        let store = self.store.clone();
+        let cut_owned = cut.to_owned();
+        let reference_owned = reference.clone();
+        let (head, snapshot) = tokio::task::spawn_blocking(move || {
+            snapshot_for_export(&store, &cut_owned, &reference_owned)
+        })
+        .await
+        .map_err(cuts::store_error)??;
+        let cover = self
+            .move_cover
+            .get()
+            .ok_or_else(|| data::unavailable("the agent-stream producer is not running"))?;
+        cover
+            .runner_state(head, cut, base, snapshot)
+            .await
+            .map_err(|error| match error.code.as_str() {
+                "unavailable" => data::unavailable(error.message),
+                "runner_state_not_frozen" => not_frozen(reference),
+                _ => export_refusal(&error.code, error.message),
+            })
+    }
+
+    async fn confirm_move_state(
         &self,
         cut: &str,
         reference: &Ref,
@@ -567,85 +603,79 @@ impl Runner {
         let store = self.store.clone();
         let cut_owned = cut.to_owned();
         let reference_owned = reference.clone();
-        let (head, snapshot, native, pi_header) = tokio::task::spawn_blocking(move || {
+        let (snapshot, native, pi_header) = tokio::task::spawn_blocking(move || {
             let (head, snapshot) = snapshot_for_export(&store, &cut_owned, &reference_owned)?;
             let native = cuts::NativeStamp::read(&head).map_err(cuts::store_error)?;
             let pi_header = cuts::NativeStamp::pi_header(&head).map_err(cuts::store_error)?;
-            Ok::<_, ErrorBody>((head, snapshot, native, pi_header))
+            Ok::<_, ErrorBody>((snapshot, native, pi_header))
         })
         .await
         .map_err(cuts::store_error)??;
-        let cover = self
-            .move_cover
-            .get()
-            .ok_or_else(|| data::unavailable("the agent-stream producer is not running"))?;
-        let base =
-            if journal
-                .prefix(cut, &reference.r#ref)
-                .map_err(cuts::store_error)?
-                .is_some()
-            {
-                None
-            } else {
-                Some(cover.session(head.clone()).await.map_err(|error| {
-                    data::unavailable(format!("{}: {}", error.code, error.message))
-                })?)
-            };
-        let result = cover
-            .runner_state(head, cut, base, snapshot.clone())
-            .await
-            .map_err(|error| match error.code.as_str() {
-                "unavailable" => data::unavailable(error.message),
-                "runner_state_not_frozen" => not_frozen(reference),
-                _ => export_refusal(&error.code, error.message),
-            })?;
+        let Some((prefix, Some(digest))) = journal
+            .written(cut, &reference.r#ref)
+            .map_err(cuts::store_error)?
+        else {
+            return Err(data::unavailable(
+                "prepare did not record this cut's runner state; abort the cut and prepare again",
+            ));
+        };
+        agent_streams::check_journaled(snapshot.clone(), &prefix)
+            .map_err(|error| export_refusal(&error.code, error.message))?;
         Ok(cuts::ExportProof {
-            digest: result,
+            digest,
             native,
             snapshot: String::from_utf8(snapshot).expect("runner snapshot is JSON"),
             pi_header,
         })
     }
 
-    async fn cover_move_sessions(&self, refs: &Refs, heads: Vec<Head>) -> Result<Value, ErrorBody> {
+    /// Cover each frozen head's harness history, then append its frozen runner state.
+    /// The returned end and digest include that state, so a cut Entorhinal seals at
+    /// prepare's values carries it to the receiver.
+    async fn seal_move_sessions(
+        &self,
+        cut: &str,
+        refs: &Refs,
+        heads: Vec<Head>,
+    ) -> Result<Value, ErrorBody> {
+        let journal = Journal(self.store.cuts.db.clone());
         let items = futures_util::future::try_join_all(refs.as_slice().iter().zip(heads).map(
-            |(reference, head)| async move {
-                let cover = self
-                    .move_cover
-                    .get()
-                    .ok_or_else(|| data::unavailable("the agent-stream producer is not running"))?;
-                let version = self.file_move_version(&head).await?;
-                let covered = cover
-                    .session_at_version(head, version)
-                    .await
-                    .map_err(|error| {
-                        if matches!(
-                            error.code.as_str(),
-                            producer::STREAM_NOT_READY | producer::STREAM_SOURCE_MISSING
-                        ) {
-                            ErrorBody::with_typed_detail(
-                                Detail::Busy(BusyDetail::new(vec![BusyRef::new(
-                                    &reference.ref_kind,
-                                    &reference.r#ref,
-                                    &error.message,
-                                )
-                                .with_reason_code(error.code)])),
-                                error.message,
-                            )
-                        } else {
-                            data::unavailable(format!("{}: {}", error.code, error.message))
-                        }
+            |(reference, head)| {
+                let journal = journal.clone();
+                async move {
+                    let cover = self.move_cover.get().ok_or_else(|| {
+                        data::unavailable("the agent-stream producer is not running")
                     })?;
-                Ok(PreparedItem::new(
-                    &reference.ref_kind,
-                    &reference.r#ref,
-                    &reference.r#ref,
-                    format!("reserved:{MODULE_ID}"),
-                    covered.end,
-                    covered.digest,
-                    data::STREAM_FORMAT,
-                    true,
-                ))
+                    // An earlier attempt at this prepare already started the frame. The
+                    // stream stays suspended behind it, so no harness cover can run; the
+                    // frame itself is resumed or confirmed from the journal.
+                    let started = journal
+                        .prefix(cut, &reference.r#ref)
+                        .map_err(cuts::store_error)?
+                        .is_some();
+                    let base = if started {
+                        None
+                    } else {
+                        let version = self.file_move_version(&head).await?;
+                        Some(
+                            cover
+                                .session_at_version(head, version)
+                                .await
+                                .map_err(|error| cover_refusal(reference, error))?,
+                        )
+                    };
+                    let sealed = self.write_move_state(cut, reference, base).await?;
+                    Ok::<_, ErrorBody>(PreparedItem::new(
+                        &reference.ref_kind,
+                        &reference.r#ref,
+                        &reference.r#ref,
+                        format!("reserved:{MODULE_ID}"),
+                        sealed.end,
+                        sealed.digest,
+                        data::STREAM_FORMAT,
+                        true,
+                    ))
+                }
             },
         ))
         .await?;
@@ -764,6 +794,27 @@ fn snapshot_for_export(
             )
         })
         .map_err(cuts::store_error)?
+}
+
+/// A stream that is not ready or whose source file is missing is a passing state, so
+/// prepare answers busy and Entorhinal retries; anything else is unavailable.
+fn cover_refusal(reference: &Ref, error: agent_streams::door::DoorError) -> ErrorBody {
+    if matches!(
+        error.code.as_str(),
+        producer::STREAM_NOT_READY | producer::STREAM_SOURCE_MISSING
+    ) {
+        ErrorBody::with_typed_detail(
+            Detail::Busy(BusyDetail::new(vec![BusyRef::new(
+                &reference.ref_kind,
+                &reference.r#ref,
+                &error.message,
+            )
+            .with_reason_code(error.code)])),
+            error.message,
+        )
+    } else {
+        data::unavailable(format!("{}: {}", error.code, error.message))
+    }
 }
 
 fn not_frozen(reference: &Ref) -> ErrorBody {

@@ -1,6 +1,10 @@
-//! A move's unfinished stream writes live alongside its completed replies. The freeze
-//! lets a restarted producer reconstruct the frame without storing its payload twice.
+//! A move's runner-state frame is journaled alongside the cut's completed replies.
+//! Prepare writes the frame; the freeze keeps the runner rows unchanged, so a
+//! restarted producer can rebuild the same frame without storing its payload twice.
+//! Once the frame is covered, the journal also keeps the stream end and digest that
+//! prepare returned, so export can confirm them without asking Engram again.
 
+use crate::agent_streams::door::Digest;
 use cortexkit_store::SqliteStore;
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
@@ -43,6 +47,29 @@ impl Journal {
         Ok(json.as_deref().map(serde_json::from_str).transpose()?)
     }
 
+    /// The frame's journal entry and, once Engram covered it, the stream end and
+    /// digest that include it. A row whose frame is still being written has no digest.
+    pub(crate) fn written(
+        &self,
+        cut: &str,
+        session: &str,
+    ) -> Result<Option<(Prefix, Option<Digest>)>, crate::Error> {
+        let row: Option<(String, String)> = self.0.with_read(|conn| {
+            conn.query_row(
+                "SELECT request, reply FROM runner_move_reply WHERE cut_id=?1 AND op=?2",
+                params![cut, format!("{PREFIX}{session}")],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+        })?;
+        let Some((prefix, reply)) = row else {
+            return Ok(None);
+        };
+        // Only the digest form is written now; anything else means unfinished.
+        let digest = serde_json::from_str::<Digest>(&reply).ok();
+        Ok(Some((serde_json::from_str(&prefix)?, digest)))
+    }
+
     pub(crate) fn suspended(&self) -> Result<BTreeSet<String>, crate::Error> {
         Ok(self.0.with_read(|conn| {
             conn.prepare(
@@ -64,20 +91,28 @@ impl Journal {
         let json = serde_json::to_string(prefix)?;
         Ok(self.0.with_conn_fenced(|tx| {
             tx.execute(
+                // Only prepare writes the frame, and prepare's cut row stays at 'none'
+                // until its reply is recorded.
                 "INSERT INTO runner_move_reply SELECT ?1,?2,?3,'null' WHERE EXISTS(
                  SELECT 1 FROM runner_move_cut c JOIN runner_move_freeze f ON f.cut_id=c.cut_id
-                 WHERE c.cut_id=?1 AND c.step='prepared' AND f.session_ref=?4)",
+                 WHERE c.cut_id=?1 AND c.step='none' AND f.session_ref=?4)",
                 params![cut, format!("{PREFIX}{session}"), json, session],
             )
             .map(|rows| rows == 1)
         })?)
     }
 
-    pub(crate) fn covered(&self, cut: &str, session: &str) -> Result<(), crate::Error> {
+    pub(crate) fn covered(
+        &self,
+        cut: &str,
+        session: &str,
+        digest: &Digest,
+    ) -> Result<(), crate::Error> {
+        let digest = serde_json::to_string(digest)?;
         self.0.with_conn_fenced(|tx| {
             tx.execute(
-                "UPDATE runner_move_reply SET reply='true' WHERE cut_id=?1 AND op=?2",
-                params![cut, format!("{PREFIX}{session}")],
+                "UPDATE runner_move_reply SET reply=?3 WHERE cut_id=?1 AND op=?2",
+                params![cut, format!("{PREFIX}{session}"), digest],
             )?;
             Ok(())
         })?;

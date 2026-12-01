@@ -182,6 +182,7 @@ impl Cover {
     /// Catch up the frozen head's stream, then wait for Engram to confirm it holds the
     /// admitted bytes durably at the returned end offset.
     /// The move request supplies the deadline for the whole cut, not one per head.
+    #[cfg(test)]
     pub(crate) async fn session(&self, head: Head) -> Result<Digest, DoorError> {
         self.session_at_version(head, None).await
     }
@@ -194,8 +195,9 @@ impl Cover {
         self.request(head, None, version).await
     }
 
-    /// Append and cover one frozen runner snapshot. A retry uses the journaled stream
-    /// prefix instead of asking the harness producer to derive another frame there.
+    /// Append and cover one frozen runner snapshot during prepare. A retry uses the
+    /// journaled stream prefix and the cursor to resume or confirm the same frame
+    /// instead of asking the harness producer to derive another one.
     pub(crate) async fn runner_state(
         &self,
         head: Head,
@@ -281,9 +283,10 @@ async fn append_runner_state(
         Some(prefix) => prefix,
         None => {
             let Some(base) = export.base else {
+                // Only prepare starts a frame, and it always passes the end it covered.
                 return Err(DoorError::new(
                     "unavailable",
-                    "there is no covered stream prefix for this export",
+                    "prepare did not write this cut's runner state; abort the cut and prepare again",
                 ));
             };
             if cursor.end != base.end
@@ -293,7 +296,7 @@ async fn append_runner_state(
             {
                 return Err(DoorError::new(
                     "unavailable",
-                    "the stream changed after catch-up; retry the export",
+                    "the stream changed after catch-up; retry the prepare",
                 ));
             }
             let prefix = frame.journal_entry(cursor);
@@ -303,7 +306,7 @@ async fn append_runner_state(
             {
                 return Err(DoorError::new(
                     "runner_state_not_frozen",
-                    "the session is no longer frozen by this prepared cut",
+                    "the session is no longer frozen by this cut's prepare",
                 ));
             }
             prefix
@@ -313,7 +316,7 @@ async fn append_runner_state(
         .write_runner_state(cursor, &frame, &prefix, cover_window)
         .await?;
     journal
-        .covered(&export.cut, &session)
+        .covered(&export.cut, &session, &digest)
         .map_err(store_error)?;
     Ok(digest)
 }

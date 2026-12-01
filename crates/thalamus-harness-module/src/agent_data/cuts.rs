@@ -341,20 +341,29 @@ impl Cuts {
                 }
             }
             Ok(outcome)
-        })
+        })?
+        .require_finished()
     }
 
+    /// Undo a refused prepare. A runner-state frame that prepare started but did not
+    /// finish keeps the freeze: harness bytes must never follow a partial frame, so a
+    /// retry of the same prepare or an abort finishes the frame first. A finished frame
+    /// may stay in the stream, because a later prepare appends a newer one.
     pub(crate) fn cancel_prepare(&self, id: &str, refs: &Refs) -> Result<(), ErrorBody> {
         self.finish_thaw(id, refs, |tx| {
             if cut(tx, id)?.0 != Step::None {
                 return Err(rusqlite::Error::InvalidQuery);
+            }
+            if !super::export::clear(tx, id)? {
+                return Ok(Finish::StateWriting);
             }
             tx.execute(
                 "DELETE FROM runner_move_cut WHERE cut_id=?1 AND step='none'",
                 [id],
             )?;
             Ok(Finish::Done)
-        })
+        })?;
+        Ok(())
     }
 
     fn finish_thaw(
@@ -362,8 +371,9 @@ impl Cuts {
         id: &str,
         refs: &Refs,
         finish: impl FnOnce(&Connection) -> rusqlite::Result<Finish>,
-    ) -> Result<(), ErrorBody> {
-        self.db
+    ) -> Result<Finish, ErrorBody> {
+        let outcome = self
+            .db
             .with_conn_fenced(|tx| {
                 let outcome = finish(tx)?;
                 if matches!(outcome, Finish::Done) {
@@ -372,8 +382,10 @@ impl Cuts {
                 }
                 Ok(outcome)
             })
-            .map_err(store_error)?
-            .require_finished()?;
+            .map_err(store_error)?;
+        if !matches!(outcome, Finish::Done) {
+            return Ok(outcome);
+        }
         // Keep admission closed through commit: opening before it would let external
         // work start even if SQLite rolled back the thaw. A racing writer can be refused
         // once more, but cannot slip through a freeze that is still durable.
@@ -383,7 +395,7 @@ impl Cuts {
                 .iter()
                 .map(|reference| reference.r#ref.as_str()),
         );
-        Ok(())
+        Ok(outcome)
     }
 }
 
@@ -409,15 +421,15 @@ pub(crate) fn retiring_closed(
 
 enum Finish {
     Done,
-    ExportWriting,
+    StateWriting,
 }
 
 impl Finish {
     fn require_finished(self) -> Result<(), ErrorBody> {
         match self {
             Self::Done => Ok(()),
-            Self::ExportWriting => Err(unavailable(
-                "an export for this cut is still being written; retry the request",
+            Self::StateWriting => Err(unavailable(
+                "this cut's runner-state frame is still being written; retry the request",
             )),
         }
     }
@@ -431,7 +443,7 @@ fn finish_after_export(
 ) -> rusqlite::Result<Finish> {
     let id = request.cut_id().expect("cut operation").as_str();
     if !super::export::clear(conn, id)? {
-        return Ok(Finish::ExportWriting);
+        return Ok(Finish::StateWriting);
     }
     finish(conn, request, step, reply)?;
     Ok(Finish::Done)

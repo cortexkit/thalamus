@@ -1,4 +1,4 @@
-//! Agent Runner's internal move participant.
+//! Thalamus's internal move participant.
 
 use crate::agent_streams::ContainerNaming;
 use cortexkit_role_agent_data::{
@@ -36,6 +36,10 @@ pub(crate) const REF_KINDS: [(&str, &str); 3] = [
 ];
 pub(crate) const STREAM_FORMAT: &str = "thalamus-agent-stream/v1";
 
+/// What Entorhinal may ask of this participant. `external` is false because a Claude
+/// Code conversation travels inside the Engram stream like every other harness; no host
+/// program ships any part of it separately. `archive` is true because `release` also
+/// accepts an archive target and enforces it like a hand-off to another holder.
 pub(crate) fn describe() -> DescribeReply {
     DescribeReply::new(
         REF_KINDS.iter().map(|(_, kind)| (*kind).into()).collect(),
@@ -50,8 +54,9 @@ pub(crate) fn describe() -> DescribeReply {
         .into_iter()
         .map(|(name, class)| Store::new(name, class))
         .collect(),
-        true,
+        false,
     )
+    .with_archive(true)
 }
 
 pub(crate) fn admit(principal: Option<&Principal>) -> Result<(), ErrorBody> {

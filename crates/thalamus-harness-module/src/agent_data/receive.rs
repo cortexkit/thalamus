@@ -42,6 +42,21 @@ pub(crate) use host::Host;
 pub(crate) use journal::FileHost;
 pub(crate) use journal::{CLAUDE_MOVE_VERSION, PI_MOVE_VERSION};
 
+/// Download a sealed cut and replay it exactly as `import` stages it, returning the
+/// runner state that activation would install.
+#[cfg(test)]
+pub(crate) async fn sealed_runner_state(
+    door: Arc<dyn Transport>,
+    cut: &str,
+    reference: &str,
+    folder: &Path,
+    kind: Kind,
+) -> Result<Vec<u8>, ErrorBody> {
+    let path = folder.join(format!("{cut}-{reference}"));
+    let digest = stage::download(&Door::new(door), cut, reference, &path).await?;
+    Ok(stage::replay(&path, &digest, kind)?.state)
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum Kind {

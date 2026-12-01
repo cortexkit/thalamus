@@ -39,6 +39,16 @@ impl RunnerFrame {
         HEADER_LEN as u64 + self.payload.len() as u64
     }
 
+    fn check(&self, prefix: &Prefix) -> Result<(), DoorError> {
+        if self.len() != prefix.len || self.digest != prefix.frame_digest {
+            return Err(DoorError::new(
+                "runner_state_changed",
+                "the frozen runner snapshot no longer matches the export journal",
+            ));
+        }
+        Ok(())
+    }
+
     fn hash_prefix(&self, state: &mut hash::State, len: u64) {
         let len = len as usize;
         state.update(&self.header[..len.min(HEADER_LEN)]);
@@ -68,6 +78,12 @@ impl RunnerFrame {
     }
 }
 
+/// Check locally that a runner snapshot still frames to the bytes prepare journaled.
+/// Export uses this instead of writing: prepare already put that frame in the stream.
+pub(crate) fn check_journaled(snapshot: Vec<u8>, prefix: &Prefix) -> Result<(), DoorError> {
+    RunnerFrame::new(snapshot)?.check(prefix)
+}
+
 impl<T: Transport + ?Sized> Writer<T> {
     pub(super) async fn write_runner_state(
         &self,
@@ -76,12 +92,7 @@ impl<T: Transport + ?Sized> Writer<T> {
         prefix: &Prefix,
         cover_window: u64,
     ) -> Result<Digest, DoorError> {
-        if frame.len() != prefix.len || frame.digest != prefix.frame_digest {
-            return Err(DoorError::new(
-                "runner_state_changed",
-                "the frozen runner snapshot no longer matches the export journal",
-            ));
-        }
+        frame.check(prefix)?;
         self.reconcile_runner_state(cursor, frame, prefix).await?;
         let end = prefix.start + prefix.len;
         let partial = Partial {

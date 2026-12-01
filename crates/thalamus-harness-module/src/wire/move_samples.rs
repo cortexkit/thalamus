@@ -123,22 +123,22 @@ impl Samples {
         }
     }
 
-    /// Decode the actual appended frame. Keep the header and a short view of the payload;
-    /// never write opaque row strings or blobs (they can hold conversation or credentials).
-    pub(crate) fn runner_state(&self, cut: &(u64, Vec<u8>), start: u64, end: u64) {
+    /// Decode the runner-state frame that ends the sealed cut. Keep the header and a
+    /// short view of the payload; never write opaque row strings or blobs (they can hold
+    /// conversation or credentials).
+    pub(crate) fn runner_state(&self, cut: &(u64, Vec<u8>), end: u64) {
         if self.0.is_none() {
             return;
         }
-        let index = usize::try_from(start - cut.0).unwrap();
-        let bytes = &cut.1[index..];
-        let mut decoder = frame::Decoder::new(start);
-        let frames = decoder.feed(bytes).unwrap();
+        // A cut's floor is always a frame boundary, so decoding starts there.
+        let mut decoder = frame::Decoder::new(cut.0);
+        let frames = decoder.feed(&cut.1).unwrap();
         decoder.finish().unwrap();
-        let [state] = frames.as_slice() else {
-            panic!("export did not append one frame")
-        };
+        let state = frames.last().expect("the cut holds frames");
         assert_eq!(state.kind, frame::Kind::RunnerState);
         assert_eq!(state.end(), end);
+        let index = usize::try_from(state.start - cut.0).unwrap();
+        let bytes = &cut.1[index..];
         let payload: Value = serde_json::from_slice(&state.payload).unwrap();
         let session = [
             "harness",
