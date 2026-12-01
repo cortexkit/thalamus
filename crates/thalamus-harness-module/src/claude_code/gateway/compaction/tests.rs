@@ -151,6 +151,7 @@ fn hosted() -> HostedSession {
         launch_secret: LaunchSecret::generate(),
         image_notes: None,
         continuations_out: false,
+        resume_continuations_out: false,
     }
 }
 

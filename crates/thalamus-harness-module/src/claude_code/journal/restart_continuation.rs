@@ -1,12 +1,49 @@
-//! Claude Code writes an interrupted turn's resume prompt as a distinct meta row,
-//! but merges it with the original user message in the request journal. Keep the
-//! original transcript identity when reconciling that journal with the runner.
+//! Claude Code 2.1.332 resumes a turn a restart cut (the module starts it with
+//! `--resume` and `CLAUDE_CODE_RESUME_INTERRUPTED_TURN=1`) by writing a user row of its
+//! own, `isMeta: true`, holding [`CONTINUE`]. From that request on it merges the row into
+//! the user message before it: the earlier text block gains a line feed, and [`CONTINUE`]
+//! follows as a text block of its own, carrying the message's cache marker when it is the
+//! request's last block. The model would read an instruction the person never gave, and
+//! the resumed request would no longer be the request the restart cut.
+//!
+//! Two rules here undo it. The session-file reader keeps the original transcript
+//! identity: the merged message is aliased back to the original message's hash, and the
+//! resume row is recorded so readers leave it out ([`Aliases`]). The gateway takes the
+//! merged block out of every model request it forwards for a session Claude Code resumed
+//! ([`plan`], used by `gateway::request::strip_resume_continuations`), so the resumed
+//! request is byte for byte the request the restart cut, and every later request sends
+//! the same bytes for that message.
 
+use super::image_note::{Block, Change};
 use super::{message_hash, unhex, Hash, Journal};
 use serde_json::Value;
 use std::collections::{BTreeSet, HashMap};
 
-const CONTINUE: &str = "Continue from where you left off.";
+/// The text Claude Code 2.1.332 writes in its resume row and merges into the user message
+/// before it when it resumes an interrupted turn, read from the real binary's requests and
+/// session file.
+pub const CONTINUE: &str = "Continue from where you left off.";
+
+/// The changes that take Claude Code's resume continuations out of `blocks`, a user
+/// message's blocks in order: each whole text block holding exactly [`CONTINUE`] merged
+/// after another block goes, and a whole text block right before it loses the one line
+/// feed the merge added. A continuation alone in its message is the resume row itself,
+/// which readers leave out by its row, so it is not touched here.
+pub fn plan(blocks: &[Block<'_>]) -> Vec<(usize, Change)> {
+    let mut changes = Vec::new();
+    for (at, block) in blocks.iter().enumerate().skip(1) {
+        if *block != Block::Text(CONTINUE) {
+            continue;
+        }
+        if let Block::Text(before) = blocks[at - 1] {
+            if let Some(merged) = before.strip_suffix('\n') {
+                changes.push((at - 1, Change::Text(merged.to_owned())));
+            }
+        }
+        changes.push((at, Change::Remove));
+    }
+    changes
+}
 
 #[derive(Default)]
 pub(super) struct Aliases {
@@ -111,6 +148,31 @@ impl Journal {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn a_merged_continuation_goes_with_the_line_feed_its_merge_added() {
+        let blocks = [Block::Text("resume this step\n"), Block::Text(CONTINUE)];
+        assert_eq!(
+            plan(&blocks),
+            vec![
+                (0, Change::Text("resume this step".into())),
+                (1, Change::Remove)
+            ]
+        );
+        // After tool results there is no text to take a line feed from.
+        assert_eq!(
+            plan(&[Block::Other, Block::Text(CONTINUE)]),
+            vec![(1, Change::Remove)]
+        );
+        // Alone, it is the resume row; other words, or another block, are untouched.
+        assert!(plan(&[Block::Text(CONTINUE)]).is_empty());
+        assert!(plan(&[
+            Block::Text("a\n"),
+            Block::Text("Continue from where you left off")
+        ])
+        .is_empty());
+        assert!(plan(&[Block::Text("a\n"), Block::Other]).is_empty());
+    }
 
     #[test]
     fn claude_restart_meta_rows_keep_the_original_user_id_and_text() {

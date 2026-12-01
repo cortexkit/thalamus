@@ -694,6 +694,7 @@ impl Measured {
             launch_secret: LaunchSecret::generate(),
             image_notes: None,
             continuations_out: false,
+            resume_continuations_out: false,
         };
         Self {
             size,

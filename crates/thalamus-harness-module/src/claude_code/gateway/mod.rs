@@ -205,6 +205,11 @@ pub struct HostedSession {
     /// of its history by the same rule
     /// ([`crate::claude_code::journal::held_continuation`]).
     pub continuations_out: bool,
+    /// Whether Claude Code has resumed a turn of this session that a restart cut, so its
+    /// history holds a resume row: each request the session sends then has the
+    /// continuation Claude Code merges for it taken out, as the session-file reader takes
+    /// it out of its history ([`crate::claude_code::journal::restart_continuation`]).
+    pub resume_continuations_out: bool,
 }
 
 /// A main-thread request as the model will see it, for the session's render plan.
@@ -1088,6 +1093,11 @@ async fn serve(
     // had them taken out before its view was applied.
     let sent = if hosted.continuations_out && !notes_out {
         request::strip_held_continuations(&sent).map_err(|error| Refusal::invalid(&error))?
+    } else {
+        sent
+    };
+    let sent = if hosted.resume_continuations_out && !notes_out {
+        request::strip_resume_continuations(&sent).map_err(|error| Refusal::invalid(&error))?
     } else {
         sent
     };

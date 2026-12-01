@@ -3096,6 +3096,7 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
             launch_secret: secret,
             image_notes: session.image_notes.clone(),
             continuations_out: session.continuations_out,
+            resume_continuations_out: false,
         })
     }
 

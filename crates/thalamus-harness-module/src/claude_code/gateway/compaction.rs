@@ -408,11 +408,15 @@ async fn restored(
     spent.asks = known.asks;
     // The tools and messages as the model sees them, and on a session whose host-text
     // rules say so, without the continuations a run's output cap held and Claude Code's
-    // image notes, as the history reads the messages.
+    // image notes, as the history reads the messages; on a session Claude Code resumed
+    // after a restart cut its turn, without the continuation it merged for that.
     let body = spliced(body, &span, &sent)?;
     let mut body = request::to_model_names(&body)?.body;
     if hosted.continuations_out {
         body = request::strip_held_continuations(&body)?;
+    }
+    if hosted.resume_continuations_out {
+        body = request::strip_resume_continuations(&body)?;
     }
     if let Some(notes) = &hosted.image_notes {
         body = request::strip_image_notes(&body, notes)?;

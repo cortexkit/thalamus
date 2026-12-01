@@ -26,6 +26,7 @@ async fn pass_rig() -> Rig {
             launch_secret: secret.clone(),
             image_notes: None,
             continuations_out: false,
+            resume_continuations_out: false,
         },
     );
     let gateway = Gateway::start_pass_through(

@@ -35,7 +35,7 @@ pub mod held_continuation;
 pub mod host_parts;
 pub mod image_note;
 pub mod marker;
-mod restart_continuation;
+pub mod restart_continuation;
 
 use crate::runner::DispatchMark;
 use serde_json::{json, Value};

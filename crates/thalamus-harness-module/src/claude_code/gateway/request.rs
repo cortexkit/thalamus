@@ -16,11 +16,15 @@
 //! image is taken out of the request as sent ([`strip_image_notes`]), and so are Claude
 //! Code's continuation of an answer a run's output cap cut and the interrupt marker its
 //! held request left, merged in front of the next prompt ([`strip_held_continuations`]).
+//! On a session Claude Code resumed after a restart cut its turn, the continuation it
+//! merges into the message before its resume row is taken out too
+//! ([`strip_resume_continuations`]).
 //! Every other byte goes on as Claude Code wrote it.
 
 use super::scan::{self, Edits, Malformed, Span};
 use crate::claude_code::journal::held_continuation;
 use crate::claude_code::journal::image_note::{self, Block, Change, Notes};
+use crate::claude_code::journal::restart_continuation;
 use crate::claude_code::stream::prompt_text;
 use crate::claude_code::tool_names;
 use hyper::{http::request::Parts, HeaderMap, Method};
@@ -236,6 +240,15 @@ pub(super) fn strip_held_continuations(body: &[u8]) -> Result<Vec<u8>, String> {
             .map(|at| (at, Change::Remove))
             .collect()
     })
+}
+
+/// Take out of `body`, a request about to be sent, the continuation Claude Code merges
+/// into a user message when it resumes a turn a restart cut, by the rule the session-file
+/// reader uses ([`restart_continuation::plan`]): the block goes with its separator, the
+/// line feed its merge added to the text before it goes, and its cache marker moves to
+/// that block. So the resumed request is the request the restart cut, byte for byte.
+pub(super) fn strip_resume_continuations(body: &[u8]) -> Result<Vec<u8>, String> {
+    strip_blocks(body, false, restart_continuation::plan)
 }
 
 /// An interrupt marker immediately after a group of tool results in one user message.
@@ -914,5 +927,36 @@ mod tests {
             strip_signed(body.as_bytes(), &other).unwrap(),
             body.as_bytes()
         );
+    }
+
+    // The request Claude Code 2.1.332 sent after a restart cut its turn and it resumed with
+    // `CLAUDE_CODE_RESUME_INTERRUPTED_TURN=1`, and the request the restart cut, as the real
+    // binary sent them (`real_claude_code_resumes_a_cut_turn`).
+    #[test]
+    fn a_resumed_request_is_the_request_the_restart_cut() {
+        use super::strip_resume_continuations;
+        let head = r#"{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"go"}]},{"role":"assistant","content":[{"type":"text","text":"ok"}]},"#;
+        let cut = format!(
+            r#"{head}{{"role":"user","content":[{{"type":"text","text":"resume this Claude step","cache_control":{{"type":"ephemeral"}}}}]}}]}}"#
+        );
+        let resumed = format!(
+            r#"{head}{{"role":"user","content":[{{"type":"text","text":"resume this Claude step\n"}},{{"type":"text","text":"Continue from where you left off.","cache_control":{{"type":"ephemeral"}}}}]}}]}}"#
+        );
+        let out = strip_resume_continuations(resumed.as_bytes()).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), cut);
+        // A request without the merge is sent as written.
+        assert_eq!(
+            strip_resume_continuations(cut.as_bytes()).unwrap(),
+            cut.as_bytes()
+        );
+        // After tool results only the block goes, and its marker moves to the last result.
+        let results = format!(
+            r#"{head}{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t","content":"r"}},{{"type":"text","text":"Continue from where you left off.","cache_control":{{"type":"ephemeral"}}}}]}}]}}"#
+        );
+        let expected = format!(
+            r#"{head}{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t","content":"r","cache_control":{{"type":"ephemeral"}}}}]}}]}}"#
+        );
+        let out = strip_resume_continuations(results.as_bytes()).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), expected);
     }
 }

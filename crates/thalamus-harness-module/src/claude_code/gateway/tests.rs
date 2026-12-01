@@ -750,6 +750,7 @@ async fn rig_with_source(
             launch_secret: secret.clone(),
             image_notes: None,
             continuations_out: false,
+            resume_continuations_out: false,
         },
     );
     sessions.answer([chosen("acct-1", ONE)]);
@@ -1136,6 +1137,7 @@ async fn a_request_without_its_sessions_launch_secret_is_refused() {
             launch_secret: other.clone(),
             image_notes: None,
             continuations_out: false,
+            resume_continuations_out: false,
         },
     );
     let main = &main_requests()[0];
@@ -1413,6 +1415,7 @@ async fn a_routing_refusal_spends_no_account() {
                 launch_secret: secret.clone(),
                 image_notes: None,
                 continuations_out: false,
+                resume_continuations_out: false,
             },
             relay: crate::routing::Relay::new(router.clone()),
         }),
