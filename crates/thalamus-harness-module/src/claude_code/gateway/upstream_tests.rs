@@ -268,12 +268,11 @@ mod gateways {
                 );
             } else if status == 429 {
                 let reports = rig.sessions.routing_reports();
-                assert_eq!(reports.len(), 1);
-                let report = &reports[0]["report"];
-                assert_eq!(report["kind"], "transient_backoff");
-                assert_eq!(report["credential_id"], ONE);
+                assert!(reports.is_empty(), "{reports:?}");
                 assert!(rig.sessions.limits.lock().unwrap().is_empty());
-                let at = report["retry_at_ms"].as_u64().unwrap();
+                let retry_times = rig.sessions.retry_at_ms.lock().unwrap();
+                assert_eq!(retry_times.len(), 1);
+                let at = retry_times[0];
                 assert!(
                     (before + 1234..=after + 1234).contains(&at),
                     "{at}: {before}..{after}"

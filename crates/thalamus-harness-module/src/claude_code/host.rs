@@ -3247,20 +3247,19 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         }
     }
 
-    async fn rate_backoff(
-        &self,
-        session_ref: &str,
-        sequence: u64,
-        account: &crate::routing::Choice,
-        retry_at_ms: u64,
-    ) {
-        if let Some(runner) = self.runner() {
-            runner.gateway_rate_backoff(session_ref, sequence, account, retry_at_ms);
-        }
-    }
-
     fn provider_request_started(&self, session_ref: &str) {
+        if let Some(session) = self.by_reference(session_ref) {
+            session
+                .state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .refusal = None;
+        }
         if let Some(runner) = self.runner() {
+            runner.note_gateway_attempt(
+                session_ref,
+                crate::routing::GatewayAttempt::AwaitingResponse,
+            );
             runner.host_retry_cleared(session_ref, None);
         }
     }
@@ -3596,11 +3595,24 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         }
     }
 
-    fn provider_answered(&self, session_ref: &str, status: u16, retry_after_secs: Option<f64>) {
+    fn provider_answered(
+        &self,
+        session_ref: &str,
+        status: u16,
+        retry_after_secs: Option<f64>,
+        retry_at_ms: Option<u64>,
+    ) {
         if let Some(session) = self.by_reference(session_ref) {
             let mut state = session.state.lock().unwrap_or_else(|p| p.into_inner());
             state.refusal = (!(200..300).contains(&status)).then_some((status, retry_after_secs));
             state.upstream_unreachable = false;
+        }
+        if let Some(runner) = self.runner() {
+            use crate::routing::GatewayAttempt;
+            let attempt = retry_at_ms.map_or(GatewayAttempt::Answered, |retry_at_ms| {
+                GatewayAttempt::RateLimited { retry_at_ms }
+            });
+            runner.note_gateway_attempt(session_ref, attempt);
         }
     }
 

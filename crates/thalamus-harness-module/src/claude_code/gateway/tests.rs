@@ -126,6 +126,8 @@ struct Sessions {
     limits: Mutex<Vec<(String, u64, RateLimited)>>,
     /// Every provider answer the gateway passed on: session, status and wait.
     answered: Mutex<Vec<(String, u16, Option<f64>)>>,
+    /// Retry times derived from 429 receipts, not sent to routing by the gateway.
+    retry_at_ms: Mutex<Vec<u64>>,
     /// Every length refusal the gateway read: session and the provider's message.
     too_long: Mutex<Vec<(String, String)>>,
     /// Whether the session's process was started offering the model no tool.
@@ -261,26 +263,20 @@ impl GatewaySessions for Sessions {
             .push((session_ref.to_owned(), sequence, limit));
     }
 
-    async fn rate_backoff(
+    fn provider_answered(
         &self,
         session_ref: &str,
-        sequence: u64,
-        account: &crate::routing::Choice,
-        retry_at_ms: u64,
+        status: u16,
+        retry_after_secs: Option<f64>,
+        retry_at_ms: Option<u64>,
     ) {
-        self.calls.lock().unwrap().push((
-            session_ref.into(),
-            json!({"op":"report", "sequence":sequence,
-            "report":{"kind":"transient_backoff", "account_id":account.account_id,
-                "credential_id":account.credential_id, "retry_at_ms":retry_at_ms}}),
-        ));
-    }
-
-    fn provider_answered(&self, session_ref: &str, status: u16, retry_after_secs: Option<f64>) {
         self.answered
             .lock()
             .unwrap()
             .push((session_ref.to_owned(), status, retry_after_secs));
+        if let Some(at) = retry_at_ms {
+            self.retry_at_ms.lock().unwrap().push(at);
+        }
     }
 
     fn provider_refused_as_too_long(&self, session_ref: &str, message: &str) {
@@ -1536,10 +1532,10 @@ async fn a_spent_subscription_window_is_reported_to_routing() {
     );
 }
 
-/// A plain rate limit reports a timed backoff, not account exhaustion. The host still
-/// hears any retry time the provider supplied.
+/// A plain 429 can still be retried by Claude Code. The gateway passes it through
+/// without making a routing observation about the run's outcome.
 #[tokio::test]
-async fn a_plain_rate_limit_backs_off_without_reporting_account_exhaustion() {
+async fn a_plain_rate_limit_is_not_reported_by_the_gateway() {
     for (header, expected_wait, offset) in [(Some("30"), Some(30.0), 30_000), (None, None, 5_000)] {
         let rig = rig().await;
         let mut headers = vec![
@@ -1559,18 +1555,14 @@ async fn a_plain_rate_limit_backs_off_without_reporting_account_exhaustion() {
         let after = millis(std::time::SystemTime::now());
         assert_eq!(answer.status, StatusCode::TOO_MANY_REQUESTS);
         let reports = rig.sessions.routing_reports();
-        assert_eq!(
-            reports.len(),
-            1,
-            "expected one transient backoff: {reports:?}"
+        assert!(
+            reports.is_empty(),
+            "the gateway reported a plain 429: {reports:?}"
         );
-        let report = &reports[0]["report"];
-        assert_eq!(report["kind"], "transient_backoff");
-        assert_eq!(report["account_id"], "acct-1");
-        assert_eq!(report["credential_id"], ONE);
-        let at = report["retry_at_ms"].as_u64().unwrap();
-        assert!((before + offset..=after + offset).contains(&at));
         assert!(rig.sessions.limits.lock().unwrap().is_empty());
+        let retry_times = rig.sessions.retry_at_ms.lock().unwrap();
+        assert_eq!(retry_times.len(), 1);
+        assert!((before + offset..=after + offset).contains(&retry_times[0]));
         assert_eq!(
             *rig.sessions.answered.lock().unwrap(),
             [(SESSION_REF.to_owned(), 429, expected_wait)]

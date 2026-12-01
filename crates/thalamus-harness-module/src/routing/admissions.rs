@@ -50,7 +50,7 @@ impl OpenAdmissions {
                 let session: String = row.get(0)?;
                 let account: String = row.get(6)?;
                 let admitted = Admitted {
-                    gateway_backoff_reported: false,
+                    gateway_attempt: None,
                     run: row.get(1)?,
                     id: row.get(2)?,
                     module: row.get(3)?,

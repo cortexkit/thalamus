@@ -352,17 +352,12 @@ impl RunEnd {
     /// Until when routing should keep the run's account off new admissions, when the run
     /// ended on a transient provider failure; `None` for a failure known to have no HTTP
     /// answer, or for any other ending. Only structured error fields are read, never the
-    /// message, which can quote anything. The failure's time is the run's `ended_at`: the
-    /// hosts keep no receipt time for the final attempt, and the runner records the end on its own
-    /// clock right after that attempt came back, which is close enough for a wait
-    /// measured in seconds.
+    /// message, which can quote anything. For other transient provider failures the run's
+    /// `ended_at` supplies the clock time.
     fn backoff_until(&self) -> Option<u64> {
         let error = self.transient()?;
-        // A rate limit is routing's `account_limit_exhausted`, which the gateway sends for
-        // every 429 and the auth plugins send as their `exhausted` reports. Reporting the
-        // same refusal again as a backoff would tell routing of one event twice. One no
-        // limit report covered is backed off at the release instead
-        // ([`Self::rate_limit_until`]).
+        // When the run ends, report a final 429 only if routing has not already heard
+        // of a proved usage limit for that admission.
         if rate_limited(&error) || unanswered(&error) {
             return None;
         }
@@ -376,12 +371,18 @@ impl RunEnd {
     /// window routing knows, so a plain rate limit, such as an API key's per-minute one,
     /// would otherwise end the run telling routing nothing. Read from the same structured
     /// members as any transient failure, never the message.
-    fn rate_limit_until(&self) -> Option<u64> {
+    fn rate_limit_until(&self, gateway_attempt: Option<GatewayAttempt>) -> Option<u64> {
         let error = self.transient()?;
         if !rate_limited(&error) {
             return None;
         }
-        self.wait_over(&error)
+        match gateway_attempt {
+            Some(GatewayAttempt::RateLimited { retry_at_ms }) => Some(retry_at_ms),
+            Some(GatewayAttempt::AwaitingResponse | GatewayAttempt::Answered) => None,
+            // After a module restart Claude's receipt and retry hint are gone; use the
+            // run's end time plus the five-second default. Other hosts may supply a hint.
+            None => self.wait_over(&error),
+        }
     }
 
     /// The run's error, when the run ended on a transient provider failure. An error that
@@ -443,7 +444,8 @@ fn rate_limited(error: &cortexkit_role_llm_runner::run::RunError) -> bool {
 
 fn unanswered(error: &cortexkit_role_llm_runner::run::RunError) -> bool {
     // OpenCode 2 retains the HTTP status when a transport failure follows a response.
-    error.provider_code == "provider.transport" && error.status.is_none()
+    // Claude Code distinguishes an absent response from an idle response stream.
+    error.status.is_none() && matches!(error.provider_code.as_str(), "provider.transport" | "connection_failed" | "no_response")
         // Claude Code sees a 502 from our gateway even when no upstream answered.
         || (error.status == Some(502)
             && error.provider_code == cortexkit_role_llm_runner::errors::provider_codes::PROVIDER_ERROR
@@ -451,12 +453,19 @@ fn unanswered(error: &cortexkit_role_llm_runner::run::RunError) -> bool {
                 == Some(crate::claude_code::gateway::UPSTREAM_UNREACHABLE))
 }
 
+/// Local evidence about the last attempt the Claude gateway sent on an admission.
+#[derive(Clone, Copy)]
+pub(crate) enum GatewayAttempt {
+    AwaitingResponse,
+    Answered,
+    RateLimited { retry_at_ms: u64 },
+}
+
 #[derive(Clone)]
 struct Admitted {
     id: String,
     used: bool,
-    /// A backoff was queued for the last gateway 429 on this admission.
-    gateway_backoff_reported: bool,
+    gateway_attempt: Option<GatewayAttempt>,
     /// Whether the admitted request was marked as the head's own turn.
     head_turn: bool,
     account: Choice,
@@ -1106,6 +1115,8 @@ impl Relay {
         };
         tokio::pin!(abort, stopped);
         let mut paused = false;
+        let mut stale_reset = None;
+        let mut stale_delay_ms = 1_000u64;
         let ended = |paused: bool| {
             Selection::of(if paused {
                 Admission::Unavailable(CAPACITY_WAIT_ENDED)
@@ -1128,10 +1139,23 @@ impl Relay {
             };
             paused = true;
             self.note_selection(session, run, &selection, true, true);
-            // Routing can keep returning the same stale reset. Use the same polling
-            // floor as the gateway's account-hold loop to avoid a tight recheck loop.
-            const MIN_RECHECK_MS: u64 = 100;
-            let delay = pause.resets_at_ms.saturating_sub(now()).max(MIN_RECHECK_MS);
+            let delay = match pause.resets_at_ms.saturating_sub(now()) {
+                0 => {
+                    // A stale reset is not a schedule. Back off while routing keeps
+                    // returning it, and start over when routing gives a different reset.
+                    if stale_reset != Some(pause.resets_at_ms) {
+                        stale_reset = Some(pause.resets_at_ms);
+                        stale_delay_ms = 1_000;
+                    }
+                    let delay = stale_delay_ms;
+                    stale_delay_ms = (stale_delay_ms * 2).min(30_000);
+                    delay
+                }
+                future => {
+                    stale_reset = None;
+                    future
+                }
+            };
             let sleep = tokio::time::sleep(Duration::from_millis(delay));
             tokio::select! {
                 biased;
@@ -1647,7 +1671,7 @@ impl Relay {
                         let admitted = Admitted {
                             id: id.clone(),
                             used: false,
-                            gateway_backoff_reported: false,
+                            gateway_attempt: None,
                             head_turn,
                             account: choice.clone(),
                             run: run.into(),
@@ -1899,7 +1923,7 @@ impl Relay {
         mut fields: Value,
         require_router_reply: bool,
         start_session: Option<&str>,
-    ) -> bool {
+    ) {
         let counters = &self.counters.observations;
         counters.total.fetch_add(1, Ordering::Relaxed);
         let event_id = format!("{}:{sequence}:{kind}", admission.id);
@@ -1946,12 +1970,10 @@ impl Relay {
                         .unwrap_or_else(|p| p.into_inner())
                         .insert(admission.id.clone());
                 }
-                true
             }
             Err(error) => {
                 counters.unstored.fetch_add(1, Ordering::Relaxed);
                 tracing::warn!(target: "routing", module = %observation.module, event_id = %observation.event_id, admission_id = %admission.id, kind = %observation.kind, %error, "account observation could not be stored; dropped");
-                false
             }
         }
     }
@@ -2005,22 +2027,6 @@ impl Relay {
     }
 
     pub(crate) fn report(&self, session: &str, sequence: u64, report: &Value) {
-        self.report_inner(session, sequence, report, false);
-    }
-
-    pub(crate) fn gateway_rate_backoff(
-        &self,
-        session: &str,
-        sequence: u64,
-        account: &Choice,
-        retry_at_ms: u64,
-    ) {
-        let report = json!({"kind": "transient_backoff", "account_id": account.account_id,
-            "credential_id": account.credential_id, "retry_at_ms": retry_at_ms});
-        self.report_inner(session, sequence, &report, true);
-    }
-
-    fn report_inner(&self, session: &str, sequence: u64, report: &Value, gateway_429: bool) {
         let _order = self.order.lock().unwrap_or_else(|p| p.into_inner());
         let counters = &self.counters.reports;
         counters.total.fetch_add(1, Ordering::Relaxed);
@@ -2109,9 +2115,6 @@ impl Relay {
         };
         if outcome == "served" {
             recorded.used = true;
-        }
-        if gateway_429 {
-            recorded.gateway_backoff_reported = false;
         }
         drop(admissions);
         let seq = sequence.to_string();
@@ -2346,27 +2349,24 @@ impl Relay {
                     }
                 }
                 self.store_starts();
-                let queued = self.store_observation(
-                    &admission,
-                    &seq,
-                    "transient_backoff",
-                    fields,
-                    true,
-                    None,
-                );
-                if gateway_429 && queued {
-                    if let Some(recorded) = self
-                        .admissions
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .get_mut(&(session.into(), admission.run.clone()))
-                        .and_then(|record| record.held.iter_mut().find(|a| a.id == admission.id))
-                    {
-                        recorded.gateway_backoff_reported = true;
-                    }
-                }
+                self.store_observation(&admission, &seq, "transient_backoff", fields, true, None);
             }
             _ => {}
+        }
+    }
+
+    /// A gateway dispatch replaces the previous attempt's evidence. Its answer supplies
+    /// receipt timing if this request, rather than a later retry, ends the run.
+    pub(crate) fn note_gateway_attempt(&self, session: &str, attempt: GatewayAttempt) {
+        let mut admissions = self.admissions.lock().unwrap_or_else(|p| p.into_inner());
+        let latest = self.latest.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(admission) = latest.get(session) {
+            if let Some(recorded) = admissions
+                .get_mut(&(session.into(), admission.run.clone()))
+                .and_then(|record| record.held.iter_mut().find(|a| a.id == admission.id))
+            {
+                recorded.gateway_attempt = Some(attempt);
+            }
         }
     }
 
@@ -2583,11 +2583,14 @@ impl Relay {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .contains(&last.id);
-            if let Some(retry_at_ms) = end.backoff_until() {
+            if let Some(retry_at_ms) = end
+                .backoff_until()
+                .filter(|_| !matches!(last.gateway_attempt, Some(GatewayAttempt::AwaitingResponse)))
+            {
                 ending = Some(("transient_backoff", json!({"retry_at_ms": retry_at_ms})));
             } else if let Some(retry_at_ms) = end
-                .rate_limit_until()
-                .filter(|_| !limit_reported && !last.gateway_backoff_reported)
+                .rate_limit_until(last.gateway_attempt)
+                .filter(|_| !limit_reported)
             {
                 tracing::info!(target: "routing", session_ref = session, run_id = run, provider = %last.provider, "the ending 429 was not reported by the host; backing off the account");
                 ending = Some(("transient_backoff", json!({"retry_at_ms": retry_at_ms})));
@@ -3166,7 +3169,7 @@ impl Relay {
     fn finish_fork_admission(&self, module: &str, admission_id: &str, run_id: &str, unused: bool) {
         let _order = self.order.lock().unwrap_or_else(|p| p.into_inner());
         let admitted = Admitted {
-            gateway_backoff_reported: false,
+            gateway_attempt: None,
             id: admission_id.to_owned(),
             used: false,
             head_turn: false,

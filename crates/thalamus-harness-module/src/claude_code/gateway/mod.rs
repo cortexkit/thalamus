@@ -389,23 +389,21 @@ pub trait GatewaySessions: Send + Sync {
     /// The provider's 429 proved exhaustion of the routed account or a usage window.
     async fn rate_limited(&self, _session_ref: &str, _sequence: u64, _limit: RateLimited) {}
 
-    /// The provider's 429 named no account limit; report only when to retry.
-    async fn rate_backoff(
-        &self,
-        _session_ref: &str,
-        _sequence: u64,
-        _account: &crate::routing::Choice,
-        _retry_at_ms: u64,
-    ) {
-    }
-
     /// A main-thread model request is being sent upstream, after all admission checks.
     fn provider_request_started(&self, _session_ref: &str) {}
 
     /// The provider answered one of the session's model requests with `status`, asking
     /// for `retry_after_secs` before the next try when it said so. Called once for every
-    /// request the provider answered, before its response is streamed back.
-    fn provider_answered(&self, _session_ref: &str, _status: u16, _retry_after_secs: Option<f64>) {}
+    /// request the provider answered, before its response is streamed back. For a 429,
+    /// `retry_at_ms` records its retry time for use only if that attempt ends the run.
+    fn provider_answered(
+        &self,
+        _session_ref: &str,
+        _status: u16,
+        _retry_after_secs: Option<f64>,
+        _retry_at_ms: Option<u64>,
+    ) {
+    }
 
     /// The gateway generated a 502. A failed upstream connection is different from a
     /// provider that actually answered with 502, even though Claude Code sees the same status.
@@ -1300,9 +1298,13 @@ async fn serve(
             .sessions
             .provider_refused_as_too_long(&hosted.session_ref, message);
     }
-    state
-        .sessions
-        .provider_answered(&hosted.session_ref, status.as_u16(), retry_after_secs);
+    state.sessions.provider_answered(
+        &hosted.session_ref,
+        status.as_u16(),
+        retry_after_secs,
+        (status == StatusCode::TOO_MANY_REQUESTS)
+            .then(|| credential::backoff_at_ms(now, retry_after_secs)),
+    );
     if chosen.by.routed() {
         let sequence = state.sequence.fetch_add(1, Ordering::Relaxed) + 1;
         let sessions = state.sessions.clone();
@@ -1314,16 +1316,12 @@ async fn serve(
                 .gateway_credential_refused(&session_ref, sequence, refusal)
                 .await;
         } else if status == StatusCode::TOO_MANY_REQUESTS {
-            // Queue the observation before returning the refusal that can end the run.
+            // Only a proved account limit is reported here. Claude can retry a plain
+            // 429; the relay observes it only if the run ends on that attempt.
             if let Some(limit) =
                 credential::rate_limited(&chosen.lease.account, response.headers(), now)
             {
                 sessions.rate_limited(&session_ref, sequence, limit).await;
-            } else if let Some(account) = &chosen.lease.account.routing {
-                let retry_at_ms = credential::backoff_at_ms(now, retry_after_secs);
-                sessions
-                    .rate_backoff(&session_ref, sequence, account, retry_at_ms)
-                    .await;
             }
         } else if let Some(report) =
             credential::report(&chosen.lease.account, status.as_u16(), response.headers())

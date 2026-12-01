@@ -1501,7 +1501,15 @@ async fn real_claude_code_turns_ending_on_a_provider_refusal_carry_its_class() {
         async move { rig.turn(binding, send).await }
     };
 
-    routed.answer([refusal(429, "rate_limit_error", &[("retry-after", "7")])]);
+    let retryable = || {
+        let mut reply = refusal(429, "rate_limit_error", &[("retry-after", "1")]);
+        reply.headers.retain(|(name, _)| *name != "x-should-retry");
+        reply
+    };
+    routed.answer([
+        retryable(),
+        refusal(429, "rate_limit_error", &[("retry-after", "7")]),
+    ]);
     let asked_at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -1513,17 +1521,30 @@ async fn real_claude_code_turns_ending_on_a_provider_refusal_carry_its_class() {
     assert_eq!(error["provider_code"], "provider_error", "{limited}");
     assert_eq!(error["status"], 429, "{limited}");
     assert!(error.get("resets_at_ms").is_none(), "{limited}");
-    let observed = routed.fake.observations(3).await;
-    assert_eq!(observed[1]["kind"], "transient_backoff", "{observed:?}");
-    assert_eq!(observed[2]["kind"], "run_finished", "{observed:?}");
-    assert!(
-        observed[1]["event_id"]
-            .as_str()
-            .unwrap()
-            .ends_with(":1:transient_backoff"),
+    let observed = routed.fake.observations(5).await;
+    let kinds: Vec<_> = observed
+        .iter()
+        .map(|o| o["kind"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            "admission_started",
+            "admission_started",
+            "transient_backoff",
+            "run_finished",
+            "run_finished"
+        ],
         "{observed:?}"
     );
-    let retry_at = observed[1]["retry_at_ms"].as_u64().unwrap();
+    assert!(
+        observed[2]["event_id"]
+            .as_str()
+            .unwrap()
+            .ends_with(":end:transient_backoff"),
+        "{observed:?}"
+    );
+    let retry_at = observed[2]["retry_at_ms"].as_u64().unwrap();
     assert!(
         (asked_at + 7_000..asked_at + 120_000).contains(&retry_at),
         "{observed:?}"
@@ -1545,13 +1566,24 @@ async fn real_claude_code_turns_ending_on_a_provider_refusal_carry_its_class() {
     let error = &spent["error"];
     assert_eq!(error["provider_code"], "account_limit_exhausted", "{spent}");
     assert_eq!(error["resets_at_ms"], 1_900_000_000_000u64, "{spent}");
-    let observed = routed.fake.observations(6).await;
+    let observed = routed.fake.observations(8).await;
     let walled = observed
         .iter()
         .find(|o| o["kind"] == "account_limit_exhausted")
         .unwrap_or_else(|| panic!("{observed:?}"));
     assert_eq!(walled["resets_at_source"], "header", "{walled}");
     assert_eq!(walled["limit_window"], "five_hour", "{walled}");
+
+    routed.answer([retryable(), text_reply("Succeeded on retry.")]);
+    let recovered = turn("cc-retried").await;
+    assert_eq!(recovered["state"], "completed", "{recovered}");
+    let observed = routed.fake.observations(12).await;
+    assert!(
+        !observed[8..]
+            .iter()
+            .any(|o| o["kind"] == "transient_backoff"),
+        "{observed:?}"
+    );
 
     routed.answer([refusal(401, "authentication_error", &[])]);
     let unsigned = turn("cc-401").await;

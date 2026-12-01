@@ -383,44 +383,68 @@ async fn a_rate_limit_no_report_covered_backs_the_account_off_once() {
 }
 
 #[tokio::test]
-async fn gateway_429_uses_the_terminal_fallback_only_if_its_backoff_was_not_queued() {
+async fn final_gateway_429_uses_the_last_receipt_not_the_run_end_clock() {
+    use crate::routing::GatewayAttempt;
     use cortexkit_role_routing::capabilities::OBSERVE_BACKOFF;
 
-    for queued in [true, false] {
+    let (f, _binding, session, fake) = started_as("oauth").await;
+    *fake.capabilities.lock().unwrap() = Some([OBSERVE_BACKOFF.to_owned()].into());
+    for retry_at_ms in [FAILED_AT + 2_500, FAILED_AT + 3_000] {
+        f.runner
+            .note_gateway_attempt(&session, GatewayAttempt::AwaitingResponse);
+        f.runner
+            .note_gateway_attempt(&session, GatewayAttempt::RateLimited { retry_at_ms });
+    }
+    assert_eq!(kinds(&observed(&fake, 1).await), ["admission_started"]);
+    fail(
+        &f,
+        &session,
+        json!({"type":"provider.rate-limit", "message":"slow down", "status":429}),
+    )
+    .await;
+    let o = observed(&fake, 3).await;
+    assert_eq!(
+        kinds(&o),
+        ["admission_started", "transient_backoff", "run_finished"],
+        "{o:?}"
+    );
+    assert_eq!(o[1]["retry_at_ms"], FAILED_AT + 3_000);
+}
+
+#[tokio::test]
+async fn a_previous_429_does_not_fence_after_a_successful_or_unanswered_gateway_retry() {
+    use crate::routing::GatewayAttempt;
+    use cortexkit_role_routing::capabilities::OBSERVE_BACKOFF;
+
+    for answered in [true, false] {
         let (f, _binding, session, fake) = started_as("oauth").await;
-        *fake.capabilities.lock().unwrap() = Some(if queued {
-            [OBSERVE_BACKOFF.to_owned()].into()
-        } else {
-            Default::default()
-        });
-        f.runner.gateway_rate_backoff(
-            &session,
-            1,
-            &crate::routing::Choice {
-                account_id: "a".into(),
-                credential_id: "c".into(),
-                method: Some("oauth".into()),
-                provider: Some("anthropic".into()),
-            },
-            FAILED_AT + 2_500,
-        );
         *fake.capabilities.lock().unwrap() = Some([OBSERVE_BACKOFF.to_owned()].into());
-        fail(
-            &f,
+        f.runner
+            .note_gateway_attempt(&session, GatewayAttempt::AwaitingResponse);
+        f.runner.note_gateway_attempt(
             &session,
-            json!({"type":"provider.rate-limit", "message":"slow down", "status":429}),
-        )
-        .await;
-        let o = observed(&fake, 3).await;
-        assert_eq!(
-            kinds(&o),
-            ["admission_started", "transient_backoff", "run_finished"],
-            "{o:?}"
+            GatewayAttempt::RateLimited {
+                retry_at_ms: FAILED_AT + 1_000,
+            },
         );
-        assert_eq!(
-            o[1]["retry_at_ms"],
-            FAILED_AT + if queued { 2_500 } else { 5_000 }
-        );
+        f.runner
+            .note_gateway_attempt(&session, GatewayAttempt::AwaitingResponse);
+        if answered {
+            f.runner
+                .note_gateway_attempt(&session, GatewayAttempt::Answered);
+            f.host.answer(&f.host.only(), "done");
+            f.observe(&session).await;
+        } else {
+            // A gateway can send its own 504 even though the provider sent no headers.
+            fail(
+                &f,
+                &session,
+                json!({"type":"provider.internal", "message":"no response headers", "status":504}),
+            )
+            .await;
+        }
+        let o = observed(&fake, 2).await;
+        assert_eq!(kinds(&o), ["admission_started", "run_finished"], "{o:?}");
     }
 }
 

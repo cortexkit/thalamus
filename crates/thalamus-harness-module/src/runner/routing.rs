@@ -165,12 +165,10 @@ impl Runner {
         }
     }
 
-    pub(crate) fn gateway_rate_backoff(
+    pub(crate) fn note_gateway_attempt(
         &self,
         session: &str,
-        sequence: u64,
-        account: &crate::routing::Choice,
-        retry_at_ms: u64,
+        attempt: crate::routing::GatewayAttempt,
     ) {
         let relay = self
             .store
@@ -179,7 +177,7 @@ impl Runner {
             .unwrap_or_else(|p| p.into_inner())
             .clone();
         if let Some(relay) = relay {
-            relay.gateway_rate_backoff(session, sequence, account, retry_at_ms);
+            relay.note_gateway_attempt(session, attempt);
         }
     }
 

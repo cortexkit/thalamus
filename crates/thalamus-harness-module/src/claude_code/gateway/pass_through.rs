@@ -75,8 +75,8 @@ pub(super) async fn send(
         .send(&super::Upstream::Subscription, path, headers, body)
         .await?;
     let status = response.status().as_u16();
-    let retry_after_secs =
-        credential::retry_wait_secs(status, response.headers(), std::time::SystemTime::now());
+    let received_at = std::time::SystemTime::now();
+    let retry_after_secs = credential::retry_wait_secs(status, response.headers(), received_at);
     if response.status().is_success() {
         tracing::info!(target: "claude_code", session = %hosted.session_ref, status,
             "gateway request on Claude Code's own sign-in");
@@ -84,9 +84,12 @@ pub(super) async fn send(
         tracing::warn!(target: "claude_code", session = %hosted.session_ref, status,
             "gateway request on Claude Code's own sign-in");
     }
-    state
-        .sessions
-        .provider_answered(&hosted.session_ref, status, retry_after_secs);
+    state.sessions.provider_answered(
+        &hosted.session_ref,
+        status,
+        retry_after_secs,
+        (status == 429).then(|| credential::backoff_at_ms(received_at, retry_after_secs)),
+    );
     #[cfg(test)]
     ANSWERED
         .lock()

@@ -374,7 +374,7 @@ async fn routing_capacity_pause_survives_a_previous_admissions_served_report() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn routing_capacity_past_reset_does_not_immediately_recheck() {
+async fn routing_capacity_past_reset_backs_off_until_routing_changes_its_answer() {
     use std::{
         cell::Cell,
         future::{pending, ready},
@@ -382,6 +382,9 @@ async fn routing_capacity_past_reset_does_not_immediately_recheck() {
 
     let relay = Relay::new(Fake::new());
     let asked = Cell::new(0);
+    let delays = [
+        1_000, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000, 1_000, 200, 1_000,
+    ];
     let mut wait = std::pin::pin!(relay.wait_for_capacity(
         "s",
         "r",
@@ -389,11 +392,15 @@ async fn routing_capacity_past_reset_does_not_immediately_recheck() {
             let count = asked.get() + 1;
             asked.set(count);
             let mut answer = Selection::of(Admission::Refused("no_route".into()));
-            if count == 1 {
+            if count <= delays.len() {
                 answer.refused = Some("no_route".into());
                 answer.capacity = Some(CapacityRefusal::Full(CapacityPause {
                     since_ms: 10_000,
-                    resets_at_ms: 9_000,
+                    resets_at_ms: match count {
+                        8 | 10 => 9_500,
+                        9 => 10_200,
+                        _ => 9_000,
+                    },
                 }));
             }
             ready(answer)
@@ -403,16 +410,18 @@ async fn routing_capacity_past_reset_does_not_immediately_recheck() {
         || 10_000,
     ));
     assert!(futures_util::poll!(&mut wait).is_pending());
-    tokio::time::advance(Duration::from_millis(99)).await;
-    let _ = futures_util::poll!(&mut wait);
-    assert_eq!(
-        asked.get(),
-        1,
-        "a stale reset must not cause another immediate ask"
-    );
-    tokio::time::advance(Duration::from_millis(1)).await;
-    wait.await;
-    assert_eq!(asked.get(), 2);
+    for (i, delay) in delays.into_iter().enumerate() {
+        tokio::time::advance(Duration::from_millis(delay - 1)).await;
+        let _ = futures_util::poll!(&mut wait);
+        assert_eq!(asked.get(), i + 1, "recheck {i} must wait {delay} ms");
+        tokio::time::advance(Duration::from_millis(1)).await;
+        if i + 1 == delays.len() {
+            wait.as_mut().await;
+        } else {
+            assert!(futures_util::poll!(&mut wait).is_pending());
+        }
+        assert_eq!(asked.get(), i + 2, "recheck {i} after {delay} ms");
+    }
 }
 
 #[tokio::test]
@@ -3325,7 +3334,7 @@ async fn a_restarted_relay_does_not_report_an_already_observed_limit_as_backoff(
         ),
         ended_at_ms: Some(1000),
     };
-    assert_eq!(end.rate_limit_until(), Some(6000));
+    assert_eq!(end.rate_limit_until(None), Some(6000));
     relay.run_ended("s", "r", &end);
     holding(&relay, 0).await;
     assert_eq!(sent_event_ids(&next), [format!("{id}:end:run_finished")]);
@@ -4091,7 +4100,13 @@ fn only_a_transient_failure_that_is_no_rate_limit_backs_off() {
             json!({"provider_code": "server_error", "status": 503}),
             Some(15_000),
         ),
-        (json!({"provider_code": "connection_failed"}), Some(15_000)),
+        (json!({"provider_code": "connection_failed"}), None),
+        (json!({"provider_code": "no_response"}), None),
+        // A stream timeout can follow an HTTP answer, so that code alone is not proof.
+        (
+            json!({"provider_code": "stream_idle_timeout"}),
+            Some(15_000),
+        ),
         // A rate limit, by status or by OpenCode 2's type without one.
         (
             json!({"provider_code": "rate_limit", "status": 429, "retry_after_secs": 30.0}),
@@ -4143,8 +4158,8 @@ fn only_the_gateway_connect_failure_tuple_excludes_a_502_from_backoff() {
 
 /// Which run endings count as a rate limit the account backs off for when routing never
 /// heard of it as `account_limit_exhausted`, and until when: exactly the transient failures
-/// [`RunEnd::backoff_until`] leaves out, timed the same way, from the error's structured
-/// status, type and retry wait alone.
+/// [`RunEnd::backoff_until`] leaves out. Without gateway receipt evidence, time them
+/// from the error's structured status, type and retry wait.
 #[test]
 fn a_rate_limit_ending_a_run_is_timed_like_any_transient_failure() {
     let ended = |state: &str, error: Value| RunEnd {
@@ -4182,7 +4197,7 @@ fn a_rate_limit_ending_a_run_is_timed_like_any_transient_failure() {
         ),
     ] {
         assert_eq!(
-            ended("error", error.clone()).rate_limit_until(),
+            ended("error", error.clone()).rate_limit_until(None),
             until,
             "{error}"
         );
@@ -4196,13 +4211,16 @@ fn a_rate_limit_ending_a_run_is_timed_like_any_transient_failure() {
     }
     let limited = json!({"class": "transient", "message": "m", "provider_code": "rate_limit",
         "status": 429});
-    assert_eq!(ended("cancelled", limited.clone()).rate_limit_until(), None);
+    assert_eq!(
+        ended("cancelled", limited.clone()).rate_limit_until(None),
+        None
+    );
     let untimed = RunEnd {
         ended_at_ms: None,
         ..ended("error", limited)
     };
-    assert_eq!(untimed.rate_limit_until(), None);
-    assert_eq!(RunEnd::default().rate_limit_until(), None);
+    assert_eq!(untimed.rate_limit_until(None), None);
+    assert_eq!(RunEnd::default().rate_limit_until(None), None);
 }
 
 /// A run ended by routing's own refusal, relayed by the sign-in plugin as the run's error
@@ -4224,7 +4242,7 @@ fn a_run_ended_by_a_routing_refusal_fences_no_account() {
             "routing_code": "account_pool_exhausted", "retry_after_secs": 4.0}),
     ] {
         assert_eq!(ended(error.clone()).backoff_until(), None, "{error}");
-        assert_eq!(ended(error.clone()).rate_limit_until(), None, "{error}");
+        assert_eq!(ended(error.clone()).rate_limit_until(None), None, "{error}");
     }
     // The same provider failure without a routing code still backs the account off.
     let provider = json!({"class": "transient", "message": "m", "provider_code": "server_error",
