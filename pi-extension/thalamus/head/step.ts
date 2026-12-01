@@ -56,7 +56,7 @@ export type EntryReader = Pick<SessionManager, "getLeafId" | "getEntry">;
 // (no compaction provider, no such sends and no senders who could make one) is no reason
 // not to ask: that answer still renders the request as Pi built it, so asking changes no
 // byte of it, but the request waits for the module: a run whose module went away mid-run
-// sends nothing to its model until the module is back (design "Plugins wait"). A request
+// sends nothing to its model until the module is back. A request
 // that doesn't ask doesn't wait.
 
 // How long a request waits for the module's answer. The module reads the session's

@@ -72,7 +72,7 @@ const REPLY_MARGIN_MS = 30_000;
 // crates/thalamus-harness-module/src/head_tools/durable.rs).
 const TOOL_OUTCOME_UNKNOWN = "this call may have run; check its effects before repeating it";
 const ROUTE_MS = 10_000;
-// The plugin bound (design "Plugins wait"). The plugin's link is the holder's listener,
+// How long the plugin waits out a module outage. The plugin's link is the holder's listener,
 // which stays the same while module instances come and go behind it, so waiting for the
 // module is sending again on that link. Once a request fails with a refused or lost
 // connection, a timeout or a 5xx (the holder answers `503 recovering` while no module

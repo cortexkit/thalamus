@@ -19,7 +19,7 @@ const OPEN_DEADLINE_MS = 5_000;
 // after it started, so a longer one gains nothing.
 const ATTACH_DEADLINE_MS = 25_000;
 const WATCH_DEADLINE_MS = 27_000;
-// The plugin bound (design "Plugins wait"): once a request on the holder's link fails
+// How long the extension waits out a module outage: once a request on the holder's link fails
 // with a refused connection, a timeout or a 5xx (the holder answers `503 recovering`
 // while no module instance is attached, and an instance that hasn't adopted this head
 // answers the same), every request waits on that same link until this long after the
@@ -95,7 +95,7 @@ function prepare(payload: Record<string, unknown>): Prepared {
   return { text: encode({ ...payload, protocol_version: 4, request_id: requestId }), requestId };
 }
 
-// Marks `error` as one of the failures an outage is made of (design "Plugins wait"): the
+// Marks `error` as one of the failures an outage is made of: the
 // connection refused or lost, the request timed out, or a 5xx answer. Only a connection
 // to a holder waits them out without switching transports.
 const OUTAGE = Symbol("thalamus.outage");

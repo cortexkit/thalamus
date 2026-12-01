@@ -170,7 +170,8 @@ export const BASE_FILE_KEPT_MS = 6 * 3_600_000;
 // database beside it holds too, and is readable by this user only. Without a folder,
 // nothing is written and a fork doesn't outlive its server.
 export function createBaseFiles(dir: string | undefined, now: () => number = Date.now) {
-  // A fork id is `fork_` and hexadecimal digits; anything else names no file.
+  // A fork id names a file only when it is 1 to 128 ASCII letters, digits, `_` or `-`,
+  // so no id can reach outside the folder.
   const file = (id: string) => (dir !== undefined && /^[A-Za-z0-9_-]{1,128}$/.test(id) ? join(dir, `${id}.json`) : undefined);
   return {
     // Write `base` for fork `id`, and let go of files past their time. A base holding a

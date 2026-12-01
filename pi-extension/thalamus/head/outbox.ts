@@ -1,11 +1,12 @@
-// A session's report queue (design "Plugins wait", Outbox). The step refusals and render
-// reports the extension makes are kept here, one JSON line each, until the module has
-// acknowledged them. While the module is away they wait here, and the extension sends the
-// whole queue before anything else once it reaches the module again. The module applies
-// each report once, by its key (run, step, attempt), and answers one acknowledgement per
-// entry: `acked`, `discarded` for a report made against a store since restored, or
-// `refused` for one it can't read. Each answer drops its entry. A queue that empties
-// takes its file with it, so a host with many sessions leaves no empty files behind.
+// A session's report queue. The step refusals and render reports the extension makes are
+// kept here, one JSON line each, until the module has answered them. While the module
+// is away they wait here, and the extension sends the whole queue before anything else
+// once it reaches the module again. The module answers each entry by its key (run, step,
+// attempt): `acked`, `discarded` for a report made against a store since restored, or
+// `refused` with a reason. Every answer except `refused: "shim_unavailable"` (the module
+// couldn't take it yet) drops the entry; that one, and an entry with no answer, is sent
+// again. A queue that empties takes its file with it, so a host with many sessions
+// leaves no empty files behind.
 import { closeSync, fsyncSync, mkdirSync, openSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
 

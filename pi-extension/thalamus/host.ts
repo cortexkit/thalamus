@@ -1,6 +1,6 @@
-// The parts of Pi 1.5.0's extension interface this extension uses, from the published
-// `@earendil-works/pi-coding-agent` declarations at that version (a dev dependency pinned
-// in package.json). Only types are imported, so nothing here exists at run time: Pi
+// The parts of Pi's extension interface this extension uses, from the published
+// `@earendil-works/pi-coding-agent` declarations at the version package.json pins as a dev
+// dependency (1.7.0 today). Only types are imported, so nothing here exists at run time: Pi
 // supplies the real objects.
 import type { ContextEvent, ExtensionAPI, ExtensionContext, SessionEntry, TurnEndEvent } from "@earendil-works/pi-coding-agent";
 
