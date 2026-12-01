@@ -1,6 +1,6 @@
 //! A daemon shutdown must not leave a server for the next start to launch a second one beside.
 //! linux-kit.sh's restart-survival step and run-restart-survival.sh's macos list select these cases.
-use super::held_hosts::{active, hosted_pi, live_opencode_servers, settled};
+use super::held_hosts::{active, hosted_pi, live_opencode_servers};
 use super::staging_cases::config;
 use super::*;
 
@@ -94,6 +94,34 @@ async fn census(
     all
 }
 
+fn model_requests(mock: &Mock, prompt: &str) -> usize {
+    let response = Command::new("/usr/bin/curl")
+        .args(["-fsS", &format!("http://127.0.0.1:{}/", mock.1)])
+        .output()
+        .unwrap();
+    assert!(response.status.success());
+    let captures: Value = serde_json::from_slice(&response.stdout).unwrap();
+    captures["captures"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|capture| capture["body"].to_string().contains(prompt))
+        .count()
+}
+
+fn release_model(mock: &Mock) {
+    let released = Command::new("/usr/bin/curl")
+        .args([
+            "-fsS",
+            "-X",
+            "POST",
+            &format!("http://127.0.0.1:{}/release", mock.1),
+        ])
+        .status()
+        .unwrap();
+    assert!(released.success());
+}
+
 async fn daemon_shutdown(declared_restart: bool) {
     let mock = Mock::start();
     let mut configuration = config(&mock);
@@ -105,6 +133,8 @@ async fn daemon_shutdown(declared_restart: bool) {
     let (head, pi, pi_session) = hosted_pi(&rig, &mock, "demo").await;
     let pi_run = active(&rig, &mock, "pi", &pi_session, "pi-shutdown-held").await;
     let before = census(&rig, &data, &oc, &pi).await;
+    assert_eq!(model_requests(&mock, "HOLD_TURN oc-shutdown-held"), 1);
+    assert_eq!(model_requests(&mock, "HOLD_TURN pi-shutdown-held"), 1);
 
     if declared_restart {
         let mut control = rig.control().await;
@@ -171,11 +201,52 @@ async fn daemon_shutdown(declared_restart: bool) {
     let after = census(&rig, &data, &new_oc, &new_pi).await;
     assert!(before.iter().all(proven_gone));
     assert!(after.iter().all(|identity| !before.contains(identity)));
-    for (harness, session, run) in [
-        ("opencode2", oc_session, oc_run.as_str()),
-        ("pi", pi_session.as_str(), pi_run.as_str()),
+    for (harness, session, run, prompt) in [
+        (
+            "opencode2",
+            oc_session,
+            oc_run.as_str(),
+            "HOLD_TURN oc-shutdown-held",
+        ),
+        (
+            "pi",
+            pi_session.as_str(),
+            pi_run.as_str(),
+            "HOLD_TURN pi-shutdown-held",
+        ),
     ] {
-        let status = settled(&rig, harness, session, run).await;
+        let deadline = Instant::now() + MODULE_START;
+        while model_requests(&mock, prompt) < 2 {
+            assert!(
+                Instant::now() < deadline,
+                "{harness} did not request the cut step again: {}",
+                logs(&rig.root)
+            );
+            sleep(Duration::from_millis(100)).await;
+        }
+        // The mock has one release flag shared by both replies. Keep releasing until
+        // this run finishes, in case the other reply consumed the first release.
+        let status = loop {
+            let status = rig
+                .session_call_for(harness, session, "run.status", json!({"run_id":run}))
+                .await;
+            match status["state"].as_str() {
+                Some("completed") => break status,
+                Some("paused") => {
+                    assert_eq!(status["awaits"]["party"], "runner", "{status}");
+                    assert_eq!(status["awaits"]["reason"], "restart", "{status}");
+                }
+                Some("active") => (),
+                _ => panic!("the cut run did not continue: {status}"),
+            }
+            assert!(
+                Instant::now() < deadline,
+                "{harness} did not finish its resumed run: {status}\n{}",
+                logs(&rig.root)
+            );
+            release_model(&mock);
+            sleep(Duration::from_millis(100)).await;
+        };
         let result = rig
             .session_call_for(harness, session, "run.result", json!({"run_id":run}))
             .await;
@@ -183,16 +254,8 @@ async fn daemon_shutdown(declared_restart: bool) {
             "DAEMON_SHUTDOWN_RUN {}",
             json!({"declared_restart":declared_restart,"harness":harness,"run_id":run,"status":status,"result":result})
         );
-        assert_eq!(result["state"], "interrupted", "{result}");
-        assert_eq!(
-            result["reason"],
-            if declared_restart {
-                "host_gone_at_start"
-            } else {
-                "runner_shutdown"
-            },
-            "{result}"
-        );
+        assert_eq!(result["state"], "completed", "{result}");
+        assert_eq!(result["final_message"]["text"], "PROBE_DONE", "{result}");
         assert_eq!(status["state"], result["state"]);
         assert_eq!(status["reason"], result["reason"]);
     }

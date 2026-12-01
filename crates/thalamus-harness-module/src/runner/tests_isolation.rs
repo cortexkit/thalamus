@@ -311,7 +311,7 @@ async fn periodic_sweep_skips_a_busy_session_and_expires_the_next_one() {
 
 #[tokio::test(start_paused = true)]
 async fn shutdown_sealing_still_waits_for_busy_session_locks() {
-    let rig = stand_in::fixture();
+    let mut rig = stand_in::fixture();
     let owner = stand_in::owner();
     let sent = rig
         .call(&owner, "session.send", tests::send("hello", "first"))
@@ -335,13 +335,31 @@ async fn shutdown_sealing_still_waits_for_busy_session_locks() {
     );
     drop(guard);
     rig.runner.shutdown().await.unwrap();
-    let run: RunRecord = rig
-        .runner
-        .store
-        .read(&key, |tx| tx.run(sent["run_id"].as_str().unwrap()))
-        .unwrap()
+    let params = json!({"run_id": sent["run_id"]});
+    let paused = rig
+        .call(&owner, "run.status", params.clone())
+        .await
         .unwrap();
-    assert_eq!(run.reason.as_deref(), Some("runner_shutdown"));
+    assert_eq!(paused["state"], "paused", "{paused}");
+    assert_eq!(paused["awaits"]["party"], "runner", "{paused}");
+    assert_eq!(paused["awaits"]["reason"], "restart", "{paused}");
+
+    let native = rig.host.only();
+    rig.host.stop_turn(&native);
+    rig.restart();
+    let mut guard = Some(rig.runner.lock(&key).await);
+    assert!(!rig.runner.try_restart_turn(&key, &mut guard).await.unwrap());
+    drop(guard);
+    let active = rig
+        .call(&owner, "run.status", params.clone())
+        .await
+        .unwrap();
+    assert_eq!(active["state"], "active", "{active}");
+    rig.host.answer(&native, "finished after restart");
+    rig.observe(&key).await;
+    let result = rig.call(&owner, "run.result", params).await.unwrap();
+    assert_eq!(result["state"], "completed", "{result}");
+    assert_eq!(result["final_message"]["text"], "finished after restart");
 }
 
 #[test]

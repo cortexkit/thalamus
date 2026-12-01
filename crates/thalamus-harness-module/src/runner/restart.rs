@@ -4,7 +4,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
 
-pub(crate) const RESUME_AFTER_RESTART: bool = false;
+pub(crate) const RESUME_AFTER_RESTART: bool = true;
 const MAX_PAUSE_MS: u64 = 60 * 60 * 1_000;
 const MAX_CUTS: u8 = 3;
 pub(super) const REASON: &str = "restart";
