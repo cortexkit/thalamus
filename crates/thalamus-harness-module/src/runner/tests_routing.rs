@@ -589,6 +589,8 @@ async fn refuse(
             None,
             true,
             false,
+            false,
+            crate::routing::TIMEOUT,
             None::<std::future::Pending<()>>,
             |_| withheld,
         )
@@ -1039,31 +1041,24 @@ async fn a_plugin_asking_for_refusals_is_told_one_and_the_run_ends_on_it() {
 }
 
 /// A plugin that asks for refusals is told none where routing refused nothing it can act
-/// on: a router that couldn't be reached, `auth_required` (a sign-in is needed, which is
-/// no account wait), and a hold on the account the run already has, which it is given
-/// as its choice with the wait. In the first two the plugin may still send on an account
-/// of its own, so the run's end stays the host's to say.
+/// on: a router that couldn't be reached, for a plugin that doesn't wait for routing to
+/// answer (no `waits_for_selection`), and a hold on the account the run already has, which
+/// it is given as its choice with the wait. In the first the plugin may still send on an
+/// account of its own, so the run's end stays the host's to say.
 #[tokio::test]
 async fn a_plugin_asking_for_refusals_is_told_none_where_routing_refused_nothing() {
     use std::sync::atomic::Ordering::Relaxed;
-    for refusal in [Value::Null, json!({"code": "auth_required"})] {
+    {
         let (f, _binding, session, fake) = started(false).await;
-        if refusal.is_null() {
-            fake.unreachable.store(true, Relaxed);
-        } else {
-            *fake.answer.lock().unwrap() = Err(refusal.clone());
-        }
+        fake.unreachable.store(true, Relaxed);
         let reply = f
             .runner
             .route_account_reply(&session, &question(true))
             .await;
-        assert_eq!(reply, json!({"choice": null}), "{refusal}");
+        assert_eq!(reply, json!({"choice": null}));
         fake.unreachable.store(false, Relaxed);
         let error = fail(&f, &session, cut_stream()).await.error.unwrap();
-        assert_eq!(
-            error["provider_code"], "provider.transport",
-            "{refusal}: {error}"
-        );
+        assert_eq!(error["provider_code"], "provider.transport", "{error}");
     }
     // A hold on the account routing admitted earlier for this run.
     let (f, _binding, session, fake) = started(true).await;
@@ -1080,6 +1075,306 @@ async fn a_plugin_asking_for_refusals_is_told_none_where_routing_refused_nothing
         "{reply}"
     );
     assert!(reply.get("refused").is_none(), "{reply}");
+}
+
+/// An account question from a plugin that waits when routing doesn't answer, as
+/// `askRoutingUntilCapacity` marks it once its plugin sends `waits_for_selection`.
+fn waiting_question() -> Value {
+    let mut question = question(true);
+    question["waits_for_selection"] = json!(true);
+    question
+}
+
+/// The wait a run shows while routing leaves its account question unanswered.
+fn selection_wait(since_ms: u64, next_ms: u64) -> Value {
+    json!({"party": "runner", "reason": "account_selection_unavailable",
+        "since_ms": since_ms, "next_ms": next_ms})
+}
+
+/// A run that holds no account yet is never sent on the plugin's own login while routing
+/// is silent: a plugin that waits is told to ask again, after 1 s, then twice as long each
+/// time routing stays silent, up to 30 s, and the run shows that wait while it stays
+/// active. Once routing answers, the request goes out on routing's account and the wait
+/// clears.
+#[tokio::test]
+async fn routing_silence_holds_a_first_request_with_a_backoff_until_routing_answers() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (f, binding, session, fake) = started_with_account_reuse(false, false).await;
+    let run = f.runner.active_run_id(&session).unwrap();
+    let start = FAILED_AT - 600_000;
+    f.clock.store(start, SeqCst);
+    fake.unreachable.store(true, Relaxed);
+    let mut live = f.runner.subscribe(&binding, &json!({})).await.unwrap();
+    let mut now = start;
+    for delay in [1_000u64, 2_000, 4_000, 8_000, 16_000, 30_000, 30_000] {
+        let reply = f
+            .runner
+            .route_account_reply(&session, &waiting_question())
+            .await;
+        assert_eq!(
+            reply,
+            json!({"choice": null, "refused": {"code": "account_selection_refused",
+                "routing_code": "account_selection_unavailable",
+                "retry_after_secs": delay as f64 / 1000.0}}),
+            "the plugin wasn't told to wait {delay} ms"
+        );
+        let (status, head) = read_end(&f, &binding, &run).await;
+        assert_eq!(status["state"], "active", "{status}");
+        assert_eq!(
+            status["awaits"],
+            selection_wait(start, now + delay),
+            "{status}"
+        );
+        assert_eq!(
+            head["last_run_state"]["awaits"],
+            selection_wait(start, now + delay),
+            "{head}"
+        );
+        now += delay;
+        f.clock.store(now, SeqCst);
+    }
+    let events = f.runner.poll(&mut live).unwrap();
+    assert!(
+        events.iter().any(|frame| frame["event"]
+            == json!({"type": "run_status", "awaits": selection_wait(start, start + 1_000)})),
+        "{events:?}"
+    );
+
+    fake.unreachable.store(false, Relaxed);
+    *fake.answer.lock().unwrap() = chosen("a");
+    let reply = f
+        .runner
+        .route_account_reply(&session, &waiting_question())
+        .await;
+    assert_eq!(reply["choice"]["account_id"], "a", "{reply}");
+    assert!(reply.get("refused").is_none(), "{reply}");
+    let (status, head) = read_end(&f, &binding, &run).await;
+    assert_eq!(status["state"], "active", "{status}");
+    assert!(status.get("awaits").is_none(), "{status}");
+    assert!(head["last_run_state"].get("awaits").is_none(), "{head}");
+    assert!(
+        f.runner
+            .poll(&mut live)
+            .unwrap()
+            .iter()
+            .any(|frame| frame["event"] == json!({"type": "run_status"})),
+        "the wait's end wasn't published"
+    );
+}
+
+/// A run whose host gave up while routing was silent ends on that wait: a selection
+/// refused for want of an answer, never the host's own words.
+#[tokio::test]
+async fn a_run_ending_while_routing_is_silent_ends_on_the_account_wait() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (f, _binding, session, fake) = started_with_account_reuse(false, false).await;
+    fake.unreachable.store(true, Relaxed);
+    f.runner
+        .route_account_reply(&session, &waiting_question())
+        .await;
+    fake.unreachable.store(false, Relaxed);
+    let error = fail(&f, &session, cut_stream()).await.error.unwrap();
+    assert_eq!(error["class"], "transient", "{error}");
+    assert_eq!(
+        error["provider_code"], "account_selection_refused",
+        "{error}"
+    );
+    assert_eq!(
+        error["routing_code"], "account_selection_unavailable",
+        "{error}"
+    );
+}
+
+/// A run that already holds an account keeps using it while routing is silent: the plugin
+/// is answered no account and goes on with the login it is on, no wait shows, and the
+/// Claude Code gateway answers at once rather than holding the request.
+#[tokio::test]
+async fn a_run_holding_an_account_keeps_it_while_routing_is_silent() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (f, binding, session, fake) = started_with_account_reuse(true, false).await;
+    let run = f.runner.active_run_id(&session).unwrap();
+    fake.unreachable.store(true, Relaxed);
+    let reply = f
+        .runner
+        .route_account_reply(&session, &waiting_question())
+        .await;
+    assert_eq!(reply, json!({"choice": null}));
+    let (status, _) = read_end(&f, &binding, &run).await;
+    assert!(status.get("awaits").is_none(), "{status}");
+    let admission = tokio::time::timeout(
+        Duration::from_secs(5),
+        f.runner.admit_account_until_capacity(
+            &session,
+            "anthropic",
+            "opus",
+            None,
+            None,
+            std::future::pending::<()>(),
+        ),
+    )
+    .await
+    .expect("the gateway held the request of a run that holds an account");
+    assert_eq!(admission, Admission::Unavailable("unreachable"));
+}
+
+/// Routing's answered `account_selection_disabled` still leaves the account to the host,
+/// on every host: a plugin that waits gets no account and no refusal, and the gateway uses
+/// the module's own subscription.
+#[tokio::test]
+async fn account_selection_disabled_still_leaves_the_account_to_the_host() {
+    let (f, binding, session, fake) = started_with_account_reuse(false, false).await;
+    let run = f.runner.active_run_id(&session).unwrap();
+    *fake.answer.lock().unwrap() = Err(json!({"code": "account_selection_disabled"}));
+    let reply = f
+        .runner
+        .route_account_reply(&session, &waiting_question())
+        .await;
+    assert_eq!(reply, json!({"choice": null}));
+    let (status, _) = read_end(&f, &binding, &run).await;
+    assert!(status.get("awaits").is_none(), "{status}");
+    let admission = f
+        .runner
+        .admit_account_until_capacity(
+            &session,
+            "anthropic",
+            "opus",
+            None,
+            None,
+            std::future::pending::<()>(),
+        )
+        .await;
+    assert_eq!(admission, Admission::NoRouter);
+}
+
+/// The Claude Code gateway holds a request of a run with no account yet while routing is
+/// silent, showing the wait on the active run, and sends it on routing's account once
+/// routing answers.
+#[tokio::test]
+async fn the_gateway_holds_a_first_request_routing_leaves_unanswered_until_it_answers() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (f, binding, session, fake) = started_with_account_reuse(false, false).await;
+    let run = f.runner.active_run_id(&session).unwrap();
+    let start = FAILED_AT - 600_000;
+    f.clock.store(start, SeqCst);
+    fake.unreachable.store(true, Relaxed);
+    let relay = f.runner.store.routing.read().unwrap().clone().unwrap();
+    let wait = f.runner.admit_account_until_capacity(
+        &session,
+        "anthropic",
+        "opus",
+        None,
+        None,
+        std::future::pending::<()>(),
+    );
+    let answer = async {
+        let waiting = tokio::time::Instant::now() + Duration::from_secs(5);
+        while relay.selection_wait(&session, &run).is_none() {
+            assert!(
+                tokio::time::Instant::now() < waiting,
+                "the gateway never waited"
+            );
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let (status, head) = read_end(&f, &binding, &run).await;
+        assert_eq!(status["state"], "active", "{status}");
+        assert_eq!(
+            status["awaits"],
+            selection_wait(start, start + 1_000),
+            "{status}"
+        );
+        assert_eq!(head["last_run_state"]["awaits"], status["awaits"], "{head}");
+        *fake.answer.lock().unwrap() = chosen("a");
+        fake.unreachable.store(false, Relaxed);
+    };
+    let (admission, ()) = tokio::time::timeout(Duration::from_secs(20), async {
+        tokio::join!(wait, answer)
+    })
+    .await
+    .expect("the gateway didn't ask again once routing could answer");
+    assert!(
+        matches!(&admission, Admission::Chosen(choice) if choice.account_id == "a"),
+        "{admission:?}"
+    );
+    let (status, _) = read_end(&f, &binding, &run).await;
+    assert!(status.get("awaits").is_none(), "{status}");
+}
+
+/// The ending a run carries when routing's only usable account needs a new sign-in:
+/// `provider_code: auth_required`, whose expected party is the person, to sign in.
+fn assert_ends_for_sign_in(error: &Value) {
+    use cortexkit_role_llm_runner::{
+        awaits::{AwaitAction, AwaitParty},
+        errors::{ending_awaits, expected_party},
+        run::RunError,
+    };
+    assert_eq!(error["provider_code"], "auth_required", "{error}");
+    assert_eq!(error["class"], "auth_required", "{error}");
+    assert_eq!(error["routing_code"], "auth_required", "{error}");
+    let parsed: RunError = serde_json::from_value(error.clone()).unwrap();
+    assert_eq!(expected_party(&parsed), AwaitParty::Person, "{error}");
+    let ending = ending_awaits(&parsed, FAILED_AT);
+    assert_eq!(
+        ending.person.map(|person| person.action),
+        Some(AwaitAction::SignIn),
+        "{error}"
+    );
+}
+
+/// `auth_required` on a host that can't hold the request while a person signs in: the
+/// plugin is told the final refusal, so it neither sends on a login of its own nor signs
+/// in itself, and the gateway refuses the request; either way the run ends with
+/// `provider_code: auth_required`, on `run.status` and the head alike.
+#[tokio::test]
+async fn auth_required_ends_the_run_asking_the_person_to_sign_in() {
+    let refusal = json!({"code": "auth_required"});
+    // An OpenCode 2 or Pi auth plugin that asks for refusals.
+    let (f, binding, session, fake) = started_with_account_reuse(false, false).await;
+    *fake.answer.lock().unwrap() = Err(refusal.clone());
+    let reply = f
+        .runner
+        .route_account_reply(&session, &question(true))
+        .await;
+    assert_eq!(
+        reply,
+        json!({"choice": null, "refused": {"code": "account_selection_final",
+            "routing_code": "auth_required"}})
+    );
+    let ended = fail(
+        &f,
+        &session,
+        json!({"type": "provider.unknown", "message": "Shared routing refused an account for this request.", "status": 403}),
+    )
+    .await;
+    assert_ends_for_sign_in(ended.error.as_ref().unwrap());
+    let (status, head) = read_end(&f, &binding, &ended.run_id).await;
+    assert_eq!(&status["error"], ended.error.as_ref().unwrap(), "{status}");
+    assert_eq!(
+        head["last_run_error"]["provider_code"], "auth_required",
+        "{head}"
+    );
+
+    // The Claude Code gateway.
+    let (f, _binding, session, fake) = started_with_account_reuse(false, false).await;
+    *fake.answer.lock().unwrap() = Err(refusal);
+    let admission = f
+        .runner
+        .admit_account_until_capacity(
+            &session,
+            "anthropic",
+            "opus",
+            None,
+            None,
+            std::future::pending::<()>(),
+        )
+        .await;
+    assert_eq!(admission, Admission::Refused("auth_required".into()));
+    let ended = fail(
+        &f,
+        &session,
+        json!({"type": "provider.invalid-request", "message": "thalamus gateway: routing refused the session an account (auth_required)", "status": 400}),
+    )
+    .await;
+    assert_ends_for_sign_in(ended.error.as_ref().unwrap());
 }
 
 /// A usage limit routing heard of from the auth plugin's `exhausted` report, for the run's

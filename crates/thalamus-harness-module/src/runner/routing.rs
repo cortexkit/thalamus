@@ -103,6 +103,17 @@ impl Runner {
                 // couldn't be asked at all.
                 let refusals = value["refusals"] == json!(true);
                 let waits_for_capacity = refusals && value["waits_for_capacity"] == json!(true);
+                // A plugin that marks its asks `waits_for_selection: true` waits and asks
+                // again when told routing didn't answer, so a run that holds no account yet
+                // is never sent on the plugin's own login while routing is silent. A plugin
+                // that doesn't is still answered null then, which lets it send on a login
+                // of its own: until every pinned auth plugin ships the flag, refusing it
+                // would fail its runs whenever routing is briefly away (see "When routing
+                // doesn't answer" in docs/harness-llm-runner.md).
+                let waits_for_selection = refusals && value["waits_for_selection"] == json!(true);
+                // The plugin's own deadline for this ask, in milliseconds: routing is
+                // waited for a little less, so the plugin hears the answer before it gives up.
+                let reply_wait = crate::routing::plugin_reply_wait(value["deadline_ms"].as_u64());
                 let selection = self
                     .admit_selection(
                         session,
@@ -114,6 +125,8 @@ impl Runner {
                         super::answers::request_id(value),
                         value["mode"] == "continue",
                         waits_for_capacity,
+                        waits_for_selection,
+                        reply_wait,
                         None::<std::future::Pending<()>>,
                         |selection| refusals && selection.refusal(waits_for_capacity).is_some(),
                     )
@@ -228,6 +241,8 @@ impl Runner {
             request_id,
             false,
             false,
+            false,
+            crate::routing::TIMEOUT,
             None::<std::future::Pending<()>>,
             |_| withholds,
         )
@@ -260,6 +275,8 @@ impl Runner {
             request_id,
             false,
             true,
+            false,
+            crate::routing::TIMEOUT,
             Some(abort),
             |_| true,
         )
@@ -269,7 +286,15 @@ impl Runner {
 
     /// [`Self::admit_account`] with the times and code of routing's refusal kept beside
     /// the admission, for a caller that passes them on. `withholds` decides from routing's
-    /// answer whether the caller sends nothing on it.
+    /// answer whether the caller sends nothing on it. `reply_wait` bounds how long routing
+    /// is waited for on one ask.
+    ///
+    /// `waits_for_selection` is an auth plugin's word that it waits and asks again when
+    /// told routing didn't answer. Such a plugin, on a run that holds no account yet, is
+    /// told so ([`crate::routing::Selection::unanswered`]) rather than given no answer,
+    /// which a plugin reads as leave to send on a login of its own; the run shows the
+    /// wait meanwhile. A run that already holds an account keeps using it, as the plugin
+    /// does when given no answer.
     #[allow(clippy::too_many_arguments)]
     async fn admit_selection(
         &self,
@@ -282,11 +307,22 @@ impl Runner {
         request_id: Option<&str>,
         continues: bool,
         waits_for_capacity: bool,
+        waits_for_selection: bool,
+        reply_wait: std::time::Duration,
         abort: Option<impl Future<Output = ()> + Send>,
         withholds: impl FnOnce(&crate::routing::Selection) -> bool,
     ) -> crate::routing::Selection {
         use crate::routing::Selection;
-        let deadline = tokio::time::Instant::now() + crate::routing::TIMEOUT;
+        let deadline = tokio::time::Instant::now() + reply_wait;
+        // The module couldn't read its own records of the session's runs: no reason for
+        // the host to choose an account itself, so a plugin that waits is told to.
+        let unreadable = || {
+            if waits_for_selection {
+                Selection::unanswered(crate::routing::SELECTION_RETRY_FIRST_MS, None)
+            } else {
+                Selection::of(Admission::Unavailable("store"))
+            }
+        };
         let relay = self
             .store
             .routing
@@ -302,11 +338,9 @@ impl Runner {
         let run = match self.admitted_run(session) {
             Ok(Some(run)) => run,
             Ok(None) => return Selection::of(Admission::NoRun),
-            // The store couldn't say whether a run is active: that is no reason for the
-            // host to choose an account itself.
             Err(error) => {
                 tracing::warn!(target: "routing", session_ref = session, %error, "account_for could not read the session's runs");
-                return Selection::of(Admission::Unavailable("store"));
+                return unreadable();
             }
         };
         // Whether the session is a head, which the router is told (`head_turn`).
@@ -315,7 +349,7 @@ impl Runner {
             Ok(None) => return Selection::of(Admission::NoRun),
             Err(error) => {
                 tracing::warn!(target: "routing", session_ref = session, code = %error.code, error = %error.message, "account_for could not read the session");
-                return Selection::of(Admission::Unavailable("store"));
+                return unreadable();
             }
         };
         // An auth plugin names the provider as its host registers it, which need not be
@@ -402,6 +436,11 @@ impl Runner {
             relay.remember_selection(session, &run.run_id, requested_provider, model, &selection);
             selection
         };
+        let holds_account = || {
+            relay
+                .recorded_choice(session, &run.run_id, provider, model)
+                .is_some()
+        };
         let selection = if let Some(abort) = abort {
             relay.wait_for_capacity(
                 session,
@@ -409,10 +448,17 @@ impl Runner {
                 || ask(tokio::time::Instant::now() + crate::routing::TIMEOUT),
                 abort,
                 || matches!(self.admitted_run(session), Ok(Some(current)) if current.run_id == run.run_id && !current.cancel_requested),
+                holds_account,
                 || self.now(),
             ).await
         } else {
-            ask(deadline).await
+            let selection = ask(deadline).await;
+            if waits_for_selection && selection.unanswered_by_routing() && !holds_account() {
+                let wait = relay.next_selection_wait(session, &run.run_id, self.now());
+                Selection::unanswered(wait.delay_ms, Some(wait))
+            } else {
+                selection
+            }
         };
         // Noted before the run is read again below: a run that ended meanwhile is
         // released there, which drops the note with it.
@@ -447,7 +493,7 @@ impl Runner {
             Err(error) => {
                 relay.run_finished(session, &run.run_id);
                 tracing::warn!(target: "routing", session_ref = session, %error, "account_for could not read the run it asked for");
-                Selection::of(Admission::Unavailable("store"))
+                unreadable()
             }
         }
     }

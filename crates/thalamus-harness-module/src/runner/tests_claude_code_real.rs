@@ -4403,3 +4403,74 @@ async fn real_claude_code_pages_below_a_cut_are_the_whole_reads_after_the_fill()
     assert!(compared >= 3, "{compared} entries below the cut");
     println!("{compared} entries below the cut equal the whole read's after the fill");
 }
+
+/// Routing doesn't answer the first model request of a run that holds no account yet. The
+/// gateway holds the request rather than sending it on a subscription of its own choosing;
+/// the run shows it active and waiting on routing. Once routing answers, the request goes
+/// out once, on routing's account, and the run completes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_routing_silence_holds_the_first_request_until_routing_answers() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let rig = Rig::start("cc-selection-wait").await;
+    let routed = rig.route_through_gateway().await;
+    routed.fake.unreachable.store(true, Relaxed);
+    routed.answer([text_reply("Answered once routing came back.")]);
+    let binding = rig.binding("cc-silent");
+    let run = rig
+        .start_run(
+            &binding,
+            json!({"prompt": "SILENT_ROUTING", "send_id": "silent", "model": model(), "plan": plan()}),
+        )
+        .await;
+    let waiting = tokio::time::timeout(std::time::Duration::from_secs(60), async {
+        loop {
+            let status = rig
+                .call(&binding, "run.status", json!({"run_id": run}))
+                .await;
+            if status["awaits"]["reason"] == "account_selection_unavailable" {
+                break status;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the run never showed it waits on routing");
+    assert_eq!(waiting["state"], "active", "{waiting}");
+    assert_eq!(waiting["awaits"]["party"], "runner", "{waiting}");
+    assert!(
+        routed.tokens().is_empty(),
+        "the request went out before routing answered"
+    );
+    routed.fake.unreachable.store(false, Relaxed);
+    let ended = settle(&rig.runner, &binding, &run, 60).await;
+    assert_eq!(ended["state"], "completed", "{ended}");
+    assert!(ended.get("awaits").is_none(), "{ended}");
+    assert_eq!(routed.tokens().len(), 1, "{:?}", routed.tokens());
+}
+
+/// Routing answers that the only usable account needs a new sign-in. The gateway sends
+/// nothing to the provider, and the run ends with `provider_code: auth_required`, which
+/// asks the person to sign in.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_auth_required_ends_the_run_for_a_sign_in() {
+    let rig = Rig::start("cc-sign-in").await;
+    let routed = rig.route_through_gateway().await;
+    *routed.fake.answer.lock().unwrap() = Err(json!({"code": "auth_required"}));
+    let binding = rig.binding("cc-sign-in");
+    let ended = rig
+        .turn(
+            &binding,
+            json!({"prompt": "SIGN_IN_TURN", "send_id": "sign-in", "model": model(), "plan": plan()}),
+        )
+        .await;
+    assert_eq!(ended["state"], "error", "{ended}");
+    assert_eq!(ended["error"]["provider_code"], "auth_required", "{ended}");
+    assert_eq!(ended["error"]["class"], "auth_required", "{ended}");
+    assert!(
+        routed.tokens().is_empty(),
+        "a request went to the provider: {:?}",
+        routed.tokens()
+    );
+}

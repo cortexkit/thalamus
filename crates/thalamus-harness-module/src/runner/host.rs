@@ -883,6 +883,18 @@ pub trait Host: Send + Sync {
     ) -> Result<(), crate::Error> {
         Ok(())
     }
+    /// Whether the host shows that it holds a prompt handed over as `message` and not yet
+    /// stored, to run later (OpenCode 2 parks such prompts in the session's inbox). Read
+    /// without changing anything. `Ok(false)` from a host that holds no such prompts; an
+    /// error when the host couldn't be asked.
+    async fn holds_unstored(
+        &self,
+        _key: &str,
+        _session: &SessionId,
+        _message: &str,
+    ) -> Result<bool, crate::Error> {
+        Ok(false)
+    }
     /// Whether this host can run a model of `provider`. A host that can't would refuse
     /// the prompt only after the send was admitted, so admission asks first.
     fn serves_provider(&self, _provider: &str) -> bool {

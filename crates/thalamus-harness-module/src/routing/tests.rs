@@ -407,6 +407,7 @@ async fn routing_capacity_past_reset_backs_off_until_routing_changes_its_answer(
         },
         pending(),
         || true,
+        || false,
         || 10_000,
     ));
     assert!(futures_util::poll!(&mut wait).is_pending());
@@ -527,6 +528,7 @@ async fn routing_capacity_wait_repeats_the_question_at_reset_or_stops() {
             ),
             abort.notified(),
             || active.get(),
+            || false,
             || clock.get(),
         ));
         let context = &mut Context::from_waker(Waker::noop());
@@ -4458,6 +4460,29 @@ fn each_account_event_builds_its_run_error() {
             "provider_code": "account_selection_refused"})
     );
     assert_eq!(
+        error(AccountEvent::Selection(SelectionWait {
+            since_ms: 1_000,
+            next_ms: 3_000,
+            delay_ms: 2_000,
+        })),
+        json!({"class": "transient",
+            "message": "no account could be chosen for the run's model request; continue the work later",
+            "provider_code": "account_selection_refused",
+            "routing_code": "account_selection_unavailable"})
+    );
+    assert_eq!(
+        error(AccountEvent::Refused {
+            code: "auth_required".into(),
+            provider_code: "auth_required",
+            retry_after_secs: None,
+            resets_at_ms: None,
+            withheld: true,
+        }),
+        json!({"class": "auth_required",
+            "message": "the account for the run's model request needs a new sign-in; continue the work once the person has signed in",
+            "provider_code": "auth_required", "routing_code": "auth_required"})
+    );
+    assert_eq!(
         error(AccountEvent::Limit {
             resets_at_ms: Some(9_000),
             status: Some(429),
@@ -4599,10 +4624,20 @@ async fn account_events_build_a_run_error_only_when_they_explain_its_end() {
         Some(AccountEvent::Unreachable { withheld: true })
     );
     fake.unreachable.store(false, Relaxed);
-    // A sign-in routing asks for is no account wait: it clears what came before.
+    // A sign-in routing asks for ends a run whose request was withheld for it, asking the
+    // person to sign in: no host here can hold the request while they do.
     *fake.answer.lock().unwrap() = Err(json!({"code": "auth_required"}));
     ask(true).await;
-    assert_eq!(relay.account_wait("s", "r"), None);
+    assert_eq!(
+        relay.account_wait("s", "r"),
+        Some(AccountEvent::Refused {
+            code: "auth_required".into(),
+            provider_code: "auth_required",
+            retry_after_secs: None,
+            resets_at_ms: None,
+            withheld: true,
+        })
+    );
     // A `served` report clears the session's runs even when it matches no admission, as
     // when a plugin sent on an account of its own.
     *fake.answer.lock().unwrap() = Err(json!({"code": "account_selection_unavailable"}));

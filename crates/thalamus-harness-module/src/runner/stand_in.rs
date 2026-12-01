@@ -72,7 +72,8 @@ pub(crate) struct StandInHost {
     /// Handed prompts the host holds to run later without having stored them, as OpenCode
     /// 2 parks prompts in a session's inbox; `withdraw_unstored` removes them.
     pub parked: Mutex<BTreeSet<String>>,
-    /// While set, `withdraw_unstored` fails as a host that can't be asked would.
+    /// While set, `withdraw_unstored` and `holds_unstored` fail as a host that can't be
+    /// asked would.
     pub fail_withdraw: Mutex<bool>,
     /// Leave the next delivery handed to the host without landing it.
     pub hold_next_handoff: Mutex<bool>,
@@ -866,6 +867,23 @@ impl host::Host for StandInHost {
             session.inbox.retain(|(_, id, _)| id != message);
         }
         Ok(())
+    }
+    async fn holds_unstored(
+        &self,
+        _key: &str,
+        session: &SessionId,
+        message: &str,
+    ) -> Result<bool, crate::Error> {
+        if *self.fail_withdraw.lock().unwrap() {
+            return Err("the host could not be asked".into());
+        }
+        Ok(self.parked.lock().unwrap().contains(message)
+            || self
+                .sessions
+                .lock()
+                .unwrap()
+                .get(&session.0)
+                .is_some_and(|session| session.inbox.iter().any(|(_, id, _)| id == message)))
     }
     async fn newest(
         &self,

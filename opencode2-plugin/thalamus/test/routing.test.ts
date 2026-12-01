@@ -21,11 +21,14 @@ test("an account request goes to the module for its session, and a valid choice 
   assert.deepEqual(choice, { account_id: "acct_1", credential_id: "cred_1" });
   assert.deepEqual(calls, [{
     path: "/oc2/routing",
-    body: { session_id: "ses_a", op: "account_for", provider: "anthropic", model: "claude-opus-5-5", hold_wait_max_s: 30 },
+    body: { session_id: "ses_a", op: "account_for", provider: "anthropic", model: "claude-opus-5-5", hold_wait_max_s: 30, deadline_ms: MAX_DEADLINE_MS },
     ms: MAX_DEADLINE_MS,
   }]);
   await handle.accountFor({ provider: "anthropic", modelId: "m" }, { deadlineMs: 50_000 });
   assert.equal(calls[1]!.ms, MAX_DEADLINE_MS, "no call waits past the cap");
+  assert.equal(calls[1]!.body.deadline_ms, MAX_DEADLINE_MS, "the module is told the deadline the call has");
+  await handle.accountFor({ provider: "anthropic", modelId: "m" }, { deadlineMs: 1500 });
+  assert.equal(calls[2]!.body.deadline_ms, 1500, "the module is told a shorter caller deadline");
 });
 
 test("an aborted signal answers null at once, and hands back a choice that arrives after or with the abort", async () => {
@@ -100,7 +103,7 @@ test("a continuation sends the reuse bypass and candidates, not selection eviden
   assert.deepEqual(await handleFor("ses_a").accountFor({ ...followUp, provider: "anthropic", modelId: "m", candidates, refusals: true }), {
     refused: { code: "account_selection_final", routing_code: "account_unservable", reason: "candidates_disjoint" },
   });
-  assert.deepEqual(bodies, [{ session_id: "ses_a", op: "account_for", provider: "anthropic", model: "m", mode: "continue", candidates, refusals: true }]);
+  assert.deepEqual(bodies, [{ session_id: "ses_a", op: "account_for", provider: "anthropic", model: "m", mode: "continue", candidates, refusals: true, deadline_ms: MAX_DEADLINE_MS }]);
 });
 
 test("a transient backoff report is passed through verbatim", () => {
@@ -125,7 +128,7 @@ test("only a nonempty warm credential hint is forwarded without changing the acc
     assert.deepEqual(await handle.accountFor({ provider: "anthropic", modelId: "m", hold_wait_max_s: 30,
       refusals: true, ...(hint === undefined ? {} : { warm_credential: hint as string }) }), { account_id: "acct" });
     assert.deepEqual(bodies.at(-1), { session_id: "ses_a", op: "account_for", provider: "anthropic", model: "m",
-      hold_wait_max_s: 30, refusals: true, ...(hint === "x" ? { warm_credential: "x" } : {}) });
+      hold_wait_max_s: 30, refusals: true, ...(hint === "x" ? { warm_credential: "x" } : {}), deadline_ms: MAX_DEADLINE_MS });
   }
 });
 
@@ -170,10 +173,25 @@ test("a plugin that waits out a capacity cap says so, and is told the cap is ful
   });
   // The flag goes to the module; the plugin's own request id does not, so each ask is a
   // new question for routing.
-  assert.deepEqual(bodies[0], { session_id: "ses_a", op: "account_for", provider: "anthropic", model: "m", refusals: true, waits_for_capacity: true });
+  assert.deepEqual(bodies[0], { session_id: "ses_a", op: "account_for", provider: "anthropic", model: "m", refusals: true, waits_for_capacity: true, deadline_ms: MAX_DEADLINE_MS });
   // Only exactly `true` says the plugin waits.
   await handle.accountFor({ ...request, waits_for_capacity: "yes" as unknown as boolean } as typeof request);
   assert.equal("waits_for_capacity" in bodies[1]!, false);
+});
+
+test("a plugin that waits for an answer says so, and is told when to ask again", async () => {
+  const bodies: Record<string, unknown>[] = [];
+  const refused = { code: "account_selection_refused", routing_code: "account_selection_unavailable", retry_after_secs: 2 };
+  installRouting(fake<ModuleCall>(async (_path: string, body: Record<string, unknown>) => { bodies.push(body); return { choice: null, refused }; }));
+  const handle = handleFor("ses_a");
+  const request = { provider: "anthropic", modelId: "m", refusals: true, waits_for_selection: true };
+  assert.deepEqual(await handle.accountFor(request, { deadlineMs: 1500 }), { refused });
+  assert.deepEqual(bodies[0], { session_id: "ses_a", op: "account_for", provider: "anthropic", model: "m", refusals: true, waits_for_selection: true, deadline_ms: 1500 });
+  // The flag means nothing without `refusals: true`, and only exactly `true` says so.
+  await handle.accountFor({ ...request, refusals: false });
+  assert.equal("waits_for_selection" in bodies[1]!, false);
+  await handle.accountFor({ ...request, waits_for_selection: "yes" as unknown as boolean });
+  assert.equal("waits_for_selection" in bodies[2]!, false);
 });
 
 test("reports are numbered per session in the order they were made", async () => {

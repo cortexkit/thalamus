@@ -34,6 +34,25 @@ async fn withdraw_parked(
     Ok(Some(parked))
 }
 
+/// Whether message `message` waits in the inbox of session `session` on `client`'s server,
+/// handed and not yet run, read without changing it. An error when the server doesn't hold
+/// the session or couldn't be asked.
+pub(super) async fn waits_parked(
+    client: &Client,
+    session: &str,
+    message: &str,
+) -> Result<bool, crate::Error> {
+    let inbox = client
+        .request("GET", &format!("/api/session/{session}/inbox"), None)
+        .await?
+        .ok_or("session_unknown")?;
+    Ok(inbox
+        .as_array()
+        .ok_or("inbox list unreadable")?
+        .iter()
+        .any(|item| item["id"] == message))
+}
+
 /// The server that follows an ended one, reached before the ended one's runs end
 /// ([`Opencode2Host::end_runs`]). It opens the ended server's data folder: a message the
 /// ended server stored is stored here, and a prompt it was handed and never ran still waits

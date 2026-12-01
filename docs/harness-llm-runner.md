@@ -534,6 +534,8 @@ there is one, and otherwise places the note according to the provider's message-
   | The same, with `account_selection_unavailable`, `pin_generation_conflict`, `store_error`, `internal_error` | `account_selection_refused` | `transient` | routing's code | as routing named it |
   | The same, with any other code, including one this module doesn't know | `account_selection_final` | `permanent` | routing's code | as routing named it |
   | Routing couldn't be reached, didn't answer in time or answered something unreadable, and the module sent nothing | `account_selection_refused` | `transient` | absent | absent |
+  | The same, on a run that held no account yet, while the module held the request to ask again (see "When routing doesn't answer" below) | `account_selection_refused` | `transient` | `account_selection_unavailable` | absent |
+  | Routing answered `auth_required` (the only usable account needs a new sign-in) and the module sent nothing | `auth_required` | `auth_required` | `auth_required` | absent |
   | The account the run was admitted on reached its usage limit: an auth plugin's `exhausted` report routing accepted for that admission, or the Claude Code gateway's own 429 | `account_limit_exhausted` | `transient` | absent | the reset time the report or the gateway carried |
 
   Routing's `retry_after_s` (or `retry_after_secs`) becomes `retry_after_secs`, when to
@@ -629,6 +631,90 @@ OpenCode 2 also accepts `hold_wait_max_s`. The accessor relays these to the modu
 `/oc2/routing` or `/pi/routing` endpoint as
 `{op: "account_for", provider, model, warm_credential?, candidates?, hold_wait_max_s?, refusals?, waits_for_capacity?, mode?}`
 (OpenCode 2 also includes `session_id`; Pi uses its attached session scope).
+Both accessors also send `deadline_ms`, the plugin's own deadline for the ask (at most
+2 s). The module waits for routing 300 ms less than that (and never more than 2 s), so its
+answer reaches the plugin before the plugin gives up on the ask and reads it as no
+answer.
+
+### When routing doesn't answer
+
+Routing gives no answer when its route can't be opened, when the daemon refuses the
+request before routing reads it (`route_busy`, `module_warming`, `module_reloading`,
+`target_unavailable` and the like), when the module's wait for the reply runs out, when
+the reply can't be read, or when the module can't read its own records of the run. The
+llm-runner contract (§12.1) counts that as `account_selection_unavailable`: the run must
+not go out on a credential the runner chose itself. Only routing's answered
+`account_selection_disabled` means "use your own credential", as does a stack with no
+routing module at all.
+
+- **A run that already holds an account** keeps it: the plugin is answered `null` as
+  before and goes on with the login it is using, and the Claude Code gateway answers
+  503, so Claude Code retries the request.
+- **A run with no account yet, on Claude Code**: the gateway holds the request and asks
+  routing again after 1 s, doubling the wait each time routing stays silent, up to 30 s.
+  Meanwhile `run.status` and the head show the run `active` with
+  `awaits {party: "runner", reason: "account_selection_unavailable", since_ms, next_ms}`.
+  The wait ends when routing answers, the request is abandoned (Claude Code gives up on a
+  request without response headers after a few minutes and sends it again, which waits
+  the same way), the run is cancelled or ends, or the module stops.
+- **A run with no account yet, on OpenCode 2 or Pi**, for a plugin that asks with
+  `refusals: true` and `waits_for_selection: true`: the plugin is told
+  `{refused: {code: "account_selection_refused", routing_code:
+  "account_selection_unavailable", retry_after_secs}}`, with the same 1 s to 30 s
+  backoff, and asks again after that long. The run shows the same `awaits` meanwhile.
+- **A plugin that doesn't send `waits_for_selection`** is still answered `null`, and may
+  send on a login of its own. This is a deliberate transition: a plugin that can't wait
+  would fail the run on the refusal instead. It ends once every pinned auth plugin
+  re-asks on that refusal and sends the flag.
+
+If the run ends while it waits, its error is `account_selection_refused` with
+`routing_code: "account_selection_unavailable"`.
+
+### A plugin naming the run's error
+
+An auth plugin can't set a run error's `provider_code` on OpenCode 2, but OpenCode 2
+keeps the body of the provider response a plugin returns instead of sending the request.
+When its own cap ends a wait for an account, or a sign-in is needed, the plugin returns a
+response (status `400` or its usual one, `application/json`) whose body is
+`{"type":"error","error":{"type":"cortexkit.runner_error","provider_code":"account_selection_refused","message":"<text>"}}`,
+or the same with `provider_code: "auth_required"`. The run's error then has that
+`provider_code`, the contract's class for it (`transient`, or `auth_required`) and the
+plugin's message; every other member is ignored. Only a body that is JSON with exactly
+that `error.type` and one of those two codes counts; anything else is read as before,
+and a provider's length refusal still ends the run `context_overflow`. Pi keeps no
+response body: pi-ai writes `<status>: <body>` into the turn's `errorMessage`, and the
+same rule reads the body from there.
+
+A plugin whose cap fires inside account choice, before anything is sent, can only
+throw. OpenCode 2 records a thrown hook error as the turn's session error of type
+`unknown`, with no status and no body. Under that type, and only when the whole message
+is exactly one of these texts (llm-runner §6.1), the run's error takes the named code,
+its contract class and the text as its message:
+
+| Message | `provider_code` |
+|---|---|
+| `No account is available yet. The wait for an account ended; send the message again to keep waiting.` | `account_selection_refused` |
+| `The account for this agent needs a new sign-in. Sign in again, then send the message again.` | `auth_required` |
+
+They mirror `@cortexkit/common-auth/routing-accessor`'s `SELECTION_WAIT_ENDED_MESSAGE`
+and `SIGN_IN_REQUIRED_MESSAGE`, which change only after this module accepts new text.
+The same text with anything added or removed, or under another error type, is read as
+before.
+
+### Sign-in a host can't hold
+
+When routing answers `auth_required` (the only usable account needs a new sign-in), none
+of these hosts can hold the request while a person signs in, so the module doesn't
+declare `account_continue_signed_out` and never sends a `signed_out` continuation. A
+plugin that asks with `refusals: true` is told `{refused: {code:
+"account_selection_final", routing_code: "auth_required"}}` and sends nothing; the Claude
+Code gateway refuses the request with a 400 Claude Code doesn't retry. The run ends
+`error` with `provider_code: "auth_required"` (class `auth_required`), whose expected
+party is the person, to sign in (`errors::expected_party`). Work continues with an
+ordinary new send once the person has signed in. No `credential_refused` is sent for an
+OAuth sign-in. An unreachable vault or unreachable routing is not this case: routing's
+silence gets the account wait above, and the Claude Code gateway answers an unreachable
+vault with a 503 Claude Code retries.
 
 Per-run reuse stays off until hosts receive an anthropic-auth update that switches logins only
 by asking `continue` or removing the old login from `candidates`. Earlier versions

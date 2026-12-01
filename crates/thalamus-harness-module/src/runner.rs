@@ -65,6 +65,7 @@ mod plan_view;
 mod promote;
 pub(crate) mod provisional_reply;
 pub(crate) mod read;
+mod reattach_evidence;
 mod record_patch;
 mod recovery;
 mod restart;
@@ -1969,6 +1970,10 @@ pub struct Runner {
     host_drains: host_drain::Drains,
     live_events: Mutex<BTreeMap<String, subscribe::DisplayState>>,
     run_waits: Mutex<host_retry::RunWaits>,
+    /// Per session on a held host, what this instance still has to settle of the
+    /// deliveries it found handed but unproven when it reattached to that host after a
+    /// restart ([`reattach_evidence`]).
+    reattach_evidence: reattach_evidence::Windows,
     restart_display_gaps: BTreeMap<String, Cursor>,
     /// Each session's plan tool calls handed out since its newest stored reply.
     dispatched_calls: dispatched_calls::DispatchedCalls,
@@ -2440,6 +2445,7 @@ impl Runner {
             command_tasks: user_commands::Tasks::new(weak.clone(), commands_started),
             live_events: Mutex::new(BTreeMap::new()),
             run_waits: Mutex::new(BTreeMap::new()),
+            reattach_evidence: Default::default(),
             restart_display_gaps,
             dispatched_calls: Default::default(),
             daemon_upgrade,

@@ -1167,24 +1167,35 @@ impl Runner {
                 if let Some((written, ())) = self.write_patch(session_ref, &patch, |_, _| Ok(()))? {
                     self.publish_billing_change(Some(billing::declared_part(&read)), &written)?;
                 }
+                // Reattached: what the host was handed before the restart and hasn't
+                // shown landing is settled from the host's evidence within a bound.
+                let unproven = self.handed_unproven(session_ref, &session)?;
+                self.reattach_evidence
+                    .open(session_ref, Some(self.now()), unproven);
             }
             Err(failure) if !failure.permanent => {
                 self.host_waiting(session_ref, Some("host_start_failed"))?;
                 return Err(failure.into());
             }
-            Err(failure) => match self.host_for(&session)?.awaiting_reattach(&failure.reason) {
-                Some(waiting) => {
-                    self.host_waiting(session_ref, Some("host_unreachable"))?;
-                    tracing::info!(target: "runner", session_ref, code = %failure.reason, "{waiting}");
+            Err(failure) => {
+                // The host doesn't know the session yet: the bound on what it was handed
+                // before the restart starts once the host is read again.
+                let unproven = self.handed_unproven(session_ref, &session)?;
+                self.reattach_evidence.open(session_ref, None, unproven);
+                match self.host_for(&session)?.awaiting_reattach(&failure.reason) {
+                    Some(waiting) => {
+                        self.host_waiting(session_ref, Some("host_unreachable"))?;
+                        tracing::info!(target: "runner", session_ref, code = %failure.reason, "{waiting}");
+                    }
+                    // Nothing says this session resumes: it stays as it is, and its runs end
+                    // only from its host's evidence.
+                    None => {
+                        self.settle_restart_wait(session_ref, Some(&failure.reason))?;
+                        tracing::warn!(target: "runner", session_ref, code = %failure.reason,
+                            "a session on a held host was refused its resume for good; it is left as it is, its runs ending only from its host's evidence");
+                    }
                 }
-                // Nothing says this session resumes: it stays as it is, and its runs end
-                // only from its host's evidence.
-                None => {
-                    self.settle_restart_wait(session_ref, Some(&failure.reason))?;
-                    tracing::warn!(target: "runner", session_ref, code = %failure.reason,
-                        "a session on a held host was refused its resume for good; it is left as it is, its runs ending only from its host's evidence");
-                }
-            },
+            }
         }
         self.drain_deferred_interrupts(session_ref, guard).await?;
         // Recovery is done once the session resumed: it seals nothing, so its first
@@ -2357,13 +2368,61 @@ impl Runner {
                     )?;
             }
             let mut not_sent = matches!(receipt.state, ReceiptState::NotSent { .. });
+            // A prompt this held host was handed before a module restart, neither landed
+            // nor refused yet: its evidence is gathered only until the first complete read
+            // of the host after reattach, or the bound after reattach, and then it settles
+            // `outcome_unknown` unless the host showed it (`reattach_evidence`).
+            let mut reattach_settled = false;
+            if holder_managed
+                && !not_sent
+                && send.delivered.is_none()
+                && matches!(
+                    receipt.state,
+                    ReceiptState::HandedToHost | ReceiptState::OutcomeUnknown
+                )
+            {
+                // A host read now is one the module is attached to again.
+                let read_host = matches!(state, host::HostState::Idle | host::HostState::Busy);
+                if read_host {
+                    self.reattach_evidence.attached(session_ref, now);
+                }
+                let due = self
+                    .reattach_evidence
+                    .due(session_ref, &send.delivery_id, now)
+                    .filter(|due| read_host || *due == super::reattach_evidence::Due::Now);
+                if let Some(due) = due {
+                    let shown = if read_host {
+                        point_read = true;
+                        self.reattach_shows(session_ref, guard, &session, &host.id, &receipt)
+                            .await?
+                    } else {
+                        None
+                    };
+                    let settle = match shown {
+                        Some(true) => false,
+                        Some(false) => true,
+                        None => due == super::reattach_evidence::Due::Now,
+                    };
+                    if shown == Some(true) {
+                        self.reattach_evidence.close(session_ref, &send.delivery_id);
+                    } else if settle {
+                        receipt = self.settle_reattached_unknown(&send.delivery_id, now)?;
+                        reattach_settled = receipt.state == ReceiptState::OutcomeUnknown;
+                        self.reattach_evidence.close(session_ref, &send.delivery_id);
+                        tracing::info!(target: "runner", session = session_ref, send = %send.send_id,
+                            complete_read = shown.is_some(), settled = reattach_settled,
+                            "a prompt handed to a held host before the restart showed no landing after reattach; its outcome is unknown and it is never handed again");
+                    }
+                }
+            }
             if !not_sent && receipt.state == ReceiptState::OutcomeUnknown {
                 // A host its holder keeps settles the delivery itself: a landing found in
                 // its history, or its end proven by its holder (`held_ends`). No module
                 // clock gives up on it while the host may still take the prompt, so such a
-                // delivery has no reconcile deadline.
+                // delivery has no reconcile deadline, except one handed before a restart,
+                // which settles now once its evidence after reattach is in.
                 let deadline = match send.reconcile_deadline_ms {
-                    _ if holder_managed => None,
+                    _ if holder_managed => reattach_settled.then_some(now),
                     Some(deadline) => Some(deadline),
                     None => {
                         let deadline = now.saturating_add(DELIVERY_RECONCILE_WAIT_MS);

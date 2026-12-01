@@ -2635,6 +2635,178 @@ export default function anthropicAuthStandIn(pi) {
     hosted.shutdown().await;
 }
 
+/// A Pi run whose auth plugin waits when routing doesn't answer (`refusals` and
+/// `waits_for_selection`), on a run that holds no account yet, while routing is silent:
+/// over the real extension and module the plugin is told to ask again after 1 s and then
+/// 2 s, the run shows that wait while it stays active, and once routing answers the plugin
+/// gets routing's account and the run completes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
+async fn real_hosted_pi_head_routing_silence_holds_the_first_request_until_routing_answers() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let rig = rig().await;
+    let package = rig
+        .home
+        .join("auth/node_modules/@cortexkit/pi-anthropic-auth");
+    std::fs::write(
+        package.join("index.js"),
+        r#"import { writeFileSync } from "node:fs";
+export default function anthropicAuthStandIn(pi) {
+  let asked = false;
+  pi.on("context", async (_event, ctx) => {
+    if (asked) return;
+    const handle = globalThis[Symbol.for("cortexkit.routing")]?.(ctx.sessionManager.getSessionId());
+    if (!handle) return;
+    asked = true;
+    const answers = [];
+    for (;;) {
+      const answer = await handle.accountFor(
+        { provider: "anthropic", modelId: "claude-opus-5-5", refusals: true, waits_for_selection: true });
+      answers.push(answer);
+      writeFileSync(`${process.env.HOSTED_TEST_PROBE}.answers`, JSON.stringify(answers));
+      if (answer?.refused?.routing_code !== "account_selection_unavailable") break;
+      await new Promise((resolve) => setTimeout(resolve, answer.refused.retry_after_secs * 1000));
+    }
+  });
+}
+"#,
+    )
+    .unwrap();
+    let runner = open_tests::runner(&rig.f);
+    let fake = crate::routing::tests::Fake::new();
+    fake.unreachable.store(true, Relaxed);
+    runner.set_routing(crate::routing::Relay::new(fake.clone()));
+    let hosted = rig.start().await;
+    let core = rig.core();
+    rig.adopt(&runner, false).await;
+    let turn = open_tests::went_out(
+        &runner,
+        &core,
+        &json!({"send_id": "silent", "prompt": "SILENT_ROUTING hello"}),
+    )
+    .await;
+    let answers = format!("{}.answers", rig.probe.display());
+    let told = |path: &str| -> Vec<Value> {
+        std::fs::read_to_string(path)
+            .ok()
+            .and_then(|text| serde_json::from_str(&text).ok())
+            .unwrap_or_default()
+    };
+    until("two waits told to the auth plugin", 30, &rig.stderr, || {
+        told(&answers).len() >= 2
+    })
+    .await;
+    let status = open_tests::call_as(
+        &runner,
+        &core,
+        "run.status",
+        json!({"run_id": turn["run_id"]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status["state"], "active", "{status}");
+    assert_eq!(
+        status["awaits"]["reason"], "account_selection_unavailable",
+        "{status}"
+    );
+    *fake.answer.lock().unwrap() =
+        Ok(json!({"account": {"account_id": "a", "credential_id": "c"}}));
+    fake.unreachable.store(false, Relaxed);
+    let status = ended(&runner, &core, &turn["run_id"], 60).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let answers = told(&answers);
+    for (answer, secs) in answers.iter().zip([1.0, 2.0]) {
+        assert_eq!(
+            answer["refused"]["code"], "account_selection_refused",
+            "{answers:?}"
+        );
+        assert_eq!(
+            answer["refused"]["routing_code"], "account_selection_unavailable",
+            "{answers:?}"
+        );
+        assert_eq!(
+            answer["refused"]["retry_after_secs"].as_f64(),
+            Some(secs),
+            "{answers:?}"
+        );
+    }
+    assert_eq!(
+        answers.last().unwrap()["account_id"],
+        "a",
+        "the plugin never got routing's account: {answers:?}"
+    );
+    hosted.shutdown().await;
+}
+
+/// A Pi run whose routing answers that the only usable account needs a new sign-in: the
+/// plugin is told the final refusal over the real extension and module, and the run ends
+/// with `provider_code: auth_required`, which asks the person to sign in. (The stand-in
+/// model fails the request, as a plugin told so would.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
+async fn real_hosted_pi_head_auth_required_ends_the_run_for_a_sign_in() {
+    let rig = rig().await;
+    let package = rig
+        .home
+        .join("auth/node_modules/@cortexkit/pi-anthropic-auth");
+    std::fs::write(
+        package.join("index.js"),
+        r#"import { writeFileSync } from "node:fs";
+export default function anthropicAuthStandIn(pi) {
+  let asked = false;
+  pi.on("context", async (_event, ctx) => {
+    if (asked) return;
+    const handle = globalThis[Symbol.for("cortexkit.routing")]?.(ctx.sessionManager.getSessionId());
+    if (!handle) return;
+    asked = true;
+    const answer = await handle.accountFor(
+      { provider: "anthropic", modelId: "claude-opus-5-5", refusals: true });
+    writeFileSync(`${process.env.HOSTED_TEST_PROBE}.refused`, JSON.stringify(answer));
+  });
+}
+"#,
+    )
+    .unwrap();
+    let runner = open_tests::runner(&rig.f);
+    let fake = crate::routing::tests::Fake::new();
+    *fake.answer.lock().unwrap() = Err(json!({"code": "auth_required"}));
+    runner.set_routing(crate::routing::Relay::new(fake));
+    let hosted = rig.start().await;
+    let core = rig.core();
+    rig.adopt(&runner, false).await;
+    let turn = open_tests::went_out(
+        &runner,
+        &core,
+        &json!({"send_id": "sign-in", "prompt": "LIMIT_429 please"}),
+    )
+    .await;
+    let status = ended(&runner, &core, &turn["run_id"], 60).await;
+    assert_eq!(status["state"], "error", "{status}");
+    let told = format!("{}.refused", rig.probe.display());
+    until("the auth plugin's account answer", 20, &rig.stderr, || {
+        Path::new(&told).exists()
+    })
+    .await;
+    let told: Value = serde_json::from_str(&std::fs::read_to_string(&told).unwrap()).unwrap();
+    assert_eq!(
+        told,
+        json!({"refused": {"code": "account_selection_final", "routing_code": "auth_required"}})
+    );
+    assert_eq!(
+        status["error"]["provider_code"], "auth_required",
+        "{status}"
+    );
+    assert_eq!(status["error"]["class"], "auth_required", "{status}");
+    let head = open_tests::call_as(&runner, &core, "session.head", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(
+        head["last_run_error"]["provider_code"], "auth_required",
+        "{head}"
+    );
+    hosted.shutdown().await;
+}
+
 /// Each content block of `messages` with its message's index, its own index and its
 /// message's role. A message whose content is not a list counts as one block.
 fn message_blocks(messages: &Value) -> Vec<(usize, usize, String, Value)> {

@@ -4,7 +4,8 @@
 // the module, which asks routing under the head's session scope. Anything else gets
 // `null`, and the plugin keeps its own choice. A plugin that asks with `refusals: true` is
 // also told when routing refused the request an account, as `{refused: {...}}`, and then
-// sends nothing; a router that couldn't be asked still answers `null`. The same handle
+// sends nothing; a router that couldn't be asked still answers `null`, unless the plugin
+// also asked with `waits_for_selection` (see `AccountRequest`). The same handle
 // lists the session's turn notes (`turn_notes()`), which the Anthropic auth plugin places
 // in the request it writes, and takes its reports about them. It lists the session's plan
 // notes too (`plan_notes()`, head/plan-notes.ts), which the same plugin places after the
@@ -41,7 +42,12 @@ export const MAX_DEADLINE_MS = 2000;
 // again at the time the refusal names; each ask reaches routing as a new question. Only
 // such an ask is told `concurrency_full`; any other gets the final refusal, so a plugin
 // that would read an unknown code as silence never sends past the cap.
-export type AccountRequest = { provider?: string; modelId?: string; hold_wait_max_s?: number; warm_credential?: string; candidates?: unknown; refusals?: boolean; waits_for_capacity?: boolean; mode?: string };
+// A plugin that also waits when routing doesn't answer marks its asks
+// `waits_for_selection: true`: on a run that holds no account yet it is then told
+// `account_selection_refused` (routing code `account_selection_unavailable`) with
+// `retry_after_secs`, and asks again after that long, instead of getting `null` and
+// sending on a login of its own.
+export type AccountRequest = { provider?: string; modelId?: string; hold_wait_max_s?: number; warm_credential?: string; candidates?: unknown; refusals?: boolean; waits_for_capacity?: boolean; waits_for_selection?: boolean; mode?: string };
 // The handle the routing accessor answers for one session.
 export type RoutingHandle = {
   accountFor(request: AccountRequest | undefined, options?: { deadlineMs?: number; signal?: AbortSignal }): Promise<RoutingChoice | RoutingRefusal | null>;
@@ -203,6 +209,10 @@ export function installRouting({ session, turnNotes = () => [], planNotes = () =
               ...(request?.candidates === undefined ? {} : { candidates: request.candidates }),
               ...(request?.mode === "continue" ? { mode: "continue" as const } : {}),
               ...(request?.waits_for_capacity === true ? { waits_for_capacity: true as const } : {}),
+              ...(asks && request?.waits_for_selection === true ? { waits_for_selection: true as const } : {}),
+              // The module waits on routing a little less than this, so its answer, a
+              // refusal to wait on included, reaches the plugin before the plugin gives up.
+              deadline_ms: wait,
               ...named },
             wait,
           );

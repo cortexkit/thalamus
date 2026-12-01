@@ -161,12 +161,14 @@ async fn real_claude_code_runs_refused_an_account_end_with_routings_answer() {
     );
 }
 
-/// Routing can't be reached: the gateway answers Claude Code without forwarding, as for a
-/// refusal, and Claude Code's retries meet the same. The run ends as a selection refused,
-/// an account wait, with no routing code, since routing said nothing.
+/// Routing can't be reached, and the run holds no account yet. The gateway forwards
+/// nothing and doesn't end the run either: it holds Claude Code's request and asks routing
+/// again (llm-runner §12.1, "Routing that does not answer"), while the run shows it
+/// waits on routing. The run ends only by an answer, its cancel or its own limits; here
+/// its cancel, and no request ever reached the model.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
-async fn real_claude_code_run_with_routing_unreachable_ends_as_a_selection_refused() {
+async fn real_claude_code_run_with_routing_unreachable_waits_until_cancelled() {
     use std::sync::atomic::Ordering::Relaxed;
     let rig = Rig::start("real-claude-code-account-unreachable").await;
     let routed = rig.route_through_gateway().await;
@@ -179,11 +181,33 @@ async fn real_claude_code_run_with_routing_unreachable_ends_as_a_selection_refus
                 "model": model(), "plan": plan()}),
         )
         .await;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    let waiting = loop {
+        let status = rig
+            .call(&binding, "run.status", json!({"run_id": run}))
+            .await;
+        if status["awaits"]["reason"] == "account_selection_unavailable" {
+            break status;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the run never showed it waits on routing: {status}"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    };
+    assert_eq!(waiting["state"], "active", "{waiting}");
+    // Still waiting a while later: silence never ends the run.
+    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+    let still = rig
+        .call(&binding, "run.status", json!({"run_id": run}))
+        .await;
+    assert_eq!(still["state"], "active", "{still}");
+    let cancelled = rig
+        .call(&binding, "run.cancel", json!({"run_id": run}))
+        .await;
+    assert_eq!(cancelled, "ack", "{cancelled}");
     let status = ended(&rig, &binding, &run).await;
-    assert_account_error(
-        &status,
-        &json!({"class": "transient", "provider_code": "account_selection_refused"}),
-    );
+    assert_eq!(status["state"], "cancelled", "{status}");
     assert!(
         routed.upstream.received.lock().unwrap().is_empty(),
         "a request reached the model"

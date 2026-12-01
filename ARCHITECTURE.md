@@ -429,7 +429,15 @@ the [data model](docs/data-model.md) and [deploy and roll back](docs/deploy-and-
   Neither the delivery reconcile deadline (an unsettled delivery
   given up after 120 s) nor the idle backstop (a run ended after its idle host stored
   nothing new for five minutes) ends one: a held host that goes quiet on a run keeps it
-  open and is named on health.
+  open and is named on health. A prompt handed to a held host before a module restart is
+  the exception (llm-runner §14.4 R5): the evidence about it is gathered only until the
+  first complete read of the host after reattach (the runner's own rows, the host's
+  stored message, and the host's inbox), and at most 120 s after reattach. A read that
+  neither shows the prompt nor proves the host never took it settles the send
+  `outcome_unknown` then: it is never handed again, its pending run ends `interrupted`
+  (`outcome_unknown`), and the sends queued behind it go ahead. A landing the host shows
+  later appears in the transcript only; the send's receipt stays unknown. A held Pi that
+  doesn't know the session yet starts the 120 s once it is read again.
 - **Retention.** An idle session expires at its last activity plus its retention or its
   retention policy, or when its owner releases it (`session.release`). The removal is
   journaled before its rows are erased. `restore-install --from-backup` also marks for

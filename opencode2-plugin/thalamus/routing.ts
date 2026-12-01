@@ -4,7 +4,8 @@
 // session's active run. Any failure answers `null`, and the plugin keeps its own choice.
 // A plugin that asks with `refusals: true` is also told when routing refused the request
 // an account, as `{refused: {...}}`, and then sends nothing; a router that couldn't be
-// asked still answers `null`.
+// asked still answers `null`, unless the plugin also asked with `waits_for_selection`
+// (see `AccountRequest`).
 // The same handle lists the session's turn notes (`turn_notes()`), which the Anthropic
 // auth plugin places in the request it writes, and takes its reports about them. It also
 // answers the session's cache policy (`cache()`) and whether a plan tool call is running
@@ -30,7 +31,12 @@ const ROUTING = "/oc2/routing";
 // again at the time the refusal names; each ask reaches routing as a new question. Only
 // such an ask is told `concurrency_full`; any other gets the final refusal, so a plugin
 // that would read an unknown code as silence never sends past the cap.
-export type AccountRequest = { provider?: string; modelId?: string; hold_wait_max_s?: number; warm_credential?: string; candidates?: unknown; refusals?: boolean; waits_for_capacity?: boolean; mode?: string };
+// A plugin that also waits when routing doesn't answer marks its asks
+// `waits_for_selection: true`: on a run that holds no account yet it is then told
+// `account_selection_refused` (routing code `account_selection_unavailable`) with
+// `retry_after_secs`, and asks again after that long, instead of getting `null` and
+// sending on a login of its own.
+export type AccountRequest = { provider?: string; modelId?: string; hold_wait_max_s?: number; warm_credential?: string; candidates?: unknown; refusals?: boolean; waits_for_capacity?: boolean; waits_for_selection?: boolean; mode?: string };
 // The handle the routing accessor answers for one session.
 export type RoutingHandle = {
   accountFor(request: AccountRequest | undefined, options?: { deadlineMs?: number; signal?: AbortSignal }): Promise<RoutingChoice | RoutingRefusal | null>;
@@ -247,7 +253,12 @@ export function installRouting(call: ModuleCall) {
           const asks = request?.refusals === true;
           if (asks) body.refusals = true;
           if (request?.waits_for_capacity === true) body.waits_for_capacity = true;
-          const asked = call(ROUTING, body, deadline(options));
+          if (asks && request?.waits_for_selection === true) body.waits_for_selection = true;
+          // The module waits on routing a little less than this, so its answer, a
+          // refusal to wait on included, reaches the plugin before the plugin gives up.
+          const wait = deadline(options);
+          body.deadline_ms = wait;
+          const asked = call(ROUTING, body, wait);
           const reply = await unlessAborted(asked, options?.signal);
           if (reply === undefined && options?.signal?.aborted) {
             // The caller has gone, so a choice the module answers now goes unused. It is

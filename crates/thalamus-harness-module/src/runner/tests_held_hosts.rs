@@ -1052,6 +1052,163 @@ async fn an_unknown_delivery_on_a_held_host_outlives_the_reconcile_deadline() {
     assert_eq!(delivered(&f, &sent["run_id"]).as_deref(), Some("turn"));
 }
 
+/// A prompt handed to the held host, with no answer to say whether the host took it, and
+/// a second send queued behind its run, before the module restarts. Answers both sends'
+/// replies.
+async fn handed_unproven_then_queued(f: &Fixture) -> (Value, Value) {
+    *f.host.park_next_delivery.lock().unwrap() = true;
+    let first = f
+        .call(&owner(), "session.send", send("hello", "unknown"))
+        .await
+        .unwrap();
+    let key = owner().session_ref().unwrap();
+    f.handover_finished(&key).await;
+    f.observe(&key).await;
+    assert_eq!(
+        receipt(f, &first["run_id"]).state,
+        ReceiptState::OutcomeUnknown
+    );
+    let next = f
+        .call(&owner(), "session.send", send("next prompt", "next"))
+        .await
+        .unwrap();
+    f.handover_finished(&key).await;
+    f.observe(&key).await;
+    assert_eq!(run_state(f, &first["run_id"]), "pending");
+    assert_eq!(
+        given_to_host(f, "next prompt"),
+        0,
+        "the send behind an unsettled one was handed over"
+    );
+    (first, next)
+}
+
+/// After a module restart, a prompt the held host was handed before it and that the
+/// host, once reattached, neither stored nor holds to run settles `outcome_unknown` at
+/// that first complete read: its run ends `interrupted`, it is never handed again, and the
+/// send queued behind it goes ahead. A landing the host shows later is the transcript's
+/// alone: the send's receipt stays unknown and its run stays ended.
+#[tokio::test]
+async fn a_prompt_a_reattached_held_host_shows_nothing_of_settles_unknown_at_the_first_read() {
+    let mut f = held_fixture();
+    let key = owner().session_ref().unwrap();
+    let (first, next) = handed_unproven_then_queued(&f).await;
+
+    // The host lost the prompt across the restart: it neither stored it nor holds it.
+    f.host.parked.lock().unwrap().clear();
+    f.restart();
+    crate::wire::sweep_in_flight(&f.ledger, &f.runner.held_host_sessions().unwrap()).unwrap();
+    f.runner.recover().await.unwrap();
+    f.observe(&key).await;
+    assert_eq!(
+        (
+            run_state(&f, &first["run_id"]),
+            delivered(&f, &first["run_id"])
+        ),
+        ("interrupted".to_owned(), Some("unknown".to_owned())),
+        "the first complete read after reattach didn't settle the prompt"
+    );
+    let ended = status(&f, &first["run_id"]).await;
+    assert_eq!(ended["reason"], "outcome_unknown", "{ended}");
+    assert_eq!(
+        receipt(&f, &first["run_id"]).state,
+        ReceiptState::OutcomeUnknown
+    );
+    f.observe(&key).await;
+    assert_eq!(
+        given_to_host(&f, "next prompt"),
+        1,
+        "the send queued behind the settled one didn't go"
+    );
+    let next_run = json!(send_record(&f, "next").run_id);
+    assert_ne!(run_state(&f, &next_run), "pending", "{next}");
+    assert_eq!(
+        given_to_host(&f, "hello"),
+        0,
+        "the unknown prompt was handed again"
+    );
+
+    // The host shows the prompt after all: the transcript has it, the receipt doesn't move.
+    host_lands(&f, &first["run_id"], "hello");
+    f.observe(&key).await;
+    assert_eq!(delivered(&f, &first["run_id"]).as_deref(), Some("unknown"));
+    assert_eq!(run_state(&f, &first["run_id"]), "interrupted");
+}
+
+/// When no read of the reattached held host completes (it can't be asked what it holds),
+/// the prompt it was handed before the restart settles `outcome_unknown` 120 s after
+/// reattach, not before, and the send queued behind it goes ahead.
+#[tokio::test]
+async fn a_prompt_no_read_of_the_reattached_held_host_settles_is_unknown_after_120_s() {
+    use crate::runner::reattach_evidence::REATTACH_EVIDENCE_WAIT_MS;
+    let mut f = held_fixture();
+    let key = owner().session_ref().unwrap();
+    let (first, _next) = handed_unproven_then_queued(&f).await;
+    f.host.parked.lock().unwrap().clear();
+    *f.host.fail_withdraw.lock().unwrap() = true;
+    f.restart();
+    crate::wire::sweep_in_flight(&f.ledger, &f.runner.held_host_sessions().unwrap()).unwrap();
+    f.runner.recover().await.unwrap();
+    f.observe(&key).await;
+    f.clock.fetch_add(
+        REATTACH_EVIDENCE_WAIT_MS - 1,
+        std::sync::atomic::Ordering::SeqCst,
+    );
+    f.observe(&key).await;
+    assert_eq!(
+        (
+            run_state(&f, &first["run_id"]),
+            delivered(&f, &first["run_id"])
+        ),
+        ("pending".to_owned(), None),
+        "the prompt settled before the bound with no complete read"
+    );
+    f.clock.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    f.runner.sweep().await;
+    f.observe(&key).await;
+    assert_eq!(
+        (
+            run_state(&f, &first["run_id"]),
+            delivered(&f, &first["run_id"])
+        ),
+        ("interrupted".to_owned(), Some("unknown".to_owned())),
+        "the prompt didn't settle at the bound"
+    );
+    f.observe(&key).await;
+    assert_eq!(given_to_host(&f, "next prompt"), 1);
+}
+
+/// A prompt the reattached held host shows it holds to run later is no unknown: it waits
+/// for its landing past the bound after reattach, as before, and its run starts from it.
+#[tokio::test]
+async fn a_prompt_a_reattached_held_host_holds_waits_for_its_landing_past_the_bound() {
+    use crate::runner::reattach_evidence::REATTACH_EVIDENCE_WAIT_MS;
+    let mut f = held_fixture();
+    let key = owner().session_ref().unwrap();
+    let (first, _next) = handed_unproven_then_queued(&f).await;
+    f.restart();
+    crate::wire::sweep_in_flight(&f.ledger, &f.runner.held_host_sessions().unwrap()).unwrap();
+    f.runner.recover().await.unwrap();
+    f.observe(&key).await;
+    f.clock.fetch_add(
+        REATTACH_EVIDENCE_WAIT_MS + 1,
+        std::sync::atomic::Ordering::SeqCst,
+    );
+    f.runner.sweep().await;
+    f.observe(&key).await;
+    assert_eq!(
+        (
+            run_state(&f, &first["run_id"]),
+            delivered(&f, &first["run_id"])
+        ),
+        ("pending".to_owned(), None)
+    );
+    host_lands(&f, &first["run_id"], "hello");
+    f.observe(&key).await;
+    assert_eq!(run_state(&f, &first["run_id"]), "active");
+    assert_eq!(delivered(&f, &first["run_id"]).as_deref(), Some("turn"));
+}
+
 /// A held host that goes quiet on a run, idle with no answer, doesn't have that run ended
 /// by the idle backstop: the run stays open, health is degraded naming it, and the host's
 /// own answer ends it later.

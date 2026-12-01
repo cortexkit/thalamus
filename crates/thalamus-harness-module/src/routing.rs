@@ -31,10 +31,39 @@ pub(crate) const TIMEOUT: Duration = Duration::from_secs(2);
 /// Earlier releases stop reporting to routing if handed the login they just retried.
 pub(super) const ACCOUNT_REUSE: bool = false;
 
-/// Why a request routing held for capacity got no account: its run ended, its client
-/// went away, or the module stopped before routing had room for it.
+/// Why a request the module held for an account got none: its run ended, its client went
+/// away, or the module stopped before routing had room for it or answered at all.
 pub(crate) const CAPACITY_WAIT_ENDED: &str =
-    "the request's run ended while it waited for routing capacity";
+    "the request's run ended while it waited for an account from routing";
+
+/// Routing's code for "no account can be chosen right now", which the llm-runner contract
+/// (§12.1) also gives a request routing didn't answer: an unopenable route, a refusal by
+/// the daemon before routing read the request, the relay's own reply wait running out,
+/// an unreadable answer, or the module failing to read its own admission records.
+pub(crate) const SELECTION_UNAVAILABLE: &str = "account_selection_unavailable";
+
+/// The shortest and longest wait between two asks while routing doesn't answer a run
+/// that holds no account yet. The wait starts at the shortest and doubles on each ask
+/// that again goes unanswered.
+pub(crate) const SELECTION_RETRY_FIRST_MS: u64 = 1_000;
+const SELECTION_RETRY_MAX_MS: u64 = 30_000;
+
+/// How much sooner than the auth plugin's own deadline the relay stops waiting for
+/// routing, so its answer (a refusal to wait on) reaches the plugin before the plugin
+/// gives up on the ask and reads it as no answer.
+const PLUGIN_REPLY_MARGIN: Duration = Duration::from_millis(300);
+
+/// How long the relay waits for routing's answer to an auth plugin that gave up after
+/// `plugin_deadline_ms`: [`TIMEOUT`] at most, and [`PLUGIN_REPLY_MARGIN`] short of the
+/// plugin's deadline. A plugin that names no deadline gets [`TIMEOUT`].
+pub(crate) fn plugin_reply_wait(plugin_deadline_ms: Option<u64>) -> Duration {
+    match plugin_deadline_ms {
+        Some(ms) => Duration::from_millis(ms)
+            .saturating_sub(PLUGIN_REPLY_MARGIN)
+            .min(TIMEOUT),
+        None => TIMEOUT,
+    }
+}
 const WARM_HINT_WAIT: Duration = Duration::from_millis(300);
 const PRIOR_OBSERVATION_WAIT: Duration = Duration::from_millis(200);
 
@@ -563,6 +592,10 @@ pub(crate) struct Selection {
     /// about (`invalid_request` naming `provider`): it weighed no account at all. An
     /// auth plugin is told no refusal for it ([`Self::refusal`]).
     pub unknown_provider: bool,
+    /// Routing didn't answer a run that holds no account yet, and the caller waits and
+    /// asks again rather than sending on a credential of its own: when to, and since when
+    /// the run has waited ([`Relay::next_selection_wait`]).
+    selection_wait: Option<SelectionWait>,
 }
 
 #[derive(Clone, Copy)]
@@ -584,6 +617,49 @@ impl CapacityPause {
         wait.reason = Some(RunReason::ConcurrencyFull);
         wait.next_ms = (self.resets_at_ms > now_ms).then_some(self.resets_at_ms);
         wait
+    }
+}
+
+/// A run with no account yet, waiting because routing didn't answer its account
+/// question. The run stays active: the runner asks again at `next_ms`, after `delay_ms`,
+/// and the delay doubles on every ask routing leaves unanswered
+/// ([`Relay::next_selection_wait`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SelectionWait {
+    pub since_ms: u64,
+    pub next_ms: u64,
+    pub delay_ms: u64,
+}
+
+impl SelectionWait {
+    pub(crate) fn awaits(self, now_ms: u64) -> cortexkit_role_llm_runner::awaits::RunAwaits {
+        use cortexkit_role_llm_runner::{awaits, run::RunReason};
+        let mut wait = awaits::RunAwaits::new(awaits::AwaitParty::Runner, self.since_ms);
+        wait.reason = Some(RunReason::from(SELECTION_UNAVAILABLE.to_owned()));
+        wait.next_ms = (self.next_ms > now_ms).then_some(self.next_ms);
+        wait
+    }
+}
+
+/// A wait on routing that a run's status shows: a capacity pause, which pauses the run,
+/// or a wait for routing to answer at all, which leaves it active.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AccountPause {
+    Capacity(CapacityPause),
+    Selection(SelectionWait),
+}
+
+impl AccountPause {
+    /// Whether the run reads `paused` while this lasts: only for capacity.
+    pub(crate) fn pauses_run(self) -> bool {
+        matches!(self, Self::Capacity(_))
+    }
+
+    pub(crate) fn awaits(self, now_ms: u64) -> cortexkit_role_llm_runner::awaits::RunAwaits {
+        match self {
+            Self::Capacity(pause) => pause.awaits(now_ms),
+            Self::Selection(wait) => wait.awaits(now_ms),
+        }
     }
 }
 
@@ -636,7 +712,27 @@ impl Selection {
             resets_at_ms: None,
             unknown_provider: false,
             expired: false,
+            selection_wait: None,
         }
+    }
+
+    /// What the caller is told when routing didn't answer: `account_selection_unavailable`,
+    /// a refusal to wait out, with when to ask again. `wait` is the run's wait it shows
+    /// meanwhile, when the module could tell which run asked.
+    pub(crate) fn unanswered(retry_after_ms: u64, wait: Option<SelectionWait>) -> Self {
+        let mut selection = Self::of(Admission::Refused(SELECTION_UNAVAILABLE.to_owned()));
+        selection.refused = Some(SELECTION_UNAVAILABLE.to_owned());
+        selection.retry_after_secs = Some(retry_after_ms as f64 / 1000.0);
+        selection.selection_wait = wait;
+        selection
+    }
+
+    /// Whether routing gave no answer at all: it wasn't reached, the daemon refused the
+    /// request before routing read it, the wait ran out, the answer couldn't be read, or
+    /// the module couldn't read its own records of the run. Not a request whose run ended
+    /// while it waited, which is over.
+    pub(crate) fn unanswered_by_routing(&self) -> bool {
+        matches!(self.admission, Admission::Unavailable(why) if why != CAPACITY_WAIT_ENDED)
     }
 
     pub(crate) fn capacity_pause(&self) -> Option<CapacityPause> {
@@ -662,21 +758,23 @@ impl Selection {
     ///
     /// None when routing gave the plugin something to act on (an account, or a hold on
     /// the account it runs on), when routing wasn't reached or its answer couldn't be
-    /// read, for `auth_required`, which asks for a new sign-in and is no account wait,
-    /// and for a provider id routing doesn't know, where routing judged no account: the
+    /// read (unless the relay turned that into a wait, [`Self::unanswered`]), and for a
+    /// provider id routing doesn't know, where routing judged no account: the
     /// plugin's host names the provider differently from routing's catalog, and stopping
     /// its requests for that would turn a naming gap of ours into an outage. In none of
     /// those does the relay keep a refusal the request was withheld for
     /// ([`Relay::note_selection`]), so a plugin is told of a refusal exactly when the run
     /// can end on it.
+    ///
+    /// `auth_required` (the only usable account needs a new sign-in) is told as the final
+    /// refusal, so the plugin neither sends on a login of its own nor signs in itself:
+    /// no host here can hold the request while a person signs in, so the run ends on it
+    /// and the work continues with a new send once the person has signed in.
     pub(crate) fn refusal(&self, waits_for_capacity: bool) -> Option<Value> {
         if self.unknown_provider {
             return None;
         }
-        let code = self
-            .refused
-            .as_deref()
-            .filter(|code| *code != "auth_required")?;
+        let code = self.refused.as_deref()?;
         match &self.admission {
             Admission::Refused(_) | Admission::Hold { account: None, .. } => {}
             _ => return None,
@@ -765,6 +863,9 @@ pub(crate) enum AccountEvent {
     },
     /// The caller is holding the request and will ask for capacity again at the reset.
     Capacity(CapacityPause),
+    /// Routing didn't answer a run that holds no account, and the caller is holding the
+    /// request to ask again at the wait's next time.
+    Selection(SelectionWait),
     /// Routing couldn't be reached, didn't answer in time, or answered something the
     /// relay can't read, so the request got no account.
     Unreachable { withheld: bool },
@@ -799,7 +900,21 @@ pub(crate) fn run_error_code(code: &str) -> &'static str {
     }
 }
 
+/// The run-error `provider_code` of a run that ended because the only account routing
+/// would use needs a new sign-in. The llm-runner contract's expected party for it is the
+/// person, who is to sign in (`errors::expected_party`).
+pub(crate) const AUTH_REQUIRED: &str = "auth_required";
+
 impl AccountEvent {
+    fn pause(&self) -> Option<AccountPause> {
+        match self {
+            Self::Capacity(pause) => Some(AccountPause::Capacity(*pause)),
+            Self::Selection(wait) => Some(AccountPause::Selection(*wait)),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
     fn capacity_pause(&self) -> Option<CapacityPause> {
         match self {
             Self::Capacity(pause) => Some(*pause),
@@ -838,6 +953,13 @@ impl AccountEvent {
                 None,
             ),
             Self::Unreachable { .. } => (codes::ACCOUNT_SELECTION_REFUSED, None, None, None, None),
+            Self::Selection(_) => (
+                codes::ACCOUNT_SELECTION_REFUSED,
+                Some(SELECTION_UNAVAILABLE.to_owned()),
+                None,
+                None,
+                None,
+            ),
             Self::Limit {
                 resets_at_ms,
                 status,
@@ -861,6 +983,10 @@ impl AccountEvent {
             codes::ACCOUNT_SELECTION_REFUSED => (
                 "transient",
                 "no account could be chosen for the run's model request; continue the work later",
+            ),
+            AUTH_REQUIRED => (
+                AUTH_REQUIRED,
+                "the account for the run's model request needs a new sign-in; continue the work once the person has signed in",
             ),
             _ => (
                 "permanent",
@@ -1093,13 +1219,22 @@ impl Relay {
         .choice()
     }
 
-    /// Waits out capacity for the Claude Code gateway's one model request. It owns no
-    /// session lock: the request's abort or module stop can end the sleep, and the
-    /// caller checks that the same run is still active before each bounded ask.
+    /// Waits out capacity, or routing's silence, for the Claude Code gateway's one model
+    /// request. It owns no session lock: the request's abort or module stop can end the
+    /// sleep, and the caller checks that the same run is still active before each
+    /// bounded ask.
+    ///
+    /// Routing's silence (no answer, as [`Selection::unanswered_by_routing`] reads it) is
+    /// waited out only while the run holds no account (`holds_account` false): the
+    /// request is never sent on a credential the gateway chose itself, and the run shows
+    /// the wait ([`Self::next_selection_wait`]). A run that already holds an account gets
+    /// the silence back, as before.
+    ///
     /// A wait that ends without an account after routing paused it answers
     /// [`CAPACITY_WAIT_ENDED`], never `NoRun`: the gateway sends a `NoRun` request on an
     /// account of its own choosing, and this request was held because routing had no
-    /// capacity for it.
+    /// account for it.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn wait_for_capacity<F: Future<Output = Selection>>(
         &self,
         session: &str,
@@ -1107,6 +1242,7 @@ impl Relay {
         mut ask: impl FnMut() -> F,
         abort: impl Future<Output = ()>,
         still_active: impl Fn() -> bool,
+        holds_account: impl Fn() -> bool,
         now: impl Fn() -> u64,
     ) -> Selection {
         let mut stopping = self.stopping.subscribe();
@@ -1134,28 +1270,33 @@ impl Relay {
                 _ = &mut stopped => return ended(paused),
                 selection = ask() => selection,
             };
-            let Some(pause) = selection.capacity_pause() else {
+            let delay = if let Some(pause) = selection.capacity_pause() {
+                self.note_selection(session, run, &selection, true, true);
+                match pause.resets_at_ms.saturating_sub(now()) {
+                    0 => {
+                        // A stale reset is not a schedule. Back off while routing keeps
+                        // returning it, and start over when routing gives a different reset.
+                        if stale_reset != Some(pause.resets_at_ms) {
+                            stale_reset = Some(pause.resets_at_ms);
+                            stale_delay_ms = 1_000;
+                        }
+                        let delay = stale_delay_ms;
+                        stale_delay_ms = (stale_delay_ms * 2).min(30_000);
+                        delay
+                    }
+                    future => {
+                        stale_reset = None;
+                        future
+                    }
+                }
+            } else if selection.unanswered_by_routing() && !holds_account() {
+                let wait = self.next_selection_wait(session, run, now());
+                self.set_account_event(session, run, Some(AccountEvent::Selection(wait)));
+                wait.delay_ms
+            } else {
                 return selection;
             };
             paused = true;
-            self.note_selection(session, run, &selection, true, true);
-            let delay = match pause.resets_at_ms.saturating_sub(now()) {
-                0 => {
-                    // A stale reset is not a schedule. Back off while routing keeps
-                    // returning it, and start over when routing gives a different reset.
-                    if stale_reset != Some(pause.resets_at_ms) {
-                        stale_reset = Some(pause.resets_at_ms);
-                        stale_delay_ms = 1_000;
-                    }
-                    let delay = stale_delay_ms;
-                    stale_delay_ms = (stale_delay_ms * 2).min(30_000);
-                    delay
-                }
-                future => {
-                    stale_reset = None;
-                    future
-                }
-            };
             let sleep = tokio::time::sleep(Duration::from_millis(delay));
             tokio::select! {
                 biased;
@@ -1284,10 +1425,10 @@ impl Relay {
     /// Remembers what `selection` says about the account side of `run`, the answer to one
     /// of its model requests. `withheld` says whether the caller sends nothing when it
     /// gets no account (see [`AccountEvent::Refused`]). An account chosen means the run
-    /// went on, and clears what came before. `auth_required` is no account wait and no
-    /// final refusal (the run waits for a sign-in), so it clears too, leaving the run's
-    /// end to the host's own error. No router, or no run, says nothing of the run's
-    /// account.
+    /// went on, and clears what came before. `auth_required` is kept as a refusal whose
+    /// run error asks the person to sign in ([`AUTH_REQUIRED`]): no host here can hold the
+    /// request while a person signs in, so a run whose request was withheld for it ends
+    /// on it. No router, or no run, says nothing of the run's account.
     pub(crate) fn note_selection(
         &self,
         session: &str,
@@ -1296,11 +1437,13 @@ impl Relay {
         withheld: bool,
         waits_for_capacity: bool,
     ) {
+        if let Some(wait) = selection.selection_wait.filter(|_| withheld) {
+            self.set_account_event(session, run, Some(AccountEvent::Selection(wait)));
+            return;
+        }
         let event = match (&selection.admission, &selection.refused) {
             (Admission::Chosen(_), _) => None,
-            (Admission::Hold { .. } | Admission::Refused(_), Some(code))
-                if code != "auth_required" =>
-            {
+            (Admission::Hold { .. } | Admission::Refused(_), Some(code)) => {
                 if let Some(pause) = selection
                     .capacity_pause()
                     .filter(|_| withheld && waits_for_capacity)
@@ -1309,9 +1452,14 @@ impl Relay {
                 } else {
                     let (retry_after_secs, resets_at_ms) =
                         selection.refusal_times(waits_for_capacity);
+                    let provider_code = if code == AUTH_REQUIRED {
+                        AUTH_REQUIRED
+                    } else {
+                        selection.provider_code(code, waits_for_capacity)
+                    };
                     Some(AccountEvent::Refused {
                         code: code.clone(),
-                        provider_code: selection.provider_code(code, waits_for_capacity),
+                        provider_code,
                         retry_after_secs,
                         resets_at_ms,
                         withheld,
@@ -1325,24 +1473,53 @@ impl Relay {
         self.set_account_event(session, run, event);
     }
 
-    /// A finished model step clears stale account errors, but not a capacity pause.
-    /// The host can ask for its next request's account before the runner finishes
-    /// storing the previous step. That step cannot show that the held request resumed.
+    /// The wait for `run`'s next ask after routing again left one unanswered, at `now`:
+    /// the first wait is [`SELECTION_RETRY_FIRST_MS`], and each one after it, while routing
+    /// keeps silent and nothing else was learned of the run's account, doubles up to
+    /// [`SELECTION_RETRY_MAX_MS`]. Any answer from routing ends the streak.
+    pub(crate) fn next_selection_wait(&self, session: &str, run: &str, now: u64) -> SelectionWait {
+        let previous = match self
+            .account_events
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&(session.to_owned(), run.to_owned()))
+        {
+            Some(AccountEvent::Selection(wait)) => Some(*wait),
+            _ => None,
+        };
+        let (since_ms, delay_ms) = match previous {
+            Some(wait) => (
+                wait.since_ms,
+                (wait.delay_ms * 2).clamp(SELECTION_RETRY_FIRST_MS, SELECTION_RETRY_MAX_MS),
+            ),
+            None => (now, SELECTION_RETRY_FIRST_MS),
+        };
+        SelectionWait {
+            since_ms,
+            next_ms: now.saturating_add(delay_ms),
+            delay_ms,
+        }
+    }
+
+    /// A finished model step clears stale account errors, but not a wait the request after
+    /// it is held on (capacity, or routing's silence). The host can ask for its next
+    /// request's account before the runner finishes storing the previous step. That step
+    /// cannot show that the held request resumed.
     pub(crate) fn answered(&self, session: &str, run: &str) {
         let mut events = self
             .account_events
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         let key = (session.to_owned(), run.to_owned());
-        if !matches!(events.get(&key), Some(AccountEvent::Capacity(_))) {
+        if events.get(&key).and_then(AccountEvent::pause).is_none() {
             events.remove(&key);
         }
     }
 
     /// The account event `run`'s error is to be built from when the run ends in error:
-    /// a usage limit, or a refusal or unreachable router that kept the request from being
-    /// sent. A refusal the request went out despite explains nothing that happened next,
-    /// so it builds nothing.
+    /// a usage limit, a wait the request was held on, or a refusal or unreachable router
+    /// that kept the request from being sent. A refusal the request went out despite
+    /// explains nothing that happened next, so it builds nothing.
     pub(crate) fn account_wait(&self, session: &str, run: &str) -> Option<AccountEvent> {
         let event = self
             .account_events
@@ -1354,7 +1531,9 @@ impl Relay {
             AccountEvent::Refused { withheld, .. } | AccountEvent::Unreachable { withheld } => {
                 withheld.then_some(event)
             }
-            AccountEvent::Capacity(_) | AccountEvent::Limit { .. } => Some(event),
+            AccountEvent::Capacity(_) | AccountEvent::Selection(_) | AccountEvent::Limit { .. } => {
+                Some(event)
+            }
         }
     }
 
@@ -1367,23 +1546,36 @@ impl Relay {
             .capacity_pause()
     }
 
+    #[cfg(test)]
+    pub(crate) fn selection_wait(&self, session: &str, run: &str) -> Option<SelectionWait> {
+        match self
+            .account_events
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(&(session.to_owned(), run.to_owned()))?
+        {
+            AccountEvent::Selection(wait) => Some(*wait),
+            _ => None,
+        }
+    }
+
     fn set_account_event(&self, session: &str, run: &str, event: Option<AccountEvent>) {
         let mut events = self
             .account_events
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         let key = (session.to_owned(), run.to_owned());
-        let next = event.as_ref().and_then(AccountEvent::capacity_pause);
+        let next = event.as_ref().and_then(AccountEvent::pause);
         let previous = match event {
             Some(event) => events.insert(key, event),
             None => events.remove(&key),
         };
-        if next != previous.as_ref().and_then(AccountEvent::capacity_pause) {
-            self.publish_capacity_status(session, run, next);
+        if next != previous.as_ref().and_then(AccountEvent::pause) {
+            self.publish_account_status(session, run, next);
         }
     }
 
-    fn publish_capacity_status(&self, session: &str, run: &str, pause: Option<CapacityPause>) {
+    fn publish_account_status(&self, session: &str, run: &str, pause: Option<AccountPause>) {
         if let Some(runner) = self.runner.get().and_then(std::sync::Weak::upgrade) {
             runner.capacity_status(session, run, pause);
         }
@@ -1852,6 +2044,7 @@ impl Relay {
             resets_at_ms,
             unknown_provider,
             expired,
+            selection_wait: None,
         }
     }
 
@@ -2053,17 +2246,15 @@ impl Relay {
             return;
         }
         // A served report can clear stale account errors even for a request the plugin
-        // sent on its own account. It cannot prove a capacity-paused request resumed:
-        // an earlier admission's report can arrive late. The new choice already clears
-        // the pause before the held request can be sent.
+        // sent on its own account. It cannot prove a request held on a wait (capacity, or
+        // routing's silence) resumed: an earlier admission's report can arrive late. The
+        // new choice already clears the wait before the held request can be sent.
         if outcome == "served" {
             let mut events = self
                 .account_events
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            events.retain(|(of, _), event| {
-                of != session || matches!(event, AccountEvent::Capacity(_))
-            });
+            events.retain(|(of, _), event| of != session || event.pause().is_some());
         }
         let Some(admission) = self
             .latest

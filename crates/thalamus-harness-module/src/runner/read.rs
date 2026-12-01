@@ -229,6 +229,9 @@ fn pi_error(message: &str) -> Option<Value> {
     let mut data = json!({"message": message, "pi_ai_1_6": true});
     if let Some((status, body)) = pi_ai_error_envelope(message) {
         data["status"] = json!(status);
+        // Pi keeps no response body of its own: the envelope's text is the only body there
+        // is, and [`host_error`] reads an auth plugin's runner error from it.
+        data["response_body"] = json!(body);
         let body: Value = serde_json::from_str(body).unwrap_or(Value::Null);
         let evidence = if body["error"].is_object() {
             &body["error"]
@@ -443,7 +446,9 @@ pub(crate) fn provider_status_error(
 /// ([`crate::neutral::length_refusal`]), is `permanent` / `context_overflow` on every
 /// host (llm-runner §6, §12.2): the provider's own message is kept as it is, and the
 /// host's finer code (OpenCode 2's `provider.invalid-request`, Pi's `ProviderError`)
-/// goes in `provider_detail_code`.
+/// goes in `provider_detail_code`. Short of that, a runner error an auth plugin named in
+/// the response body ([`plugin_runner_error`]), or in the whole message of an error its
+/// hook threw ([`thrown_runner_error`]), is the run's error.
 pub(crate) fn host_error(error: &Value) -> RunError {
     let name = error["name"].as_str().unwrap_or("error");
     let message = error["data"]["message"].as_str().unwrap_or(name).to_owned();
@@ -452,6 +457,17 @@ pub(crate) fn host_error(error: &Value) -> RunError {
             .as_str()
             .and_then(crate::neutral::length_refusal::parse)
             .is_some();
+    if !length_refused {
+        if let Some((code, text)) = error["data"]["response_body"]
+            .as_str()
+            .and_then(plugin_runner_error)
+        {
+            return RunError::new(runner_error_class(code), text.unwrap_or(message), code);
+        }
+        if let Some(code) = thrown_runner_error(name, &message) {
+            return RunError::new(runner_error_class(code), message, code);
+        }
+    }
     if !length_refused && error["data"]["pi_ai_1_6"] == true {
         let status = error["data"]["status"]
             .as_u64()
@@ -494,6 +510,82 @@ pub(crate) fn host_error(error: &Value) -> RunError {
         .as_u64()
         .map(|wait| wait as f64 / 1000.0);
     run
+}
+
+/// The error type OpenCode 2 gives a turn whose plugin hook threw: no status, no response
+/// body, only the thrown message (its `toSessionError` in
+/// `core/src/session/to-session-error.ts`). Confirmed by
+/// `real_opencode2_a_plugin_that_throws_the_wait_end_text_ends_on_an_account_wait`.
+const THROWN_HOOK_ERROR_TYPE: &str = "unknown";
+
+/// The whole messages an auth plugin throws, inside account choice and before anything is
+/// sent, to name the run's error where it can return no response: each with the code it
+/// names. They mirror `@cortexkit/common-auth/routing-accessor`'s
+/// `SELECTION_WAIT_ENDED_MESSAGE` (the plugin's own cap ended its wait for an account) and
+/// `SIGN_IN_REQUIRED_MESSAGE` (the account needs a new sign-in). Those change only after
+/// this table accepts the new text.
+const PLUGIN_THROWN_MESSAGES: &[(&str, &str)] = &[
+    (
+        "No account is available yet. The wait for an account ended; send the message again to keep waiting.",
+        cortexkit_role_llm_runner::errors::ACCOUNT_SELECTION_REFUSED,
+    ),
+    (
+        "The account for this agent needs a new sign-in. Sign in again, then send the message again.",
+        crate::routing::AUTH_REQUIRED,
+    ),
+];
+
+/// The code a thrown hook error names: only under [`THROWN_HOOK_ERROR_TYPE`], and only for
+/// a message that is exactly one in [`PLUGIN_THROWN_MESSAGES`], never one that merely
+/// contains it (llm-runner §6.1: a recogniser is anchored to the whole message under its
+/// error type).
+fn thrown_runner_error(name: &str, message: &str) -> Option<&'static str> {
+    if name != THROWN_HOOK_ERROR_TYPE {
+        return None;
+    }
+    PLUGIN_THROWN_MESSAGES
+        .iter()
+        .find(|(text, _)| *text == message)
+        .map(|(_, code)| *code)
+}
+
+/// The `error.type` an auth plugin puts in the body of a provider response it returns in
+/// place of sending the request, to name the run error itself: a host such as OpenCode 2
+/// lets a plugin set no `provider_code`, but passes the response's body through.
+const RUNNER_ERROR_TYPE: &str = "cortexkit.runner_error";
+
+/// The run error an auth plugin named in a response body
+/// `{"type":"error","error":{"type":"cortexkit.runner_error","provider_code","message"}}`:
+/// the code and the plugin's message, if it wrote one. Only two codes are taken:
+/// `account_selection_refused`, when the plugin's own cap ended its wait for an account,
+/// and `auth_required`, when the account needs a new sign-in. Anything else, including a
+/// body that isn't JSON, another `error.type` or another code, is no runner error, and
+/// every member besides these three is ignored.
+fn plugin_runner_error(body: &str) -> Option<(&'static str, Option<String>)> {
+    use cortexkit_role_llm_runner::errors::ACCOUNT_SELECTION_REFUSED;
+    let body: Value = serde_json::from_str(body).ok()?;
+    let error = &body["error"];
+    if error["type"] != RUNNER_ERROR_TYPE {
+        return None;
+    }
+    let code = match error["provider_code"].as_str()? {
+        ACCOUNT_SELECTION_REFUSED => ACCOUNT_SELECTION_REFUSED,
+        crate::routing::AUTH_REQUIRED => crate::routing::AUTH_REQUIRED,
+        _ => return None,
+    };
+    Some((code, error["message"].as_str().map(str::to_owned)))
+}
+
+/// The class the llm-runner contract's account table (§12.1) gives a code an auth plugin
+/// may name ([`plugin_runner_error`]), as the relay's own account endings use it
+/// ([`crate::routing::AccountEvent::run_error`]): a selection refused can clear by
+/// waiting, and a sign-in needs the person.
+fn runner_error_class(code: &str) -> &'static str {
+    if code == crate::routing::AUTH_REQUIRED {
+        crate::routing::AUTH_REQUIRED
+    } else {
+        "transient"
+    }
 }
 
 /// The class and, where the runner contract names one, the provider code of an OpenCode
@@ -3112,6 +3204,173 @@ mod loop_tests {
             "data": {"message": "429 {\"type\":\"error\",\"error\":{\"type\":\"rate_limit_error\",\"message\":\"Number of request tokens has exceeded your per-minute rate limit\"}}"}}));
         assert_eq!(limited.class, "provider");
         assert_eq!(limited.provider_code, "ProviderError");
+    }
+
+    /// The two runner errors an auth plugin may name in the body of a provider response it
+    /// returns instead of sending the request, as the plugin owners write them.
+    const SELECTION_REFUSED_BODY: &str = r#"{"type":"error","error":{"type":"cortexkit.runner_error","provider_code":"account_selection_refused","message":"No routed account came free within this plugin's wait; send the work again later."}}"#;
+    const SIGN_IN_BODY: &str = r#"{"type":"error","error":{"type":"cortexkit.runner_error","provider_code":"auth_required","message":"The account needs a new sign-in before this request can be sent."}}"#;
+
+    /// An OpenCode 2 turn that failed on a provider response with `body`, the way the
+    /// response reaches the runner: OpenCode 2's typed error with the body beside it.
+    fn opencode2_failed_on(body: &str, message: &str) -> RunError {
+        let row = json!({"id":"msg_answer","type":"assistant",
+            "time":{"created":1,"completed":2},"content":[],"finish":"error",
+            "error":{"type":"provider.invalid-request","message":message,"status":400,
+                "response":{"body":body}}});
+        let rows = parse_rows(vec![RawValue::from_string(row.to_string()).unwrap()]);
+        let (state, error) = outcome(&rows.iter().collect::<Vec<_>>(), false, None).unwrap();
+        assert_eq!(state, "error");
+        error.unwrap()
+    }
+
+    /// A Pi turn that failed on the same response, as pi-ai writes its status and body
+    /// into the journal's `errorMessage`, the only place Pi keeps a response body.
+    fn pi_failed_on(body: &str) -> RunError {
+        let row = json!({"type":"message","id":"pi-error",
+            "timestamp":"2026-11-04T10:15:41.765Z",
+            "message":{"role":"assistant","content":[],"timestamp":1_793_787_339_000u64,
+                "stopReason":"error","errorMessage":format!("400: {body}")}});
+        let rows = parse_rows(vec![RawValue::from_string(row.to_string()).unwrap()]);
+        let (state, error) = outcome(&rows.iter().collect::<Vec<_>>(), false, None).unwrap();
+        assert_eq!(state, "error");
+        error.unwrap()
+    }
+
+    /// An auth plugin's runner error in a response body is the run's error, on OpenCode 2
+    /// and Pi alike: its code, the contract's class for that code and the plugin's own
+    /// words, and nothing else of the response. Its ending waits as the contract says: an
+    /// account wait for the caller after a selection refused, a sign-in for the person.
+    #[test]
+    fn a_plugins_runner_error_in_the_response_body_is_the_runs_error() {
+        use cortexkit_role_llm_runner::awaits::{AwaitAction, AwaitParty};
+        use cortexkit_role_llm_runner::errors::{ending_awaits, is_account_wait};
+        let refused = json!({"class": "transient",
+            "message": "No routed account came free within this plugin's wait; send the work again later.",
+            "provider_code": "account_selection_refused"});
+        let sign_in = json!({"class": "auth_required",
+            "message": "The account needs a new sign-in before this request can be sent.",
+            "provider_code": "auth_required"});
+        for (body, expected) in [(SELECTION_REFUSED_BODY, &refused), (SIGN_IN_BODY, &sign_in)] {
+            for error in [opencode2_failed_on(body, "Bad Request"), pi_failed_on(body)] {
+                assert_eq!(&serde_json::to_value(&error).unwrap(), expected, "{body}");
+            }
+        }
+        let waits = ending_awaits(&opencode2_failed_on(SELECTION_REFUSED_BODY, "x"), 1_000);
+        assert_eq!(waits.party, AwaitParty::Caller);
+        assert!(is_account_wait("account_selection_refused"));
+        assert!(waits.person.is_none());
+        let waits = ending_awaits(&opencode2_failed_on(SIGN_IN_BODY, "x"), 1_000);
+        assert_eq!(waits.party, AwaitParty::Person);
+        assert_eq!(
+            waits.person.map(|person| person.action),
+            Some(AwaitAction::SignIn)
+        );
+        // Without a message of the plugin's own, the host's stands.
+        let bare = opencode2_failed_on(
+            r#"{"type":"error","error":{"type":"cortexkit.runner_error","provider_code":"auth_required"}}"#,
+            "Bad Request",
+        );
+        assert_eq!(
+            (bare.provider_code.as_str(), bare.message.as_str()),
+            ("auth_required", "Bad Request")
+        );
+    }
+
+    /// Only exactly that `error.type` with one of the two codes names a runner error.
+    /// Anything else in a body keeps today's reading, and a length refusal still wins.
+    #[test]
+    fn a_body_that_isnt_a_plugins_runner_error_changes_nothing() {
+        use cortexkit_role_llm_runner::errors::provider_codes::CONTEXT_OVERFLOW;
+        for body in [
+            r#"{"type":"error","error":{"type":"cortexkit.runner_error","provider_code":"account_selection_final","message":"m"}}"#,
+            r#"{"type":"error","error":{"type":"cortexkit.runner_error","provider_code":"concurrency_full","message":"m"}}"#,
+            r#"{"type":"error","error":{"type":"cortexkit.runner_error ","provider_code":"auth_required","message":"m"}}"#,
+            r#"{"type":"error","error":{"type":"invalid_request_error","provider_code":"auth_required","message":"m"}}"#,
+            r#"{"type":"cortexkit.runner_error","provider_code":"auth_required","message":"m"}"#,
+            r#"not json {"type":"cortexkit.runner_error","provider_code":"auth_required"}"#,
+        ] {
+            let error = opencode2_failed_on(body, "Bad Request");
+            assert_eq!(error.provider_code, "provider.invalid-request", "{body}");
+            assert_eq!(error.class, "permanent", "{body}");
+            let error = pi_failed_on(body);
+            assert_eq!(
+                error.provider_code,
+                cortexkit_role_llm_runner::errors::provider_codes::PROVIDER_ERROR,
+                "{body}"
+            );
+        }
+        // A length refusal in the message wins over a runner error in the body.
+        let error = opencode2_failed_on(
+            SIGN_IN_BODY,
+            "prompt is too long: 213456 tokens > 200000 maximum",
+        );
+        assert_eq!(error.provider_code, CONTEXT_OVERFLOW);
+    }
+
+    /// An OpenCode 2 turn whose plugin hook threw `message`: OpenCode 2's session error
+    /// for it is the thrown message under `error_type`, with no status and no body.
+    fn opencode2_threw(error_type: &str, message: &str) -> RunError {
+        let row = json!({"id":"msg_answer","type":"assistant",
+            "time":{"created":1,"completed":2},"content":[],"finish":"error",
+            "error":{"type":error_type,"message":message}});
+        let rows = parse_rows(vec![RawValue::from_string(row.to_string()).unwrap()]);
+        let (state, error) = outcome(&rows.iter().collect::<Vec<_>>(), false, None).unwrap();
+        assert_eq!(state, "error");
+        error.unwrap()
+    }
+
+    /// Each whole message an auth plugin throws to name the run's error maps to its code,
+    /// with the contract's class and ending; the same text with anything added or removed,
+    /// or under any other error type, is read as before.
+    #[test]
+    fn a_plugins_thrown_runner_error_maps_only_as_the_whole_message_under_its_type() {
+        use cortexkit_role_llm_runner::awaits::{AwaitAction, AwaitParty};
+        use cortexkit_role_llm_runner::errors::ending_awaits;
+        let wait_ended = "No account is available yet. The wait for an account ended; send the message again to keep waiting.";
+        let sign_in = "The account for this agent needs a new sign-in. Sign in again, then send the message again.";
+        let refused = opencode2_threw("unknown", wait_ended);
+        assert_eq!(
+            serde_json::to_value(&refused).unwrap(),
+            json!({"class": "transient", "message": wait_ended,
+                "provider_code": "account_selection_refused"})
+        );
+        assert_eq!(ending_awaits(&refused, 1_000).party, AwaitParty::Caller);
+        let signed_out = opencode2_threw("unknown", sign_in);
+        assert_eq!(
+            serde_json::to_value(&signed_out).unwrap(),
+            json!({"class": "auth_required", "message": sign_in, "provider_code": "auth_required"})
+        );
+        let ending = ending_awaits(&signed_out, 1_000);
+        assert_eq!(ending.party, AwaitParty::Person);
+        assert_eq!(
+            ending.person.map(|person| person.action),
+            Some(AwaitAction::SignIn)
+        );
+        for text in [wait_ended, sign_in] {
+            for changed in [
+                format!("Error: {text}"),
+                format!("{text} "),
+                text[..text.len() - 1].to_owned(),
+                text[1..].to_owned(),
+                text.to_lowercase(),
+            ] {
+                let error = opencode2_threw("unknown", &changed);
+                assert_eq!(error.provider_code, "unknown", "{changed}");
+                assert_eq!(error.class, "permanent", "{changed}");
+            }
+            for other in [
+                "provider.unknown",
+                "provider.invalid-request",
+                "provider.auth",
+            ] {
+                let error = opencode2_threw(other, text);
+                assert_eq!(error.provider_code, other, "{other}");
+            }
+            // Pi's errors have a type of their own; the text there means nothing either.
+            let pi = host_error(&json!({"name": "ProviderError", "data": {"message": text}}));
+            assert_eq!(pi.provider_code, "ProviderError");
+        }
     }
 
     /// Pi 1.6.0 serializes the provider's HTTP status and body into `errorMessage`.

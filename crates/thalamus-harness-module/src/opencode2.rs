@@ -3767,6 +3767,19 @@ impl Host for Opencode2Host {
         Ok(())
     }
 
+    async fn holds_unstored(
+        &self,
+        key: &str,
+        session: &SessionId,
+        message: &str,
+    ) -> Result<bool, crate::Error> {
+        self.session(key)
+            .filter(|attached| attached == session)
+            .ok_or("session_not_held")?;
+        let client = self.client().await.map_err(|error| error.to_string())?;
+        ended_runs::waits_parked(&client, &session.0, message).await
+    }
+
     /// The model on the session's record, which a person's pick in an attached terminal
     /// changes as the runner's own switches do. OpenCode records a model chosen without a
     /// variant as variant `default`, and compares models treating the two alike, so

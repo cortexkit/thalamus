@@ -38,10 +38,11 @@ test("an_attached_head_relays_account_for_and_returns_routings_choice", async ()
   const handle = routing("attached")!;
   assert.deepEqual(await handle.accountFor({ provider: "anthropic", modelId: "claude-opus-5-5" }),
     { account_id: "acct-1", credential_id: "cred-1" });
-  assert.deepEqual(r.requests[0].payload, { op: "account_for", provider: "anthropic", model: "claude-opus-5-5" });
+  assert.deepEqual(r.requests[0].payload, { op: "account_for", provider: "anthropic", model: "claude-opus-5-5", deadline_ms: MAX_DEADLINE_MS });
   assert.equal(r.requests[0].deadline, MAX_DEADLINE_MS);
   await handle.accountFor({ provider: "anthropic", modelId: "m" }, { deadlineMs: 300 });
   assert.equal(r.requests[1].deadline, 300, "a shorter caller deadline is honoured");
+  assert.equal(r.requests[1].payload.deadline_ms, 300, "the module is told the caller's deadline");
   await handle.accountFor({ provider: "anthropic", modelId: "m" }, { deadlineMs: 60_000 });
   assert.equal(r.requests[2].deadline, MAX_DEADLINE_MS, "no call waits past the cap");
 });
@@ -54,7 +55,7 @@ test("an_account_ask_forwards_the_integer_hold_budget_independently_of_the_rpc_d
     await handle.accountFor(request as Parameters<typeof handle.accountFor>[0], { deadlineMs: 300 });
     assert.deepEqual(r.requests.at(-1), {
       payload: { op: "account_for", provider: "anthropic", model: "m",
-        ...(budget === 0 || budget === 7 ? { hold_wait_max_s: budget } : {}) },
+        ...(budget === 0 || budget === 7 ? { hold_wait_max_s: budget } : {}), deadline_ms: 300 },
       deadline: 300,
     });
   }
@@ -108,7 +109,7 @@ test("only_a_nonempty_warm_credential_hint_is_forwarded_without_changing_the_acc
     assert.deepEqual(await handle.accountFor({ provider: "anthropic", modelId: "m", refusals: true,
       ...(hint === undefined ? {} : { warm_credential: hint as string }) }), { account_id: "acct" });
     assert.deepEqual(r.requests.at(-1)!.payload, { op: "account_for", provider: "anthropic", model: "m", refusals: true,
-      ...(hint === "x" ? { warm_credential: "x" } : {}) });
+      ...(hint === "x" ? { warm_credential: "x" } : {}), deadline_ms: MAX_DEADLINE_MS });
   }
 });
 
@@ -118,7 +119,7 @@ test("a_continuation_sends_the_reuse_bypass_and_candidates_not_selection_evidenc
   const candidates = { view_digest: "digest", accounts: [{ account_id: "a", credential_id: "c" }] };
   const followUp = { mode: "continue", request_id: "selection", exhausted: { limit_window: "signed_out" } };
   assert.deepEqual(await routing("attached")!.accountFor({ ...followUp, provider: "anthropic", modelId: "m", candidates, refusals: true }), { refused });
-  assert.deepEqual(r.requests[0].payload, { op: "account_for", provider: "anthropic", model: "m", mode: "continue", candidates, refusals: true });
+  assert.deepEqual(r.requests[0].payload, { op: "account_for", provider: "anthropic", model: "m", mode: "continue", candidates, refusals: true, deadline_ms: MAX_DEADLINE_MS });
 });
 
 test("an_attached_head_relays_a_backoff_report_verbatim", () => {
@@ -136,14 +137,14 @@ test("a_plugin_that_asks_for_refusals_is_told_of_one_and_no_other_plugin_is", as
   assert.deepEqual(await handle.accountFor({ ...request, refusals: true }), {
     refused: { code: "account_selection_refused", routing_code: "account_selection_unavailable", retry_after_secs: 30 },
   });
-  assert.deepEqual(r.requests[0].payload, { op: "account_for", provider: "anthropic", model: "m", refusals: true });
+  assert.deepEqual(r.requests[0].payload, { op: "account_for", provider: "anthropic", model: "m", refusals: true, deadline_ms: MAX_DEADLINE_MS });
   // The same answer to a plugin that didn't ask reads as no account, and the question
   // carries no flag.
   assert.equal(await handle.accountFor(request), null);
-  assert.deepEqual(r.requests[1].payload, { op: "account_for", provider: "anthropic", model: "m" });
+  assert.deepEqual(r.requests[1].payload, { op: "account_for", provider: "anthropic", model: "m", deadline_ms: MAX_DEADLINE_MS });
   // Only exactly `true` asks.
   assert.equal(await handle.accountFor({ ...request, refusals: 1 as unknown as boolean }), null);
-  assert.deepEqual(r.requests[2].payload, { op: "account_for", provider: "anthropic", model: "m" });
+  assert.deepEqual(r.requests[2].payload, { op: "account_for", provider: "anthropic", model: "m", deadline_ms: MAX_DEADLINE_MS });
   // A code outside the contract's three tells the plugin nothing; an account wins over a
   // refusal beside it; routing that wasn't reached is null.
   answer = { choice: null, refused: { code: "account_hold" } };
@@ -166,10 +167,24 @@ test("a_plugin_that_waits_out_a_capacity_cap_says_so_and_is_told_when_to_ask_aga
   assert.deepEqual(await handle.accountFor({ ...request, waits_for_capacity: true, request_id: "req_1" } as typeof request), { refused });
   // The flag goes to the module; the plugin's own request id does not, so each ask is a
   // new question for routing.
-  assert.deepEqual(r.requests[0].payload, { op: "account_for", provider: "anthropic", model: "m", refusals: true, waits_for_capacity: true });
+  assert.deepEqual(r.requests[0].payload, { op: "account_for", provider: "anthropic", model: "m", refusals: true, waits_for_capacity: true, deadline_ms: MAX_DEADLINE_MS });
   // Only exactly `true` says the plugin waits.
   await handle.accountFor({ ...request, waits_for_capacity: "yes" as unknown as boolean } as typeof request);
-  assert.deepEqual(r.requests[1].payload, { op: "account_for", provider: "anthropic", model: "m", refusals: true });
+  assert.deepEqual(r.requests[1].payload, { op: "account_for", provider: "anthropic", model: "m", refusals: true, deadline_ms: MAX_DEADLINE_MS });
+});
+
+test("a_plugin_that_waits_for_an_answer_says_so_and_is_told_when_to_ask_again", async () => {
+  const refused = { code: "account_selection_refused", routing_code: "account_selection_unavailable", retry_after_secs: 2 };
+  const r = rig(() => ({ choice: null, refused }));
+  const handle = routing("attached")!;
+  const request = { provider: "anthropic", modelId: "m", refusals: true, waits_for_selection: true };
+  assert.deepEqual(await handle.accountFor(request, { deadlineMs: 1500 }), { refused });
+  assert.deepEqual(r.requests[0].payload, { op: "account_for", provider: "anthropic", model: "m", refusals: true, waits_for_selection: true, deadline_ms: 1500 });
+  // The flag means nothing without `refusals: true`, and only exactly `true` says so.
+  await handle.accountFor({ ...request, refusals: false });
+  assert.deepEqual(r.requests[1].payload, { op: "account_for", provider: "anthropic", model: "m", deadline_ms: MAX_DEADLINE_MS });
+  await handle.accountFor({ ...request, waits_for_selection: "yes" as unknown as boolean });
+  assert.deepEqual(r.requests[2].payload, { op: "account_for", provider: "anthropic", model: "m", refusals: true, deadline_ms: MAX_DEADLINE_MS });
 });
 
 test("an_unattached_session_gets_no_handle_and_a_bad_or_failed_answer_is_null", async () => {

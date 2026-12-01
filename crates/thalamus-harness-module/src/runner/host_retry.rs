@@ -1,5 +1,5 @@
 use super::Runner;
-use crate::routing::CapacityPause;
+use crate::routing::AccountPause;
 use cortexkit_role_llm_runner::{
     awaits::{AwaitParty, RunAwaits},
     run::RunReason,
@@ -56,16 +56,19 @@ impl RetryScheduled {
 
 #[derive(Default)]
 pub(super) struct WaitSources {
-    capacity: Option<CapacityPause>,
+    /// A wait on routing: a capacity pause, or a wait for routing to answer at all.
+    account: Option<AccountPause>,
     retry: Option<(RunAwaits, Option<String>)>,
 }
 
 pub(super) type RunWaits = BTreeMap<String, BTreeMap<String, WaitSources>>;
 
 impl WaitSources {
+    /// Whether the run reads `paused`, and the wait its status shows. A wait on routing
+    /// hides a host retry while it lasts: the held request hasn't gone to the provider.
     fn visible(&self, now: u64) -> (bool, Option<RunAwaits>) {
-        match self.capacity {
-            Some(pause) => (true, Some(pause.awaits(now))),
+        match self.account {
+            Some(pause) => (pause.pauses_run(), Some(pause.awaits(now))),
             None => (
                 false,
                 self.retry.as_ref().map(|(wait, _)| {
@@ -117,10 +120,10 @@ impl Runner {
             .map_or((false, None), |sources| sources.visible(self.now()))
     }
 
-    pub(crate) fn capacity_status(&self, session: &str, run: &str, pause: Option<CapacityPause>) {
+    pub(crate) fn capacity_status(&self, session: &str, run: &str, pause: Option<AccountPause>) {
         let mut waits = self.run_waits.lock().unwrap_or_else(|p| p.into_inner());
         self.change_run_wait(&mut waits, session, run, |sources, _| {
-            sources.capacity = pause;
+            sources.account = pause;
         });
     }
 

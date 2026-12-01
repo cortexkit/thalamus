@@ -21,12 +21,18 @@ use std::time::Duration;
 /// plugin does. With `THALAMUS_TEST_ASKS_REFUSALS` set it asks with `refusals: true`, and
 /// told of a refusal it fails the request without sending it. On a 429 it reports the account routing chose as `exhausted`, with the
 /// reset time `THALAMUS_TEST_RESETS_AT` names. It turns OpenCode's retries off, so a
-/// failed request ends its turn at once rather than after a backoff.
+/// failed request ends its turn at once rather than after a backoff. With
+/// `THALAMUS_TEST_SELECTION_WAIT` set it also asks with `waits_for_selection: true`, and
+/// told routing didn't answer (`account_selection_unavailable`) it waits the seconds it
+/// was told and asks again, sending nothing meanwhile. With `THALAMUS_TEST_THROW` set it
+/// throws an error with that message from its request hook instead, as an auth plugin
+/// does when its own cap ends its wait for an account.
 const AUTH_STAND_IN: &str = r#"import { appendFileSync } from "node:fs";
 import { join } from "node:path";
 
 const folder = process.env.THALAMUS_TEST_ACCOUNT_WAIT;
 const waits = process.env.THALAMUS_TEST_CAPACITY_WAIT === "1";
+const waitsForSelection = process.env.THALAMUS_TEST_SELECTION_WAIT === "1";
 const handleFor = (session) => globalThis[Symbol.for("cortexkit.routing")]?.(session);
 const chosen = new Map();
 const log = (line) => appendFileSync(join(folder, "seen.jsonl"), `${JSON.stringify(line)}\n`);
@@ -37,10 +43,12 @@ export default {
     if (!folder) return;
     await ctx.session.hook("http.request", async (draft) => {
       if (draft.kind !== "primary") return;
+      if (process.env.THALAMUS_TEST_THROW) throw new Error(process.env.THALAMUS_TEST_THROW);
       const handle = handleFor(draft.sessionID);
       if (!handle) return;
       const request = { provider: draft.model.providerID, modelId: draft.model.id };
       if (process.env.THALAMUS_TEST_ASKS_REFUSALS) request.refusals = true;
+      if (waitsForSelection) request.waits_for_selection = true;
       if (waits) {
         request.waits_for_capacity = true;
         // The capacity rig needs routing to answer after a choice was already handed out.
@@ -49,6 +57,10 @@ export default {
       let choice;
       while ((choice = await handle.accountFor(request))?.refused) {
         log({ session: draft.sessionID, kind: "refused", refused: choice.refused });
+        if (waitsForSelection && choice.refused.routing_code === "account_selection_unavailable") {
+          await new Promise((resolve) => setTimeout(resolve, choice.refused.retry_after_secs * 1000));
+          continue;
+        }
         if (!waits || choice.refused.code !== "concurrency_full") {
           throw new Error(`ROUTING_REFUSED ${choice.refused.code}`);
         }
@@ -90,6 +102,18 @@ async fn routed_rig_asking(
     refusals: bool,
     waits: bool,
 ) -> (Rig, Arc<crate::routing::tests::Fake>, std::path::PathBuf) {
+    routed_rig_with(label, refusals, waits, &[]).await
+}
+
+/// [`routed_rig_asking`], with `extra` set in the server's environment for the stand-in
+/// plugin: `THALAMUS_TEST_SELECTION_WAIT` has it wait and ask again while routing doesn't
+/// answer, `THALAMUS_TEST_THROW` has it throw that message instead of asking.
+async fn routed_rig_with(
+    label: &str,
+    refusals: bool,
+    waits: bool,
+    extra: &[(&str, &str)],
+) -> (Rig, Arc<crate::routing::tests::Fake>, std::path::PathBuf) {
     let folder = crate::tests::scratch::scratch(&format!("{label}-auth"));
     let plugin = folder.join("plugin");
     std::fs::create_dir_all(&plugin).unwrap();
@@ -111,6 +135,9 @@ async fn routed_rig_asking(
     }
     if waits {
         env.insert("THALAMUS_TEST_CAPACITY_WAIT".to_owned(), "1".to_owned());
+    }
+    for (name, value) in extra {
+        env.insert((*name).to_owned(), (*value).to_owned());
     }
     let hosts = crate::opencode2::Hosts {
         plugins: vec![plugin],
@@ -534,5 +561,205 @@ async fn real_opencode2_routing_capacity_without_opt_in_still_ends_final() {
     assert!(!rig.captures().iter().any(|request| request["body"]
         .to_string()
         .contains("WITHHELD_CAPACITY_TURN")));
+    rig.running.shutdown().await;
+}
+
+/// Routing doesn't answer the first model request of a run that holds no account yet.
+/// A plugin that waits is told so, with 1 s and then 2 s to wait, and sends nothing on a
+/// login of its own meanwhile; the head shows the run active and waiting on routing. Once
+/// routing answers, the request goes out on routing's account and the run completes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_routing_silence_holds_the_first_request_until_routing_answers() {
+    use std::sync::atomic::Ordering::Relaxed;
+    let (rig, fake, folder) = routed_rig_with(
+        "real-opencode2-selection-wait",
+        true,
+        false,
+        &[("THALAMUS_TEST_SELECTION_WAIT", "1")],
+    )
+    .await;
+    fake.unreachable.store(true, Relaxed);
+    let binding = rig.binding("ses_waitselect01");
+    let answer = async {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+        while seen(&folder)
+            .iter()
+            .filter(|line| line["kind"] == "refused")
+            .count()
+            < 2
+        {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the plugin was never told to wait twice: {:?}",
+                seen(&folder)
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let head = rig.call(&binding, "session.head", json!({})).await;
+        assert_eq!(head["last_run_state"]["state"], "active", "{head}");
+        assert_eq!(
+            head["last_run_state"]["awaits"]["reason"], "account_selection_unavailable",
+            "{head}"
+        );
+        assert!(
+            !rig.captures()
+                .iter()
+                .any(|request| request["body"].to_string().contains("SILENT_ROUTING")),
+            "the request went out before routing answered"
+        );
+        *fake.answer.lock().unwrap() =
+            Ok(json!({"account": {"account_id": "a", "credential_id": "c"}}));
+        fake.unreachable.store(false, Relaxed);
+    };
+    let (status, ()) = tokio::join!(
+        rig.turn(&binding, send("Say hello. SILENT_ROUTING", "silent", true)),
+        answer
+    );
+    assert_eq!(status["state"], "completed", "{status}");
+    assert!(status.get("awaits").is_none(), "{status}");
+    let seen = seen(&folder);
+    let refused: Vec<_> = seen
+        .iter()
+        .filter(|line| line["kind"] == "refused")
+        .collect();
+    for (line, secs) in refused.iter().zip([1.0, 2.0]) {
+        assert_eq!(
+            line["refused"]["code"], "account_selection_refused",
+            "{seen:?}"
+        );
+        assert_eq!(
+            line["refused"]["routing_code"], "account_selection_unavailable",
+            "{seen:?}"
+        );
+        assert_eq!(
+            line["refused"]["retry_after_secs"].as_f64(),
+            Some(secs),
+            "{seen:?}"
+        );
+    }
+    assert!(
+        seen.iter()
+            .any(|line| line["kind"] == "choice" && line["choice"]["account_id"] == "a"),
+        "the request didn't go out on routing's account: {seen:?}"
+    );
+    rig.running.shutdown().await;
+}
+
+/// Routing answers that the only usable account needs a new sign-in. The plugin is told
+/// the final refusal and sends nothing; the run ends with `provider_code: auth_required`,
+/// which asks the person to sign in, and the head says the same.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_auth_required_ends_the_run_for_a_sign_in() {
+    let (rig, fake, folder) = routed_rig_asking("real-opencode2-sign-in", true, false).await;
+    *fake.answer.lock().unwrap() = Err(json!({"code": "auth_required"}));
+    let binding = rig.binding("ses_waitsignin01");
+    let status = rig
+        .turn(&binding, send("SIGN_IN_TURN now.", "signin", true))
+        .await;
+    assert_eq!(status["state"], "error", "{status}");
+    assert_eq!(
+        status["error"]["provider_code"], "auth_required",
+        "{status}"
+    );
+    assert_eq!(status["error"]["class"], "auth_required", "{status}");
+    assert_eq!(status["error"]["routing_code"], "auth_required", "{status}");
+    let seen = seen(&folder);
+    assert!(
+        seen.iter().any(|line| line["kind"] == "refused"
+            && line["refused"]
+                == json!({"code": "account_selection_final", "routing_code": "auth_required"})),
+        "{seen:?}"
+    );
+    assert!(!rig
+        .captures()
+        .iter()
+        .any(|request| request["body"].to_string().contains("SIGN_IN_TURN")));
+    let head = rig.call(&binding, "session.head", json!({})).await;
+    assert_eq!(
+        head["last_run_error"]["provider_code"], "auth_required",
+        "{head}"
+    );
+    rig.running.shutdown().await;
+}
+
+/// The whole message an auth plugin throws from its request hook when its own cap ends
+/// its wait for an account: common-auth's `SELECTION_WAIT_ENDED_MESSAGE`.
+const SELECTION_WAIT_ENDED: &str =
+    "No account is available yet. The wait for an account ended; send the message again to keep waiting.";
+
+/// An auth plugin whose own cap ended its wait for an account throws that text from its
+/// request hook, before anything is sent. OpenCode 2.4.3 records the thrown error as the
+/// turn's session error, with no status and no response body; the run ends on an account
+/// wait, `account_selection_refused`, with the plugin's words. With
+/// `THALAMUS_RUNNER_ERROR_RECORD_DIR` set (a folder relative to the repository root), the
+/// session error OpenCode 2 stored is written there as
+/// `opencode2-thrown-session-error.json`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_plugin_that_throws_the_wait_end_text_ends_on_an_account_wait() {
+    let (rig, _fake, _folder) = routed_rig_with(
+        "real-opencode2-thrown-wait-end",
+        true,
+        false,
+        &[("THALAMUS_TEST_THROW", SELECTION_WAIT_ENDED)],
+    )
+    .await;
+    let binding = rig.binding("ses_waitthrown01");
+    let status = rig
+        .turn(&binding, send("THROWN_TURN now.", "thrown", true))
+        .await;
+    let native = rig
+        .runner
+        .session(&binding.session_ref().unwrap())
+        .unwrap()
+        .unwrap()
+        .host
+        .unwrap()
+        .native_id
+        .0;
+    let listed = server_api(
+        &rig,
+        "GET",
+        &format!("/api/session/{native}/message?order=asc&limit=100"),
+        None,
+    );
+    let session_error = listed["data"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{listed}"))
+        .iter()
+        .rev()
+        .find_map(|row| row.get("error").filter(|error| error.is_object()).cloned())
+        .unwrap_or_else(|| panic!("no stored session error: {listed}"));
+    println!("THROWN_SESSION_ERROR {session_error}");
+    if let Some(dir) = std::env::var_os("THALAMUS_RUNNER_ERROR_RECORD_DIR") {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("opencode2-thrown-session-error.json"),
+            serde_json::to_string_pretty(&session_error).unwrap() + "\n",
+        )
+        .unwrap();
+    }
+    assert_eq!(session_error["type"], "unknown", "{session_error}");
+    assert_eq!(
+        session_error["message"], SELECTION_WAIT_ENDED,
+        "{session_error}"
+    );
+    assert!(session_error.get("status").is_none(), "{session_error}");
+    assert_eq!(status["state"], "error", "{status}");
+    assert_eq!(
+        status["error"],
+        json!({"class": "transient", "message": SELECTION_WAIT_ENDED,
+            "provider_code": "account_selection_refused"}),
+        "{status}"
+    );
+    assert!(!rig
+        .captures()
+        .iter()
+        .any(|request| request["body"].to_string().contains("THROWN_TURN")));
     rig.running.shutdown().await;
 }
