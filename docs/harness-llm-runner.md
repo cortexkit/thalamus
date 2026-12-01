@@ -1,7 +1,7 @@
 # The llm-runner surface
 
 The `thalamus-harness` module serves the CortexKit `llm-runner/v1` role, as defined by
-`cortexkit-role-llm-runner` (pinned at `=0.10.5` in `Cargo.toml`), for OpenCode 2,
+`cortexkit-role-llm-runner` (pinned at `=0.10.7` in `Cargo.toml`), for OpenCode 2,
 Pi, and Claude Code sessions. This document says what it declares to each harness's
 sessions and how this runner behaves where the contract leaves a choice; the contract
 crate defines every op, member and code.
@@ -699,7 +699,9 @@ and keeps the clock their reports move.
   moves `last_prompt_tokens`. That clock is not copied onto `step.finished.v1`. A step's
   hint carries cache facts only when the billing report matched to its row, by the time the
   hint is built, gives them (`cache` on the report's end part: `ttl_ms` or `implicit`, and
-  `warming` when sent). Absent on the hint means unknown.
+  `warming` when sent). The runner reads `cache.chain` from the report but does not emit it
+  yet: older readers reject the whole step hint. Send it only after confirming that every
+  deployed reader supports it. Absent on the hint means unknown.
 - **Cache expiry for compaction.** For a session whose model's provider is listed, the
   compaction Setup lists `cache_expired` among the ride causes the runner detects (the
   compaction contract's rule RD5), and a step rides with `cache_expired` exactly when the

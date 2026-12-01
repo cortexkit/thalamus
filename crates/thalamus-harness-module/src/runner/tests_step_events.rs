@@ -929,6 +929,60 @@ async fn a_matched_billing_report_puts_its_cache_facts_on_the_step_event() {
 }
 
 #[tokio::test]
+async fn step_events_emit_cache_chain_only_when_enabled() {
+    let raw_chain = r#"{"continued":false,"reason":"a_later_reason"}"#;
+    for (enabled, with_lifetime) in [(false, true), (true, true), (false, false), (true, false)] {
+        let f = fixture();
+        let publisher = publisher(&f);
+        let _held = attach_payer(&f);
+        let (key, run) = active_run(&f).await;
+        if enabled {
+            f.runner.set_step_cache_chain(true);
+        }
+        let chain: Value = serde_json::from_str(raw_chain).unwrap();
+        let mut cache = if with_lifetime {
+            cache_json(300_000)
+        } else {
+            json!({})
+        };
+        cache["chain"] = chain;
+        let usage = json!({"input": 12, "output": 3});
+        assert!(f
+            .runner
+            .take_billing_report(&key, &billing("chain", usage.clone(), Some(cache))));
+        let row = opencode2_step("m_chain", 2_000, 2_400, "stop", usage);
+        let queued = store_row(
+            &f,
+            &publisher,
+            &key,
+            crate::opencode2::HARNESS,
+            (&run, "m_chain", &row),
+            None,
+        )
+        .await;
+        let mut hints = queued
+            .iter()
+            .filter(|notice| notice.event_name == STEP_FINISHED);
+        let hint = hints.next().expect("the matched row queues a step hint");
+        assert!(hints.next().is_none(), "{queued:?}");
+        let cache = decoded(hint).cache;
+        assert_eq!(cache.is_some(), enabled || with_lifetime);
+        assert_eq!(
+            cache.as_ref().and_then(|cache| cache.ttl_ms),
+            with_lifetime.then_some(300_000)
+        );
+        assert_eq!(hint.body.contains("\"chain\":"), enabled, "{}", hint.body);
+        if enabled {
+            assert!(
+                hint.body.contains(&format!(r#""chain":{raw_chain}"#)),
+                "{}",
+                hint.body
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_pi_step_takes_the_cache_of_its_matching_response() {
     let f = fixture();
     let publisher = publisher(&f);
@@ -960,6 +1014,67 @@ async fn a_pi_step_takes_the_cache_of_its_matching_response() {
         held.payer.health_detail()["steps_without_cache"],
         json!({"no_report_yet": 0, "report_without_cache": 0})
     );
+}
+
+#[tokio::test]
+async fn a_malformed_cache_chain_warns_and_preserves_the_other_step_cache_facts() {
+    let f = fixture();
+    let publisher = publisher(&f);
+    let _held = attach_payer(&f);
+    let (key, run) = active_run(&f).await;
+    f.runner.set_step_cache_chain(true);
+    for (index, (chain, field)) in [
+        (json!([false, "expired"]), "cache.chain"),
+        (json!({"continued": "false"}), "cache.chain"),
+        (json!({"continued": false, "extra": true}), "cache.chain"),
+        (
+            json!({"continued": true, "reason": "expired"}),
+            "cache.chain.reason",
+        ),
+        (
+            json!({"continued": false, "reason": "Expired"}),
+            "cache.chain.reason",
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let mut cache = cache_json(300_000);
+        cache["chain"] = chain;
+        let id = format!("bad-chain-{index}");
+        let usage = json!({"input": 12, "output": 3});
+        let report = billing(&id, usage.clone(), Some(cache));
+        let logs = Logs::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .finish();
+        {
+            let _logging = tracing::subscriber::set_default(subscriber);
+            assert!(f.runner.take_billing_report(&key, &report));
+        }
+        let logged = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        assert_eq!(logged.matches("WARN").count(), 1, "{report}: {logged}");
+        assert!(
+            logged.contains("reason=\"cache_facts_unusable\"")
+                && logged.contains(&format!("attempt_id=\"{id}\""))
+                && logged.contains(&format!("field=\"{field}\"")),
+            "{report}: {logged}"
+        );
+        let row = opencode2_step(&id, 2_000, 2_400, "stop", usage);
+        let queued = store_row(
+            &f,
+            &publisher,
+            &key,
+            crate::opencode2::HARNESS,
+            (&run, &id, &row),
+            None,
+        )
+        .await;
+        let hints = steps(&queued);
+        assert_eq!(hints.len(), 1, "{queued:?}");
+        assert_eq!(hints[0].cache, Some(cache_of(300_000)));
+    }
 }
 
 #[tokio::test]

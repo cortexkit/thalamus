@@ -242,15 +242,35 @@ fn a_billing_report_reads_cache_facts_that_check() {
 }
 
 #[test]
+fn a_billing_report_decodes_a_valid_cache_chain() {
+    use cortexkit_role_llm_runner::cache::Chain;
+
+    for (chain, expected) in [
+        (json!({"continued": true}), Chain::continued()),
+        (
+            json!({"continued": false, "reason": "a_later_reason"}),
+            Chain::sent_in_full("a_later_reason"),
+        ),
+    ] {
+        let mut value = report::stand_in("a1", "primary", "completed");
+        value["cache"] = json!({"chain": chain});
+        let decoded = read(value);
+        assert_eq!(decoded.cache_chain, Some(expected));
+        assert_eq!(decoded.cache, None, "no other cache facts were reported");
+    }
+}
+
+#[test]
 fn an_unusable_cache_drops_only_the_cache_facts() {
     let mut bad = report::stand_in("a1", "primary", "completed");
     bad["usage"] = json!({"input": 4, "output": 5, "cache_read": 6});
-    bad["cache"] = json!({"ttl_ms": 300_000, "implicit": true});
+    bad["cache"] = json!({"ttl_ms": 300_000, "implicit": true, "chain": {"continued": true}});
     let mut good = bad.clone();
     good.as_object_mut().unwrap().remove("cache");
     let bad = read(bad);
     let good = read(good);
     assert_eq!(bad.cache, None);
+    assert_eq!(bad.cache_chain, None);
     assert_eq!(bad.usage, good.usage);
     assert_eq!(report::usage_json(&bad), report::usage_json(&good));
     assert_eq!(
@@ -267,6 +287,12 @@ fn an_unusable_cache_drops_only_the_cache_facts() {
         report::usage_json(&unknown),
         r#"{"usage":{"input_tokens":1}}"#
     );
+
+    let mut positional = report::stand_in("a3", "primary", "completed");
+    positional["cache"] = json!([300_000, null, null, {"continued": true}]);
+    let positional = read(positional);
+    assert_eq!(positional.cache, None);
+    assert_eq!(positional.cache_chain, None);
 }
 
 #[test]

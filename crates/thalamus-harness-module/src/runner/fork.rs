@@ -770,6 +770,7 @@ pub(crate) fn fork_answer_row(fork: &ForkRecord, bill: ForkBill<'_>) -> crate::p
         attempt: 1,
         charge_basis: bill.charge_basis,
         cache: None,
+        cache_chain: None,
     };
     Row::row_less(&report, bill.harness, &fork.child, kinds::FORK_ANSWER)
 }

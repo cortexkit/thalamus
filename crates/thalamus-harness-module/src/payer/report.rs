@@ -12,10 +12,11 @@
 //!
 //! The end-of-request part may also carry `cache`, the step's actual cache facts
 //! ([`cortexkit_role_llm_runner::cache::Report`]): `ttl_ms` or `implicit: true`, never
-//! both, and `warming` when the plugin knows it. A `cache` that doesn't decode, or that
-//! fails that type's check, is left out of the report. The usage and the payer row are
-//! kept, and a warning names the attempt and the failing field. A report without `cache`
-//! is read as before.
+//! both, and `warming` or `chain` when the plugin knows them. A malformed `chain` is
+//! dropped on its own. If the rest of `cache` is malformed, all cache facts are dropped.
+//! The usage and the payer row are kept, and a warning names the attempt and the failing
+//! field. A report without `cache` is read as before.
+use cortexkit_role_llm_runner::cache::{Chain, Report as CacheReport};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
@@ -37,6 +38,7 @@ pub(crate) mod names {
     pub const OUTCOME: &str = "outcome";
     /// The step's cache facts, on the end-of-request part (the part that has `outcome`).
     pub const CACHE: &str = "cache";
+    pub const CHAIN: &str = "chain";
     pub const USAGE: &str = "usage";
     pub const USAGE_BY_MODEL: &str = "usage_by_model";
     /// A `usage_by_model` entry's model.
@@ -189,10 +191,13 @@ pub(crate) struct Report {
     pub attempt: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub charge_basis: Option<String>,
-    /// Cache lifetime and warming from the end-of-request part. Absent when the plugin
-    /// left `cache` out, or when that member didn't decode or failed its check.
+    /// Cache lifetime and warming from the end-of-request part, when valid and reported.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub cache: Option<cortexkit_role_llm_runner::cache::Report>,
+    pub cache: Option<CacheReport>,
+    /// Stored outside `cache` so an older runner can read a queued report after rollback:
+    /// it ignores new members of this record but rejects unknown members inside `cache`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_chain: Option<Chain>,
 }
 
 /// What [`Report::read`] made of a routing report.
@@ -219,29 +224,54 @@ pub(crate) enum Class {
     RowLess(&'static str),
 }
 
-/// `cache` on an end-of-request report, or `None` when the plugin left it out.
-/// A member that doesn't decode, or that fails [`cortexkit_role_llm_runner::cache::Report::check`],
-/// is left out: the rest of the report stands, and one warning names the attempt and the
-/// failing field.
-fn read_cache(
-    value: Option<&Value>,
-    attempt_id: &str,
-) -> Option<cortexkit_role_llm_runner::cache::Report> {
-    let value = value?;
-    let facts =
-        match serde_json::from_value::<cortexkit_role_llm_runner::cache::Report>(value.clone()) {
-            Ok(facts) => facts,
-            Err(error) => {
-                tracing::warn!(target: "payer", reason = "cache_facts_unusable", attempt_id,
-                    field = names::CACHE, %error, "a billing report's cache facts were left out");
-                return None;
-            }
-        };
+/// Check the rest of `cache` before decoding `chain` separately, so only a bad
+/// `chain` can be dropped without dropping all cache facts.
+fn read_cache(value: Option<&Value>, attempt_id: &str) -> (Option<CacheReport>, Option<Chain>) {
+    let Some(mut value) = value.cloned() else {
+        return (None, None);
+    };
+    let chain = value
+        .as_object_mut()
+        .and_then(|cache| cache.remove(names::CHAIN));
+    let chain_only = chain.is_some() && value.as_object().is_some_and(Map::is_empty);
+    let facts = match serde_json::from_value::<CacheReport>(value) {
+        Ok(facts) => facts,
+        Err(error) => {
+            tracing::warn!(target: "payer", reason = "cache_facts_unusable", attempt_id,
+                field = names::CACHE, %error, "a billing report's cache facts were left out");
+            return (None, None);
+        }
+    };
+    // Serde also accepts positional arrays for structs. Only the named member split
+    // out above can carry a chain; never store one inside the old, closed cache shape.
+    if facts.chain.is_some() {
+        warn_cache(attempt_id, names::CACHE);
+        return (None, None);
+    }
     if let Err(field) = facts.check() {
         warn_cache(attempt_id, field);
-        return None;
+        return (None, None);
     }
-    Some(facts)
+    let chain = chain.and_then(|value| read_cache_chain(value, attempt_id));
+    ((!chain_only).then_some(facts), chain)
+}
+
+fn read_cache_chain(value: Value, attempt_id: &str) -> Option<Chain> {
+    let decoded = match value {
+        Value::Object(_) => serde_json::from_value::<Chain>(value).map_err(|_| "cache.chain"),
+        _ => Err("cache.chain"),
+    };
+    let checked = decoded
+        .map(|chain| CacheReport::default().with_chain(chain))
+        .and_then(|facts| facts.check().map(|()| facts));
+    match checked {
+        Ok(facts) => facts.chain,
+        Err(field) => {
+            tracing::warn!(target: "payer", reason = "cache_facts_unusable", attempt_id, field,
+                "a billing report's cache chain was left out");
+            None
+        }
+    }
 }
 
 fn warn_cache(attempt_id: &str, field: &str) {
@@ -324,9 +354,11 @@ impl Report {
                 charge_basis: optional(names::CHARGE_BASIS)
                     .filter(|basis| CHARGE_BASES.contains(&basis.as_str())),
                 cache: None,
+                cache_chain: None,
             };
             // A malformed payer report is refused without also warning about its cache.
-            parsed.cache = read_cache(report.get(names::CACHE), &parsed.attempt_id);
+            (parsed.cache, parsed.cache_chain) =
+                read_cache(report.get(names::CACHE), &parsed.attempt_id);
             Ok(parsed)
         };
         match read() {

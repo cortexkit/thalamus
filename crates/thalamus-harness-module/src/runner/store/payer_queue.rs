@@ -22,6 +22,7 @@ use crate::payer::{
     Payer,
 };
 use crate::runner::Runner;
+use cortexkit_role_llm_runner::cache::{Chain, Report as CacheReport};
 use serde_json::json;
 
 #[cfg(test)]
@@ -47,22 +48,39 @@ pub(crate) enum StepCache {
     /// No billing report was matched to the row.
     NoReport,
     /// A report was matched, with the cache facts it carried, if any.
-    Matched(Option<cortexkit_role_llm_runner::cache::Report>),
+    Matched {
+        facts: Option<CacheReport>,
+        chain: Option<Chain>,
+    },
 }
 
 impl StepCache {
-    pub(crate) fn missing(&self) -> Option<crate::payer::MissingCache> {
-        match self {
-            Self::NoReport => Some(crate::payer::MissingCache::NoReportYet),
-            Self::Matched(None) => Some(crate::payer::MissingCache::ReportWithoutCache),
-            Self::Uncovered | Self::Matched(Some(_)) => None,
+    fn matched(report: &Report) -> Self {
+        Self::Matched {
+            facts: report.cache.clone(),
+            chain: report.cache_chain.clone(),
         }
     }
 
-    pub(crate) fn facts(&self) -> Option<cortexkit_role_llm_runner::cache::Report> {
+    pub(super) fn for_hint(
+        &self,
+        include_chain: bool,
+    ) -> (Option<CacheReport>, Option<crate::payer::MissingCache>) {
+        use crate::payer::MissingCache;
         match self {
-            Self::Matched(facts) => facts.clone(),
-            _ => None,
+            Self::Matched { facts, chain } => {
+                let mut facts = facts.clone();
+                let chain = if include_chain { chain.clone() } else { None };
+                if let Some(facts) = &mut facts {
+                    facts.chain = chain;
+                } else if let Some(chain) = chain {
+                    facts = Some(CacheReport::default().with_chain(chain));
+                }
+                let missing = facts.is_none().then_some(MissingCache::ReportWithoutCache);
+                (facts, missing)
+            }
+            Self::NoReport => (None, Some(MissingCache::NoReportYet)),
+            Self::Uncovered => (None, None),
         }
     }
 }
@@ -312,9 +330,9 @@ impl Tx<'_> {
             .iter()
             .position(|item| item.report.provider_response_id.as_deref() == Some(response))
             .unwrap_or(members.len() - 1);
-        let cache = members[last].report.cache.clone();
+        let cache = StepCache::matched(&members[last].report);
         self.payer_resolve(members, last, End::Matched(step_ref))?;
-        Ok(Some(StepCache::Matched(cache)))
+        Ok(Some(cache))
     }
 
     /// A finished step of this session was stored for the first time: give its payer row
@@ -362,17 +380,17 @@ impl Tx<'_> {
         match matching::on_row(&groups, &row) {
             Decision::Nothing => Ok(StepCache::NoReport),
             Decision::Matched { group, leftovers } => {
-                let mut cache = None;
+                let mut cache = StepCache::NoReport;
                 for members in &groups {
                     let id = members[0].group;
                     if leftovers.contains(&id) {
                         self.payer_resolve(members, members.len() - 1, End::Leftover)?;
                     } else if id == group {
-                        cache = members.last().and_then(|item| item.report.cache.clone());
+                        cache = StepCache::matched(&members[members.len() - 1].report);
                         self.payer_resolve(members, members.len() - 1, End::Matched(mid))?;
                     }
                 }
-                Ok(StepCache::Matched(cache))
+                Ok(cache)
             }
             Decision::Mismatch { group } => {
                 let Some(members) = groups.iter().find(|members| members[0].group == group) else {

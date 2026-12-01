@@ -33,15 +33,21 @@ pub(crate) mod causes;
 /// the whole event.
 pub(super) const MESSAGE_ID: bool = true;
 
-/// The step events one store transaction has built and not yet published, with the two
-/// rollback switches as they stood when the transaction began, so every event of one
-/// transaction has the same shape.
+/// Before enabling `cache.chain`, identify every deployed `step.finished.v1` reader and
+/// verify that each supports llm-runner 0.10.7 or later. Older readers reject the whole
+/// event because `cache` is closed to unknown members.
+pub(super) const CACHE_CHAIN: bool = false;
+
+/// Unpublished step events and the wire switches as they stood when the store transaction
+/// began, so every event in the transaction has the same shape.
 pub(super) struct HintQueue {
     pub pending: std::cell::RefCell<Vec<StagedHint>>,
     /// [`MESSAGE_ID`].
     pub message_id: bool,
     /// [`crate::claude_code::billing::STEP_KEY_AND_OWNER_SESSION`].
     pub claude_code_step_key: bool,
+    /// [`CACHE_CHAIN`].
+    pub cache_chain: bool,
     pub causes: Arc<causes::Requests>,
     pub routing: Option<Arc<crate::routing::Relay>>,
 }
@@ -66,6 +72,13 @@ impl Runner {
     pub(crate) fn set_claude_code_step_key(&self, on: bool) {
         self.store
             .claude_code_step_key
+            .store(on, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_step_cache_chain(&self, on: bool) {
+        self.store
+            .step_cache_chain
             .store(on, std::sync::atomic::Ordering::Relaxed);
     }
 }

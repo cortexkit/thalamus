@@ -144,11 +144,12 @@ impl Tx<'_> {
                     &choice.credential_id,
                 )
             });
+        let (cache_facts, missing_cache) = cache.for_hint(hints.cache_chain);
         if let Some(notice) = crate::runner::step_events::notice_with_switches(
             &session,
             run.as_ref(),
             step,
-            cache.facts(),
+            cache_facts,
             hints.message_id,
             hints.claude_code_step_key,
             causes,
@@ -158,7 +159,7 @@ impl Tx<'_> {
                 .borrow_mut()
                 .push(crate::runner::step_events::StagedHint {
                     notice,
-                    missing_cache: cache.missing(),
+                    missing_cache,
                 });
         }
     }

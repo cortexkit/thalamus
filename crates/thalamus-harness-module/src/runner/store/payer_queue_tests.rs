@@ -177,6 +177,78 @@ fn opencode2_row(input: u64, output: u64) -> Value {
 }
 
 #[test]
+fn a_queued_report_with_cache_chain_still_decodes_on_rollback() {
+    use crate::payer::report::{ModelUsage, Usage};
+    use cortexkit_role_llm_runner::cache::Warming;
+    use serde::Deserialize;
+
+    // The old outer report tolerated new members, but the nested cache did not.
+    #[derive(Debug, Deserialize, PartialEq)]
+    struct PreviousReport {
+        attempt_id: String,
+        request_kind: String,
+        credential_id: String,
+        account_id: Option<String>,
+        provider: String,
+        model: String,
+        provider_request_id: Option<String>,
+        provider_response_id: Option<String>,
+        user_message_id: Option<String>,
+        status: Option<u64>,
+        outcome: String,
+        usage: Option<Usage>,
+        usage_by_model: Option<Vec<ModelUsage>>,
+        attempt: u64,
+        charge_basis: Option<String>,
+        cache: Option<PreviousCache>,
+    }
+
+    #[derive(Debug, Deserialize, PartialEq)]
+    #[serde(deny_unknown_fields)]
+    struct PreviousCache {
+        ttl_ms: Option<u64>,
+        implicit: Option<bool>,
+        warming: Option<Warming>,
+    }
+
+    let rig = rig();
+    rig.session("reference", "opencode2", "session");
+    let mut report = primary(
+        "attempt-without-chain",
+        1,
+        "completed",
+        Some(json!({"input": 12})),
+    );
+    let old_cache = json!({"ttl_ms": 300_000, "warming": {"on": true}});
+    report["cache"] = old_cache.clone();
+    rig.report("reference", report.clone());
+
+    report["attempt_id"] = json!("attempt-with-chain");
+    let chain = json!({"continued": false, "reason": "expired"});
+    report["cache"]["chain"] = chain.clone();
+    rig.report("reference", report);
+
+    let queued = |attempt_id: &str| -> String {
+        rig.store.read("reference", |tx| {
+            tx.tx.query_row(
+                "SELECT report FROM harness_runner_payer_report WHERE session_ref=?1 AND attempt_id=?2",
+                params!["reference", attempt_id],
+                |row| row.get(0),
+            )
+        }).unwrap()
+    };
+    let raw = queued("attempt-with-chain");
+    let previous: PreviousReport = serde_json::from_str(&raw).unwrap();
+    let mut expected: PreviousReport =
+        serde_json::from_str(&queued("attempt-without-chain")).unwrap();
+    expected.attempt_id = "attempt-with-chain".into();
+    assert_eq!(previous, expected);
+    let stored: Value = serde_json::from_str(&raw).unwrap();
+    assert_eq!(stored["cache"], old_cache);
+    assert_eq!(stored["cache_chain"], chain);
+}
+
+#[test]
 fn payer_cache_split_vectors_are_recorded_through_the_real_intake() {
     use rusqlite::types::ValueRef;
     use sha2::{Digest, Sha256};
