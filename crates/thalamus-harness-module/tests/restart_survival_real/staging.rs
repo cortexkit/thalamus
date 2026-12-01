@@ -151,7 +151,14 @@ impl Rig {
 async fn staging_routes_protocol_skew_terminally_and_restarts_on_a_launch_or_plugin_change_without_changing_a_turn(
 ) {
     let mock = Mock::start();
-    let rig = Rig::start("stage-compatibility-real", config(&mock)).await;
+    // Use a short root independent of TMPDIR so the vault relay can bind its Unix
+    // socket. Without a grant to access the vault, staging would report replacement
+    // instead of the launch-settings flag this test checks.
+    let scratch = tempfile::Builder::new()
+        .prefix("th-stage-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let rig = Rig::start_binary_at(scratch.path(), config(&mock), json!({}), None).await;
     let sent = rig.session_call("staging-compatibility", "session.send", json!({
         "prompt": "HOLD_TURN", "send_id": "active", "model": {"provider": "probe", "model": "probe"},
         "plan": no_tools_plan(),
@@ -174,6 +181,11 @@ async fn staging_routes_protocol_skew_terminally_and_restarts_on_a_launch_or_plu
         sleep(Duration::from_millis(100)).await;
     }
     let (data, before) = rig.opencode_record().await;
+    assert!(
+        before.relay_provisioned,
+        "the held launch needs a relay grant for the launch-settings verdict: {}",
+        logs(&rig.root)
+    );
     assert_eq!(
         rig.session_call("staging-compatibility", "run.status", json!({"run_id":run}))
             .await["state"],

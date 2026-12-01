@@ -205,7 +205,16 @@ impl Rig {
         module_env: Value,
         binary: Option<PathBuf>,
     ) -> Self {
-        let root = std::fs::canonicalize(scratch::scratch(label)).unwrap();
+        Self::start_binary_at(&scratch::scratch(label), module_config, module_env, binary).await
+    }
+
+    async fn start_binary_at(
+        root: &Path,
+        module_config: Value,
+        module_env: Value,
+        binary: Option<PathBuf>,
+    ) -> Self {
+        let root = std::fs::canonicalize(root).unwrap();
         let hosts = Hosts::staged(&root.join("versions")).await;
         let daemon_exe = pinned_daemon_exe();
         let staged = binary.unwrap_or_else(staged_module_exe);
