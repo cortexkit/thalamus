@@ -132,6 +132,7 @@ async fn claude_move_and_return(rebuild: bool) {
     )
     .await;
     change_cwd_for_measurement(&control_target, old_folder, new_folder);
+    advance_mock_ids(&a, &[&b, &c]).await;
 
     for (rig, binding) in [(&b, &to), (&c, &control)] {
         let started = rig
@@ -172,6 +173,7 @@ async fn claude_move_and_return(rebuild: bool) {
             cut.file_tail(&b.runner).await,
             appended.strip_prefix(original.as_slice()).unwrap()
         );
+        advance_mock_ids(&b, &[&a]).await;
     }
     cut.return_copy(
         &a.runner,
@@ -212,6 +214,29 @@ async fn claude_move_and_return(rebuild: bool) {
     );
     assert_only_device_id_differs(&actual, &sent_with(&a, next));
     assert_only_device_id_differs(&actual, &sent_with(&c, next));
+}
+
+async fn advance_mock_ids(source: &Rig, receivers: &[&Rig]) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // The stand-in generates message IDs from its HTTP request counter. Even a GET
+    // that returns 404 advances that counter without adding messages to a session.
+    // This keeps a resumed turn from reusing an ID already in the imported journal.
+    let sent = std::fs::read_to_string(source.out.join("requests.jsonl")).unwrap();
+    for receiver in receivers {
+        for _ in sent.lines() {
+            let mut socket = tokio::net::TcpStream::connect(("127.0.0.1", receiver.port))
+                .await
+                .unwrap();
+            socket
+                .write_all(b"GET /reserve-message-id HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            let mut reply = Vec::new();
+            socket.read_to_end(&mut reply).await.unwrap();
+            assert!(reply.starts_with(b"HTTP/1.1 404"));
+        }
+    }
 }
 
 fn assert_only_device_id_differs(left: &str, right: &str) {
