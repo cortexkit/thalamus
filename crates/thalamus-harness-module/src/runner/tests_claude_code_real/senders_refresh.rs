@@ -1,18 +1,43 @@
 use super::{as_module, model, named_reply, plan, settle, signed_reply, Rig, Routed};
 use crate::runner::test_senders_refresh as probe;
+use probe::{Case, ToolOrder};
 use serde_json::{json, Value};
+
+const TOOL: &str = "echo";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_senders_refresh_keeps_request_bytes() {
+    compare_with_control(Case::Immediately).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_senders_refresh_notes_only() {
+    compare_with_control(Case::NotesUntilRebuild).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_senders_refresh_immediate_catalog_change() {
+    compare_with_control(Case::ImmediatelyWithCatalogChange).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_senders_refresh_pending_catalog_change() {
+    compare_with_control(Case::NotesUntilRebuildWithCatalogChange).await;
+}
+
+async fn compare_with_control(refresh: Case) {
     let mut control: Option<(Vec<u8>, Vec<u8>)> = None;
-    for refresh in [false, true] {
+    for case in [Case::Control, refresh] {
         let rig = Rig::start("real-claude-code-senders-refresh").await;
+        refresh.prepare_catalog(&rig.provider, TOOL);
         let routed = rig.route_through_gateway().await;
         routed.answer([
             signed_reply("SENDERS"),
             named_reply("msg_senders_second", "second answer"),
-            named_reply("msg_senders_third", "third answer"),
             named_reply("msg_senders_template", "template answer"),
         ]);
         let native = "cc-senders-refresh";
@@ -73,42 +98,45 @@ async fn real_claude_code_senders_refresh_keeps_request_bytes() {
         assert_eq!(starts, 1);
         assert!(lists > 0, "Claude Code did not list its tools");
 
-        if refresh {
-            let reply = rig.call(&owner, "session.refresh", json!({
-                "plan": probe::with_sender(original, true), "policy": "immediately", "generation": 1
-            })).await;
-            assert_eq!(reply["accepted_generation"], 1, "{reply}");
-        }
-        let status = rig
-            .turn(&owner, json!({"prompt": probe::THIRD, "send_id": "third"}))
+        case.refresh(&rig.runner, &owner, &rig.provider, TOOL, original)
             .await;
-        assert_eq!(status["state"], "completed", "{status}");
+        case.assert_catalog_pending(&rig.runner, &owner);
+        let status = if case.is_control() {
+            rig.turn(
+                &owner,
+                json!({"prompt": probe::RENDERED, "send_id": "new-note"}),
+            )
+            .await
+        } else {
+            probe::assert_old_template_refused(&rig.runner, &sender).await;
+            let run = rig.start_run(&sender, probe::template_send(true)).await;
+            settle(&rig.runner, &owner, &run, 120).await
+        };
+        assert_eq!(status["state"], "completed", "{case:?}: {status}");
         let third = request(&routed, 3);
+        assert!(
+            String::from_utf8_lossy(&third).contains(probe::RENDERED),
+            "{case:?}"
+        );
         if let Some((before, after)) = &control {
             probe::assert_same_request(before, &second, probe::SECOND);
-            probe::assert_same_request(after, &third, probe::THIRD);
+            case.assert_next_request(after, &third, ToolOrder::Unchanged);
         } else {
-            control = Some((second, third.clone()));
+            probe::assert_signed_request(&third, probe::RENDERED);
+            control = Some((second, third));
         }
-        probe::assert_signed_request(&third, probe::THIRD);
-        probe::assert_no_note_or_floor(&rig.runner, &rig.store, &owner, u64::from(refresh));
-        assert_eq!(
-            rig.host.process_starts(&reference),
-            starts,
-            "Claude Code relaunched"
-        );
-        assert_eq!(
-            rig.mcp.tool_lists(&id),
-            Some(lists),
-            "Claude Code relisted its tools"
-        );
-
-        if refresh {
-            let run = rig.start_run(&sender, probe::template_send(true)).await;
-            let status = settle(&rig.runner, &owner, &run, 120).await;
-            assert_eq!(status["state"], "completed", "{status}");
-            assert!(String::from_utf8_lossy(&request(&routed, 4)).contains(probe::RENDERED));
-            probe::assert_old_template_refused(&rig.runner, &sender).await;
+        case.assert_after_request(&rig.runner, &rig.store, &owner);
+        if !case.applies_catalog() {
+            assert_eq!(
+                rig.host.process_starts(&reference),
+                starts,
+                "Claude Code relaunched"
+            );
+            assert_eq!(
+                rig.mcp.tool_lists(&id),
+                Some(lists),
+                "Claude Code relisted its tools"
+            );
         }
         rig.host.shutdown().await;
         rig.watcher.abort();
