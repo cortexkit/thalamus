@@ -33,10 +33,6 @@ impl Mock {
         Self::start_with_capture(script, false)
     }
 
-    fn start_recording(script: &Path, raw: bool) -> Self {
-        Self::start_with_capture(script, raw)
-    }
-
     fn start_with_capture(script: &Path, raw: bool) -> Self {
         let mut command = open_tests::pi_python();
         if raw {
@@ -289,7 +285,7 @@ async fn rig_recording(raw: bool) -> Rig {
     });
     let commit =
         commit.expect("this test needs a clean build: its extension folder is named by the commit");
-    rig_with_provider_recording(commit, None, raw).await
+    rig_with_capture(commit, None, raw).await
 }
 
 async fn rig_with_commit(commit: String) -> Rig {
@@ -298,10 +294,6 @@ async fn rig_with_commit(commit: String) -> Rig {
 
 async fn rig_with_provider(commit: String, script: Option<&Path>) -> Rig {
     rig_with_capture(commit, script, false).await
-}
-
-async fn rig_with_provider_recording(commit: String, script: Option<&Path>, raw: bool) -> Rig {
-    rig_with_capture(commit, script, raw).await
 }
 
 async fn rig_with_capture(commit: String, script: Option<&Path>, raw: bool) -> Rig {
