@@ -165,6 +165,24 @@ impl Runner {
         }
     }
 
+    pub(crate) fn gateway_rate_backoff(
+        &self,
+        session: &str,
+        sequence: u64,
+        account: &crate::routing::Choice,
+        retry_at_ms: u64,
+    ) {
+        let relay = self
+            .store
+            .routing
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        if let Some(relay) = relay {
+            relay.gateway_rate_backoff(session, sequence, account, retry_at_ms);
+        }
+    }
+
     /// Forward a typed company-gateway authentication refusal to the matching admission.
     pub(crate) fn gateway_credential_refused(
         &self,

@@ -382,10 +382,50 @@ async fn a_rate_limit_no_report_covered_backs_the_account_off_once() {
     );
 }
 
-/// An `exhausted` report the relay drops (it names no usage window routing knows) never
-/// reached routing, so it covers nothing: on a subscription sign-in too, the run that then
-/// ends on OpenCode 2's rate-limit type, here with no status and no wait, backs the
-/// account off for routing's default of 5 seconds.
+#[tokio::test]
+async fn gateway_429_uses_the_terminal_fallback_only_if_its_backoff_was_not_queued() {
+    use cortexkit_role_routing::capabilities::OBSERVE_BACKOFF;
+
+    for queued in [true, false] {
+        let (f, _binding, session, fake) = started_as("oauth").await;
+        *fake.capabilities.lock().unwrap() = Some(if queued {
+            [OBSERVE_BACKOFF.to_owned()].into()
+        } else {
+            Default::default()
+        });
+        f.runner.gateway_rate_backoff(
+            &session,
+            1,
+            &crate::routing::Choice {
+                account_id: "a".into(),
+                credential_id: "c".into(),
+                method: Some("oauth".into()),
+                provider: Some("anthropic".into()),
+            },
+            FAILED_AT + 2_500,
+        );
+        *fake.capabilities.lock().unwrap() = Some([OBSERVE_BACKOFF.to_owned()].into());
+        fail(
+            &f,
+            &session,
+            json!({"type":"provider.rate-limit", "message":"slow down", "status":429}),
+        )
+        .await;
+        let o = observed(&fake, 3).await;
+        assert_eq!(
+            kinds(&o),
+            ["admission_started", "transient_backoff", "run_finished"],
+            "{o:?}"
+        );
+        assert_eq!(
+            o[1]["retry_at_ms"],
+            FAILED_AT + if queued { 2_500 } else { 5_000 }
+        );
+    }
+}
+
+/// A dropped `exhausted` report cannot suppress the terminal backoff. Without a
+/// provider retry time, a terminal rate limit uses the five-second default.
 #[tokio::test]
 async fn a_dropped_limit_report_leaves_the_rate_limit_to_back_the_account_off() {
     let (f, _binding, session, fake) = started_as("oauth").await;
@@ -1436,7 +1476,7 @@ impl crate::routing::Provider for Scripted {
         if method != "route.account_for" {
             return Ok(json!({}));
         }
-        self.asked.lock().unwrap().push(params);
+        self.asked.lock().unwrap().push(params.clone());
         if self.hang_account.load(SeqCst) {
             return std::future::pending().await;
         }
@@ -1445,6 +1485,7 @@ impl crate::routing::Provider for Scripted {
             .unwrap()
             .pop_front()
             .expect("the script has an answer")
+            .map(|answer| crate::routing::tests::account_answer_with_echoes(answer, &params))
             .map_err(crate::routing::CallFailure::Refused)
     }
     async fn discover(&self) -> Result<String, crate::routing::Undiscovered> {

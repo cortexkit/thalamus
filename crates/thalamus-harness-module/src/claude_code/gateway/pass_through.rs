@@ -69,6 +69,7 @@ pub(super) async fn send(
     body: Bytes,
 ) -> Result<Response<Incoming>, Refusal> {
     let headers = upstream_headers(&parts.headers)?;
+    state.sessions.provider_request_started(&hosted.session_ref);
     let response = state
         .sender
         .send(&super::Upstream::Subscription, path, headers, body)

@@ -653,13 +653,16 @@ async fn declared_fork_of_asks_under_the_heads_newest_admission() {
 }
 
 #[tokio::test]
-async fn fork_of_holds_and_refusals_keep_routings_detail_in_fork_account_held() {
+async fn fork_of_retries_only_the_contract_hold_codes() {
     for error in [
         json!({"code": "account_hold", "detail": {
             "reason": "fork_parent_account_unavailable", "until_ms": 900100
         }}),
         json!({"code": "account_hold", "detail": {"reason": "other_hold", "until_ms": 700100}}),
+        json!({"code": "account_pool_exhausted"}),
+        json!({"code": "account_selection_unavailable"}),
         json!({"code": "invalid_request", "detail": {"field": "fork_of"}}),
+        json!({"code": "expired_parent"}),
         json!({"code": "account_selection_disabled"}),
     ] {
         let f = fixture();
@@ -670,11 +673,27 @@ async fn fork_of_holds_and_refusals_keep_routings_detail_in_fork_account_held() 
         let taken = take(&f, &fork_id, 1).await;
         assert!(taken.get("refused").is_some(), "{taken}");
         let refused = asked.await.unwrap().unwrap_err();
-        assert_eq!(refused.code, errors::FORK_ACCOUNT_HELD, "{refused:?}");
+        let retry = matches!(
+            error["code"].as_str(),
+            Some("account_hold" | "account_pool_exhausted" | "account_selection_unavailable")
+        );
+        assert_eq!(
+            refused.code,
+            if retry {
+                errors::FORK_ACCOUNT_HELD
+            } else {
+                errors::FORK_ACCOUNT_BLOCKED
+            },
+            "{refused:?}"
+        );
         let detail = refused.detail.unwrap();
         assert_eq!(detail["routing_code"], error["code"]);
-        for (key, value) in error["detail"].as_object().into_iter().flatten() {
-            assert_eq!(&detail[key], value, "{key}");
+        if retry {
+            for (key, value) in error["detail"].as_object().into_iter().flatten() {
+                assert_eq!(&detail[key], value, "{key}");
+            }
+        } else {
+            assert_eq!(detail, json!({"routing_code": error["code"]}));
         }
     }
 }

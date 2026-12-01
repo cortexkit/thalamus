@@ -141,7 +141,7 @@ pub(crate) fn record(line: &str) -> Option<(Event, Option<RetryEvent>)> {
             }))
         })()
     } else {
-        value["type"].as_str().map(|_| RetryEvent::Cleared)
+        None
     };
     Some((event_value(&value), retry))
 }

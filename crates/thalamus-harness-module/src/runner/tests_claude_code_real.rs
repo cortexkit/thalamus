@@ -1322,6 +1322,24 @@ async fn real_claude_code_reports_host_retry_wait() {
         1,
     )
     .await;
+    let reply = Arc::new(tokio::sync::Notify::new());
+    *routed.upstream.headers_held.lock().unwrap() = Some(reply.clone());
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while routed.tokens().len() < 2 {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the retry reached the stand-in provider");
+    let active = rig
+        .call(&binding, "run.status", json!({"run_id": run}))
+        .await;
+    assert_eq!(active["state"], "active", "{active}");
+    assert!(
+        active.get("awaits").is_none(),
+        "the retry started before provider output: {active}"
+    );
+    reply.notify_one();
     let ended = settle(&rig.runner, &binding, &run, 30).await;
     assert_eq!(ended["state"], "completed", "{ended}");
     assert!(ended.get("awaits").is_none(), "{ended}");
@@ -1460,17 +1478,16 @@ async fn real_claude_code_runs_first_request_goes_out_on_the_account_routing_cho
 }
 
 /// A turn that ends on the provider's refusal carries the runner contract's class for
-/// it, from the status Claude Code reports. A rate limit routing heard of for the account
-/// it chose (the gateway's own classification of the 429) is the account's usage limit:
-/// the run's error says so by code (`account_limit_exhausted`), `transient`, with the 429's
-/// status and the reset time the gateway worked out from the provider's `retry-after`. A
-/// refused sign-in (401) is `auth_required`: the run needs a new sign-in. A refused
-/// request (400) is `permanent`: sent again, it fails the same way.
+/// it, from the status Claude Code reports. A plain 429 is transient provider backoff;
+/// a proved quota-window 429 is account exhaustion with the provider's reset time.
+/// A refused sign-in (401) needs a sign-in, and a refused request (400) is permanent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_turns_ending_on_a_provider_refusal_carry_its_class() {
     let rig = Rig::start("real-claude-code-refusal-classes").await;
     let routed = rig.route_through_gateway().await;
+    *routed.fake.capabilities.lock().unwrap() =
+        Some([cortexkit_role_routing::capabilities::OBSERVE_BACKOFF.to_owned()].into());
     let binding = rig.binding("cc-refusals");
     let mut plan = Some(plan());
     let mut turn = |send_id: &'static str| {
@@ -1493,24 +1510,48 @@ async fn real_claude_code_turns_ending_on_a_provider_refusal_carry_its_class() {
     assert_eq!(limited["state"], "error", "{limited}");
     let error = &limited["error"];
     assert_eq!(error["class"], "transient", "{limited}");
-    assert_eq!(
-        error["provider_code"], "account_limit_exhausted",
-        "{limited}"
-    );
+    assert_eq!(error["provider_code"], "provider_error", "{limited}");
     assert_eq!(error["status"], 429, "{limited}");
-    let resets_at = error["resets_at_ms"].as_u64().unwrap();
+    assert!(error.get("resets_at_ms").is_none(), "{limited}");
+    let observed = routed.fake.observations(3).await;
+    assert_eq!(observed[1]["kind"], "transient_backoff", "{observed:?}");
+    assert_eq!(observed[2]["kind"], "run_finished", "{observed:?}");
     assert!(
-        (asked_at + 7_000..asked_at + 120_000).contains(&resets_at),
-        "{limited}"
+        observed[1]["event_id"]
+            .as_str()
+            .unwrap()
+            .ends_with(":1:transient_backoff"),
+        "{observed:?}"
     );
-    let observed = routed.fake.observations(1).await;
+    let retry_at = observed[1]["retry_at_ms"].as_u64().unwrap();
+    assert!(
+        (asked_at + 7_000..asked_at + 120_000).contains(&retry_at),
+        "{observed:?}"
+    );
+
+    routed.answer([refusal(
+        429,
+        "rate_limit_error",
+        &[
+            ("anthropic-ratelimit-unified-status", "rejected"),
+            (
+                "anthropic-ratelimit-unified-representative-claim",
+                "five_hour",
+            ),
+            ("anthropic-ratelimit-unified-reset", "1900000000"),
+        ],
+    )]);
+    let spent = turn("cc-quota").await;
+    let error = &spent["error"];
+    assert_eq!(error["provider_code"], "account_limit_exhausted", "{spent}");
+    assert_eq!(error["resets_at_ms"], 1_900_000_000_000u64, "{spent}");
+    let observed = routed.fake.observations(6).await;
     let walled = observed
         .iter()
         .find(|o| o["kind"] == "account_limit_exhausted")
         .unwrap_or_else(|| panic!("{observed:?}"));
-    assert_eq!(walled["resets_at_source"], "retry_after", "{walled}");
-    assert!(walled.get("limit_window").is_none(), "{walled}");
-    assert_eq!(walled["headers"]["retry-after"], "7", "{walled}");
+    assert_eq!(walled["resets_at_source"], "header", "{walled}");
+    assert_eq!(walled["limit_window"], "five_hour", "{walled}");
 
     routed.answer([refusal(401, "authentication_error", &[])]);
     let unsigned = turn("cc-401").await;

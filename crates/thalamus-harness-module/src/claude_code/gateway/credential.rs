@@ -586,13 +586,18 @@ pub(super) fn report(account: &Account, status: u16, headers: &HeaderMap) -> Opt
     )
 }
 
-/// The provider's rate-limit refusal (HTTP 429) of a request on a routed account, for
-/// routing to stop admitting that account. Every 429 counts, whether or not it names a
-/// spent subscription window: the account refused this conversation's request either
-/// way. A window routing doesn't know is left out, so the refusal covers the whole
-/// account. The reset is the provider's stated one when its headers name a spent window,
-/// else a time worked out from `retry-after`, marked as such, else none.
-pub(super) fn rate_limited(account: &Account, headers: &HeaderMap, now: SystemTime) -> RateLimited {
+/// A proved subscription limit on a 429, as distinct from an ordinary rate limit.
+pub(super) fn rate_limited(
+    account: &Account,
+    headers: &HeaderMap,
+    now: SystemTime,
+) -> Option<RateLimited> {
+    let limit = cortexkit_anthropic_policy::classify_account_limit_exhausted(
+        429,
+        header_pairs(headers),
+        "",
+        now,
+    )?;
     let mut kept = cortexkit_anthropic_policy::collect_unified_quota_headers(
         headers
             .iter()
@@ -606,40 +611,24 @@ pub(super) fn rate_limited(account: &Account, headers: &HeaderMap, now: SystemTi
             );
         }
     }
-    let limit = cortexkit_anthropic_policy::classify_account_limit_exhausted(
-        429,
-        header_pairs(headers),
-        "",
-        now,
-    );
-    let (limit_window, resets_at) = match limit {
-        Some(limit) => (
-            match limit.limit_window.as_deref() {
-                Some("five_hour" | "5h") => Some("five_hour"),
-                Some("seven_day" | "7d") => Some("seven_day"),
-                _ => None,
-            },
-            limit
-                .resets_at_ms
-                .zip(limit.resets_at_source)
-                .map(|(at, source)| {
-                    let source = if source.as_str() == "header" {
-                        ResetSource::Header
-                    } else {
-                        ResetSource::RetryAfter
-                    };
-                    (at, source)
-                }),
-        ),
-        None => (
-            None,
-            retry_after_secs(headers).map(|secs| {
-                let at = millis(now).saturating_add((secs * 1000.0) as u64);
-                (at, ResetSource::RetryAfter)
-            }),
-        ),
+    let limit_window = match limit.limit_window.as_deref() {
+        Some("five_hour" | "5h") => Some("five_hour"),
+        Some("seven_day" | "7d") => Some("seven_day"),
+        Some("credit") => Some("credit"),
+        _ => None,
     };
-    RateLimited {
+    let resets_at = limit
+        .resets_at_ms
+        .zip(limit.resets_at_source)
+        .map(|(at, source)| {
+            let source = match source.as_str() {
+                "header" => ResetSource::Header,
+                "body" => ResetSource::Body,
+                _ => ResetSource::RetryAfter,
+            };
+            (at, source)
+        });
+    Some(RateLimited {
         account: account.routing.clone().unwrap_or_else(|| Choice {
             account_id: account.account_id.clone(),
             credential_id: account.credential_id.clone(),
@@ -649,26 +638,7 @@ pub(super) fn rate_limited(account: &Account, headers: &HeaderMap, now: SystemTi
         limit_window,
         resets_at,
         headers: kept,
-    }
-}
-
-/// Gateway limits use the retry time the gateway gives, including an HTTP-date.
-/// Subscription quota classification is left unchanged.
-pub(super) fn gateway_rate_limited(
-    account: &Account,
-    headers: &HeaderMap,
-    now: SystemTime,
-) -> RateLimited {
-    let mut limit = rate_limited(account, headers, now);
-    if limit.resets_at.is_none() {
-        limit.resets_at = gateway_retry_wait_secs(429, headers, now).map(|seconds| {
-            (
-                millis(now).saturating_add((seconds * 1000.0) as u64),
-                ResetSource::RetryAfter,
-            )
-        });
-    }
-    limit
+    })
 }
 
 pub(super) fn gateway_retry_wait_secs(
@@ -683,6 +653,11 @@ pub(super) fn gateway_retry_wait_secs(
         let at = u64::try_from(timestamp.as_millisecond()).ok()?;
         Some(at.saturating_sub(millis(now)) as f64 / 1000.0)
     })
+}
+
+pub(super) fn backoff_at_ms(received_at: SystemTime, retry_after_secs: Option<f64>) -> u64 {
+    let delay = retry_after_secs.map_or(5_000, |secs| (secs * 1_000.0).round() as u64);
+    millis(received_at).saturating_add(delay)
 }
 
 /// How long the provider asked to wait before the next try, in seconds: its

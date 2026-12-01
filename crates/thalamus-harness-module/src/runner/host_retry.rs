@@ -66,9 +66,38 @@ impl WaitSources {
     fn visible(&self, now: u64) -> (bool, Option<RunAwaits>) {
         match self.capacity {
             Some(pause) => (true, Some(pause.awaits(now))),
-            None => (false, self.retry.as_ref().map(|(wait, _)| wait.clone())),
+            None => (
+                false,
+                self.retry.as_ref().map(|(wait, _)| {
+                    let mut wait = wait.clone();
+                    wait.next_ms = wait.next_ms.filter(|&next| next > now);
+                    wait
+                }),
+            ),
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn overdue_host_retry_stays_visible_without_a_next_time() {
+    let sources = WaitSources {
+        retry: RetryScheduled {
+            when: RetryTime::At(2_000),
+            attempt: 2,
+            reason: RunReason::ProviderRetry,
+        }
+        .awaits(1_000)
+        .map(|wait| (wait, None)),
+        ..WaitSources::default()
+    };
+    assert_eq!(sources.visible(1_999).1.unwrap().next_ms, Some(2_000));
+    let (paused, waiting) = sources.visible(2_001);
+    let waiting = waiting.expect("the host has not confirmed the retry resumed");
+    assert!(!paused);
+    assert_eq!(waiting.reason, Some(RunReason::ProviderRetry));
+    assert_eq!(waiting.attempt, Some(2));
+    assert_eq!(waiting.next_ms, None);
 }
 
 impl Runner {

@@ -62,7 +62,7 @@ async fn subscription_upstream_wire_bytes_are_pinned_before_gateway_support() {
 #[cfg(feature = "test-support")]
 mod gateways {
     use super::*;
-    use crate::routing::{GatewayAuthRefusal, ResetSource};
+    use crate::routing::GatewayAuthRefusal;
     use std::collections::BTreeMap;
 
     fn metadata(base_url: String, header: &str, scheme: AuthScheme) -> GatewayUpstream {
@@ -267,12 +267,13 @@ mod gateways {
                     }
                 );
             } else if status == 429 {
-                let limit = eventually(|| rig.sessions.limits.lock().unwrap().first().cloned())
-                    .await
-                    .2;
-                assert_eq!(limit.account.credential_id, ONE);
-                let (at, source) = limit.resets_at.unwrap();
-                assert_eq!(source, ResetSource::RetryAfter);
+                let reports = rig.sessions.routing_reports();
+                assert_eq!(reports.len(), 1);
+                let report = &reports[0]["report"];
+                assert_eq!(report["kind"], "transient_backoff");
+                assert_eq!(report["credential_id"], ONE);
+                assert!(rig.sessions.limits.lock().unwrap().is_empty());
+                let at = report["retry_at_ms"].as_u64().unwrap();
                 assert!(
                     (before + 1234..=after + 1234).contains(&at),
                     "{at}: {before}..{after}"
@@ -300,7 +301,7 @@ mod gateways {
     }
 
     #[test]
-    fn gateway_http_date_retry_after_keeps_the_given_reset_time() {
+    fn gateway_http_date_retry_after_keeps_the_given_backoff_time() {
         let account = credential::Account {
             credential_id: ONE.into(),
             account_id: "acct-1".into(),
@@ -312,15 +313,10 @@ mod gateways {
             HeaderValue::from_static("Wed, 21 Oct 2015 07:28:00 GMT"),
         )]);
         let now = std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_445_412_400);
-        let limit = credential::gateway_rate_limited(&account, &headers, now);
-        assert_eq!(
-            limit.resets_at,
-            Some((1_445_412_480_000, ResetSource::RetryAfter))
-        );
-        assert_eq!(
-            credential::gateway_retry_wait_secs(429, &headers, now),
-            Some(80.0)
-        );
+        assert!(credential::rate_limited(&account, &headers, now).is_none());
+        let wait = credential::gateway_retry_wait_secs(429, &headers, now);
+        assert_eq!(wait, Some(80.0));
+        assert_eq!(credential::backoff_at_ms(now, wait), 1_445_412_480_000);
     }
 
     #[tokio::test]

@@ -44,13 +44,14 @@ impl crate::routing::Provider for Router {
             self.trace
                 .lock()
                 .unwrap()
-                .push(json!({"request": method, "body": body}));
+                .push(json!({"request": method, "body": &body}));
             return self
                 .answers
                 .lock()
                 .unwrap()
                 .pop_front()
                 .expect("scripted account_for")
+                .map(|answer| crate::routing::tests::account_answer_with_echoes(answer, &body))
                 .map_err(crate::routing::CallFailure::Refused);
         }
         assert_eq!(method, "route.account_observe");

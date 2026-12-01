@@ -130,9 +130,11 @@ impl Connection for Fake {
             Some(Reply::Hang) => std::future::pending().await,
             Some(Reply::Bytes(bytes)) => Ok(bytes),
             None => Ok(
-                json!({"result":{"account":{"account_id":"a","credential_id":"c"}}})
-                    .to_string()
-                    .into_bytes(),
+                json!({"result": crate::routing::tests::account_answer_with_echoes(
+                    json!({"account":{"account_id":"a","credential_id":"c"}}), &decoded["params"]
+                )})
+                .to_string()
+                .into_bytes(),
             ),
         }
     }

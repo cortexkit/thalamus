@@ -1021,8 +1021,14 @@ impl Runner {
                 Err(blocked(&code))
             }
             crate::routing::ForkAdmission::ParentRefused(error) => {
+                let Some(code) = error["code"].as_str() else {
+                    return Err(held(None, None));
+                };
+                if !HELD_CODES.contains(&code) {
+                    return Err(blocked(code));
+                }
                 let mut detail = error["detail"].as_object().cloned().unwrap_or_default();
-                detail.insert("routing_code".into(), error["code"].clone());
+                detail.insert("routing_code".into(), json!(code));
                 Err(Refusal::new(
                     errors::FORK_ACCOUNT_HELD,
                     "routing can't supply the head's account for the fork now",

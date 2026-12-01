@@ -261,6 +261,21 @@ impl GatewaySessions for Sessions {
             .push((session_ref.to_owned(), sequence, limit));
     }
 
+    async fn rate_backoff(
+        &self,
+        session_ref: &str,
+        sequence: u64,
+        account: &crate::routing::Choice,
+        retry_at_ms: u64,
+    ) {
+        self.calls.lock().unwrap().push((
+            session_ref.into(),
+            json!({"op":"report", "sequence":sequence,
+            "report":{"kind":"transient_backoff", "account_id":account.account_id,
+                "credential_id":account.credential_id, "retry_at_ms":retry_at_ms}}),
+        ));
+    }
+
     fn provider_answered(&self, session_ref: &str, status: u16, retry_after_secs: Option<f64>) {
         self.answered
             .lock()
@@ -1521,44 +1536,46 @@ async fn a_spent_subscription_window_is_reported_to_routing() {
     );
 }
 
-/// A 429 that names no spent window (a plain rate limit) is
-/// reported for the routed account all the same, as the whole account, with the reset
-/// worked out from `retry-after` and marked as such. The host hears the wait too.
+/// A plain rate limit reports a timed backoff, not account exhaustion. The host still
+/// hears any retry time the provider supplied.
 #[tokio::test]
-async fn a_plain_rate_limit_on_a_routed_account_is_reported_with_its_retry_after() {
-    let rig = rig().await;
-    rig.provider.replies.lock().unwrap().push_back(Reply {
-        status: 429,
-        headers: vec![
+async fn a_plain_rate_limit_backs_off_without_reporting_account_exhaustion() {
+    for (header, expected_wait, offset) in [(Some("30"), Some(30.0), 30_000), (None, None, 5_000)] {
+        let rig = rig().await;
+        let mut headers = vec![
             ("content-type", "application/json".to_owned()),
-            ("retry-after", "30".to_owned()),
             ("anthropic-ratelimit-unified-status", "allowed".to_owned()),
-        ],
-        body: br#"{"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed your account's rate limit. Please try again later."}}"#.to_vec(),
-    });
-    let before = millis(std::time::SystemTime::now());
-    let answer = rig.send_captured(&main_requests()[0], |_| {}).await;
-    let after = millis(std::time::SystemTime::now());
-    assert_eq!(answer.status, StatusCode::TOO_MANY_REQUESTS);
-    let (_, _, limit) = eventually(|| rig.sessions.limits.lock().unwrap().pop()).await;
-    assert_eq!(limit.account.account_id, "acct-1");
-    assert_eq!(limit.account.credential_id, ONE);
-    assert_eq!(limit.limit_window, None);
-    let (at, source) = limit.resets_at.expect("a reset from retry-after");
-    assert_eq!(source, crate::routing::ResetSource::RetryAfter);
-    assert!(
-        (before + 30_000..=after + 30_000).contains(&at),
-        "{at} not 30 s after {before}..{after}"
-    );
-    assert_eq!(limit.headers["retry-after"], "30");
-    assert_eq!(
-        limit.headers["anthropic-ratelimit-unified-status"],
-        "allowed"
-    );
-    assert_eq!(
-        *rig.sessions.answered.lock().unwrap(),
-        [(SESSION_REF.to_owned(), 429, Some(30.0))]
-    );
+        ];
+        if let Some(header) = header {
+            headers.push(("retry-after", header.to_owned()));
+        }
+        rig.provider.replies.lock().unwrap().push_back(Reply {
+            status: 429,
+            headers,
+            body: br#"{"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed your account's rate limit. Please try again later."}}"#.to_vec(),
+        });
+        let before = millis(std::time::SystemTime::now());
+        let answer = rig.send_captured(&main_requests()[0], |_| {}).await;
+        let after = millis(std::time::SystemTime::now());
+        assert_eq!(answer.status, StatusCode::TOO_MANY_REQUESTS);
+        let reports = rig.sessions.routing_reports();
+        assert_eq!(
+            reports.len(),
+            1,
+            "expected one transient backoff: {reports:?}"
+        );
+        let report = &reports[0]["report"];
+        assert_eq!(report["kind"], "transient_backoff");
+        assert_eq!(report["account_id"], "acct-1");
+        assert_eq!(report["credential_id"], ONE);
+        let at = report["retry_at_ms"].as_u64().unwrap();
+        assert!((before + offset..=after + offset).contains(&at));
+        assert!(rig.sessions.limits.lock().unwrap().is_empty());
+        assert_eq!(
+            *rig.sessions.answered.lock().unwrap(),
+            [(SESSION_REF.to_owned(), 429, expected_wait)]
+        );
+    }
 }
 
 /// A provider's 400 refusing the request as too long reaches Claude Code byte for byte,

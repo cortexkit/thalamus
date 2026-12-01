@@ -386,10 +386,21 @@ pub trait GatewaySessions: Send + Sync {
     /// takes it as it takes the plugins' reports, for the session's active run.
     async fn route_account(&self, session_ref: &str, request: Value) -> Value;
 
-    /// The provider refused a request of the session, sent on an account routing chose,
-    /// with a rate limit (HTTP 429). `sequence` numbers it among the gateway's routing
-    /// reports. This never travels the plugins' report shape, so no plugin can send one.
+    /// The provider's 429 proved exhaustion of the routed account or a usage window.
     async fn rate_limited(&self, _session_ref: &str, _sequence: u64, _limit: RateLimited) {}
+
+    /// The provider's 429 named no account limit; report only when to retry.
+    async fn rate_backoff(
+        &self,
+        _session_ref: &str,
+        _sequence: u64,
+        _account: &crate::routing::Choice,
+        _retry_at_ms: u64,
+    ) {
+    }
+
+    /// A main-thread model request is being sent upstream, after all admission checks.
+    fn provider_request_started(&self, _session_ref: &str) {}
 
     /// The provider answered one of the session's model requests with `status`, asking
     /// for `retry_after_secs` before the next try when it said so. Called once for every
@@ -1195,13 +1206,14 @@ async fn serve(
     let sent_at_ms = step_now_ms();
     let mut sending = None;
     let mut renewed = false;
-    let response = loop {
+    let (response, now) = loop {
         // Rendering, admission and leasing may have waited while the run ended.
         require_run(&*state.sessions, &hosted.session_ref)?;
         let headers =
             forward::upstream_headers(&parts.headers, &chosen.lease.token, &chosen.lease.upstream)?;
         if sending.is_none() {
             record_handoff();
+            state.sessions.provider_request_started(&hosted.session_ref);
             sending = Some(
                 state
                     .kept
@@ -1212,6 +1224,7 @@ async fn serve(
             .sender
             .send(&chosen.lease.upstream, path, headers, outbound.clone())
             .await?;
+        let received_at = std::time::SystemTime::now();
         vault_upstream::remove_reflected_headers(response.headers_mut(), &chosen.lease);
         let status = response.status().as_u16();
         // Gateway refusals go to routing's key admission, never the subscription's
@@ -1239,7 +1252,7 @@ async fn serve(
                 }
             }
         }
-        break response;
+        break (response, received_at);
     };
     // Kept once the provider has answered it, as sent: a fork of the session may be based
     // on it, with the reply that comes back for it.
@@ -1276,7 +1289,6 @@ async fn serve(
             vault_upstream::auth_response(response, &chosen.lease).await;
         (response, provider_code, None)
     };
-    let now = std::time::SystemTime::now();
     let retry_after_secs = if chosen.lease.upstream.gateway() {
         credential::gateway_retry_wait_secs(status.as_u16(), response.headers(), now)
     } else {
@@ -1302,17 +1314,16 @@ async fn serve(
                 .gateway_credential_refused(&session_ref, sequence, refusal)
                 .await;
         } else if status == StatusCode::TOO_MANY_REQUESTS {
-            let limit = if chosen.lease.upstream.gateway() {
-                credential::gateway_rate_limited(&chosen.lease.account, response.headers(), now)
-            } else {
+            // Queue the observation before returning the refusal that can end the run.
+            if let Some(limit) =
                 credential::rate_limited(&chosen.lease.account, response.headers(), now)
-            };
-            if chosen.lease.upstream.gateway() {
+            {
                 sessions.rate_limited(&session_ref, sequence, limit).await;
-            } else {
-                tokio::spawn(async move {
-                    sessions.rate_limited(&session_ref, sequence, limit).await;
-                });
+            } else if let Some(account) = &chosen.lease.account.routing {
+                let retry_at_ms = credential::backoff_at_ms(now, retry_after_secs);
+                sessions
+                    .rate_backoff(&session_ref, sequence, account, retry_at_ms)
+                    .await;
             }
         } else if let Some(report) =
             credential::report(&chosen.lease.account, status.as_u16(), response.headers())

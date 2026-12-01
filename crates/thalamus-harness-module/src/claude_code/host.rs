@@ -3247,6 +3247,24 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         }
     }
 
+    async fn rate_backoff(
+        &self,
+        session_ref: &str,
+        sequence: u64,
+        account: &crate::routing::Choice,
+        retry_at_ms: u64,
+    ) {
+        if let Some(runner) = self.runner() {
+            runner.gateway_rate_backoff(session_ref, sequence, account, retry_at_ms);
+        }
+    }
+
+    fn provider_request_started(&self, session_ref: &str) {
+        if let Some(runner) = self.runner() {
+            runner.host_retry_cleared(session_ref, None);
+        }
+    }
+
     /// Each main-thread request is rendered from the plan last applied
     /// ([`super::gateway::Rendering`]): the plan's system text in place of the text this
     /// launch was given, the plan notes the runner lists, and the sends the session's

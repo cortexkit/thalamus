@@ -26,13 +26,14 @@ impl Host {
                 session,
                 crate::pi_hosted::rpc::retry_event(body.to_string().as_bytes()).unwrap(),
             ),
-            Self::ClaudeCode => runner.observe_retry(
-                session,
-                crate::claude_code::stream::record(&body.to_string())
+            Self::ClaudeCode => {
+                if let Some(retry) = crate::claude_code::stream::record(&body.to_string())
                     .unwrap()
                     .1
-                    .unwrap(),
-            ),
+                {
+                    runner.observe_retry(session, retry);
+                }
+            }
         }
     }
 
@@ -53,7 +54,7 @@ impl Host {
             Self::Pi => {
                 serde_json::from_str(include_str!("../fixtures/pi-end-event.json")).unwrap()
             }
-            Self::ClaudeCode => json!({"type":"stream_event", "event":{"type":"message_start"}}),
+            Self::ClaudeCode => unreachable!("Claude resumes at the gateway"),
         }
     }
 }
@@ -101,14 +102,18 @@ async fn replay(host: Host, reason: &str, attempt: u32) {
     assert_eq!(active_head["last_run_state"]["run_id"], *run);
     assert_eq!(active_head["last_run_state"]["awaits"], wait);
 
-    let resumed = host.resumed(&announcement);
-    if matches!(host, Host::OpenCode) {
-        let mut unrelated = resumed.clone();
-        unrelated["data"]["assistantMessageID"] = json!("a-different-reply");
-        host.announce(&f.runner, &session, &unrelated);
-        assert_eq!(status().await["awaits"], wait);
+    if matches!(host, Host::ClaudeCode) {
+        f.runner.host_retry_cleared(&session, None);
+    } else {
+        let resumed = host.resumed(&announcement);
+        if matches!(host, Host::OpenCode) {
+            let mut unrelated = resumed.clone();
+            unrelated["data"]["assistantMessageID"] = json!("a-different-reply");
+            host.announce(&f.runner, &session, &unrelated);
+            assert_eq!(status().await["awaits"], wait);
+        }
+        host.announce(&f.runner, &session, &resumed);
     }
-    host.announce(&f.runner, &session, &resumed);
     assert!(status().await.get("awaits").is_none());
     assert!(head().await["last_run_state"].get("awaits").is_none());
     assert_eq!(
@@ -152,8 +157,23 @@ async fn pi_retry_wait_ignores_the_error_message() {
 }
 
 #[tokio::test]
-async fn claude_code_retry_wait_clears_on_next_output() {
+async fn claude_code_retry_wait_clears_on_gateway_dispatch() {
     replay(Host::ClaudeCode, "server_busy", 1).await;
+}
+
+#[test]
+fn claude_code_retry_wait_ignores_unrelated_stdout() {
+    use crate::claude_code::stream::record;
+
+    for body in [
+        json!({"type":"system", "subtype":"status", "status":null}),
+        json!({"type":"command_lifecycle", "state":"queued", "command_uuid":"steer"}),
+        json!({"type":"user", "message":{"role":"user", "content":"steer"}}),
+        json!({"type":"stream_event", "event":{"type":"message_start"}, "parent_tool_use_id":"side"}),
+        json!({"type":"stream_event", "event":{"type":"message_start"}, "parent_tool_use_id":null}),
+    ] {
+        assert!(record(&body.to_string()).unwrap().1.is_none(), "{body}");
+    }
 }
 
 #[test]

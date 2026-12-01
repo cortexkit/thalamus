@@ -39,6 +39,32 @@ mod fork_of;
 
 pub(crate) type AccountAnswer = Box<dyn FnOnce() -> Result<Value, Value> + Send>;
 
+/// Fill in routing's echoes on scripted account answers. An explicit member is left
+/// intact so tests can script an unreadable or mismatched echo.
+pub(crate) fn account_answer_with_echoes(mut answer: Value, request: &Value) -> Value {
+    if answer["account"].is_object() {
+        if answer.get("admission").is_none() {
+            answer["admission"] = json!({"state":"committed"});
+        }
+        if let Some(admission) = answer["admission"].as_object_mut() {
+            admission
+                .entry("id")
+                .or_insert_with(|| request["admission_id"].clone());
+        }
+        if let Some(decision) = request.get("decision_id") {
+            if answer.get("reason").is_none() {
+                answer["reason"] = json!({});
+            }
+            if let Some(reason) = answer["reason"].as_object_mut() {
+                reason
+                    .entry("decision_id")
+                    .or_insert_with(|| decision.clone());
+            }
+        }
+    }
+    answer
+}
+
 /// A store of its own for a test's routing outbox, in a fresh scratch folder.
 pub(crate) fn scratch_store(label: &str) -> Arc<cortexkit_store::SqliteStore> {
     use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
@@ -146,7 +172,7 @@ impl Provider for Fake {
         self.calls
             .lock()
             .unwrap()
-            .push((module.into(), method.into(), params));
+            .push((module.into(), method.into(), params.clone()));
         self.changed.notify_one();
         if method == "route.account_observe" {
             if self.observation_pending.load(Ordering::Relaxed) {
@@ -173,13 +199,15 @@ impl Provider for Fake {
                 Some(answer) => answer(),
                 None => self.answer.lock().unwrap().clone(),
             };
-            answer.map_err(|refusal| {
-                if refusal["code"].is_string() {
-                    CallFailure::Refused(refusal)
-                } else {
-                    CallFailure::Unreachable
-                }
-            })
+            answer
+                .map(|answer| account_answer_with_echoes(answer, &params))
+                .map_err(|refusal| {
+                    if refusal["code"].is_string() {
+                        CallFailure::Refused(refusal)
+                    } else {
+                        CallFailure::Unreachable
+                    }
+                })
         }
     }
 }
@@ -279,7 +307,7 @@ async fn routing_capacity_refusal_names_only_the_absolute_reset_for_waiting_call
 }
 
 #[tokio::test]
-async fn routing_capacity_pause_survives_a_late_step_but_clears_on_a_served_report() {
+async fn routing_capacity_pause_survives_a_previous_admissions_served_report() {
     let fake = Fake::new();
     let relay = Relay::new(fake.clone());
     let sample = capacity_refusal_sample();
@@ -303,7 +331,22 @@ async fn routing_capacity_pause_survives_a_late_step_but_clears_on_a_served_repo
     relay.answered("s", "r");
     assert!(relay.account_wait("s", "r").is_none());
 
-    relay.note_selection("s", "r", &selection, true, true);
+    *fake.answer.lock().unwrap() = Ok(json!({"account":{"account_id":"a","credential_id":"c"}}));
+    let chosen = relay
+        .select("s", "r", "anthropic", "opus", None, None, None, || {
+            reset - 12_000
+        })
+        .await;
+    assert!(matches!(chosen.admission, Admission::Chosen(_)));
+    relay.note_selection("s", "r", &chosen, true, true);
+
+    *fake.answer.lock().unwrap() = Err(capacity_refusal_sample());
+    let refused = relay
+        .select("s", "r", "anthropic", "opus", None, None, None, || {
+            reset - 11_000
+        })
+        .await;
+    relay.note_selection("s", "r", &refused, true, true);
     let pause = relay.capacity_pause("s", "r").expect("a capacity pause");
     // The previous request's completed step can arrive after the next request's refusal.
     relay.answered("s", "r");
@@ -313,9 +356,131 @@ async fn routing_capacity_pause_survives_a_late_step_but_clears_on_a_served_repo
         "a late step completion must not clear the next request's pause"
     );
 
-    relay.report("s", 1, &json!({"account_id":"own", "outcome":"served"}));
+    relay.report(
+        "s",
+        1,
+        &json!({"account_id":"a", "credential_id":"c", "outcome":"served"}),
+    );
+    assert_eq!(relay.capacity_pause("s", "r"), Some(pause));
+
+    *fake.answer.lock().unwrap() = Ok(json!({"account":{"account_id":"a","credential_id":"c"}}));
+    let rechecked = relay
+        .select("s", "r", "anthropic", "opus", None, None, None, || reset)
+        .await;
+    assert!(matches!(rechecked.admission, Admission::Chosen(_)));
+    relay.note_selection("s", "r", &rechecked, true, true);
     assert!(relay.capacity_pause("s", "r").is_none());
     assert!(relay.account_wait("s", "r").is_none());
+}
+
+#[tokio::test(start_paused = true)]
+async fn routing_capacity_past_reset_does_not_immediately_recheck() {
+    use std::{
+        cell::Cell,
+        future::{pending, ready},
+    };
+
+    let relay = Relay::new(Fake::new());
+    let asked = Cell::new(0);
+    let mut wait = std::pin::pin!(relay.wait_for_capacity(
+        "s",
+        "r",
+        || {
+            let count = asked.get() + 1;
+            asked.set(count);
+            let mut answer = Selection::of(Admission::Refused("no_route".into()));
+            if count == 1 {
+                answer.refused = Some("no_route".into());
+                answer.capacity = Some(CapacityRefusal::Full(CapacityPause {
+                    since_ms: 10_000,
+                    resets_at_ms: 9_000,
+                }));
+            }
+            ready(answer)
+        },
+        pending(),
+        || true,
+        || 10_000,
+    ));
+    assert!(futures_util::poll!(&mut wait).is_pending());
+    tokio::time::advance(Duration::from_millis(99)).await;
+    let _ = futures_util::poll!(&mut wait);
+    assert_eq!(
+        asked.get(),
+        1,
+        "a stale reset must not cause another immediate ask"
+    );
+    tokio::time::advance(Duration::from_millis(1)).await;
+    wait.await;
+    assert_eq!(asked.get(), 2);
+}
+
+#[tokio::test]
+async fn routing_reuse_requires_the_same_account_and_credential_in_candidates() {
+    let relay = Relay::new(Fake::new());
+    relay.set_account_reuse(true);
+    let selected = relay
+        .select("s", "r", "anthropic", "opus", None, None, None, || 100)
+        .await;
+    relay.remember_selection("s", "r", "anthropic", "opus", &selected);
+
+    for (account, credential, reusable) in [
+        ("a", "c", true),
+        ("other", "c", false),
+        ("a", "other", false),
+    ] {
+        let view = json!({"accounts":[{"account_id":account, "credential_id":credential}]});
+        assert_eq!(
+            relay
+                .reuse_choice("s", "r", "anthropic", "opus", Some(&view))
+                .is_some(),
+            reusable,
+            "{view}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn routing_mismatched_positive_answer_is_neither_handed_out_nor_started() {
+    let fake = Fake::new();
+    let relay = Relay::new(fake.clone());
+    for (group, field, wrong) in [
+        ("admission", "id", json!("another-admission")),
+        ("reason", "decision_id", json!("another-decision")),
+        ("admission", "id", Value::Null),
+        ("reason", "decision_id", Value::Null),
+    ] {
+        let mut reply = json!({"admission":{"id":"asked-id", "state":"reserved"},
+            "account":{"provider":"anthropic", "account_id":"a", "credential_id":"c"},
+            "reason":{"decision_id":"asked-decision"}});
+        reply[group][field] = wrong;
+        *fake.answer.lock().unwrap() = Ok(reply.clone());
+        let selected = relay
+            .select_with_hint_until(
+                "s",
+                "r",
+                "anthropic",
+                "opus",
+                None,
+                None,
+                None,
+                Some("asked-decision"),
+                Some("asked-id".into()),
+                false,
+                tokio::time::Instant::now() + TIMEOUT,
+                || 100,
+            )
+            .await;
+        assert_eq!(
+            selected.admission,
+            Admission::Unavailable("malformed"),
+            "{reply}"
+        );
+        assert!(relay
+            .recorded_choice("s", "r", "anthropic", "opus")
+            .is_none());
+        assert!(relay.starts.lock().unwrap().is_empty());
+    }
 }
 
 #[tokio::test(start_paused = true)]

@@ -230,6 +230,11 @@ pub(crate) fn usable_provider_code(code: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"._-".contains(&b))
 }
 
+fn matches_account_answer(answer: &Value, id: &str, decision_id: Option<&str>) -> bool {
+    answer["admission"]["id"].as_str() == Some(id)
+        && decision_id.is_none_or(|id| answer["reason"]["decision_id"].as_str() == Some(id))
+}
+
 /// Where a reset time came from, in routing's own words (`resets_at_source`). Routing
 /// takes a provider's stated reset as the end of the block, but a time worked out from a
 /// relative delay only as a hint for when to try again.
@@ -253,10 +258,9 @@ impl ResetSource {
     }
 }
 
-/// A provider's rate-limit refusal (HTTP 429) of a request sent on an account routing
-/// chose, as a host's own gateway saw it. Routing stops admitting that account for every
-/// runner (`account_limit_exhausted`). Only the module's own code builds one: the auth
-/// plugins' JSON reports can't name it, so their handling stays as it was.
+/// A proved account limit on a 429 that the host's gateway received. It produces
+/// `account_limit_exhausted`, not the short timed backoff used for a plain 429. Auth
+/// plugins report limits through their separate JSON report shape.
 #[derive(Clone, Debug, PartialEq)]
 pub struct RateLimited {
     /// The account the refused request went out on.
@@ -451,6 +455,8 @@ fn unanswered(error: &cortexkit_role_llm_runner::run::RunError) -> bool {
 struct Admitted {
     id: String,
     used: bool,
+    /// A backoff was queued for the last gateway 429 on this admission.
+    gateway_backoff_reported: bool,
     /// Whether the admitted request was marked as the head's own turn.
     head_turn: bool,
     account: Choice,
@@ -1122,9 +1128,11 @@ impl Relay {
             };
             paused = true;
             self.note_selection(session, run, &selection, true, true);
-            let sleep = tokio::time::sleep(Duration::from_millis(
-                pause.resets_at_ms.saturating_sub(now()),
-            ));
+            // Routing can keep returning the same stale reset. Use the same polling
+            // floor as the gateway's account-hold loop to avoid a tight recheck loop.
+            const MIN_RECHECK_MS: u64 = 100;
+            let delay = pause.resets_at_ms.saturating_sub(now()).max(MIN_RECHECK_MS);
+            let sleep = tokio::time::sleep(Duration::from_millis(delay));
             tokio::select! {
                 biased;
                 _ = &mut abort => return ended(paused),
@@ -1166,7 +1174,7 @@ impl Relay {
     }
 
     /// A later request in this run can use the admission already handed to the host,
-    /// provided its credential is still offered by the plugin.
+    /// provided its account and credential are still offered together by the plugin.
     pub(crate) fn reuse_choice(
         &self,
         session: &str,
@@ -1183,9 +1191,10 @@ impl Relay {
         let admitted = record.held.iter_mut().find(|a| a.id == *id)?;
         if candidates.is_some_and(|view| {
             !view["accounts"].as_array().is_some_and(|accounts| {
-                accounts
-                    .iter()
-                    .any(|account| account["credential_id"] == admitted.account.credential_id)
+                accounts.iter().any(|account| {
+                    account["account_id"] == admitted.account.account_id
+                        && account["credential_id"] == admitted.account.credential_id
+                })
             })
         }) {
             return None;
@@ -1617,6 +1626,11 @@ impl Relay {
                     Admission::Unavailable("expired"),
                 )
             }
+            Ok(Ok((_, answer, _))) if !matches_account_answer(&answer, &id, decision_id) => (
+                "malformed",
+                &counters.malformed,
+                Admission::Unavailable("malformed"),
+            ),
             Ok(Ok((module, answer, head_turn))) => {
                 let account = &answer["account"];
                 match (
@@ -1633,6 +1647,7 @@ impl Relay {
                         let admitted = Admitted {
                             id: id.clone(),
                             used: false,
+                            gateway_backoff_reported: false,
                             head_turn,
                             account: choice.clone(),
                             run: run.into(),
@@ -1884,7 +1899,7 @@ impl Relay {
         mut fields: Value,
         require_router_reply: bool,
         start_session: Option<&str>,
-    ) {
+    ) -> bool {
         let counters = &self.counters.observations;
         counters.total.fetch_add(1, Ordering::Relaxed);
         let event_id = format!("{}:{sequence}:{kind}", admission.id);
@@ -1931,10 +1946,12 @@ impl Relay {
                         .unwrap_or_else(|p| p.into_inner())
                         .insert(admission.id.clone());
                 }
+                true
             }
             Err(error) => {
                 counters.unstored.fetch_add(1, Ordering::Relaxed);
                 tracing::warn!(target: "routing", module = %observation.module, event_id = %observation.event_id, admission_id = %admission.id, kind = %observation.kind, %error, "account observation could not be stored; dropped");
+                false
             }
         }
     }
@@ -1988,6 +2005,22 @@ impl Relay {
     }
 
     pub(crate) fn report(&self, session: &str, sequence: u64, report: &Value) {
+        self.report_inner(session, sequence, report, false);
+    }
+
+    pub(crate) fn gateway_rate_backoff(
+        &self,
+        session: &str,
+        sequence: u64,
+        account: &Choice,
+        retry_at_ms: u64,
+    ) {
+        let report = json!({"kind": "transient_backoff", "account_id": account.account_id,
+            "credential_id": account.credential_id, "retry_at_ms": retry_at_ms});
+        self.report_inner(session, sequence, &report, true);
+    }
+
+    fn report_inner(&self, session: &str, sequence: u64, report: &Value, gateway_429: bool) {
         let _order = self.order.lock().unwrap_or_else(|p| p.into_inner());
         let counters = &self.counters.reports;
         counters.total.fetch_add(1, Ordering::Relaxed);
@@ -2013,23 +2046,17 @@ impl Relay {
             unheard("routing takes no sign-in failures from a plugin", None);
             return;
         }
-        // A request of this session was answered, on whatever account: a host plugin may
-        // send on an account of its own after routing gave it none, and its report then
-        // matches no admission. Either way the session's runs went on after anything the
-        // relay learned of their accounts before.
+        // A served report can clear stale account errors even for a request the plugin
+        // sent on its own account. It cannot prove a capacity-paused request resumed:
+        // an earlier admission's report can arrive late. The new choice already clears
+        // the pause before the held request can be sent.
         if outcome == "served" {
             let mut events = self
                 .account_events
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            events.retain(|(of, run), event| {
-                if of != session {
-                    return true;
-                }
-                if matches!(event, AccountEvent::Capacity(_)) {
-                    self.publish_capacity_status(session, run, None);
-                }
-                false
+            events.retain(|(of, _), event| {
+                of != session || matches!(event, AccountEvent::Capacity(_))
             });
         }
         let Some(admission) = self
@@ -2082,6 +2109,9 @@ impl Relay {
         };
         if outcome == "served" {
             recorded.used = true;
+        }
+        if gateway_429 {
+            recorded.gateway_backoff_reported = false;
         }
         drop(admissions);
         let seq = sequence.to_string();
@@ -2316,7 +2346,25 @@ impl Relay {
                     }
                 }
                 self.store_starts();
-                self.store_observation(&admission, &seq, "transient_backoff", fields, true, None);
+                let queued = self.store_observation(
+                    &admission,
+                    &seq,
+                    "transient_backoff",
+                    fields,
+                    true,
+                    None,
+                );
+                if gateway_429 && queued {
+                    if let Some(recorded) = self
+                        .admissions
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get_mut(&(session.into(), admission.run.clone()))
+                        .and_then(|record| record.held.iter_mut().find(|a| a.id == admission.id))
+                    {
+                        recorded.gateway_backoff_reported = true;
+                    }
+                }
             }
             _ => {}
         }
@@ -2537,12 +2585,11 @@ impl Relay {
                 .contains(&last.id);
             if let Some(retry_at_ms) = end.backoff_until() {
                 ending = Some(("transient_backoff", json!({"retry_at_ms": retry_at_ms})));
-            } else if let Some(retry_at_ms) = end.rate_limit_until().filter(|_| !limit_reported) {
-                // The host's auth plugin didn't report this 429 (it names no usage window
-                // routing knows, or the plugin reports none), so routing would otherwise
-                // keep admitting the account. Logged to show which provider's plugin left
-                // its rate limits unreported.
-                tracing::info!(target: "routing", session_ref = session, run_id = run, provider = %last.provider, "a rate limit routing never heard of as account_limit_exhausted backs the account off instead");
+            } else if let Some(retry_at_ms) = end
+                .rate_limit_until()
+                .filter(|_| !limit_reported && !last.gateway_backoff_reported)
+            {
+                tracing::info!(target: "routing", session_ref = session, run_id = run, provider = %last.provider, "the ending 429 was not reported by the host; backing off the account");
                 ending = Some(("transient_backoff", json!({"retry_at_ms": retry_at_ms})));
             } else if end.credential_refused() {
                 match last.account.method.as_deref() {
@@ -3042,6 +3089,9 @@ impl Relay {
         })
         .await;
         let answer = match result {
+            Ok(Ok((_, answer))) if !matches_account_answer(&answer, request.admission_id, None) => {
+                ForkAdmission::Unavailable("malformed")
+            }
             Ok(Ok((module, answer))) => {
                 let account = &answer["account"];
                 match (
@@ -3116,6 +3166,7 @@ impl Relay {
     fn finish_fork_admission(&self, module: &str, admission_id: &str, run_id: &str, unused: bool) {
         let _order = self.order.lock().unwrap_or_else(|p| p.into_inner());
         let admitted = Admitted {
+            gateway_backoff_reported: false,
             id: admission_id.to_owned(),
             used: false,
             head_turn: false,
