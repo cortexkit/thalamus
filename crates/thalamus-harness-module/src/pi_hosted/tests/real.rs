@@ -442,6 +442,8 @@ export default function anthropicAuthStandIn() {
 #[ignore = "needs a real Pi install (PI_BIN), Node and python3; loopback stand-in model"]
 #[cfg(unix)]
 async fn real_pi_resumes_a_cut_step_under_the_same_run() {
+    use thalamus_harness::process_identity::signal_process;
+
     let rig = rig_recording(true).await;
     let runner = open_tests::runner(&rig.f);
     runner.set_resume_after_restart(true);
