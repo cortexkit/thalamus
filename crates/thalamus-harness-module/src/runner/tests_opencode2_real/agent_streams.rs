@@ -57,7 +57,11 @@ async fn real_opencode2_rebuilds_after_return_and_renders_the_same_next_request(
 async fn opencode_move_and_return(rebuild: bool) {
     use crate::agent_data::receive::{test_root, Receiver, TestInventory};
     use crate::agent_streams::{
-        cursor::Cursors, door::Door, hash, round_trip::StreamMove, ContainerNaming,
+        cursor::Cursors,
+        door::Door,
+        hash,
+        round_trip::{check_running_move, StreamMove},
+        ContainerNaming,
     };
     use cortexkit_role_agent_data::errors::RefusalCode;
 
@@ -83,6 +87,8 @@ async fn opencode_move_and_return(rebuild: bool) {
     };
     let from = binding(&source);
     let to = binding(&receiver);
+    let reference = from.session_ref().unwrap();
+    assert_eq!(to.session_ref().unwrap(), reference);
     let folder = to.project_root().unwrap();
     assert_ne!(from.project_root().unwrap(), folder);
     let source_host = source.running.host().clone();
@@ -106,11 +112,28 @@ async fn opencode_move_and_return(rebuild: bool) {
             params["model"] = model();
             params["plan"] = surface.clone();
         }
-        let reply = source.turn(&from, params).await;
+        let reply = if !rebuild && send == "t1" {
+            super::model_control(&source, "hold-next");
+            let run = source.start_run_within(&from, params, 30).await;
+            tokio::time::timeout(Duration::from_secs(30), async {
+                while !source
+                    .captures()
+                    .iter()
+                    .any(|capture| capture["body"].to_string().contains(prompt))
+                {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            })
+            .await
+            .expect("OpenCode did not ask the model for the held turn");
+            check_running_move(&source.runner, "opencode2-session", &reference, &run).await;
+            super::model_control(&source, "release");
+            super::settle(&source.runner, &from, &run, 30).await
+        } else {
+            source.turn(&from, params).await
+        };
         assert_eq!(reply["state"], "completed", "{reply}");
     }
-    let reference = from.session_ref().unwrap();
-    assert_eq!(to.session_ref().unwrap(), reference);
     assert!(crate::agent_streams::is_agent_head(
         &source.runner.session(&reference).unwrap().unwrap()
     ));
@@ -123,6 +146,7 @@ async fn opencode_move_and_return(rebuild: bool) {
             opencode2: Some(source_host.clone()),
             claude_code_version: None,
         }),
+        rebuild,
     )
     .await;
     receiver.runner.set_move_receiver(Receiver::new(
@@ -134,21 +158,13 @@ async fn opencode_move_and_return(rebuild: bool) {
         }),
         Some(destination_host.clone()),
     ));
-    receiver
-        .runner
-        .agent_data(cut.request("agent_data.import"))
-        .await
-        .unwrap();
+    cut.receive_step(&receiver.runner, "import").await;
     let client = destination_host.running_client().await.unwrap();
     assert!(
         client.session(&native).await.unwrap().is_none(),
         "staging touched OpenCode"
     );
-    receiver
-        .runner
-        .agent_data(cut.request("agent_data.activate"))
-        .await
-        .unwrap();
+    cut.receive_step(&receiver.runner, "activate").await;
     assert!(
         receiver.runner.session(&reference).unwrap().is_none(),
         "activation admitted a runner session"
@@ -202,11 +218,8 @@ async fn opencode_move_and_return(rebuild: bool) {
         Some(source_host.clone()),
     ));
     assert_eq!(
-        source
-            .runner
-            .agent_data(cut.release_request((!rebuild).then_some(archive)))
-            .await
-            .unwrap(),
+        cut.release(&source.runner, (!rebuild).then_some(archive))
+            .await,
         json!({"enforced":true})
     );
     let body =
@@ -219,6 +232,7 @@ async fn opencode_move_and_return(rebuild: bool) {
         refused.code,
         cortexkit_role_llm_runner::errors::SESSION_HELD_ELSEWHERE
     );
+    cut.held_write(!rebuild, &refused);
     if !rebuild {
         assert_eq!(refused.detail.unwrap()["archive"], archive);
     }
@@ -308,7 +322,10 @@ async fn opencode_move_and_return(rebuild: bool) {
             *astrocyte.response.lock().unwrap() = Ok(json!({"watermark_ms":i64::MAX}));
             source.runner.billing_watermark_forget().await;
         }
-        let reply = source.runner.agent_data(restore(method)).await.unwrap();
+        let reply = cut
+            .return_step(&source.runner, method, restored_cut)
+            .await
+            .unwrap();
         if method == "agent_data.diverged" {
             assert_eq!(reply["refs"][0]["state"], "at_cut");
         }

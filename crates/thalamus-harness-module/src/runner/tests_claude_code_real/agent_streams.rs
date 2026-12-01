@@ -51,7 +51,7 @@ async fn real_claude_code_rebuilds_after_return_preserving_request_except_device
 async fn claude_move_and_return(rebuild: bool) {
     use crate::agent_data::receive::FileHost;
     use crate::agent_streams::round_trip::{
-        change_cwd_for_measurement, for_agent_move, StreamMove,
+        change_cwd_for_measurement, check_running_move, for_agent_move, StreamMove,
     };
     use crate::claude_code::process::session_file;
 
@@ -78,7 +78,17 @@ async fn claude_move_and_return(rebuild: bool) {
             params["model"] = model();
             params["plan"] = surface.clone();
         }
-        let done = a.turn(&from, params).await;
+        let done = if !rebuild && send == "t1" {
+            // Hold a plain answer so the refusal names the run rather than a tool call.
+            params["prompt"] = json!(format!("[[script:slowfinal]] {prompt}"));
+            let run = a.start_run(&from, params).await;
+            a.wait_for_request(prompt).await;
+            check_running_move(&a.runner, "claude-code-session", &reference, &run).await;
+            a.release("release");
+            super::settle(&a.runner, &from, &run, 120).await
+        } else {
+            a.turn(&from, params).await
+        };
         assert_eq!(done["state"], "completed", "{done}");
     }
     let before = a.runner.session(&reference).unwrap().unwrap();
@@ -92,16 +102,16 @@ async fn claude_move_and_return(rebuild: bool) {
         new_folder,
         id,
     );
-    let mut cut = StreamMove::export(&a.runner, &reference, "claude-code-session").await;
+    let mut cut = StreamMove::export(&a.runner, &reference, "claude-code-session", rebuild).await;
     let original = std::fs::read(file).unwrap();
     assert!(String::from_utf8_lossy(&original).contains(old_folder.to_str().unwrap()));
     cut.receive(
         &b.runner,
         &b.root,
         new_folder,
-        None,
-        Some(FileHost::ClaudeCode(b.host.clone())),
+        FileHost::ClaudeCode(b.host.clone()),
         &target,
+        true,
     )
     .await;
     assert!(std::fs::read(&target).unwrap() == original);
@@ -116,9 +126,9 @@ async fn claude_move_and_return(rebuild: bool) {
         &c.runner,
         &c.root,
         new_folder,
-        None,
-        Some(FileHost::ClaudeCode(c.host.clone())),
+        FileHost::ClaudeCode(c.host.clone()),
         &control_target,
+        false,
     )
     .await;
     change_cwd_for_measurement(&control_target, old_folder, new_folder);

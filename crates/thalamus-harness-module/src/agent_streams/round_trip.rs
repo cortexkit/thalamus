@@ -10,7 +10,12 @@ use super::producer::{Driver, Head, Heads, Hosts, Parts};
 use super::restore::{ImportHost, Replay, RestoreHeads, RunnerRecords};
 use super::stand_in::{StandInDoor, Takeover};
 use super::{ContainerNaming, Pacing, RestoreRequest, Restorer};
-use crate::runner::Runner;
+use crate::{runner::Runner, wire::move_samples::Samples};
+use cortexkit_role_agent_data::{
+    errors::{ErrorBody, RefusalCode},
+    request::Request,
+};
+use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -25,9 +30,58 @@ pub(crate) struct StreamMove {
     cut: (u64, Vec<u8>),
     end: u64,
     source_admits: usize,
+    rebuild: bool,
 }
 
 impl StreamMove {
+    fn ordinary_samples(&self) -> Samples {
+        // Both tests perform the ordinary move first. Take its samples from one test
+        // so the prepare and export offsets refer to the same stream.
+        Samples::new(self.kind, !self.rebuild)
+    }
+
+    pub(crate) async fn receive_step(&self, runner: &Arc<Runner>, step: &str) -> Value {
+        let method = format!("agent_data.{step}");
+        self.ordinary_samples()
+            .call(runner, self.request(&method), step)
+            .await
+            .unwrap()
+    }
+
+    pub(crate) async fn release(&self, runner: &Arc<Runner>, archive: Option<&str>) -> Value {
+        let name = if archive.is_some() {
+            "release-archive"
+        } else {
+            "release-holder"
+        };
+        Samples::new(self.kind, true)
+            .call(runner, self.release_request(archive), name)
+            .await
+            .unwrap()
+    }
+
+    pub(crate) fn held_write(&self, archive: bool, refusal: &crate::runner::Refusal) {
+        Samples::new(self.kind, true)
+            .held_write(if archive { "archive" } else { "holder" }, refusal);
+    }
+
+    pub(crate) async fn return_step(
+        &self,
+        runner: &Arc<Runner>,
+        method: &str,
+        cut: &str,
+    ) -> Result<Value, ErrorBody> {
+        let path = if self.rebuild { "advanced" } else { "exact" };
+        let step = method.strip_prefix("agent_data.").unwrap();
+        Samples::new(self.kind, true)
+            .call(
+                runner,
+                self.request_at(method, cut),
+                &format!("return-{path}-{step}"),
+            )
+            .await
+    }
+
     pub(crate) fn request(&self, operation: &str) -> cortexkit_role_agent_data::request::Request {
         self.request_at(operation, FILE_MOVE_CUT)
     }
@@ -42,7 +96,7 @@ impl StreamMove {
         cortexkit_role_agent_data::request::Request::decode(operation, &params).unwrap()
     }
 
-    pub(crate) fn release_request(
+    fn release_request(
         &self,
         archive: Option<&str>,
     ) -> cortexkit_role_agent_data::request::Request {
@@ -58,7 +112,7 @@ impl StreamMove {
 
     pub(crate) async fn return_copy(
         &mut self,
-        source: &Runner,
+        source: &Arc<Runner>,
         binding: &crate::runner::Binding,
         root: &std::path::Path,
         host: crate::agent_data::receive::FileHost,
@@ -71,14 +125,7 @@ impl StreamMove {
         const RESTORE: &str = "f5dd0b926aba4700a6389615b5e43a88";
         const ARCHIVE: &str = "f5dd0b926aba4700a6389615b5e43a89";
         let folder = binding.project_root().unwrap();
-        let (pi, claude_code) = match host {
-            #[cfg(any(unix, windows))]
-            crate::agent_data::receive::FileHost::Pi(_) => (Some(host), None),
-            crate::agent_data::receive::FileHost::ClaudeCode(_) => (None, Some(host)),
-            crate::agent_data::receive::FileHost::Fixture { .. } => {
-                unreachable!("real-host return requires a real host")
-            }
-        };
+        let (pi, claude_code) = file_host(host);
         source.set_move_receiver(
             Receiver::new(
                 root,
@@ -91,13 +138,18 @@ impl StreamMove {
             )
             .with_file_hosts(pi, claude_code),
         );
-        let release = self.release_request(peer.is_none().then_some(ARCHIVE));
-        for _ in 0..2 {
-            assert_eq!(
-                source.agent_data(release.clone()).await.unwrap(),
-                serde_json::json!({"enforced":true})
-            );
-        }
+        let archive = peer.is_none().then_some(ARCHIVE);
+        assert_eq!(
+            self.release(source, archive).await,
+            json!({"enforced":true})
+        );
+        assert_eq!(
+            source
+                .agent_data(self.release_request(archive))
+                .await
+                .unwrap(),
+            json!({"enforced":true})
+        );
         self.stop_source();
         let body = serde_json::json!({"method":"session.send","params":{"prompt":"must not run","send_id":"closed"}}).to_string();
         let error = Box::pin(source.dispatch(binding, body.as_bytes()))
@@ -107,6 +159,7 @@ impl StreamMove {
             error.code,
             cortexkit_role_llm_runner::errors::SESSION_HELD_ELSEWHERE
         );
+        self.held_write(archive.is_some(), &error);
         if peer.is_none() {
             assert_eq!(error.detail.unwrap()["archive"], ARCHIVE);
         }
@@ -157,8 +210,8 @@ impl StreamMove {
             "agent_data.import",
             "agent_data.activate",
         ] {
-            let reply = source
-                .agent_data(self.request_at(method, RESTORE))
+            let reply = self
+                .return_step(source, method, RESTORE)
                 .await
                 .unwrap_or_else(|error| panic!("{method} refused: {error:?}"));
             if method == "agent_data.diverged" {
@@ -206,12 +259,18 @@ impl StreamMove {
         &self.takeover.door
     }
 
-    pub(crate) async fn export(source: &Arc<Runner>, reference: &str, kind: &'static str) -> Self {
+    pub(crate) async fn export(
+        source: &Arc<Runner>,
+        reference: &str,
+        kind: &'static str,
+        rebuild: bool,
+    ) -> Self {
         Self::export_with_hosts(
             source,
             reference,
             kind,
             Arc::new(FileHosts("unknown".into())),
+            rebuild,
         )
         .await
     }
@@ -221,8 +280,8 @@ impl StreamMove {
         reference: &str,
         kind: &'static str,
         hosts: Arc<dyn Hosts>,
+        rebuild: bool,
     ) -> Self {
-        use cortexkit_role_agent_data::errors::RefusalCode;
         let takeover = Takeover::new();
         let parts = Parts {
             store: source.move_store_for_test(),
@@ -254,26 +313,37 @@ impl StreamMove {
             cut: (0, Vec::new()),
             end: 0,
             source_admits: 0,
+            rebuild,
         };
-        let until = tokio::time::Instant::now() + Duration::from_secs(15);
-        loop {
-            match source.agent_data(moved.request("agent_data.prepare")).await {
-                Ok(_) => break,
-                Err(error)
-                    if error.code == RefusalCode::Busy && tokio::time::Instant::now() < until =>
-                {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
-                }
-                Err(error) => panic!("source prepare refused: {error:?}"),
-            }
+        let samples = moved.ordinary_samples();
+        if !rebuild {
+            samples
+                .call(
+                    source,
+                    Request::decode("agent_data.describe", &json!({})).unwrap(),
+                    "describe",
+                )
+                .await
+                .unwrap();
+            samples
+                .busy_idle(source, busy_request(kind, reference))
+                .await;
         }
-        let export = source
-            .agent_data(moved.request("agent_data.export"))
+        let prepare = samples
+            .prepare(source, moved.request("agent_data.prepare"), "prepare")
+            .await;
+        let export = samples
+            .call(source, moved.request("agent_data.export"), "export")
             .await
             .unwrap();
         moved.end = export["items"][0]["endOffset"].as_u64().unwrap();
         moved.takeover.seal(FILE_MOVE_CUT, reference, moved.end);
         moved.cut = moved.takeover.door.stream(reference);
+        samples.runner_state(
+            &moved.cut,
+            prepare["items"][0]["endOffset"].as_u64().unwrap(),
+            moved.end,
+        );
         moved.source_admits = moved.takeover.source_admits();
         let mut restarted_source = Driver::new(parts).unwrap();
         restarted_source.settle().await;
@@ -293,14 +363,15 @@ impl StreamMove {
 
     pub(crate) async fn receive(
         &self,
-        receiver: &Runner,
+        receiver: &Arc<Runner>,
         root: &std::path::Path,
         folder: &std::path::Path,
-        pi: Option<crate::agent_data::receive::FileHost>,
-        claude_code: Option<crate::agent_data::receive::FileHost>,
+        host: crate::agent_data::receive::FileHost,
         target: &std::path::Path,
+        primary: bool,
     ) {
         use crate::agent_data::receive::{test_root, Receiver, TestInventory};
+        let (pi, claude_code) = file_host(host);
         receiver.set_move_receiver(
             Receiver::new(
                 root,
@@ -313,13 +384,14 @@ impl StreamMove {
             )
             .with_file_hosts(pi, claude_code),
         );
-        receiver
-            .agent_data(self.request("agent_data.import"))
+        let samples = Samples::new(self.kind, primary && !self.rebuild);
+        samples
+            .call(receiver, self.request("agent_data.import"), "import")
             .await
             .unwrap();
         assert!(!target.exists(), "import touched the native host");
-        receiver
-            .agent_data(self.request("agent_data.activate"))
+        samples
+            .call(receiver, self.request("agent_data.activate"), "activate")
             .await
             .unwrap();
         assert!(
@@ -436,6 +508,62 @@ impl StreamMove {
         decoder.finish().unwrap();
         frames
     }
+}
+
+fn file_host(
+    host: crate::agent_data::receive::FileHost,
+) -> (
+    Option<crate::agent_data::receive::FileHost>,
+    Option<crate::agent_data::receive::FileHost>,
+) {
+    use crate::agent_data::receive::FileHost;
+    match host {
+        #[cfg(any(unix, windows))]
+        FileHost::Pi(_) => (Some(host), None),
+        FileHost::ClaudeCode(_) => (None, Some(host)),
+        FileHost::Fixture { .. } => unreachable!("a real-host move requires a real host"),
+    }
+}
+
+fn busy_request(kind: &str, reference: &str) -> Request {
+    Request::decode(
+        "agent_data.busy",
+        &json!({"refs":[{"ref_kind":kind,"ref":reference}]}),
+    )
+    .unwrap()
+}
+
+pub(crate) async fn check_running_move(
+    runner: &Arc<Runner>,
+    kind: &str,
+    reference: &str,
+    run_id: &Value,
+) {
+    use cortexkit_role_agent_data::busy::reason_codes::RUN_ACTIVE;
+    let samples = Samples::new(kind, true);
+    let busy = samples
+        .call(runner, busy_request(kind, reference), "busy-running")
+        .await
+        .unwrap();
+    assert_eq!(busy["refs"][0]["state"], "busy");
+    assert_eq!(busy["refs"][0]["reason_code"], RUN_ACTIVE);
+    assert_eq!(busy["refs"][0]["detail"], json!({"run_id": run_id}));
+    let prepare = Request::decode(
+        "agent_data.prepare",
+        &json!({
+            "cutId":"0987654321fedcba0987654321fedcba", "refs":[{"ref_kind":kind,"ref":reference}]
+        }),
+    )
+    .unwrap();
+    let refusal = samples
+        .call(runner, prepare, "prepare-running")
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.code, RefusalCode::Busy);
+    assert_eq!(
+        refusal.detail.unwrap()["refs"][0]["reason_code"],
+        RUN_ACTIVE
+    );
 }
 
 /// A stand-in for the receiver writer: continue the first cut at its exact end
@@ -683,6 +811,20 @@ pub(crate) async fn check_move_cut(
     .unwrap();
     runner.set_move_cover(producer.cover.clone());
 
+    let samples = Samples::new(ref_kind, true);
+    let first = json!({"cutId":"fedcba9876543210fedcba9876543210", "refs":[{"ref_kind":ref_kind,"ref":reference}]});
+    let first = |op| Request::decode(op, &first).unwrap();
+    Samples::new(ref_kind, false)
+        .prepare(runner, first("agent_data.prepare"), "prepare")
+        .await;
+    assert_eq!(
+        samples
+            .call(runner, first("agent_data.abort"), "abort-after-prepare")
+            .await
+            .unwrap(),
+        json!({})
+    );
+
     let cut = "0123456789abcdef0123456789abcdef";
     let params = json!({"cutId":cut, "refs": [{"ref_kind":ref_kind,"ref":reference}]});
     let req = |op| Request::decode(op, &params).unwrap();
@@ -755,7 +897,10 @@ pub(crate) async fn check_move_cut(
     assert_eq!(frame.payload, expected);
 
     assert_eq!(
-        runner.agent_data(req("agent_data.abort")).await.unwrap(),
+        samples
+            .call(runner, req("agent_data.abort"), "abort-after-export")
+            .await
+            .unwrap(),
         json!({})
     );
 

@@ -22,6 +22,8 @@ use tokio::{
 };
 
 mod agent_data;
+#[cfg(test)]
+pub(crate) mod move_samples;
 mod upgrade;
 
 const HELLO_TIMEOUT: Duration = Duration::from_secs(30);

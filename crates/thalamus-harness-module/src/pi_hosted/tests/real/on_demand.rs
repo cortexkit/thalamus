@@ -18,7 +18,7 @@ async fn real_pi_rebuilds_after_return_and_renders_the_same_next_request() {
 
 async fn pi_move_and_return(rebuild: bool) {
     use crate::agent_data::receive::FileHost;
-    use crate::agent_streams::round_trip::{for_agent_move, StreamMove};
+    use crate::agent_streams::round_trip::{check_running_move, for_agent_move, StreamMove};
 
     let a = rig_with_capture("012345678".into(), None, true).await;
     let b = rig_with_capture("012345678".into(), None, true).await;
@@ -38,11 +38,20 @@ async fn pi_move_and_return(rebuild: bool) {
     let plan = open_tests::head_plan(false, false, false);
     let turn = |send, prompt| json!({"send_id":send,"prompt":prompt});
     let planned = |send, prompt| json!({"send_id":send,"prompt":prompt,"plan":plan,"model":{"provider":"probe","model":"probe"}});
-    for params in [
+    for mut params in [
         planned("t1", "Start the conversation."),
         turn("t2", "Keep this context."),
     ] {
+        let hold = !rebuild && params["send_id"] == "t1";
+        if hold {
+            params["prompt"] = json!("HOLD_TURN Start the conversation.");
+        }
         let sent = open_tests::went_out(&source, &from, &params).await;
+        if hold {
+            a.requested("HOLD_TURN Start the conversation.").await;
+            check_running_move(&source, "pi-session", &reference, &sent["run_id"]).await;
+            open_tests::release_held_reply(a.mock.1);
+        }
         let end = ended(&source, &from, &sent["run_id"], 30).await;
         assert_eq!(end["state"], "completed", "{end}");
     }
@@ -51,7 +60,7 @@ async fn pi_move_and_return(rebuild: bool) {
     let target = crate::pi_hosted::sessions::plan_paths(&b.data, &reference)
         .unwrap()
         .session_file;
-    let mut cut = StreamMove::export(&source, &reference, "pi-session").await;
+    let mut cut = StreamMove::export(&source, &reference, "pi-session", rebuild).await;
     let file = journal(&before);
     let original = std::fs::read(&file).unwrap();
     assert_eq!(
@@ -63,9 +72,9 @@ async fn pi_move_and_return(rebuild: bool) {
         &receiver,
         &b.data,
         new_folder,
-        Some(FileHost::Pi(host)),
-        None,
+        FileHost::Pi(host),
         &target,
+        true,
     )
     .await;
     cut.restart_receiver(&receiver).await;
