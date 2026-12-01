@@ -1,6 +1,90 @@
 use super::*;
 use thalamus_harness::ledger::ReceiptState;
 
+fn failed_attempt(id: &str, at: u64, message: &str) -> Value {
+    pi_entry(
+        id,
+        at,
+        json!({"role":"assistant", "content":[], "stopReason":"error",
+        "provider":"test", "model":"pi-model", "timestamp":at, "errorMessage":message}),
+    )
+}
+
+async fn retry_wait(f: &Fixture) -> Handed {
+    let handed = handed_send(f).await;
+    f.pi.emit(json!({"type":"agent_start"}));
+    f.pi.until_busy(Some(true)).await;
+    store_entries(
+        f,
+        &handed.key,
+        &[
+            pi_user("retry-user", 10, "hello"),
+            failed_attempt("first-failure", 20, "529: first failure"),
+        ],
+    )
+    .await;
+    f.pi.emit(
+        json!({"type":"auto_retry_start", "attempt":1, "maxAttempts":1,
+        "delayMs":2000, "errorMessage":"529: first failure"}),
+    );
+    // Pi isn't streaming during backoff. The state reply must not retire the turn.
+    f.pi.state.lock().unwrap().streaming = false;
+    f.pi.rpc.get_state().await.unwrap();
+    Box::pin(f.endpoint.runner.host_reported(&handed.key)).await;
+    handed
+}
+
+#[tokio::test]
+async fn pi_retry_exhaustion_ends_with_the_last_error() {
+    let f = fixture();
+    let handed = retry_wait(&f).await;
+    let runner = runner(&f);
+    let status = call_as(
+        &runner,
+        &handed.core,
+        "run.status",
+        json!({"run_id":handed.run}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(status["state"], "active", "{status}");
+    f.pi.emit(json!({"type":"agent_start"}));
+    store_entries(
+        &f,
+        &handed.key,
+        &[failed_attempt("last-failure", 30, "503: final failure")],
+    )
+    .await;
+    f.pi.emit(json!({"type":"auto_retry_end", "success":false, "attempt":1, "finalError":"503: final failure"}));
+    f.pi.emit(json!({"type":"agent_settled", "aborted":false}));
+    f.pi.rpc.get_state().await.unwrap();
+    Box::pin(f.endpoint.take_in(&handed.key, false))
+        .await
+        .unwrap();
+    let end = run_end(&runner, &handed.core, &json!(handed.run)).await;
+    assert_eq!(end["state"], "error", "{end}");
+    assert_eq!(end["error"]["status"], 503, "{end}");
+    assert!(end.get("awaits").is_none(), "{end}");
+}
+
+#[tokio::test]
+async fn pi_retry_abort_without_an_aborted_reply_ends_interrupted() {
+    let f = fixture();
+    let handed = retry_wait(&f).await;
+    let runner = runner(&f);
+    f.pi.emit(json!({"type":"auto_retry_end", "success":false, "attempt":1, "finalError":"Retry cancelled"}));
+    f.pi.emit(json!({"type":"agent_settled", "aborted":true}));
+    f.pi.rpc.get_state().await.unwrap();
+    Box::pin(f.endpoint.take_in(&handed.key, false))
+        .await
+        .unwrap();
+    let end = run_end(&runner, &handed.core, &json!(handed.run)).await;
+    assert_eq!(end["state"], "interrupted", "{end}");
+    assert_eq!(end["reason"], "host_interrupted", "{end}");
+    assert!(end.get("error").is_none(), "{end}");
+    assert!(end.get("awaits").is_none(), "{end}");
+}
+
 async fn held_steers(count: usize) -> (Fixture, String, crate::runner::Binding, String) {
     let f = fixture();
     let handed = handed_send(&f).await;

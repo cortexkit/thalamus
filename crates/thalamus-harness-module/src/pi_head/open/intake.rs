@@ -376,6 +376,7 @@ impl Endpoint {
         };
         let session = session.as_str();
         let mut reader = reader.lock().await;
+        let settled_retry = self.host.settled_retry(reference);
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
         loop {
             let result = self
@@ -387,7 +388,14 @@ impl Endpoint {
                 .unwrap_or_else(|p| p.into_inner())
                 .finish_intake();
             match result {
-                Ok(()) => return Ok(()),
+                Ok(()) => {
+                    drop(reader);
+                    if settled_retry.is_some_and(|(rpc, generation)| rpc.ingested_retry(generation))
+                    {
+                        self.stored_by_pi(reference, false).await;
+                    }
+                    return Ok(());
+                }
                 Err(reason) => {
                     let busy = reason == SESSION_BUSY || reason == STORE_BUSY || reason == "reopen";
                     if !busy || tokio::time::Instant::now() >= deadline {

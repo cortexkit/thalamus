@@ -133,6 +133,13 @@ struct Observed {
     /// The models Pi can switch to, once read. Pi reads its models when it starts, so
     /// one read serves the process's life.
     models: Option<Vec<Value>>,
+    retry_generation: u64,
+    retry: Option<RetryTurn>,
+}
+
+enum RetryTurn {
+    Running,
+    Settled { aborted: bool, ingested: bool },
 }
 
 type Listener = Arc<dyn Fn() + Send + Sync>;
@@ -200,7 +207,60 @@ impl PiRpc {
     /// Whether Pi is running a turn: `None` until Pi has said, and again once its stdout
     /// has ended.
     pub fn busy(&self) -> Option<bool> {
-        self.observed.lock().unwrap().busy
+        let observed = self.observed.lock().unwrap();
+        observed.busy.map(|busy| {
+            busy || matches!(
+                observed.retry,
+                Some(
+                    RetryTurn::Running
+                        | RetryTurn::Settled {
+                            ingested: false,
+                            ..
+                        }
+                )
+            )
+        })
+    }
+
+    /// Pi can settle before the runner takes in its final reply. A journal read
+    /// that began after this signal can release the turn's last failed reply.
+    pub(crate) fn settled_retry(&self) -> Option<u64> {
+        let observed = self.observed.lock().unwrap();
+        matches!(
+            observed.retry,
+            Some(RetryTurn::Settled {
+                ingested: false,
+                ..
+            })
+        )
+        .then_some(observed.retry_generation)
+    }
+
+    pub(crate) fn ingested_retry(&self, generation: u64) -> bool {
+        let mut observed = self.observed.lock().unwrap();
+        if observed.retry_generation != generation {
+            return false;
+        }
+        match observed.retry.as_mut() {
+            Some(RetryTurn::Settled { ingested, .. }) if !*ingested => {
+                *ingested = true;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Aborting during backoff can leave no aborted assistant entry in Pi's journal.
+    pub(crate) fn retry_aborted(&self) -> bool {
+        let observed = self.observed.lock().unwrap();
+        observed.busy == Some(false)
+            && matches!(
+                observed.retry,
+                Some(RetryTurn::Settled {
+                    aborted: true,
+                    ingested: true
+                })
+            )
     }
 
     pub(crate) fn held_classification(&self) -> crate::runner::host::HeldClassification {
@@ -709,25 +769,48 @@ impl PiRpc {
                 }
             }
             (Some("agent_start"), _) => {
+                let mut observed = self.observed.lock().unwrap();
+                if matches!(observed.retry, Some(RetryTurn::Settled { .. })) {
+                    observed.retry = None;
+                }
+                drop(observed);
                 self.set_busy(Some(true));
             }
             (Some("agent_settled"), _) => {
                 let aborted = record.aborted == Some(true);
                 if aborted {
                     tracing::info!(target: "pi_hosted", head = %self.name, "the hosted Pi head's turn was aborted");
-                    self.observed.lock().unwrap().aborts += 1;
                 }
+                let retry = {
+                    let mut observed = self.observed.lock().unwrap();
+                    observed.aborts += u64::from(aborted);
+                    let retry = matches!(observed.retry, Some(RetryTurn::Running));
+                    if retry {
+                        observed.retry = Some(RetryTurn::Settled {
+                            aborted,
+                            ingested: false,
+                        });
+                    }
+                    retry
+                };
                 // The listener hears every aborted turn, even one Pi was already
                 // thought idle for: a turn Pi aborts keeps its queue, which the host
                 // may have to clear.
-                if !self.set_busy(Some(false)) && aborted {
+                if !self.set_busy(Some(false)) && (aborted || retry) {
                     self.changed();
                 }
             }
             (Some("auto_retry_start" | "auto_retry_end"), _) => {
-                let listener = self.retry_listener.lock().unwrap().clone();
-                if let (Some(listener), Some(retry)) = (listener, retry_event(line)) {
-                    listener(retry);
+                if let Some(retry) = retry_event(line) {
+                    if matches!(retry, RetryEvent::Scheduled(_)) {
+                        let mut observed = self.observed.lock().unwrap();
+                        observed.retry_generation = observed.retry_generation.wrapping_add(1);
+                        observed.retry = Some(RetryTurn::Running);
+                    }
+                    let listener = self.retry_listener.lock().unwrap().clone();
+                    if let Some(listener) = listener {
+                        listener(retry);
+                    }
                 }
             }
             (Some("message_end"), _)

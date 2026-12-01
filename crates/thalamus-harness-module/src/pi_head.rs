@@ -573,6 +573,18 @@ impl PiHeadHost {
         }
     }
 
+    fn settled_retry(&self, reference: &str) -> Option<(Arc<PiRpc>, u64)> {
+        let rpc = self
+            .attached
+            .lock()
+            .unwrap()
+            .values()
+            .find(|current| current.reference == reference)?
+            .rpc()?;
+        let generation = rpc.settled_retry()?;
+        Some((rpc, generation))
+    }
+
     /// Used by startup's session-row seed and by every new or rebound Pi session.
     /// Only this association is cached here; the hosted Pi owns its verdict.
     pub(crate) fn associate_session_file(&self, key: &str, file: PathBuf) {
@@ -3074,10 +3086,12 @@ impl Host for PiHeadHost {
             .get(key)
             .filter(|bound| &bound.session == session)?;
         let (generation, rpc) = current.rpc.as_ref()?;
-        (rpc.busy().is_some()
-            && self
-                .intake
-                .aborted(&current.reference, &session.0, generation, latest_user?))
+        let latest_user = latest_user?;
+        (rpc.retry_aborted()
+            || (rpc.busy().is_some()
+                && self
+                    .intake
+                    .aborted(&current.reference, &session.0, generation, latest_user)))
         .then_some(TurnEnding::Interrupted)
     }
 

@@ -207,6 +207,15 @@ impl Endpoint {
                 let endpoint = endpoint.upgrade();
                 let reference = reference.to_owned();
                 tokio::spawn(async move {
+                    // The last failed attempt is not the turn's ending. Read Pi's journal
+                    // after it says the retried turn settled, before folding the outcome.
+                    if let Some(endpoint) = endpoint
+                        .as_ref()
+                        .filter(|_| host.settled_retry(&reference).is_some())
+                    {
+                        let _ = endpoint.take_in(&reference, false).await;
+                        return;
+                    }
                     if let Err(error) = runner.recover_pi_handoffs(&host, &reference).await {
                         tracing::warn!(target: "pi_head", session = %reference, %error,
                             "the adopted Pi's handoffs are still awaiting journal evidence");

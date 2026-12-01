@@ -3103,7 +3103,14 @@ impl Runner {
                     // waits for a later reply or the host's own word that the turn
                     // failed (`host_endings`). Stops, host exits and step refusals keep
                     // their own ending paths.
-                    let failed_reply_waits = retries_failed_replies
+                    // Pi can stop during backoff without storing an aborted reply. Its
+                    // abort report outranks the failure that led to the retry.
+                    let pi_aborted = session.harness == crate::pi_head::HARNESS
+                        && matches!(
+                            host_endings.get(&run.run_id),
+                            Some(host::TurnEnding::Interrupted)
+                        );
+                    let failed_reply_waits = (retries_failed_replies || pi_aborted)
                         && reply_outcome
                             .as_ref()
                             .is_some_and(|(state, _)| state == "error");
