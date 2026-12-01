@@ -736,7 +736,9 @@ mod tests {
         let repeated = f.call(&owner, "session.send", request).await.unwrap();
         assert_eq!(repeated["run_id"], run_id);
         assert_eq!(repeated["state"], "paused", "{repeated}");
-        assert_eq!(repeated["reason"], "restart");
+        // llm-runner §9: a paused send reply names its reason `pause_reason`, never `reason`.
+        assert_eq!(repeated["pause_reason"], "restart");
+        assert!(repeated.get("reason").is_none(), "{repeated}");
         let status = f
             .call(&owner, "run.status", json!({"run_id": run_id}))
             .await

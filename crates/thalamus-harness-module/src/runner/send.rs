@@ -4526,7 +4526,7 @@ pub(super) fn reply_for(
     }
     if let Some(run) = run.filter(|run| run.restart_wait().is_some()) {
         let mut reply = SendReply::new("paused")
-            .with_reason(super::restart::REASON)
+            .with_pause_reason(super::restart::REASON)
             .with_run_id(&run.run_id);
         if let Some(delivered) = &send.delivered {
             reply = reply.with_delivered(delivered.clone());
