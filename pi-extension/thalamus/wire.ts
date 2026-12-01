@@ -289,7 +289,7 @@ export type MarkerAnswer = {
 // `fork_session` names a fork of the head (head/forks.ts) the question or report is for:
 // the module then answers from the fork's own admission, the head's account frozen when
 // the fork was prepared.
-export type RoutingBody = ({ op: "account_for"; provider: unknown; model: unknown; warm_credential?: string; candidates?: unknown; refusals?: true; waits_for_capacity?: true; mode?: "continue" }
+export type RoutingBody = ({ op: "account_for"; provider: unknown; model: unknown; hold_wait_max_s?: number; warm_credential?: string; candidates?: unknown; refusals?: true; waits_for_capacity?: true; mode?: "continue" }
   | { op: "report"; sequence: number; report: unknown }
   // A choice whose caller had stopped waiting when it came, handed back by its `ask`.
   | { op: "unused"; ask: string }) & { fork_session?: string; run_id?: string };

@@ -46,6 +46,20 @@ test("an_attached_head_relays_account_for_and_returns_routings_choice", async ()
   assert.equal(r.requests[2].deadline, MAX_DEADLINE_MS, "no call waits past the cap");
 });
 
+test("an_account_ask_forwards_the_integer_hold_budget_independently_of_the_rpc_deadline", async () => {
+  const r = rig(() => ({ choice: null }));
+  const handle = routing("attached")!;
+  for (const budget of [0, 7, 0.5, "7", undefined]) {
+    const request = { provider: "anthropic", modelId: "m", hold_wait_max_s: budget };
+    await handle.accountFor(request as Parameters<typeof handle.accountFor>[0], { deadlineMs: 300 });
+    assert.deepEqual(r.requests.at(-1), {
+      payload: { op: "account_for", provider: "anthropic", model: "m",
+        ...(budget === 0 || budget === 7 ? { hold_wait_max_s: budget } : {}) },
+      deadline: 300,
+    });
+  }
+});
+
 test("an_aborted_signal_answers_null_at_once_and_hands_back_a_choice_arriving_after_or_with_the_abort", async () => {
   let answer!: (reply: unknown) => void;
   const r = rig((payload) => (payload.op === "unused" ? {} : new Promise((resolve) => { answer = resolve; })));

@@ -41,7 +41,7 @@ export const MAX_DEADLINE_MS = 2000;
 // again at the time the refusal names; each ask reaches routing as a new question. Only
 // such an ask is told `concurrency_full`; any other gets the final refusal, so a plugin
 // that would read an unknown code as silence never sends past the cap.
-export type AccountRequest = { provider?: string; modelId?: string; warm_credential?: string; candidates?: unknown; refusals?: boolean; waits_for_capacity?: boolean; mode?: string };
+export type AccountRequest = { provider?: string; modelId?: string; hold_wait_max_s?: number; warm_credential?: string; candidates?: unknown; refusals?: boolean; waits_for_capacity?: boolean; mode?: string };
 // The handle the routing accessor answers for one session.
 export type RoutingHandle = {
   accountFor(request: AccountRequest | undefined, options?: { deadlineMs?: number; signal?: AbortSignal }): Promise<RoutingChoice | RoutingRefusal | null>;
@@ -195,8 +195,10 @@ export function installRouting({ session, turnNotes = () => [], planNotes = () =
           if (options?.signal?.aborted) return null;
           if (!served()) return gone(asks);
           const wait = deadline(options);
+          const hold = request?.hold_wait_max_s;
           const asked = connection.routing(
             { op: "account_for", provider: request?.provider, model: request?.modelId, ...(asks ? { refusals: true as const } : {}),
+              ...(typeof hold === "number" && Number.isInteger(hold) ? { hold_wait_max_s: hold } : {}),
               ...(typeof request?.warm_credential === "string" && request.warm_credential ? { warm_credential: request.warm_credential } : {}),
               ...(request?.candidates === undefined ? {} : { candidates: request.candidates }),
               ...(request?.mode === "continue" ? { mode: "continue" as const } : {}),
