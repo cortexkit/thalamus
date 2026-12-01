@@ -445,6 +445,7 @@ async fn real_pi_resumes_a_cut_step_under_the_same_run() {
     let rig = rig_recording(true).await;
     let runner = open_tests::runner(&rig.f);
     runner.set_resume_after_restart(true);
+    let watcher = runner.spawn_watcher();
     let hosted = rig.start().await;
     let core = rig.core();
     rig.adopt(&runner, true).await;
@@ -504,6 +505,7 @@ async fn real_pi_resumes_a_cut_step_under_the_same_run() {
     assert_eq!(endings.len(), 1, "{endings:?}");
     assert_eq!(endings[0]["run_id"], run["run_id"]);
     hosted.shutdown().await;
+    watcher.abort();
 }
 
 #[cfg(windows)]
