@@ -432,7 +432,8 @@ the [data model](docs/data-model.md) and [deploy and roll back](docs/deploy-and-
   open and is named on health. A prompt handed to a held host before a module restart is
   the exception (llm-runner §14.4 R5): the evidence about it is gathered only until the
   first complete read of the host after reattach (the runner's own rows, the host's
-  stored message, and the host's inbox), and at most 120 s after reattach. A read that
+  stored message, and what the host holds to run later: OpenCode 2's inbox, or a steer Pi
+  keeps queued or this module replays to it), and at most 120 s after reattach. A read that
   neither shows the prompt nor proves the host never took it settles the send
   `outcome_unknown` then: it is never handed again, its pending run ends `interrupted`
   (`outcome_unknown`), and the sends queued behind it go ahead. A landing the host shows

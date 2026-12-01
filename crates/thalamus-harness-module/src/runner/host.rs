@@ -883,14 +883,16 @@ pub trait Host: Send + Sync {
     ) -> Result<(), crate::Error> {
         Ok(())
     }
-    /// Whether the host shows that it holds a prompt handed over as `message` and not yet
-    /// stored, to run later (OpenCode 2 parks such prompts in the session's inbox). Read
-    /// without changing anything. `Ok(false)` from a host that holds no such prompts; an
-    /// error when the host couldn't be asked.
+    /// Whether the host shows that it holds a prompt handed over as `message` (delivery
+    /// `delivery`) and not yet stored, to run later (OpenCode 2 parks such prompts in the
+    /// session's inbox; Pi keeps a steer its turn didn't take). Read without changing
+    /// anything. `Ok(false)` from a host that holds no such prompts; an error when the
+    /// host couldn't be asked.
     async fn holds_unstored(
         &self,
         _key: &str,
         _session: &SessionId,
+        _delivery: &str,
         _message: &str,
     ) -> Result<bool, crate::Error> {
         Ok(false)

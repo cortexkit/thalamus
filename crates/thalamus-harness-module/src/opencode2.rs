@@ -3771,6 +3771,7 @@ impl Host for Opencode2Host {
         &self,
         key: &str,
         session: &SessionId,
+        _delivery: &str,
         message: &str,
     ) -> Result<bool, crate::Error> {
         self.session(key)

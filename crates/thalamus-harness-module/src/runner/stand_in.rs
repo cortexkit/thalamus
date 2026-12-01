@@ -872,6 +872,7 @@ impl host::Host for StandInHost {
         &self,
         _key: &str,
         session: &SessionId,
+        _delivery: &str,
         message: &str,
     ) -> Result<bool, crate::Error> {
         if *self.fail_withdraw.lock().unwrap() {

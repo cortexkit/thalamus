@@ -2872,6 +2872,40 @@ impl Host for PiHeadHost {
             .store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// Pi holds a delivery it hasn't stored while it keeps a steer queued after its turn
+    /// ended without taking it ([`Handed::kept`]), and once this module has recorded a
+    /// verified clear of Pi's queue to give that steer back as a run's prompt (a cleared
+    /// `Replay`): either way the prompt still runs.
+    async fn holds_unstored(
+        &self,
+        key: &str,
+        _session: &SessionId,
+        delivery: &str,
+        _message: &str,
+    ) -> Result<bool, crate::Error> {
+        let reference = {
+            let attached = self.attached.lock().unwrap();
+            let current = attached.get(key).ok_or("session_not_attached")?;
+            if current
+                .handed
+                .get(delivery)
+                .is_some_and(|handed| handed.kept)
+            {
+                return Ok(true);
+            }
+            current.reference.clone()
+        };
+        let sends: Vec<crate::runner::SendRecord> = self
+            .store
+            .read(&reference, |tx| tx.live_sends())
+            .map_err(|error| error.to_string())?;
+        Ok(sends
+            .into_iter()
+            .filter_map(|send| send.pi_replay)
+            .filter(|replay| replay.cleared)
+            .any(|replay| replay.members.iter().any(|member| member == delivery)))
+    }
+
     /// A delivery is given to Pi on a task of its own after its receipt moved past
     /// acceptance; Pi holds it once it answered that command.
     fn holds_handed(&self, key: &str, delivery: &str) -> bool {

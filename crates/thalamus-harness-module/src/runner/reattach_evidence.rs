@@ -163,39 +163,46 @@ impl Runner {
         host_session: &thalamus_harness::contract::SessionId,
         receipt: &Receipt,
     ) -> Result<Option<bool>, crate::Error> {
-        // A receipt without the prompt's host message id names nothing the host could
-        // show, so no read can find it.
-        let Some(ids) = &receipt.host_metadata else {
-            return Ok(Some(false));
-        };
-        let message = &ids.message_id.0;
-        if self
-            .store
-            .snapshot(session_ref, |tx| {
-                tx.entry_ordinal(&session.lineage, message)
-            })?
-            .is_some()
-        {
-            return Ok(Some(true));
-        }
         let host = self.host_for(session)?;
-        match self
-            .session_io(
-                session_ref,
-                guard,
-                host.message(&session.key, host_session, message),
-            )
-            .await?
-        {
-            Ok(Some(_)) => return Ok(Some(true)),
-            Ok(None) => {}
-            Err(_) => return Ok(None),
+        // Only a receipt that names the prompt's host message id can find it stored.
+        let message = receipt
+            .host_metadata
+            .as_ref()
+            .map(|ids| ids.message_id.0.clone());
+        if let Some(message) = &message {
+            if self
+                .store
+                .snapshot(session_ref, |tx| {
+                    tx.entry_ordinal(&session.lineage, message)
+                })?
+                .is_some()
+            {
+                return Ok(Some(true));
+            }
+            match self
+                .session_io(
+                    session_ref,
+                    guard,
+                    host.message(&session.key, host_session, message),
+                )
+                .await?
+            {
+                Ok(Some(_)) => return Ok(Some(true)),
+                Ok(None) => {}
+                Err(_) => return Ok(None),
+            }
         }
+        let message = message.unwrap_or_default();
         Ok(self
             .session_io_host(
                 session_ref,
                 guard,
-                host.holds_unstored(&session.key, host_session, message),
+                host.holds_unstored(
+                    &session.key,
+                    host_session,
+                    &receipt.request.delivery_id.0,
+                    &message,
+                ),
             )
             .await?
             .ok())
