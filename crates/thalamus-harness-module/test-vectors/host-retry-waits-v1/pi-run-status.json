@@ -1,0 +1,22 @@
+{
+  "awaits": {
+    "attempt": 1,
+    "next_ms": 1796126035507,
+    "party": "runner",
+    "reason": "provider_retry",
+    "since_ms": 1796126033507
+  },
+  "state": "active",
+  "usage": {
+    "by_model": [
+      {
+        "model": "probe",
+        "provider": "probe",
+        "steps": 1,
+        "unreported_steps": 1
+      }
+    ],
+    "steps": 1,
+    "unreported_steps": 1
+  }
+}

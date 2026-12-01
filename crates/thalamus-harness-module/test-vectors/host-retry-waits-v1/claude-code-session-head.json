@@ -1,0 +1,60 @@
+{
+  "first_ordinal": 1,
+  "head": {
+    "session": "38789886965122b8",
+    "sub_index": 1,
+    "wal_seq": 3
+  },
+  "history_version": 0,
+  "incarnation": "inc_eaa2cf2055674cdc961ff98468c5dfcb",
+  "input": {
+    "attachments": "yes",
+    "mime_types": [
+      "image/png",
+      "image/jpeg",
+      "image/webp",
+      "application/pdf"
+    ],
+    "modalities": [
+      "text",
+      "image",
+      "pdf"
+    ]
+  },
+  "last_ordinal": 2,
+  "last_run_state": {
+    "awaits": {
+      "attempt": 1,
+      "next_ms": 1796126027327,
+      "party": "runner",
+      "reason": "server_busy",
+      "since_ms": 1796126024133
+    },
+    "run_id": "run_5050fe13bde34e9e2f221c3a",
+    "state": "active"
+  },
+  "model": {
+    "model": "claude-haiku-5-5",
+    "provider": "anthropic"
+  },
+  "retention_policy": {
+    "archive_after_days": 0,
+    "backup": false,
+    "keep": "forever",
+    "request_dumps": false
+  },
+  "retention_state": {
+    "source": "runner"
+  },
+  "sender": {
+    "interrupt": true,
+    "modes": [
+      "tool_result",
+      "turn_system",
+      "steer",
+      "idle_start"
+    ],
+    "owner": true
+  },
+  "updated_at": 1796126022726
+}
