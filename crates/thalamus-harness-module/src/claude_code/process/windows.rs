@@ -35,10 +35,23 @@ mod tests {
     async fn windows_claude_stdio_uses_pipes_and_stdin_close_stops_its_job() {
         let dir = tempfile::tempdir().unwrap();
         let env = super::super::environment(dir.path());
-        // Match every line directly so no shell interprets the input or arguments.
-        let executable = Path::new(&env["SystemRoot"]).join(r"System32\findstr.exe");
-        let (child, mut stdin, stdout) =
-            spawn(&executable, ["^"], dir.path(), env, |_| Ok(())).unwrap();
+        let executable =
+            Path::new(&env["SystemRoot"]).join(r"System32\WindowsPowerShell\v1.0\powershell.exe");
+        // Echo the first line before waiting for EOF; a filter may wait for EOF before
+        // producing any output, which does not exercise a live input/output exchange.
+        let (child, mut stdin, stdout) = spawn(
+            &executable,
+            [
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "$line = [Console]::ReadLine(); if ($null -eq $line) { exit 1 }; [Console]::WriteLine($line); [Console]::Out.Flush(); if ($null -ne [Console]::ReadLine()) { exit 2 }",
+            ],
+            dir.path(),
+            env,
+            |_| Ok(()),
+        )
+        .unwrap();
         stdin
             .write_all(b"THALAMUS_TEST_PIPE=from-thalamus\r\n")
             .await
@@ -46,13 +59,13 @@ mod tests {
         stdin.flush().await.unwrap();
         let mut lines = tokio::io::BufReader::new(stdout).lines();
         let line = tokio::time::timeout(Duration::from_secs(5), lines.next_line()).await;
-        // Stop even if findstr didn't echo, so no pipe reader is left blocked.
+        // Stop even if the child didn't echo, so no pipe reader is left blocked.
         child.stop(move || drop(stdin)).await.unwrap();
         assert_eq!(
             line.unwrap().unwrap().as_deref(),
             Some("THALAMUS_TEST_PIPE=from-thalamus")
         );
-        child.wait().await.unwrap();
+        assert!(child.wait().await.unwrap().success());
     }
 }
 

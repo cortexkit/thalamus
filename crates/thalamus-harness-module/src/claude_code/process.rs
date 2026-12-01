@@ -128,10 +128,35 @@ fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     options.open(path)?.write_all(bytes)
 }
 
-/// Where Claude Code 2.1.331 keeps a project's session journal.
+/// Where Claude Code keeps a project's session journal.
 pub fn session_file(folder: &Path, project: &Path, session: uuid::Uuid) -> PathBuf {
-    const SLUG_PREFIX: usize = 200;
     let project = project.to_string_lossy();
+    #[cfg(windows)]
+    let project = windows_project_for_journal(&project);
+    config_dir(folder)
+        .join("projects")
+        .join(project_slug(&project))
+        .join(format!("{session}.jsonl"))
+}
+
+#[cfg(any(test, windows))]
+fn windows_project_for_journal(project: &str) -> std::borrow::Cow<'_, str> {
+    // Rust canonicalizes Windows paths to the verbatim spelling. Claude Code
+    // names its journal from the ordinary drive or UNC spelling of the working directory.
+    if let Some(unc) = project.strip_prefix(r"\\?\UNC\") {
+        return format!(r"\\{unc}").into();
+    }
+    let ordinary = project.strip_prefix(r"\\?\").filter(|path| {
+        matches!(
+            path.as_bytes(),
+            [b'A'..=b'Z' | b'a'..=b'z', b':', b'\\', ..]
+        )
+    });
+    ordinary.unwrap_or(project).into()
+}
+
+fn project_slug(project: &str) -> String {
+    const SLUG_PREFIX: usize = 200;
     // The CLI's JavaScript replacement and signed hash both use UTF-16 code units.
     let mut slug: String = project
         .encode_utf16()
@@ -159,10 +184,7 @@ pub fn session_file(folder: &Path, project: &Path, session: uuid::Uuid) -> PathB
         slug.push('-');
         slug.extend(digits.into_iter().rev());
     }
-    config_dir(folder)
-        .join("projects")
-        .join(slug)
-        .join(format!("{session}.jsonl"))
+    slug
 }
 
 /// The private folder of the session whose Claude Code session file is `file`, when `file`
@@ -1106,6 +1128,24 @@ pub(crate) mod tests {
         }
         assert_eq!(parse_version("2.1.331 (Claude Code)\n"), Some("2.1.331"));
         assert_eq!(parse_version("2.1.319"), None);
+    }
+
+    #[test]
+    fn windows_journal_slug_uses_the_ordinary_project_path() {
+        for (project, slug) in [
+            (r"\\?\C:\Work Folder\repo", "C--Work-Folder-repo"),
+            (r"C:\Work Folder\repo", "C--Work-Folder-repo"),
+            (r"\\?\UNC\host\share\repo", "--host-share-repo"),
+        ] {
+            assert_eq!(project_slug(&windows_project_for_journal(project)), slug);
+        }
+        let project = format!(r"C:\{}repo", "deep\\".repeat(45));
+        let verbatim = format!(r"\\?\{project}");
+        assert_eq!(
+            project_slug(&windows_project_for_journal(&verbatim)),
+            project_slug(&project),
+            "the prefix is removed before truncating and hashing long project names"
+        );
     }
 
     #[tokio::test]

@@ -92,6 +92,29 @@ struct Rig {
     watcher: tokio::task::JoinHandle<()>,
 }
 
+#[cfg(windows)]
+impl Drop for Rig {
+    fn drop(&mut self) {
+        self.watcher.abort();
+        // The MCP lane holds the runner, which owns the host. Break the cycle so the
+        // runtime can drop the process jobs and unblock the pipe readers, even on panic.
+        self.host.release_test_tool_lane();
+        if std::thread::panicking() {
+            eprintln!("Claude Code test: {} model requests", self.requests().len());
+            let sessions = self.root.join("claude-code/sessions");
+            for session in std::fs::read_dir(sessions).into_iter().flatten().flatten() {
+                let projects = session.path().join("config/projects");
+                for project in std::fs::read_dir(projects).into_iter().flatten().flatten() {
+                    eprintln!(
+                        "Claude Code test journal folder: {}",
+                        project.path().display()
+                    );
+                }
+            }
+        }
+    }
+}
+
 const SYSTEM: &str = "Frozen Claude Code system";
 
 /// Select wire expectations from the executable, not the deployment pin: the

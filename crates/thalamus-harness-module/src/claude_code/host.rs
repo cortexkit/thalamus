@@ -1188,6 +1188,11 @@ impl ClaudeCodeHost {
         *self.tools.write().unwrap_or_else(|p| p.into_inner()) = Some(tools);
     }
 
+    #[cfg(all(test, windows))]
+    pub(crate) fn release_test_tool_lane(&self) {
+        self.tools.write().unwrap_or_else(|p| p.into_inner()).take();
+    }
+
     /// The runner session hosted as Claude Code session `session_id` (the id Claude Code
     /// sends in `x-claude-code-session-id`), if this host hosts it.
     pub fn hosted(&self, session_id: &str) -> Option<String> {
