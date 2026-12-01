@@ -98,43 +98,75 @@ macro_rules! settings_object {
 }
 
 settings_object!(Settings {
-    carry_containment: bool = true => |value| boolean(value, "Keep held hosts across a module restart when the daemon carries them."),
-    payer: Payer = Payer::default() => |_| field(Payer::schema(), "Session billing declarations."),
-    opencode2: OpenCode = OpenCode::default() => |_| field(OpenCode::schema(), "OpenCode 2 host settings."),
-    pi: Pi = Pi::default() => |_| field(Pi::schema(), "Pi host settings."),
-    claude_code: ClaudeCode = ClaudeCode::default() => |_| field(ClaudeCode::schema(), "Claude Code host settings."),
+    carry_containment: bool = true => |value| boolean(
+        value,
+        "Keep hosts across restarts",
+        "Keep hosts running across a module restart when the daemon supports carrying them.",
+    ),
+    payer: Payer = Payer::default() => |_| titled(
+        Payer::schema(),
+        "Session billing declarations",
+        "Configure session declarations for the billing feed.",
+    ),
+    opencode2: OpenCode = OpenCode::default() => |_| titled(
+        OpenCode::schema(),
+        "OpenCode 2",
+        "Configure how CortexKit runs OpenCode 2 sessions.",
+    ),
+    pi: Pi = Pi::default() => |_| titled(
+        Pi::schema(),
+        "Pi",
+        "Configure how CortexKit runs Pi sessions.",
+    ),
+    claude_code: ClaudeCode = ClaudeCode::default() => |_| titled(
+        ClaudeCode::schema(),
+        "Claude Code",
+        "Configure how CortexKit runs Claude Code sessions.",
+    ),
 });
 settings_object!(Payer {
-    declare: Vec<PayerHost> = PayerHost::ALL.to_vec() => |value| field(json!({
+    declare: Vec<PayerHost> = PayerHost::ALL.to_vec() => |value| titled(json!({
         "type": "array", "uniqueItems": true, "default": value,
-        "items": optional(json!({"type": "string", "enum": PayerHost::ALL}), "Harness whose sessions are declared."),
-    }), "Harnesses whose sessions are declared in the payer feed."),
+        "items": optional(json!({"type": "string", "enum": PayerHost::ALL}), "Host whose sessions are declared."),
+    }), "Declared billing hosts", "Choose which hosts send session declarations to the billing feed."),
 });
 settings_object!(OpenCode {
-    enabled: bool = true => |value| boolean(value, "Run OpenCode 2 when installed."),
+    enabled: bool = true => |value| boolean(value, "Run OpenCode 2", "Run OpenCode 2 when it is installed."),
     #[serde(skip_serializing_if = "std::ops::Not::not")]
-    worker_server: bool = false => |value| boolean(value, "Use a separate OpenCode 2 server for new worker sessions."),
+    worker_server: bool = false => |value| boolean(
+        value,
+        "Separate server for workers",
+        "Use a separate OpenCode 2 server for new worker sessions.",
+    ),
     fork_tools: bool = true => fork_tools,
     drain_max_minutes: u32 = crate::config::default_drain_max_minutes() => drain,
     #[serde(skip_serializing_if = "Option::is_none")]
-    enabled_providers: Option<Vec<String>> = None => |_: &Option<Vec<String>>| optional(json!({
+    enabled_providers: Option<Vec<String>> = None => |_: &Option<Vec<String>>| optional_titled(json!({
         "type": "array", "uniqueItems": true,
         "items": optional(json!({"type": "string", "pattern": "^[a-z0-9][a-z0-9-]*$"}), "OpenCode provider ID."),
-    }), "Providers to enable, or omit to use the installed logins or launcher defaults."),
+    }), "Enabled providers", "Enable only these OpenCode providers, or omit this setting to use installed logins and launcher defaults."),
     #[serde(deserialize_with = "unique_env")]
     env: Env = Env::new() => env,
 });
 settings_object!(Pi {
-    enabled: bool = true => |value| boolean(value, "Run Pi when installed."),
+    enabled: bool = true => |value| boolean(value, "Run Pi", "Run Pi when it is installed."),
     fork_tools: bool = true => fork_tools,
     drain_max_minutes: u32 = crate::config::default_drain_max_minutes() => drain,
-    sessions_max: u32 = 6 => |value| positive(value, "Maximum number of on-demand Pi processes at once."),
-    idle_stop_minutes: u32 = 2 => |value| positive(value, "Minutes before stopping an on-demand Pi with no active run or waiting message."),
+    sessions_max: u32 = 6 => |value| positive(
+        value,
+        "Concurrent Pi sessions",
+        "Allow from 1 to 4,294,967,295 on-demand Pi processes at once.",
+    ),
+    idle_stop_minutes: u32 = 2 => |value| positive(
+        value,
+        "Pi idle timeout",
+        "Stop an on-demand Pi with no active run or waiting message after 1 to 4,294,967,295 idle minutes.",
+    ),
     #[serde(deserialize_with = "unique_env")]
     env: Env = Env::new() => env,
 });
 settings_object!(ClaudeCode {
-    enabled: bool = true => |value| boolean(value, "Run Claude Code when installed."),
+    enabled: bool = true => |value| boolean(value, "Run Claude Code", "Run Claude Code when it is installed."),
     fork_tools: bool = true => fork_tools,
 });
 
@@ -165,45 +197,63 @@ fn field(mut schema: Value, description: &str) -> Value {
     schema
 }
 
+fn titled(mut schema: Value, title: &str, description: &str) -> Value {
+    schema["title"] = json!(title);
+    field(schema, description)
+}
+
 fn optional(mut schema: Value, description: &str) -> Value {
     schema["x-ck-required"] = json!(false);
     field(schema, description)
 }
 
-fn boolean(value: &bool, description: &str) -> Value {
-    field(json!({"type": "boolean", "default": value}), description)
+fn optional_titled(mut schema: Value, title: &str, description: &str) -> Value {
+    schema["x-ck-required"] = json!(false);
+    titled(schema, title, description)
+}
+
+fn boolean(value: &bool, title: &str, description: &str) -> Value {
+    titled(
+        json!({"type": "boolean", "default": value}),
+        title,
+        description,
+    )
 }
 
 fn fork_tools(value: &bool) -> Value {
     boolean(
         value,
-        "Allow opted-in quick questions to use read-only tools.",
+        "Quick-question tools",
+        "Let quick questions that opt in use read-only tools.",
     )
 }
 
 fn drain(value: &u32) -> Value {
-    field(
+    titled(
         json!({"type": "integer", "minimum": 0, "maximum": 60, "default": value}),
-        "Minutes a held host may drain before a planned replacement; zero replaces immediately.",
+        "Host drain time",
+        "Wait from 0 to 60 minutes for a host kept across restarts to finish work before replacement; 0 replaces it immediately.",
     )
 }
 
-fn positive(value: &u32, description: &str) -> Value {
-    field(
+fn positive(value: &u32, title: &str, description: &str) -> Value {
+    titled(
         json!({"type": "integer", "minimum": 1, "maximum": u32::MAX, "default": value}),
+        title,
         description,
     )
 }
 
 fn env(value: &Env) -> Value {
-    field(
+    titled(
         json!({
             "type": "object", "unevaluatedProperties": false, "default": value,
             "patternProperties": {
                 "^[A-Z][A-Z0-9_]*$": optional(json!({"type": "string"}), "Environment variable value.")
             },
         }),
-        "Extra environment variables for this host; card variables take precedence.",
+        "Environment variables",
+        "Add environment variables for this host; CortexKit's host values take precedence.",
     )
 }
 

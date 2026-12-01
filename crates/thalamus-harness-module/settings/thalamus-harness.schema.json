@@ -4,7 +4,8 @@
   "properties": {
     "carry_containment": {
       "default": true,
-      "description": "Keep held hosts across a module restart when the daemon carries them.",
+      "description": "Keep hosts running across a module restart when the daemon supports carrying them.",
+      "title": "Keep hosts across restarts",
       "type": "boolean",
       "x-ck-apply": "module_restart",
       "x-ck-layers": [
@@ -12,11 +13,12 @@
       ]
     },
     "claude_code": {
-      "description": "Claude Code host settings.",
+      "description": "Configure how CortexKit runs Claude Code sessions.",
       "properties": {
         "enabled": {
           "default": true,
-          "description": "Run Claude Code when installed.",
+          "description": "Run Claude Code when it is installed.",
+          "title": "Run Claude Code",
           "type": "boolean",
           "x-ck-apply": "module_restart",
           "x-ck-layers": [
@@ -25,7 +27,8 @@
         },
         "fork_tools": {
           "default": true,
-          "description": "Allow opted-in quick questions to use read-only tools.",
+          "description": "Let quick questions that opt in use read-only tools.",
+          "title": "Quick-question tools",
           "type": "boolean",
           "x-ck-apply": "module_restart",
           "x-ck-layers": [
@@ -33,6 +36,7 @@
           ]
         }
       },
+      "title": "Claude Code",
       "type": "object",
       "unevaluatedProperties": false,
       "x-ck-apply": "module_restart",
@@ -41,13 +45,14 @@
       ]
     },
     "opencode2": {
-      "description": "OpenCode 2 host settings.",
+      "description": "Configure how CortexKit runs OpenCode 2 sessions.",
       "properties": {
         "drain_max_minutes": {
           "default": 10,
-          "description": "Minutes a held host may drain before a planned replacement; zero replaces immediately.",
+          "description": "Wait from 0 to 60 minutes for a host kept across restarts to finish work before replacement; 0 replaces it immediately.",
           "maximum": 60,
           "minimum": 0,
+          "title": "Host drain time",
           "type": "integer",
           "x-ck-apply": "module_restart",
           "x-ck-layers": [
@@ -56,7 +61,8 @@
         },
         "enabled": {
           "default": true,
-          "description": "Run OpenCode 2 when installed.",
+          "description": "Run OpenCode 2 when it is installed.",
+          "title": "Run OpenCode 2",
           "type": "boolean",
           "x-ck-apply": "module_restart",
           "x-ck-layers": [
@@ -64,7 +70,7 @@
           ]
         },
         "enabled_providers": {
-          "description": "Providers to enable, or omit to use the installed logins or launcher defaults.",
+          "description": "Enable only these OpenCode providers, or omit this setting to use installed logins and launcher defaults.",
           "items": {
             "description": "OpenCode provider ID.",
             "pattern": "^[a-z0-9][a-z0-9-]*$",
@@ -75,6 +81,7 @@
             ],
             "x-ck-required": false
           },
+          "title": "Enabled providers",
           "type": "array",
           "uniqueItems": true,
           "x-ck-apply": "module_restart",
@@ -85,7 +92,7 @@
         },
         "env": {
           "default": {},
-          "description": "Extra environment variables for this host; card variables take precedence.",
+          "description": "Add environment variables for this host; CortexKit's host values take precedence.",
           "patternProperties": {
             "^[A-Z][A-Z0-9_]*$": {
               "description": "Environment variable value.",
@@ -97,6 +104,7 @@
               "x-ck-required": false
             }
           },
+          "title": "Environment variables",
           "type": "object",
           "unevaluatedProperties": false,
           "x-ck-apply": "module_restart",
@@ -106,7 +114,8 @@
         },
         "fork_tools": {
           "default": true,
-          "description": "Allow opted-in quick questions to use read-only tools.",
+          "description": "Let quick questions that opt in use read-only tools.",
+          "title": "Quick-question tools",
           "type": "boolean",
           "x-ck-apply": "module_restart",
           "x-ck-layers": [
@@ -116,6 +125,7 @@
         "worker_server": {
           "default": false,
           "description": "Use a separate OpenCode 2 server for new worker sessions.",
+          "title": "Separate server for workers",
           "type": "boolean",
           "x-ck-apply": "module_restart",
           "x-ck-layers": [
@@ -123,6 +133,7 @@
           ]
         }
       },
+      "title": "OpenCode 2",
       "type": "object",
       "unevaluatedProperties": false,
       "x-ck-apply": "module_restart",
@@ -131,7 +142,7 @@
       ]
     },
     "payer": {
-      "description": "Session billing declarations.",
+      "description": "Configure session declarations for the billing feed.",
       "properties": {
         "declare": {
           "default": [
@@ -139,9 +150,9 @@
             "opencode",
             "pi"
           ],
-          "description": "Harnesses whose sessions are declared in the payer feed.",
+          "description": "Choose which hosts send session declarations to the billing feed.",
           "items": {
-            "description": "Harness whose sessions are declared.",
+            "description": "Host whose sessions are declared.",
             "enum": [
               "claude_code",
               "opencode",
@@ -154,6 +165,7 @@
             ],
             "x-ck-required": false
           },
+          "title": "Declared billing hosts",
           "type": "array",
           "uniqueItems": true,
           "x-ck-apply": "module_restart",
@@ -162,6 +174,7 @@
           ]
         }
       },
+      "title": "Session billing declarations",
       "type": "object",
       "unevaluatedProperties": false,
       "x-ck-apply": "module_restart",
@@ -170,13 +183,14 @@
       ]
     },
     "pi": {
-      "description": "Pi host settings.",
+      "description": "Configure how CortexKit runs Pi sessions.",
       "properties": {
         "drain_max_minutes": {
           "default": 10,
-          "description": "Minutes a held host may drain before a planned replacement; zero replaces immediately.",
+          "description": "Wait from 0 to 60 minutes for a host kept across restarts to finish work before replacement; 0 replaces it immediately.",
           "maximum": 60,
           "minimum": 0,
+          "title": "Host drain time",
           "type": "integer",
           "x-ck-apply": "module_restart",
           "x-ck-layers": [
@@ -185,7 +199,8 @@
         },
         "enabled": {
           "default": true,
-          "description": "Run Pi when installed.",
+          "description": "Run Pi when it is installed.",
+          "title": "Run Pi",
           "type": "boolean",
           "x-ck-apply": "module_restart",
           "x-ck-layers": [
@@ -194,7 +209,7 @@
         },
         "env": {
           "default": {},
-          "description": "Extra environment variables for this host; card variables take precedence.",
+          "description": "Add environment variables for this host; CortexKit's host values take precedence.",
           "patternProperties": {
             "^[A-Z][A-Z0-9_]*$": {
               "description": "Environment variable value.",
@@ -206,6 +221,7 @@
               "x-ck-required": false
             }
           },
+          "title": "Environment variables",
           "type": "object",
           "unevaluatedProperties": false,
           "x-ck-apply": "module_restart",
@@ -215,7 +231,8 @@
         },
         "fork_tools": {
           "default": true,
-          "description": "Allow opted-in quick questions to use read-only tools.",
+          "description": "Let quick questions that opt in use read-only tools.",
+          "title": "Quick-question tools",
           "type": "boolean",
           "x-ck-apply": "module_restart",
           "x-ck-layers": [
@@ -224,9 +241,10 @@
         },
         "idle_stop_minutes": {
           "default": 2,
-          "description": "Minutes before stopping an on-demand Pi with no active run or waiting message.",
+          "description": "Stop an on-demand Pi with no active run or waiting message after 1 to 4,294,967,295 idle minutes.",
           "maximum": 4294967295,
           "minimum": 1,
+          "title": "Pi idle timeout",
           "type": "integer",
           "x-ck-apply": "module_restart",
           "x-ck-layers": [
@@ -235,9 +253,10 @@
         },
         "sessions_max": {
           "default": 6,
-          "description": "Maximum number of on-demand Pi processes at once.",
+          "description": "Allow from 1 to 4,294,967,295 on-demand Pi processes at once.",
           "maximum": 4294967295,
           "minimum": 1,
+          "title": "Concurrent Pi sessions",
           "type": "integer",
           "x-ck-apply": "module_restart",
           "x-ck-layers": [
@@ -245,6 +264,7 @@
           ]
         }
       },
+      "title": "Pi",
       "type": "object",
       "unevaluatedProperties": false,
       "x-ck-apply": "module_restart",

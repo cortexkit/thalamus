@@ -35,12 +35,37 @@ fn generated_schema_matches_the_committed_schema_and_subc_accepts_it() {
     assert_eq!(from_effective(&defaults).unwrap(), Settings::default());
     assert_eq!(
         subc_config::raw_digest(file).as_str(),
-        "sha256:c64ee24dd4eefee97ff373a7ff76e6beec89658a692705bc6494e8d02ce016ec"
+        "sha256:f27304ed509ad38b2b8435fec82dfcdac5ca5cb90342d4414ff6d63e054758fe"
     );
     assert_eq!(
         managed.digest().unwrap().as_str(),
-        "sha256:da4f3cb38fbb80824c2c627d7db77bc3f4907542be5a873f1d4759e39422c595"
+        "sha256:a7ae37b5af2f1512d2d9f19d39a2c0a68a623fb515cb98019473000c510a077b"
     );
+}
+
+#[test]
+fn settings_documentation_covers_each_named_property_in_schema_order() {
+    fn property_paths(schema: &Value, parent: &str, paths: &mut Vec<String>) {
+        if let Some(properties) = schema["properties"].as_object() {
+            for (name, property) in properties {
+                let path = if parent.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{parent}.{name}")
+                };
+                paths.push(path.clone());
+                property_paths(property, &path, paths);
+            }
+        }
+    }
+
+    let mut expected = Vec::new();
+    property_paths(&schema(), "", &mut expected);
+    let headings: Vec<String> = include_str!("../../../../docs/settings.md")
+        .lines()
+        .filter_map(|line| line.strip_prefix("## ").map(str::to_owned))
+        .collect();
+    assert_eq!(headings, expected);
 }
 
 fn check_annotations(node: &Value, vocabulary: &jsonschema::Validator) {
@@ -58,7 +83,21 @@ fn check_annotations(node: &Value, vocabulary: &jsonschema::Validator) {
     }
     for key in ["properties", "patternProperties"] {
         if let Some(properties) = node[key].as_object() {
-            for property in properties.values() {
+            for (name, property) in properties {
+                if key == "properties" {
+                    assert!(
+                        property["title"]
+                            .as_str()
+                            .is_some_and(|text| !text.is_empty()),
+                        "missing title for {name}"
+                    );
+                    assert!(
+                        property["description"]
+                            .as_str()
+                            .is_some_and(|text| text.chars().count() <= 120),
+                        "missing or long description for {name}"
+                    );
+                }
                 check_annotations(property, vocabulary);
             }
         }
