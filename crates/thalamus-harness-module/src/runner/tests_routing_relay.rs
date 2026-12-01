@@ -443,7 +443,7 @@ async fn signed_out_reports_are_dropped_but_the_plain_follow_up_keeps_its_candid
         let next = if disjoint {
             Err(refusal.clone())
         } else {
-            chosen("b")
+            Ok(json!({"account": {"account_id": "b", "credential_id": "c2"}}))
         };
         let (f, session, relay, router) =
             rig(Some(&[]), vec![chosen("a"), next.clone(), next], None).await;
@@ -458,9 +458,9 @@ async fn signed_out_reports_are_dropped_but_the_plain_follow_up_keeps_its_candid
         let view = if disjoint {
             candidates(&[])
         } else {
-            candidates(&[("b", "c")])
+            candidates(&[("b", "c2")])
         };
-        // The host bridge carries the candidate view but not the continue-only fields.
+        // Even an old accessor that strips the continue marker carries the candidate view.
         // OpenCode stamps the resulting ordinary transport request with its own id.
         let mut plain = account_for("plain-transport-id");
         plain["candidates"] = view.clone();
@@ -595,13 +595,17 @@ async fn replay_capture(capture: &Value, groups: &[&str], legacy_auth_failed: bo
                         "credential_id": args["exhausted"]["credential_id"],
                     }))).await;
                 }
-                // Match the bridge: an ordinary account question carries a transport id,
-                // never the auth plugin's selection id or its continuation evidence.
+                // Simulate the account question OpenCode 2 sends to the runner: it
+                // keeps the continue marker, uses a transport request id, and drops
+                // the plugin's original request id and exhaustion details.
                 let mut ask = json!({"op": "account_for", "provider": args["provider"],
                     "model": args["modelId"], "request_id": format!("transport-{index}"),
                     "refusals": args["refusals"], "candidates": args["candidates"]});
                 if let Some(cap) = args.get("hold_wait_max_s") {
                     ask["hold_wait_max_s"] = cap.clone();
+                }
+                if args["mode"] == "continue" {
+                    ask["mode"] = json!("continue");
                 }
                 let mut pending = Box::pin(f.runner.route_account_reply(&session, &ask));
                 if limit_pending {

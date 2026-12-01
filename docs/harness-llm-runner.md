@@ -615,11 +615,26 @@ the host process exited.
 ## Auth-plugin account questions
 
 OpenCode 2 and Pi auth plugins ask their session's routing accessor with
-`accountFor({provider, modelId, warm_credential?, candidates?, refusals?, waits_for_capacity?})`;
+`accountFor({provider, modelId, warm_credential?, candidates?, refusals?, waits_for_capacity?, mode?})`;
 OpenCode 2 also accepts `hold_wait_max_s`. The accessor relays these to the module's
 `/oc2/routing` or `/pi/routing` endpoint as
-`{op: "account_for", provider, model, warm_credential?, candidates?, hold_wait_max_s?, refusals?, waits_for_capacity?}`
+`{op: "account_for", provider, model, warm_credential?, candidates?, hold_wait_max_s?, refusals?, waits_for_capacity?, mode?}`
 (OpenCode 2 also includes `session_id`; Pi uses its attached session scope).
+
+For a given run, requested provider and model, the module keeps routing's chosen
+account and admission id in memory. It answers later requests from that choice,
+including ordinary retries and requests made while routing is restarting. The
+Claude Code gateway follows the same rule. The first question after a module restart
+goes to routing; a restored admission can't answer it. A non-choice (including a hold,
+refusal, capacity pause, or unavailable answer) ends reuse until routing chooses an
+account again. If the plugin supplies candidates, the held credential must still be
+among them.
+
+Only `mode: "continue"` is passed to the runner. It bypasses the held choice but is
+sent to routing as a plain account question, not a routing continuation request.
+A confirmed `exhausted` report for the held credential also ends reuse, even if an
+older host accessor strips the marker. A new chosen answer becomes the held choice.
+
 A non-empty string `warm_credential` is relayed as it is; other values
 are silently omitted by the accessor. The module accepts only a non-empty string
 of at most 256 bytes, warning without the value when a supplied hint is malformed.

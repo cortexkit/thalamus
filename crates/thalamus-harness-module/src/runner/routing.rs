@@ -101,6 +101,7 @@ impl Runner {
                         value.get("warm_credential"),
                         value.get("candidates"),
                         super::answers::request_id(value),
+                        value["mode"] == "continue",
                         waits_for_capacity,
                         None::<std::future::Pending<()>>,
                         |selection| refusals && selection.refusal(waits_for_capacity).is_some(),
@@ -199,6 +200,7 @@ impl Runner {
             None,
             request_id,
             false,
+            false,
             None::<std::future::Pending<()>>,
             |_| withholds,
         )
@@ -209,8 +211,8 @@ impl Runner {
     /// The Claude Code gateway's account question for one model request. A capacity
     /// refusal holds that request on its original run until routing's reset time, then
     /// asks the same question again, unless the gateway client disconnects or the module
-    /// stops first. Without a `request_id` each ask is a fresh routing question. A
-    /// refused ask holds no place at routing, so nothing is lost by that, and the request
+    /// stops first. With no reusable choice and no `request_id`, each attempt asks
+    /// under a fresh id. A refused ask holds no place at routing, and the request
     /// writes no kept admission answer to the store.
     pub(crate) async fn admit_account_until_capacity(
         &self,
@@ -229,6 +231,7 @@ impl Runner {
             None,
             None,
             request_id,
+            false,
             true,
             Some(abort),
             |_| true,
@@ -250,6 +253,7 @@ impl Runner {
         warm_credential: Option<&Value>,
         candidates: Option<&Value>,
         request_id: Option<&str>,
+        continues: bool,
         waits_for_capacity: bool,
         abort: Option<impl Future<Output = ()> + Send>,
         withholds: impl FnOnce(&crate::routing::Selection) -> bool,
@@ -294,29 +298,26 @@ impl Runner {
         // route's own provider and model, so when the plugin asks about the run's model
         // the run's provider is the one sent. A question about any other model is the
         // plugin's own business and keeps the plugin's name.
+        let requested_provider = provider;
         let provider = match &run.model {
             Some(route) if route.model == model => route.provider.as_str(),
             _ => provider,
         };
         let warm_credential = warm_credential
             .filter(|_| run.model.as_ref().is_some_and(|route| route.model == model));
-        // A run with a routing decision can reuse its earlier answer, unless the
-        // plugin names the credentials it can use now. Only routing can weigh that
-        // new constraint, and the question still carries the original decision.
-        let reused = if candidates.is_none() && run.route_decision_id.is_some() {
-            relay.recorded_choice(session, &run.run_id, provider, model)
-        } else {
-            None
-        };
-        let (relay, run, reused) = (&relay, &run, &reused);
+        let (relay, run) = (&relay, &run);
         let ask = |deadline| async move {
-            match (reused, request_id) {
-                (Some((choice, id)), _) => {
-                    let mut selection = Selection::of(Admission::Chosen(choice.clone()));
-                    selection.admission_id = Some(id.clone());
-                    selection
+            if !continues {
+                if let Some(selection) =
+                    relay.reuse_choice(session, &run.run_id, requested_provider, model, candidates)
+                {
+                    return selection;
                 }
-                (None, Some(request_id)) => {
+            }
+            // A continue ask deliberately goes to routing as a plain ask: routing
+            // already avoids the exhausted login from the plugin's report.
+            let selection = match request_id {
+                Some(request_id) => {
                     self.select_derived(
                         relay,
                         session,
@@ -332,7 +333,7 @@ impl Runner {
                     )
                     .await
                 }
-                (None, None) => {
+                None => {
                     let hint = relay
                         .warm_hint_until(
                             crate::routing::warm_credential(session, warm_credential),
@@ -356,7 +357,9 @@ impl Runner {
                         )
                         .await
                 }
-            }
+            };
+            relay.remember_selection(session, &run.run_id, requested_provider, model, &selection);
+            selection
         };
         let selection = if let Some(abort) = abort {
             relay.wait_for_capacity(

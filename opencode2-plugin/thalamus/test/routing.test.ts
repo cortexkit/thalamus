@@ -89,7 +89,7 @@ test("a malformed answer or a failed call leaves the plugin's own choice", async
   assert.equal(accessor()(""), null);
 });
 
-test("a continuation carries the candidate view through a plain account question", async () => {
+test("a continuation sends the reuse bypass and candidates, not selection evidence", async () => {
   const bodies: Record<string, unknown>[] = [];
   installRouting(fake<ModuleCall>(async (_path: string, body: Record<string, unknown>) => {
     bodies.push(body);
@@ -100,7 +100,7 @@ test("a continuation carries the candidate view through a plain account question
   assert.deepEqual(await handleFor("ses_a").accountFor({ ...followUp, provider: "anthropic", modelId: "m", candidates, refusals: true }), {
     refused: { code: "account_selection_final", routing_code: "account_unservable", reason: "candidates_disjoint" },
   });
-  assert.deepEqual(bodies, [{ session_id: "ses_a", op: "account_for", provider: "anthropic", model: "m", candidates, refusals: true }]);
+  assert.deepEqual(bodies, [{ session_id: "ses_a", op: "account_for", provider: "anthropic", model: "m", mode: "continue", candidates, refusals: true }]);
 });
 
 test("a transient backoff report is passed through verbatim", () => {

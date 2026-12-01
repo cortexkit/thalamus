@@ -41,7 +41,11 @@ export default {
       if (!handle) return;
       const request = { provider: draft.model.providerID, modelId: draft.model.id };
       if (process.env.THALAMUS_TEST_ASKS_REFUSALS) request.refusals = true;
-      if (waits) request.waits_for_capacity = true;
+      if (waits) {
+        request.waits_for_capacity = true;
+        // The capacity rig needs routing to answer after a choice was already handed out.
+        if (chosen.has(draft.sessionID)) request.mode = "continue";
+      }
       let choice;
       while ((choice = await handle.accountFor(request))?.refused) {
         log({ session: draft.sessionID, kind: "refused", refused: choice.refused });

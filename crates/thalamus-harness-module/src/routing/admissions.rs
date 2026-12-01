@@ -5,7 +5,26 @@ use rusqlite::{params, Connection};
 
 use super::Admitted;
 
-pub(super) type ByRun = BTreeMap<(String, String), Vec<Admitted>>;
+pub(super) type ByRun = BTreeMap<(String, String), RunAdmissions>;
+
+#[derive(Default)]
+pub(super) struct RunAdmissions {
+    pub held: Vec<Admitted>,
+    /// Admission IDs by the provider and model the host asked for. Restored admissions
+    /// can still receive reports and be released, but can't answer a new question.
+    pub reusable: BTreeMap<(String, String), String>,
+}
+
+impl RunAdmissions {
+    pub fn forget_credential(&mut self, credential: &str) {
+        self.reusable.retain(|_, id| {
+            !self
+                .held
+                .iter()
+                .any(|a| a.id == *id && a.account.credential_id == credential)
+        });
+    }
+}
 
 #[derive(Default)]
 pub(super) struct OpenAdmissions {
@@ -58,7 +77,7 @@ impl OpenAdmissions {
                 if row.get::<_, bool>(9)? {
                     open.limited.insert(admitted.id.clone());
                 }
-                open.by_run.entry(key).or_default().push(admitted);
+                open.by_run.entry(key).or_default().held.push(admitted);
             }
             Ok(open)
         })?)

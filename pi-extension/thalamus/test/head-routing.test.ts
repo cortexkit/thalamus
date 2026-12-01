@@ -98,13 +98,13 @@ test("only_a_nonempty_warm_credential_hint_is_forwarded_without_changing_the_acc
   }
 });
 
-test("a_continuation_relays_candidates_as_a_plain_account_question", async () => {
+test("a_continuation_sends_the_reuse_bypass_and_candidates_not_selection_evidence", async () => {
   const refused = { code: "account_selection_final", routing_code: "account_unservable", reason: "candidates_disjoint" };
   const r = rig(() => ({ choice: null, refused }));
   const candidates = { view_digest: "digest", accounts: [{ account_id: "a", credential_id: "c" }] };
   const followUp = { mode: "continue", request_id: "selection", exhausted: { limit_window: "signed_out" } };
   assert.deepEqual(await routing("attached")!.accountFor({ ...followUp, provider: "anthropic", modelId: "m", candidates, refusals: true }), { refused });
-  assert.deepEqual(r.requests[0].payload, { op: "account_for", provider: "anthropic", model: "m", candidates, refusals: true });
+  assert.deepEqual(r.requests[0].payload, { op: "account_for", provider: "anthropic", model: "m", mode: "continue", candidates, refusals: true });
 });
 
 test("an_attached_head_relays_a_backoff_report_verbatim", () => {

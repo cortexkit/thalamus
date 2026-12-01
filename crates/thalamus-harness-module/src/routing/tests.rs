@@ -68,7 +68,7 @@ pub(crate) struct Fake {
     pub(crate) account_release: Mutex<Option<std::sync::Arc<tokio::sync::Notify>>>,
     /// The daemon refuses the next account calls itself with this code, as it does while
     /// routing restarts: routing's handler never sees them.
-    account_daemon: Mutex<Option<String>>,
+    pub(crate) account_daemon: Mutex<Option<String>>,
     observation_pending: std::sync::atomic::AtomicBool,
     /// How the next observations are answered, one each, before `observation_answer`.
     observation_replies: Mutex<VecDeque<Result<Value, CallFailure>>>,
@@ -94,6 +94,16 @@ impl Fake {
             observation_answer: Mutex::new(Ok(json!({"observation":{"duplicate":false}}))),
             changed: tokio::sync::Notify::new(),
         })
+    }
+
+    pub(crate) fn account_requests(&self) -> Vec<Value> {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, method, _)| method == "route.account_for")
+            .map(|(_, _, body)| body.clone())
+            .collect()
     }
     pub(crate) async fn observations(&self, count: usize) -> Vec<Value> {
         tokio::time::timeout(Duration::from_secs(3), async {

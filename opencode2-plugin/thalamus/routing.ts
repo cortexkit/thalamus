@@ -30,7 +30,7 @@ const ROUTING = "/oc2/routing";
 // again at the time the refusal names; each ask reaches routing as a new question. Only
 // such an ask is told `concurrency_full`; any other gets the final refusal, so a plugin
 // that would read an unknown code as silence never sends past the cap.
-export type AccountRequest = { provider?: string; modelId?: string; hold_wait_max_s?: number; warm_credential?: string; candidates?: unknown; refusals?: boolean; waits_for_capacity?: boolean };
+export type AccountRequest = { provider?: string; modelId?: string; hold_wait_max_s?: number; warm_credential?: string; candidates?: unknown; refusals?: boolean; waits_for_capacity?: boolean; mode?: string };
 // The handle the routing accessor answers for one session.
 export type RoutingHandle = {
   accountFor(request: AccountRequest | undefined, options?: { deadlineMs?: number; signal?: AbortSignal }): Promise<RoutingChoice | RoutingRefusal | null>;
@@ -243,6 +243,7 @@ export function installRouting(call: ModuleCall) {
           if (request?.hold_wait_max_s !== undefined) body.hold_wait_max_s = request.hold_wait_max_s;
           if (typeof request?.warm_credential === "string" && request.warm_credential) body.warm_credential = request.warm_credential;
           if (request?.candidates !== undefined) body.candidates = request.candidates;
+          if (request?.mode === "continue") body.mode = "continue";
           const asks = request?.refusals === true;
           if (asks) body.refusals = true;
           if (request?.waits_for_capacity === true) body.waits_for_capacity = true;

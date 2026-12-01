@@ -1119,7 +1119,7 @@ impl Relay {
     }
 
     /// The account routing last admitted for `run` on `provider` and `model`, while the
-    /// run lasts. An answer is reused only for the route it was given for.
+    /// run lasts, including admissions restored for report and release bookkeeping.
     pub(crate) fn run_choice(
         &self,
         session: &str,
@@ -1131,7 +1131,7 @@ impl Relay {
             .map(|(choice, _)| choice)
     }
 
-    pub(crate) fn recorded_choice(
+    fn recorded_choice(
         &self,
         session: &str,
         run: &str,
@@ -1142,10 +1142,73 @@ impl Relay {
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .get(&(session.to_owned(), run.to_owned()))?
+            .held
             .iter()
             .rev()
             .find(|admitted| admitted.provider == provider && admitted.model == model)
             .map(|admitted| (admitted.account.clone(), admitted.id.clone()))
+    }
+
+    /// A later request in this run can use the admission already handed to the host,
+    /// provided its credential is still offered by the plugin.
+    pub(crate) fn reuse_choice(
+        &self,
+        session: &str,
+        run: &str,
+        provider: &str,
+        model: &str,
+        candidates: Option<&Value>,
+    ) -> Option<Selection> {
+        let mut admissions = self.admissions.lock().unwrap_or_else(|p| p.into_inner());
+        let record = admissions.get_mut(&(session.to_owned(), run.to_owned()))?;
+        let id = record
+            .reusable
+            .get(&(provider.to_owned(), model.to_owned()))?;
+        let admitted = record.held.iter_mut().find(|a| a.id == *id)?;
+        if candidates.is_some_and(|view| {
+            !view["accounts"].as_array().is_some_and(|accounts| {
+                accounts
+                    .iter()
+                    .any(|account| account["credential_id"] == admitted.account.credential_id)
+            })
+        }) {
+            return None;
+        }
+        // Returning the same choice to two callers means one caller abandoning it no
+        // longer proves the account wasn't used. Reports follow the choice handed out.
+        admitted.used = true;
+        self.latest
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(session.to_owned(), admitted.clone());
+        let mut selection = Selection::of(Admission::Chosen(admitted.account.clone()));
+        selection.admission_id = Some(id.clone());
+        Some(selection)
+    }
+
+    /// Only a chosen answer to a fresh question makes an admission reusable. A run
+    /// that didn't get an account must ask again, even if it still holds an admission.
+    pub(crate) fn remember_selection(
+        &self,
+        session: &str,
+        run: &str,
+        provider: &str,
+        model: &str,
+        selection: &Selection,
+    ) {
+        let mut admissions = self.admissions.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(record) = admissions.get_mut(&(session.to_owned(), run.to_owned())) else {
+            return;
+        };
+        match (&selection.admission, &selection.admission_id) {
+            (Admission::Chosen(_), Some(id)) if record.held.iter().any(|a| a.id == *id) => {
+                record
+                    .reusable
+                    .insert((provider.to_owned(), model.to_owned()), id.clone());
+            }
+            (Admission::Chosen(_), _) => {}
+            _ => record.reusable.clear(),
+        }
     }
 
     /// A finished model step used the most recent admission for its run and route.
@@ -1156,7 +1219,8 @@ impl Relay {
             .unwrap_or_else(|p| p.into_inner())
             .get_mut(&(session.into(), run.into()))
             .and_then(|list| {
-                list.iter_mut()
+                list.held
+                    .iter_mut()
                     .rev()
                     .find(|a| a.provider == provider && a.model == model)
             })
@@ -1276,6 +1340,7 @@ impl Relay {
     /// the run was started with one (`decision_id`, llm-runner's `route_decision_id`):
     /// routing then answers for that decision's provider and model, or refuses it by
     /// name (`unknown_decision`), and the runner never picks another account itself.
+    /// Keep a chosen answer for the host's later requests in that run.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn select(
         self: &Arc<Self>,
@@ -1288,18 +1353,21 @@ impl Relay {
         admission_id: Option<String>,
         now: impl Fn() -> u64,
     ) -> Selection {
-        self.select_with_hint(
-            session,
-            run,
-            provider,
-            model,
-            hold_wait_max_s,
-            None,
-            decision_id,
-            admission_id,
-            now,
-        )
-        .await
+        let selection = self
+            .select_with_hint(
+                session,
+                run,
+                provider,
+                model,
+                hold_wait_max_s,
+                None,
+                decision_id,
+                admission_id,
+                now,
+            )
+            .await;
+        self.remember_selection(session, run, provider, model, &selection);
+        selection
     }
 
     /// The caller's hint only when routing declares that it reads one, using a fresh
@@ -1579,7 +1647,7 @@ impl Relay {
                         }
                         let mut admissions =
                             self.admissions.lock().unwrap_or_else(|p| p.into_inner());
-                        let list = admissions.entry(run_key.clone()).or_default();
+                        let list = &mut admissions.entry(run_key.clone()).or_default().held;
                         let runs = self
                             .no_choice_logged
                             .lock()
@@ -1740,7 +1808,7 @@ impl Relay {
             .unwrap_or_else(|p| p.into_inner())
             .get(&(session.to_owned(), run.to_owned()))
             .into_iter()
-            .flatten()
+            .flat_map(|record| &record.held)
             .map(|a| a.id.clone())
             .collect();
         if ids.is_empty() {
@@ -1986,7 +2054,7 @@ impl Relay {
         let mut admissions = self.admissions.lock().unwrap_or_else(|p| p.into_inner());
         let Some(recorded) = admissions
             .get_mut(&(session.into(), admission.run.clone()))
-            .and_then(|list| list.iter_mut().find(|a| a.id == admission.id))
+            .and_then(|record| record.held.iter_mut().find(|a| a.id == admission.id))
         else {
             counters.ignored_run_ended.fetch_add(1, Ordering::Relaxed);
             if outcome != "served" {
@@ -2118,6 +2186,16 @@ impl Relay {
                 if let Some(reset) = report["resets_at"].as_u64() {
                     fields["resets_at_ms"] = json!(reset);
                     fields["resets_at_source"] = json!("header");
+                }
+                // Older host accessors strip the continue marker. A confirmed limit
+                // still ends reuse before the plugin's next question.
+                if let Some(record) = self
+                    .admissions
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get_mut(&(session.to_owned(), admission.run.clone()))
+                {
+                    record.forget_credential(&admission.account.credential_id);
                 }
                 self.set_account_event(
                     session,
@@ -2252,13 +2330,16 @@ impl Relay {
         }
         // As for a report: stored ahead of the run's run_finished, and dropped once the
         // run has released its admissions.
-        let admissions = self.admissions.lock().unwrap_or_else(|p| p.into_inner());
-        if !admissions
-            .get(&(session.into(), admission.run.clone()))
-            .is_some_and(|list| list.iter().any(|a| a.id == admission.id))
-        {
+        let mut admissions = self.admissions.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(record) = admissions
+            .get_mut(&(session.into(), admission.run.clone()))
+            .filter(|record| record.held.iter().any(|a| a.id == admission.id))
+        else {
             counters.ignored_run_ended.fetch_add(1, Ordering::Relaxed);
             return;
+        };
+        if limit.limit_window.is_some() {
+            record.forget_credential(&admission.account.credential_id);
         }
         counters.exhausted.fetch_add(1, Ordering::Relaxed);
         drop(admissions);
@@ -2321,7 +2402,7 @@ impl Relay {
         let admissions = self.admissions.lock().unwrap_or_else(|p| p.into_inner());
         if !admissions
             .get(&(session.into(), admission.run.clone()))
-            .is_some_and(|list| list.iter().any(|a| a.id == admission.id))
+            .is_some_and(|record| record.held.iter().any(|a| a.id == admission.id))
         {
             return;
         }
@@ -2363,19 +2444,20 @@ impl Relay {
         let _order = self.order.lock().unwrap_or_else(|p| p.into_inner());
         let released = {
             let mut admissions = self.admissions.lock().unwrap_or_else(|p| p.into_inner());
-            let Some((key, index)) = admissions.iter().find_map(|(key, list)| {
+            let Some((key, index)) = admissions.iter().find_map(|(key, record)| {
                 (key.0 == session)
-                    .then(|| list.iter().position(|a| a.id == ask && !a.used))
+                    .then(|| record.held.iter().position(|a| a.id == ask && !a.used))
                     .flatten()
                     .map(|index| (key.clone(), index))
             }) else {
                 return;
             };
-            let list = admissions
+            let record = admissions
                 .get_mut(&key)
                 .expect("the admission was found under this lock");
-            let released = list.remove(index);
-            if list.is_empty() {
+            let released = record.held.remove(index);
+            record.reusable.retain(|_, id| id != ask);
+            if record.held.is_empty() {
                 admissions.remove(&key);
             }
             let mut latest = self.latest.lock().unwrap_or_else(|p| p.into_inner());
@@ -2411,9 +2493,20 @@ impl Relay {
             .unwrap_or_else(|p| p.into_inner())
             .remove(&run_key);
         let mut admissions = self.admissions.lock().unwrap_or_else(|p| p.into_inner());
-        let released = admissions.remove(&run_key).unwrap_or_default();
+        let released = admissions.remove(&run_key).unwrap_or_default().held;
         let mut ending = None;
-        if let (Some(last), Some(end)) = (released.last(), end) {
+        // A run that returned to a model can end on a reused admission, rather
+        // than the last admission that was created.
+        let last = end.and_then(|_| {
+            self.latest
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(session)
+                .filter(|a| a.run == run)
+                .and_then(|latest| released.iter().find(|a| a.id == latest.id))
+                .or_else(|| released.last())
+        });
+        if let (Some(last), Some(end)) = (last, end) {
             let limit_reported = self
                 .limited
                 .lock()
@@ -2456,7 +2549,7 @@ impl Relay {
         // order, so routing applies the backoff or refusal while it still counts this run
         // against the account, before `run_finished` frees it.
         self.store_starts();
-        if let (Some(last), Some((kind, fields))) = (released.last(), ending) {
+        if let (Some(last), Some((kind, fields))) = (last, ending) {
             self.observe(last, "end", kind, fields);
         }
         for admission in released {

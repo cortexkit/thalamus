@@ -131,6 +131,7 @@ async fn routing_reply_names_the_admission_only_on_a_choice() {
 
     *fake.answer.lock().unwrap() = Err(json!({"code": "account_pool_exhausted"}));
     body["request_id"] = json!("refusal");
+    body["mode"] = json!("continue");
     let reply = f.runner.route_account_reply(&session, &body).await;
     assert_eq!(reply["choice"], Value::Null, "{reply}");
     assert_eq!(
@@ -149,7 +150,9 @@ async fn routing_unused_returns_only_the_named_unused_admission_once() {
         "report": {"outcome": "served", "account_id": "a", "credential_id": "c"}});
     f.runner.route_account_reply(&session, &report).await;
     fake.observations(2).await;
-    admit(&f, &session).await;
+    f.runner
+        .route_account_reply(&session, &continuing(account_for("second")))
+        .await;
     let with_second = fake.observations(3).await;
     let abandoned = &with_second[2]["admission_id"];
     let unused = |owner: &str, ask: &Value| {
@@ -490,8 +493,8 @@ async fn a_refused_key_on_a_run_routing_admitted_nothing_for_sends_nothing() {
     assert_eq!(kinds(&o), ["admission_started", "run_finished"], "{o:?}");
 }
 
-/// Routing's refusal of one of the run's model requests, asked as a host whose request is
-/// `withheld` (sent nothing) when routing gives it no account, or as one that sends anyway.
+/// A fresh question that routing refuses, even if the run has a held choice. The host
+/// either withholds the request when routing gives it no account or sends anyway.
 async fn refuse(
     f: &super::super::stand_in::Fixture,
     fake: &Fake,
@@ -502,8 +505,21 @@ async fn refuse(
     *fake.answer.lock().unwrap() = Err(refusal);
     let admission = f
         .runner
-        .admit_account(session, "anthropic", "opus", None, None, withheld)
-        .await;
+        .admit_selection(
+            session,
+            "anthropic",
+            "opus",
+            None,
+            None,
+            None,
+            None,
+            true,
+            false,
+            None::<std::future::Pending<()>>,
+            |_| withheld,
+        )
+        .await
+        .admission;
     assert!(
         matches!(
             admission,
@@ -914,7 +930,7 @@ async fn a_plugin_asking_for_refusals_is_told_none_where_routing_refused_nothing
         Err(json!({"code": "account_hold", "detail": {"until_ms": FAILED_AT - 29_500}}));
     let reply = f
         .runner
-        .route_account_reply(&session, &question(true))
+        .route_account_reply(&session, &continuing(question(true)))
         .await;
     assert_eq!(reply["choice"]["account_id"], "a", "{reply}");
     assert!(
@@ -1388,11 +1404,306 @@ fn account_for(request_id: &str) -> Value {
         "request_id": request_id})
 }
 
+fn continuing(mut request: Value) -> Value {
+    request["mode"] = json!("continue");
+    request
+}
+
 fn chosen(account: &str) -> Result<Value, Value> {
     Ok(
         json!({"account": {"account_id": account, "credential_id": "c"},
         "admission": {"state": "committed"}}),
     )
+}
+
+fn candidate_view(account: &str, credential: &str) -> Value {
+    json!({"view_digest": "digest", "accounts": [{"account_id": account, "credential_id": credential}]})
+}
+
+#[tokio::test]
+async fn run_account_reuse_keeps_a_heads_candidate_and_reports_under_its_admission() {
+    let f = super::super::tests::fixture();
+    let mut binding = super::super::tests::owner();
+    binding.stamp.as_mut().unwrap().kind = subc_protocol::scope::ScopeKind::Head;
+    let session = binding.session_ref().unwrap();
+    let fake = Fake::new();
+    f.runner.set_routing(Relay::new(fake.clone()));
+    send(&f, &binding, &session, "first").await;
+    assert!(f.runner.session(&session).unwrap().unwrap().head_scope);
+
+    let mut body = account_for("first-step");
+    body["candidates"] = candidate_view("a", "c");
+    let first = f.runner.route_account_reply(&session, &body).await;
+    assert_eq!(first["choice"]["credential_id"], "c");
+    assert_eq!(first["ask"], fake.account_requests()[0]["admission_id"]);
+    body["request_id"] = json!("second-step");
+    let reused = f.runner.route_account_reply(&session, &body).await;
+    assert_eq!(reused, first, "reuse must keep the original admission id");
+    assert_eq!(fake.account_requests().len(), 1);
+
+    f.runner
+        .route_account_reply(
+            &session,
+            &json!({"op":"report", "sequence":1,
+        "report":{"outcome":"served", "account_id":"a", "credential_id":"c"}}),
+        )
+        .await;
+    let observations = fake.observations(2).await;
+    assert_eq!(kinds(&observations), ["admission_started", "attempt"]);
+    assert_eq!(observations[1]["admission_id"], first["ask"]);
+}
+
+#[tokio::test]
+async fn run_account_reuse_needs_the_same_run_provider_and_model() {
+    let (f, binding, session, fake) = started(false).await;
+    let first = f
+        .runner
+        .route_account_reply(&session, &account_for("first"))
+        .await;
+    let mut body = account_for("other-provider");
+    body["provider"] = json!("anthropic-alias");
+    let other_provider = f.runner.route_account_reply(&session, &body).await;
+    assert_ne!(other_provider["ask"], first["ask"]);
+    body = account_for("other-model");
+    body["model"] = json!("sonnet");
+    let other_model = f.runner.route_account_reply(&session, &body).await;
+    assert_ne!(other_model["ask"], first["ask"]);
+    assert_eq!(fake.account_requests().len(), 3);
+    assert_eq!(
+        f.runner
+            .route_account_reply(&session, &account_for("same-route"))
+            .await,
+        first
+    );
+    assert_eq!(fake.account_requests().len(), 3);
+
+    fail(
+        &f,
+        &session,
+        json!({"type":"provider.transport", "message":"connection reset",
+            "status":503, "retryAfterMs":2500}),
+    )
+    .await;
+    let observations = fake.observations(7).await;
+    let backoff = observations
+        .iter()
+        .find(|observation| observation["kind"] == "transient_backoff")
+        .unwrap();
+    assert_eq!(backoff["admission_id"], first["ask"]);
+    send(&f, &binding, &session, "second").await;
+    let next_run = f
+        .runner
+        .route_account_reply(&session, &account_for("new-run"))
+        .await;
+    assert_ne!(next_run["ask"], first["ask"]);
+    assert_eq!(fake.account_requests().len(), 4);
+}
+
+#[tokio::test]
+async fn run_account_reuse_asks_again_if_candidates_drop_the_credential() {
+    let (f, _, session, fake) = started(true).await;
+    *fake.answer.lock().unwrap() = Ok(json!({"account":{"account_id":"b", "credential_id":"c2"}}));
+    let mut body = account_for("candidates");
+    body["candidates"] = candidate_view("b", "c2");
+    let next = f.runner.route_account_reply(&session, &body).await;
+    assert_eq!(next["choice"]["credential_id"], "c2");
+    assert_eq!(fake.account_requests()[1]["candidates"], body["candidates"]);
+    assert_eq!(
+        f.runner
+            .route_account_reply(&session, &account_for("later"))
+            .await,
+        next
+    );
+    assert_eq!(fake.account_requests().len(), 2);
+}
+
+#[tokio::test]
+async fn run_account_reuse_continues_via_a_plain_ask_and_keeps_the_new_choice() {
+    let (f, _, session, fake) = started(true).await;
+    *fake.capabilities.lock().unwrap() = Some(["account_continue".to_owned()].into());
+    *fake.answer.lock().unwrap() = chosen("b");
+    let mut body = continuing(account_for("continue"));
+    body["exhausted"] = json!({"account":"a", "credential_id":"c", "limit_window":"five_hour"});
+    let next = f.runner.route_account_reply(&session, &body).await;
+    assert_eq!(next["choice"]["account_id"], "b");
+    let asked = fake.account_requests();
+    assert_eq!(asked.len(), 2);
+    assert_eq!(
+        asked[1],
+        json!({"provider":"anthropic", "model":"opus", "conversation_key":session,
+        "admission_id": next["ask"]})
+    );
+    assert_ne!(next["ask"], asked[0]["admission_id"]);
+    assert_eq!(
+        f.runner
+            .route_account_reply(&session, &account_for("next-step"))
+            .await,
+        next
+    );
+    assert_eq!(fake.account_requests().len(), 2);
+}
+
+#[tokio::test]
+async fn run_account_reuse_does_not_fall_back_to_a_choice_after_a_nonchoice() {
+    for (name, answer) in [
+        (
+            "hold",
+            Err(json!({"code":"account_hold", "detail":{"until_ms":FAILED_AT}})),
+        ),
+        ("refusal", Err(json!({"code":"account_pool_exhausted"}))),
+        (
+            "capacity",
+            Err(crate::routing::tests::capacity_refusal_sample()),
+        ),
+        ("unavailable", Ok(json!({"account":null}))),
+    ] {
+        let (f, _, session, fake) = started(true).await;
+        *fake.answer.lock().unwrap() = answer;
+        let mut body = continuing(capacity_question("fresh"));
+        let refused = f.runner.route_account_reply(&session, &body).await;
+        if name == "hold" {
+            assert!(refused["choice"]["hold"].is_object(), "{refused}");
+        } else {
+            assert_eq!(refused["choice"], Value::Null, "{name}: {refused}");
+        }
+        *fake.answer.lock().unwrap() = chosen("b");
+        body = account_for("retry-after-nonchoice");
+        let retry = f.runner.route_account_reply(&session, &body).await;
+        assert_eq!(retry["choice"]["account_id"], "b", "{name}: {retry}");
+        assert_eq!(fake.account_requests().len(), 3, "{name}");
+        assert_eq!(
+            f.runner
+                .route_account_reply(&session, &account_for("reuse-retry"))
+                .await,
+            retry
+        );
+        assert_eq!(fake.account_requests().len(), 3, "{name}");
+    }
+}
+
+#[tokio::test]
+async fn run_account_reuse_ends_on_a_confirmed_exhaustion_even_without_continue() {
+    let (f, _, session, fake) = started(false).await;
+    let mut body = account_for("first-step");
+    body["candidates"] = candidate_view("a", "c");
+    let first = f.runner.route_account_reply(&session, &body).await;
+    for (sequence, credential, window) in
+        [(1, "not-held", "5h"), (2, "c", "unknown"), (3, "c", "5h")]
+    {
+        f.runner.route_account_reply(&session, &json!({"op":"report", "sequence":sequence,
+            "report":{"outcome":"exhausted", "account_id":"a", "credential_id":credential, "window":window}})).await;
+        if sequence < 3 {
+            body["request_id"] = json!(format!("ignored-report-{sequence}"));
+            assert_eq!(f.runner.route_account_reply(&session, &body).await, first);
+        }
+    }
+    *fake.answer.lock().unwrap() = Ok(json!({"account":{"account_id":"b", "credential_id":"c2"}}));
+    body["request_id"] = json!("old-accessor-follow-up");
+    body["candidates"]["accounts"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({"account_id":"b", "credential_id":"c2"}));
+    let next = f.runner.route_account_reply(&session, &body).await;
+    assert_eq!(next["choice"]["account_id"], "b");
+    assert_eq!(fake.account_requests().len(), 2);
+    let observations = fake.observations(3).await;
+    assert_eq!(
+        kinds(&observations),
+        [
+            "admission_started",
+            "account_limit_exhausted",
+            "admission_started"
+        ]
+    );
+    assert_eq!(observations[1]["admission_id"], first["ask"]);
+}
+
+#[tokio::test]
+async fn run_account_reuse_does_not_contact_a_restarting_router() {
+    let (f, _, session, fake) = started(false).await;
+    let first = f
+        .runner
+        .route_account_reply(&session, &account_for("before-restart"))
+        .await;
+    assert_eq!(first["choice"]["account_id"], "a");
+    *fake.account_daemon.lock().unwrap() = Some("module_reloading".into());
+    let during = f
+        .runner
+        .route_account_reply(&session, &account_for("during-restart"))
+        .await;
+    assert_eq!(during, first);
+    assert_eq!(fake.account_requests().len(), 1);
+}
+
+#[tokio::test]
+async fn run_account_reuse_asks_after_a_module_restart_even_with_a_restored_admission() {
+    let f = super::super::tests::fixture();
+    let binding = super::super::tests::owner();
+    let session = binding.session_ref().unwrap();
+    let fake = Fake::new();
+    let store = crate::routing::tests::scratch_store("run-choice-reuse-restart");
+    let relay = Relay::open(fake.clone(), store.clone(), None).unwrap();
+    f.runner.set_routing(relay.clone());
+    f.call(
+        &binding,
+        "session.send",
+        json!({"prompt":"hello", "send_id":"decided",
+        "route_decision_id":"d1", "model":{"provider":"anthropic", "model":"opus"}}),
+    )
+    .await
+    .unwrap();
+    f.handover_finished(&session).await;
+    f.observe(&session).await;
+    let first = &fake.account_requests()[0]["admission_id"].clone();
+    let run = f.runner.active_run_id(&session).unwrap();
+    crate::routing::tests::flush_starts(&relay);
+
+    let after_restart = Fake::new();
+    *after_restart.answer.lock().unwrap() = chosen("b");
+    let restarted = Relay::open(after_restart.clone(), store, None).unwrap();
+    assert_eq!(
+        restarted
+            .run_choice(&session, &run, "anthropic", "opus")
+            .unwrap()
+            .account_id,
+        "a"
+    );
+    f.runner.set_routing(restarted);
+    drop(relay);
+    let next = f
+        .runner
+        .route_account_reply(&session, &account_for("after-restart"))
+        .await;
+    assert_eq!(next["choice"]["account_id"], "b");
+    assert_ne!(&next["ask"], first);
+    assert_eq!(after_restart.account_requests().len(), 1);
+    assert_eq!(
+        f.runner
+            .route_account_reply(&session, &account_for("reuse-after-restart"))
+            .await,
+        next
+    );
+    assert_eq!(after_restart.account_requests().len(), 1);
+}
+
+#[tokio::test]
+async fn run_account_reuse_applies_to_the_claude_code_gateway() {
+    let (f, _, session, fake) = started(false).await;
+    let ask = || {
+        f.runner.admit_account_until_capacity(
+            &session,
+            "anthropic",
+            "opus",
+            None,
+            None,
+            std::future::pending::<()>(),
+        )
+    };
+    let first = ask().await;
+    assert!(matches!(first, Admission::Chosen(_)), "{first:?}");
+    *fake.account_daemon.lock().unwrap() = Some("module_reloading".into());
+    assert_eq!(ask().await, first);
+    assert_eq!(fake.account_requests().len(), 1);
 }
 
 #[tokio::test]
@@ -1421,17 +1732,10 @@ async fn head_turn_marks_admission_later_questions_and_retries_only_for_a_declar
             );
             for request in ["admission", "later", "later"] {
                 f.runner
-                    .route_account(&session, &account_for(request))
+                    .route_account(&session, &continuing(account_for(request)))
                     .await;
             }
-            let asked: Vec<_> = fake
-                .calls
-                .lock()
-                .unwrap()
-                .iter()
-                .filter(|(_, method, _)| method == "route.account_for")
-                .map(|(_, _, body)| body.clone())
-                .collect();
+            let asked = fake.account_requests();
             assert_eq!(asked.len(), 3);
             for body in asked {
                 assert_eq!(
@@ -1570,7 +1874,7 @@ async fn an_account_request_asks_under_an_admission_id_its_retry_repeats() {
     for request_id in ["req-1", "req-1", "req-2"] {
         let choice = f
             .runner
-            .route_account(&session, &account_for(request_id))
+            .route_account(&session, &continuing(account_for(request_id)))
             .await;
         assert!(choice["account_id"].is_string(), "{choice}");
     }
@@ -1582,7 +1886,7 @@ async fn an_account_request_asks_under_an_admission_id_its_retry_repeats() {
     assert_eq!(id.get_version_num(), 8);
     // A request without a request id is asked under a fresh one each time.
     *routing.answers.lock().unwrap() = [chosen("a"), chosen("a")].into();
-    let plain = json!({"op": "account_for", "provider": "anthropic", "model": "opus"});
+    let plain = continuing(json!({"op": "account_for", "provider": "anthropic", "model": "opus"}));
     f.runner.route_account(&session, &plain).await;
     f.runner.route_account(&session, &plain).await;
     let ids = routing.admission_ids();
@@ -1599,12 +1903,12 @@ async fn an_expired_admission_is_asked_again_under_the_next_attempt() {
     let (f, session, routing) = scripted(vec![expired, chosen("b"), chosen("b")]).await;
     let choice = f
         .runner
-        .route_account(&session, &account_for("req-1"))
+        .route_account(&session, &continuing(account_for("req-1")))
         .await;
     assert_eq!(choice["account_id"], "b", "{choice}");
     let again = f
         .runner
-        .route_account(&session, &account_for("req-1"))
+        .route_account(&session, &continuing(account_for("req-1")))
         .await;
     assert_eq!(again["account_id"], "b", "{again}");
     let derived = |attempt| crate::routing::admission_id(&session, "req-1", attempt);
@@ -1619,7 +1923,7 @@ async fn an_expired_admission_is_asked_again_under_the_next_attempt() {
 async fn warm_hint_retries_keep_the_first_hint_even_across_a_relay_restart() {
     let (f, session, routing) = scripted(vec![chosen("a"), chosen("a"), chosen("a")]).await;
     *routing.capabilities.lock().unwrap() = Some(["account_warm_credential".into()].into());
-    let mut request = account_for("warm-retry");
+    let mut request = continuing(account_for("warm-retry"));
     request["warm_credential"] = json!("oauth:anthropic:first-made-up");
     assert_eq!(
         f.runner.route_account(&session, &request).await["account_id"],
@@ -1658,7 +1962,7 @@ async fn warm_wait_uses_the_account_questions_existing_deadline() {
 async fn warm_waits_decision_is_frozen_before_a_retry_and_relay_restart() {
     let (f, session, routing) = scripted(vec![chosen("a"), chosen("a"), chosen("a")]).await;
     routing.wait_for_capabilities.store(true, SeqCst);
-    let mut request = account_for("warm-wait-frozen");
+    let mut request = continuing(account_for("warm-wait-frozen"));
     request["warm_credential"] = json!("x");
     let started = tokio::time::Instant::now();
     f.runner.route_account(&session, &request).await;
@@ -1679,7 +1983,7 @@ async fn warm_waits_decision_is_frozen_before_a_retry_and_relay_restart() {
 #[tokio::test]
 async fn warm_hint_unknown_on_first_attempt_stays_absent_after_discovery_and_restart() {
     let (f, session, routing) = scripted(vec![chosen("a"), chosen("a"), chosen("a")]).await;
-    let mut request = account_for("warm-unknown");
+    let mut request = continuing(account_for("warm-unknown"));
     request["warm_credential"] = json!("oauth:anthropic:made-up");
     f.runner.route_account(&session, &request).await;
     *routing.capabilities.lock().unwrap() = Some(["account_warm_credential".into()].into());
@@ -1746,7 +2050,7 @@ async fn warm_hint_rows_are_rollback_readable_and_old_rows_mean_no_hint() {
         })
         .unwrap();
     request["request_id"] = json!("warm-old-row");
-    f.runner.route_account(&session, &request).await;
+    f.runner.route_account(&session, &continuing(request)).await;
     let asked = routing.asked.lock().unwrap();
     assert_eq!(
         asked[1]["admission_id"],
@@ -1783,7 +2087,7 @@ async fn warm_hint_malformed_endpoint_requests_still_ask_and_warn_without_the_va
     let (f, session, routing) = scripted(cases.iter().map(|_| chosen("a")).collect()).await;
     *routing.capabilities.lock().unwrap() = Some(["account_warm_credential".into()].into());
     for (i, hint) in cases.into_iter().enumerate() {
-        let mut request = account_for(&format!("warm-malformed-{i}"));
+        let mut request = continuing(account_for(&format!("warm-malformed-{i}")));
         if let Some(hint) = hint {
             request["warm_credential"] = hint;
         }
