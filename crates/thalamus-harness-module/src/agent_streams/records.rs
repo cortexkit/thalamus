@@ -325,6 +325,57 @@ fn finished(data: &str) -> bool {
         .is_ok_and(|data| data.time.completed.is_some_and(|t| t.is_number()))
 }
 
+/// Index the already-streamed messages at the receiver's own sequence and edit time.
+pub(crate) fn move_baseline(
+    database: &std::path::Path,
+    native: &str,
+    info: &[u8],
+    expected: &std::collections::BTreeSet<String>,
+) -> Result<(Position, Vec<Put>), crate::Error> {
+    let reader = crate::host_db::open_readonly(database)?;
+    let mut position = Position::records();
+    let Position::Records {
+        seq,
+        time_updated,
+        count,
+        info: saved_info,
+        ..
+    } = &mut position
+    else {
+        unreachable!("record baseline starts at a record position")
+    };
+    *saved_info = Some(super::hash::digest_hex(info));
+    let puts = reader.read(|conn| {
+        let mut stmt = conn.prepare(
+            "SELECT id, type, seq, time_updated, data FROM session_message WHERE session_id=?1",
+        )?;
+        let mut rows = stmt.query([native])?;
+        let mut puts = Vec::new();
+        while let Some(row) = rows.next()? {
+            let id: String = row.get(0)?;
+            if !expected.contains(&id) {
+                return Err("the rebuilt OpenCode database has a message outside the cut".into());
+            }
+            let kind: String = row.get(1)?;
+            let data: String = row.get(4)?;
+            let payload = record(&id, &kind, &data);
+            *seq = (*seq).max(row.get(2)?);
+            *time_updated = (*time_updated).max(row.get(3)?);
+            puts.push(Put {
+                id,
+                bytes: payload.len() as u64,
+                digest: super::hash::digest_hex(&payload),
+            });
+        }
+        Ok(puts)
+    })?;
+    if puts.len() != expected.len() {
+        return Err("the rebuilt OpenCode database is missing messages from the cut".into());
+    }
+    *count = puts.len() as u64;
+    Ok((position, puts))
+}
+
 fn rows(
     conn: &rusqlite::Connection,
     sql: &str,

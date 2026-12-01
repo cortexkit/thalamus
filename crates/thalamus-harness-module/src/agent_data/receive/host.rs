@@ -10,6 +10,10 @@ use thalamus_harness_opencode::v2::Client;
 #[async_trait::async_trait]
 pub(crate) trait Host: Send + Sync {
     async fn connect(&self) -> Result<Connected, ErrorBody>;
+
+    fn stream_database(&self) -> Option<PathBuf> {
+        None
+    }
 }
 
 pub(crate) enum Connected {
@@ -122,6 +126,10 @@ impl Host for crate::opencode2::Opencode2Host {
             .await
             .map(|client| Connected::OpenCode(client))
             .ok_or_else(|| unavailable("the shared OpenCode 2 heads server is not running"))
+    }
+
+    fn stream_database(&self) -> Option<PathBuf> {
+        Some(crate::opencode2::stored_media::database(&self.server_key()))
     }
 }
 

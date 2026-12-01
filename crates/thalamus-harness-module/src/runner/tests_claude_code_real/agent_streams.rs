@@ -50,7 +50,9 @@ async fn real_claude_code_rebuilds_after_return_preserving_request_except_device
 
 async fn claude_move_and_return(rebuild: bool) {
     use crate::agent_data::receive::FileHost;
-    use crate::agent_streams::round_trip::{change_cwd_for_measurement, for_agent_move, FileMove};
+    use crate::agent_streams::round_trip::{
+        change_cwd_for_measurement, for_agent_move, StreamMove,
+    };
     use crate::claude_code::process::session_file;
 
     let a = Rig::start_with("cc-move-source", None, &json!({})).await;
@@ -90,7 +92,7 @@ async fn claude_move_and_return(rebuild: bool) {
         new_folder,
         id,
     );
-    let cut = FileMove::export(&a.runner, &reference, "claude-code-session").await;
+    let mut cut = StreamMove::export(&a.runner, &reference, "claude-code-session").await;
     let original = std::fs::read(file).unwrap();
     assert!(String::from_utf8_lossy(&original).contains(old_folder.to_str().unwrap()));
     cut.receive(
@@ -103,6 +105,7 @@ async fn claude_move_and_return(rebuild: bool) {
     )
     .await;
     assert!(std::fs::read(&target).unwrap() == original);
+    cut.restart_receiver(&b.runner).await;
 
     let control_target = session_file(
         &c.root.join("claude-code/sessions").join(id.to_string()),
@@ -154,6 +157,11 @@ async fn claude_move_and_return(rebuild: bool) {
                 .await;
             assert_eq!(done["state"], "completed", "{done}");
         }
+        let appended = std::fs::read(&target).unwrap();
+        assert_eq!(
+            cut.file_tail(&b.runner).await,
+            appended.strip_prefix(original.as_slice()).unwrap()
+        );
     }
     cut.return_copy(
         &a.runner,
@@ -194,7 +202,6 @@ async fn claude_move_and_return(rebuild: bool) {
     );
     assert_only_device_id_differs(&actual, &sent_with(&a, next));
     assert_only_device_id_differs(&actual, &sent_with(&c, next));
-    cut.assert_fenced(&b.runner).await;
 }
 
 fn assert_only_device_id_differs(left: &str, right: &str) {

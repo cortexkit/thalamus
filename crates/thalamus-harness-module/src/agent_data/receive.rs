@@ -28,6 +28,7 @@ use std::{
 };
 
 mod folder;
+pub(crate) mod handoff;
 mod host;
 mod journal;
 mod stage;
@@ -342,7 +343,8 @@ impl Receiver {
                     started,
                 } = entry;
                 let kind = pending.kind;
-                let host = self.host(kind)?.connect().await?;
+                let receiver_host = self.host(kind)?;
+                let host = receiver_host.connect().await?;
                 let version = host.version().await?;
                 if !version_pair(kind, &pending.version, &version) {
                     return Err(failed(
@@ -367,6 +369,7 @@ impl Receiver {
                         proof.snapshot.into_bytes(),
                         pending,
                         Some(Return::Reopen),
+                        None,
                     ));
                     continue;
                 }
@@ -459,13 +462,15 @@ impl Receiver {
                     }).map_err(cuts::store_error)?).await?;
                 }
                 target.verify(&loaded, &pending).await?;
-                snapshots.push((key, loaded.stream.state, pending, mode));
+                let seed =
+                    handoff::prepare(&key, &pending, &loaded, &target, receiver_host).await?;
+                snapshots.push((key, loaded.stream.state, pending, mode, Some(seed)));
             }
         }
         let reply = value(EmptyReply::new());
         let mut rejected = None;
         let written = cuts.db.with_conn_fenced(|tx| {
-            for (key, bytes, pending, mode) in &snapshots {
+            for (key, bytes, pending, mode, seed) in &snapshots {
                 if !current_target(tx, key, pending)? {
                     rejected = Some(held(key));
                     return Err(rusqlite::Error::InvalidQuery);
@@ -484,6 +489,15 @@ impl Receiver {
                     rejected = Some(snapshot_error(error));
                     return Err(rusqlite::Error::InvalidQuery);
                 }
+                match (mode, seed) {
+                    (Some(Return::Reopen), None) => handoff::reuse_exact(tx, key, pending)?,
+                    (Some(Return::Rebuild), Some(seed)) => {
+                        handoff::clear(tx, key)?;
+                        seed.write(tx)?;
+                    }
+                    (None, Some(seed)) => seed.write(tx)?,
+                    _ => return Err(rusqlite::Error::InvalidQuery),
+                }
             }
             cuts::finish(tx, request, Step::Activated, &reply)
         });
@@ -491,7 +505,7 @@ impl Receiver {
             return Err(error);
         }
         written.map_err(cuts::store_error)?;
-        for (key, _, pending, mode) in &snapshots {
+        for (key, _, pending, mode, _) in &snapshots {
             if let Some(closed) = &pending.closed {
                 runner.finish_return(key, *mode == Some(Return::Rebuild));
                 cuts.gate.thaw(&closed.cut, [key.as_str()]);
@@ -859,32 +873,7 @@ pub(crate) fn take_pending(tx: &rusqlite::Transaction<'_>, key: &str) -> rusqlit
     {
         return Err(rusqlite::Error::InvalidQuery);
     }
-    // Keep the cut metadata after taking the pending rows. Until streaming handoff is
-    // implemented it fences this head from starting a new stream over the source's cut.
     Ok(())
-}
-
-pub(crate) fn stream_fences(
-    db: &cortexkit_store::SqliteStore,
-) -> Result<std::collections::BTreeSet<String>, crate::Error> {
-    Ok(db.with_read(|conn| {
-        conn.prepare("SELECT session_ref FROM runner_move_receive")?
-            .query_map([], |row| row.get(0))?
-            .collect()
-    })?)
-}
-
-pub(crate) fn stream_fenced(
-    db: &cortexkit_store::SqliteStore,
-    key: &str,
-) -> Result<bool, crate::Error> {
-    Ok(db.with_read(|conn| {
-        conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM runner_move_receive WHERE session_ref=?1)",
-            [key],
-            |r| r.get(0),
-        )
-    })?)
 }
 
 fn check_ref(reference: &Ref) -> Result<Kind, ErrorBody> {

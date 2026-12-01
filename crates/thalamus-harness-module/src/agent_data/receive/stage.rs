@@ -14,6 +14,7 @@ use std::{
 pub(super) struct Stream {
     pub replay: Replay,
     pub state: Vec<u8>,
+    pub hash: hash::State,
 }
 
 pub(super) async fn download(
@@ -94,6 +95,10 @@ fn hasher(digest: &Digest) -> Result<hash::State, ErrorBody> {
 /// Verify staging separately from the transfer: an edited or truncated file must
 /// never reach the host, even if it still has well-formed frames.
 pub(super) fn verified(path: &Path, digest: &Digest) -> Result<fs::File, ErrorBody> {
+    verified_with_hash(path, digest).map(|(file, _)| file)
+}
+
+fn verified_with_hash(path: &Path, digest: &Digest) -> Result<(fs::File, hash::State), ErrorBody> {
     let corrupt = || {
         digest_mismatch(
             "staging_digest_mismatch",
@@ -117,12 +122,12 @@ pub(super) fn verified(path: &Path, digest: &Digest) -> Result<fs::File, ErrorBo
     }
     use std::io::Seek;
     file.rewind().map_err(io_error)?;
-    Ok(file)
+    Ok((file, state))
 }
 
 pub(super) fn replay(path: &Path, digest: &Digest, harness: Harness) -> Result<Stream, ErrorBody> {
-    let file = verified(path, digest)?;
-    decode(file, digest.floor, harness)
+    let (file, hash) = verified_with_hash(path, digest)?;
+    decode(file, digest.floor, harness, hash)
 }
 
 /// Replay the closed cut from the retained bytes of the incoming cut. Verify the
@@ -163,10 +168,15 @@ pub(super) fn replay_prefix(
             "the cut does not contain the recorded closed history",
         ));
     }
-    decode(file()?, prefix.floor, harness)
+    decode(file()?, prefix.floor, harness, state)
 }
 
-fn decode(mut file: impl Read, floor: u64, harness: Harness) -> Result<Stream, ErrorBody> {
+fn decode(
+    mut file: impl Read,
+    floor: u64,
+    harness: Harness,
+    hash: hash::State,
+) -> Result<Stream, ErrorBody> {
     let records = harness == Harness::OpenCode;
     let mut buffer = vec![0; PAYLOAD_CAP];
     let mut decoder = Decoder::new(floor);
@@ -226,7 +236,11 @@ fn decode(mut file: impl Read, floor: u64, harness: Harness) -> Result<Stream, E
     decoder.finish().map_err(|why| malformed(why.to_string()))?;
     let state =
         state.ok_or_else(|| failed("runner_state_missing", "the cut has no runner_state frame"))?;
-    Ok(Stream { replay, state })
+    Ok(Stream {
+        replay,
+        state,
+        hash,
+    })
 }
 
 fn malformed(message: impl Into<String>) -> ErrorBody {

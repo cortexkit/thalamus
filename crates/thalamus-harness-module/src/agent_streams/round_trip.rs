@@ -8,7 +8,7 @@ use super::door::{Door, Transport};
 use super::frame::Decoder;
 use super::producer::{Driver, Head, Heads, Hosts, Parts};
 use super::restore::{ImportHost, Replay, RestoreHeads, RunnerRecords};
-use super::stand_in::StandInDoor;
+use super::stand_in::{StandInDoor, Takeover};
 use super::{ContainerNaming, Pacing, RestoreRequest, Restorer};
 use crate::runner::Runner;
 use std::sync::{Arc, Mutex};
@@ -16,34 +16,48 @@ use std::time::Duration;
 
 const FILE_MOVE_CUT: &str = "3ca04221932c46e1bddce3c22c15ad97";
 
-pub(crate) struct FileMove {
+pub(crate) struct StreamMove {
     reference: String,
     kind: &'static str,
-    door: Arc<StandInDoor>,
-    _producer: super::producer::Producer,
+    takeover: Arc<Takeover>,
+    producer: Option<super::producer::Producer>,
+    restarted_source: Option<Driver>,
+    cut: (u64, Vec<u8>),
+    end: u64,
+    source_admits: usize,
 }
 
-impl FileMove {
-    fn request(&self, operation: &str) -> cortexkit_role_agent_data::request::Request {
-        self.request_at(operation, FILE_MOVE_CUT, serde_json::Value::Null)
+impl StreamMove {
+    pub(crate) fn request(&self, operation: &str) -> cortexkit_role_agent_data::request::Request {
+        self.request_at(operation, FILE_MOVE_CUT)
     }
 
-    fn request_at(
+    pub(crate) fn request_at(
         &self,
         operation: &str,
         cut: &str,
-        archive: serde_json::Value,
     ) -> cortexkit_role_agent_data::request::Request {
-        let mut params =
+        let params =
             serde_json::json!({"cutId":cut,"refs":[{"ref_kind":self.kind,"ref":self.reference}]});
-        if !archive.is_null() {
-            params["archive"] = archive;
-        }
         cortexkit_role_agent_data::request::Request::decode(operation, &params).unwrap()
     }
 
-    pub(crate) async fn return_copy(
+    pub(crate) fn release_request(
         &self,
+        archive: Option<&str>,
+    ) -> cortexkit_role_agent_data::request::Request {
+        let mut params = serde_json::json!({"cutId":FILE_MOVE_CUT,
+            "refs":[{"ref_kind":self.kind,"ref":self.reference}]});
+        if let Some(archive) = archive {
+            params["archive"] = serde_json::json!(archive);
+        } else {
+            params["holder"] = serde_json::json!("the-receiver");
+        }
+        cortexkit_role_agent_data::request::Request::decode("agent_data.release", &params).unwrap()
+    }
+
+    pub(crate) async fn return_copy(
+        &mut self,
         source: &Runner,
         binding: &crate::runner::Binding,
         root: &std::path::Path,
@@ -68,7 +82,7 @@ impl FileMove {
         source.set_move_receiver(
             Receiver::new(
                 root,
-                self.door.clone(),
+                self.door().clone(),
                 Arc::new(TestInventory {
                     roots: vec![test_root(folder, "bound")],
                     resolves: "the-project",
@@ -77,21 +91,14 @@ impl FileMove {
             )
             .with_file_hosts(pi, claude_code),
         );
-        let release = if peer.is_some() {
-            cortexkit_role_agent_data::request::Request::decode("agent_data.release", &serde_json::json!({"cutId":FILE_MOVE_CUT,"refs":[{"ref_kind":self.kind,"ref":self.reference}],"holder":"the-receiver"})).unwrap()
-        } else {
-            self.request_at(
-                "agent_data.release",
-                FILE_MOVE_CUT,
-                serde_json::json!(ARCHIVE),
-            )
-        };
+        let release = self.release_request(peer.is_none().then_some(ARCHIVE));
         for _ in 0..2 {
             assert_eq!(
                 source.agent_data(release.clone()).await.unwrap(),
                 serde_json::json!({"enforced":true})
             );
         }
+        self.stop_source();
         let body = serde_json::json!({"method":"session.send","params":{"prompt":"must not run","send_id":"closed"}}).to_string();
         let error = Box::pin(source.dispatch(binding, body.as_bytes()))
             .await
@@ -106,7 +113,7 @@ impl FileMove {
         #[cfg(unix)]
         let old = std::fs::metadata(path).unwrap();
         let bytes = std::fs::read(path).unwrap();
-        let mut end = self.door.records(&self.reference).last().unwrap().1;
+        let mut end = self.door().records(&self.reference).last().unwrap().1;
         if let Some((runner, journal)) = peer {
             let (harness, version) = if self.kind == "pi-session" {
                 ("pi", crate::agent_data::receive::PI_MOVE_VERSION)
@@ -136,22 +143,22 @@ impl FileMove {
             // Even when the archive retains no stream payload, equality is proven by
             // the cut's end and digest, not by reading the bytes below the floor.
             assert_eq!(
-                Door::new(self.door.clone())
+                Door::new(self.door().clone())
                     .discard(&self.reference)
                     .await
                     .unwrap(),
                 end
             );
         }
-        self.door.seal_for_move(RESTORE, &self.reference, end);
-        let payload_reads = self.door.cut_payload_reads();
+        self.door().seal_for_move(RESTORE, &self.reference, end);
+        let payload_reads = self.door().cut_payload_reads();
         for method in [
             "agent_data.diverged",
             "agent_data.import",
             "agent_data.activate",
         ] {
             let reply = source
-                .agent_data(self.request_at(method, RESTORE, serde_json::Value::Null))
+                .agent_data(self.request_at(method, RESTORE))
                 .await
                 .unwrap_or_else(|error| panic!("{method} refused: {error:?}"));
             if method == "agent_data.diverged" {
@@ -178,7 +185,7 @@ impl FileMove {
         }
         if peer.is_none() {
             assert_eq!(
-                self.door.cut_payload_reads(),
+                self.door().cut_payload_reads(),
                 payload_reads,
                 "an equal cut was downloaded"
             );
@@ -192,29 +199,61 @@ impl FileMove {
         history: &[u8],
         state: &[u8],
     ) -> u64 {
-        append_return(&self.door, &self.reference, end, kind, history, state).await
+        append_return(self.door(), &self.reference, end, kind, history, state).await
+    }
+
+    pub(crate) fn door(&self) -> &Arc<StandInDoor> {
+        &self.takeover.door
     }
 
     pub(crate) async fn export(source: &Arc<Runner>, reference: &str, kind: &'static str) -> Self {
+        Self::export_with_hosts(
+            source,
+            reference,
+            kind,
+            Arc::new(FileHosts("unknown".into())),
+        )
+        .await
+    }
+
+    pub(crate) async fn export_with_hosts(
+        source: &Arc<Runner>,
+        reference: &str,
+        kind: &'static str,
+        hosts: Arc<dyn Hosts>,
+    ) -> Self {
         use cortexkit_role_agent_data::errors::RefusalCode;
-        let door = Arc::new(StandInDoor::uploading());
-        let producer = super::producer::spawn(Parts {
+        let takeover = Takeover::new();
+        let parts = Parts {
             store: source.move_store_for_test(),
-            door: door.clone(),
+            door: takeover.route(false),
             heads: Listed::new(source, &[reference]),
-            hosts: Arc::new(FileHosts("unknown".into())),
+            hosts,
             pacing: Pacing::default(),
             restored: false,
             naming: ContainerNaming::SessionRef,
             stops: Arc::new(|_| {}),
+        };
+        let producer = super::producer::spawn(Parts {
+            store: parts.store.clone(),
+            door: parts.door.clone(),
+            heads: parts.heads.clone(),
+            hosts: parts.hosts.clone(),
+            pacing: parts.pacing.clone(),
+            stops: parts.stops.clone(),
+            ..parts
         })
         .unwrap();
         source.set_move_cover(producer.cover.clone());
-        let moved = Self {
+        let mut moved = Self {
             reference: reference.to_owned(),
             kind,
-            door,
-            _producer: producer,
+            takeover,
+            producer: Some(producer),
+            restarted_source: None,
+            cut: (0, Vec::new()),
+            end: 0,
+            source_admits: 0,
         };
         let until = tokio::time::Instant::now() + Duration::from_secs(15);
         loop {
@@ -232,12 +271,24 @@ impl FileMove {
             .agent_data(moved.request("agent_data.export"))
             .await
             .unwrap();
-        moved.door.seal_for_move(
-            FILE_MOVE_CUT,
-            reference,
-            export["items"][0]["endOffset"].as_u64().unwrap(),
+        moved.end = export["items"][0]["endOffset"].as_u64().unwrap();
+        moved.takeover.seal(FILE_MOVE_CUT, reference, moved.end);
+        moved.cut = moved.takeover.door.stream(reference);
+        moved.source_admits = moved.takeover.source_admits();
+        let mut restarted_source = Driver::new(parts).unwrap();
+        restarted_source.settle().await;
+        assert_eq!(
+            moved.takeover.source_admits(),
+            moved.source_admits,
+            "source attempted to admit after its cut"
         );
+        moved.restarted_source = Some(restarted_source);
         moved
+    }
+
+    pub(crate) fn receiver_door(&self) -> Arc<dyn Transport> {
+        self.takeover.accept();
+        self.takeover.route(true)
     }
 
     pub(crate) async fn receive(
@@ -253,7 +304,7 @@ impl FileMove {
         receiver.set_move_receiver(
             Receiver::new(
                 root,
-                self.door.clone(),
+                self.receiver_door(),
                 Arc::new(TestInventory {
                     roots: vec![test_root(folder, "bound")],
                     resolves: "the-project",
@@ -277,22 +328,113 @@ impl FileMove {
         );
     }
 
-    pub(crate) async fn assert_fenced(&self, receiver: &Arc<Runner>) {
-        let door = Arc::new(StandInDoor::uploading());
-        let mut driver = Driver::new(Parts {
+    pub(crate) fn stop_source(&mut self) {
+        // The first source route stays closed after handoff, even when a new cut returns.
+        self.producer.take();
+    }
+
+    fn driver(&self, receiver: &Arc<Runner>, hosts: Arc<dyn Hosts>) -> Driver {
+        Driver::new(Parts {
             store: receiver.move_store_for_test(),
-            door: door.clone(),
+            door: self.takeover.route(true),
             heads: Listed::new(receiver, &[&self.reference]),
-            hosts: Arc::new(FileHosts("unknown".into())),
+            hosts,
             pacing: Pacing::default(),
             restored: false,
             naming: ContainerNaming::SessionRef,
             stops: Arc::new(|_| {}),
         })
-        .unwrap();
+        .unwrap()
+    }
+
+    /// Drop the entire producer before its first admit; only the activation transaction
+    /// can carry the cursor into the next instance.
+    pub(crate) async fn restart_receiver(&self, receiver: &Arc<Runner>) {
+        let mut driver = self.driver(receiver, Arc::new(FileHosts("unknown".into())));
         driver.settle().await;
-        assert_eq!(door.calls("session.admit"), 0);
-        assert!(driver.cursors().load(&self.reference).unwrap().is_none());
+        assert_eq!(self.takeover.door.stream(&self.reference), self.cut);
+        let seeded = driver
+            .cursors()
+            .load(&self.reference)
+            .unwrap()
+            .expect("activated cut cursor");
+        assert_eq!(seeded.end, self.end);
+    }
+
+    pub(crate) async fn file_tail(&self, receiver: &Arc<Runner>) -> Vec<u8> {
+        self.continued_frames(receiver, Arc::new(FileHosts("unknown".into())))
+            .await
+            .into_iter()
+            .flat_map(|frame| {
+                assert_eq!(frame.kind, super::frame::Kind::FileAppend);
+                frame.payload
+            })
+            .collect()
+    }
+
+    pub(crate) async fn continued_frames(
+        &self,
+        receiver: &Arc<Runner>,
+        hosts: Arc<dyn Hosts>,
+    ) -> Vec<super::frame::Frame> {
+        let mut driver = self.driver(receiver, hosts);
+        let frames = self
+            .frames_after_cut(&mut driver, &self.cut, self.end)
+            .await;
+        assert_eq!(
+            self.takeover.source_admits(),
+            self.source_admits,
+            "source attempted to write after its cut"
+        );
+        frames
+    }
+
+    pub(crate) async fn returned_frames(
+        &mut self,
+        cut: &(u64, Vec<u8>),
+        end: u64,
+    ) -> Vec<super::frame::Frame> {
+        self.takeover.accept_return();
+        // Keep the task that saw the closed source, so a stale in-memory cursor
+        // cannot be hidden by restarting the producer after activation.
+        let mut driver = self.restarted_source.take().unwrap();
+        self.frames_after_cut(&mut driver, cut, end).await
+    }
+
+    async fn frames_after_cut(
+        &self,
+        driver: &mut Driver,
+        cut: &(u64, Vec<u8>),
+        end: u64,
+    ) -> Vec<super::frame::Frame> {
+        driver.settle().await;
+        assert_eq!(driver.stopped(&self.reference), None);
+        let (floor, bytes) = self.takeover.door.stream(&self.reference);
+        assert_eq!(floor, cut.0);
+        let tail = bytes
+            .strip_prefix(cut.1.as_slice())
+            .expect("cut prefix changed");
+        assert!(
+            !tail.is_empty(),
+            "the receiver did not append after the cut"
+        );
+        let admits = self.takeover.door.records(&self.reference);
+        assert_eq!(
+            admits.iter().find(|(_, after)| *after > end).unwrap().0,
+            end
+        );
+        let cursor = driver.cursors().load(&self.reference).unwrap().unwrap();
+        let door = Door::new(self.takeover.route(true));
+        let digest = door.digest(&self.reference, None).await.unwrap();
+        assert_eq!(cursor.end, digest.end);
+        assert_eq!(
+            super::hash::load(&cursor.hash).unwrap().hex(),
+            digest.digest
+        );
+        let mut decoder = Decoder::new(end);
+        let frames = decoder.feed(tail).unwrap();
+        decoder.finish().unwrap();
+        frames
     }
 }
 

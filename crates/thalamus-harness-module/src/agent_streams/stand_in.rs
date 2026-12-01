@@ -72,6 +72,155 @@ pub struct StandInDoor {
     inner: Mutex<Inner>,
 }
 
+/// Separate routes to the same stream. Sealing the cut blocks the source; accepting
+/// the cut opens the receiver for writing.
+#[cfg(test)]
+pub(crate) struct Takeover {
+    pub(crate) door: std::sync::Arc<StandInDoor>,
+    phase: Mutex<TakeoverPhase>,
+    source_admits: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+enum TakeoverPhase {
+    Source,
+    Sealed,
+    Receiver,
+    Closed,
+}
+
+#[cfg(test)]
+impl Takeover {
+    pub(crate) fn new() -> std::sync::Arc<Self> {
+        std::sync::Arc::new(Self {
+            door: std::sync::Arc::new(StandInDoor::uploading()),
+            phase: Mutex::new(TakeoverPhase::Source),
+            source_admits: 0.into(),
+        })
+    }
+
+    pub(crate) fn route(
+        self: &std::sync::Arc<Self>,
+        receiver: bool,
+    ) -> std::sync::Arc<dyn Transport> {
+        std::sync::Arc::new(TakeoverRoute {
+            takeover: self.clone(),
+            receiver,
+        })
+    }
+
+    pub(crate) fn seal(&self, cut: &str, reference: &str, end: u64) {
+        self.door.seal_for_move(cut, reference, end);
+        *self.phase.lock().unwrap() = TakeoverPhase::Sealed;
+    }
+
+    pub(crate) fn accept(&self) {
+        *self.phase.lock().unwrap() = TakeoverPhase::Receiver;
+    }
+
+    pub(crate) fn accept_return(&self) {
+        *self.phase.lock().unwrap() = TakeoverPhase::Source;
+    }
+
+    pub(crate) fn close(&self) {
+        *self.phase.lock().unwrap() = TakeoverPhase::Closed;
+    }
+
+    pub(crate) fn source_admits(&self) -> usize {
+        self.source_admits
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
+#[cfg(test)]
+struct TakeoverRoute {
+    takeover: std::sync::Arc<Takeover>,
+    receiver: bool,
+}
+
+#[cfg(test)]
+#[async_trait::async_trait]
+impl Transport for TakeoverRoute {
+    async fn call(&self, method: &str, params: Value) -> Result<Value, DoorError> {
+        use TakeoverPhase::*;
+        let phase = *self.takeover.phase.lock().unwrap();
+        let refused = match method {
+            "session.admit" => {
+                assert!(
+                    params.get("digest").is_none(),
+                    "admit must not carry a digest"
+                );
+                if !self.receiver {
+                    self.takeover
+                        .source_admits
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                }
+                match (self.receiver, phase) {
+                    (false, Source) | (true, Receiver) => None,
+                    (false, Receiver | Closed) => Some("container_handed_off"),
+                    _ => Some("cut_pending_handoff"),
+                }
+            }
+            "session.read" if self.receiver && params.get("cutId").is_some() => match phase {
+                Source | Sealed => Some("cut_import_pending"),
+                Closed => Some("cut_takeover_closed"),
+                Receiver => None,
+            },
+            _ => None,
+        };
+        if let Some(code) = refused {
+            return Err(refusal(code, Value::Null));
+        }
+        self.takeover.door.call(method, params).await
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn takeover_door_enforces_the_cut_lease_for_each_route() {
+    use super::door::Door;
+    let reference = "00000000000000000000000000000001";
+    let cut = "00000000000000000000000000000042";
+    let takeover = Takeover::new();
+    let source = Door::new(takeover.route(false));
+    let receiver = Door::new(takeover.route(true));
+    source.admit(reference, 0, b"cut").await.unwrap();
+    takeover.seal(cut, reference, 3);
+    assert_eq!(
+        source.admit(reference, 3, b"tail").await.unwrap_err().code,
+        "cut_pending_handoff"
+    );
+    assert_eq!(
+        receiver
+            .admit(reference, 3, b"tail")
+            .await
+            .unwrap_err()
+            .code,
+        "cut_pending_handoff"
+    );
+    assert_eq!(
+        receiver.read_cut(cut, reference, 0).await.unwrap_err().code,
+        "cut_import_pending"
+    );
+    takeover.accept();
+    assert_eq!(
+        receiver.read_cut(cut, reference, 0).await.unwrap().0.bytes,
+        b"cut"
+    );
+    assert_eq!(
+        source.admit(reference, 3, b"tail").await.unwrap_err().code,
+        "container_handed_off"
+    );
+    receiver.admit(reference, 3, b"tail").await.unwrap();
+    takeover.close();
+    assert_eq!(
+        receiver.read_cut(cut, reference, 0).await.unwrap_err().code,
+        "cut_takeover_closed"
+    );
+    assert_eq!(takeover.door.stream(reference).1, b"cuttail");
+}
+
 impl StandInDoor {
     pub fn new() -> Self {
         Self::default()

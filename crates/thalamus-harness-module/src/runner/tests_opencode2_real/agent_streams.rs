@@ -56,8 +56,10 @@ async fn real_opencode2_rebuilds_after_return_and_renders_the_same_next_request(
 
 async fn opencode_move_and_return(rebuild: bool) {
     use crate::agent_data::receive::{test_root, Receiver, TestInventory};
-    use crate::agent_streams::{producer, ContainerNaming};
-    use cortexkit_role_agent_data::{errors::RefusalCode, request::Request};
+    use crate::agent_streams::{
+        cursor::Cursors, door::Door, hash, round_trip::StreamMove, ContainerNaming,
+    };
+    use cortexkit_role_agent_data::errors::RefusalCode;
 
     let source = rig("opencode-move-source").await;
     let receiver = rig("opencode-move-receiver").await;
@@ -113,48 +115,19 @@ async fn opencode_move_and_return(rebuild: bool) {
         &source.runner.session(&reference).unwrap().unwrap()
     ));
     let native = native(&source, &reference);
-    let door = Arc::new(StandInDoor::uploading());
-    let producer = producer::spawn(producer::Parts {
-        store: source.runner.move_store_for_test(),
-        door: door.clone(),
-        heads: Listed::new(&source.runner, &[&reference]),
-        hosts: Arc::new(LiveHosts {
+    let mut cut = StreamMove::export_with_hosts(
+        &source.runner,
+        &reference,
+        "opencode2-session",
+        Arc::new(LiveHosts {
             opencode2: Some(source_host.clone()),
             claude_code_version: None,
         }),
-        pacing: Pacing::default(),
-        restored: false,
-        naming: ContainerNaming::SessionRef,
-        stops: Arc::new(|_| {}),
-    })
-    .unwrap();
-    source.runner.set_move_cover(producer.cover.clone());
-    let cut = "3ca04221932c46e1bddce3c22c15ad97";
-    let params = json!({"cutId":cut, "refs":[{"ref_kind":"opencode2-session","ref":reference}]});
-    let req = |op| Request::decode(op, &params).unwrap();
-    let deadline = Instant::now() + Duration::from_secs(15);
-    loop {
-        match source.runner.agent_data(req("agent_data.prepare")).await {
-            Ok(_) => break,
-            Err(error) if error.code == RefusalCode::Busy && Instant::now() < deadline => {
-                tokio::time::sleep(Duration::from_millis(50)).await
-            }
-            Err(error) => panic!("source prepare refused: {error:?}"),
-        }
-    }
-    let exported = source
-        .runner
-        .agent_data(req("agent_data.export"))
-        .await
-        .unwrap();
-    door.seal_for_move(
-        cut,
-        &reference,
-        exported["items"][0]["endOffset"].as_u64().unwrap(),
-    );
+    )
+    .await;
     receiver.runner.set_move_receiver(Receiver::new(
         &receiver.root,
-        door.clone(),
+        cut.receiver_door(),
         Arc::new(TestInventory {
             roots: vec![test_root(folder, "bound")],
             resolves: "the-project",
@@ -163,7 +136,7 @@ async fn opencode_move_and_return(rebuild: bool) {
     ));
     receiver
         .runner
-        .agent_data(req("agent_data.import"))
+        .agent_data(cut.request("agent_data.import"))
         .await
         .unwrap();
     let client = destination_host.running_client().await.unwrap();
@@ -173,7 +146,7 @@ async fn opencode_move_and_return(rebuild: bool) {
     );
     receiver
         .runner
-        .agent_data(req("agent_data.activate"))
+        .agent_data(cut.request("agent_data.activate"))
         .await
         .unwrap();
     assert!(
@@ -184,6 +157,9 @@ async fn opencode_move_and_return(rebuild: bool) {
         client.session(&native).await.unwrap().unwrap()["location"]["directory"],
         folder.to_str().unwrap()
     );
+    cut.restart_receiver(&receiver.runner).await;
+    let (old, _) = client.messages_text(&native, None, 64).await.unwrap();
+    let old_ids = record_ids(&old);
 
     let started = receiver
         .call(
@@ -213,6 +189,7 @@ async fn opencode_move_and_return(rebuild: bool) {
     assert_eq!(adopted.project_root, folder.to_str().unwrap());
     assert_eq!(self::native(&receiver, &reference), native);
 
+    let door = cut.door().clone();
     let restored_cut = "3ca04221932c46e1bddce3c22c15ad98";
     let archive = "3ca04221932c46e1bddce3c22c15ad99";
     source.runner.set_move_receiver(Receiver::new(
@@ -224,16 +201,10 @@ async fn opencode_move_and_return(rebuild: bool) {
         }),
         Some(source_host.clone()),
     ));
-    let mut release = params.clone();
-    if rebuild {
-        release["holder"] = json!("the-receiver");
-    } else {
-        release["archive"] = json!(archive);
-    }
     assert_eq!(
         source
             .runner
-            .agent_data(Request::decode("agent_data.release", &release).unwrap())
+            .agent_data(cut.release_request((!rebuild).then_some(archive)))
             .await
             .unwrap(),
         json!({"enforced":true})
@@ -253,15 +224,24 @@ async fn opencode_move_and_return(rebuild: bool) {
     }
     let source_client = source_host.running_client().await.unwrap();
     let before_restore = source_client.session(&native).await.unwrap().unwrap();
-    let mut end = exported["items"][0]["endOffset"].as_u64().unwrap();
+    let mut end = door.records(&reference).last().unwrap().1;
     if rebuild {
+        let away_prompt = "A turn on the other computer.";
         let away = receiver
-            .turn(
-                &to,
-                json!({"prompt":"A turn on the other computer.", "send_id":"away"}),
-            )
+            .turn(&to, json!({"prompt":away_prompt, "send_id":"away"}))
             .await;
         assert_eq!(away["state"], "completed", "{away}");
+        let frames = cut
+            .continued_frames(
+                &receiver.runner,
+                Arc::new(LiveHosts {
+                    opencode2: Some(destination_host.clone()),
+                    claude_code_version: None,
+                }),
+            )
+            .await;
+        assert_new_records(frames, &old_ids, away_prompt);
+        end = door.records(&reference).last().unwrap().1;
         let info = client.session(&native).await.unwrap().unwrap();
         let mut messages = Vec::new();
         let mut cursor = None;
@@ -302,21 +282,23 @@ async fn opencode_move_and_return(rebuild: bool) {
         )
         .await;
     }
+    cut.stop_source();
     door.seal_for_move(restored_cut, &reference, end);
     let payload_reads = door.cut_payload_reads();
-    let mut restore = params.clone();
-    restore["cutId"] = json!(restored_cut);
+    let cursors = Cursors::for_naming(
+        source.runner.move_store_for_test(),
+        ContainerNaming::SessionRef,
+    )
+    .unwrap();
+    let closed_cursor = cursors.load(&reference).unwrap().unwrap();
+    let restore = |method| cut.request_at(method, restored_cut);
     for method in [
         "agent_data.diverged",
         "agent_data.import",
         "agent_data.activate",
     ] {
         if rebuild && method == "agent_data.activate" {
-            let refused = source
-                .runner
-                .agent_data(Request::decode(method, &restore).unwrap())
-                .await
-                .unwrap_err();
+            let refused = source.runner.agent_data(restore(method)).await.unwrap_err();
             assert_eq!(refused.code, RefusalCode::Unavailable);
             assert!(refused.message.contains("Astrocyte"), "{refused:?}");
             assert_eq!(
@@ -326,11 +308,7 @@ async fn opencode_move_and_return(rebuild: bool) {
             *astrocyte.response.lock().unwrap() = Ok(json!({"watermark_ms":i64::MAX}));
             source.runner.billing_watermark_forget().await;
         }
-        let reply = source
-            .runner
-            .agent_data(Request::decode(method, &restore).unwrap())
-            .await
-            .unwrap();
+        let reply = source.runner.agent_data(restore(method)).await.unwrap();
         if method == "agent_data.diverged" {
             assert_eq!(reply["refs"][0]["state"], "at_cut");
         }
@@ -341,6 +319,28 @@ async fn opencode_move_and_return(rebuild: bool) {
         } else {
             assert_eq!(actual, before_restore);
         }
+    }
+    let returned_cursor = cursors.load(&reference).unwrap().unwrap();
+    assert_eq!(returned_cursor.end, end);
+    let (returned_history, _) = source_client
+        .messages_text(&native, None, 64)
+        .await
+        .unwrap();
+    let returned_ids = record_ids(&returned_history);
+    if rebuild {
+        assert!(closed_cursor.end < end);
+        assert_eq!(returned_cursor.first_fill_end, Some(end));
+        let expected = Door::new(door.clone())
+            .digest(&reference, Some(end))
+            .await
+            .unwrap();
+        assert_eq!(
+            hash::load(&returned_cursor.hash).unwrap().hex(),
+            expected.digest
+        );
+        assert_eq!(cursors.ids(&reference).unwrap(), returned_ids);
+    } else {
+        assert_eq!(returned_cursor, closed_cursor);
     }
     if rebuild {
         let started = source
@@ -394,45 +394,56 @@ async fn opencode_move_and_return(rebuild: bool) {
             .await;
     }
     let next = "What comes after the move?";
-    for (rig, binding) in [(&source, &from), (&receiver, &to)] {
-        let turn = rig
-            .turn(binding, json!({"prompt":next, "send_id":"after-move"}))
-            .await;
-        assert_eq!(turn["state"], "completed", "{turn}");
-    }
-    assert_eq!(sent_with(&receiver, next), sent_with(&source, next));
+    let turn = || json!({"prompt":next, "send_id":"after-move"});
+    let received = receiver.turn(&to, turn()).await;
+    assert_eq!(received["state"], "completed", "{received}");
 
-    // Give the receiver's producer an empty door: an unfenced head would try a first
-    // fill here. A moved head writes nothing until Engram hands its stream over to this
-    // computer, which a later step builds.
-    let receiver_door = Arc::new(StandInDoor::uploading());
-    let mut driver = producer::Driver::new(producer::Parts {
-        store: receiver.runner.move_store_for_test(),
-        door: receiver_door.clone(),
-        heads: Listed::new(&receiver.runner, &[&reference]),
-        hosts: Arc::new(LiveHosts {
-            opencode2: Some(destination_host),
-            claude_code_version: None,
-        }),
-        pacing: Pacing::default(),
-        restored: false,
-        naming: ContainerNaming::SessionRef,
-        stops: Arc::new(|_| {}),
-    })
-    .unwrap();
-    driver.settle().await;
-    assert_eq!(receiver_door.calls("session.admit"), 0);
-    assert!(driver.cursors().load(&reference).unwrap().is_none());
-    let head = producer::head_of(&reference, &adopted).unwrap();
-    let refused = tokio::time::timeout(Duration::from_secs(5), driver.request_cover(head))
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap_err();
-    assert_eq!(refused.code, "stream_handoff_pending");
+    let comparison = source.turn(&from, turn()).await;
+    assert_eq!(comparison["state"], "completed", "{comparison}");
+    assert_eq!(sent_with(&receiver, next), sent_with(&source, next));
+    let returned_cut = door.stream(&reference);
+    let frames = cut.returned_frames(&returned_cut, end).await;
+    assert_new_records(frames, &returned_ids, next);
 
     source.running.shutdown().await;
     receiver.running.shutdown().await;
+}
+
+fn record_ids(messages: &[Box<serde_json::value::RawValue>]) -> std::collections::BTreeSet<String> {
+    messages
+        .iter()
+        .map(|message| {
+            serde_json::from_str::<Value>(message.get()).unwrap()["id"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        })
+        .collect()
+}
+
+fn assert_new_records(
+    frames: Vec<crate::agent_streams::frame::Frame>,
+    old: &std::collections::BTreeSet<String>,
+    prompt: &str,
+) {
+    use crate::agent_streams::frame::Kind;
+    let mut new = Vec::new();
+    for frame in frames {
+        match frame.kind {
+            Kind::SessionInfo => (),
+            Kind::RecordPut => {
+                let record: Value = serde_json::from_slice(&frame.payload).unwrap();
+                let id = record["id"].as_str().unwrap();
+                assert!(!old.contains(id), "re-sent imported record {id}");
+                new.push(record);
+            }
+            kind => panic!("unexpected frame after receiver resumed: {kind:?}"),
+        }
+    }
+    assert!(new
+        .iter()
+        .any(|message| message["type"] == "user" && message.to_string().contains(prompt)));
+    assert!(new.iter().any(|message| message["type"] == "assistant"));
 }
 
 /// A rig whose stand-in tool provider answers `bash` and `edit` calls.

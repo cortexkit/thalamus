@@ -1309,7 +1309,7 @@ impl Opencode2Host {
     }
     /// The key this host's server is known by in content locators: its state folder,
     /// which stays the same across server and module restarts.
-    fn server_key(&self) -> String {
+    pub(crate) fn server_key(&self) -> String {
         self.state_dir.to_string_lossy().into_owned()
     }
 

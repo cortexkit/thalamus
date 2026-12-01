@@ -568,19 +568,26 @@ impl Task {
             !waiters.is_empty()
         });
         self.drain_completed_covers();
+        if !self.suspended_exports.is_empty() {
+            if let Ok(on_disk) = self.export_journal.suspended() {
+                self.suspended_exports.retain(|key| {
+                    if on_disk.contains(key) || self.streams.get(key).is_some_and(|s| s.covering) {
+                        return true;
+                    }
+                    // Activation can replace the cursor while the source is suspended.
+                    // Reload before writing again, including after a return with no seed.
+                    self.streams.remove(key);
+                    self.swept = None;
+                    false
+                });
+            }
+        }
         if self
             .swept
             .is_none_or(|at| now.duration_since(at) >= self.pacing.sweep)
         {
             self.sweep().await;
             self.swept = Some(now);
-        }
-        if !self.suspended_exports.is_empty() {
-            if let Ok(on_disk) = self.export_journal.suspended() {
-                self.suspended_exports.retain(|key| {
-                    on_disk.contains(key) || self.streams.get(key).is_some_and(|s| s.covering)
-                });
-            }
         }
         for request in std::mem::take(&mut self.move_exports) {
             self.request_export(request);
@@ -874,8 +881,12 @@ impl Task {
 
     fn check_stream_handoff(&self, key: &str) -> Result<(), DoorError> {
         if (crate::agent_data::DECLARED || cfg!(test))
-            && crate::agent_data::receive::stream_fenced(&self.export_journal.0, key)
-                .map_err(|error| DoorError::new("unavailable", error.to_string()))?
+            && crate::agent_data::receive::handoff::fenced(
+                &self.export_journal.0,
+                key,
+                self.naming == ContainerNaming::SessionRef,
+            )
+            .map_err(|error| DoorError::new("unavailable", error.to_string()))?
         {
             return Err(DoorError::new(
                 "stream_handoff_pending",
@@ -895,7 +906,10 @@ impl Task {
             }
         };
         let moving = if crate::agent_data::DECLARED || cfg!(test) {
-            match crate::agent_data::receive::stream_fences(&self.export_journal.0) {
+            match crate::agent_data::receive::handoff::fences(
+                &self.export_journal.0,
+                self.naming == ContainerNaming::SessionRef,
+            ) {
                 Ok(keys) => keys,
                 Err(error) => {
                     tracing::warn!(target: "agent_streams", %error, "couldn't read the moved-stream write fences");
@@ -1537,7 +1551,11 @@ impl Task {
                 }
             }
             Outcome::Stop { code, message } => {
-                if super::refusals::ownership_stop(&code) {
+                if code == "cut_pending_handoff" && (crate::agent_data::DECLARED || cfg!(test)) {
+                    let cut =
+                        crate::agent_data::receive::handoff::cut_id(&self.export_journal.0, key);
+                    tracing::warn!(target: "agent_streams", session = %key, ?cut, %code, %message, "stream stopped while Engram hands off the cut");
+                } else if super::refusals::ownership_stop(&code) {
                     tracing::debug!(target: "agent_streams", session = %key, %code, "stream handed off");
                 } else {
                     tracing::error!(target: "agent_streams", session = %key, %code, %message, "stream stopped");

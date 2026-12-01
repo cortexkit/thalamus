@@ -25,12 +25,16 @@ struct Server {
     written: tokio::sync::Notify,
 }
 
-struct HostFixture(Arc<Server>);
+struct HostFixture(Arc<Server>, PathBuf);
 
 #[async_trait::async_trait]
 impl Host for HostFixture {
     async fn connect(&self) -> Result<host::Connected, ErrorBody> {
         Ok(host::Connected::OpenCode(self.0.clone()))
+    }
+
+    fn stream_database(&self) -> Option<PathBuf> {
+        Some(self.1.clone())
     }
 }
 
@@ -178,6 +182,28 @@ impl Fixture {
     }
 
     fn configure(&self) {
+        let database = self.local._dir.path().join("opencode.db");
+        let conn = Connection::open(&database).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS session_message (
+            session_id TEXT, id TEXT, type TEXT, seq INTEGER, time_updated INTEGER, data TEXT);
+            DELETE FROM session_message;",
+        )
+        .unwrap();
+        for (id, kind, seq, text) in [("m1", "user", 42, "hi"), ("m2", "assistant", 49, "done")] {
+            conn.execute(
+                "INSERT INTO session_message VALUES (?1,?2,?3,?4,?5,?6)",
+                params![
+                    NATIVE,
+                    id,
+                    kind,
+                    seq,
+                    1_000 + seq,
+                    json!({"text":text}).to_string()
+                ],
+            )
+            .unwrap();
+        }
         self.local.runner.set_move_receiver(Receiver::new(
             self.local._dir.path(),
             self.door.clone(),
@@ -185,7 +211,7 @@ impl Fixture {
                 roots: vec![test_root(&self.project, "bound")],
                 resolves: "the-project",
             }),
-            Some(Arc::new(HostFixture(self.server.clone()))),
+            Some(Arc::new(HostFixture(self.server.clone(), database))),
         ));
     }
 
@@ -253,6 +279,55 @@ async fn wrong_engram_digest_refuses_before_importing() {
     assert_eq!(rig.call("status").await.unwrap(), json!({"step":"none"}));
     assert!(!rig.stage_exists());
     assert_eq!(rig.writes(), (false, false));
+}
+
+#[tokio::test]
+async fn activated_trimmed_cut_keeps_hash_and_remapped_record_cursor_after_restart() {
+    use crate::agent_streams::{
+        cursor::{Cursors, Position},
+        hash, ContainerNaming,
+    };
+    let mut rig = Fixture::new(VERSION, true).await;
+    let transport = Door::new(rig.door.clone());
+    let expected = transport
+        .digest(&rig.reference, Some(rig.end))
+        .await
+        .unwrap();
+    rig.call("import").await.unwrap();
+    let cursor = |rig: &Fixture| {
+        Cursors::for_naming(rig.local.store.clone(), ContainerNaming::SessionRef).unwrap()
+    };
+    assert!(cursor(&rig).load(&rig.reference).unwrap().is_none());
+    rig.call("activate").await.unwrap();
+    assert!(!rig.stage_exists());
+    rig.local.restart();
+    let db = cursor(&rig);
+    let saved = db
+        .load(&rig.reference)
+        .unwrap()
+        .expect("activated cut cursor");
+    assert_eq!(saved.container, rig.reference);
+    assert_eq!((saved.end, saved.first_fill_end), (rig.end, Some(rig.end)));
+    assert_eq!(hash::load(&saved.hash).unwrap().hex(), expected.digest);
+    let Position::Records {
+        seq,
+        time_updated,
+        count,
+        ..
+    } = saved.position
+    else {
+        panic!("expected a record cursor")
+    };
+    assert_eq!((seq, time_updated, count), (49, 1049, 2));
+    assert_eq!(
+        db.ids(&rig.reference).unwrap(),
+        ["m1".into(), "m2".into()].into()
+    );
+    assert_eq!(
+        rig.door.calls("session.admit"),
+        3,
+        "receiver admitted before its next turn"
+    );
 }
 
 #[tokio::test]

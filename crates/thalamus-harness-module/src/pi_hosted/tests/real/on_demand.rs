@@ -18,7 +18,7 @@ async fn real_pi_rebuilds_after_return_and_renders_the_same_next_request() {
 
 async fn pi_move_and_return(rebuild: bool) {
     use crate::agent_data::receive::FileHost;
-    use crate::agent_streams::round_trip::{for_agent_move, FileMove};
+    use crate::agent_streams::round_trip::{for_agent_move, StreamMove};
 
     let a = rig_with_capture("012345678".into(), None, true).await;
     let b = rig_with_capture("012345678".into(), None, true).await;
@@ -29,6 +29,10 @@ async fn pi_move_and_return(rebuild: bool) {
     let reference = from.session_ref().unwrap();
     assert_eq!(to.session_ref().unwrap(), reference);
     let old_folder = from.project_root().unwrap();
+    let distinct = b.data.join("longer-move-target-project");
+    std::fs::create_dir(&distinct).unwrap();
+    let mut to = to;
+    to.set_folder(&distinct);
     let new_folder = to.project_root().unwrap();
     assert_ne!(old_folder, new_folder);
     let plan = open_tests::head_plan(false, false, false);
@@ -47,7 +51,7 @@ async fn pi_move_and_return(rebuild: bool) {
     let target = crate::pi_hosted::sessions::plan_paths(&b.data, &reference)
         .unwrap()
         .session_file;
-    let cut = FileMove::export(&source, &reference, "pi-session").await;
+    let mut cut = StreamMove::export(&source, &reference, "pi-session").await;
     let file = journal(&before);
     let original = std::fs::read(&file).unwrap();
     assert_eq!(
@@ -64,6 +68,7 @@ async fn pi_move_and_return(rebuild: bool) {
         &target,
     )
     .await;
+    cut.restart_receiver(&receiver).await;
     let received = std::fs::read_to_string(&target).unwrap();
     let (source_header, source_tail) = std::str::from_utf8(&original)
         .unwrap()
@@ -77,6 +82,7 @@ async fn pi_move_and_return(rebuild: bool) {
         expected_header
     );
     assert_eq!(source_tail, receiver_tail);
+    assert_ne!(source_header.len(), receiver_header.len());
     let metadata: String = receiver
         .move_store_for_test()
         .with_read(|conn| {
@@ -102,6 +108,11 @@ async fn pi_move_and_return(rebuild: bool) {
         assert_eq!(
             ended(&receiver, &to, &sent["run_id"], 30).await["state"],
             "completed"
+        );
+        let appended = std::fs::read(&target).unwrap();
+        assert_eq!(
+            cut.file_tail(&receiver).await,
+            appended.strip_prefix(received.as_bytes()).unwrap()
         );
     }
     cut.return_copy(
@@ -166,10 +177,9 @@ async fn pi_move_and_return(rebuild: bool) {
         !actual.contains(old_folder.to_str().unwrap()),
         "the source working folder reached the model"
     );
-    assert_eq!(actual, request(a.mock.1));
-    cut.assert_fenced(&receiver).await;
     assert_eq!(open_tests::listed_plan_calls(&b.f), 0);
     std::fs::rename(hidden_source, old_folder).unwrap();
+    assert_eq!(actual, request(a.mock.1));
     b_hosted.shutdown().await;
     a_hosted.shutdown().await;
 }
