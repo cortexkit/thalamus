@@ -387,11 +387,7 @@ impl Runner {
     }
 
     pub(crate) fn excluded_host_message(&self, reference: &str, mid: &str) -> Result<bool, Error> {
-        Ok(self.resume_after_restart()
-            && self
-                .store
-                .snapshot(reference, |tx| tx.session::<SessionRecord>())?
-                .is_some_and(|session| session.excluded_message_ids.contains(mid)))
+        Ok(self.excluded_host_messages(reference)?.contains(mid))
     }
 
     pub(crate) fn excluded_host_messages(
@@ -401,10 +397,19 @@ impl Runner {
         if !self.resume_after_restart() {
             return Ok(Default::default());
         }
+        // A step answer reads this on every asked step, so read only the one member: a
+        // head's record also holds its whole plan, hundreds of kilobytes to decode.
         Ok(self
             .store
-            .snapshot(reference, |tx| tx.session::<SessionRecord>())?
-            .map_or_else(Default::default, |session| session.excluded_message_ids))
+            .snapshot(reference, |tx| {
+                // A projection reads at least two members; the second only fills the array.
+                tx.session_projection::<(
+                    Option<std::collections::BTreeSet<String>>,
+                    serde::de::IgnoredAny,
+                )>(&["$.excluded_message_ids", "$.lineage"])
+            })?
+            .and_then(|(excluded, _)| excluded)
+            .unwrap_or_default())
     }
 
     pub(crate) async fn exclude_host_message(
