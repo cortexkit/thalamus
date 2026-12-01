@@ -1,0 +1,11 @@
+{
+  "attempt": 1,
+  "error": "overloaded",
+  "error_status": 529,
+  "max_retries": 10,
+  "retry_delay_ms": 3438,
+  "session_id": "dc85de6f-b156-418c-95d9-98fd5a034726",
+  "subtype": "api_retry",
+  "type": "system",
+  "uuid": "b482043f-8b11-402a-a8d5-54547256505d"
+}

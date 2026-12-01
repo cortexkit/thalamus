@@ -1,0 +1,7 @@
+{
+  "attempt": 1,
+  "delayMs": 2000,
+  "errorMessage": "529: {\"message\":\"stand-in overloaded\",\"type\":\"invalid_request_error\"}",
+  "maxAttempts": 3,
+  "type": "auto_retry_start"
+}

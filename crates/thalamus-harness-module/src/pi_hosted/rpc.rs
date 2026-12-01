@@ -12,11 +12,13 @@
 //! LF only: U+2028 and U+2029 are valid inside JSON strings and Pi doesn't escape them.
 //! Pi writes a record for every delta of a streamed reply and repeats the whole reply in
 //! several more, so only the fields acted on are read from each record ([`Head`]), and
-//! only an answer is parsed whole. A record longer than [`MAX_RECORD_BYTES`] is read but
-//! kept only in part: the records acted on are short, but a stored message or an answer
-//! can be long, and the count of stored messages and the settling of a call must not
-//! depend on its length, so the fields acted on are read from the part kept.
+//! only answers and retry announcements are parsed whole. A record longer than
+//! [`MAX_RECORD_BYTES`] is read but kept only in part: the records acted on are short,
+//! but a stored message or an answer can be long, and the count of stored messages and
+//! the settling of a call must not depend on its length, so the fields acted on are read
+//! from the part kept.
 
+use crate::runner::host_retry::{RetryEvent, RetryScheduled, RetryTime};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -132,8 +134,6 @@ struct Observed {
     /// one read serves the process's life.
     models: Option<Vec<Value>>,
 }
-
-use crate::runner::host_retry::{RetryEvent, RetryScheduled, RetryTime};
 
 type Listener = Arc<dyn Fn() + Send + Sync>;
 type RetryListener = Arc<dyn Fn(RetryEvent) + Send + Sync>;

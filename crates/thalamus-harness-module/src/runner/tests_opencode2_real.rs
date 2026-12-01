@@ -105,6 +105,7 @@ async fn real_opencode2_reports_host_retry_wait() {
         &run,
         "opencode2",
         "server_busy",
+        2,
     )
     .await;
     let ended = settle(&rig.runner, &binding, &run, 30).await;

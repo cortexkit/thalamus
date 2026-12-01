@@ -770,6 +770,74 @@ async fn routing_capacity_pause_is_visible_until_a_new_admission() {
 }
 
 #[tokio::test]
+async fn routing_capacity_pause_hides_a_host_retry_until_it_clears() {
+    use super::super::host_retry::{tests::wait_frames, RetryScheduled, RetryTime};
+    use cortexkit_role_llm_runner::run::RunReason;
+
+    let sample = crate::routing::tests::capacity_refusal_sample();
+    let reset = sample["detail"]["reset_at_ms"].as_u64().unwrap();
+    let now = reset - 12_000;
+    let capacity = json!({"party":"runner", "reason":"concurrency_full",
+        "since_ms":now, "next_ms":reset});
+    let retry = json!({"party":"runner", "reason":"server_busy",
+        "since_ms":now, "next_ms":now + 5_000, "attempt":1});
+
+    for retry_ends_while_hidden in [false, true] {
+        let (f, binding, session, fake) = started(false).await;
+        f.clock.store(now, SeqCst);
+        let run = f.runner.active_run_id(&session).unwrap();
+        let mut live = f.runner.subscribe(&binding, &json!({})).await.unwrap();
+        *fake.answer.lock().unwrap() = Err(sample.clone());
+        let ask = capacity_question("hold");
+        f.runner.route_account_reply(&session, &ask).await;
+        f.runner.host_retry_scheduled(
+            &session,
+            None,
+            RetryScheduled {
+                when: RetryTime::After(5_000),
+                attempt: 1,
+                reason: RunReason::ServerBusy,
+            },
+        );
+        let (status, head) = read_end(&f, &binding, &run).await;
+        assert_eq!(status["state"], "paused", "{status}");
+        assert_eq!(status["awaits"], capacity);
+        assert_eq!(head["last_run_state"]["awaits"], capacity);
+        assert_eq!(
+            wait_frames(&f, &mut live),
+            vec![json!({"type":"run_status", "awaits":capacity})]
+        );
+
+        if retry_ends_while_hidden {
+            f.runner.host_retry_cleared(&session, None);
+            assert!(wait_frames(&f, &mut live).is_empty());
+        }
+        *fake.answer.lock().unwrap() = chosen("a");
+        f.runner
+            .route_account_reply(&session, &capacity_question("resume"))
+            .await;
+        let (status, head) = read_end(&f, &binding, &run).await;
+        assert_eq!(status["state"], "active", "{status}");
+        let expected = if retry_ends_while_hidden {
+            assert!(status.get("awaits").is_none());
+            json!({"type":"run_status"})
+        } else {
+            assert_eq!(status["awaits"], retry);
+            json!({"type":"run_status", "awaits":retry})
+        };
+        assert_eq!(head["last_run_state"].get("awaits"), status.get("awaits"));
+        assert_eq!(wait_frames(&f, &mut live), vec![expected]);
+        if !retry_ends_while_hidden {
+            f.runner.host_retry_cleared(&session, None);
+            assert_eq!(
+                wait_frames(&f, &mut live),
+                vec![json!({"type":"run_status"})]
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn routing_capacity_request_failure_keeps_the_wait_error() {
     let (f, binding, session, fake) = started(false).await;
     let sample = crate::routing::tests::capacity_refusal_sample();

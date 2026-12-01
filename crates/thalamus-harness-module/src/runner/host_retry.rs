@@ -90,18 +90,8 @@ impl Runner {
 
     pub(crate) fn capacity_status(&self, session: &str, run: &str, pause: Option<CapacityPause>) {
         let mut waits = self.run_waits.lock().unwrap_or_else(|p| p.into_inner());
-        self.change_run_wait(&mut waits, session, run, |sources, now| {
+        self.change_run_wait(&mut waits, session, run, |sources, _| {
             sources.capacity = pause;
-            // A retry only becomes visible after capacity clears if its expected
-            // backoff hasn't passed while it was hidden.
-            if pause.is_none()
-                && sources
-                    .retry
-                    .as_ref()
-                    .is_some_and(|(wait, _)| wait.next_ms <= Some(now))
-            {
-                sources.retry = None;
-            }
         });
     }
 

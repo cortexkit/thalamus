@@ -1319,6 +1319,7 @@ async fn real_claude_code_reports_host_retry_wait() {
         &run,
         "claude-code",
         "server_busy",
+        1,
     )
     .await;
     let ended = settle(&rig.runner, &binding, &run, 30).await;

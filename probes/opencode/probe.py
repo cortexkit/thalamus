@@ -75,6 +75,7 @@ class Mock(BaseHTTPRequestHandler):
     hold_next = False
     hold_timeout = 15
     fail_next = False
+    overloaded_once = False
     incomplete_streams = set()
     incomplete_streams_lock = threading.Lock()
 
@@ -169,10 +170,9 @@ class Mock(BaseHTTPRequestHandler):
                 incomplete = key not in Mock.incomplete_streams
                 Mock.incomplete_streams.add(key)
         if "RETRY_ONCE_TURN" in asked:
-            key = (headers.get("x-opencode-session-id", headers.get("x-session-id")), asked)
             with Mock.incomplete_streams_lock:
-                first = key not in Mock.incomplete_streams
-                Mock.incomplete_streams.add(key)
+                first = not Mock.overloaded_once
+                Mock.overloaded_once = True
             if first:
                 self.send_response(529)
                 self.send_header("Content-Type", "application/json")

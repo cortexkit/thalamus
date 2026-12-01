@@ -1,0 +1,175 @@
+use super::*;
+
+const NOW: u64 = 1_000_000;
+
+#[derive(Clone, Copy)]
+enum Host {
+    OpenCode,
+    Pi,
+    ClaudeCode,
+}
+
+impl Host {
+    fn start(self) -> Value {
+        serde_json::from_str(match self {
+            Self::OpenCode => include_str!("../fixtures/opencode2-event.json"),
+            Self::Pi => include_str!("../fixtures/pi-event.json"),
+            Self::ClaudeCode => include_str!("../fixtures/claude-code-event.json"),
+        })
+        .unwrap()
+    }
+
+    fn announce(self, runner: &Runner, session: &str, body: &Value) {
+        match self {
+            Self::OpenCode => crate::opencode2::driver::observe_retry(runner, session, body),
+            Self::Pi => runner.observe_retry(
+                session,
+                crate::pi_hosted::rpc::retry_event(body.to_string().as_bytes()).unwrap(),
+            ),
+            Self::ClaudeCode => runner.observe_retry(
+                session,
+                crate::claude_code::stream::record(&body.to_string())
+                    .unwrap()
+                    .1
+                    .unwrap(),
+            ),
+        }
+    }
+
+    fn with_delay(self, body: &mut Value, delay: u64) {
+        match self {
+            Self::OpenCode => body["data"]["at"] = json!(NOW + delay),
+            Self::Pi => body["delayMs"] = json!(delay),
+            Self::ClaudeCode => body["retry_delay_ms"] = json!(delay),
+        }
+    }
+
+    fn resumed(self, start: &Value) -> Value {
+        match self {
+            Self::OpenCode => json!({"type":"session.step.started", "data":{
+                "sessionID": start["data"]["sessionID"],
+                "assistantMessageID": start["data"]["assistantMessageID"]
+            }}),
+            Self::Pi => {
+                serde_json::from_str(include_str!("../fixtures/pi-end-event.json")).unwrap()
+            }
+            Self::ClaudeCode => json!({"type":"stream_event", "event":{"type":"message_start"}}),
+        }
+    }
+}
+
+async fn replay(host: Host, reason: &str, attempt: u32) {
+    let f = crate::runner::stand_in::fixture();
+    let binding = crate::runner::tests::owner();
+    let session = binding.session_ref().unwrap();
+    let send = f
+        .call(
+            &binding,
+            "session.send",
+            json!({"prompt":"hello", "send_id":"retry"}),
+        )
+        .await
+        .unwrap();
+    f.handover_finished(&session).await;
+    f.observe(&session).await;
+    f.clock.store(NOW, std::sync::atomic::Ordering::SeqCst);
+    let run = &send["run_id"];
+    let status = async || {
+        f.call(&binding, "run.status", json!({"run_id": run}))
+            .await
+            .unwrap()
+    };
+    let head = async || f.call(&binding, "session.head", json!({})).await.unwrap();
+    let mut live = f.runner.subscribe(&binding, &json!({})).await.unwrap();
+    let mut announcement = host.start();
+
+    host.with_delay(&mut announcement, 999);
+    host.announce(&f.runner, &session, &announcement);
+    assert!(status().await.get("awaits").is_none());
+    assert!(head().await["last_run_state"].get("awaits").is_none());
+    assert!(wait_frames(&f, &mut live).is_empty());
+
+    host.with_delay(&mut announcement, 1_000);
+    host.announce(&f.runner, &session, &announcement);
+    let wait = json!({"party":"runner", "reason":reason, "since_ms":1_000_000,
+        "next_ms":1_001_000, "attempt":attempt});
+    let active = status().await;
+    assert_eq!(active["state"], "active");
+    assert_eq!(active["awaits"], wait);
+    let active_head = head().await;
+    assert_eq!(active_head["last_run_state"]["state"], "active");
+    assert_eq!(active_head["last_run_state"]["run_id"], *run);
+    assert_eq!(active_head["last_run_state"]["awaits"], wait);
+
+    let resumed = host.resumed(&announcement);
+    if matches!(host, Host::OpenCode) {
+        let mut unrelated = resumed.clone();
+        unrelated["data"]["assistantMessageID"] = json!("a-different-reply");
+        host.announce(&f.runner, &session, &unrelated);
+        assert_eq!(status().await["awaits"], wait);
+    }
+    host.announce(&f.runner, &session, &resumed);
+    assert!(status().await.get("awaits").is_none());
+    assert!(head().await["last_run_state"].get("awaits").is_none());
+    assert_eq!(
+        wait_frames(&f, &mut live),
+        vec![
+            json!({"type":"run_status", "awaits":wait}),
+            json!({"type":"run_status"})
+        ]
+    );
+
+    // A turn can finish without ever announcing that its retry resumed.
+    host.announce(&f.runner, &session, &announcement);
+    f.host.answer(&f.host.only(), "answer from the last step");
+    f.observe(&session).await;
+    let ended = status().await;
+    assert_eq!(ended["state"], "completed", "{ended}");
+    assert!(ended.get("awaits").is_none());
+    assert!(head().await["last_run_state"].get("awaits").is_none());
+    assert_eq!(
+        wait_frames(&f, &mut live),
+        vec![
+            json!({"type":"run_status", "awaits":wait}),
+            json!({"type":"run_status"})
+        ]
+    );
+    host.announce(&f.runner, &session, &announcement);
+    assert!(
+        wait_frames(&f, &mut live).is_empty(),
+        "late retry for an ended run"
+    );
+}
+
+#[tokio::test]
+async fn opencode2_retry_wait_follows_its_reply() {
+    replay(Host::OpenCode, "server_busy", 2).await;
+}
+
+#[tokio::test]
+async fn pi_retry_wait_ignores_the_error_message() {
+    replay(Host::Pi, "provider_retry", 1).await;
+}
+
+#[tokio::test]
+async fn claude_code_retry_wait_clears_on_next_output() {
+    replay(Host::ClaudeCode, "server_busy", 1).await;
+}
+
+#[test]
+fn retry_wait_reason_uses_only_status_or_known_category() {
+    use super::super::RetryScheduled;
+    use cortexkit_role_llm_runner::run::RunReason;
+
+    for (status, category, expected) in [
+        (Some(429), None, RunReason::RateLimited),
+        (Some(503), None, RunReason::ServerBusy),
+        (Some(529), None, RunReason::ServerBusy),
+        (None, Some("rate_limit"), RunReason::RateLimited),
+        (None, Some("overloaded"), RunReason::ServerBusy),
+        (Some(500), Some("server_error"), RunReason::ProviderRetry),
+        (None, None, RunReason::ProviderRetry),
+    ] {
+        assert_eq!(RetryScheduled::reason(status, category), expected);
+    }
+}
