@@ -331,11 +331,12 @@ async fn held_ends_a_prompt_withdrawn_a_second_time_reads_not_delivered() {
     assert_eq!(held_by_host(&f, "twice parked"), (0, 0));
 }
 
-/// A steering prompt still queued on a stopping server leaves its original run.
-/// The runner assigns it a new run instead of injecting it into a retried model step.
-/// It reaches the next host once, after the earlier run resumes and completes.
+/// A steering prompt still queued on a stopping server gets its own run if an
+/// unanswered tool call prevents the earlier run from continuing. The prompt
+/// reaches the next host once, as a new turn rather than as part of a tool result.
 #[tokio::test]
-async fn held_ends_a_parked_steer_whose_turn_was_cut_starts_its_own_run() {
+async fn held_ends_a_parked_steer_whose_turn_ended_starts_its_own_run() {
+    use crate::runner::store::tool_call_records::{CallState, ToolCallRecord};
     let f = held_fixture();
     f.host.delivered_steers.store(true, Ordering::SeqCst);
     f.call(&owner(), "session.send", send("long turn", "turn"))
@@ -362,18 +363,42 @@ async fn held_ends_a_parked_steer_whose_turn_was_cut_starts_its_own_run() {
         ReceiptState::HandedToHost
     );
 
-    // The server stops mid-turn; the next one starts idle.
+    // The server stops while the provider still owes a result; the next server starts idle.
+    let call_key = "msg_held/tool_call";
+    assert!(f
+        .runner
+        .record_tool_call(
+            &key(),
+            &ToolCallRecord {
+                call_key: call_key.into(),
+                tool_call_id: "tool_call".into(),
+                incarnation: "before-stop".into(),
+                provider: "aft".into(),
+                tool_route: None,
+                tool: "write".into(),
+                schema_pin: "test-pin".into(),
+                args_digest: "args".into(),
+                args: None,
+                execution_mode: Some("mutating".into()),
+                scope: "{}".into(),
+                deadline_at: f.runner.now() + 100_000,
+                state: CallState::Dispatched,
+                outcome: None,
+                provider_key: call_key.into(),
+                dispatches: 1,
+                withdrawal: None,
+            }
+        )
+        .unwrap());
     let ended = end_through(&f, false).await;
-    assert!(ended.is_empty(), "{ended:?}");
-    let paused = f
+    assert_eq!(ended, vec![turn.run_id.clone()]);
+    let ended = f
         .call(&owner(), "run.status", json!({"run_id":turn.run_id}))
         .await
         .unwrap();
-    assert_eq!(paused["state"], "paused", "{paused}");
-    assert_eq!(paused["awaits"]["party"], "runner", "{paused}");
-    assert_eq!(paused["awaits"]["reason"], "restart", "{paused}");
-    let native = f.host.only();
-    f.host.stop_turn(&native);
+    assert_eq!(ended["state"], "interrupted", "{ended}");
+    assert_eq!(ended["reason"], RUNNER_SHUTDOWN, "{ended}");
+    f.host.stop_turn(&f.host.only());
     let moved = stored_send(&f, "steer");
     assert_ne!(moved.run_id, turn.run_id);
     assert_eq!(moved.delivery, "queue");
@@ -387,17 +412,6 @@ async fn held_ends_a_parked_steer_whose_turn_was_cut_starts_its_own_run() {
     assert!(!run(&f, &turn.run_id).steers.contains(&moved.send_id));
     assert_eq!(held_by_host(&f, "parked steer"), (0, 0));
 
-    let reference = key();
-    let mut guard = Some(f.runner.lock(&reference).await);
-    assert!(!f
-        .runner
-        .try_restart_turn(&reference, &mut guard)
-        .await
-        .unwrap());
-    drop(guard);
-    f.host.answer(&native, "earlier turn answered");
-    f.observe(&reference).await;
-    assert_eq!(run(&f, &turn.run_id).state, "completed");
     f.observe(&key()).await;
     f.host.answer(&f.host.only(), "steer answered");
     f.observe(&key()).await;
