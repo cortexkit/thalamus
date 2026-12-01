@@ -1325,6 +1325,7 @@ impl Relay {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn capacity_pause(&self, session: &str, run: &str) -> Option<CapacityPause> {
         self.account_events
             .lock()
@@ -1345,13 +1346,13 @@ impl Relay {
             None => events.remove(&key),
         };
         if next != previous.as_ref().and_then(AccountEvent::capacity_pause) {
-            self.publish_capacity_status(session, next);
+            self.publish_capacity_status(session, run, next);
         }
     }
 
-    fn publish_capacity_status(&self, session: &str, pause: Option<CapacityPause>) {
+    fn publish_capacity_status(&self, session: &str, run: &str, pause: Option<CapacityPause>) {
         if let Some(runner) = self.runner.get().and_then(std::sync::Weak::upgrade) {
-            runner.publish_capacity_status(session, pause);
+            runner.capacity_status(session, run, pause);
         }
     }
 
@@ -2021,17 +2022,15 @@ impl Relay {
                 .account_events
                 .lock()
                 .unwrap_or_else(|p| p.into_inner());
-            let mut paused = false;
-            events.retain(|(of, _), event| {
+            events.retain(|(of, run), event| {
                 if of != session {
                     return true;
                 }
-                paused |= matches!(event, AccountEvent::Capacity(_));
+                if matches!(event, AccountEvent::Capacity(_)) {
+                    self.publish_capacity_status(session, run, None);
+                }
                 false
             });
-            if paused {
-                self.publish_capacity_status(session, None);
-            }
         }
         let Some(admission) = self
             .latest

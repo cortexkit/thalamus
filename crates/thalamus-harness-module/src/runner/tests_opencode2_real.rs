@@ -87,6 +87,43 @@ pub(super) struct Rig {
     generation: u64,
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN and python3; loopback stand-in model"]
+async fn real_opencode2_reports_host_retry_wait() {
+    let rig = Rig::start("oc2-host-retry-wait").await;
+    let binding = rig.binding("oc2-retry");
+    let run = rig
+        .start_run_within(
+            &binding,
+            json!({"prompt": "RETRY_ONCE_TURN", "send_id": "retry", "model": model(), "plan": plan(&[])}),
+            30,
+        )
+        .await;
+    super::host_retry::tests::check_real_wait(
+        &rig.runner,
+        &binding,
+        &run,
+        "opencode2",
+        "server_busy",
+    )
+    .await;
+    let ended = settle(&rig.runner, &binding, &run, 30).await;
+    assert_eq!(ended["state"], "completed", "{ended}");
+    assert!(ended.get("awaits").is_none(), "{ended}");
+    let requests = rig.captures();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request["body"]["messages"]
+                .to_string()
+                .contains("RETRY_ONCE_TURN"))
+            .count(),
+        2,
+        "one refused request and one retry: {requests:?}"
+    );
+    rig.running.shutdown().await;
+}
+
 /// The module's vault relay a rig's server reaches the vault through, with a stand-in vault
 /// behind it.
 struct RigVault {

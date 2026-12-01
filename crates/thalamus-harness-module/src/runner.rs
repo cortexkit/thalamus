@@ -50,6 +50,7 @@ pub mod host;
 pub(crate) mod host_drain;
 pub(crate) mod host_journal;
 mod host_parts;
+pub(crate) mod host_retry;
 mod host_wait;
 mod io_phase;
 mod lifecycle;
@@ -1948,6 +1949,7 @@ pub struct Runner {
     intakes: Mutex<BTreeMap<String, Intake>>,
     host_drains: host_drain::Drains,
     live_events: Mutex<BTreeMap<String, subscribe::DisplayState>>,
+    run_waits: Mutex<host_retry::RunWaits>,
     restart_display_gaps: BTreeMap<String, Cursor>,
     /// Each session's plan tool calls handed out since its newest stored reply.
     dispatched_calls: dispatched_calls::DispatchedCalls,
@@ -2413,6 +2415,7 @@ impl Runner {
             relaunch_slots: tokio::sync::Semaphore::new(events::RECOVERY_CONCURRENCY),
             command_tasks: user_commands::Tasks::new(weak.clone(), commands_started),
             live_events: Mutex::new(BTreeMap::new()),
+            run_waits: Mutex::new(BTreeMap::new()),
             restart_display_gaps,
             dispatched_calls: Default::default(),
             daemon_upgrade,

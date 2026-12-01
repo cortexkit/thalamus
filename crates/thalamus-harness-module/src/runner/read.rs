@@ -2411,22 +2411,19 @@ impl Runner {
             } else {
                 run.state.clone()
             };
-            let wait = (!run.terminal())
-                .then(|| self.capacity_pause(&session_ref, &run.run_id))
-                .flatten()
-                .map(|pause| pause.awaits(self.now()));
+            let (paused, wait) = if run.terminal() {
+                (false, None)
+            } else {
+                self.run_wait(&session_ref, &run.run_id)
+            };
             meta = meta.with_last_run_state(LastRunState {
                 run_id: run.run_id.clone(),
-                state: if wait.is_some() {
-                    "paused".to_owned()
+                state: if paused { "paused".to_owned() } else { state },
+                reason: if paused {
+                    Some(RunReason::ConcurrencyFull.into())
                 } else {
-                    state
+                    run.reason.clone()
                 },
-                reason: wait
-                    .as_ref()
-                    .and_then(|wait| wait.reason.clone())
-                    .map(String::from)
-                    .or_else(|| run.reason.clone()),
                 // Only a run paused for an account limit has one, and this runner
                 // never pauses for that: such a run ends with an account wait.
                 resume_not_before_ms: None,
@@ -2597,11 +2594,13 @@ impl Runner {
             status = status.with_reason(RunReason::from(reason.clone()));
         }
         if !run.terminal() {
-            if let Some(pause) = self.capacity_pause(session_ref, &run.run_id) {
+            let (paused, wait) = self.run_wait(session_ref, &run.run_id);
+            if paused {
                 status.state = "paused".into();
-                status = status
-                    .with_reason(RunReason::ConcurrencyFull)
-                    .with_awaits(pause.awaits(self.now()));
+                status = status.with_reason(RunReason::ConcurrencyFull);
+            }
+            if let Some(wait) = wait {
+                status = status.with_awaits(wait);
             }
         }
         if let Some(error) = run

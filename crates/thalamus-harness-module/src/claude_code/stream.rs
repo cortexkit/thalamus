@@ -9,6 +9,7 @@
 //! turn opens with `system`/`init` and closes with `result`; a `control_request` with
 //! subtype `interrupt` stops the running turn.
 use crate::runner::host::TurnEnding;
+use crate::runner::host_retry::{RetryEvent, RetryScheduled, RetryTime};
 use serde_json::{json, Value};
 
 pub mod prompt_text;
@@ -121,16 +122,41 @@ pub enum Event {
 /// The event a stdout line holds; `None` for a line that isn't JSON.
 pub fn event(line: &str) -> Option<Event> {
     let value: Value = serde_json::from_str(line).ok()?;
-    Some(match value["type"].as_str() {
+    Some(event_value(&value))
+}
+
+pub(crate) fn record(line: &str) -> Option<(Event, Option<RetryEvent>)> {
+    let value: Value = serde_json::from_str(line).ok()?;
+    let retry = if value["type"] == "system" && value["subtype"] == "api_retry" {
+        #[cfg(test)]
+        crate::runner::host_retry::tests::record("claude-code-event", &value);
+        (|| {
+            Some(RetryEvent::Scheduled(RetryScheduled {
+                when: RetryTime::After(value["retry_delay_ms"].as_u64()?),
+                attempt: value["attempt"].as_u64()?.try_into().ok()?,
+                reason: RetryScheduled::reason(
+                    value["error_status"].as_u64(),
+                    value["error"].as_str(),
+                ),
+            }))
+        })()
+    } else {
+        value["type"].as_str().map(|_| RetryEvent::Cleared)
+    };
+    Some((event_value(&value), retry))
+}
+
+fn event_value(value: &Value) -> Event {
+    match value["type"].as_str() {
         Some("system") if value["subtype"] == "init" => Event::TurnStarted,
-        Some("result") => Event::TurnEnded(ending(&value)),
+        Some("result") => Event::TurnEnded(ending(value)),
         Some("command_lifecycle") => {
             let progress = match value["state"].as_str() {
                 Some("queued") => Progress::Queued,
                 Some("started") => Progress::Started,
                 Some("completed") => Progress::Completed,
                 Some("cancelled") => Progress::Cancelled,
-                _ => return Some(Event::Other),
+                _ => return Event::Other,
             };
             match value["command_uuid"].as_str() {
                 Some(uuid) => Event::Prompt {
@@ -142,7 +168,7 @@ pub fn event(line: &str) -> Option<Event> {
         }
         Some("assistant" | "user") => Event::Message,
         _ => Event::Other,
-    })
+    }
 }
 
 /// How a `result` event says its turn ended. `success` without an error is a turn that

@@ -1,0 +1,175 @@
+use super::Runner;
+use crate::routing::CapacityPause;
+use cortexkit_role_llm_runner::{
+    awaits::{AwaitParty, RunAwaits},
+    run::RunReason,
+};
+use std::collections::BTreeMap;
+
+#[cfg(test)]
+pub(crate) mod tests;
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct RetryScheduled {
+    pub when: RetryTime,
+    pub attempt: u32,
+    pub reason: RunReason,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum RetryTime {
+    At(u64),
+    After(u64),
+}
+
+pub(crate) enum RetryEvent {
+    Scheduled(RetryScheduled),
+    Cleared,
+}
+
+impl RetryScheduled {
+    pub(crate) fn reason(status: Option<u64>, category: Option<&str>) -> RunReason {
+        match (status, category) {
+            (Some(429), _) => RunReason::RateLimited,
+            (Some(503 | 529), _) => RunReason::ServerBusy,
+            (_, Some("rate_limit")) => RunReason::RateLimited,
+            (_, Some("overloaded")) => RunReason::ServerBusy,
+            _ => RunReason::ProviderRetry,
+        }
+    }
+
+    fn awaits(self, now: u64) -> Option<RunAwaits> {
+        let next = match self.when {
+            RetryTime::At(at) => at,
+            RetryTime::After(delay) => now.checked_add(delay)?,
+        };
+        if next.saturating_sub(now) < 1_000 || self.attempt == 0 {
+            return None;
+        }
+        let mut wait = RunAwaits::new(AwaitParty::Runner, now);
+        wait.reason = Some(self.reason);
+        wait.next_ms = Some(next);
+        wait.attempt = Some(self.attempt);
+        Some(wait)
+    }
+}
+
+#[derive(Default)]
+pub(super) struct WaitSources {
+    capacity: Option<CapacityPause>,
+    retry: Option<(RunAwaits, Option<String>)>,
+}
+
+pub(super) type RunWaits = BTreeMap<String, BTreeMap<String, WaitSources>>;
+
+impl WaitSources {
+    fn visible(&self, now: u64) -> (bool, Option<RunAwaits>) {
+        match self.capacity {
+            Some(pause) => (true, Some(pause.awaits(now))),
+            None => (false, self.retry.as_ref().map(|(wait, _)| wait.clone())),
+        }
+    }
+}
+
+impl Runner {
+    pub(crate) fn observe_retry(&self, session: &str, event: RetryEvent) {
+        match event {
+            RetryEvent::Scheduled(retry) => self.host_retry_scheduled(session, None, retry),
+            RetryEvent::Cleared => self.host_retry_cleared(session, None),
+        }
+    }
+
+    pub(super) fn run_wait(&self, session: &str, run: &str) -> (bool, Option<RunAwaits>) {
+        self.run_waits
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(session)
+            .and_then(|runs| runs.get(run))
+            .map_or((false, None), |sources| sources.visible(self.now()))
+    }
+
+    pub(crate) fn capacity_status(&self, session: &str, run: &str, pause: Option<CapacityPause>) {
+        let mut waits = self.run_waits.lock().unwrap_or_else(|p| p.into_inner());
+        self.change_run_wait(&mut waits, session, run, |sources, now| {
+            sources.capacity = pause;
+            // A retry only becomes visible after capacity clears if its expected
+            // backoff hasn't passed while it was hidden.
+            if pause.is_none()
+                && sources
+                    .retry
+                    .as_ref()
+                    .is_some_and(|(wait, _)| wait.next_ms <= Some(now))
+            {
+                sources.retry = None;
+            }
+        });
+    }
+
+    pub(crate) fn host_retry_scheduled(
+        &self,
+        session: &str,
+        reply: Option<&str>,
+        retry: RetryScheduled,
+    ) {
+        let mut waits = self.run_waits.lock().unwrap_or_else(|p| p.into_inner());
+        // Check the run while holding the same lock used to clear waits after its end
+        // commits. A late host event cannot put a wait back on a finished run.
+        let Ok(Some(run)) = self.admitted_run(session) else {
+            return;
+        };
+        self.change_run_wait(&mut waits, session, &run.run_id, |sources, now| {
+            sources.retry = retry
+                .awaits(now)
+                .map(|wait| (wait, reply.map(str::to_owned)));
+        });
+    }
+
+    pub(crate) fn host_retry_cleared(&self, session: &str, reply: Option<&str>) {
+        let mut waits = self.run_waits.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(run) = waits.get(session).and_then(|runs| {
+            runs.iter().find_map(|(run, sources)| {
+                let (_, waiting_reply) = sources.retry.as_ref()?;
+                (waiting_reply.as_deref() == reply).then(|| run.clone())
+            })
+        }) else {
+            return;
+        };
+        self.change_run_wait(&mut waits, session, &run, |sources, _| sources.retry = None);
+    }
+
+    pub(super) fn finish_run_wait(&self, session: &str, run: &str) {
+        let mut waits = self.run_waits.lock().unwrap_or_else(|p| p.into_inner());
+        if waits
+            .get(session)
+            .is_some_and(|runs| runs.contains_key(run))
+        {
+            self.change_run_wait(&mut waits, session, run, |sources, _| {
+                *sources = WaitSources::default();
+            });
+        }
+    }
+
+    fn change_run_wait(
+        &self,
+        waits: &mut RunWaits,
+        session: &str,
+        run: &str,
+        change: impl FnOnce(&mut WaitSources, u64),
+    ) {
+        let runs = waits.entry(session.to_owned()).or_default();
+        let sources = runs.entry(run.to_owned()).or_default();
+        let now = self.now();
+        let before = sources.visible(now);
+        change(sources, now);
+        let after = sources.visible(now);
+        if after.1.is_none() {
+            runs.remove(run);
+            if runs.is_empty() {
+                waits.remove(session);
+            }
+        }
+        if before != after {
+            self.publish_wait_status(session, after.1);
+        }
+    }
+}

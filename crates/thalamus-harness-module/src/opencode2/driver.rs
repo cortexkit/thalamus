@@ -252,6 +252,13 @@ impl Driver {
             || serde_json::json!({"kind": "host_event", "event": event}),
         );
         let kind = event["type"].as_str().unwrap_or_default();
+        if matches!(kind, "session.retry.scheduled" | "session.step.started") {
+            if let (Some(runner), Some((_, reference))) =
+                (self.runner.upgrade(), self.host.hosted(native))
+            {
+                observe_retry(&runner, &reference, event);
+            }
+        }
         #[cfg(test)]
         {
             *EVENT_TYPES
@@ -1949,6 +1956,44 @@ pub(crate) mod effect {
                 assert_eq!(of(kind), Effect::Pass, "{kind}");
             }
         }
+    }
+}
+
+pub(crate) fn observe_retry(runner: &crate::runner::Runner, session: &str, event: &Value) {
+    use crate::runner::host_retry::{RetryScheduled, RetryTime};
+
+    let data = &event["data"];
+    let Some(reply) = data["assistantMessageID"].as_str() else {
+        return;
+    };
+    match event["type"].as_str() {
+        Some("session.retry.scheduled") => {
+            #[cfg(test)]
+            crate::runner::host_retry::tests::record(
+                "opencode2-event",
+                &serde_json::json!({"type": event["type"], "data": data}),
+            );
+            let (Some(at), Some(attempt)) = (
+                data["at"].as_u64(),
+                data["attempt"].as_u64().and_then(|n| u32::try_from(n).ok()),
+            ) else {
+                return;
+            };
+            runner.host_retry_scheduled(
+                session,
+                Some(reply),
+                RetryScheduled {
+                    when: RetryTime::At(at),
+                    attempt,
+                    reason: RetryScheduled::reason(
+                        data["error"]["status"].as_u64(),
+                        data["error"]["type"].as_str(),
+                    ),
+                },
+            );
+        }
+        Some("session.step.started") => runner.host_retry_cleared(session, Some(reply)),
+        _ => {}
     }
 }
 

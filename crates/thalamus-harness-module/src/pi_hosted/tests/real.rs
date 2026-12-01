@@ -655,6 +655,30 @@ async fn ended(
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
+async fn real_hosted_pi_reports_host_retry_wait() {
+    let rig = rig().await;
+    let hosted = rig.start().await;
+    let runner = open_tests::runner(&rig.f);
+    let core = rig.core();
+    rig.adopt(&runner, false).await;
+    let turn = open_tests::went_out(
+        &runner,
+        &core,
+        &json!({"send_id": "retry", "prompt": "RETRY_ONCE_TURN"}),
+    )
+    .await;
+    let run = &turn["run_id"];
+    crate::runner::host_retry::tests::check_real_wait(&runner, &core, run, "pi", "provider_retry")
+        .await;
+    let status = ended(&runner, &core, run, 30).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    assert!(status.get("awaits").is_none(), "{status}");
+    assert_eq!(rig.models_asked_for("RETRY_ONCE_TURN").len(), 2);
+    hosted.shutdown().await;
+}
+
 /// The whole life of a hosted head on real Pi: a session file made by Pi, `pi-head add`,
 /// the module starting Pi headless with this build's extension and anthropic-auth, the
 /// head attaching and completing a runner send that Pi stores in its session file, Pi

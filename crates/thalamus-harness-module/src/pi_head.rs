@@ -275,6 +275,7 @@ pub struct PiHeadHost {
     /// Told the runner session reference whose Pi changed state, so the runner looks
     /// again: a run starts, ends or is cancelled from what it sees.
     listener: std::sync::RwLock<Option<StateListener>>,
+    retry_runner: std::sync::RwLock<std::sync::Weak<crate::runner::Runner>>,
     interrupt_tools: std::sync::OnceLock<std::sync::Weak<crate::head_tools::HeadTools>>,
     /// The models the Pi of a head in each folder last listed, by folder: a send's model
     /// is checked against them while that Pi is starting again.
@@ -466,6 +467,7 @@ impl PiHeadHost {
             signals: Mutex::new(BTreeMap::new()),
             liveness: std::sync::RwLock::new(None),
             listener: std::sync::RwLock::new(None),
+            retry_runner: Default::default(),
             interrupt_tools: std::sync::OnceLock::new(),
             models: Arc::new(Mutex::new(BTreeMap::new())),
             replays_closed: Arc::default(),
@@ -1111,6 +1113,30 @@ impl PiHeadHost {
             if let Some(host) = host.upgrade() {
                 let key = bound.clone();
                 tokio::spawn(async move { host.after_abort(&key, &pipe).await });
+            }
+        }));
+        let runner = self.retry_runner.read().unwrap().clone();
+        let (host, pipe, bound, retry_reference) = (
+            Arc::downgrade(self),
+            Arc::downgrade(&rpc),
+            key.to_owned(),
+            reference.clone(),
+        );
+        rpc.on_retry(Arc::new(move |event| {
+            let (Some(runner), Some(host), Some(pipe)) =
+                (runner.upgrade(), host.upgrade(), pipe.upgrade())
+            else {
+                return;
+            };
+            let still_bound = host
+                .attached
+                .lock()
+                .unwrap()
+                .get(&bound)
+                .and_then(|current| current.rpc.as_ref())
+                .is_some_and(|(_, current)| Arc::ptr_eq(current, &pipe));
+            if still_bound {
+                runner.observe_retry(&retry_reference, event);
             }
         }));
         attach.send_replace(AttachState::Attached);

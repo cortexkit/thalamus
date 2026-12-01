@@ -1296,6 +1296,41 @@ fn refusal(
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_reports_host_retry_wait() {
+    let rig = Rig::start("cc-host-retry-wait").await;
+    let routed = rig.route_through_gateway().await;
+    let mut overloaded = refusal(529, "overloaded_error", &[("retry-after", "3")]);
+    overloaded
+        .headers
+        .retain(|(name, _)| *name != "x-should-retry");
+    routed.answer([overloaded, text_reply("Retried successfully.")]);
+    let binding = rig.binding("cc-retry");
+    let run = rig
+        .start_run(
+            &binding,
+            json!({"prompt": "RETRY_ONCE_TURN", "send_id": "retry", "model": model(), "plan": plan()}),
+        )
+        .await;
+    super::host_retry::tests::check_real_wait(
+        &rig.runner,
+        &binding,
+        &run,
+        "claude-code",
+        "server_busy",
+    )
+    .await;
+    let ended = settle(&rig.runner, &binding, &run, 30).await;
+    assert_eq!(ended["state"], "completed", "{ended}");
+    assert!(ended.get("awaits").is_none(), "{ended}");
+    assert_eq!(
+        routed.tokens().len(),
+        2,
+        "one refused request and one retry"
+    );
+}
+
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]

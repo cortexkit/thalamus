@@ -650,20 +650,27 @@ async fn read_events(
         let Some(session) = session.upgrade() else {
             return;
         };
-        let Some(event) = stream::event(&line) else {
+        let Some((event, retry)) = stream::record(&line) else {
             continue;
         };
-        let bypassed = {
+        let (current, bypassed) = {
             let state = session.state.lock().unwrap_or_else(|p| p.into_inner());
-            state.generation == generation
+            let current = state.generation == generation;
+            let bypassed = current
                 && !state.gateway_seen
                 && (matches!(event, Event::Message)
                     && serde_json::from_str::<Value>(&line)
                         .is_ok_and(|value| value["type"] == "assistant")
                     || matches!(event, Event::TurnEnded(_))
                         && serde_json::from_str::<Value>(&line)
-                            .is_ok_and(|value| value.get("local_command").is_none()))
+                            .is_ok_and(|value| value.get("local_command").is_none()));
+            (current && state.alive, bypassed)
         };
+        if current {
+            if let (Some(retry), Some(runner)) = (retry, host.upgrade().and_then(|h| h.runner())) {
+                runner.observe_retry(&session.reference, retry);
+            }
+        }
         if bypassed {
             if let Some(host) = host.upgrade().filter(|host| host.observes_gateway()) {
                 host.policy_refused(

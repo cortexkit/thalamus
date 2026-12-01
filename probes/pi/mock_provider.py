@@ -31,6 +31,7 @@ sent, and answers from markers in the newest user text:
 - `OVERFLOW`: a 400 whose message reads like a context-length overflow.
 - `FAIL`: a non-retryable 400.
 - `LIMIT_429`: a 429, as a provider answers a request whose account reached its usage limit.
+- `RETRY_ONCE_TURN`: a 529 on the first request, then the normal answer.
 - otherwise `PROBE_DONE`.
 
 `Mock.hold_next` makes the next request wait for `Mock.release` before answering, which lets a
@@ -89,6 +90,7 @@ class Mock(BaseHTTPRequestHandler):
     release = threading.Event()
     arrived = threading.Event()
     hold_next = False
+    overloaded_once = False
     # Set by `POST /release`: a reply holding its remaining pieces goes on.
     turn_released = threading.Event()
 
@@ -130,6 +132,12 @@ class Mock(BaseHTTPRequestHandler):
         users = [m for m in messages if m.get("role") == "user"]
         newest_user = _text_of(users[-1]) if users else ""
         has_tool_result = bool(messages) and messages[-1].get("role") == "tool"
+        if "RETRY_ONCE_TURN" in newest_user:
+            with Mock.lock:
+                first = not Mock.overloaded_once
+                Mock.overloaded_once = True
+            if first:
+                return self._error(529, "stand-in overloaded")
         if "OVERFLOW" in newest_user and not has_tool_result:
             return self._error(400, "This model's maximum context length is 32768 tokens. However, your messages "
                                     "resulted in 99999 tokens. Please reduce the length of the messages.")

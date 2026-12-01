@@ -133,7 +133,10 @@ struct Observed {
     models: Option<Vec<Value>>,
 }
 
+use crate::runner::host_retry::{RetryEvent, RetryScheduled, RetryTime};
+
 type Listener = Arc<dyn Fn() + Send + Sync>;
+type RetryListener = Arc<dyn Fn(RetryEvent) + Send + Sync>;
 
 /// One Pi process's RPC pipe.
 pub struct PiRpc {
@@ -149,6 +152,7 @@ pub struct PiRpc {
     observed: Mutex<Observed>,
     /// Called after each change of [`Self::busy`].
     listener: Mutex<Option<Listener>>,
+    retry_listener: Mutex<Option<RetryListener>>,
     /// Every record Pi writes, for tests that follow Pi's events.
     #[cfg(test)]
     tap: Mutex<Option<std::sync::mpsc::Sender<Value>>>,
@@ -183,6 +187,7 @@ impl PiRpc {
             calls: Mutex::new(Calls::default()),
             observed: Mutex::new(Observed::default()),
             listener: Mutex::new(None),
+            retry_listener: Mutex::new(None),
             #[cfg(test)]
             tap: Mutex::new(None),
             #[cfg(test)]
@@ -235,6 +240,10 @@ impl PiRpc {
     /// quick.
     pub fn on_change(&self, listener: Listener) {
         *self.listener.lock().unwrap() = Some(listener);
+    }
+
+    pub(crate) fn on_retry(&self, listener: RetryListener) {
+        *self.retry_listener.lock().unwrap() = Some(listener);
     }
 
     #[cfg(test)]
@@ -686,9 +695,9 @@ impl PiRpc {
     }
 
     /// Act on one of Pi's records, `line`, from its fields the module acts on, `record`.
-    /// Only an answer is parsed whole, for its `data`: Pi writes every streamed delta of
-    /// a reply as a record, and repeats the whole reply in several more, none of which
-    /// the module needs beyond their first fields.
+    /// Only answers and retry announcements are parsed whole: Pi writes every streamed
+    /// delta as a record and repeats the whole reply in several more. The module needs
+    /// only the first fields of those records.
     fn record(self: &Arc<Self>, record: &Head, line: &[u8]) {
         match (record.kind.as_deref(), record.method.as_deref()) {
             (Some("response"), _) => {
@@ -713,6 +722,12 @@ impl PiRpc {
                 // may have to clear.
                 if !self.set_busy(Some(false)) && aborted {
                     self.changed();
+                }
+            }
+            (Some("auto_retry_start" | "auto_retry_end"), _) => {
+                let listener = self.retry_listener.lock().unwrap().clone();
+                if let (Some(listener), Some(retry)) = (listener, retry_event(line)) {
+                    listener(retry);
                 }
             }
             (Some("message_end"), _)
@@ -789,6 +804,23 @@ impl PiRpc {
             let _ = answer.send(Err(RpcError::Closed));
         }
         self.set_busy(None);
+    }
+}
+
+pub(crate) fn retry_event(line: &[u8]) -> Option<RetryEvent> {
+    let value: Value = serde_json::from_slice(line).ok()?;
+    match value["type"].as_str()? {
+        "auto_retry_start" => {
+            #[cfg(test)]
+            crate::runner::host_retry::tests::record("pi-event", &value);
+            Some(RetryEvent::Scheduled(RetryScheduled {
+                when: RetryTime::After(value["delayMs"].as_u64()?),
+                attempt: value["attempt"].as_u64()?.try_into().ok()?,
+                reason: RetryScheduled::reason(None, None),
+            }))
+        }
+        "auto_retry_end" => Some(RetryEvent::Cleared),
+        _ => None,
     }
 }
 

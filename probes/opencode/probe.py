@@ -168,6 +168,18 @@ class Mock(BaseHTTPRequestHandler):
             with Mock.incomplete_streams_lock:
                 incomplete = key not in Mock.incomplete_streams
                 Mock.incomplete_streams.add(key)
+        if "RETRY_ONCE_TURN" in asked:
+            key = (headers.get("x-opencode-session-id", headers.get("x-session-id")), asked)
+            with Mock.incomplete_streams_lock:
+                first = key not in Mock.incomplete_streams
+                Mock.incomplete_streams.add(key)
+            if first:
+                self.send_response(529)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Retry-After", "3")
+                self.end_headers()
+                self.wfile.write(b'{"error":{"message":"stand-in overloaded","type":"overloaded_error"}}')
+                return
         if "FAIL_TURN" in asked:
             # A provider that refuses the request outright, as a bad request does: the
             # run ends in error with the provider's message.

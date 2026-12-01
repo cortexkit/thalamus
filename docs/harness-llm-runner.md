@@ -325,6 +325,13 @@ there is one, and otherwise places the note according to the provider's message-
   [delivery receipt contract](delivery-receipt-contract.md)). `delivered` reports `turn`
   for a send that started its own run and `step` for one that joined a running turn;
   `unknown` means the host's history can't confirm it landed.
+- **Provider retry waits.** The run stays `active` in `run.status` and `session.head`
+  while its host waits at least one second to retry a model request. `awaits` has
+  `party: "runner"`, `since_ms`, `next_ms` and `attempt`. The reason is `rate_limited`
+  for rate limits, `server_busy` for overload, and `provider_retry` for other retries
+  or when the host only reports error text (as Pi does). A `run_status` live frame
+  reports the wait and another reports when it clears. The host decides whether and
+  when to retry; the runner only reports the wait.
 - **Run limits** (OpenCode 2). `tools: []` on the admitting send gives a session no tools.
   `generation.max_output_tokens` and `stop_when.max_steps` are frozen at admission; the
   plugin sets each request's output cap, and the last allowed step's tool calls do not

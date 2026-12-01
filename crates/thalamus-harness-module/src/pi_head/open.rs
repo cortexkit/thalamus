@@ -188,6 +188,7 @@ impl Endpoint {
         // A change of Pi's run state makes the runner look again, as a stored entry does:
         // runs start, end and are cancelled from what it sees.
         let weak = Arc::downgrade(&runner);
+        *host.retry_runner.write().unwrap() = weak.clone();
         let tools = crate::head_tools::HeadTools::new(
             runner.clone(),
             transport.clone(),

@@ -326,6 +326,7 @@ LOCAL_HOST_BINARY = {
     # and the run keeps Pi's own error.
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_limit_report_without_an_admission_leaves_pis_error",
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_a_refusal_told_to_the_plugin_ends_the_run_as_an_account_wait",
+    "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_reports_host_retry_wait",
     # THALAMUS_OPENCODE2_BIN (2.4.3) and python3 (loopback model): the module starts the
     # shared OpenCode 2 server, creates sessions, runs turns with each session's own plan
     # tools, and reads them back.
@@ -590,6 +591,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::account_wait::real_opencode2_refused_request_that_then_fails_keeps_the_hosts_error",
     "thalamus-harness-module runner::tests_opencode2_real::account_wait::real_opencode2_run_ending_on_a_reported_limit_ends_as_an_account_wait",
     "thalamus-harness-module runner::tests_opencode2_real::account_wait::real_opencode2_a_refusal_told_to_the_plugin_sends_nothing_and_ends_as_an_account_wait",
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_reports_host_retry_wait",
     "thalamus-harness-module runner::tests_opencode2_real::account_wait::real_opencode2_routing_capacity_wait_resumes_the_same_run_on_its_account",
     "thalamus-harness-module runner::tests_opencode2_real::account_wait::real_opencode2_routing_capacity_without_opt_in_still_ends_final",
     # The same server started with the module's vault relay switched on and a stand-in vault
@@ -835,6 +837,7 @@ LOCAL_HOST_BINARY = {
     # routing for the account it chose.
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_runs_first_request_goes_out_on_the_account_routing_chose",
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_turns_ending_on_a_provider_refusal_carry_its_class",
+    "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_reports_host_retry_wait",
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_gateway_backs_off_an_upstream_502_but_not_a_refused_connect",
     # The same gateway rig with routing refusing the account, or unreachable: the gateway
     # forwards nothing and each run ends with routing's answer as its error.

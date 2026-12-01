@@ -2281,6 +2281,15 @@ impl Store {
         steps: FinishedSteps,
         finished: std::collections::BTreeMap<String, crate::routing::RunEnd>,
     ) {
+        if let Some(runner) = self
+            .discovery_runner
+            .upgrade()
+            .filter(|_| !finished.is_empty())
+        {
+            for run in finished.keys() {
+                runner.finish_run_wait(session, run);
+            }
+        }
         if let Some(relay) = self
             .routing
             .read()

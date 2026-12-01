@@ -1883,19 +1883,17 @@ fn anthropic_result_content_bytes(content: &Value) -> u64 {
 }
 
 impl Runner {
-    pub(crate) fn publish_capacity_status(
+    pub(super) fn publish_wait_status(
         &self,
         session: &str,
-        pause: Option<crate::routing::CapacityPause>,
+        wait: Option<cortexkit_role_llm_runner::awaits::RunAwaits>,
     ) {
         // `session.head` carries the current run status. Wake existing subscribers
         // to re-read it without writing the in-memory wait to the durable event log.
         let mut states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(state) = states.get_mut(session) {
             let order = state.next_order();
-            let status = cortexkit_role_llm_runner::live::RunStatus::new(
-                pause.map(|pause| pause.awaits(self.now())),
-            );
+            let status = cortexkit_role_llm_runner::live::RunStatus::new(wait);
             let mut event = serde_json::to_value(
                 cortexkit_role_llm_runner::live::LiveEvent::RunStatus(status),
             )

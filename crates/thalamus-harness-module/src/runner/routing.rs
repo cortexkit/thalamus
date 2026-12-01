@@ -436,18 +436,6 @@ impl Runner {
         }
     }
 
-    pub(super) fn capacity_pause(
-        &self,
-        session: &str,
-        run: &str,
-    ) -> Option<crate::routing::CapacityPause> {
-        self.store
-            .routing
-            .read()
-            .unwrap_or_else(|p| p.into_inner())
-            .as_ref()?
-            .capacity_pause(session, run)
-    }
     /// Routing's answer for plugin request `request_id`, asked under the admission id
     /// derived from it ([`crate::routing::admission_id`]): first under the request's attempt
     /// kept so far, then, when routing answers that admission expired unstarted, once more
