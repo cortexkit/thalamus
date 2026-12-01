@@ -455,6 +455,7 @@ async fn real_pi_resumes_a_cut_step_under_the_same_run() {
         .subscribe(&core, &json!({"live_ids": true}))
         .await
         .unwrap();
+    let before = open_tests::captures(rig.mock.1).len();
     let run = open_tests::went_out(
         &runner,
         &core,
@@ -483,6 +484,7 @@ async fn real_pi_resumes_a_cut_step_under_the_same_run() {
     let requests = || {
         open_tests::captures(rig.mock.1)
             .into_iter()
+            .skip(before)
             .filter_map(|row| row["raw_body"].as_str().map(str::to_owned))
             .collect::<Vec<_>>()
     };
@@ -726,7 +728,7 @@ impl Rig {
     }
 }
 
-/// A run's status, once it is no longer active, read through `runner`.
+/// A run's status once it is neither running nor waiting to run.
 async fn ended(
     runner: &crate::runner::Runner,
     core: &crate::runner::Binding,
@@ -738,7 +740,10 @@ async fn ended(
         let status = open_tests::call_as(runner, core, "run.status", json!({"run_id": run_id}))
             .await
             .unwrap();
-        if !matches!(status["state"].as_str(), Some("active" | "pending")) {
+        if !matches!(
+            status["state"].as_str(),
+            Some("active" | "pending" | "paused")
+        ) {
             return status;
         }
         assert!(Instant::now() < deadline, "the run never ended: {status}");

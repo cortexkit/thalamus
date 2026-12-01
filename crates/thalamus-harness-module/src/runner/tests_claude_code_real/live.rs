@@ -883,16 +883,37 @@ async fn real_claude_code_each_senders_send_starts_a_row_naming_it() {
 #[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 #[cfg(unix)]
 async fn real_claude_code_resumes_a_cut_step_under_the_same_run() {
-    let rig = Rig::start("claude-code-resume-cut").await;
+    resume_cut_step("claude-code-resume-cut", false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[cfg(unix)]
+async fn real_claude_code_resumes_a_cut_step_with_a_compaction_provider() {
+    resume_cut_step("claude-code-resume-view", true).await;
+}
+
+#[cfg(unix)]
+async fn resume_cut_step(name: &str, with_compaction: bool) {
+    let rig = Rig::start(name).await;
     rig.runner.set_resume_after_restart(true);
+    let mut launch_plan = plan();
+    if with_compaction {
+        super::super::test_providers::attach_to_runner(
+            &rig.runner,
+            &rig.store,
+            &Arc::new(super::super::test_providers::Mc::default()),
+        );
+        launch_plan["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
+    }
     let routed = rig.route_through_gateway().await;
-    let binding = rig.binding("cc-resume-cut");
+    let binding = rig.binding(name);
     routed.answer([answer("msg_resume_ready", "Ready.", None)]);
     let ready = rig
         .turn(
             &binding,
             json!({
-                "prompt": "get ready", "send_id": "ready", "model": model(), "plan": plan()
+                "prompt": "get ready", "send_id": "ready", "model": model(), "plan": launch_plan
             }),
         )
         .await;
@@ -924,6 +945,27 @@ async fn real_claude_code_resumes_a_cut_step_under_the_same_run() {
     })
     .await
     .expect("the cut attempt never streamed text");
+    let print = |phase: &str, rows: &[Value]| {
+        for row in rows {
+            let projected = json!({"type": row["type"], "isMeta": row["isMeta"], "uuid": row["uuid"],
+                "parentUuid": row["parentUuid"], "content": row["message"]["content"]});
+            let clean = projected
+                .to_string()
+                .replace(rig.root.to_str().unwrap(), "<rig>");
+            eprintln!("{phase}: {clean}");
+        }
+    };
+    let before = super::session_rows(&rig, &binding);
+    let anchor = before
+        .iter()
+        .rposition(|row| {
+            row["type"] == "user"
+                && row["message"]["content"]
+                    .to_string()
+                    .contains("resume this Claude step")
+        })
+        .unwrap();
+    print("before cut", &before[anchor..]);
     let reference = binding.session_ref().unwrap();
     rig.host.kill_process(&reference);
     *routed.upstream.pace.lock().unwrap() = None;
@@ -935,6 +977,13 @@ async fn real_claude_code_resumes_a_cut_step_under_the_same_run() {
         }
     })
     .await;
+    let after = super::session_rows(&rig, &binding);
+    let shared = before
+        .iter()
+        .zip(&after)
+        .take_while(|(a, b)| a == b)
+        .count();
+    print("after cut", &after[shared..]);
     let requests: Vec<_> = routed.upstream.received.lock().unwrap()[asked..]
         .iter()
         .map(|got| String::from_utf8(got.body.clone()).unwrap())
