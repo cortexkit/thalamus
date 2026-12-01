@@ -607,6 +607,7 @@ async fn a_run_its_process_exit_ended_ends_once_after_its_rows() {
 /// started again, written here as recovery writes it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_sealed_runs_later_rows_are_served_and_publish_nothing() {
+    use store::tool_call_records::{CallState, ToolCallRecord};
     for (name, crash, reason) in [
         ("cc-live-shutdown", false, "runner_shutdown"),
         ("cc-live-crash", true, "runner_crash"),
@@ -637,24 +638,42 @@ async fn a_sealed_runs_later_rows_are_served_and_publish_nothing() {
             .as_str()
             .unwrap()
             .to_owned();
+        // The provider received the call, but the runner has no result at the seal.
+        // A run with no unanswered dispatch at the seal would instead continue.
+        let key = "msg_sealed/toolu_sealed";
+        assert!(rig
+            .runner
+            .record_tool_call(
+                &reference,
+                &ToolCallRecord {
+                    call_key: key.into(),
+                    tool_call_id: "toolu_sealed".into(),
+                    incarnation: "this".into(),
+                    provider: "prefrontal-core".into(),
+                    tool_route: None,
+                    tool: "echo".into(),
+                    schema_pin: "pin-sealed".into(),
+                    args_digest: "digest".into(),
+                    args: None,
+                    execution_mode: None,
+                    scope: "{}".into(),
+                    deadline_at: rig.runner.now() + 100_000,
+                    state: CallState::Dispatched,
+                    outcome: None,
+                    provider_key: key.into(),
+                    dispatches: 1,
+                    withdrawal: None,
+                }
+            )
+            .unwrap());
         if crash {
             rig.restart().await;
-            let now = rig.runner.now();
             rig.runner
-                .store
-                .write(&reference, |tx| {
-                    let mut sealed = tx.run_state::<RunRecord>(&run)?.unwrap();
-                    sealed.state = "interrupted".into();
-                    sealed.reason = Some(RUNNER_CRASH.into());
-                    sealed.ended_at = Some(now);
-                    tx.put_run(&run, &sealed)?;
-                    tx.event(json!({"event": "run_ended", "run_id": run,
-                        "state": sealed.state, "reason": sealed.reason}));
-                    Ok(())
-                })
+                .seal_session_restart(&reference, RUNNER_CRASH)
+                .await
                 .unwrap();
         } else {
-            let _ = rig.runner.shutdown().await;
+            rig.runner.shutdown().await.unwrap();
             rig.restart().await;
             rig.runner
                 .store

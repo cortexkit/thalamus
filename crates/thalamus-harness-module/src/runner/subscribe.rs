@@ -1076,6 +1076,7 @@ struct IntakeMembers {
     /// The host session id, which decides whether the session moved here without its
     /// tag ledger ([`Runner::tags_moved`]).
     native_id: Option<String>,
+    excluded_message_ids: Option<std::collections::BTreeSet<String>>,
 }
 
 impl IntakeMembers {
@@ -1088,6 +1089,7 @@ impl IntakeMembers {
         "$.frozen",
         "$.project_root",
         "$.host.native_id",
+        "$.excluded_message_ids",
     ];
 }
 
@@ -1972,10 +1974,11 @@ impl Runner {
         if record.expired_at.is_some() {
             return Err("expired");
         }
-        if self.resume_after_restart() {
-            let excluded = self
-                .excluded_host_messages(session)
-                .map_err(super::window::unreadable!())?;
+        if let Some(excluded) = record
+            .excluded_message_ids
+            .as_ref()
+            .filter(|_| self.resume_after_restart())
+        {
             batch.batch.retain(|frame| {
                 !frame["event"]["mid"]
                     .as_str()

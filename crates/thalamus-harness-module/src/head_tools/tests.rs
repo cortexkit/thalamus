@@ -942,13 +942,9 @@ async fn check_restarted_held_call_waiting_pace(reads_fail: bool, unanswered: bo
     assert_eq!(hosted.runs("bash"), 1);
 }
 
-/// The module ends while a call of a tool its provider declares pure is out, and the
-/// call's answer goes with it. The next run sends the call again at once, under a key of
-/// its own (a provider never runs a key twice), counted in the same record, and the
-/// host's `execute` with the original key is answered the new sending's outcome. It is
-/// sent again once only.
-#[tokio::test]
-async fn a_lost_pure_call_is_sent_again_once_under_a_derived_key() {
+/// A lost read-only call is retried once under a fresh key, only after the host asks again.
+#[tokio::test(start_paused = true)]
+async fn a_lost_pure_call_waits_for_the_host_before_retrying_under_a_derived_key() {
     let hosted = hosted().await;
     hosted.bash_is(ExecutionMode::Pure);
     hosted.bash_answers(json!({"content": [{"type": "text", "text": "READ"}]}));
@@ -966,14 +962,14 @@ async fn a_lost_pure_call_is_sent_again_once_under_a_derived_key() {
     });
     gate.add_permits(10);
     let restarted = hosted.restarted();
-    // Sent again at start, before the host asks.
-    tokio::time::timeout(Duration::from_secs(30), async {
-        while hosted.runs("bash") < 2 {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-        }
-    })
-    .await
-    .expect("the lost call was sent again at start");
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    assert_eq!(hosted.sent_keys("bash"), ["msg_1/call_12"]);
+    let inherited = hosted.record("msg_1/call_12").unwrap();
+    assert_eq!(
+        (inherited.dispatches, inherited.state),
+        (1, CallState::Dispatched)
+    );
+    assert_eq!(inherited.outcome, None);
     let answer = hosted
         .call_on(&restarted, ToolOp::Execute, &call)
         .await

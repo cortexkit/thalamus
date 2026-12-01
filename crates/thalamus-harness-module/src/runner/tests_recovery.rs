@@ -372,14 +372,12 @@ async fn a_cancelled_subscription_is_answered_with_a_terminal_frame() {
     let _ = control.await;
 }
 
-/// The runs a held host had taken end `interrupted` with the reason its holder's evidence
-/// names, each with its `run_ended`, once: here the shared OpenCode 2 server's. A Pi
-/// head's end reaches only the sessions on its own session file, so it leaves this run
-/// alone.
+/// A lost host pauses its taken runs, not runs on other hosts. Reporting the host's
+/// exit twice still leaves one run to continue.
 #[tokio::test]
-async fn a_held_hosts_end_ends_its_taken_runs_with_its_reason() {
+async fn a_held_hosts_end_pauses_only_its_taken_runs() {
     use super::held_ends::{HeldHost, HOLDER_LOST, KEEPER_LOST};
-    let f = fixture();
+    let mut f = fixture();
     let sent = f
         .call(&owner(), "session.send", send("hello", "a"))
         .await
@@ -387,15 +385,12 @@ async fn a_held_hosts_end_ends_its_taken_runs_with_its_reason() {
     let key = owner().session_ref().unwrap();
     f.handover_finished(&key).await;
     f.observe(&key).await;
-    let run = |f: &Fixture| {
-        let runs: Vec<RunRecord> = f.runner.store.read(&key, |tx| tx.runs()).unwrap();
-        let run = runs
-            .into_iter()
-            .find(|run| run.run_id == sent["run_id"])
-            .unwrap();
-        (run.state, run.reason)
-    };
-    assert_eq!(run(&f), ("active".to_owned(), None));
+    let params = json!({"run_id": sent["run_id"]});
+    let active = f
+        .call(&owner(), "run.status", params.clone())
+        .await
+        .unwrap();
+    assert_eq!(active["state"], "active", "{active}");
     let elsewhere = HeldHost::PiHead("/nowhere/session.jsonl".into());
     assert!(f
         .runner
@@ -403,27 +398,25 @@ async fn a_held_hosts_end_ends_its_taken_runs_with_its_reason() {
         .await
         .unwrap()
         .is_empty());
-    assert_eq!(run(&f), ("active".to_owned(), None));
+    assert_eq!(
+        f.call(&owner(), "run.status", params.clone())
+            .await
+            .unwrap(),
+        active
+    );
     let ended = f
         .runner
         .end_held_runs(&HeldHost::Opencode2, HOLDER_LOST)
         .await
         .unwrap();
-    assert_eq!(ended, [sent["run_id"].as_str().unwrap()]);
-    assert_eq!(
-        run(&f),
-        ("interrupted".to_owned(), Some(HOLDER_LOST.to_owned()))
-    );
-    let events = f.runner.store.events_after(&key, None, 1000).unwrap();
-    let run_ended = |reason: &str| {
-        events.iter().any(|(_, event)| {
-            event["event"] == "run_ended"
-                && event["run_id"] == sent["run_id"]
-                && event["state"] == "interrupted"
-                && event["reason"] == reason
-        })
-    };
-    assert!(run_ended(HOLDER_LOST), "no run_ended for the ended run");
+    assert!(ended.is_empty(), "{ended:?}");
+    let paused = f
+        .call(&owner(), "run.status", params.clone())
+        .await
+        .unwrap();
+    assert_eq!(paused["state"], "paused", "{paused}");
+    assert_eq!(paused["awaits"]["party"], "runner", "{paused}");
+    assert_eq!(paused["awaits"]["reason"], "restart", "{paused}");
     // A second report of the same end finds nothing left to end.
     assert!(f
         .runner
@@ -432,9 +425,10 @@ async fn a_held_hosts_end_ends_its_taken_runs_with_its_reason() {
         .unwrap()
         .is_empty());
     assert_eq!(
-        run(&f),
-        ("interrupted".to_owned(), Some(HOLDER_LOST.to_owned()))
+        f.call(&owner(), "run.status", params).await.unwrap(),
+        paused
     );
+    finish_after_restart(&mut f, &key, &sent["run_id"]).await;
 }
 
 /// Each end a holder records maps to the one run reason it means.
@@ -456,12 +450,43 @@ fn each_recorded_holder_end_maps_to_its_run_reason() {
     assert_eq!(HOST_GONE_AT_START, "host_gone_at_start");
 }
 
-/// A stop that keeps every host but Claude Code seals only Claude Code's sessions: an
-/// active run of another harness stays active through that seal, and the same seal named
-/// for its own harness ends it `interrupted`/`runner_shutdown`, with its `run_ended`.
+async fn finish_after_restart(f: &mut Fixture, session: &str, run_id: &Value) {
+    let endings = |f: &Fixture| {
+        f.runner
+            .event_log(session)
+            .into_iter()
+            .filter(|event| event["event"] == "run_ended" && &event["run_id"] == run_id)
+            .collect::<Vec<_>>()
+    };
+    assert!(endings(f).is_empty());
+    let native = f.host.only();
+    f.host.stop_turn(&native);
+    f.restart();
+    let mut guard = Some(f.runner.lock(session).await);
+    assert!(!f
+        .runner
+        .try_restart_turn(session, &mut guard)
+        .await
+        .unwrap());
+    drop(guard);
+    f.host.answer(&native, "answer after restart");
+    f.observe(session).await;
+    let result = f
+        .call(&owner(), "run.result", json!({"run_id": run_id}))
+        .await
+        .unwrap();
+    assert_eq!(result["state"], "completed", "{result}");
+    assert_eq!(result["final_message"]["text"], "answer after restart");
+    let ended = endings(f);
+    assert_eq!(ended.len(), 1, "{ended:?}");
+    assert_eq!(ended[0]["state"], "completed", "{ended:?}");
+}
+
+/// A stop that keeps every host but Claude Code leaves a run on another harness active.
+/// When the stop is for the run's own harness, that run pauses for restart instead.
 #[tokio::test]
-async fn a_harness_seal_ends_only_that_harness_runs() {
-    let f = fixture();
+async fn a_harness_seal_pauses_only_that_harness_runs() {
+    let mut f = fixture();
     let sent = f
         .call(&owner(), "session.send", send("hello", "a"))
         .await
@@ -469,40 +494,31 @@ async fn a_harness_seal_ends_only_that_harness_runs() {
     let key = owner().session_ref().unwrap();
     f.handover_finished(&key).await;
     f.observe(&key).await;
-    let run = |f: &Fixture| {
-        let runs: Vec<RunRecord> = f.runner.store.read(&key, |tx| tx.runs()).unwrap();
-        let run = runs
-            .into_iter()
-            .find(|run| run.run_id == sent["run_id"])
-            .unwrap();
-        (run.state, run.reason)
-    };
-    assert_eq!(run(&f), ("active".to_owned(), None));
+    let params = json!({"run_id": sent["run_id"]});
+    let active = f
+        .call(&owner(), "run.status", params.clone())
+        .await
+        .unwrap();
+    assert_eq!(active["state"], "active", "{active}");
     f.runner
         .shutdown_harness(crate::claude_code::HARNESS)
         .await
         .unwrap();
-    assert_eq!(run(&f), ("active".to_owned(), None));
+    assert_eq!(
+        f.call(&owner(), "run.status", params.clone())
+            .await
+            .unwrap(),
+        active
+    );
     f.runner
         .shutdown_harness(crate::opencode2::HARNESS)
         .await
         .unwrap();
-    assert_eq!(
-        run(&f),
-        ("interrupted".to_owned(), Some(RUNNER_SHUTDOWN.to_owned()))
-    );
-    let ended = f
-        .runner
-        .store
-        .events_after(&key, None, 1000)
-        .unwrap()
-        .into_iter()
-        .any(|(_, event)| {
-            event["event"] == "run_ended"
-                && event["run_id"] == sent["run_id"]
-                && event["reason"] == RUNNER_SHUTDOWN
-        });
-    assert!(ended, "no run_ended for the sealed run");
+    let paused = f.call(&owner(), "run.status", params).await.unwrap();
+    assert_eq!(paused["state"], "paused", "{paused}");
+    assert_eq!(paused["awaits"]["party"], "runner", "{paused}");
+    assert_eq!(paused["awaits"]["reason"], "restart", "{paused}");
+    finish_after_restart(&mut f, &key, &sent["run_id"]).await;
 }
 
 /// The stop a live module makes, by row. Keeping the hosts seals no held session's run
@@ -513,7 +529,7 @@ async fn a_harness_seal_ends_only_that_harness_runs() {
 #[tokio::test]
 async fn a_stop_keeps_held_runs_or_seals_them_before_any_host_stops() {
     use crate::drain::Row;
-    let f = fixture();
+    let mut f = fixture();
     let sent = f
         .call(&owner(), "session.send", send("hello", "a"))
         .await
@@ -523,10 +539,15 @@ async fn a_stop_keeps_held_runs_or_seals_them_before_any_host_stops() {
     f.observe(&key).await;
     let state = || {
         let runs: Vec<RunRecord> = f.runner.store.read(&key, |tx| tx.runs()).unwrap();
-        runs.into_iter()
+        let run = runs
+            .into_iter()
             .find(|run| run.run_id == sent["run_id"])
-            .unwrap()
-            .state
+            .unwrap();
+        if run.restart_wait().is_some() {
+            "paused".to_owned()
+        } else {
+            run.state
+        }
     };
     assert_eq!(state(), "active");
     let steps = std::sync::Mutex::new(Vec::<String>::new());
@@ -559,10 +580,11 @@ async fn a_stop_keeps_held_runs_or_seals_them_before_any_host_stops() {
         *steps.lock().unwrap(),
         [
             "close_pi:active",
-            "stop_held:interrupted",
-            "stop_claude_code:interrupted"
+            "stop_held:paused",
+            "stop_claude_code:paused"
         ]
     );
+    finish_after_restart(&mut f, &key, &sent["run_id"]).await;
 }
 
 #[tokio::test]
@@ -605,9 +627,12 @@ async fn a_pending_pi_stop_does_not_keep_the_server_from_stopping_after_sealing(
                 .iter()
                 .find(|run| run.run_id == sent["run_id"])
                 .unwrap();
+            let wait = run
+                .restart_wait()
+                .expect("the server stopped before sealing");
             assert_eq!(
-                run.state, "interrupted",
-                "the server stopped before sealing"
+                wait.reason,
+                Some(cortexkit_role_llm_runner::run::RunReason::Restart)
             );
             started.send(()).unwrap();
         }),
@@ -625,8 +650,8 @@ async fn a_pending_pi_stop_does_not_keep_the_server_from_stopping_after_sealing(
 
 /// A terminal stop whose seal runs past `SHUTDOWN_SEAL_BUDGET` (an operation holds a
 /// session's lock and never lets go) still stops the hosts, after the seal gave up and
-/// within the stop's bound. The run the seal didn't reach stays open: the next start ends
-/// it from the holder's record of the stop (`stopped`, which maps to `runner_shutdown`).
+/// within the stop's bound. The run the seal didn't reach stays open for startup to
+/// recover from the holder's record of the stop.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_seal_past_its_budget_still_stops_the_hosts_within_the_stop_bound() {
     use crate::drain::{Row, STOP_BOUND};
@@ -675,8 +700,8 @@ async fn a_seal_past_its_budget_still_stops_the_hosts_within_the_stop_bound() {
 
 #[cfg(target_os = "linux")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn disabled_carried_opencode_is_stopped_and_removed_and_its_run_is_interrupted() {
-    let f = fixture();
+async fn disabled_carried_opencode_is_stopped_and_removed_and_its_run_waits_for_restart() {
+    let mut f = fixture();
     let root = f._dir.path();
     let sent = f
         .call(&owner(), "session.send", send("hello", "before-restart"))
@@ -742,7 +767,14 @@ async fn disabled_carried_opencode_is_stopped_and_removed_and_its_run_is_interru
     crate::wire::disabled_hosts::stop(root, &config, &compat, 2, &secrets, &opened.runner, &health)
         .await;
     assert!(!path.exists(), "the retired holder record survived");
-    assert_eq!(read_run().state, "interrupted");
-    assert_eq!(read_run().reason.as_deref(), Some(RUNNER_SHUTDOWN));
+    let paused = f
+        .call(&owner(), "run.status", json!({"run_id": sent["run_id"]}))
+        .await
+        .unwrap();
+    assert_eq!(paused["state"], "paused", "{paused}");
+    assert_eq!(paused["awaits"]["party"], "runner", "{paused}");
+    assert_eq!(paused["awaits"]["reason"], "restart", "{paused}");
     assert!(reaper.await.unwrap().unwrap().success());
+    // The stand-in runner has OpenCode enabled again.
+    finish_after_restart(&mut f, &key, &sent["run_id"]).await;
 }

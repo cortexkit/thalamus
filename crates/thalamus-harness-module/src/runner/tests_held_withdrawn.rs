@@ -331,11 +331,11 @@ async fn held_ends_a_prompt_withdrawn_a_second_time_reads_not_delivered() {
     assert_eq!(held_by_host(&f, "twice parked"), (0, 0));
 }
 
-/// A steer parked for a turn the server's stop ended starts a run of its own: it leaves the
-/// ended run, goes as a prompt under a new delivery id (never into a tool result or another
-/// run), and runs once. Its send reads delivered with that new run.
+/// A steering prompt still queued on a stopping server leaves its original run.
+/// The runner assigns it a new run instead of injecting it into a retried model step.
+/// It reaches the next host once, after the earlier run resumes and completes.
 #[tokio::test]
-async fn held_ends_a_parked_steer_whose_turn_ended_starts_its_own_run() {
+async fn held_ends_a_parked_steer_whose_turn_was_cut_starts_its_own_run() {
     let f = held_fixture();
     f.host.delivered_steers.store(true, Ordering::SeqCst);
     f.call(&owner(), "session.send", send("long turn", "turn"))
@@ -364,8 +364,16 @@ async fn held_ends_a_parked_steer_whose_turn_ended_starts_its_own_run() {
 
     // The server stops mid-turn; the next one starts idle.
     let ended = end_through(&f, false).await;
-    assert_eq!(ended, vec![turn.run_id.clone()]);
-    f.host.stop_turn(&f.host.only());
+    assert!(ended.is_empty(), "{ended:?}");
+    let paused = f
+        .call(&owner(), "run.status", json!({"run_id":turn.run_id}))
+        .await
+        .unwrap();
+    assert_eq!(paused["state"], "paused", "{paused}");
+    assert_eq!(paused["awaits"]["party"], "runner", "{paused}");
+    assert_eq!(paused["awaits"]["reason"], "restart", "{paused}");
+    let native = f.host.only();
+    f.host.stop_turn(&native);
     let moved = stored_send(&f, "steer");
     assert_ne!(moved.run_id, turn.run_id);
     assert_eq!(moved.delivery, "queue");
@@ -379,6 +387,17 @@ async fn held_ends_a_parked_steer_whose_turn_ended_starts_its_own_run() {
     assert!(!run(&f, &turn.run_id).steers.contains(&moved.send_id));
     assert_eq!(held_by_host(&f, "parked steer"), (0, 0));
 
+    let reference = key();
+    let mut guard = Some(f.runner.lock(&reference).await);
+    assert!(!f
+        .runner
+        .try_restart_turn(&reference, &mut guard)
+        .await
+        .unwrap());
+    drop(guard);
+    f.host.answer(&native, "earlier turn answered");
+    f.observe(&reference).await;
+    assert_eq!(run(&f, &turn.run_id).state, "completed");
     f.observe(&key()).await;
     f.host.answer(&f.host.only(), "steer answered");
     f.observe(&key()).await;

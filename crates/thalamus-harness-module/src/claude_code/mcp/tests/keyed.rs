@@ -627,11 +627,10 @@ async fn a_cancel_after_a_restart_sets_an_earlier_runs_held_call_unknown_and_its
     assert_eq!(hosted.runs("bash"), 1);
 }
 
-/// A call of a tool its provider declares pure, lost with the module run that sent it, is
-/// sent again once when the module starts, under a key of its own, and Claude Code's repeat
-/// of the call is answered that sending's result; a later restart sends nothing more.
+/// A lost read-only call is retried once under a fresh key when Claude Code asks for it again,
+/// not before. A later restart replays that result without sending another call.
 #[tokio::test]
-async fn a_lost_pure_call_is_sent_again_once_when_the_module_starts() {
+async fn a_lost_pure_call_is_sent_again_once_when_claude_code_asks() {
     let hosted = hosted("claude-session-1").await;
     *hosted.provider.execution_modes.lock().unwrap() = vec![(
         "aft".into(),
@@ -652,10 +651,14 @@ async fn a_lost_pure_call_is_sent_again_once_when_the_module_starts() {
     });
     gate.add_permits(10);
     let restarted = hosted.restarted();
-    eventually("the lost call was sent again at start", || {
-        hosted.runs("bash") == 2
-    })
-    .await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(hosted.sent_keys("bash"), ["msg_test/toolu_read"]);
+    let inherited = hosted.record("msg_test/toolu_read").unwrap();
+    assert_eq!(
+        (inherited.dispatches, inherited.state),
+        (1, CallState::Dispatched)
+    );
+    assert_eq!(inherited.outcome, None);
     let served = serve().await;
     let keys = Arc::new(Keys::default());
     let token = served

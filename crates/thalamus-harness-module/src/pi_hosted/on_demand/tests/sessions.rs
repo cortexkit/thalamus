@@ -502,15 +502,29 @@ async fn pi_session_unexpected_exit_parks_but_an_old_notice_cannot_park_its_repl
             .filter(|record| record.parked && record.host.is_none())
     })
     .await;
-    let ended = open_tests::run_end(&rig.runner, &rig.binding, &run).await;
-    assert_eq!(ended["state"], "interrupted", "{ended}");
-    assert_eq!(ended["reason"], "host_exited", "{ended}");
-    let (next, pid, _) = rig
-        .attach_send(
-            rig.send(json!({"send_id":"next", "prompt":"wake"}), None),
-            Some(first.id()),
-        )
-        .await;
+    expect_pi_restart_wait(&open_tests::run_end(&rig.runner, &rig.binding, &run).await);
+    let watcher = rig.runner.spawn_watcher();
+    let (next, pid, token) = rig.spawned(Some(first.id())).await;
+    let (status, opened) = rig.open(&next, &token, "native-id").await;
+    assert_eq!(status, 200, "{opened}");
+    assert_eq!(
+        rig.exchange(&next, "native-id", PI_OUTBOX, json!({"entries":[]}))
+            .await
+            .0,
+        200
+    );
+    assert_eq!(
+        rig.order(&next, "native-id", &opened, &opened["session_token"])
+            .await
+            .0,
+        503
+    );
+    until(|| {
+        rig.rpc(&next, pid)
+            .contains("/thalamus-resume ")
+            .then_some(())
+    })
+    .await;
     rig.runner
         .park_exited_generation(
             &rig.reference,
@@ -525,7 +539,18 @@ async fn pi_session_unexpected_exit_parks_but_an_old_notice_cannot_park_its_repl
     assert!(!record.parked);
     assert_eq!(record.host.unwrap().host.id.0, next.id());
     assert!(alive(pid));
+    rig.journal_prompt(&next, true).await;
+    let end = open_tests::run_end(&rig.runner, &rig.binding, &run).await;
+    assert_eq!(end["state"], "completed", "{end}");
+    watcher.abort();
+    assert!(watcher.await.unwrap_err().is_cancelled());
     rig.close().await;
+}
+
+fn expect_pi_restart_wait(status: &Value) {
+    assert_eq!(status["state"], "paused", "{status}");
+    assert_eq!(status["awaits"]["party"], "runner", "{status}");
+    assert_eq!(status["awaits"]["reason"], "restart", "{status}");
 }
 
 #[tokio::test]
@@ -624,7 +649,7 @@ async fn pi_session_unlanded_prompt_wakes_after_its_holder_exits() {
 }
 
 #[tokio::test]
-async fn pi_session_with_broken_stdin_stops_and_ends_its_run() {
+async fn pi_session_with_broken_stdin_stops_and_pauses_its_run() {
     let rig = SessionRig::new();
     pi_that_closes_stdin_mid_line(&rig);
     let (first, pid, _) = rig.first_prompt().await;
@@ -634,15 +659,15 @@ async fn pi_session_with_broken_stdin_stops_and_ends_its_run() {
     let send = tokio::spawn(async move { rpc.call(long_stdin_line(), WAIT).await });
     let stopped = tokio::time::timeout(Duration::from_secs(8), first.wait_stopped()).await;
     let was_live = alive(pid);
-    let ended = if matches!(stopped, Ok(true)) {
-        Some(open_tests::run_end(&rig.runner, &rig.binding, &run).await)
-    } else {
-        None
-    };
+    assert!(
+        matches!(stopped, Ok(true)),
+        "the broken holder did not stop"
+    );
+    let paused = open_tests::run_end(&rig.runner, &rig.binding, &run).await;
     rig.close().await;
     assert!(send.await.unwrap().is_err());
     assert!(!was_live, "Pi survived a partially written stdin line");
-    assert_eq!(ended.unwrap()["reason"], "host_stdin_broken");
+    expect_pi_restart_wait(&paused);
 }
 
 #[tokio::test]

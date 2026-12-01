@@ -980,8 +980,8 @@ async fn routing_capacity_gateway_wait_stays_refused_when_its_run_ends() {
 
 #[tokio::test]
 async fn routing_capacity_explicit_run_stop_does_not_invite_a_retry() {
-    for state in ["cancelled", "interrupted"] {
-        let (f, binding, session, fake) = started(false).await;
+    for state in ["cancelled", "paused"] {
+        let (mut f, binding, session, fake) = started(false).await;
         *fake.answer.lock().unwrap() = Err(crate::routing::tests::capacity_refusal_sample());
         let run = f.runner.active_run_id(&session).unwrap();
         let _ = f
@@ -1000,8 +1000,28 @@ async fn routing_capacity_explicit_run_stop_does_not_invite_a_retry() {
         let (status, head) = read_end(&f, &binding, &run).await;
         assert_eq!(status["state"], state, "{status}");
         assert!(status.get("error").is_none(), "{status}");
-        assert!(status.get("awaits").is_none(), "{status}");
         assert!(head.get("last_run_error").is_none(), "{head}");
+        if state == "cancelled" {
+            assert!(status.get("awaits").is_none(), "{status}");
+        } else {
+            assert_eq!(status["awaits"]["party"], "runner", "{status}");
+            assert_eq!(status["awaits"]["reason"], "restart", "{status}");
+            let native = f.host.only();
+            f.host.stop_turn(&native);
+            f.restart();
+            let mut guard = Some(f.runner.lock(&session).await);
+            assert!(!f
+                .runner
+                .try_restart_turn(&session, &mut guard)
+                .await
+                .unwrap());
+            drop(guard);
+            f.host.answer(&native, "answer after restart");
+            f.observe(&session).await;
+            let (after, head) = read_end(&f, &binding, &run).await;
+            assert_eq!(after["state"], "completed", "{after}");
+            assert!(head.get("last_run_error").is_none(), "{head}");
+        }
     }
 }
 

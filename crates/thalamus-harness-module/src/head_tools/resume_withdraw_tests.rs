@@ -77,50 +77,41 @@ fn withdraws(hosted: &Hosted) -> Vec<Value> {
         .collect()
 }
 
-#[tokio::test(start_paused = true)]
-async fn inherited_withdrawal_log_omits_the_provider_reply() {
-    for (reply, kind) in [
-        (
-            r#"{"answer":"completed","result":"WITHDRAWAL_REPLY_SECRET"}"#,
-            "bad_member",
-        ),
-        (r#"{"answer":"WITHDRAWAL_REPLY_SECRET"}"#, "unclassified"),
-    ] {
-        let hosted = hosted().await;
-        let call = bash("call_inherited", json!({"command":"touch notes"}));
-        let record = seed(&hosted, &call, &scope(&hosted));
-        hosted.provider.withdraw_replies.lock().unwrap().insert(
-            "aft".into(),
-            [Ok(serde_json::from_str(reply).unwrap())].into(),
-        );
-        let log = crate::native_tools::test_log::Log::default();
-        let _capture = log.enter();
-        let tools = hosted.restarted();
-        tokio::time::timeout(Duration::from_secs(8), async {
-            while !hosted
-                .provider
-                .requests
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|(module, body)| module == "aft" && body["name"] == "late_results")
-            {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap();
+async fn assert_inherited_dispatch_stays_fenced(hosted: &Hosted, record: &ToolCallRecord) {
+    let _tools = hosted.restarted();
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    assert!(withdraws(hosted).is_empty());
+    assert!(!hosted
+        .provider
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(provider, body)| { provider == "aft" && body["name"] == "late_results" }));
+    assert_eq!(hosted.runs("bash"), 0);
+    let saved = hosted.record(&record.call_key).unwrap();
+    assert_eq!(saved.state, CallState::Dispatched);
+    assert_eq!(saved.dispatches, 1);
+    assert_eq!(saved.provider_key, record.provider_key);
+    assert_eq!(saved.outcome, None);
+    assert_eq!(saved.withdrawal, None);
+}
 
-        let events = log.events("an inherited call's withdrawal returned an unreadable answer");
-        assert_eq!(events.len(), 1);
-        let logged = &events[0];
-        assert!(!logged.to_string().contains("WITHDRAWAL_REPLY_SECRET"));
-        assert!(logged.get("answer").is_none());
-        assert_eq!(logged["decode_kind"], kind);
-        assert_eq!(logged["reply_bytes"], reply.len());
-        hosted.late_result(&record.call_key, "LATE RESULT");
-        wait(&hosted, &tools, &call).await;
-    }
+#[tokio::test(start_paused = true)]
+async fn inherited_dispatch_does_not_read_or_log_a_withdrawal_reply() {
+    let hosted = hosted().await;
+    let call = bash("call_inherited", json!({"command":"touch notes"}));
+    let record = seed(&hosted, &call, &scope(&hosted));
+    hosted.provider.withdraw_replies.lock().unwrap().insert(
+        "aft".into(),
+        [Ok(json!({"answer":"WITHDRAWAL_REPLY_SECRET"}))].into(),
+    );
+    let log = crate::native_tools::test_log::Log::default();
+    let _capture = log.enter();
+    assert_inherited_dispatch_stays_fenced(&hosted, &record).await;
+    assert!(log
+        .events("an inherited call's withdrawal returned an unreadable answer")
+        .is_empty());
 }
 
 fn route_error(code: &str) -> Outcome {
@@ -248,175 +239,35 @@ async fn restart_resumes_withdraw_pending_instead_of_waiting_for_a_late_result()
 }
 
 #[tokio::test(start_paused = true)]
-async fn inherited_dispatch_withdraw_settles_each_decisive_answer_before_reply() {
+async fn inherited_dispatch_is_not_withdrawn_even_if_the_provider_could_settle_it() {
+    let hosted = hosted().await;
+    let call = bash("call_inherited", json!({"command":"touch notes"}));
+    let mut original_scope = scope(&hosted);
+    original_scope.epoch += 1;
+    let record = seed(&hosted, &call, &original_scope);
     let retained = json!({"content":[{"type":"text","text":"ORIGINAL RESULT"}]});
-    for (body, expected, text) in [
-        (
-            json!({"answer":"withdrawn"}),
-            "call_not_run",
-            "did not run, so it is safe to repeat",
-        ),
-        (
-            json!({"answer":"refused","reason":"future_reason"}),
-            "call_not_run",
-            "did not run, so it is safe to repeat",
-        ),
-        (
+    hosted.provider.withdraw_replies.lock().unwrap().insert(
+        "aft".into(),
+        [Ok(
             json!({"answer":"completed","result_retained":true,"result":retained}),
-            "completed",
-            "ORIGINAL RESULT",
-        ),
-        (
-            json!({"answer":"completed","result_retained":false,"outcome":"succeeded"}),
-            "completed",
-            "only the call outcome: succeeded",
-        ),
-        (
-            json!({"answer":"already_started","outcome":"failed"}),
-            "completed",
-            "only the call outcome: failed",
-        ),
-        (
-            json!({"answer":"unknown_call"}),
-            "result_lost",
-            "may have run",
-        ),
-    ] {
-        let hosted = hosted().await;
-        let call = bash("call_inherited", json!({"command":"touch notes"}));
-        let mut original_scope = scope(&hosted);
-        original_scope.epoch += 1;
-        let record = seed(&hosted, &call, &original_scope);
-        let recovered = if expected == "call_not_run" && body["answer"] == "withdrawn" {
-            vec![Err(route_error("scope_not_synced")), Ok(body.clone())]
-        } else {
-            vec![Ok(body.clone())]
-        };
-        let attempts = recovered.len();
-        hosted
-            .provider
-            .withdraw_replies
-            .lock()
-            .unwrap()
-            .insert("aft".into(), recovered.into());
-        let tools = hosted.restarted();
-        let answer = wait(&hosted, &tools, &call).await;
-        let result = &answer["result"];
-        assert!(result.to_string().contains(text), "{body}: {answer}");
-        let saved = hosted.record(&record.call_key).unwrap();
-        match expected {
-            "result_lost" => {
-                assert_eq!(saved.state, CallState::Unknown);
-                assert_eq!(result["outcome"], "outcome_unknown");
-                assert_eq!(result["code"], "result_lost");
-            }
-            _ => {
-                assert_eq!(saved.state, CallState::Done);
-                assert_eq!(saved.outcome.as_ref(), Some(result));
-                if expected == "completed" {
-                    assert_eq!(result["outcome"], "completed");
-                } else {
-                    assert_eq!(result["outcome"], "provider_error");
-                    assert_eq!(result["code"], expected);
-                }
-            }
-        }
-        assert!(!saved.stopped_unanswered());
-        assert_eq!(saved.dispatches, 1);
-        assert_eq!(
-            hosted
-                .call_on(&hosted.restarted(), ToolOp::Execute, &call)
-                .await,
-            Ok(answer)
-        );
-        assert_eq!(hosted.runs("bash"), 0);
-        assert_eq!(
-            withdraws(&hosted),
-            vec![
-                json!({"name":"tool.withdraw", "arguments":{
-                    "call_key":record.provider_key, "carrier":format!("reserved:{}", crate::MODULE_ID)
-                }});
-                attempts
-            ]
-        );
-        assert!(hosted
-            .provider
-            .opened
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|(module, bind, scope)| {
-                module == "aft" && bind.as_deref() == Some(SESSION) && scope == &original_scope
-            }));
-    }
+        )]
+        .into(),
+    );
+    assert_inherited_dispatch_stays_fenced(&hosted, &record).await;
+    assert!(!hosted
+        .provider
+        .opened
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(module, _, opened_scope)| { module == "aft" && opened_scope == &original_scope }));
 }
 
 #[tokio::test(start_paused = true)]
-async fn inherited_dispatch_withdraw_without_an_outcome_waits_for_the_late_result() {
-    for (label, replies) in [
-        (
-            "started",
-            vec![Ok(json!({"answer":"already_started","outcome":"unknown"}))],
-        ),
-        ("transient", vec![Err(route_error("module_warming")); 3]),
-        ("terminal", vec![Err(route_error("withdraw_not_permitted"))]),
-        ("unsupported", vec![Err(route_error("unknown_operation"))]),
-        ("unanswered", vec![Err(Outcome::DeadlineExceeded); 3]),
-        (
-            "unclassified",
-            vec![Ok(json!({"answer":"future_answer","detail":42}))],
-        ),
-        ("malformed", vec![Ok(json!({"answer":"completed"}))]),
-    ] {
-        let hosted = hosted().await;
-        let call = bash("call_inherited", json!({"command":"touch notes"}));
-        let record = seed(&hosted, &call, &scope(&hosted));
-        let attempts = replies.len();
-        hosted
-            .provider
-            .withdraw_replies
-            .lock()
-            .unwrap()
-            .insert("aft".into(), replies.into());
-        let tools = hosted.restarted();
-        tokio::time::timeout(Duration::from_secs(8), async {
-            while !hosted
-                .provider
-                .requests
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|(module, body)| module == "aft" && body["name"] == "late_results")
-            {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .unwrap_or_else(|_| panic!("{label}: did not start waiting for late results"));
-        assert_eq!(withdraws(&hosted).len(), attempts, "{label}");
-        assert_eq!(
-            hosted.record(&record.call_key).unwrap().state,
-            CallState::Dispatched,
-            "{label}"
-        );
-        hosted.late_result(&record.call_key, "LATE RESULT");
-        let answer = wait(&hosted, &tools, &call).await;
-        assert_eq!(
-            answer["result"]["result"]["content"][0]["text"], "LATE RESULT",
-            "{label}"
-        );
-        let saved = hosted.record(&record.call_key).unwrap();
-        assert_eq!(saved.state, CallState::Done, "{label}");
-        assert_eq!(saved.outcome.as_ref(), Some(&answer["result"]));
-        assert_eq!(saved.dispatches, 1, "{label}");
-        assert!(!saved.stopped_unanswered(), "{label}");
-        assert_eq!(
-            hosted
-                .call_on(&hosted.restarted(), ToolOp::Execute, &call)
-                .await,
-            Ok(answer)
-        );
-        assert_eq!(hosted.runs("bash"), 0, "{label}");
-        assert_eq!(withdraws(&hosted).len(), attempts, "{label}");
-    }
+async fn inherited_dispatch_does_not_collect_a_late_result_before_custody_is_known() {
+    let hosted = hosted().await;
+    let call = bash("call_inherited", json!({"command":"touch notes"}));
+    let record = seed(&hosted, &call, &scope(&hosted));
+    hosted.late_result(&record.call_key, "LATE RESULT");
+    assert_inherited_dispatch_stays_fenced(&hosted, &record).await;
 }

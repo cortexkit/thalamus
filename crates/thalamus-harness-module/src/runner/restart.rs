@@ -443,13 +443,9 @@ impl Runner {
         session_ref: &str,
         answer: &mut Value,
     ) -> Result<(), Error> {
-        if self.resume_after_restart() {
-            if let Some(session) = self
-                .store
-                .snapshot(session_ref, |tx| tx.session::<SessionRecord>())?
-            {
-                session.answer_message_exclusions(answer);
-            }
+        let excluded = self.excluded_host_messages(session_ref)?;
+        if !excluded.is_empty() {
+            answer["excluded_message_ids"] = json!(excluded);
         }
         Ok(())
     }
@@ -532,12 +528,6 @@ fn indeterminate_calls(
         }
     }
     Ok(ids.into_iter().collect())
-}
-
-impl SessionRecord {
-    fn answer_message_exclusions(&self, answer: &mut Value) {
-        answer["excluded_message_ids"] = json!(self.excluded_message_ids);
-    }
 }
 
 #[cfg(test)]

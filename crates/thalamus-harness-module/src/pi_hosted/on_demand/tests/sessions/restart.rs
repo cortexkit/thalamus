@@ -382,18 +382,13 @@ async fn pi_session_restart_stops_a_holder_with_a_partially_written_stdin_line()
         .unwrap();
     let was_live = alive(pid);
     let adopted = next.host.session_generation(first.id()).is_some();
-    let ended = if !was_live {
-        Some(open_tests::run_end(&next.runner, &rig.binding, &run).await)
-    } else {
-        None
-    };
-    hosted.shutdown().await;
     assert!(
         !was_live,
         "startup kept Pi after a partially written stdin line"
     );
     assert!(!adopted);
-    assert_eq!(ended.unwrap()["reason"], "host_stdin_broken");
+    expect_pi_restart_wait(&open_tests::run_end(&next.runner, &rig.binding, &run).await);
+    hosted.shutdown().await;
 }
 
 #[tokio::test]
@@ -458,13 +453,11 @@ async fn pi_session_restart_without_hosted_heads_stops_busy_holders_and_parks_th
     );
     let parked = next.runner.session(&rig.reference).unwrap().unwrap();
     assert!(parked.parked && parked.host.is_none());
-    let end = open_tests::run_end(&next.runner, &rig.binding, &run).await;
-    assert_eq!(end["state"], "interrupted", "{end}");
-    assert_eq!(end["reason"], "runner_shutdown", "{end}");
+    expect_pi_restart_wait(&open_tests::run_end(&next.runner, &rig.binding, &run).await);
 }
 
 #[tokio::test]
-async fn pi_session_restart_without_survival_seals_the_run_and_wakes_on_the_same_file() {
+async fn pi_session_restart_without_survival_resumes_the_run_on_the_same_file() {
     let mut rig = SessionRig::new();
     let (first, pid, _) = rig.first_prompt().await;
     rig.journal_prompt(&first, false).await;
@@ -477,16 +470,9 @@ async fn pi_session_restart_without_survival_seals_the_run_and_wakes_on_the_same
     let hosted = start_with(next.settings(&rig));
     rig.supervisor = next.host.session_supervisor().unwrap();
     rig.supervisor.await_startup().await.unwrap();
-    let end = open_tests::run_end(&next.runner, &rig.binding, &run).await;
-    assert_eq!(end["state"], "interrupted", "{end}");
-    assert_eq!(end["reason"], "runner_shutdown", "{end}");
-    rig.runner = next.runner.clone();
-    rig.host = next.host.clone();
-    let mut send = rig.send(
-        json!({"send_id":"next", "prompt":"wake on the same file"}),
-        None,
-    );
-    let (second, pid, token) = rig.await_spawn(Some(first.id()), &mut send).await;
+    expect_pi_restart_wait(&open_tests::run_end(&next.runner, &rig.binding, &run).await);
+    let watcher = next.runner.spawn_watcher();
+    let (second, pid, token) = rig.spawned(Some(first.id())).await;
     assert!(alive(pid));
     assert_eq!(
         second.request.paths.session_file,
@@ -501,10 +487,18 @@ async fn pi_session_restart_without_survival_seals_the_run_and_wakes_on_the_same
         "tool_order":{"generation":opened["surface_generation"],"names":[]},
     })).await;
     assert_eq!(status.as_u16(), 503, "{watch}");
-    tokio::time::timeout(WAIT, send)
-        .await
-        .unwrap()
-        .unwrap()
-        .unwrap();
+    until(|| {
+        rig.rpc(&second, pid)
+            .contains("/thalamus-resume ")
+            .then_some(())
+    })
+    .await;
+    write_journal_prompt(&second, true);
+    next.endpoint.take_in(&rig.reference, false).await.unwrap();
+    next.runner.host_reported(&rig.reference).await;
+    let end = open_tests::run_end(&next.runner, &rig.binding, &run).await;
+    assert_eq!(end["state"], "completed", "{end}");
+    watcher.abort();
+    assert!(watcher.await.unwrap_err().is_cancelled());
     hosted.shutdown().await;
 }
