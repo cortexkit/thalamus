@@ -117,8 +117,9 @@ async fn real_claude_code_records_refusal_and_retry_payer_sample() {
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
     let mut messages = Vec::new();
-    for (row, (reason, cache_read, cache_write)) in
-        records.iter().zip([("refusal", 12, 0), ("end_turn", 0, 12)])
+    for (row, (reason, cache_read, cache_write)) in records
+        .iter()
+        .zip([("refusal", 12, 0), ("end_turn", 0, 12)])
     {
         let id = row["step_ref"].as_str().unwrap();
         let matching: Vec<_> = entries

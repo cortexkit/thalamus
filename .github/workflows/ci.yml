@@ -231,6 +231,10 @@ jobs:
         if: ${{ !cancelled() }}
         run: python3 probes/file_sizes.py
 
+      - name: Tracked paths leave room for a Windows checkout
+        if: ${{ !cancelled() }}
+        run: python3 probes/path_lengths.py
+
       # Keep integration tests from launching production-named binaries beside the live module.
       - name: Test binaries use development names
         if: ${{ !cancelled() }}
@@ -257,9 +261,8 @@ jobs:
         if: ${{ !cancelled() }}
         run: python3 -m unittest discover -s probes/opencode -p 'test_*.py'
 
-      # The repository scans (external path dependencies, ignored-test registry,
-      # test names) run on planted inputs here, so a scan that stops refusing
-      # what it exists to refuse fails before a landing relies on it.
+      # Prove the scans refuse planted violations: forbidden dependencies, overlong
+      # paths, oversized sources, unregistered ignored tests and production binary names.
       - name: Repository scan tests
         if: ${{ !cancelled() }}
         run: python3 -m unittest probes/test_scan_controls.py probes/test_ckdev_test_names.py probes/test_file_sizes.py

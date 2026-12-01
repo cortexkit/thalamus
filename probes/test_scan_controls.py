@@ -2,15 +2,48 @@
 
 import contextlib
 import io
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from probes import ckdev_test_names, ignored_unit_tests, no_duplicate_subc, no_external_path_deps
+from probes import (
+    ckdev_test_names,
+    ignored_unit_tests,
+    no_duplicate_subc,
+    no_external_path_deps,
+    path_lengths,
+)
 
 
 class ScanControls(unittest.TestCase):
+    def test_path_length_probe_refuses_overlong_tracked_paths(self):
+        at_limit = f"fixtures/{'a' * 147}.bin"
+        too_long = f"fixtures/{'b' * 148}.bin"
+        too_long_on_windows = f"fixtures/{'c' * 146}\U0001f9ea.bin"
+        with tempfile.TemporaryDirectory(prefix="path-length-control-") as scratch:
+            root = Path(scratch)
+            subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+            (root / "fixtures").mkdir()
+            for path in (at_limit, too_long, too_long_on_windows):
+                (root / path).touch()
+            subprocess.run(["git", "add", "--", at_limit], cwd=root, check=True)
+            output = io.StringIO()
+            with contextlib.redirect_stdout(output):
+                self.assertEqual(path_lengths.main(root), 0)
+            self.assertIn("checked 1 tracked paths", output.getvalue())
+
+            subprocess.run(
+                ["git", "add", "--", too_long, too_long_on_windows], cwd=root, check=True
+            )
+            errors = io.StringIO()
+            with contextlib.redirect_stderr(errors):
+                self.assertEqual(path_lengths.main(root), 1)
+            for path in (too_long, too_long_on_windows):
+                self.assertIn(f"{path!r}: 161 characters; maximum is 160", errors.getvalue())
+            self.assertIn("2 violation(s) in 3 tracked paths", errors.getvalue())
+
     def test_subc_probe_refuses_probe_version_different_from_root(self):
         with tempfile.TemporaryDirectory(prefix="subc-lock-control-") as scratch:
             root = Path(scratch)
