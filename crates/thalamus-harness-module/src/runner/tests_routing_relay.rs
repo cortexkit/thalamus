@@ -99,6 +99,7 @@ async fn rig(
     });
     let relay = Relay::new(router.clone());
     f.runner.set_routing(relay.clone());
+    f.runner.set_account_reuse(true);
     send(&f, &binding, &session, "first").await;
     (f, session, relay, router)
 }

@@ -19,11 +19,21 @@ const FAILED_AT: u64 = 1_767_225_600_000;
 /// `admitted`, routing has admitted an account (`a`/`c`) for that run, as the host's auth
 /// plugin asks before each model request.
 async fn started(admitted: bool) -> (super::super::stand_in::Fixture, Binding, String, Arc<Fake>) {
+    started_with_account_reuse(admitted, true).await
+}
+
+async fn started_with_account_reuse(
+    admitted: bool,
+    enable_reuse: bool,
+) -> (super::super::stand_in::Fixture, Binding, String, Arc<Fake>) {
     let f = super::super::tests::fixture();
     let binding = super::super::tests::owner();
     let session = binding.session_ref().unwrap();
     let fake = Fake::new();
     f.runner.set_routing(Relay::new(fake.clone()));
+    if enable_reuse {
+        f.runner.set_account_reuse(true);
+    }
     send(&f, &binding, &session, "first").await;
     if admitted {
         admit(&f, &session).await;
@@ -1421,6 +1431,26 @@ fn candidate_view(account: &str, credential: &str) -> Value {
 }
 
 #[tokio::test]
+async fn run_account_questions_still_reach_routing_by_default() {
+    let (f, _, session, fake) = started_with_account_reuse(false, false).await;
+    let mut body = account_for("first-step");
+    body["candidates"] = json!({"view_digest": "digest", "accounts": [
+        {"account_id": "a", "credential_id": "c"},
+        {"account_id": "b", "credential_id": "c2"}
+    ]});
+    let first = f.runner.route_account_reply(&session, &body).await;
+    assert_eq!(first["choice"]["credential_id"], "c");
+    *fake.answer.lock().unwrap() = Ok(json!({"account":{"account_id":"b", "credential_id":"c2"}}));
+    body["request_id"] = json!("second-step");
+    let next = f.runner.route_account_reply(&session, &body).await;
+    assert_eq!(next["choice"]["credential_id"], "c2");
+    let asked = fake.account_requests();
+    assert_eq!(asked.len(), 2);
+    assert_eq!(next["ask"], asked[1]["admission_id"]);
+    assert_ne!(next["ask"], first["ask"]);
+}
+
+#[tokio::test]
 async fn run_account_reuse_keeps_a_heads_candidate_and_reports_under_its_admission() {
     let f = super::super::tests::fixture();
     let mut binding = super::super::tests::owner();
@@ -1428,6 +1458,7 @@ async fn run_account_reuse_keeps_a_heads_candidate_and_reports_under_its_admissi
     let session = binding.session_ref().unwrap();
     let fake = Fake::new();
     f.runner.set_routing(Relay::new(fake.clone()));
+    f.runner.set_account_reuse(true);
     send(&f, &binding, &session, "first").await;
     assert!(f.runner.session(&session).unwrap().unwrap().head_scope);
 
@@ -1644,6 +1675,7 @@ async fn run_account_reuse_asks_after_a_module_restart_even_with_a_restored_admi
     let store = crate::routing::tests::scratch_store("run-choice-reuse-restart");
     let relay = Relay::open(fake.clone(), store.clone(), None).unwrap();
     f.runner.set_routing(relay.clone());
+    f.runner.set_account_reuse(true);
     f.call(
         &binding,
         "session.send",
@@ -1669,6 +1701,7 @@ async fn run_account_reuse_asks_after_a_module_restart_even_with_a_restored_admi
         "a"
     );
     f.runner.set_routing(restarted);
+    f.runner.set_account_reuse(true);
     drop(relay);
     let next = f
         .runner

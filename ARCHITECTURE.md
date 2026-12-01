@@ -87,9 +87,9 @@ The module:
   `session.entries`, `session.apply_view` and `session.applied_view`;
 - publishes session events and serves `events_get`; see
   [session events](docs/harness-session-events.md);
-- declares a `routing/v1` runner entry, asks routing for an account
-  (`route.account_for`), and reuses an eligible choice for the same provider and model
-  for the life of the run;
+- declares a `routing/v1` runner entry and asks routing for an account
+  (`route.account_for`). When per-run reuse is enabled, it reuses an eligible choice
+  for the same provider and model for the life of the run;
 - calls tool providers (`tool-provider/v1`) for the plan's catalogs and tool calls,
   step-transform providers for `pre_user` hooks, and Fusiform (`catalog.get`,
   `catalog.status`) for whether a model keeps its prompt cache across effort changes.

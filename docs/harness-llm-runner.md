@@ -621,17 +621,23 @@ OpenCode 2 also accepts `hold_wait_max_s`. The accessor relays these to the modu
 `{op: "account_for", provider, model, warm_credential?, candidates?, hold_wait_max_s?, refusals?, waits_for_capacity?, mode?}`
 (OpenCode 2 also includes `session_id`; Pi uses its attached session scope).
 
-For a given run, requested provider and model, the module keeps routing's chosen
-account and admission id in memory. It answers later requests from that choice,
-including ordinary retries and requests made while routing is restarting. The
-Claude Code gateway follows the same rule. The first question after a module restart
-goes to routing; a restored admission can't answer it. A non-choice (including a hold,
-refusal, capacity pause, or unavailable answer) ends reuse until routing chooses an
-account again. If the plugin supplies candidates, the held credential must still be
-among them.
+Per-run reuse stays off until hosts receive an anthropic-auth update that switches logins only
+by asking `continue` or removing the old login from `candidates`. Earlier versions
+stop reporting to routing if they get back the login they just retried. Until the new
+release ships, requests still go to routing, except when the run started with a routing
+decision and the plugin asks for the same provider and model without a candidate view.
 
-Only `mode: "continue"` is passed to the runner. It bypasses the held choice but is
-sent to routing as a plain account question, not a routing continuation request.
+When per-run reuse is enabled, the module keeps routing's chosen account and admission
+id in memory for the run, requested provider and model. It answers later requests
+from that choice, including ordinary retries and requests made while routing is
+restarting. The Claude Code gateway follows the same rule. After a module restart, the
+first question goes to routing; a restored admission can't answer it. A non-choice
+(including a hold, refusal, capacity pause, or unavailable answer) ends reuse until
+routing chooses an account again. If the plugin supplies candidates, the held
+credential must still be among them.
+
+Only `mode: "continue"` is passed to the runner. It bypasses per-run reuse when enabled.
+Questions sent to routing stay plain; the runner doesn't send routing continuation requests.
 A confirmed `exhausted` report for the held credential also ends reuse, even if an
 older host accessor strips the marker. A new chosen answer becomes the held choice.
 

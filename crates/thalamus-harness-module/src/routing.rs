@@ -26,6 +26,11 @@ use outbox::{Next, Pushed};
 
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(2);
 
+/// Turn on per-run account reuse when hosts get the sealed anthropic-auth update that
+/// switches logins only by asking `continue` or removing the old login from `candidates`.
+/// Earlier releases stop reporting to routing if handed the login they just retried.
+pub(super) const ACCOUNT_REUSE: bool = false;
+
 /// Why a request routing held for capacity got no account: its run ended, its client
 /// went away, or the module stopped before routing had room for it.
 pub(crate) const CAPACITY_WAIT_ENDED: &str =
@@ -877,6 +882,7 @@ pub(crate) struct Relay {
     runner: std::sync::OnceLock<std::sync::Weak<crate::runner::Runner>>,
     latest: Mutex<BTreeMap<String, Admitted>>,
     admissions: Mutex<admissions::ByRun>,
+    account_reuse: AtomicBool,
     /// Held across every outbox push, so observations are stored in the order they
     /// were decided. A selection never takes it. Lock order is `order`, then
     /// `admissions`, then `starts`/`limited`/outbox internals, never the reverse.
@@ -915,6 +921,15 @@ pub(crate) struct Relay {
 impl Relay {
     pub(crate) fn attach_runner(&self, runner: std::sync::Weak<crate::runner::Runner>) {
         let _ = self.runner.set(runner);
+    }
+
+    pub(crate) fn account_reuse_enabled(&self) -> bool {
+        self.account_reuse.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_account_reuse(&self, enabled: bool) {
+        self.account_reuse.store(enabled, Ordering::Relaxed);
     }
 
     pub(crate) fn attach_events(&self, publisher: &Arc<crate::fact_events::Publisher>) {
@@ -975,6 +990,7 @@ impl Relay {
             runner: Default::default(),
             latest: Mutex::new(open.latest),
             admissions: Mutex::new(open.by_run),
+            account_reuse: AtomicBool::new(ACCOUNT_REUSE),
             order: Mutex::new(()),
             starts: Mutex::new(Vec::new()),
             start_flusher_pending: AtomicBool::new(false),
@@ -1131,7 +1147,7 @@ impl Relay {
             .map(|(choice, _)| choice)
     }
 
-    fn recorded_choice(
+    pub(crate) fn recorded_choice(
         &self,
         session: &str,
         run: &str,
@@ -1196,6 +1212,9 @@ impl Relay {
         model: &str,
         selection: &Selection,
     ) {
+        if !self.account_reuse_enabled() {
+            return;
+        }
         let mut admissions = self.admissions.lock().unwrap_or_else(|p| p.into_inner());
         let Some(record) = admissions.get_mut(&(session.to_owned(), run.to_owned())) else {
             return;
@@ -2189,13 +2208,15 @@ impl Relay {
                 }
                 // Older host accessors strip the continue marker. A confirmed limit
                 // still ends reuse before the plugin's next question.
-                if let Some(record) = self
-                    .admissions
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner())
-                    .get_mut(&(session.to_owned(), admission.run.clone()))
-                {
-                    record.forget_credential(&admission.account.credential_id);
+                if self.account_reuse_enabled() {
+                    if let Some(record) = self
+                        .admissions
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get_mut(&(session.to_owned(), admission.run.clone()))
+                    {
+                        record.forget_credential(&admission.account.credential_id);
+                    }
                 }
                 self.set_account_event(
                     session,
@@ -2338,7 +2359,7 @@ impl Relay {
             counters.ignored_run_ended.fetch_add(1, Ordering::Relaxed);
             return;
         };
-        if limit.limit_window.is_some() {
+        if self.account_reuse_enabled() && limit.limit_window.is_some() {
             record.forget_credential(&admission.account.credential_id);
         }
         counters.exhausted.fetch_add(1, Ordering::Relaxed);
@@ -2498,6 +2519,9 @@ impl Relay {
         // A run that returned to a model can end on a reused admission, rather
         // than the last admission that was created.
         let last = end.and_then(|_| {
+            if !self.account_reuse_enabled() {
+                return released.last();
+            }
             self.latest
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())

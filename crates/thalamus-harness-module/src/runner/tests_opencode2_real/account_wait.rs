@@ -121,6 +121,7 @@ async fn routed_rig_asking(
     let fake = crate::routing::tests::Fake::new();
     rig.runner
         .set_routing(crate::routing::Relay::new(fake.clone()));
+    rig.runner.set_account_reuse(true);
     (rig, fake, folder)
 }
 

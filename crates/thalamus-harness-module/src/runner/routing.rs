@@ -34,6 +34,17 @@ impl Runner {
             .unwrap_or_else(|p| p.into_inner()) = Some(relay);
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_account_reuse(&self, enabled: bool) {
+        self.store
+            .routing
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .expect("install the routing relay before setting reuse")
+            .set_account_reuse(enabled);
+    }
+
     /// An auth plugin's account question or report (`op`), answered with the account
     /// routing chose alone: null when routing chose none, whatever the reason.
     pub(crate) async fn route_account(&self, session: &str, value: &Value) -> Value {
@@ -305,9 +316,23 @@ impl Runner {
         };
         let warm_credential = warm_credential
             .filter(|_| run.model.as_ref().is_some_and(|route| route.model == model));
-        let (relay, run) = (&relay, &run);
+        let reuse_enabled = relay.account_reuse_enabled();
+        // Until general reuse ships, keep the existing exception for a run started
+        // with a routing decision when the plugin supplies no candidate view.
+        let decision_choice =
+            if !reuse_enabled && candidates.is_none() && run.route_decision_id.is_some() {
+                relay.recorded_choice(session, &run.run_id, provider, model)
+            } else {
+                None
+            };
+        let (relay, run, decision_choice) = (&relay, &run, &decision_choice);
         let ask = |deadline| async move {
-            if !continues {
+            if let Some((choice, id)) = decision_choice {
+                let mut selection = Selection::of(Admission::Chosen(choice.clone()));
+                selection.admission_id = Some(id.clone());
+                return selection;
+            }
+            if reuse_enabled && !continues {
                 if let Some(selection) =
                     relay.reuse_choice(session, &run.run_id, requested_provider, model, candidates)
                 {
