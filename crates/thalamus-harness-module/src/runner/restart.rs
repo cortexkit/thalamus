@@ -739,6 +739,17 @@ mod tests {
         assert_eq!(status["state"], "paused", "{status}");
         assert_eq!(status["reason"], "restart");
         assert_eq!(status["awaits"]["party"], "runner");
+        if let Some(directory) = std::env::var_os("THALAMUS_TEST_RESTART_REPLY_SAMPLES_DIR") {
+            let directory = std::path::PathBuf::from(directory);
+            std::fs::create_dir_all(&directory).unwrap();
+            for (file, reply) in [
+                ("session-send.json", &repeated),
+                ("run-status.json", &status),
+            ] {
+                let pretty = serde_json::to_string_pretty(reply).unwrap();
+                std::fs::write(directory.join(file), format!("{pretty}\n")).unwrap();
+            }
+        }
         let head = f.call(&owner, "session.head", json!({})).await.unwrap();
         assert_eq!(head["last_run_state"]["run_id"], run_id, "{head}");
         assert_eq!(head["last_run_state"]["state"], "paused", "{head}");

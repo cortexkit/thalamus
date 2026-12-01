@@ -138,6 +138,7 @@ fn session_named(
         steps: Mutex::default(),
         image_notes: None,
         continuations_out: false,
+        resume_continuations: AtomicU8::new(0),
     });
     host.sessions
         .lock()
@@ -1465,6 +1466,7 @@ fn hosted_session(host: &ClaudeCodeHost, root: &std::path::Path, id: uuid::Uuid)
         steps: Mutex::default(),
         image_notes: None,
         continuations_out: false,
+        resume_continuations: AtomicU8::new(0),
     });
     host.sessions
         .lock()

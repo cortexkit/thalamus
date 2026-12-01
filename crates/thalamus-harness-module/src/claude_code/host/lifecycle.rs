@@ -250,11 +250,25 @@ impl ClaudeCodeHost {
             system: spec.system.clone(),
             tools: tools_offered.clone(),
         });
-        let started = match self
-            .declare_then_start(session, &owner, &record.session, || process::start(&spec))
-        {
+        let started = match self.declare_then_start(session, &owner, &record.session, || {
+            // The first request can arrive before stdout is attached or the journal
+            // has the continuation. Set the bit before spawning the child.
+            if spec.resume && spec.resume_interrupted_turn {
+                session
+                    .resume_continuations
+                    .fetch_or(RESUME_CONTINUATION_PROCESS, Ordering::Release);
+            } else {
+                session
+                    .resume_continuations
+                    .fetch_and(!RESUME_CONTINUATION_PROCESS, Ordering::Release);
+            }
+            process::start(&spec)
+        }) {
             Ok(started) => started,
             Err(error) => {
+                session
+                    .resume_continuations
+                    .fetch_and(!RESUME_CONTINUATION_PROCESS, Ordering::Release);
                 tools.server.revoke(&claude_session, &registration.token);
                 return Err(error.into());
             }

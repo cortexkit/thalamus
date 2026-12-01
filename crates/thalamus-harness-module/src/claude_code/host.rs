@@ -37,7 +37,7 @@ use serde_json::{json, value::RawValue, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 use thalamus_harness::{
@@ -590,6 +590,9 @@ fn entry_print(history: &super::journal::HistoryView, named: Named, at: usize) -
     ))
 }
 
+const RESUME_CONTINUATION_PROCESS: u8 = 1;
+const RESUME_CONTINUATION_HISTORY: u8 = 2;
+
 struct Session {
     reference: String,
     id: uuid::Uuid,
@@ -648,6 +651,9 @@ struct Session {
     /// model requests, as its recorded host-text rules say. The session's journal takes
     /// them out of every message it reads by the same rule.
     continuations_out: bool,
+    /// Read by the gateway without opening the journal or the runner store. Starting
+    /// an ordinary process clears its resume flag but retains persisted exclusions.
+    resume_continuations: AtomicU8,
 }
 
 /// The model steps of a session's newest run, numbered as the gateway sees the run's
@@ -2079,6 +2085,11 @@ impl ClaudeCodeHost {
             session.mark(|state| state.dirty = true);
             session.retry_later();
             return;
+        }
+        if !restart_exclusions.is_empty() {
+            session
+                .resume_continuations
+                .fetch_or(RESUME_CONTINUATION_HISTORY, Ordering::Release);
         }
         if rewrite.is_some() {
             tracing::info!(target: "claude_code", session = %session.reference, kept = common, held = stored, "Claude Code rewrote the newest messages; keeping the ones before");
@@ -4458,6 +4469,25 @@ impl Host for ClaudeCodeHost {
         // The host-text rules the runner recorded the session with when it was created,
         // so a deploy never changes what an existing session's requests and reads hold.
         let rules = launch.host_text_rules.unwrap_or(0);
+        let resume_continuations = self
+            .runner()
+            .map_or(Ok(0), |runner| {
+                runner
+                    .excluded_host_messages(&launch.session_ref)
+                    .map(|ids| {
+                        if ids.is_empty() {
+                            0
+                        } else {
+                            RESUME_CONTINUATION_HISTORY
+                        }
+                    })
+            })
+            .map_err(|_| {
+                refusal(
+                    "restart_history_unavailable",
+                    "the session's restart exclusions could not be read",
+                )
+            })?;
         let session = Arc::new(Session {
             reference: launch.session_ref.clone(),
             id,
@@ -4494,6 +4524,7 @@ impl Host for ClaudeCodeHost {
             steps: Mutex::default(),
             image_notes: super::journal::image_note::Notes::for_session(&file, rules),
             continuations_out: super::journal::held_continuation::applies(rules),
+            resume_continuations: AtomicU8::new(resume_continuations),
         });
         let replaced = {
             let mut sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
