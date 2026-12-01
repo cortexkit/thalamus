@@ -115,6 +115,8 @@ pub(crate) mod test_datetime;
 #[cfg(test)]
 pub(crate) mod test_providers;
 #[cfg(test)]
+pub(crate) mod test_senders_refresh;
+#[cfg(test)]
 pub(crate) mod test_tool_versions_real;
 #[cfg(test)]
 mod tests;

@@ -63,6 +63,9 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_claude_code_real::whole_reply::real_claude_code_thinking_updates_indexes_the_whole_reply_once",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_no_surface_refresh_changes_no_request_bytes",
     "thalamus-harness-module pi_head::open::tests::real_pi_no_surface_refresh_changes_no_request_bytes",
+    "thalamus-harness-module runner::tests_opencode2_real::senders_refresh::real_opencode2_senders_refresh_keeps_request_bytes",
+    "thalamus-harness-module pi_head::open::tests::senders_refresh::real_pi_senders_refresh_keeps_request_bytes",
+    "thalamus-harness-module runner::tests_claude_code_real::senders_refresh::real_claude_code_senders_refresh_keeps_request_bytes",
     "thalamus-harness-module pi_head::open::tests::intake::real_pi_an_aborted_tool_batch_keeps_every_error_result",
     "thalamus-harness-module runner::tests_claude_code_real::attest::real_claude_code_attest_resolves_view_tags_and_keeps_send_marks",
     # A real server killed during streamed output leaves a partial reply for live intake.

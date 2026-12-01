@@ -38,6 +38,7 @@ probe act while a turn is provably in flight. Nothing here contacts a real model
 Run directly to serve on an ephemeral port (printed on stdout); probe.py imports it instead.
 """
 import json
+import os
 import re
 import time
 import threading
@@ -83,6 +84,7 @@ def _fork_probe(messages):
 
 class Mock(BaseHTTPRequestHandler):
     requests = []
+    record_raw_body = os.environ.get("THALAMUS_PROBE_RAW_MODEL_REQUESTS") == "1"
     lock = threading.Lock()
     release = threading.Event()
     arrived = threading.Event()
@@ -109,9 +111,13 @@ class Mock(BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
-        body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        raw_body = self.rfile.read(int(self.headers["Content-Length"]))
+        body = json.loads(raw_body)
+        capture = {"path": self.path, "body": body}
+        if self.record_raw_body:
+            capture["raw_body"] = raw_body.decode()
         with Mock.lock:
-            Mock.requests.append({"path": self.path, "body": body})
+            Mock.requests.append(capture)
             hold = Mock.hold_next
             Mock.hold_next = False
         if hold:

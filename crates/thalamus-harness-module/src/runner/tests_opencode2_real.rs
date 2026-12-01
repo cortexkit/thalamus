@@ -43,6 +43,7 @@ mod read_tool;
 mod say_live;
 mod sealed_launch;
 mod send_answers_early;
+mod senders_refresh;
 mod serves;
 mod steer_before_start;
 mod structured_output;
@@ -355,7 +356,10 @@ impl Rig {
                 .expect("set THALAMUS_OPENCODE2_BIN to the verified executable staged by probes/opencode-linux/fetch.sh, using the test's named version"),
         );
         let repo = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
-        let (model, port) = stand_in_model(&repo, label == plan_note_undo::LABEL);
+        let (model, port) = stand_in_model(
+            &repo,
+            matches!(label, plan_note_undo::LABEL | senders_refresh::LABEL),
+        );
         let root = crate::tests::scratch::scratch(label);
         let (store, ledger) = crate::tests::open(&root.join("store.db"));
         let mut providers = json!({
@@ -845,11 +849,16 @@ impl Rig {
 
     /// [`Self::turn`], waiting up to `seconds` for the run to start and to end.
     async fn turn_within(&self, binding: &super::Binding, send: Value, seconds: u64) -> Value {
+        let run_id = self.start_run_within(binding, send, seconds).await;
+        settle(&self.runner, binding, &run_id, seconds).await
+    }
+
+    async fn start_run_within(&self, binding: &super::Binding, send: Value, seconds: u64) -> Value {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(seconds);
-        let run_id = loop {
+        loop {
             let reply = self.call(binding, "session.send", send.clone()).await;
             if !reply["run_id"].is_null() {
-                break reply["run_id"].clone();
+                return reply["run_id"].clone();
             }
             assert_eq!(reply["state"], "pending", "{reply}");
             assert!(
@@ -857,8 +866,7 @@ impl Rig {
                 "no run started: {reply}"
             );
             tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-        };
-        settle(&self.runner, binding, &run_id, seconds).await
+        }
     }
 
     /// Every request the stand-in model received.

@@ -14,6 +14,7 @@ mod intake;
 mod length_refusal;
 mod moved;
 mod reopen;
+mod senders_refresh;
 mod tool_versions;
 mod turn_end;
 
@@ -1645,6 +1646,16 @@ async fn start_real_pi_on(
     cwd: Option<&Path>,
     model: (&str, &str),
 ) -> RealPi {
+    start_real_pi_capturing(f, extra, cwd, model, false).await
+}
+
+async fn start_real_pi_capturing(
+    f: &Fixture,
+    extra: &[std::ffi::OsString],
+    cwd: Option<&Path>,
+    model: (&str, &str),
+    raw: bool,
+) -> RealPi {
     let pi = std::env::var("PI_BIN").expect("PI_BIN names the pi binary");
     // The module's warnings, such as a refused Pi request, print with the test output.
     let _ = tracing_subscriber::fmt()
@@ -1655,11 +1666,12 @@ async fn start_real_pi_on(
     record_steps(root.path());
 
     let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-    let mock = pi_python()
-        .arg(repo.join("probes/pi/mock_provider.py"))
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut mock = pi_python();
+    mock.arg(repo.join("probes/pi/mock_provider.py"));
+    if raw {
+        mock.env("THALAMUS_PROBE_RAW_MODEL_REQUESTS", "1");
+    }
+    let mock = mock.stdout(Stdio::piped()).spawn().unwrap();
     let mut children = RealPiChildren { mock, holder: None };
     let mut port = String::new();
     std::io::BufReader::new(children.mock.stdout.take().unwrap())

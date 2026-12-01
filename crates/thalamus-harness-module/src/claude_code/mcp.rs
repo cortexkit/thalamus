@@ -453,6 +453,16 @@ impl Server {
     pub(crate) fn admits(&self, token: &str) -> bool {
         self.admitted(token).is_some()
     }
+
+    #[cfg(test)]
+    pub(crate) fn tool_lists(&self, session: &str) -> Option<u64> {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .iter()
+            .find(|admitted| admitted.session == session)
+            .map(|admitted| *admitted.listed.borrow())
+    }
 }
 
 impl Admitted {
