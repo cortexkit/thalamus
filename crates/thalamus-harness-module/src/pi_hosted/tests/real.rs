@@ -1142,8 +1142,8 @@ async fn real_hosted_pi_head_turn_survives_a_restart_and_runs_end_by_holder_evid
 
     #[cfg(windows)]
     {
-        // Removal goes through the adopted holder. It must leave the recorded Pi,
-        // keeper and holder gone, not just remove the head's listing.
+        // Removing the listing must stop the adopted holder, its keeper (which owns
+        // the Windows Job Object), and Pi itself.
         let record = head_holder(&rig.data);
         remove(&folder(&rig.data), "demo").unwrap();
         until(

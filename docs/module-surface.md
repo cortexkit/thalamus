@@ -155,7 +155,7 @@ layer. A missing file means no host is installed. The format-2 file has only the
 | `opencode2.hosts.logins` | Unattended logins run before a fresh server first starts. |
 | `opencode2.hosts.cache_policy` | Cache policy providers for the server. |
 | `opencode2.hosts.env` | Variables supplied by the deployment, such as auth plugin state folders. |
-| `pi.hosted_heads.loader`, `pi.hosted_heads.node`, `pi.hosted_heads.pi` | The loader folder, Node binary's folder, and Pi executable for hosted heads (§3.2). |
+| `pi.hosted_heads.loader`, `pi.hosted_heads.node`, `pi.hosted_heads.pi` | The loader folder, Node binary's folder, and Pi entry point (executable on Unix, npm `cli.js` on Windows) for hosted heads (§3.2). |
 | `pi.hosted_heads.cache_policy`, `pi.hosted_heads.env` | Cache policy providers and deployment variables for hosted heads. |
 | `claude_code.executable`, `claude_code.version` | The Claude Code executable and version. Required in the `claude_code` section. |
 | `claude_code.plugin` | Absolute path to the Claude Code plugin folder containing `hooks/hooks.json`. A missing or invalid plugin path leaves the module's other hosts available, but Claude Code sessions are refused. |
@@ -335,7 +335,7 @@ doesn't say `run_control: "rpc"`, which means the module drives Pi's turns over 
 pipe; a module that doesn't would expect the extension to do that itself. Pi's output is read
 while it runs, and an extension question is answered as cancelled, since no person is
 there to answer it: by the module, or by the holder while no module is attached. Pi is the
-only writer of its session file. Hosted heads run on Unix only.
+only writer of its session file. Hosted heads run on Unix and Windows.
 
 Example deployment `config.json` for installed Pi heads, with a deployment variable
 for a plugin that reads `AUTH_PLUGIN_STATE_DIR`:
@@ -353,6 +353,23 @@ for a plugin that reads `AUTH_PLUGIN_STATE_DIR`:
 }
 ```
 
+On Windows, `pi` names the installed npm package's `dist\bundle\cli.js`, and `node`
+names the folder containing `node.exe` (Node 22.19 or newer for Pi 1.7.0). The keeper
+runs the JavaScript entry directly with `node.exe`; `.cmd` and `.bat` shims are refused
+at configuration validation. For example:
+
+```json
+{
+  "format": 2,
+  "pi": {
+    "hosted_heads": {
+      "pi": "C:\\Tools\\Pi\\node_modules\\@earendil-works\\pi-coding-agent\\dist\\bundle\\cli.js",
+      "node": "C:\\Program Files\\nodejs"
+    }
+  }
+}
+```
+
 Additional variables go in `thalamus-harness.jsonc`, for example:
 
 ```json
@@ -364,7 +381,8 @@ Additional variables go in `thalamus-harness.jsonc`, for example:
 Pi is enabled by default. Deployment paths `pi`, `node` and `loader` within
 `hosted_heads` must be absolute. Neither variable map can set `PATH`, `HOME`,
 `PI_CODING_AGENT_DIR`, `PI_ANTHROPIC_AUTH_FILE` or any `THALAMUS_*` name; those
-belong to the launcher.
+belong to the launcher. On Windows `USERPROFILE`, `SystemRoot`, `TEMP` and `TMP`
+also belong to the launcher, and these names are matched case-insensitively.
 
 ### 3.3 Moving sessions in from another runner
 

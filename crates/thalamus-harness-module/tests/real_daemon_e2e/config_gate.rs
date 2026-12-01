@@ -36,8 +36,7 @@ async fn converted_settings(gate: bool) {
     #[cfg(unix)]
     let legacy = json!({"carry_containment":false, "pi":{"fork_tools":false},
                         "payer":{"declare":["pi"]}});
-    // Pi hosting is not supported on Windows. Exercise the same conversion and
-    // config gate using a setting that applies regardless of the installed hosts.
+    // On Windows this rig tests conversion and the config gate without configuring a host.
     #[cfg(windows)]
     let legacy = json!({"carry_containment":false});
     std::fs::write(&deployment, serde_json::to_vec(&legacy).unwrap()).unwrap();

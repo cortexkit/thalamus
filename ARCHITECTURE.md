@@ -166,7 +166,9 @@ A Pi head runs the same runner with a different host:
   Pi's stdin and stdout. A later module instance adopts the holder rather than starting
   a second Pi; a holder that doesn't answer leaves the head Unknown (named on health,
   asked again). The module starts Pi again once its holder reports Pi's end and the old
-  holder, keeper and Pi are proven gone.
+  holder, keeper and Pi are proven gone. On Windows the keeper starts `node.exe`
+  with Pi's npm CLI entry and keeps the process tree in a Job Object, using the
+  same holder and keeper code as OpenCode 2.
 - **Attach.** The extension opens the session through its holder (`POST /pi/open`)
   with Pi's session file, folder, version and model. For a listed head the module asks
   Prefrontal Core for the head's plan, admits and freezes it, and answers with a
@@ -282,7 +284,7 @@ each such session the runner:
   the provider's child sessions (its summarizers) run on the session's own harness.
   Pi's summarizers run off the Pi host when they can: its Setup names another hosted
   harness that can start sessions, OpenCode 2 first, then any other in name order, or
-  else Pi itself when Pi can start sessions (`pi.hosted_heads` configured, on Unix). If
+  else Pi itself when Pi can start sessions (`pi.hosted_heads` configured). If
   no harness can, Setup names none and the runner logs a warning without refusing the
   session;
 - sends a **notice** after each durable change to the transcript, one at a time, with

@@ -7,6 +7,9 @@ serves `llm-runner/v1` for its sessions, records every delivery in the receipt l
 and applies Magic Context, CortexKit's context manager, through the compaction
 contract.
 
+Pi heads run on Unix and Windows. On Windows, configure the [npm CLI entry and
+the Node executable's folder](../../docs/module-surface.md#32-hosted-heads).
+
 - [Architecture](../../ARCHITECTURE.md): the module and its hosts, one turn's flow,
   compaction, storage and lifecycle.
 - [Structure](../../STRUCTURE.md#crates): what each folder of this crate holds.

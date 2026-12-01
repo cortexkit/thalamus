@@ -1,7 +1,7 @@
 //! Pi heads that the module runs itself, headless.
 //!
-//! Windows does not yet support hosted Pi. The module reports the host as unavailable
-//! and refuses both hosted starts and holder-facing attaches on Windows.
+//! On Windows the keeper runs Pi's npm CLI through Node in a Job Object. It passes
+//! the holder's bearer on the inherited token pipe, separate from Pi's RPC streams.
 //!
 //! For each listed head, the module starts `pi --mode rpc --session <file>
 //! --no-extensions -e <extension> -e <anthropic-auth>` under a holder (`crate::holder`),
@@ -542,8 +542,7 @@ pub fn run(args: Vec<OsString>) -> i32 {
     }
 }
 
-/// Hosted heads need the Pi launcher's process control, which exists on Linux and macOS
-/// only; elsewhere the listed heads are reported and none is started.
+/// On platforms without a Pi launcher, the listed heads are reported but not started.
 #[cfg(not(any(unix, windows)))]
 pub enum Hosted {}
 
@@ -561,7 +560,7 @@ impl Hosted {
 }
 
 #[cfg(not(any(unix, windows)))]
-pub(crate) const UNSUPPORTED: &str = "Hosted Pi is not supported on Windows yet";
+pub(crate) const UNSUPPORTED: &str = "Hosted Pi is not supported on this platform";
 
 #[cfg(not(any(unix, windows)))]
 pub(crate) fn launch_digests(
