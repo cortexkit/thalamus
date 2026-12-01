@@ -3,10 +3,7 @@ use super::{
     unavailable, value,
 };
 use crate::{
-    agent_streams::{
-        door::{Digest, Door, DoorError, Transport},
-        restore::import_body,
-    },
+    agent_streams::door::{Digest, Door, DoorError, Transport},
     runner_snapshot,
 };
 use cortexkit_role_agent_data::{
@@ -31,6 +28,7 @@ use std::{
 
 mod folder;
 mod host;
+mod journal;
 mod stage;
 #[cfg(test)]
 mod tests;
@@ -39,15 +37,43 @@ mod tests;
 pub(crate) use folder::tests::{root as test_root, Inventory as TestInventory};
 pub(crate) use folder::Registry;
 pub(crate) use host::Host;
+pub(crate) use journal::FileHost;
+pub(crate) use journal::{CLAUDE_MOVE_VERSION, PI_MOVE_VERSION};
 
-const REF_KIND: &str = "opencode2-session";
-const PROVEN_CROSS_VERSION: &[(&str, &str)] = &[];
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Kind {
+    #[default]
+    OpenCode,
+    Pi,
+    ClaudeCode,
+}
+
+impl Kind {
+    pub(crate) fn harness(self) -> &'static str {
+        match self {
+            Self::OpenCode => crate::opencode2::HARNESS,
+            Self::Pi => crate::pi_head::HARNESS,
+            Self::ClaudeCode => crate::claude_code::HARNESS,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::OpenCode => "OpenCode 2",
+            Self::Pi => "Pi",
+            Self::ClaudeCode => "Claude Code",
+        }
+    }
+}
 
 pub(crate) struct Receiver {
     root: PathBuf,
     door: Door<dyn Transport>,
     registry: Arc<dyn Registry>,
-    host: Option<Arc<dyn Host>>,
+    opencode: Option<Arc<dyn Host>>,
+    pi: Option<FileHost>,
+    claude_code: Option<FileHost>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -55,6 +81,12 @@ pub(crate) struct Pending {
     pub folder: folder::Folder,
     pub native: String,
     pub agent: String,
+    #[serde(default)]
+    pub kind: Kind,
+    // The local Pi journal may have a different first-line length from the cut.
+    // Stream handoff needs both lengths to map the covered file offset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pi_header: Option<journal::PiHeaderLengths>,
     version: String,
     digest: Digest,
 }
@@ -64,21 +96,56 @@ impl Receiver {
         root: &Path,
         door: Arc<dyn Transport>,
         registry: Arc<dyn Registry>,
-        host: Option<Arc<dyn Host>>,
+        opencode: Option<Arc<dyn Host>>,
     ) -> Self {
         Self {
             root: root.join("agent-move-staging"),
             door: Door::new(door),
             registry,
-            host,
+            opencode,
+            pi: None,
+            claude_code: None,
         }
     }
 
-    fn host(&self) -> Result<&dyn Host, ErrorBody> {
-        self.host.as_deref().ok_or_else(|| {
+    pub(crate) fn with_file_hosts(
+        mut self,
+        pi: Option<FileHost>,
+        claude_code: Option<FileHost>,
+    ) -> Self {
+        self.pi = pi;
+        self.claude_code = claude_code;
+        self
+    }
+
+    pub(crate) fn pi_paths(
+        &self,
+        key: &str,
+    ) -> Result<crate::runner::host::PrivateHostPaths, ErrorBody> {
+        self.pi
+            .as_ref()
+            .ok_or_else(|| {
+                failed(
+                    "receiver_harness_missing",
+                    "the receiver cannot start Pi heads",
+                )
+            })?
+            .pi_paths(key)
+    }
+
+    fn host(&self, kind: Kind) -> Result<&dyn Host, ErrorBody> {
+        let host = match kind {
+            Kind::OpenCode => self.opencode.as_deref(),
+            Kind::Pi => self.pi.as_ref().map(|host| host as &dyn Host),
+            Kind::ClaudeCode => self.claude_code.as_ref().map(|host| host as &dyn Host),
+        };
+        host.ok_or_else(|| {
             failed(
                 "receiver_harness_missing",
-                "the receiver hosts no OpenCode 2 heads server",
+                match kind {
+                    Kind::Pi => "the receiver cannot start Pi heads: Pi is disabled or pi.hosted_heads is not configured".into(),
+                    _ => format!("the receiver cannot start {} heads", kind.name()),
+                },
             )
         })
     }
@@ -109,7 +176,7 @@ impl Receiver {
         let mut items = Vec::with_capacity(refs.len());
         if !refs.is_empty() {
             for reference in refs {
-                check_ref(reference)?;
+                self.host(check_ref(reference)?)?;
                 let key = &reference.r#ref;
                 let exists = cuts
                     .db
@@ -119,31 +186,41 @@ impl Receiver {
                     return Err(held(key));
                 }
             }
-            let server = self.host()?.connect().await?;
-            let version = server.version().await?;
             stage::mkdir(&self.root)?;
             stage::mkdir(&self.root.join(id))?;
             for reference in refs {
+                let kind = check_ref(reference)?;
+                let host = self.host(kind)?.connect().await?;
+                let version = host.version().await?;
                 let key = &reference.r#ref;
                 let path = self.path(id, key);
                 let digest = stage::download(&self.door, id, key, &path).await?;
-                let loaded = load(cuts, key, path, digest.clone()).await?;
-                check_version(&loaded.source.host_version, &version)?;
-                if server.session_info(&loaded.native).await?.is_some() {
+                let loaded = load(cuts, key, path, digest.clone(), kind).await?;
+                check_version(kind, &loaded.source.host_version, &version)?;
+                let folder = folder::find(self.registry.as_ref(), &loaded.source.agent_id).await?;
+                let pi_header = if kind == Kind::Pi {
+                    Some(journal::pi_header(&loaded.file, &folder.path)?.lengths)
+                } else {
+                    None
+                };
+                let pending = Pending {
+                    folder,
+                    kind,
+                    pi_header,
+                    native: loaded.native,
+                    agent: loaded.source.agent_id,
+                    version: loaded.source.host_version,
+                    digest,
+                };
+                if host.target(key, &pending)?.present().await? {
                     return Err(held(key));
                 }
-                let folder = folder::find(self.registry.as_ref(), &loaded.source.agent_id).await?;
-                items.push(ImportedItem::new(key, digest.end, &digest.digest));
-                staged.push((
+                items.push(ImportedItem::new(
                     key,
-                    Pending {
-                        folder,
-                        native: loaded.native,
-                        agent: loaded.source.agent_id,
-                        version: loaded.source.host_version,
-                        digest,
-                    },
+                    pending.digest.end,
+                    &pending.digest.digest,
                 ));
+                staged.push((key, pending));
             }
         }
         let reply = value(ImportReply::new(items));
@@ -184,24 +261,33 @@ impl Receiver {
         let mut snapshots = Vec::with_capacity(entries.len());
         if !entries.is_empty() {
             self.check_files(id, &entries).await?;
-            let server = self.host()?.connect().await?;
-            let version = server.version().await?;
             for entry in entries {
                 let Staged {
                     key,
                     pending,
                     started,
                 } = entry;
-                if !version_pair(&pending.version, &version) {
+                let kind = pending.kind;
+                let host = self.host(kind)?.connect().await?;
+                let version = host.version().await?;
+                if !version_pair(kind, &pending.version, &version) {
                     return Err(failed(
                         "receiver_host_version_changed",
                         format!(
-                            "OpenCode changed from {} to {version} after staging",
+                            "{} changed from {} to {version} after staging",
+                            kind.name(),
                             pending.version
                         ),
                     ));
                 }
-                let loaded = load(cuts, &key, self.path(id, &key), pending.digest.clone()).await?;
+                let mut loaded = load(
+                    cuts,
+                    &key,
+                    self.path(id, &key),
+                    pending.digest.clone(),
+                    kind,
+                )
+                .await?;
                 if (
                     loaded.native.as_str(),
                     loaded.source.agent_id.as_str(),
@@ -222,23 +308,35 @@ impl Receiver {
                         "the receiver's staged project folder is no longer on disk",
                     ));
                 }
-                let present = server.session_info(&pending.native).await?.is_some();
+                if kind == Kind::Pi {
+                    let folder = pending.folder.path.clone();
+                    let lengths = pending.pi_header;
+                    loaded = tokio::task::spawn_blocking(move || {
+                        let edit = journal::pi_header(&loaded.file, &folder)?;
+                        if lengths != Some(edit.lengths) {
+                            return Err(digest_mismatch(
+                                "staging_identity_mismatch",
+                                "the staged Pi header lengths differ from the recorded cut",
+                            ));
+                        }
+                        edit.apply(
+                            Arc::get_mut(&mut loaded.file)
+                                .expect("loaded journal has no other holders"),
+                        );
+                        Ok(loaded)
+                    })
+                    .await
+                    .map_err(cuts::store_error)??;
+                }
+                let target = host.target(&key, &pending)?;
+                let present = target.present().await?;
                 if present && !started {
                     return Err(held(&key));
                 }
                 if !present {
-                    let body = import_body(
-                        loaded
-                            .stream
-                            .replay
-                            .info
-                            .as_deref()
-                            .expect("validated session info"),
-                        &loaded.stream.replay.records,
-                        &pending.folder.path,
-                    )
-                    .map_err(|why| failed("invalid_cut_stream", why.to_string()))?;
-                    cuts.db.with_conn_fenced(|tx| {
+                    // This intent survives a lost reply. A repeat verifies an existing
+                    // native copy instead of replacing it or importing it again.
+                    target.rebuild(&loaded, &pending, || cuts.db.with_conn_fenced(|tx| {
                         if runner_held(tx, &key)? {
                             return Ok(Err(held(&key)));
                         }
@@ -246,24 +344,9 @@ impl Receiver {
                             return Err(rusqlite::Error::InvalidQuery);
                         }
                         Ok(Ok(()))
-                    }).map_err(cuts::store_error)??;
-                    // This intent survives a lost HTTP reply. A repeat verifies an existing
-                    // native copy instead of issuing a replacement or importing it again.
-                    let reply = server.import(body).await?;
-                    if reply["id"].as_str() != Some(&pending.native) {
-                        return Err(failed(
-                            "opencode_import_identity",
-                            "OpenCode imported a different session id",
-                        ));
-                    }
+                    }).map_err(cuts::store_error)?).await?;
                 }
-                host::verify(
-                    server.as_ref(),
-                    &loaded.stream.replay,
-                    &pending.native,
-                    &pending.folder.path,
-                )
-                .await?;
+                target.verify(&loaded, &pending).await?;
                 snapshots.push((key, loaded.stream.state));
             }
         }
@@ -334,58 +417,76 @@ impl Receiver {
 
 struct Loaded {
     stream: stage::Stream,
+    file: Arc<Vec<u8>>,
     native: String,
     source: runner_snapshot::Source,
+    newest: Option<String>,
 }
 
-async fn load(cuts: &Cuts, key: &str, path: PathBuf, digest: Digest) -> Result<Loaded, ErrorBody> {
+async fn load(
+    cuts: &Cuts,
+    key: &str,
+    path: PathBuf,
+    digest: Digest,
+    kind: Kind,
+) -> Result<Loaded, ErrorBody> {
     let db = cuts.db.clone();
     let key = key.to_owned();
     tokio::task::spawn_blocking(move || {
-        let stream = stage::replay(&path, &digest)?;
+        let mut stream = stage::replay(&path, &digest, kind)?;
         let (source, newest) = db
             .with_read(|conn| Ok(runner_snapshot::inspect_move(conn, &stream.state, &key)))
             .map_err(cuts::store_error)?
             .map_err(snapshot_error)?;
         let bad = |message| failed("invalid_cut_stream", message);
-        if source.harness != crate::opencode2::HARNESS {
-            return Err(bad("the cut's harness is not OpenCode 2"));
+        if source.harness != kind.harness() {
+            return Err(bad(
+                "the cut's harness does not match the requested reference kind",
+            ));
         }
-        let info: Value = serde_json::from_slice(
-            stream
-                .replay
-                .info
-                .as_deref()
-                .ok_or_else(|| bad("the cut has no session info"))?,
-        )
-        .map_err(|error| failed("invalid_cut_stream", error.to_string()))?;
-        let native = info["id"]
-            .as_str()
-            .filter(|id| !id.is_empty())
-            .ok_or_else(|| bad("the cut has no native session id"))?;
-        if let Some(header) = &stream.replay.header {
-            if header["format"] != 1
-                || header["session_ref"] != key
-                || header["harness"] != source.harness
-                || header["host_version"] != source.host_version
-                || header["native_session"] != native
+        let native = if kind == Kind::OpenCode {
+            let info: Value = serde_json::from_slice(
+                stream
+                    .replay
+                    .info
+                    .as_deref()
+                    .ok_or_else(|| bad("the cut has no session info"))?,
+            )
+            .map_err(|error| failed("invalid_cut_stream", error.to_string()))?;
+            if newest
+                .as_ref()
+                .is_some_and(|newest| !stream.replay.records.iter().any(|(id, _)| id == newest))
             {
-                return Err(bad(
-                    "the stream header does not match its runner_state or session info",
-                ));
-            }
-        }
-        if let Some(newest) = newest {
-            if !stream.replay.records.iter().any(|(id, _)| id == &newest) {
                 return Err(bad(
                     "the native history does not hold the runner's newest indexed entry",
                 ));
             }
+            info["id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| bad("the cut has no native session id"))?
+                .to_owned()
+        } else {
+            journal::native(kind, &stream.replay.file)?
+        };
+        if let Some(header) = &stream.replay.header {
+            if header["format"] != 1
+                || header["session_ref"] != key
+                || header["harness"] != source.harness
+                || (kind == Kind::OpenCode && header["host_version"] != source.host_version)
+                || header["native_session"] != native
+            {
+                return Err(bad(
+                    "the stream header does not match its runner_state or native session",
+                ));
+            }
         }
         Ok(Loaded {
+            file: Arc::new(std::mem::take(&mut stream.replay.file)),
             stream,
-            native: native.to_owned(),
+            native,
             source,
+            newest,
         })
     })
     .await
@@ -442,6 +543,16 @@ pub(crate) fn admission(conn: &Connection, key: &str) -> rusqlite::Result<Option
     .optional()
 }
 
+pub(crate) fn pending_lineage(conn: &Connection, key: &str) -> rusqlite::Result<(String, u64)> {
+    conn.query_row(
+        "SELECT json_extract(CAST(snapshot AS TEXT), '$.session.lineage'),
+                json_extract(CAST(snapshot AS TEXT), '$.session.lineage_no')
+         FROM harness_runner_pending_import WHERE session_ref=?1",
+        [key],
+        |row| Ok((row.get(0)?, row.get::<_, i64>(1)? as u64)),
+    )
+}
+
 pub(crate) fn take_pending(tx: &rusqlite::Transaction<'_>, key: &str) -> rusqlite::Result<()> {
     if !runner_snapshot::take_pending(tx, key)
         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?
@@ -476,32 +587,46 @@ pub(crate) fn stream_fenced(
     })?)
 }
 
-fn check_ref(reference: &Ref) -> Result<(), ErrorBody> {
-    if reference.ref_kind != REF_KIND {
-        return Err(failed(
-            "receiver_harness_unsupported",
-            format!("this receiver cannot import {} yet", reference.ref_kind),
-        ));
-    }
+fn check_ref(reference: &Ref) -> Result<Kind, ErrorBody> {
+    let kind = match reference.ref_kind.as_str() {
+        "opencode2-session" => Kind::OpenCode,
+        "pi-session" => Kind::Pi,
+        "claude-code-session" => Kind::ClaudeCode,
+        _ => {
+            return Err(failed(
+                "receiver_harness_unsupported",
+                format!("this receiver cannot import {}", reference.ref_kind),
+            ))
+        }
+    };
     if !is_session_ref(&reference.r#ref) {
         return Err(ErrorBody::new(
             RefusalCode::InvalidRequest,
-            "OpenCode 2 ref must be a session reference",
+            "the ref must be a session reference",
         ));
     }
-    Ok(())
+    Ok(kind)
 }
 
-fn version_pair(found: &str, required: &str) -> bool {
-    found == required || PROVEN_CROSS_VERSION.contains(&(found, required))
+fn version_pair(kind: Kind, found: &str, required: &str) -> bool {
+    found == required
+        && match kind {
+            Kind::OpenCode => true,
+            Kind::Pi => found == PI_MOVE_VERSION,
+            Kind::ClaudeCode => found == CLAUDE_MOVE_VERSION,
+        }
 }
 
-fn check_version(found: &str, required: &str) -> Result<(), ErrorBody> {
-    if version_pair(found, required) {
+pub(crate) fn check_version(kind: Kind, found: &str, required: &str) -> Result<(), ErrorBody> {
+    if version_pair(kind, found, required) {
         return Ok(());
     }
     Err(ErrorBody::with_typed_detail(Detail::IncompatibleVersion(IncompatibleVersionDetail::new(found, required)),
-        format!("the cut uses OpenCode {found} but this computer runs {required}; that version pair has not been proven")))
+        format!("the cut uses {} {found} and this computer runs {required}; that version pair has not been proven", kind.name())))
+}
+
+pub(crate) fn claude_move_version(path: &Path, native: &str) -> std::io::Result<Option<String>> {
+    journal::latest_claude_version(std::io::BufReader::new(fs::File::open(path)?), native)
 }
 
 fn held(key: &str) -> ErrorBody {

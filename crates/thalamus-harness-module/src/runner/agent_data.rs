@@ -48,6 +48,70 @@ impl Runner {
         let _ = self.move_receiver.set(receiver);
     }
 
+    pub(crate) fn note_pi_move_version(&self, reference: &str, native: &str, version: &str) {
+        if data::DECLARED || cfg!(test) {
+            self.pi_move_versions.lock().unwrap().insert(
+                reference.to_owned(),
+                (native.to_owned(), version.to_owned()),
+            );
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    pub(crate) fn pending_pi_move_at(
+        &self,
+        launch: &super::host::Launch,
+        paths: &super::host::PrivateHostPaths,
+    ) -> bool {
+        use data::receive::{self, Kind};
+        if !(data::DECLARED || cfg!(test)) {
+            return false;
+        }
+        let key = &launch.session_ref;
+        self.move_receiver.get().is_some_and(|receiver| {
+            receiver.pi_paths(key).is_ok_and(|expected| &expected == paths)
+                && self.store.snapshot(key, |tx| {
+                    let Some((true, pending)) = receive::admission(tx.tx, key)? else { return Ok(false); };
+                    Ok(pending.kind == Kind::Pi
+                        && pending.folder.path == launch.project_root
+                        && launch.native_id.as_ref().is_some_and(|id| id.0 == pending.native)
+                        && tx.tx.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM harness_runner_pending_import WHERE session_ref=?1)",
+                            [key], |row| row.get::<_, bool>(0),
+                        )?)
+                }).unwrap_or(false)
+        })
+    }
+
+    #[cfg(any(unix, windows))]
+    pub(crate) fn pending_pi_move_folders(
+        &self,
+        data_root: &std::path::Path,
+    ) -> Result<Vec<std::path::PathBuf>, crate::Error> {
+        if !(data::DECLARED || cfg!(test)) {
+            return Ok(Vec::new());
+        }
+        let keys = self.store.cuts.db.with_read(|conn| {
+            conn.prepare(
+                "SELECT move.session_ref FROM runner_move_receive move
+                 JOIN harness_runner_pending_import pending USING (session_ref)
+                 WHERE json_extract(move.metadata, '$.kind') = 'pi'",
+            )?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()
+        })?;
+        keys.into_iter()
+            .map(|key| {
+                let paths = crate::pi_hosted::sessions::plan_paths(data_root, &key)?;
+                Ok(paths
+                    .session_file
+                    .parent()
+                    .expect("Pi journal directory")
+                    .to_owned())
+            })
+            .collect()
+    }
+
     #[cfg(test)]
     pub(crate) fn move_store_for_test(&self) -> std::sync::Arc<cortexkit_store::SqliteStore> {
         self.store.cuts.db.clone()
@@ -437,24 +501,28 @@ impl Runner {
                     .move_cover
                     .get()
                     .ok_or_else(|| data::unavailable("the agent-stream producer is not running"))?;
-                let covered = cover.session(head).await.map_err(|error| {
-                    if matches!(
-                        error.code.as_str(),
-                        producer::STREAM_NOT_READY | producer::STREAM_SOURCE_MISSING
-                    ) {
-                        ErrorBody::with_typed_detail(
-                            Detail::Busy(BusyDetail::new(vec![BusyRef::new(
-                                &reference.ref_kind,
-                                &reference.r#ref,
-                                &error.message,
+                let version = self.file_move_version(&head).await?;
+                let covered = cover
+                    .session_at_version(head, version)
+                    .await
+                    .map_err(|error| {
+                        if matches!(
+                            error.code.as_str(),
+                            producer::STREAM_NOT_READY | producer::STREAM_SOURCE_MISSING
+                        ) {
+                            ErrorBody::with_typed_detail(
+                                Detail::Busy(BusyDetail::new(vec![BusyRef::new(
+                                    &reference.ref_kind,
+                                    &reference.r#ref,
+                                    &error.message,
+                                )
+                                .with_reason_code(error.code)])),
+                                error.message,
                             )
-                            .with_reason_code(error.code)])),
-                            error.message,
-                        )
-                    } else {
-                        data::unavailable(format!("{}: {}", error.code, error.message))
-                    }
-                })?;
+                        } else {
+                            data::unavailable(format!("{}: {}", error.code, error.message))
+                        }
+                    })?;
                 Ok(PreparedItem::new(
                     &reference.ref_kind,
                     &reference.r#ref,
@@ -469,6 +537,62 @@ impl Runner {
         ))
         .await?;
         Ok(data::value(PrepareReply::new(items, Vec::new())))
+    }
+
+    async fn file_move_version(&self, head: &Head) -> Result<Option<String>, ErrorBody> {
+        use data::receive::{self, Kind};
+        let (version, kind, required) = match head.harness.as_str() {
+            crate::pi_head::HARNESS => (
+                self.pi_move_versions
+                    .lock()
+                    .unwrap()
+                    .get(&head.session_ref)
+                    .filter(|(native, _)| native == &head.native)
+                    .map(|(_, version)| version.clone()),
+                Kind::Pi,
+                receive::PI_MOVE_VERSION,
+            ),
+            crate::claude_code::HARNESS => {
+                let agent_streams::sources::Source::File { path } = &head.source else {
+                    unreachable!("Claude Code produces session files")
+                };
+                let path = path.clone();
+                let native = head.native.clone();
+                let version = tokio::task::spawn_blocking(move || {
+                    receive::claude_move_version(&path, &native)
+                })
+                .await
+                .map_err(cuts::store_error)?
+                .map_err(|why| {
+                    if why.kind() == std::io::ErrorKind::NotFound {
+                        ErrorBody::with_typed_detail(
+                            Detail::Busy(BusyDetail::new(vec![BusyRef::new(
+                                "claude-code-session",
+                                &head.session_ref,
+                                "the source journal is missing",
+                            )
+                            .with_reason_code(producer::STREAM_SOURCE_MISSING)])),
+                            "the source journal is missing",
+                        )
+                    } else {
+                        export_refusal("source_host_version_unknown", why.to_string())
+                    }
+                })?;
+                (version, Kind::ClaudeCode, receive::CLAUDE_MOVE_VERSION)
+            }
+            _ => return Ok(None),
+        };
+        let version = version.ok_or_else(|| {
+            export_refusal(
+                "source_host_version_unknown",
+                format!(
+                    "the source did not report a host version for {}",
+                    head.session_ref
+                ),
+            )
+        })?;
+        receive::check_version(kind, &version, required)?;
+        Ok(Some(version))
     }
 }
 
@@ -497,9 +621,13 @@ fn snapshot_for_export(
                     "the session's harness history is not available",
                 )));
             };
-            let source = if matches!(head.source, agent_streams::sources::Source::Records { .. }) {
-                // The cursor keeps the stream header's version even after a checkpoint
-                // trims the header. It also keeps a resumed export byte-for-byte stable.
+            let source = if matches!(head.source, agent_streams::sources::Source::Records { .. })
+                || matches!(
+                    head.harness.as_str(),
+                    crate::pi_head::HARNESS | crate::claude_code::HARNESS
+                ) {
+                // The producer records the frozen file host's actual version at prepare;
+                // for OpenCode the cursor already knows the stream header's version.
                 let host_version: String = tx.tx.query_row(
                     "SELECT host_version FROM harness_runner_move_stream WHERE session_ref=?1",
                     [key],

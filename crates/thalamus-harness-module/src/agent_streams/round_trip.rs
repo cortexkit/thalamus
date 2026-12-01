@@ -14,6 +14,158 @@ use crate::runner::Runner;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+const FILE_MOVE_CUT: &str = "3ca04221932c46e1bddce3c22c15ad97";
+
+pub(crate) struct FileMove {
+    reference: String,
+    kind: &'static str,
+    door: Arc<StandInDoor>,
+    _producer: super::producer::Producer,
+}
+
+impl FileMove {
+    fn request(&self, operation: &str) -> cortexkit_role_agent_data::request::Request {
+        cortexkit_role_agent_data::request::Request::decode(
+            operation,
+            &serde_json::json!({
+                "cutId":FILE_MOVE_CUT,"refs":[{"ref_kind":self.kind,"ref":self.reference}]
+            }),
+        )
+        .unwrap()
+    }
+
+    pub(crate) async fn export(source: &Arc<Runner>, reference: &str, kind: &'static str) -> Self {
+        use cortexkit_role_agent_data::errors::RefusalCode;
+        let door = Arc::new(StandInDoor::uploading());
+        let producer = super::producer::spawn(Parts {
+            store: source.move_store_for_test(),
+            door: door.clone(),
+            heads: Listed::new(source, &[reference]),
+            hosts: Arc::new(FileHosts("unknown".into())),
+            pacing: Pacing::default(),
+            restored: false,
+            naming: ContainerNaming::SessionRef,
+            stops: Arc::new(|_| {}),
+        })
+        .unwrap();
+        source.set_move_cover(producer.cover.clone());
+        let moved = Self {
+            reference: reference.to_owned(),
+            kind,
+            door,
+            _producer: producer,
+        };
+        let until = tokio::time::Instant::now() + Duration::from_secs(15);
+        loop {
+            match source.agent_data(moved.request("agent_data.prepare")).await {
+                Ok(_) => break,
+                Err(error)
+                    if error.code == RefusalCode::Busy && tokio::time::Instant::now() < until =>
+                {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+                Err(error) => panic!("source prepare refused: {error:?}"),
+            }
+        }
+        let export = source
+            .agent_data(moved.request("agent_data.export"))
+            .await
+            .unwrap();
+        moved.door.seal_for_move(
+            FILE_MOVE_CUT,
+            reference,
+            export["items"][0]["endOffset"].as_u64().unwrap(),
+        );
+        moved
+    }
+
+    pub(crate) async fn receive(
+        &self,
+        receiver: &Runner,
+        root: &std::path::Path,
+        folder: &std::path::Path,
+        pi: Option<crate::agent_data::receive::FileHost>,
+        claude_code: Option<crate::agent_data::receive::FileHost>,
+        target: &std::path::Path,
+    ) {
+        use crate::agent_data::receive::{test_root, Receiver, TestInventory};
+        receiver.set_move_receiver(
+            Receiver::new(
+                root,
+                self.door.clone(),
+                Arc::new(TestInventory {
+                    roots: vec![test_root(folder, "bound")],
+                    resolves: "the-project",
+                }),
+                None,
+            )
+            .with_file_hosts(pi, claude_code),
+        );
+        receiver
+            .agent_data(self.request("agent_data.import"))
+            .await
+            .unwrap();
+        assert!(!target.exists(), "import touched the native host");
+        receiver
+            .agent_data(self.request("agent_data.activate"))
+            .await
+            .unwrap();
+        assert!(
+            receiver.session(&self.reference).unwrap().is_none(),
+            "activate admitted a runner session"
+        );
+    }
+
+    pub(crate) async fn thaw_source(&self, source: &Runner) {
+        source
+            .agent_data(self.request("agent_data.abort"))
+            .await
+            .unwrap();
+    }
+
+    pub(crate) async fn assert_fenced(&self, receiver: &Arc<Runner>) {
+        let door = Arc::new(StandInDoor::uploading());
+        let mut driver = Driver::new(Parts {
+            store: receiver.move_store_for_test(),
+            door: door.clone(),
+            heads: Listed::new(receiver, &[&self.reference]),
+            hosts: Arc::new(FileHosts("unknown".into())),
+            pacing: Pacing::default(),
+            restored: false,
+            naming: ContainerNaming::SessionRef,
+            stops: Arc::new(|_| {}),
+        })
+        .unwrap();
+        driver.settle().await;
+        assert_eq!(door.calls("session.admit"), 0);
+        assert!(driver.cursors().load(&self.reference).unwrap().is_none());
+    }
+}
+
+pub(crate) fn for_agent_move(mut binding: crate::runner::Binding) -> crate::runner::Binding {
+    let stamp = binding.stamp.as_mut().unwrap();
+    stamp.kind = subc_protocol::scope::ScopeKind::Head;
+    stamp.owner_authorized = true;
+    stamp.attributes.agent_id = Some("agent-1".into());
+    stamp.project_id = Some("the-project".into());
+    binding
+}
+
+/// A separate receiver gets the same cut. Change only its recorded `cwd` to measure
+/// whether that field changes the provider request at the same actual working folder.
+pub(crate) fn change_cwd_for_measurement(
+    journal: &std::path::Path,
+    source: &std::path::Path,
+    destination: &std::path::Path,
+) {
+    let field =
+        |path: &std::path::Path| format!("\"cwd\":{}", serde_json::to_string(path).unwrap());
+    let original = std::fs::read_to_string(journal).unwrap();
+    let changed = original.replace(&field(source), &field(destination));
+    assert!(changed != original, "the cut did not record the source cwd");
+    std::fs::write(journal, changed).unwrap();
+}
+
 /// The sessions a round trip streams, found where the runner records their harness data,
 /// as the module's own heads are. They are listed by reference rather than picked out as
 /// agent heads, since the rigs' sessions aren't launched for an agent. A test that
@@ -191,16 +343,12 @@ pub(crate) async fn check_move_cut(
         .unwrap();
     assert!(super::is_agent_head(&record));
 
-    let source = if ref_kind == "opencode2-session" {
-        let head = super::producer::head_of(&reference, &record).unwrap();
-        Some(crate::runner_snapshot::Source {
-            agent_id: "real-host-move-test".into(),
-            harness: crate::opencode2::HARNESS.into(),
-            host_version: hosts.version(&head).await.unwrap(),
-        })
-    } else {
-        None
-    };
+    let head = super::producer::head_of(&reference, &record).unwrap();
+    let source = Some(crate::runner_snapshot::Source {
+        agent_id: "real-host-move-test".into(),
+        harness: record.harness.clone(),
+        host_version: hosts.version(&head).await.unwrap(),
+    });
 
     let door = Arc::new(StandInDoor::new());
     let producer = super::producer::spawn(Parts {

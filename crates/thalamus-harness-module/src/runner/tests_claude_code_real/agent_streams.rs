@@ -36,6 +36,150 @@ async fn real_claude_code_agent_data_freeze_blocks_send_until_abort() {
     assert_eq!(after["state"], "completed", "{after}");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_move_preserves_next_request_except_device_id() {
+    use crate::agent_data::receive::FileHost;
+    use crate::agent_streams::round_trip::{change_cwd_for_measurement, for_agent_move, FileMove};
+    use crate::claude_code::process::session_file;
+
+    let a = Rig::start_with("cc-move-source", None, &json!({})).await;
+    let b = Rig::start_with("cc-move-receiver", None, &json!({})).await;
+    let c = Rig::start_with("cc-move-cwd-control", None, &json!({})).await;
+    let from = for_agent_move(a.binding("cc-cross-folder"));
+    let to = for_agent_move(b.binding("cc-cross-folder"));
+    let reference = from.session_ref().unwrap();
+    assert_eq!(to.session_ref().unwrap(), reference);
+    let old_folder = from.project_root().unwrap();
+    let new_folder = to.project_root().unwrap();
+    let mut control = c.binding("cc-cross-folder");
+    control.set_folder(new_folder);
+    let control = for_agent_move(control);
+    assert_ne!(old_folder, new_folder);
+    let surface = plan();
+    for (send, prompt) in [
+        ("t1", "Start the conversation."),
+        ("t2", "Keep this context."),
+    ] {
+        let mut params = json!({"send_id":send,"prompt":prompt});
+        if send == "t1" {
+            params["model"] = model();
+            params["plan"] = surface.clone();
+        }
+        let done = a.turn(&from, params).await;
+        assert_eq!(done["state"], "completed", "{done}");
+    }
+    let before = a.runner.session(&reference).unwrap().unwrap();
+    assert!(crate::agent_streams::is_agent_head(&before));
+    let Some(ContentLocator::ClaudeCode { file, session }) = before.content.as_ref() else {
+        panic!("missing source journal")
+    };
+    let id = uuid::Uuid::parse_str(session).unwrap();
+    let target = session_file(
+        &b.root.join("claude-code/sessions").join(id.to_string()),
+        new_folder,
+        id,
+    );
+    let cut = FileMove::export(&a.runner, &reference, "claude-code-session").await;
+    let original = std::fs::read(file).unwrap();
+    assert!(String::from_utf8_lossy(&original).contains(old_folder.to_str().unwrap()));
+    cut.receive(
+        &b.runner,
+        &b.root,
+        new_folder,
+        None,
+        Some(FileHost::ClaudeCode(b.host.clone())),
+        &target,
+    )
+    .await;
+    assert!(std::fs::read(&target).unwrap() == original);
+
+    let control_target = session_file(
+        &c.root.join("claude-code/sessions").join(id.to_string()),
+        new_folder,
+        id,
+    );
+    cut.receive(
+        &c.runner,
+        &c.root,
+        new_folder,
+        None,
+        Some(FileHost::ClaudeCode(c.host.clone())),
+        &control_target,
+    )
+    .await;
+    change_cwd_for_measurement(&control_target, old_folder, new_folder);
+
+    for (rig, binding) in [(&b, &to), (&c, &control)] {
+        let started = rig
+            .call(
+                binding,
+                "harness.host_start",
+                json!({"send_id":"start-moved","plan":surface,"model":model()}),
+            )
+            .await;
+        assert_eq!(started["started"], true, "{started}");
+        rig.call(
+            binding,
+            "session.adopt",
+            json!({"send_id":"adopt-moved","plan":surface}),
+        )
+        .await;
+    }
+    let after = b.runner.session(&reference).unwrap().unwrap();
+    assert_eq!(after.lineage, before.lineage);
+    assert_eq!(after.project_root, new_folder.to_str().unwrap());
+    assert_eq!(
+        after.host.unwrap().native_id,
+        before.host.unwrap().native_id
+    );
+
+    cut.thaw_source(&a.runner).await;
+    let next = "What comes after the move?";
+    for (rig, binding) in [(&a, &from), (&b, &to), (&c, &control)] {
+        let done = rig
+            .turn(binding, json!({"send_id":"after-move","prompt":next}))
+            .await;
+        assert_eq!(done["state"], "completed", "{done}");
+    }
+    let actual = sent_with(&b, next);
+    assert!(
+        !actual.contains(old_folder.to_str().unwrap()),
+        "the source working folder reached the model"
+    );
+    assert_only_device_id_differs(&actual, &sent_with(&a, next));
+    assert_only_device_id_differs(&actual, &sent_with(&c, next));
+    cut.assert_fenced(&b.runner).await;
+}
+
+fn assert_only_device_id_differs(left: &str, right: &str) {
+    fn split(body: &str) -> (&str, &str, String) {
+        let parsed: Value = serde_json::from_str(body).unwrap();
+        let user: Value =
+            serde_json::from_str(parsed["metadata"]["user_id"].as_str().unwrap()).unwrap();
+        let id = user["device_id"].as_str().unwrap();
+        assert_eq!(id.len(), 64);
+        assert!(id.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        let marker = format!(r#"\"device_id\":\"{id}\""#);
+        let (prefix, suffix) = body
+            .split_once(&marker)
+            .expect("CLI device_id field in the raw request");
+        assert!(!suffix.contains(&marker));
+        (prefix, suffix, id.to_owned())
+    }
+    let (left_before, left_after, left_id) = split(left);
+    let (right_before, right_after, right_id) = split(right);
+    assert_ne!(
+        left_id, right_id,
+        "each isolated device has its own CLI metadata"
+    );
+    assert_eq!(
+        (left_before, left_after),
+        (right_before, right_after),
+        "all other request bytes must match"
+    );
+}
+
 /// [`plan`] offering `edit` beside `echo`, both served by the plan's provider.
 fn edit_plan() -> Value {
     let mut plan = plan();

@@ -4,6 +4,130 @@ use std::sync::Arc;
 
 mod run_limits;
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs Pi 1.7.0 in PI_BIN, Node and python3; loopback stand-in model"]
+async fn real_pi_moves_between_folders_and_renders_the_same_next_request() {
+    use crate::agent_data::receive::FileHost;
+    use crate::agent_streams::round_trip::{for_agent_move, FileMove};
+
+    let a = rig_with_capture("012345678".into(), None, true).await;
+    let b = rig_with_capture("012345678".into(), None, true).await;
+    let (a_hosted, from) = start_sessions(&a);
+    let (b_hosted, to) = start_sessions(&b);
+    let (from, to) = (for_agent_move(from), for_agent_move(to));
+    let (source, receiver) = (open_tests::runner(&a.f), open_tests::runner(&b.f));
+    let reference = from.session_ref().unwrap();
+    assert_eq!(to.session_ref().unwrap(), reference);
+    let old_folder = from.project_root().unwrap();
+    let new_folder = to.project_root().unwrap();
+    assert_ne!(old_folder, new_folder);
+    let plan = open_tests::head_plan(false, false, false);
+    let turn = |send, prompt| json!({"send_id":send,"prompt":prompt});
+    let planned = |send, prompt| json!({"send_id":send,"prompt":prompt,"plan":plan,"model":{"provider":"probe","model":"probe"}});
+    for params in [
+        planned("t1", "Start the conversation."),
+        turn("t2", "Keep this context."),
+    ] {
+        let sent = open_tests::went_out(&source, &from, &params).await;
+        let end = ended(&source, &from, &sent["run_id"], 30).await;
+        assert_eq!(end["state"], "completed", "{end}");
+    }
+    let before = source.session(&reference).unwrap().unwrap();
+    assert!(crate::agent_streams::is_agent_head(&before));
+    let target = crate::pi_hosted::sessions::plan_paths(&b.data, &reference)
+        .unwrap()
+        .session_file;
+    let cut = FileMove::export(&source, &reference, "pi-session").await;
+    let file = journal(&before);
+    let original = std::fs::read(&file).unwrap();
+    assert_eq!(
+        thalamus_harness_pi::session_file::read_header(&file).unwrap()["cwd"],
+        old_folder.to_str().unwrap()
+    );
+    let host = open_tests::host(&b.f).session_supervisor().unwrap();
+    cut.receive(
+        &receiver,
+        &b.data,
+        new_folder,
+        Some(FileHost::Pi(host)),
+        None,
+        &target,
+    )
+    .await;
+    let received = std::fs::read_to_string(&target).unwrap();
+    let (source_header, source_tail) = std::str::from_utf8(&original)
+        .unwrap()
+        .split_once('\n')
+        .unwrap();
+    let (receiver_header, receiver_tail) = received.split_once('\n').unwrap();
+    let mut expected_header: Value = serde_json::from_str(source_header).unwrap();
+    expected_header["cwd"] = json!(new_folder);
+    assert_eq!(
+        serde_json::from_str::<Value>(receiver_header).unwrap(),
+        expected_header
+    );
+    assert_eq!(source_tail, receiver_tail);
+    let metadata: String = receiver
+        .move_store_for_test()
+        .with_read(|conn| {
+            conn.query_row(
+                "SELECT metadata FROM runner_move_receive WHERE session_ref=?1",
+                [&reference],
+                |row| row.get(0),
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&metadata).unwrap()["pi_header"],
+        json!({"source_bytes":source_header.len()+1,"receiver_bytes":receiver_header.len()+1})
+    );
+
+    cut.thaw_source(&source).await;
+    let next = "What comes after the move?";
+    let hidden_source = old_folder.with_extension("on-source-only");
+    for (runner, binding, params) in [
+        (&source, &from, turn("after-move", next)),
+        (&receiver, &to, planned("after-move", next)),
+    ] {
+        let sent = open_tests::went_out(runner, binding, &params).await;
+        let end = ended(runner, binding, &sent["run_id"], 30).await;
+        assert_eq!(end["state"], "completed", "{end}");
+        if std::ptr::eq(binding, &from) {
+            std::fs::rename(old_folder, &hidden_source).unwrap();
+        }
+    }
+    let after = receiver.session(&reference).unwrap().unwrap();
+    assert_eq!(after.lineage, before.lineage);
+    assert_eq!(after.project_root, new_folder.to_str().unwrap());
+    assert_eq!(journal(&after), target);
+    assert_eq!(
+        after.host.unwrap().native_id,
+        before.host.unwrap().native_id
+    );
+    let request = |port| {
+        open_tests::captures(port)
+            .into_iter()
+            .rfind(|capture| {
+                capture["raw_body"]
+                    .as_str()
+                    .is_some_and(|body| body.contains(next))
+            })
+            .and_then(|capture| capture["raw_body"].as_str().map(str::to_owned))
+            .unwrap()
+    };
+    let actual = request(b.mock.1);
+    assert!(
+        !actual.contains(old_folder.to_str().unwrap()),
+        "the source working folder reached the model"
+    );
+    assert_eq!(actual, request(a.mock.1));
+    cut.assert_fenced(&receiver).await;
+    assert_eq!(open_tests::listed_plan_calls(&b.f), 0);
+    std::fs::rename(hidden_source, old_folder).unwrap();
+    b_hosted.shutdown().await;
+    a_hosted.shutdown().await;
+}
+
 pub(super) fn start_sessions(rig: &Rig) -> (Hosted, crate::runner::Binding) {
     start_sessions_with_models(rig, probe_models(rig.mock.1))
 }

@@ -391,6 +391,17 @@ pub async fn check_version(executable: &Path, folder: &Path) -> Result<(), Strin
     }
 }
 
+pub(crate) async fn move_version(executable: &Path, folder: &Path) -> Result<String, String> {
+    prepare_folder(folder).map_err(|error| format!("Claude Code's folder: {error}"))?;
+    let (status, stdout) = tokio::time::timeout(VERSION_GRACE, probe_version(executable, folder))
+        .await
+        .map_err(|_| "claude --version didn't answer".to_owned())??;
+    parse_version(&String::from_utf8_lossy(&stdout))
+        .filter(|version| status.success() && !version.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| "claude --version did not report a version".into())
+}
+
 #[cfg(unix)]
 async fn probe_version(
     executable: &Path,

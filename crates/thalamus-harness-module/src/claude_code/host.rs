@@ -953,6 +953,20 @@ pub struct ClaudeCodeHost {
 }
 
 impl ClaudeCodeHost {
+    pub(crate) fn move_data(&self) -> &std::path::Path {
+        self.folder
+            .parent()
+            .expect("Claude Code's folder is under the module data root")
+    }
+
+    pub(crate) async fn move_version(&self) -> Result<String, String> {
+        self.check_managed_settings()?;
+        if let Some(problem) = self.config.plugin_problem() {
+            return Err(problem);
+        }
+        process::move_version(&self.config.executable, &self.folder.join("version-check")).await
+    }
+
     /// A host keeping its sessions' private folders under `<root>/claude-code`.
     pub fn new(ledger: SharedLedger, config: super::Config, root: &std::path::Path) -> Arc<Self> {
         Arc::new_cyclic(|me| Self {

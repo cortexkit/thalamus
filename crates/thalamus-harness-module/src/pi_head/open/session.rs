@@ -74,6 +74,8 @@ impl Endpoint {
             model: request.model.clone(),
             outbox: value["outbox"] == 1,
             forks: value["forks"] == 1,
+            move_version: (crate::agent_data::DECLARED || cfg!(test))
+                .then(|| request.pi_version.clone()),
         });
         generation.opened(
             Path::new(&request.cwd),
@@ -193,6 +195,17 @@ impl Endpoint {
 
     pub(crate) fn session_activated(&self, generation: &Generation) {
         if let Some(session) = generation.native_id() {
+            if let Some(version) = generation
+                .open_metadata
+                .get()
+                .and_then(|open| open.move_version.as_deref())
+            {
+                self.runner.note_pi_move_version(
+                    &generation.request.launch.session_ref,
+                    &session,
+                    version,
+                );
+            }
             if generation
                 .empty_outbox_drained
                 .load(std::sync::atomic::Ordering::Acquire)

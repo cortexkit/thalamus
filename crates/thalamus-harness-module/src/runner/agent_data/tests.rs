@@ -14,6 +14,60 @@ mod export_recovery;
 
 const CUT: &str = "0123456789abcdef0123456789abcdef";
 
+#[tokio::test]
+async fn file_move_versions_require_evidence_for_the_current_native_session() {
+    let f = fixture();
+    let path = f._dir.path().join("native.jsonl");
+    let mut head = Head {
+        session_ref: "file-move-head".into(),
+        harness: crate::pi_head::HARNESS.into(),
+        native: "current".into(),
+        source: agent_streams::sources::Source::File { path: path.clone() },
+        project_root: String::new(),
+        last_activity: 0,
+    };
+    f.runner
+        .note_pi_move_version(&head.session_ref, "old-session", "1.7.0");
+    let missing = f.runner.file_move_version(&head).await.unwrap_err();
+    assert_eq!(
+        missing
+            .participant_failed_detail()
+            .unwrap()
+            .unwrap()
+            .reason
+            .as_deref(),
+        Some("source_host_version_unknown")
+    );
+    f.runner
+        .note_pi_move_version(&head.session_ref, &head.native, "1.6.1");
+    assert_eq!(
+        f.runner.file_move_version(&head).await.unwrap_err().code,
+        RefusalCode::IncompatibleVersion
+    );
+    f.runner
+        .note_pi_move_version(&head.session_ref, &head.native, "1.7.0");
+    assert_eq!(
+        f.runner.file_move_version(&head).await.unwrap().as_deref(),
+        Some("1.7.0")
+    );
+
+    head.harness = crate::claude_code::HARNESS.into();
+    std::fs::write(
+        &path,
+        concat!(
+            "{\"sessionId\":\"current\",\"version\":\"2.1.331\"}\n",
+            "{\"sessionId\":\"current\",\"version\":\"2.1.332\"}\n",
+            "{\"sessionId\":\"old-session\",\"version\":\"2.1.331\"}\n",
+            "{\"sessionId\":\"current\",\"version\":\"2.1.331\"}",
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        f.runner.file_move_version(&head).await.unwrap().as_deref(),
+        Some("2.1.332")
+    );
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(in crate::runner) enum GateEdge {
     PrepareWaiting,

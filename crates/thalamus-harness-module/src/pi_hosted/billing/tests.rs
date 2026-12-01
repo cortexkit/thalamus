@@ -55,6 +55,32 @@ fn dir(launch: &Launch) -> &Path {
 }
 
 #[test]
+fn pi_billing_declares_a_pending_move_only_for_its_matching_existing_journal() {
+    let rig = Rig::new();
+    let mut launch = rig.launch("incoming", OWNER);
+    let paths = launch.private_host_paths.clone().unwrap();
+    fs::create_dir_all(&paths.session_dir).unwrap();
+    let journal = paths.session_dir.join(JOURNAL);
+    let original = b"{\"type\":\"session\",\"id\":\"incoming\"}\n";
+    fs::write(&journal, original).unwrap();
+    launch.native_id = Some(thalamus_harness::contract::NativeSessionId(
+        "another".into(),
+    ));
+    assert!(matches!(
+        rig.billing.declare_imported(&paths, &launch),
+        Err(DeclareError::Taken)
+    ));
+    launch.native_id = Some(thalamus_harness::contract::NativeSessionId(
+        "incoming".into(),
+    ));
+    assert!(matches!(rig.declare(&launch), Err(DeclareError::Taken)));
+    rig.billing.declare_imported(&paths, &launch).unwrap();
+    rig.billing.bind(&launch, "incoming", false).unwrap();
+    assert_eq!(rig.file()["roots"][0]["session"], "incoming");
+    assert_eq!(fs::read(journal).unwrap(), original);
+}
+
+#[test]
 fn pi_billing_accepts_the_astrocyte_ack_samples_and_logs_unknown_version() {
     assert_eq!(parse_acks(ACK), BTreeMap::from([(OWNER.into(), AT)]));
     assert_eq!(parse_acks(EMPTY), BTreeMap::new());

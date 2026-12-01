@@ -137,6 +137,16 @@ fn tool_refused_at_step_limit() -> Value {
 }
 
 impl Endpoint {
+    pub(crate) fn move_host(&self) -> Option<crate::agent_data::receive::FileHost> {
+        #[cfg(any(unix, windows))]
+        return self
+            .host
+            .session_supervisor()
+            .map(crate::agent_data::receive::FileHost::Pi);
+        #[cfg(not(any(unix, windows)))]
+        None
+    }
+
     #[cfg(any(unix, windows, test))]
     pub(crate) fn configure_loader(
         &self,
@@ -1565,6 +1575,8 @@ impl Endpoint {
         // This Pi's journal is read from the line's newest entries on, whatever a reader
         // for an earlier attach had reached.
         self.intake.forget(&reference);
+        self.runner
+            .note_pi_move_version(&reference, &request.session_id, &request.pi_version);
         self.take_in_later(&reference);
         Ok(reply)
     }

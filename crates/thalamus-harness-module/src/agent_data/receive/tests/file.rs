@@ -1,0 +1,302 @@
+use super::*;
+
+const NATIVE_FILE: &str = "1ec13b40-d448-4ca2-8c4a-0f65f7babd84";
+
+struct FileCut {
+    local: crate::runner::stand_in::Fixture,
+    door: Arc<StandInDoor>,
+    reference: String,
+    kind: &'static str,
+    harness: super::super::Kind,
+    bytes: Vec<u8>,
+    target: PathBuf,
+}
+
+impl FileCut {
+    async fn new(
+        kind: super::super::Kind,
+        version: &str,
+        receiver: Option<&str>,
+        trimmed: bool,
+    ) -> Self {
+        use super::super::Kind::{ClaudeCode, Pi};
+        let ref_kind = match kind {
+            Pi => "pi-session",
+            ClaudeCode => "claude-code-session",
+            _ => unreachable!(),
+        };
+        let local = crate::runner::stand_in::fixture();
+        let root = local._dir.path();
+        let folder = root.join("receiver-project");
+        fs::create_dir(&folder).unwrap();
+        let reference =
+            crate::move_sessions::session_ref(crate::MODULE_ID, kind.harness(), "file-head");
+        let target = match kind {
+            Pi => {
+                crate::pi_hosted::sessions::plan_paths(root, &reference)
+                    .unwrap()
+                    .session_file
+            }
+            ClaudeCode => crate::claude_code::process::session_file(
+                &root.join("claude-code/sessions").join(NATIVE_FILE),
+                &folder,
+                NATIVE_FILE.parse().unwrap(),
+            ),
+            _ => unreachable!(),
+        };
+        let mut source_db = Connection::open_in_memory().unwrap();
+        for (_, chain) in crate::store_schema::CHAINS {
+            for migration in chain {
+                source_db.execute_batch(migration.statements).unwrap();
+            }
+        }
+        let source = source_db.transaction().unwrap();
+        let session = json!({"harness":kind.harness(),"session":"file-head","lineage":"line","lineage_no":1,"last_activity":100});
+        source
+            .execute(
+                "INSERT INTO harness_runner_session VALUES (?1,?2,100)",
+                params![reference, session.to_string()],
+            )
+            .unwrap();
+        source.execute("INSERT INTO harness_runner_lineage(session_ref,lineage,entry_count) VALUES (?1,'line',0)", [&reference]).unwrap();
+        source.execute("INSERT INTO harness_runner_window(session_ref,lineage,first_ordinal) VALUES (?1,'line',1)", [&reference]).unwrap();
+        let snapshot = runner_snapshot::snapshot_with_source(
+            &source,
+            &reference,
+            Some(runner_snapshot::Source {
+                agent_id: "agent-1".into(),
+                harness: kind.harness().into(),
+                host_version: version.into(),
+            }),
+        )
+        .unwrap();
+        let header = json!({"format":1,"harness":kind.harness(),"session_ref":reference,"native_session":NATIVE_FILE,"host_version":"unknown"});
+        let row = match kind {
+            Pi => {
+                json!({"type":"session","version":3,"id":NATIVE_FILE,"cwd":"/source","timestamp":"2026-01-01T00:00:00.000Z"})
+            }
+            ClaudeCode => {
+                json!({"type":"user","uuid":"usr","parentUuid":null,"sessionId":NATIVE_FILE,"cwd":"/source","version":version,"message":{"role":"user","content":"hello"}})
+            }
+            _ => unreachable!(),
+        };
+        let bytes = format!("{row}\n").into_bytes();
+        let expected = if kind == Pi {
+            let mut relocated = row;
+            relocated["cwd"] = json!(folder.canonicalize().unwrap());
+            format!("{relocated}\n").into_bytes()
+        } else {
+            bytes.clone()
+        };
+        let frames = [
+            encode(Kind::Header, &serde_json::to_vec(&header).unwrap()),
+            encode(Kind::FileSnapshot, &bytes),
+            encode(Kind::RunnerState, &snapshot),
+        ];
+        let door = Arc::new(StandInDoor::uploading());
+        let transport = Door::new(door.clone());
+        let mut end = 0;
+        for frame in &frames {
+            end = transport
+                .admit(&reference, end, frame)
+                .await
+                .unwrap()
+                .durable_offset;
+        }
+        if trimmed {
+            let floor = frames[0].len() as u64;
+            transport
+                .checkpoint(&reference, floor, floor + frames[1].len() as u64)
+                .await
+                .unwrap();
+            assert_eq!(transport.trim(&reference, floor).await.unwrap().1, floor);
+        }
+        door.seal_for_move(CUT, &reference, end);
+        let rig = Self {
+            local,
+            door,
+            reference,
+            kind: ref_kind,
+            harness: kind,
+            bytes: expected,
+            target,
+        };
+        rig.configure(receiver);
+        rig
+    }
+
+    fn configure(&self, receiver: Option<&str>) {
+        let root = self.local._dir.path();
+        let host = receiver.map(|version| FileHost::Fixture {
+            kind: self.harness,
+            root: root.to_owned(),
+            version: version.into(),
+        });
+        let (pi, claude) = if self.harness == super::super::Kind::Pi {
+            (host, None)
+        } else {
+            (None, host)
+        };
+        self.local.runner.set_move_receiver(
+            Receiver::new(
+                root,
+                self.door.clone(),
+                Arc::new(TestInventory {
+                    roots: vec![test_root(root.join("receiver-project"), "bound")],
+                    resolves: "the-project",
+                }),
+                None,
+            )
+            .with_file_hosts(pi, claude),
+        );
+    }
+
+    async fn call(&self, op: &str) -> Result<Value, ErrorBody> {
+        self.local
+            .runner
+            .agent_data(
+                Request::decode(
+                    &format!("agent_data.{op}"),
+                    &json!({"cutId":CUT,"refs":[{"ref_kind":self.kind,"ref":self.reference}]}),
+                )
+                .unwrap(),
+            )
+            .await
+    }
+}
+
+const CASES: [(super::super::Kind, &str, &str); 2] = [
+    (super::super::Kind::Pi, "1.7.0", "1.6.1"),
+    (super::super::Kind::ClaudeCode, "2.1.332", "2.1.331"),
+];
+
+#[test]
+fn file_move_changes_only_the_pi_header_cwd_value_and_measures_both_lines() {
+    let tail = "{\"type\":\"message\",\"cwd\":\"/old\"}\n";
+    let first = " { \"id\":\"test\", \"cwd\" : \"/old\", \"version\":3, \"type\":\"session\" }\r\n";
+    let expected =
+        " { \"id\":\"test\", \"cwd\" : \"/new/longer\", \"version\":3, \"type\":\"session\" }\r\n";
+    let mut journal = format!("{first}{tail}").into_bytes();
+    let edit = journal::pi_header(&journal, "/new/longer").unwrap();
+    assert_eq!(
+        value(edit.lengths),
+        json!({"source_bytes":first.len(),"receiver_bytes":expected.len()})
+    );
+    edit.apply(&mut journal);
+    assert_eq!(journal, format!("{expected}{tail}").into_bytes());
+}
+
+#[tokio::test]
+async fn file_move_refuses_unavailable_hosts_by_name() {
+    for (kind, pin, _) in CASES {
+        let rig = FileCut::new(kind, pin, None, false).await;
+        let error = rig.call("import").await.unwrap_err();
+        assert_eq!(
+            error
+                .participant_failed_detail()
+                .unwrap()
+                .unwrap()
+                .reason
+                .as_deref(),
+            Some("receiver_harness_missing"),
+            "{kind:?}"
+        );
+        assert!(!rig.target.exists());
+    }
+}
+
+#[tokio::test]
+async fn file_move_refuses_mismatched_and_unproven_pairs() {
+    for (kind, pin, old) in CASES {
+        for receiver in [pin, old] {
+            let rig = FileCut::new(kind, old, Some(receiver), false).await;
+            let error = rig.call("import").await.unwrap_err();
+            assert_eq!(error.code, RefusalCode::IncompatibleVersion, "{kind:?}");
+            assert_eq!(
+                error.detail.unwrap(),
+                json!({"found":old,"required":receiver})
+            );
+            assert!(!rig.target.exists());
+        }
+    }
+}
+
+#[tokio::test]
+async fn file_move_never_replaces_a_journal_present_before_import_or_activation() {
+    for (kind, pin, _) in CASES {
+        for staged in [false, true] {
+            let rig = FileCut::new(kind, pin, Some(pin), false).await;
+            if staged {
+                rig.call("import").await.unwrap();
+            }
+            fs::create_dir_all(rig.target.parent().unwrap()).unwrap();
+            fs::write(&rig.target, b"other journal").unwrap();
+            let error = rig
+                .call(if staged { "activate" } else { "import" })
+                .await
+                .unwrap_err();
+            assert_eq!(error.code, RefusalCode::LocalAdvanced);
+            assert_eq!(fs::read(&rig.target).unwrap(), b"other journal");
+            if staged {
+                rig.call("abort").await.unwrap();
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn file_move_rolls_forward_after_the_journal_is_written() {
+    for (kind, pin, _) in CASES {
+        let mut rig = FileCut::new(kind, pin, Some(pin), true).await;
+        rig.call("import").await.unwrap();
+        assert!(!rig.target.exists());
+        let db = &rig.local.store;
+        db.with_conn_fenced(|tx| tx.execute_batch("CREATE TRIGGER test_import_cut BEFORE INSERT ON harness_runner_pending_import BEGIN SELECT RAISE(FAIL, 'test stops activation after native write'); END;")).unwrap();
+        assert_eq!(
+            rig.call("activate").await.unwrap_err().code,
+            RefusalCode::Unavailable
+        );
+        assert_eq!(fs::read(&rig.target).unwrap(), rig.bytes);
+        assert_eq!(
+            rig.call("abort").await.unwrap_err().code,
+            RefusalCode::Unavailable
+        );
+        assert_eq!(
+            rig.call("status").await.unwrap(),
+            json!({"step":"imported"})
+        );
+        db.with_conn_fenced(|tx| tx.execute_batch("DROP TRIGGER test_import_cut"))
+            .unwrap();
+        rig.local.restart();
+        rig.configure(Some(pin));
+        assert_eq!(rig.call("activate").await.unwrap(), json!({}));
+        assert_eq!(
+            rig.call("status").await.unwrap(),
+            json!({"step":"activated"})
+        );
+        assert_eq!(fs::read(&rig.target).unwrap(), rig.bytes);
+        assert_eq!(rig.call("activate").await.unwrap(), json!({}));
+    }
+}
+
+#[tokio::test]
+async fn file_move_checks_the_runtime_version_again_on_activate() {
+    for (kind, pin, old) in CASES {
+        let mut rig = FileCut::new(kind, pin, Some(pin), false).await;
+        rig.call("import").await.unwrap();
+        rig.local.restart();
+        rig.configure(Some(old));
+        let error = rig.call("activate").await.unwrap_err();
+        assert_eq!(
+            error
+                .participant_failed_detail()
+                .unwrap()
+                .unwrap()
+                .reason
+                .as_deref(),
+            Some("receiver_host_version_changed")
+        );
+        assert!(!rig.target.exists());
+        rig.call("abort").await.unwrap();
+    }
+}

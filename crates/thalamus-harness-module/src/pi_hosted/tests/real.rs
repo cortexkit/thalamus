@@ -29,16 +29,16 @@ mod turn_end;
 struct Mock(std::process::Child, u16);
 
 impl Mock {
-    fn start(repo: &Path) -> Self {
-        Self::start_script(&repo.join("probes/pi/mock_provider.py"))
+    fn start_script(script: &Path) -> Self {
+        Self::start_with_capture(script, false)
     }
 
-    fn start_script(script: &Path) -> Self {
-        let mut child = open_tests::pi_python()
-            .arg(script)
-            .stdout(Stdio::piped())
-            .spawn()
-            .unwrap();
+    fn start_with_capture(script: &Path, raw: bool) -> Self {
+        let mut command = open_tests::pi_python();
+        if raw {
+            command.env("THALAMUS_PROBE_RAW_MODEL_REQUESTS", "1");
+        }
+        let mut child = command.arg(script).stdout(Stdio::piped()).spawn().unwrap();
         let mut port = String::new();
         std::io::BufReader::new(child.stdout.take().unwrap())
             .read_line(&mut port)
@@ -289,6 +289,10 @@ async fn rig_with_commit(commit: String) -> Rig {
 }
 
 async fn rig_with_provider(commit: String, script: Option<&Path>) -> Rig {
+    rig_with_capture(commit, script, false).await
+}
+
+async fn rig_with_capture(commit: String, script: Option<&Path>, raw: bool) -> Rig {
     let pi = std::fs::canonicalize(std::env::var("PI_BIN").expect("PI_BIN names the pi binary"))
         .unwrap();
     let _ = tracing_subscriber::fmt()
@@ -303,9 +307,12 @@ async fn rig_with_provider(commit: String, script: Option<&Path>) -> Rig {
     let f = open_tests::fixture();
     let dir = tempfile::tempdir().unwrap();
     let root = std::fs::canonicalize(dir.path()).unwrap();
-    let mock = match script {
-        Some(script) => Mock::start_script(script),
-        None => Mock::start(&repo),
+    let standard = repo.join("probes/pi/mock_provider.py");
+    let script = script.unwrap_or(&standard);
+    let mock = if raw {
+        Mock::start_with_capture(script, true)
+    } else {
+        Mock::start_script(script)
     };
     let node = node_dir();
 

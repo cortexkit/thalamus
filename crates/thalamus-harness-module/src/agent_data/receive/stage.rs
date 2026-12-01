@@ -1,4 +1,4 @@
-use super::{digest_mismatch, door_refusal, failed, ErrorBody};
+use super::{digest_mismatch, door_refusal, failed, ErrorBody, Kind as Harness};
 use crate::agent_streams::{
     door::{Digest, Door, Transport, PAYLOAD_CAP},
     frame::{Decoder, Kind},
@@ -92,7 +92,7 @@ fn hasher(digest: &Digest) -> Result<hash::State, ErrorBody> {
 }
 
 /// Verify staging separately from the transfer: an edited or truncated file must
-/// never reach OpenCode, even if it still has well-formed frames.
+/// never reach the host, even if it still has well-formed frames.
 pub(super) fn verified(path: &Path, digest: &Digest) -> Result<fs::File, ErrorBody> {
     let corrupt = || {
         digest_mismatch(
@@ -120,7 +120,8 @@ pub(super) fn verified(path: &Path, digest: &Digest) -> Result<fs::File, ErrorBo
     Ok(file)
 }
 
-pub(super) fn replay(path: &Path, digest: &Digest) -> Result<Stream, ErrorBody> {
+pub(super) fn replay(path: &Path, digest: &Digest, harness: Harness) -> Result<Stream, ErrorBody> {
+    let records = harness == Harness::OpenCode;
     let mut file = verified(path, digest)?;
     let mut buffer = vec![0; PAYLOAD_CAP];
     let mut decoder = Decoder::new(digest.floor);
@@ -138,12 +139,14 @@ pub(super) fn replay(path: &Path, digest: &Digest) -> Result<Stream, ErrorBody> 
             if frame.start == digest.floor {
                 let expected = if digest.floor == 0 {
                     Kind::Header
-                } else {
+                } else if records {
                     Kind::RecordSnapshot
+                } else {
+                    Kind::FileSnapshot
                 };
                 if frame.kind != expected {
                     return Err(malformed(
-                        "the cut does not start with a header or trimmed record snapshot",
+                        "the cut does not start with a header or the harness's trimmed snapshot",
                     ));
                 }
             }
@@ -152,11 +155,19 @@ pub(super) fn replay(path: &Path, digest: &Digest) -> Result<Stream, ErrorBody> 
                 Kind::Header if frame.start != 0 => {
                     return Err(malformed("the cut has a second stream header"))
                 }
-                Kind::FileAppend | Kind::FileSnapshot | Kind::Blob => {
+                Kind::FileAppend | Kind::FileSnapshot if records => {
                     return Err(malformed(format!(
                         "OpenCode 2 cannot import a {} frame",
                         frame.kind.name()
                     )));
+                }
+                Kind::Blob => return Err(malformed("the receiver cannot import blob frames")),
+                Kind::SessionInfo | Kind::RecordPut | Kind::RecordRemove | Kind::RecordSnapshot
+                    if !records =>
+                {
+                    return Err(malformed(
+                        "a session-file stream cannot contain native record frames",
+                    ));
                 }
                 _ => {
                     // An aborted cut can leave its runner_state in the append-only stream.
@@ -200,7 +211,12 @@ pub(super) fn mkdir(path: &Path) -> Result<(), ErrorBody> {
     }
     match builder.create(path) {
         Ok(()) => sync_directory(path.parent().expect("staging parent")),
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists && path.is_dir() => Ok(()),
+        Err(error)
+            if error.kind() == std::io::ErrorKind::AlreadyExists
+                && fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir()) =>
+        {
+            Ok(())
+        }
         Err(error) => Err(io_error(error)),
     }
 }

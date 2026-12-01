@@ -1,20 +1,122 @@
-use super::{digest_mismatch, failed, unavailable, ErrorBody};
-use crate::agent_streams::{restore::Replay, server::client_version};
+use super::{cuts, digest_mismatch, failed, unavailable, ErrorBody};
+use crate::agent_streams::{
+    restore::{import_body, Replay},
+    server::client_version,
+};
 use serde_json::{value::RawValue, Value};
-use std::{collections::BTreeMap, sync::Arc};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 use thalamus_harness_opencode::v2::Client;
 
 #[async_trait::async_trait]
 pub(crate) trait Host: Send + Sync {
-    async fn connect(&self) -> Result<Arc<dyn Server>, ErrorBody>;
+    async fn connect(&self) -> Result<Connected, ErrorBody>;
+}
+
+pub(crate) enum Connected {
+    OpenCode(Arc<dyn Server>),
+    File(super::journal::FileConnection),
+}
+
+pub(super) enum Target<'a> {
+    OpenCode(&'a dyn Server, &'a str),
+    File(PathBuf),
+}
+
+impl Connected {
+    pub(super) async fn version(&self) -> Result<String, ErrorBody> {
+        match self {
+            Self::OpenCode(server) => server.version().await,
+            Self::File(host) => Ok(host.version.clone()),
+        }
+    }
+
+    pub(super) fn target<'a>(
+        &'a self,
+        key: &str,
+        pending: &'a super::Pending,
+    ) -> Result<Target<'a>, ErrorBody> {
+        match self {
+            Self::OpenCode(server) => Ok(Target::OpenCode(server.as_ref(), &pending.native)),
+            Self::File(host) => host.target(key, pending).map(Target::File),
+        }
+    }
+}
+
+impl Target<'_> {
+    pub(super) async fn present(&self) -> Result<bool, ErrorBody> {
+        match self {
+            Self::OpenCode(server, native) => Ok(server.session_info(native).await?.is_some()),
+            Self::File(path) => super::journal::present(path),
+        }
+    }
+
+    pub(super) async fn rebuild(
+        &self,
+        loaded: &super::Loaded,
+        pending: &super::Pending,
+        record_intent: impl FnOnce() -> Result<(), ErrorBody>,
+    ) -> Result<(), ErrorBody> {
+        let replay = &loaded.stream.replay;
+        match self {
+            Self::OpenCode(server, native) => {
+                let body = import_body(
+                    replay.info.as_deref().expect("validated session info"),
+                    &replay.records,
+                    &pending.folder.path,
+                )
+                .map_err(|why| failed("invalid_cut_stream", why.to_string()))?;
+                record_intent()?;
+                let reply = server.import(body).await?;
+                if reply["id"].as_str() != Some(native) {
+                    return Err(failed(
+                        "opencode_import_identity",
+                        "OpenCode imported a different session id",
+                    ));
+                }
+                Ok(())
+            }
+            Self::File(path) => {
+                record_intent()?;
+                let path = path.clone();
+                let file = loaded.file.clone();
+                tokio::task::spawn_blocking(move || super::journal::write(&path, &file))
+                    .await
+                    .map_err(cuts::store_error)?
+            }
+        }
+    }
+
+    pub(super) async fn verify(
+        &self,
+        loaded: &super::Loaded,
+        pending: &super::Pending,
+    ) -> Result<(), ErrorBody> {
+        match self {
+            Self::OpenCode(server, native) => {
+                verify(*server, &loaded.stream.replay, native, &pending.folder.path).await
+            }
+            Self::File(path) => {
+                let path = path.clone();
+                let file = loaded.file.clone();
+                let newest = loaded.newest.clone();
+                let kind = pending.kind;
+                let native = pending.native.clone();
+                tokio::task::spawn_blocking(move || {
+                    super::journal::verify(&path, &file, kind, &native, newest.as_deref())
+                })
+                .await
+                .map_err(cuts::store_error)?
+            }
+        }
+    }
 }
 
 #[async_trait::async_trait]
 impl Host for crate::opencode2::Opencode2Host {
-    async fn connect(&self) -> Result<Arc<dyn Server>, ErrorBody> {
+    async fn connect(&self) -> Result<Connected, ErrorBody> {
         self.running_client()
             .await
-            .map(|client| client as Arc<dyn Server>)
+            .map(|client| Connected::OpenCode(client))
             .ok_or_else(|| unavailable("the shared OpenCode 2 heads server is not running"))
     }
 }

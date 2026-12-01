@@ -1456,13 +1456,23 @@ async fn run_inner(
             ) {
                 Ok((ready, mut producer)) => {
                     if crate::agent_data::DECLARED {
-                        runner.set_move_receiver(crate::agent_data::receive::Receiver::new(
-                            &root,
-                            door.clone(),
-                            door.clone(),
-                            opencode2_host
-                                .map(|host| host as Arc<dyn crate::agent_data::receive::Host>),
-                        ));
+                        runner.set_move_receiver(
+                            crate::agent_data::receive::Receiver::new(
+                                &root,
+                                door.clone(),
+                                door.clone(),
+                                opencode2_host
+                                    .map(|host| host as Arc<dyn crate::agent_data::receive::Host>),
+                            )
+                            .with_file_hosts(
+                                pi.as_ref().and_then(|pi| pi.endpoint.move_host()),
+                                claude_code.as_ref().map(|claude| {
+                                    crate::agent_data::receive::FileHost::ClaudeCode(
+                                        claude.host.clone(),
+                                    )
+                                }),
+                            ),
+                        );
                     }
                     producer.discard = Some(crate::agent_streams::discard::Service::start(
                         store,

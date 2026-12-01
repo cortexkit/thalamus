@@ -1686,14 +1686,18 @@ impl Runner {
         } else {
             None
         };
-        let head = if let Some((activated, pending)) = &moving {
+        let moving_pi = moving
+            .as_ref()
+            .is_some_and(|(_, pending)| pending.kind == crate::agent_data::receive::Kind::Pi);
+        let native_id = if let Some((activated, pending)) = &moving {
             let matches_scope = binding.stamp.as_ref().is_some_and(|stamp| {
                 stamp.kind == subc_protocol::scope::ScopeKind::Head
                     && stamp.attributes.agent_id.as_deref() == Some(&pending.agent)
                     && stamp.project_id.as_deref() == Some(&pending.folder.project)
             });
             if !activated
-                || head.is_none()
+                || pending.kind.harness() != binding.harness()
+                || head.is_some() == moving_pi
                 || !matches_scope
                 || !binding
                     .attested()
@@ -1705,7 +1709,23 @@ impl Runner {
             }
             Some(NativeSessionId(pending.native.clone()))
         } else {
-            head
+            head.clone()
+        };
+        let imported_pi = if moving_pi {
+            let receiver = self
+                .move_receiver
+                .get()
+                .ok_or_else(|| Refusal::transient("the move receiver is not running"))?;
+            Some((
+                receiver
+                    .pi_paths(session_ref)
+                    .map_err(|why| Refusal::transient(&why.message))?,
+                self.store.read(session_ref, |tx| {
+                    crate::agent_data::receive::pending_lineage(tx.tx, session_ref)
+                })?,
+            ))
+        } else {
+            None
         };
         let no_folder = || {
             let problem = if binding.stamp.is_none() {
@@ -1722,10 +1742,15 @@ impl Runner {
         let previous = self
             .store
             .read(session_ref, |tx| tx.session::<SessionRecord>())?;
-        let lineage_no = previous
+        let lineage_no = imported_pi
             .as_ref()
-            .map_or(1, |p| p.lineage_no + 1)
-            .max(self.store.lineage_floor().saturating_add(1));
+            .map(|(_, (_, number))| *number)
+            .unwrap_or_else(|| {
+                previous
+                    .as_ref()
+                    .map_or(1, |p| p.lineage_no + 1)
+                    .max(self.store.lineage_floor().saturating_add(1))
+            });
         let mut compaction_item = None;
         let mut interactive = true;
         let mut plan_model = None;
@@ -1943,14 +1968,14 @@ impl Runner {
                 .unwrap_or_default()
                 .into(),
             scope,
-            native_id: head.clone(),
+            native_id,
             server,
             open_id,
             no_tools: limits.no_tools,
             submit: None,
             agent,
             host_text_rules: selected_host.host_text_rules(),
-            private_host_paths: None,
+            private_host_paths: imported_pi.as_ref().map(|(paths, _)| paths.clone()),
             owner_session: records_billing_owner.then(|| binding.identity.session.clone()),
             owner_principal: records_billing_owner
                 .then(|| match binding.attested() {
@@ -2103,13 +2128,17 @@ impl Runner {
             baseline.applied_generation,
         );
         super::cache_policy::accept(&mut frozen, cache.as_ref());
-        let lineage = format!(
-            "lin_{}",
-            short(&format!(
-                "{session_ref}:{lineage_no}:{}",
-                launched.session.native_id.0
-            ))
-        );
+        let lineage = imported_pi
+            .map(|(_, (lineage, _))| lineage)
+            .unwrap_or_else(|| {
+                format!(
+                    "lin_{}",
+                    short(&format!(
+                        "{session_ref}:{lineage_no}:{}",
+                        launched.session.native_id.0
+                    ))
+                )
+            });
         let mut launch = launch;
         launch.native_id = Some(launched.session.native_id.clone());
         launch.private_host_paths = launched.private_host_paths;
@@ -3036,6 +3065,13 @@ impl Runner {
         match &base {
             None => self.store.write(session_ref, |tx| {
                 tx.put_session(&session, now)?;
+                if (crate::agent_data::DECLARED || cfg!(test))
+                    && session.harness == crate::pi_head::HARNESS
+                    && crate::agent_data::receive::admission(tx.tx, session_ref)?.is_some()
+                {
+                    crate::agent_data::receive::take_pending(tx.tx, session_ref)?;
+                    session = tx.session()?.ok_or(rusqlite::Error::InvalidQuery)?;
+                }
                 record_send(tx, &session)
             })?,
             Some(base) => {

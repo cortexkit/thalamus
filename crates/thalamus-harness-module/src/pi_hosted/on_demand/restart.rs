@@ -53,9 +53,23 @@ impl Supervisor {
         let (held, unreadable) = supervise::session_records(&dir);
         let (heads, unreadable_heads) = supervise::held_pi_records(&dir);
         if unreadable.is_empty() && unreadable_heads.is_empty() {
+            // A crash after billing declaration but before the first send commits leaves
+            // an activated journal without an admitted launch. Its declaration is still live.
+            let pending = match runner.pending_pi_move_folders(self.data()) {
+                Ok(folders) => folders,
+                Err(error) => {
+                    supervise::unknown(
+                        &self.settings,
+                        "pi-session",
+                        Some(format!("could not read pending Pi moves: {error}")),
+                    );
+                    return false;
+                }
+            };
             let keep = launches
                 .values()
                 .filter_map(|launch| Some(launch.private_host_paths.as_ref()?.session_dir.clone()))
+                .chain(pending)
                 .chain(
                     held.iter()
                         .chain(&heads)

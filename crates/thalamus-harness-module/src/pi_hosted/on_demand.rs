@@ -33,6 +33,7 @@ pub(crate) struct OpenMetadata {
     pub model: crate::pi_head::Model,
     pub outbox: bool,
     pub forks: bool,
+    pub move_version: Option<String>,
 }
 
 pub struct SessionLaunch {
@@ -564,6 +565,45 @@ impl Supervisor {
         &self.settings.data
     }
 
+    pub(crate) async fn move_version(&self) -> Result<String, String> {
+        use std::{process::Stdio, time::Duration};
+        let config = &self.settings.hosted;
+        let scratch = tempfile::tempdir_in(&self.settings.data)
+            .map_err(|why| format!("Pi version probe needs a private folder: {why}"))?;
+        #[cfg(unix)]
+        let mut command = tokio::process::Command::new(&config.pi);
+        #[cfg(windows)]
+        let mut command = {
+            let mut command = tokio::process::Command::new(config.node.join("node.exe"));
+            command.arg(&config.pi);
+            command
+        };
+        command
+            .arg("--version")
+            .kill_on_drop(true)
+            .current_dir(scratch.path())
+            .env_clear()
+            .env("PATH", &config.node)
+            .env("HOME", scratch.path())
+            .env("PI_CODING_AGENT_DIR", scratch.path())
+            .stdin(Stdio::null())
+            .stderr(Stdio::null());
+        let output = tokio::time::timeout(Duration::from_secs(10), command.output())
+            .await
+            .map_err(|_| "pi --version did not answer".to_owned())?
+            .map_err(|why| format!("pi --version: {why}"))?;
+        let version = std::str::from_utf8(&output.stdout)
+            .unwrap_or_default()
+            .trim();
+        if !output.status.success()
+            || version.is_empty()
+            || version.chars().any(char::is_whitespace)
+        {
+            return Err("pi --version did not report a version".into());
+        }
+        Ok(version.to_owned())
+    }
+
     pub(crate) fn host(&self) -> &Arc<crate::pi_head::PiHeadHost> {
         &self.settings.host
     }
@@ -785,7 +825,15 @@ impl Supervisor {
         }
         let launch = &generation.request.launch;
         let paths = launch.private_host_paths.as_ref().expect("selected paths");
-        if let Err(error) = self.billing.declare(paths, launch) {
+        let declaration = if self
+            .runner()
+            .is_some_and(|runner| runner.pending_pi_move_at(launch, paths))
+        {
+            self.billing.declare_imported(paths, launch)
+        } else {
+            self.billing.declare(paths, launch)
+        };
+        if let Err(error) = declaration {
             self.forget(&generation, false);
             generation.retire("pi_billing_unavailable", false);
             generation.stopped.send_replace(Some(true));

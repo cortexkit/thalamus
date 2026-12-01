@@ -13,6 +13,9 @@ const CUT: &str = "00000000000000000000000000000042";
 const NATIVE: &str = "ses_incoming";
 const VERSION: &str = "2.4.3";
 
+#[cfg(any(unix, windows))]
+mod file;
+
 #[derive(Default)]
 struct Server {
     info: Mutex<Option<Value>>,
@@ -26,8 +29,8 @@ struct HostFixture(Arc<Server>);
 
 #[async_trait::async_trait]
 impl Host for HostFixture {
-    async fn connect(&self) -> Result<Arc<dyn host::Server>, ErrorBody> {
-        Ok(self.0.clone())
+    async fn connect(&self) -> Result<host::Connected, ErrorBody> {
+        Ok(host::Connected::OpenCode(self.0.clone()))
     }
 }
 
@@ -182,7 +185,7 @@ impl Fixture {
     fn request(&self, op: &str) -> Request {
         Request::decode(
             &format!("agent_data.{op}"),
-            &json!({"cutId":CUT,"refs":[{"ref_kind":REF_KIND,"ref":self.reference}]}),
+            &json!({"cutId":CUT,"refs":[{"ref_kind":"opencode2-session","ref":self.reference}]}),
         )
         .unwrap()
     }
@@ -210,8 +213,8 @@ impl Fixture {
 
 #[test]
 fn only_a_proven_version_pair_is_accepted() {
-    check_version("2.4.3", "2.4.3").unwrap();
-    let refused = check_version("2.4.2", "2.4.3").unwrap_err();
+    check_version(super::Kind::OpenCode, "2.4.3", "2.4.3").unwrap();
+    let refused = check_version(super::Kind::OpenCode, "2.4.2", "2.4.3").unwrap_err();
     assert_eq!(refused.code, RefusalCode::IncompatibleVersion);
     assert_eq!(
         refused.detail.unwrap(),

@@ -77,6 +77,7 @@ struct Stream {
     stopped: Option<(String, String)>,
     pending: Option<PendingFrame>,
     covering: bool,
+    move_version: Option<String>,
     /// When `session.offsets` was last read for this stream.
     polled: Option<Instant>,
     offsets_watch: Option<OffsetsWatch>,
@@ -98,6 +99,7 @@ impl Stream {
             stopped: None,
             pending: None,
             covering: false,
+            move_version: None,
             polled: None,
             offsets_watch: None,
             watch_retry_at: None,
@@ -159,6 +161,7 @@ struct MoveRequest {
     head: Head,
     waiter: Waiter,
     export: Option<Export>,
+    version: Option<String>,
 }
 
 enum Request {
@@ -180,7 +183,15 @@ impl Cover {
     /// admitted bytes durably at the returned end offset.
     /// The move request supplies the deadline for the whole cut, not one per head.
     pub(crate) async fn session(&self, head: Head) -> Result<Digest, DoorError> {
-        self.request(head, None).await
+        self.session_at_version(head, None).await
+    }
+
+    pub(crate) async fn session_at_version(
+        &self,
+        head: Head,
+        version: Option<String>,
+    ) -> Result<Digest, DoorError> {
+        self.request(head, None, version).await
     }
 
     /// Append and cover one frozen runner snapshot. A retry uses the journaled stream
@@ -199,17 +210,24 @@ impl Cover {
                 base,
                 snapshot,
             }),
+            None,
         )
         .await
     }
 
-    async fn request(&self, head: Head, export: Option<Export>) -> Result<Digest, DoorError> {
+    async fn request(
+        &self,
+        head: Head,
+        export: Option<Export>,
+        version: Option<String>,
+    ) -> Result<Digest, DoorError> {
         let (reply, result) = tokio::sync::oneshot::channel();
         self.0
             .send(Request::Move(Box::new(MoveRequest {
                 head,
                 waiter: reply,
                 export,
+                version,
             })))
             .await
             .map_err(|_| producer_gone())?;
@@ -477,7 +495,7 @@ impl Driver {
         head: Head,
     ) -> tokio::sync::oneshot::Receiver<Result<super::door::Digest, DoorError>> {
         let (reply, result) = tokio::sync::oneshot::channel();
-        self.task.request_cover(head, reply);
+        self.task.request_cover(head, reply, None);
         result
     }
 }
@@ -632,7 +650,7 @@ impl Task {
         if request.export.is_some() {
             self.move_exports.push(request);
         } else {
-            self.request_cover(request.head, request.waiter);
+            self.request_cover(request.head, request.waiter, request.version);
         }
     }
 
@@ -731,7 +749,7 @@ impl Task {
         }))
     }
 
-    fn request_cover(&mut self, head: Head, waiter: Waiter) {
+    fn request_cover(&mut self, head: Head, waiter: Waiter, version: Option<String>) {
         if waiter.is_closed() {
             return;
         }
@@ -777,6 +795,9 @@ impl Task {
         if let Some((code, message)) = &stream.stopped {
             let _ = waiter.send(Err(DoorError::new(code, message.clone())));
             return;
+        }
+        if let Some(version) = version {
+            stream.move_version = Some(version);
         }
         stream.head = head;
         stream.dirty = true;
@@ -1393,6 +1414,11 @@ impl Task {
         } else {
             Vec::new()
         };
+        let version = if final_cover {
+            stream.move_version.take()
+        } else {
+            None
+        };
         let bytes = cursor.end.saturating_sub(cursor.cloud);
         self.covers.spawn(async move {
             let started = Instant::now();
@@ -1424,7 +1450,7 @@ impl Task {
                 outcome
             };
             if !waiters.is_empty() {
-                let covered = match &outcome {
+                let mut covered = match &outcome {
                     Outcome::Done if cursor.cloud >= cursor.end => {
                         writer
                             .door
@@ -1443,6 +1469,16 @@ impl Task {
                         "Engram did not cover the requested stream end",
                     )),
                 };
+                if let Some(version) =
+                    version.filter(|version| covered.is_ok() && *version != cursor.host_version)
+                {
+                    match writer.cursors.note_move_version(&key, &version) {
+                        Ok(()) => cursor.host_version = version,
+                        Err(error) => {
+                            covered = Err(DoorError::new("unavailable", error.to_string()))
+                        }
+                    }
+                }
                 for waiter in waiters {
                     let _ = waiter.send(covered.clone());
                 }

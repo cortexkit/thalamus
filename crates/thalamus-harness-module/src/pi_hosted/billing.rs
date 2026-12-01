@@ -111,6 +111,23 @@ impl Billing {
         paths: &PrivateHostPaths,
         launch: &Launch,
     ) -> Result<(), DeclareError> {
+        self.declare_inner(paths, launch, false)
+    }
+
+    pub(super) fn declare_imported(
+        &self,
+        paths: &PrivateHostPaths,
+        launch: &Launch,
+    ) -> Result<(), DeclareError> {
+        self.declare_inner(paths, launch, true)
+    }
+
+    fn declare_inner(
+        &self,
+        paths: &PrivateHostPaths,
+        launch: &Launch,
+        pending_move: bool,
+    ) -> Result<(), DeclareError> {
         let path = &paths.session_dir;
         let (Some(owner), Some(principal)) = (&launch.owner_session, &launch.owner_principal)
         else {
@@ -134,8 +151,16 @@ impl Billing {
         {
             return Err(DeclareError::OwnerTaken);
         }
-        // Never accept an existing journal or a dangling link at a new declaration's path.
-        if (existing.is_none() || launch.native_id.is_none()) && !missing(&path.join(JOURNAL)) {
+        let journal = path.join(JOURNAL);
+        // A new declaration normally owns an empty path. A pending move is the only
+        // exception: activation has already verified the journal for this native id.
+        let imported = pending_move
+            && fs::symlink_metadata(&journal).is_ok_and(|meta| meta.is_file())
+            && launch.native_id.as_ref().is_some_and(|id| {
+                thalamus_harness_pi::session_file::read_header(&journal)
+                    .is_some_and(|header| header["id"] == id.0)
+            });
+        if (existing.is_none() || launch.native_id.is_none()) && !missing(&journal) && !imported {
             return Err(DeclareError::Taken);
         }
         if !folder {

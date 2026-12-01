@@ -1956,6 +1956,7 @@ pub struct Runner {
     pub(crate) daemon_upgrade: Arc<daemon_upgrade::Upgrade>,
     move_cover: std::sync::OnceLock<crate::agent_streams::producer::Cover>,
     move_receiver: std::sync::OnceLock<crate::agent_data::receive::Receiver>,
+    pi_move_versions: Mutex<BTreeMap<String, (String, String)>>,
     /// Sessions whose recorded scope moved since their tool lane was frozen
     /// ([`Runner::rescoped`]).
     rescoped: Mutex<std::collections::BTreeSet<String>>,
@@ -2422,6 +2423,7 @@ impl Runner {
             daemon_upgrade,
             move_cover: Default::default(),
             move_receiver: Default::default(),
+            pi_move_versions: Default::default(),
             rescoped: Default::default(),
             cache: Default::default(),
             effort_catalog: Default::default(),

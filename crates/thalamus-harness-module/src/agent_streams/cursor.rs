@@ -287,6 +287,22 @@ impl Cursors {
         Ok(())
     }
 
+    /// Keep the version observed while the head is frozen, even if its stream header
+    /// was written under an earlier launch of the host.
+    pub(crate) fn note_move_version(&self, session_ref: &str, version: &str) -> Result<(), Error> {
+        self.store.with_conn_fenced(|tx| {
+            if tx.execute(
+                "UPDATE harness_runner_move_stream SET host_version=?2 WHERE session_ref=?1",
+                params![session_ref, version],
+            )? != 1
+            {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
     /// Write `cursor` as it stands after an admit that Engram acknowledged at `cursor.end`,
     /// with the record-id changes of the frames that admit completed, in one transaction.
     /// Refused when the stored end isn't `from`, the end the admit started at: a cursor
