@@ -632,6 +632,14 @@ fn install_for(
         if let Some(prompt) = interrupted_prompt {
             let generation = state.generation;
             state.register(prompt.to_owned(), generation);
+            // The original prompt already landed. The new process reports its synthetic
+            // command's UUID, not the original prompt's, so the turn's result would
+            // otherwise leave the original prompt waiting in the input queue.
+            state
+                .prompts
+                .get_mut(prompt)
+                .expect("registered prompt")
+                .progress = Progress::Started;
         }
         state.generation
     };
