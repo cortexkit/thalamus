@@ -481,6 +481,7 @@ impl Receiver {
                 if let Err(error) = match mode {
                     Some(Return::Reopen) => runner_snapshot::reopen(tx, bytes),
                     Some(Return::Rebuild) => {
+                        // Erasing the closed copy also removes its old cursor and record index.
                         runner.drop_closed_for_rebuild(tx, key)?;
                         runner_snapshot::apply(tx, bytes)
                     }
@@ -491,11 +492,7 @@ impl Receiver {
                 }
                 match (mode, seed) {
                     (Some(Return::Reopen), None) => handoff::reuse_exact(tx, key, pending)?,
-                    (Some(Return::Rebuild), Some(seed)) => {
-                        handoff::clear(tx, key)?;
-                        seed.write(tx)?;
-                    }
-                    (None, Some(seed)) => seed.write(tx)?,
+                    (Some(Return::Rebuild) | None, Some(seed)) => seed.write(tx)?,
                     _ => return Err(rusqlite::Error::InvalidQuery),
                 }
             }
