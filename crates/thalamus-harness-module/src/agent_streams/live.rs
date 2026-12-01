@@ -1,6 +1,7 @@
 //! Engram's `session-door` reached through the subc daemon as this module's attested
 //! consumer. Engram admits only daemon-attested module callers. Without a registration
 //! channel or fallback launch nonce, calls answer `caller_forbidden` before sending.
+use super::discard::{Resolution, Resolver};
 use super::door::{checked, DoorError, Offsets, Transport, OFFSETS_WATCH};
 use serde_json::{json, Value};
 use std::{
@@ -111,6 +112,44 @@ impl SubcDoor {
                 }
             }
         }
+    }
+}
+
+#[async_trait::async_trait]
+impl Resolver for SubcDoor {
+    async fn resolve(&self, agent: &str) -> Result<Resolution, DoorError> {
+        const METHOD: &str = "agent.resolve";
+        let body = json!({"method": METHOD, "params": {"agent_id": agent}})
+            .to_string()
+            .into_bytes();
+        let reply = self
+            .upgrade
+            .replay(
+                crate::runner::daemon_upgrade::Budget::Attempt(CALL_TIMEOUT),
+                true,
+                |budget| {
+                    let body = body.clone();
+                    async move {
+                        self.consumer()
+                            .await?
+                            .call(
+                                RouteTarget::ManagementSurface {
+                                    module_id: "entorhinal".into(),
+                                },
+                                BindIdentity::new(crate::MODULE_ID, ""),
+                                body,
+                                CallOptions {
+                                    timeout: budget,
+                                    ..CallOptions::default()
+                                },
+                            )
+                            .await
+                    }
+                },
+            )
+            .await
+            .map_err(|error| call_failure(&error))?;
+        reply_result(METHOD, &reply).map(|result| Resolution::from_result(&result))
     }
 }
 
@@ -303,6 +342,42 @@ fn log_failure(method: &str, params: &Value, elapsed: Duration, error: &DoorErro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn entorhinal_agent_resolve_reply_fixtures() {
+        for (fixture, expected) in [
+            (
+                json!({"status":"live", "gone":null, "merged_into":null}),
+                Resolution::Live,
+            ),
+            (
+                json!({"status":"retired", "gone":{"at":123, "reason":"deleted"}, "merged_into":null}),
+                Resolution::Deleted,
+            ),
+            (
+                json!({"status":"merged", "gone":{"at":123, "into_agent_id":"agent_new", "reason":"merged"}, "merged_into":"agent_new"}),
+                Resolution::Merged,
+            ),
+            (json!({"status":"unknown"}), Resolution::Unknown),
+            (
+                json!({"status":"live", "gone":{"reason":"deleted"}}),
+                Resolution::Unknown,
+            ),
+            (
+                json!({"status":"retired", "gone":{"reason":true}}),
+                Resolution::Unknown,
+            ),
+        ] {
+            let reply = json!({"result": {"generation":5, "incarnation":"fixture"}});
+            let mut reply = reply;
+            reply["result"]
+                .as_object_mut()
+                .unwrap()
+                .extend(fixture.as_object().unwrap().clone());
+            let result = reply_result("agent.resolve", reply.to_string().as_bytes()).unwrap();
+            assert_eq!(Resolution::from_result(&result), expected);
+        }
+    }
 
     #[test]
     fn a_reply_error_member_keeps_engrams_code_and_detail() {

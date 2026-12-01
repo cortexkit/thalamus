@@ -307,6 +307,13 @@ pub(crate) const TABLES: &[(&str, Treatment, SnapshotTreatment)] =
             NotMoved("the record index belongs to the source session-ref container"),
             Local,
         ),
+        // A discard authorizes deletion of streams under this module's binding on
+        // this computer. That authorization must not travel with the session.
+        (
+            "harness_runner_stream_discard",
+            NotMoved("stream discard belongs to the source's Engram binding"),
+            Local,
+        ),
         ("runner_compaction_session", SessionRef, Keep),
         ("runner_compaction_progress", SessionRef, Keep),
         ("runner_history_floor", SessionRef, Keep),

@@ -13,6 +13,7 @@
 //! off when Engram's door is unavailable.
 pub mod command;
 pub(crate) mod cursor;
+pub(crate) mod discard;
 pub mod door;
 pub(crate) mod files;
 pub mod frame;

@@ -144,6 +144,7 @@ pub struct Producer {
     task: tokio::task::JoinHandle<()>,
     pub(crate) stopped: Arc<Mutex<Option<String>>>,
     pub(crate) cover: Cover,
+    pub(crate) discard: Option<super::discard::Service>,
 }
 
 type Waiter = tokio::sync::oneshot::Sender<Result<Digest, DoorError>>;
@@ -160,6 +161,11 @@ struct MoveRequest {
     export: Option<Export>,
 }
 
+enum Request {
+    Move(Box<MoveRequest>),
+    Quiesce(String, tokio::sync::oneshot::Sender<bool>),
+}
+
 struct MoveStream<'a> {
     key: String,
     cursors: Arc<Cursors>,
@@ -167,7 +173,7 @@ struct MoveStream<'a> {
 }
 
 #[derive(Clone)]
-pub(crate) struct Cover(tokio::sync::mpsc::Sender<MoveRequest>);
+pub(crate) struct Cover(tokio::sync::mpsc::Sender<Request>);
 
 impl Cover {
     /// Catch up the frozen head's stream, then wait for Engram to confirm it holds the
@@ -200,14 +206,23 @@ impl Cover {
     async fn request(&self, head: Head, export: Option<Export>) -> Result<Digest, DoorError> {
         let (reply, result) = tokio::sync::oneshot::channel();
         self.0
-            .send(MoveRequest {
+            .send(Request::Move(Box::new(MoveRequest {
                 head,
                 waiter: reply,
                 export,
-            })
+            })))
             .await
             .map_err(|_| producer_gone())?;
         result.await.map_err(|_| producer_gone())?
+    }
+
+    pub(super) async fn quiesce(&self, session: &str) -> Result<bool, DoorError> {
+        let (reply, result) = tokio::sync::oneshot::channel();
+        self.0
+            .send(Request::Quiesce(session.to_owned(), reply))
+            .await
+            .map_err(|_| producer_gone())?;
+        result.await.map_err(|_| producer_gone())
     }
 }
 
@@ -228,6 +243,10 @@ fn stream_not_ready() -> DoorError {
         STREAM_NOT_READY,
         "the session-ref stream has not completed its first fill",
     )
+}
+
+fn stream_discarded() -> DoorError {
+    DoorError::new(STREAM_NOT_READY, "the agent's retirement was confirmed")
 }
 
 async fn append_runner_state(
@@ -362,11 +381,13 @@ pub(crate) fn spawn(mut parts: Parts) -> Result<Producer, crate::Error> {
         task: tokio::spawn(async move { task.run().await }),
         stopped,
         cover: Cover(tx),
+        discard: None,
     })
 }
 
 fn task(parts: Parts) -> Result<Task, crate::Error> {
     let cursors = Arc::new(Cursors::for_naming(parts.store.clone(), parts.naming)?);
+    let fenced = super::discard::fenced(&parts.store)?;
     let export_journal = Journal(parts.store);
     let suspended_exports = export_journal.suspended()?;
     let (inbox, wake) = super::subscribe();
@@ -382,6 +403,7 @@ fn task(parts: Parts) -> Result<Task, crate::Error> {
         naming: parts.naming,
         stops: parts.stops,
         streams: BTreeMap::new(),
+        fenced,
         filling: None,
         restored: parts.restored,
         recheck: BTreeSet::new(),
@@ -469,13 +491,16 @@ struct Task {
     naming: ContainerNaming,
     stops: StopSink,
     streams: BTreeMap<String, Stream>,
+    /// Once deletion is confirmed, neither discovery nor a queued move may resurrect
+    /// its producer. The fence is reloaded before the first round after a restart.
+    fenced: BTreeSet<String>,
     /// The stream whose first fill is admitting now: one at a time.
     filling: Option<String>,
     restored: bool,
     /// Streams whose cursor is checked against Engram before their next pass.
     recheck: BTreeSet<String>,
     covers: tokio::task::JoinSet<CoverResult>,
-    cover_requests: Option<tokio::sync::mpsc::Receiver<MoveRequest>>,
+    cover_requests: Option<tokio::sync::mpsc::Receiver<Request>>,
     move_covers: BTreeMap<String, Vec<Waiter>>,
     move_exports: Vec<MoveRequest>,
     export_journal: Journal,
@@ -507,7 +532,7 @@ impl Task {
                         Some(requests) => requests.recv().await,
                         None => std::future::pending().await,
                     }
-                } => self.move_request(request),
+                } => self.request(request),
                 _ = tokio::time::sleep(wait) => {}
             }
         }
@@ -518,15 +543,13 @@ impl Task {
     async fn round(&mut self) -> bool {
         let now = Instant::now();
         while let Some(request) = self.cover_requests.as_mut().and_then(|r| r.try_recv().ok()) {
-            self.move_request(request);
+            self.request(request);
         }
         self.move_covers.retain(|_, waiters| {
             waiters.retain(|waiter| !waiter.is_closed());
             !waiters.is_empty()
         });
-        while let Some(Ok((session, cursor, outcome, bytes, took))) = self.covers.try_join_next() {
-            self.covered(&session, cursor, outcome, bytes, took);
-        }
+        self.drain_completed_covers();
         if self
             .swept
             .is_none_or(|at| now.duration_since(at) >= self.pacing.sweep)
@@ -573,6 +596,38 @@ impl Task {
         worked
     }
 
+    fn request(&mut self, request: Request) {
+        match request {
+            Request::Move(request) => self.move_request(*request),
+            Request::Quiesce(key, reply) => {
+                self.drain_completed_covers();
+                self.fenced.insert(key.clone());
+                self.recheck.remove(&key);
+                if self.filling.as_ref() == Some(&key) {
+                    self.filling = None;
+                }
+                for waiter in self.move_covers.remove(&key).unwrap_or_default() {
+                    let _ = waiter.send(Err(stream_discarded()));
+                }
+                // An export can append from a separate task. Wait for its completion
+                // instead of dropping a future whose admit might already be at Engram.
+                let drained = !self.streams.get(&key).is_some_and(|stream| stream.covering);
+                if drained {
+                    self.streams.remove(&key);
+                }
+                let _ = reply.send(drained);
+            }
+        }
+    }
+
+    fn drain_completed_covers(&mut self) {
+        while let Some(result) = self.covers.try_join_next() {
+            if let Ok((session, cursor, outcome, bytes, took)) = result {
+                self.covered(&session, cursor, outcome, bytes, took);
+            }
+        }
+    }
+
     fn move_request(&mut self, request: MoveRequest) {
         if request.export.is_some() {
             self.move_exports.push(request);
@@ -583,6 +638,10 @@ impl Task {
 
     fn request_export(&mut self, request: MoveRequest) {
         if request.waiter.is_closed() {
+            return;
+        }
+        if self.fenced.contains(&request.head.session_ref) {
+            let _ = request.waiter.send(Err(stream_discarded()));
             return;
         }
         let MoveStream {
@@ -670,6 +729,10 @@ impl Task {
 
     fn request_cover(&mut self, head: Head, waiter: Waiter) {
         if waiter.is_closed() {
+            return;
+        }
+        if self.fenced.contains(&head.session_ref) {
+            let _ = waiter.send(Err(stream_discarded()));
             return;
         }
         if self.naming != ContainerNaming::SessionRef {
@@ -790,6 +853,9 @@ impl Task {
             }
         };
         for head in heads {
+            if self.fenced.contains(&head.session_ref) {
+                continue;
+            }
             match self.streams.get_mut(&head.session_ref) {
                 Some(stream) => {
                     stream.head.last_activity = head.last_activity;
@@ -1354,6 +1420,10 @@ impl Task {
     }
 
     fn covered(&mut self, key: &str, cursor: Cursor, outcome: Outcome, bytes: u64, took: Duration) {
+        if self.fenced.contains(key) {
+            self.streams.remove(key);
+            return;
+        }
         let Some(stream) = self.streams.get_mut(key) else {
             return;
         };

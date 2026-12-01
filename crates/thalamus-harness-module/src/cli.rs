@@ -287,6 +287,7 @@ mod tests {
                     ("thalamus_ledger", 1_u32),
                     ("thalamus_routing_admissions", 1_u32),
                     ("thalamus_agent_data", 1_u32),
+                    ("thalamus_stream_discard", 1_u32),
                 ]
                 .into_iter()
                 .map(|(name, version)| (name.to_owned(), serde_json::Value::from(version)))

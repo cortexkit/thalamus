@@ -122,6 +122,7 @@ fn version_and_migration_chains_are_offline() {
                 ("thalamus_ledger", 1_u32),
                 ("thalamus_routing_admissions", 1_u32),
                 ("thalamus_agent_data", 1_u32),
+                ("thalamus_stream_discard", 1_u32),
             ]
             .into_iter()
             .map(|(name, version)| (name.to_owned(), serde_json::Value::from(version)))
@@ -198,6 +199,7 @@ fn restore_install_accepts_the_squash_point_but_refuses_an_older_backup() {
             ("thalamus_high_water".into(), 1),
             ("thalamus_ledger".into(), 1),
             ("thalamus_routing_admissions".into(), 1),
+            ("thalamus_stream_discard".into(), 1),
         ]
     );
 }

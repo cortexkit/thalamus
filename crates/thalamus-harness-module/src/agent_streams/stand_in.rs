@@ -182,6 +182,19 @@ impl StandInDoor {
                 .ok_or_else(|| refusal("invalid_request", json!({ "field": field })))
         };
         match method {
+            "session.discard" => {
+                let end = c.end();
+                let state = c
+                    .state_at(end)
+                    .expect("the durable end is a record boundary");
+                *c = Container {
+                    floor: end,
+                    floor_state: state,
+                    cloud: end,
+                    ..Container::default()
+                };
+                Ok(json!({"floor": end}))
+            }
             "session.admit" => {
                 let encoded = params["bytes"]
                     .as_str()

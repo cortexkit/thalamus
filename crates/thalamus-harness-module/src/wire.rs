@@ -1445,8 +1445,8 @@ async fn run_inner(
             match stream_services::ready(
                 runner,
                 events,
-                store,
-                door,
+                store.clone(),
+                door.clone(),
                 opencode2_host,
                 claude_code
                     .as_ref()
@@ -1454,7 +1454,14 @@ async fn run_inner(
                 restored,
                 crate::agent_data::STREAM_NAMING,
             ) {
-                Ok((ready, producer)) => {
+                Ok((ready, mut producer)) => {
+                    producer.discard = Some(crate::agent_streams::discard::Service::start(
+                        store,
+                        door.clone(),
+                        door,
+                        producer.cover.clone(),
+                        runner.clone(),
+                    ));
                     health.runner(runner);
                     health.agent_streams(&producer);
                     recovery_jobs.spawn(runner.background_recovery());

@@ -469,8 +469,26 @@ impl Runner {
         if session.released.is_none() {
             let now = self.now();
             session.released = Some(Released::new(now, now.max(session.last_activity)));
-            self.store
-                .write(&session_ref, |tx| tx.put_session(&session, now))?;
+            let agent = session
+                .launch
+                .agent
+                .as_deref()
+                .filter(|_| crate::agent_streams::is_agent_head(&session));
+            self.store.write(&session_ref, |tx| {
+                if let Some(agent) = agent {
+                    crate::agent_streams::discard::enqueue(
+                        tx.tx,
+                        &session_ref,
+                        agent,
+                        crate::agent_data::STREAM_NAMING,
+                        now,
+                    )?;
+                }
+                tx.put_session(&session, now)
+            })?;
+            if agent.is_some() {
+                self.stream_discard_wake.notify_one();
+            }
             self.wake.notify_one();
         }
         if self.expiry(&session_ref, &session).is_some() {

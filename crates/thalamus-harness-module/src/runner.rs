@@ -1916,6 +1916,7 @@ pub struct Runner {
     /// read ([`Runner::restore_lost`]); recovery repairs each ([`restored`]).
     restore_pending: Mutex<BTreeMap<String, restored::Pending>>,
     wake: Arc<tokio::sync::Notify>,
+    pub(crate) stream_discard_wake: Arc<tokio::sync::Notify>,
     clock: Clock,
     compaction: std::sync::RwLock<Option<Arc<Compacting>>>,
     recovery: Mutex<events::Recovery>,
@@ -2398,6 +2399,7 @@ impl Runner {
             intakes: Mutex::new(BTreeMap::new()),
             host_drains: host_drain::Drains::default(),
             wake,
+            stream_discard_wake: Arc::default(),
             clock,
             compaction: std::sync::RwLock::new(None),
             recovery: Mutex::new(events::Recovery::default()),

@@ -198,6 +198,17 @@ impl<T: Transport + ?Sized> Door<T> {
         checked("session.offsets", offsets)
     }
 
+    pub(crate) async fn discard(&self, container: &str) -> Result<u64, DoorError> {
+        #[derive(serde::Deserialize)]
+        struct Reply {
+            floor: u64,
+        }
+        let reply: Reply = self
+            .call("session.discard", json!({"sessionRef": container}))
+            .await?;
+        Ok(reply.floor)
+    }
+
     pub(super) async fn follow_offsets(
         &self,
         container: &str,

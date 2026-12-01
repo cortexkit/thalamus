@@ -1006,6 +1006,17 @@ waits on Astrocyte. After the runner commits the removal, retries of release
 answer `absent`. The host's copy is removed by retried cleanup and can briefly
 outlive the release if the host can't be reached.
 
+Releasing a streamed head also schedules a separate check of the agent's identity.
+The runner asks Entorhinal `agent.resolve` for the agent from the head's own scope
+stamp. It keeps Engram history on a merge or if the agent is still live. Only two
+`retired` answers with reason `deleted`, at least one minute apart, authorize
+discard. The runner stops writing that head's stream, then asks Engram to discard
+its active container and any distinct legacy container recorded for the same head.
+Transient failures retry with bounded backoff; a permanent refusal or exhausted
+retries are shown in the `agent_stream_discard` health component. The scheduled
+check and confirmation survive restart. This does not change the release reply
+or delay removal of the local session.
+
 ## Forks (`fork_answer`)
 
 On OpenCode 2, Pi and Claude Code a fork answers side questions against a head's newest

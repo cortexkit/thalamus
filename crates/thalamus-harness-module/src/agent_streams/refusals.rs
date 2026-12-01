@@ -22,6 +22,7 @@ const CHECKPOINT: &str = "session.checkpoint";
 const TRIM: &str = "session.trim";
 const RELEASE: &str = "cut.release";
 const DIGEST: &str = "session.digest";
+const DISCARD: &str = "session.discard";
 const STREAM_METHODS: &[&str] = &[ADMIT, COVER, READ, OFFSETS, OFFSETS_WATCH];
 
 /// One row of Engram's table: a code, the methods that can return it, and what to do.
@@ -144,22 +145,22 @@ pub const STREAM_REFUSALS: &[Row] = &[
 pub const RETENTION_REFUSALS: &[Row] = &[
     Row {
         code: "invalid_request",
-        methods: &[CHECKPOINT, TRIM, RELEASE, DIGEST],
+        methods: &[CHECKPOINT, TRIM, RELEASE, DIGEST, DISCARD],
         next: Next::Stop,
     },
     Row {
         code: "caller_forbidden",
-        methods: &[CHECKPOINT, TRIM, RELEASE, DIGEST],
+        methods: &[CHECKPOINT, TRIM, RELEASE, DIGEST, DISCARD],
         next: Next::Stop,
     },
     Row {
         code: "stream_label_too_long",
-        methods: &[CHECKPOINT, TRIM, DIGEST],
+        methods: &[CHECKPOINT, TRIM, DIGEST, DISCARD],
         next: Next::Stop,
     },
     Row {
         code: "unavailable",
-        methods: &[CHECKPOINT, TRIM, RELEASE, DIGEST],
+        methods: &[CHECKPOINT, TRIM, RELEASE, DIGEST, DISCARD],
         next: Next::Retry,
     },
     Row {
@@ -204,7 +205,12 @@ pub const RETENTION_REFUSALS: &[Row] = &[
     },
     Row {
         code: "trim_cut_reserved",
-        methods: &[TRIM],
+        methods: &[TRIM, DISCARD],
+        next: Next::Retry,
+    },
+    Row {
+        code: "lease_acquiring",
+        methods: &[DISCARD],
         next: Next::Retry,
     },
     Row {
@@ -295,10 +301,10 @@ mod tests {
         assert_eq!(
             render(RETENTION_REFUSALS),
             [
-                "invalid_request Stop session.checkpoint,session.trim,cut.release,session.digest",
-                "caller_forbidden Stop session.checkpoint,session.trim,cut.release,session.digest",
-                "stream_label_too_long Stop session.checkpoint,session.trim,session.digest",
-                "unavailable Retry session.checkpoint,session.trim,cut.release,session.digest",
+                "invalid_request Stop session.checkpoint,session.trim,cut.release,session.digest,session.discard",
+                "caller_forbidden Stop session.checkpoint,session.trim,cut.release,session.digest,session.discard",
+                "stream_label_too_long Stop session.checkpoint,session.trim,session.digest,session.discard",
+                "unavailable Retry session.checkpoint,session.trim,cut.release,session.digest,session.discard",
                 "cloud_backup_off NoOp session.checkpoint,session.trim",
                 "offset_out_of_range Stop session.digest",
                 "below_floor Stop session.digest",
@@ -307,7 +313,8 @@ mod tests {
                 "checkpoint_invalid_offsets Stop session.checkpoint",
                 "checkpoint_unindexed Stop session.checkpoint",
                 "trim_checkpoint_unknown Stop session.trim",
-                "trim_cut_reserved Retry session.trim",
+                "trim_cut_reserved Retry session.trim,session.discard",
+                "lease_acquiring Retry session.discard",
                 "trim_checkpoint_uncovered Retry session.trim",
                 "cut_pending_handoff Retry session.trim",
                 "container_handed_off Stop session.trim",

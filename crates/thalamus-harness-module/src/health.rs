@@ -19,6 +19,7 @@ const LEASE_CHECK_DEADLINE: Duration = Duration::from_secs(1);
 struct Readiness {
     high_water: Option<Value>,
     agent_streams: Weak<Mutex<Option<String>>>,
+    stream_discard: Weak<Mutex<Option<String>>>,
     store: Option<String>,
     /// Why the startup write of the backup catalog failed. Reported beside the other
     /// components but deliberately kept out of the aggregate verdict: a module that
@@ -73,6 +74,7 @@ impl Default for Health {
             readiness: RwLock::new(Readiness {
                 high_water: None,
                 agent_streams: Weak::new(),
+                stream_discard: Weak::new(),
                 store: Some("store not opened".into()),
                 catalog: None,
                 lease: Some("writer lease not acquired".into()),
@@ -126,10 +128,12 @@ impl Health {
             .high_water = Some(metrics);
     }
     pub(crate) fn agent_streams(&self, producer: &crate::agent_streams::Producer) {
-        self.readiness
-            .write()
-            .unwrap_or_else(|p| p.into_inner())
-            .agent_streams = Arc::downgrade(&producer.stopped);
+        let mut readiness = self.readiness.write().unwrap_or_else(|p| p.into_inner());
+        readiness.agent_streams = Arc::downgrade(&producer.stopped);
+        readiness.stream_discard = producer
+            .discard
+            .as_ref()
+            .map_or_else(Weak::new, |service| Arc::downgrade(&service.warning));
     }
     pub fn session_events(&self, publisher: &std::sync::Arc<crate::session_events::Publisher>) {
         self.readiness
@@ -434,6 +438,10 @@ impl Health {
         if let Some(stopped) = r.agent_streams.upgrade() {
             let reason = stopped.lock().unwrap_or_else(|p| p.into_inner());
             metrics["components"]["agent_streams"] = component(&reason);
+        }
+        if let Some(warning) = r.stream_discard.upgrade() {
+            let reason = warning.lock().unwrap_or_else(|p| p.into_inner());
+            metrics["components"]["agent_stream_discard"] = component(&reason);
         }
         if !loaders.is_empty() {
             metrics["components"]["plugin_loaders"] = json!({"ready":loader_failure.is_none(),

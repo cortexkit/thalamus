@@ -1,0 +1,508 @@
+use super::*;
+use crate::agent_streams::{
+    producer, producer::Head, sources::Source, stand_in::StandInDoor, Pacing,
+};
+use crate::runner::stand_in::{self, Fixture};
+use serde_json::json;
+use std::{collections::VecDeque, sync::atomic::Ordering::SeqCst};
+
+const AGENT: &str = "agent_retired_head";
+const FIRST_CHAT: &[u8] = b"{\"first\":\"chat\"}\n";
+
+#[derive(Default)]
+struct Resolve {
+    responses: Mutex<VecDeque<Result<Resolution, DoorError>>>,
+    calls: Mutex<Vec<String>>,
+}
+
+#[async_trait::async_trait]
+impl Resolver for Resolve {
+    async fn resolve(&self, agent: &str) -> Result<Resolution, DoorError> {
+        self.calls.lock().unwrap().push(agent.to_owned());
+        self.responses
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("unexpected agent.resolve")
+    }
+}
+
+struct Hosts;
+
+#[async_trait::async_trait]
+impl producer::Hosts for Hosts {
+    async fn session_info(&self, _: &str) -> Result<Option<Vec<u8>>, String> {
+        unreachable!("these heads stream files")
+    }
+
+    async fn version(&self, _: &Head) -> Option<String> {
+        Some("test-1".into())
+    }
+}
+
+struct Heads(Option<Head>);
+
+#[async_trait::async_trait]
+impl producer::Heads for Heads {
+    async fn heads(&self) -> Result<Vec<Head>, crate::Error> {
+        Ok(self.0.iter().cloned().collect())
+    }
+}
+
+struct RecordingDoor {
+    door: StandInDoor,
+    discards: Mutex<Vec<String>>,
+    cover_started: Notify,
+    cover_finished: Notify,
+    finish_cover: Option<Notify>,
+}
+
+#[async_trait::async_trait]
+impl Transport for RecordingDoor {
+    async fn call(&self, method: &str, params: Value) -> Result<Value, DoorError> {
+        if method == "session.discard" {
+            let container = params["sessionRef"].as_str().unwrap();
+            assert_eq!(params, json!({"sessionRef": container}));
+            self.discards.lock().unwrap().push(container.to_owned());
+        }
+        if method == "session.cover" {
+            self.cover_started.notify_one();
+            if let Some(finish) = &self.finish_cover {
+                finish.notified().await;
+            }
+        }
+        let result = self.door.call(method, params).await;
+        if method == "session.cover" {
+            self.cover_finished.notify_one();
+        }
+        result
+    }
+}
+
+struct Rig {
+    runner: Fixture,
+    binding: crate::runner::Binding,
+    session: String,
+    door: Arc<RecordingDoor>,
+    resolver: Arc<Resolve>,
+}
+
+impl Rig {
+    async fn new(
+        head: bool,
+        replies: impl IntoIterator<Item = Result<Resolution, DoorError>>,
+        stall_cover: bool,
+    ) -> Self {
+        let runner = stand_in::fixture();
+        let mut binding = stand_in::owner();
+        if head {
+            let stamp = binding.stamp.as_mut().unwrap();
+            stamp.kind = subc_protocol::scope::ScopeKind::Head;
+            stamp.owner_authorized = true;
+            stamp.attributes.agent_id = Some(AGENT.into());
+        }
+        let plan: Value = serde_json::from_str(include_str!(
+            "../../../tests/fixtures/fetch-plan-v1/broca-worker.json"
+        ))
+        .unwrap();
+        runner.call(&binding, "session.send", json!({
+            "prompt":"hello", "send_id":"first", "plan":plan,
+            "retention_policy": {"keep":"forever", "archive_after_days":0, "backup":false, "request_dumps":false},
+        })).await.unwrap();
+        let session = binding.session_ref().unwrap();
+        runner.handover_finished(&session).await;
+        let record = runner.runner.session(&session).unwrap().unwrap();
+        assert_eq!(record.launch.agent.as_deref(), head.then_some(AGENT));
+        Self {
+            runner,
+            binding,
+            session,
+            door: Arc::new(RecordingDoor {
+                door: StandInDoor::uploading(),
+                discards: Mutex::default(),
+                cover_started: Notify::new(),
+                cover_finished: Notify::new(),
+                finish_cover: stall_cover.then(Notify::new),
+            }),
+            resolver: Arc::new(Resolve {
+                responses: Mutex::new(replies.into_iter().collect()),
+                ..Resolve::default()
+            }),
+        }
+    }
+
+    fn head(&self) -> Head {
+        let path = self.runner._dir.path().join("chat.jsonl");
+        std::fs::write(&path, FIRST_CHAT).unwrap();
+        Head {
+            session_ref: self.session.clone(),
+            harness: crate::pi_head::HARNESS.into(),
+            native: "native-s1".into(),
+            source: Source::File { path },
+            project_root: self.runner._dir.path().display().to_string(),
+            last_activity: 1,
+        }
+    }
+
+    fn producer(&self, naming: ContainerNaming, head: Option<Head>) -> producer::Producer {
+        producer::spawn(producer::Parts {
+            store: self.runner.store.clone(),
+            door: self.door.clone(),
+            heads: Arc::new(Heads(head)),
+            hosts: Arc::new(Hosts),
+            pacing: Pacing::default(),
+            restored: false,
+            naming,
+            stops: Arc::new(|_| {}),
+        })
+        .unwrap()
+    }
+
+    fn worker(&self, producer: &producer::Producer) -> Worker {
+        let clock = self.runner.clock.clone();
+        Worker {
+            store: self.runner.store.clone(),
+            door: Door::new(self.door.clone()),
+            resolver: self.resolver.clone(),
+            cover: producer.cover.clone(),
+            clock: Arc::new(move || clock.load(SeqCst)),
+            warning: Arc::default(),
+        }
+    }
+
+    fn advance(&self, millis: u64) {
+        self.runner.clock.fetch_add(millis, SeqCst);
+    }
+
+    async fn release(&self) {
+        self.runner
+            .call(&self.binding, "session.release", json!({}))
+            .await
+            .unwrap();
+    }
+
+    fn container(&self) -> String {
+        crate::agent_data::STREAM_NAMING.container(&self.session)
+    }
+
+    fn calls(&self) -> Vec<String> {
+        self.resolver.calls.lock().unwrap().clone()
+    }
+
+    fn discards(&self) -> Vec<String> {
+        self.door.discards.lock().unwrap().clone()
+    }
+
+    async fn cover_started(&self) {
+        tokio::time::timeout(Duration::from_secs(5), self.door.cover_started.notified())
+            .await
+            .unwrap();
+    }
+}
+
+async fn confirm(rig: &Rig, worker: &Worker) {
+    rig.release().await;
+    assert_eq!(
+        worker.one().await.unwrap(),
+        Some(0),
+        "release must enqueue agent.resolve"
+    );
+    assert_eq!(worker.one().await.unwrap(), Some(60_000));
+    rig.advance(60_000);
+    assert_eq!(worker.one().await.unwrap(), Some(0));
+    assert_eq!(rig.calls(), [AGENT, AGENT]);
+    assert!(rig.discards().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn released_head_is_discarded_once_after_two_deleted_answers_a_minute_apart() {
+    let rig = Rig::new(
+        true,
+        [Ok(Resolution::Deleted), Ok(Resolution::Deleted)],
+        false,
+    )
+    .await;
+    let active = crate::agent_data::STREAM_NAMING;
+    let producer = rig.producer(active, Some(rig.head()));
+    rig.cover_started().await;
+    let (_, bytes) = rig.door.door.stream(&rig.container());
+    assert!(bytes.ends_with(FIRST_CHAT));
+    let worker = rig.worker(&producer);
+    rig.release().await;
+    assert_eq!(
+        worker.one().await.unwrap(),
+        Some(0),
+        "release must enqueue agent.resolve"
+    );
+    rig.advance(59_999);
+    assert_eq!(worker.one().await.unwrap(), Some(1));
+    assert_eq!(rig.calls(), [AGENT]);
+    assert!(rig.discards().is_empty());
+    rig.advance(1);
+    worker.one().await.unwrap();
+    worker.one().await.unwrap();
+    assert_eq!(rig.calls(), [AGENT, AGENT]);
+    assert_eq!(rig.discards(), [rig.container()]);
+    assert_eq!(
+        rig.door.door.stream(&rig.container()),
+        (bytes.len() as u64, Vec::new())
+    );
+    rig.release().await;
+    assert_eq!(worker.one().await.unwrap(), None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn live_and_merged_heads_keep_their_streams_and_workers_are_not_resolved() {
+    for (head, replies) in [
+        (true, vec![Ok(Resolution::Merged)]),
+        (true, vec![Ok(Resolution::Live)]),
+        (false, vec![]),
+    ] {
+        let rig = Rig::new(head, replies, false).await;
+        let producer = rig.producer(crate::agent_data::STREAM_NAMING, None);
+        let worker = rig.worker(&producer);
+        rig.release().await;
+        assert_eq!(worker.one().await.unwrap(), head.then_some(0));
+        rig.advance(60_000);
+        assert_eq!(worker.one().await.unwrap(), None);
+        assert_eq!(rig.calls().len(), usize::from(head));
+        assert!(rig.discards().is_empty());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn one_deleted_answer_followed_by_an_error_does_not_discard() {
+    let rig = Rig::new(
+        true,
+        [
+            Ok(Resolution::Deleted),
+            Err(DoorError::new("store_unavailable", "test outage")),
+            Ok(Resolution::Deleted),
+        ],
+        false,
+    )
+    .await;
+    let producer = rig.producer(crate::agent_data::STREAM_NAMING, None);
+    let worker = rig.worker(&producer);
+    rig.release().await;
+    worker.one().await.unwrap();
+    rig.advance(60_000);
+    worker.one().await.unwrap();
+    assert_eq!(worker.one().await.unwrap(), Some(5_000));
+    assert!(rig.discards().is_empty());
+    rig.advance(5_000);
+    worker.one().await.unwrap();
+    assert_eq!(worker.one().await.unwrap(), Some(60_000));
+    assert!(rig.discards().is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn discard_waits_for_in_flight_cover_and_stops_future_stream_writes() {
+    let rig = Rig::new(
+        true,
+        [Ok(Resolution::Deleted), Ok(Resolution::Deleted)],
+        true,
+    )
+    .await;
+    let active = crate::agent_data::STREAM_NAMING;
+    let head = rig.head();
+    let producer = rig.producer(active, Some(head.clone()));
+    rig.cover_started().await;
+    let worker = rig.worker(&producer);
+    confirm(&rig, &worker).await;
+    worker.one().await.unwrap();
+    assert!(
+        rig.discards().is_empty(),
+        "the producer still has a door call in flight"
+    );
+    assert_eq!(worker.one().await.unwrap(), Some(5_000));
+    let refusal = producer.cover.session(head.clone()).await.unwrap_err();
+    assert!(refusal.message.contains("retirement was confirmed"));
+
+    rig.door.finish_cover.as_ref().unwrap().notify_one();
+    rig.door.cover_finished.notified().await;
+    assert!(producer.cover.quiesce(&rig.session).await.unwrap());
+    rig.advance(5_000);
+    worker.one().await.unwrap();
+    assert_eq!(rig.discards(), [rig.container()]);
+
+    // Rediscovering even a stale head record after restart cannot revive its stream.
+    let admits = rig.door.door.calls("session.admit");
+    drop((worker, producer));
+    let Source::File { path } = &head.source else {
+        unreachable!()
+    };
+    std::fs::write(path, b"{\"first\":\"chat\"}\n{\"second\":\"chat\"}\n").unwrap();
+    let restarted = rig.producer(active, Some(head.clone()));
+    let refusal = restarted.cover.session(head).await.unwrap_err();
+    assert!(refusal.message.contains("retirement was confirmed"));
+    tokio::time::advance(Duration::from_secs(31)).await;
+    assert_eq!(rig.door.door.calls("session.admit"), admits);
+}
+
+#[tokio::test(start_paused = true)]
+async fn discard_retries_transient_refusals_but_stops_on_permanent_ones() {
+    for (code, retry) in [
+        ("unavailable", true),
+        ("trim_cut_reserved", true),
+        ("lease_acquiring", true),
+        ("invalid_request", false),
+        ("caller_forbidden", false),
+        ("stream_label_too_long", false),
+    ] {
+        let rig = Rig::new(
+            true,
+            [Ok(Resolution::Deleted), Ok(Resolution::Deleted)],
+            false,
+        )
+        .await;
+        let producer = rig.producer(crate::agent_data::STREAM_NAMING, None);
+        let worker = rig.worker(&producer);
+        confirm(&rig, &worker).await;
+        rig.door
+            .door
+            .refuse_next("session.discard", code, Value::Null);
+        worker.one().await.unwrap();
+        assert_eq!(rig.discards(), [rig.container()]);
+        assert_eq!(worker.one().await.unwrap(), retry.then_some(5_000));
+        rig.advance(5_000);
+        worker.one().await.unwrap();
+        assert_eq!(rig.discards().len(), if retry { 2 } else { 1 }, "{code}");
+        assert_eq!(worker.one().await.unwrap(), None);
+        worker.refresh_warning().unwrap();
+        assert_eq!(
+            worker
+                .warning
+                .lock()
+                .unwrap()
+                .as_ref()
+                .is_some_and(|s| s.contains(code)),
+            !retry
+        );
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn discarding_resumes_the_remaining_confirmation_wait_after_restart() {
+    let rig = Rig::new(
+        true,
+        [Ok(Resolution::Deleted), Ok(Resolution::Deleted)],
+        false,
+    )
+    .await;
+    let mode = crate::agent_data::STREAM_NAMING;
+    let producer = rig.producer(mode, None);
+    let worker = rig.worker(&producer);
+    rig.release().await;
+    worker.one().await.unwrap();
+    rig.advance(20_000);
+    drop((worker, producer));
+    let producer = rig.producer(mode, None);
+    let restarted = rig.worker(&producer);
+    assert_eq!(restarted.one().await.unwrap(), Some(40_000));
+    rig.advance(39_999);
+    assert_eq!(restarted.one().await.unwrap(), Some(1));
+    assert_eq!(rig.calls(), [AGENT]);
+    rig.advance(1);
+    restarted.one().await.unwrap();
+    restarted.one().await.unwrap();
+    assert_eq!(rig.calls(), [AGENT, AGENT]);
+    assert_eq!(rig.discards(), [rig.container()]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn discarding_session_ref_also_erases_the_recorded_legacy_container() {
+    let rig = Rig::new(
+        true,
+        [Ok(Resolution::Deleted), Ok(Resolution::Deleted)],
+        false,
+    )
+    .await;
+    let head = rig.head();
+    let legacy = rig.producer(ContainerNaming::Legacy, Some(head.clone()));
+    rig.cover_started().await;
+    drop(legacy);
+    let active = rig.producer(ContainerNaming::SessionRef, Some(head));
+    rig.cover_started().await;
+
+    let legacy = ContainerNaming::Legacy.container(&rig.session);
+    for container in [&legacy, &rig.session] {
+        assert!(rig.door.door.stream(container).1.ends_with(FIRST_CHAT));
+    }
+    if crate::agent_data::STREAM_NAMING == ContainerNaming::SessionRef {
+        rig.release().await;
+    } else {
+        // The default build releases the legacy container; enqueue the session-ref
+        // path directly to exercise both names in that build too.
+        rig.runner
+            .store
+            .with_conn_fenced(|tx| {
+                enqueue(
+                    tx,
+                    &rig.session,
+                    AGENT,
+                    ContainerNaming::SessionRef,
+                    rig.runner.runner.now(),
+                )
+            })
+            .unwrap();
+    }
+    let worker = rig.worker(&active);
+    worker.one().await.unwrap();
+    rig.advance(60_000);
+    for _ in 0..3 {
+        worker.one().await.unwrap();
+    }
+    assert_eq!(rig.calls(), [AGENT, AGENT]);
+    assert_eq!(rig.discards(), [rig.session.clone(), legacy.clone()]);
+    assert_eq!(worker.one().await.unwrap(), None);
+    for container in [&legacy, &rig.session] {
+        assert!(rig.door.door.stream(container).1.is_empty());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn unknown_resolution_retries_to_a_durable_health_warning() {
+    let rig = Rig::new(true, (0..12).map(|_| Ok(Resolution::Unknown)), false).await;
+    let producer = rig.producer(crate::agent_data::STREAM_NAMING, None);
+    let worker = rig.worker(&producer);
+    rig.release().await;
+    for delay in [
+        5_000, 10_000, 20_000, 40_000, 80_000, 160_000, 300_000, 300_000, 300_000, 300_000, 300_000,
+    ] {
+        assert_eq!(worker.one().await.unwrap(), Some(0));
+        assert_eq!(worker.one().await.unwrap(), Some(delay));
+        rig.advance(delay);
+    }
+    assert_eq!(worker.one().await.unwrap(), Some(0));
+    let restarted = rig.worker(&producer);
+    assert_eq!(restarted.one().await.unwrap(), None);
+    assert_eq!(rig.calls().len(), 12);
+    assert!(rig.discards().is_empty());
+    restarted.refresh_warning().unwrap();
+    assert!(restarted
+        .warning
+        .lock()
+        .unwrap()
+        .as_ref()
+        .unwrap()
+        .contains("retry limit reached"));
+}
+
+#[tokio::test(start_paused = true)]
+async fn invalid_resolve_request_stops_without_a_second_lookup() {
+    let rig = Rig::new(
+        true,
+        [Err(DoorError::new("invalid_request", "test refusal"))],
+        false,
+    )
+    .await;
+    let producer = rig.producer(crate::agent_data::STREAM_NAMING, None);
+    let worker = rig.worker(&producer);
+    rig.release().await;
+    assert_eq!(worker.one().await.unwrap(), Some(0));
+    rig.advance(60_000);
+    assert_eq!(worker.one().await.unwrap(), None);
+    assert_eq!(rig.calls(), [AGENT]);
+    assert!(rig.discards().is_empty());
+}

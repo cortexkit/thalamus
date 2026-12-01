@@ -28,7 +28,8 @@ fn old_rows(conn: &Connection) -> Vec<(String, u32, i64)> {
     conn.prepare(
         "SELECT namespace, version, applied_at_unix FROM cortexkit_schema_version
          WHERE namespace NOT IN ('thalamus', 'thalamus_ledger', 'thalamus_high_water',
-                                 'thalamus_routing_admissions', 'thalamus_agent_data')
+                                  'thalamus_routing_admissions', 'thalamus_agent_data',
+                                  'thalamus_stream_discard')
          ORDER BY namespace, version",
     )
     .unwrap()
@@ -90,6 +91,7 @@ fn new_chains() -> BTreeMap<String, u32> {
         ("thalamus_high_water".into(), 1),
         ("thalamus_routing_admissions".into(), 1),
         ("thalamus_agent_data".into(), 1),
+        ("thalamus_stream_discard".into(), 1),
     ])
 }
 
@@ -118,6 +120,7 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
         .into_iter()
         .partition(|(_, name, _)| {
             name.contains("harness_runner_routing_admissions")
+                || name.starts_with("harness_runner_stream_discard")
                 || name.starts_with("runner_move_")
                 || matches!(
                     name.as_str(),
@@ -136,6 +139,9 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
             .collect::<Vec<_>>(),
         [
             "harness_runner_routing_admissions_session",
+            "harness_runner_stream_discard_confirmed",
+            "harness_runner_stream_discard_due",
+            "harness_runner_stream_discard_warning",
             "runner_move_freeze_cut",
             "harness_runner_imported_display",
             "harness_runner_imported_media",
@@ -143,6 +149,7 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
             "harness_runner_move_stream_id",
             "harness_runner_pending_import",
             "harness_runner_routing_admissions",
+            "harness_runner_stream_discard",
             "runner_move_cut",
             "runner_move_freeze",
             "runner_move_reply",

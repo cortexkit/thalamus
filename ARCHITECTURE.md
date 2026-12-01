@@ -436,7 +436,10 @@ the [data model](docs/data-model.md) and [deploy and roll back](docs/deploy-and-
   The harness's own copy of a finished session (its rows on the OpenCode 2 server, its
   Claude Code folder, or a send-started Pi session's folder) is erased only once
   Astrocyte, which reads it for billing, reports that it has read past the session's
-  end. A head is kept until it is released or given a bounded policy.
+  end. A head is kept until it is released or given a bounded policy. A released head's
+  Engram history is discarded only when Entorhinal confirms retirement (`deleted`)
+  twice at least a minute apart. The runner stops that head's stream producer first;
+  releasing a merged head leaves its history in Engram.
 - **Daemon upgrade.** On Linux and macOS the module declares `live-upgrade/v1`. When the
   daemon announces an in-place upgrade, the module reconnects its control connection
   with its resume token and keeps its hosts and sessions; it restarts instead if its
