@@ -739,6 +739,34 @@ async fn the_gateway_knows_a_session_by_its_running_launch() {
     );
 }
 
+#[tokio::test]
+async fn the_gateway_reads_either_resume_flag_without_waiting_on_the_journal() {
+    use crate::claude_code::gateway::GatewaySessions;
+    let (dir, host) = host();
+    let session = session(&host, dir.path());
+    let id = session.id.to_string();
+    *session.launch_secret.lock().unwrap() =
+        Some(crate::claude_code::gateway::LaunchSecret::generate());
+    let _journal = session.journal.lock().await;
+    let enabled = || {
+        GatewaySessions::session(host.as_ref(), &id)
+            .unwrap()
+            .resume_continuations_out
+    };
+    assert!(!enabled());
+    session
+        .resume_continuations
+        .fetch_or(RESUME_CONTINUATION_PROCESS, Ordering::Release);
+    assert!(enabled());
+    session
+        .resume_continuations
+        .fetch_or(RESUME_CONTINUATION_HISTORY, Ordering::Release);
+    session
+        .resume_continuations
+        .fetch_and(!RESUME_CONTINUATION_PROCESS, Ordering::Release);
+    assert!(enabled());
+}
+
 fn repo_plugin() -> std::path::PathBuf {
     std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../claude-code-plugin/thalamus")
 }

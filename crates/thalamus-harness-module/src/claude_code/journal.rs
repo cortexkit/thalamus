@@ -3247,7 +3247,14 @@ impl HistoryView<'_> {
                 let digits = sent
                     .bytes()
                     .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
-                unhex(sent).filter(|_| digits)
+                // The gateway names Claude Code's raw request hashes. Use the original
+                // hash when the journal recorded an alias for a resume continuation.
+                unhex(sent).filter(|_| digits).map(|hash| {
+                    self.journal
+                        .restart_continuations
+                        .as_ref()
+                        .map_or(hash, |aliases| aliases.original(hash))
+                })
             })
             .collect();
         let Some(Some(first)) = wanted.first() else {
