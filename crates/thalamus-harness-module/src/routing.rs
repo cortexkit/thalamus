@@ -26,7 +26,7 @@ use outbox::{Next, Pushed};
 
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Turn on per-run account reuse when hosts get the sealed anthropic-auth update that
+/// Turn on per-run account reuse once every host runs an anthropic-auth release that
 /// switches logins only by asking `continue` or removing the old login from `candidates`.
 /// Earlier releases stop reporting to routing if handed the login they just retried.
 pub(super) const ACCOUNT_REUSE: bool = false;

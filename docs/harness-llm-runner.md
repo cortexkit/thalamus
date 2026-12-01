@@ -632,8 +632,8 @@ OpenCode 2 also accepts `hold_wait_max_s`. The accessor relays these to the modu
 
 Per-run reuse stays off until hosts receive an anthropic-auth update that switches logins only
 by asking `continue` or removing the old login from `candidates`. Earlier versions
-stop reporting to routing if they get back the login they just retried. Until the new
-release ships, requests still go to routing, except when the run started with a routing
+stop reporting to routing if they get back the login they just retried. Until then,
+requests still go to routing, except when the run started with a routing
 decision and the plugin asks for the same provider and model without a candidate view.
 
 When per-run reuse is enabled, the module keeps routing's chosen account and admission
