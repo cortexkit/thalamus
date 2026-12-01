@@ -105,12 +105,7 @@ impl Runner {
             // a later module start. Count only another attempt at the step.
             return Ok(());
         }
-        let through = match tx.last_run_ordinal(&run.lineage, &run.run_id)? {
-            Some(ordinal) => tx
-                .entry_index_at(&run.lineage, ordinal)?
-                .map(|entry| entry.mid),
-            None => run.start_message.clone(),
-        };
+        let through = cut_through(tx, run)?;
         let mut restart = Restart::cut(run.restart.as_ref(), through, now);
         restart.indeterminate_tool_calls = indeterminate_calls(tx, run, now)?;
         let looped = restart.too_many_cuts();
@@ -245,6 +240,24 @@ impl Runner {
                 .live_runs::<RunRecord>()?
                 .iter()
                 .any(|run| run.restart.as_ref().is_some_and(|r| r.since_ms.is_some())))
+        })
+    }
+
+    /// Ask in full on the resumed request and any retries of it. A native entry added
+    /// by that request moves the boundary; a hidden trigger or abandoned reply does not.
+    pub(crate) fn restart_needs_full_step(&self, reference: &str) -> Result<bool, Error> {
+        if !self.resume_after_restart() {
+            return Ok(false);
+        }
+        self.store.snapshot(reference, |tx| {
+            for run in tx.live_runs::<RunRecord>()? {
+                if let Some(restart) = run.restart.as_ref().filter(|r| r.trigger.is_some()) {
+                    if restart.through == cut_through(tx, &run)? {
+                        return Ok(true);
+                    }
+                }
+            }
+            Ok(false)
         })
     }
 
@@ -421,36 +434,6 @@ impl Runner {
         }
         Ok(())
     }
-
-    pub(crate) fn resume_prompt_answer(
-        &self,
-        session_ref: &str,
-        message_id: &str,
-        prompt: &Value,
-    ) -> Result<Option<Value>, Error> {
-        if !self.resume_after_restart() {
-            return Ok(None);
-        }
-        self.store.snapshot(session_ref, |tx| {
-            let Some(session) = tx.session::<SessionRecord>()? else {
-                return Ok(None);
-            };
-            if !session.excluded_message_ids.contains(message_id) {
-                return Ok(None);
-            }
-            let is_trigger = tx.live_runs::<RunRecord>()?.iter().any(|run| {
-                run.restart
-                    .as_ref()
-                    .and_then(|state| state.trigger.as_deref())
-                    == Some(message_id)
-            });
-            Ok(is_trigger.then(|| {
-                let mut answer = json!({"managed": true, "blocks": prompt, "ask_first": true});
-                session.answer_message_exclusions(&mut answer);
-                answer
-            }))
-        })
-    }
 }
 
 fn end(
@@ -469,6 +452,15 @@ fn end(
     tx.put_run(&run.run_id, run)?;
     tx.event(json!({"event": "run_ended", "run_id": run.run_id, "state": run.state, "reason": run.reason}));
     Ok(())
+}
+
+fn cut_through(tx: &store::Tx<'_>, run: &RunRecord) -> rusqlite::Result<Option<String>> {
+    match tx.last_run_ordinal(&run.lineage, &run.run_id)? {
+        Some(ordinal) => Ok(tx
+            .entry_index_at(&run.lineage, ordinal)?
+            .map(|entry| entry.mid)),
+        None => Ok(run.start_message.clone()),
+    }
 }
 
 fn indeterminate_calls(
@@ -572,6 +564,64 @@ mod tests {
             .unwrap();
         assert_eq!(status["state"], "interrupted", "{status}");
         assert_eq!(status["reason"], "restart_expired");
+    }
+
+    #[tokio::test]
+    async fn the_third_cut_ends_the_original_run_after_two_resumes() {
+        let f = fixture();
+        let (binding, reference, run) = started(&f).await;
+        let native = f.host.only();
+        for _ in 0..2 {
+            f.host.stop_turn(&native);
+            f.runner
+                .seal_session_restart(&reference, "host_exited")
+                .await
+                .unwrap();
+            let paused = f
+                .call(&binding, "run.status", json!({"run_id": run}))
+                .await
+                .unwrap();
+            assert_eq!(paused["state"], "paused", "{paused}");
+            let mut guard = Some(f.runner.lock(&reference).await);
+            assert!(!f
+                .runner
+                .try_restart_turn(&reference, &mut guard)
+                .await
+                .unwrap());
+            drop(guard);
+            assert_eq!(f.runner.run_start_asks(&reference), Some("resume"));
+            let mut surface = json!({});
+            f.runner
+                .answer_message_exclusions(&reference, &mut surface)
+                .unwrap();
+            assert!(surface["excluded_message_ids"]
+                .as_array()
+                .is_some_and(|ids| !ids.is_empty()));
+            let status = f
+                .call(&binding, "run.status", json!({"run_id": run}))
+                .await
+                .unwrap();
+            assert_eq!(status["state"], "active", "{status}");
+        }
+        f.host.stop_turn(&native);
+        f.runner
+            .seal_session_restart(&reference, "host_exited")
+            .await
+            .unwrap();
+        let status = f
+            .call(&binding, "run.status", json!({"run_id": run}))
+            .await
+            .unwrap();
+        assert_eq!(status["state"], "interrupted", "{status}");
+        assert_eq!(status["reason"], "restart_loop");
+        let ended: Vec<_> = f
+            .runner
+            .event_log(&reference)
+            .into_iter()
+            .filter(|e| e["event"] == "run_ended")
+            .collect();
+        assert_eq!(ended.len(), 1, "{ended:?}");
+        assert_eq!(ended[0]["run_id"], run);
     }
 
     #[tokio::test]

@@ -993,19 +993,25 @@ impl Endpoint {
                 // neither is one whose run already holds a reply, whatever the module has
                 // seen of the run: the run's first request may have gone out without
                 // asking (`runner::step_asks`).
-                let first = !step || {
-                    let unseen = runs_first_request(
-                        &self.stepped.lock().unwrap_or_else(|p| p.into_inner()),
-                        reference,
-                        self.runner.active_run_id(reference).as_deref(),
-                    );
-                    unseen
-                        && value["after_tool"] != true
-                        && !self
-                            .runner
-                            .run_has_a_reply(reference)
-                            .map_err(|_| "shim_unavailable")?
-                };
+                let resuming = step
+                    && self
+                        .runner
+                        .restart_needs_full_step(reference)
+                        .map_err(|_| "shim_unavailable")?;
+                let first = !step
+                    || !resuming && {
+                        let unseen = runs_first_request(
+                            &self.stepped.lock().unwrap_or_else(|p| p.into_inner()),
+                            reference,
+                            self.runner.active_run_id(reference).as_deref(),
+                        );
+                        unseen
+                            && value["after_tool"] != true
+                            && !self
+                                .runner
+                                .run_has_a_reply(reference)
+                                .map_err(|_| "shim_unavailable")?
+                    };
                 #[cfg(test)]
                 super::retry_observation::record(
                     session,
@@ -1223,8 +1229,9 @@ impl Endpoint {
                         &self.runner,
                         reference,
                         &mut surface,
-                        (!(discover_at_start || history_rewritten) && value["held"].is_object())
-                            .then_some(&value["held"]),
+                        (!(discover_at_start || history_rewritten || resuming)
+                            && value["held"].is_object())
+                        .then_some(&value["held"]),
                         plan_of(&planned),
                         model,
                     ) {
@@ -1402,15 +1409,6 @@ impl Endpoint {
                 Ok(answer)
             }
             PRE_USER => {
-                if let Some(mid) = value["message_id"].as_str() {
-                    if let Some(answer) = self
-                        .runner
-                        .resume_prompt_answer(reference, mid, &value["blocks"])
-                        .map_err(|_| "shim_unavailable")?
-                    {
-                        return Ok(answer);
-                    }
-                }
                 // A turn the person typed starts afresh: the last run's step limit is over.
                 self.final_steps
                     .lock()

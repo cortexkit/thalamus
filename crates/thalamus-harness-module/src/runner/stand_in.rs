@@ -679,6 +679,25 @@ impl host::Host for StandInHost {
             commit: Default::default(),
         })
     }
+    async fn restart_turn(
+        &self,
+        key: &str,
+        session: &SessionId,
+        _trigger: &str,
+        _original_delivery: Option<&str>,
+    ) -> Result<bool, &'static str> {
+        if self.keys.lock().unwrap().get(key) != Some(&session.0) {
+            return Err("session_gone");
+        }
+        let mut sessions = self.sessions.lock().unwrap();
+        let session = sessions.get_mut(&session.0).ok_or("session_gone")?;
+        if session.busy {
+            return Ok(false);
+        }
+        session.busy = true;
+        Ok(true)
+    }
+
     async fn deliver(&self, key: &str, request: DeliveryRequest) -> Result<Receipt, DeliverError> {
         let pause = self.pause_next_delivery.lock().unwrap().take();
         if let Some((entered, release)) = pause {

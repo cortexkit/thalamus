@@ -106,6 +106,11 @@ impl Runner {
     /// `None` when the run starts with nothing to do at its first request, which then
     /// appends the prompt to the session's last request like any other.
     pub(crate) fn run_start_asks(&self, session_ref: &str) -> Option<&'static str> {
+        match self.restart_needs_full_step(session_ref) {
+            Ok(true) => return Some("resume"),
+            Err(_) => return Some("unknown"),
+            Ok(false) => {}
+        }
         let managed = match self.session(session_ref) {
             Ok(Some(session)) => {
                 if self.run_start_owes_plan(session_ref, &session.change) {
