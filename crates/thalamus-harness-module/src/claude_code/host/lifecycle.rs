@@ -646,9 +646,11 @@ fn install_for(
         if let Some(prompt) = interrupted_prompt {
             let generation = state.generation;
             state.register(prompt.to_owned(), generation);
-            // The original prompt already landed. The new process reports its synthetic
-            // command's UUID, not the original prompt's, so the turn's result would
-            // otherwise leave the original prompt waiting in the input queue.
+            // The original prompt already landed. Claude Code resumes the turn with a
+            // continuation row of its own (`journal::restart_continuation`), and the new
+            // process reports that row's UUID as the turn's input, not the original
+            // prompt's. Marked started here, the original prompt is settled by the turn's
+            // result instead of waiting in the input queue.
             state
                 .prompts
                 .get_mut(prompt)

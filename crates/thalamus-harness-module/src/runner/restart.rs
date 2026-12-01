@@ -243,8 +243,13 @@ impl Runner {
         })
     }
 
-    /// Ask in full on the resumed request and any retries of it. A native entry added
-    /// by that request moves the boundary; a hidden trigger or abandoned reply does not.
+    /// Whether a step of a run resumed after a restart must ask the module for a full plan
+    /// rather than join the request its plugin kept. That holds for the resumed request
+    /// itself and any retry of it, while the run's restart record still names the cut
+    /// point it resumes from (`through`). A new message the host stored after the cut
+    /// (the model's first new reply) moves that point on, and later steps join as usual.
+    /// The resume trigger and the reply the restart abandoned never move it: both are left
+    /// out of every request, so they mark no progress.
     pub(crate) fn restart_needs_full_step(&self, reference: &str) -> Result<bool, Error> {
         if !self.resume_after_restart() {
             return Ok(false);

@@ -651,8 +651,13 @@ struct Session {
     /// model requests, as its recorded host-text rules say. The session's journal takes
     /// them out of every message it reads by the same rule.
     continuations_out: bool,
-    /// Read by the gateway without opening the journal or the runner store. Starting
-    /// an ordinary process clears its resume flag but retains persisted exclusions.
+    /// Whether the gateway takes Claude Code's resume continuation out of this session's
+    /// requests (`gateway::HostedSession::resume_continuations_out`), as two bits: one
+    /// set before a process launched to resume a cut turn starts, and one set once the
+    /// runner store records the session's continuation rows as left out of its history.
+    /// Read by the gateway without opening the journal or the runner store. Starting an
+    /// ordinary process clears the first bit but keeps the second, since the merged
+    /// continuation stays in every later request of the session.
     resume_continuations: AtomicU8,
 }
 
