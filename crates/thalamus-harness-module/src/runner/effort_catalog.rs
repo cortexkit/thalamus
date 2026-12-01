@@ -121,8 +121,8 @@ impl Catalog {
     }
 
     pub(super) async fn supports(&self, provider: &str, model: &str) -> bool {
-        // A new run can retry an unavailable effort read just as before. Only
-        // repeated reads during steps honor the outage backoff.
+        // A new run retries an unavailable effort read at once. Only repeated reads
+        // during a run's steps wait out the outage backoff.
         self.model_facts(provider, model, true)
             .await
             .effort_change_cache

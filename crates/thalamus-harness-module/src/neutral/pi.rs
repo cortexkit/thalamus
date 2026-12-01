@@ -294,9 +294,10 @@ fn part(
         "image" => (key.to_owned(), Seal::None, PartBody::File(image(block))),
         "thinking" => {
             let visible = block["thinking"].as_str().unwrap_or_default();
-            // The seal feeds the digest Magic Context holds. Only messages at or
-            // after the session's seal boundary use the API's actual seal, so old
-            // entries keep their digests and an unchanged view keeps its bytes.
+            // The seal is part of the entry digest the compaction provider keeps. Only
+            // messages at or after the session's seal boundary use their API's actual
+            // seal, so older entries keep their digests and an unchanged view keeps
+            // its bytes.
             let signed = block["thinkingSignature"]
                 .as_str()
                 .is_some_and(|s| !s.is_empty())
