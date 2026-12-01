@@ -10,18 +10,20 @@ use std::time::Duration;
 
 const REFUSED: &str = "req_sample_refused";
 const ANSWERED: &str = "req_sample_retry";
+const SAMPLE_CONFIG: &str =
+    "crates/thalamus-harness-module/test-vectors/cc-payer-refusal-v2/claude-session/config/";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs Claude Code in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_records_refusal_and_retry_payer_sample() {
     let version = real_claude_version();
-    // Claude Code records the working directory. Use a private project outside the
-    // checkout, and let the rig supply a fresh HOME, config and stand-in credentials.
+    // Claude Code puts the absolute project path in the journal's directory name.
+    // Use a short private path outside the checkout to leave room for Windows checkouts.
     let scratch = tempfile::Builder::new()
-        .prefix("cc-payer-refusal-")
+        .prefix("")
         .tempdir_in("/tmp")
         .unwrap();
-    let rig = Rig::start_at(scratch.path().join("rig"), None, &json!({})).await;
+    let rig = Rig::start_at(scratch.path().to_path_buf(), None, &json!({})).await;
     let payer = Payer::open_declaring(&rig.root, None, [CLAUDE_CODE].into()).unwrap();
     rig.runner.enable_payer(payer.clone()).unwrap();
     let routed = rig.route_through_gateway().await;
@@ -36,7 +38,7 @@ async fn real_claude_code_records_refusal_and_retry_payer_sample() {
         ),
         reply("sample_retry", Answer::Normal(ORIGINAL)),
     ]);
-    let binding = rig.binding("cc-payer-refusal-sample");
+    let binding = rig.binding("r");
     let reference = binding.session_ref().unwrap();
     let status = rig
         .turn(
@@ -61,6 +63,11 @@ async fn real_claude_code_records_refusal_and_retry_payer_sample() {
         .canonicalize()
         .unwrap();
     let relative_journal = journal.strip_prefix(config).unwrap();
+    assert!(
+        SAMPLE_CONFIG.len() + relative_journal.to_str().unwrap().len() <= 160,
+        "sample journal exceeds the repository path limit: {SAMPLE_CONFIG}{}",
+        relative_journal.display(),
+    );
 
     // Payer reports reach the separate store asynchronously after the runner commits.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -91,6 +98,7 @@ async fn real_claude_code_records_refusal_and_retry_payer_sample() {
     assert_eq!(records.len(), 2, "{records:?}");
     for (row, id) in [(&records[0], REFUSED), (&records[1], ANSWERED)] {
         assert_eq!(row["request_kind"], "main", "{row}");
+        assert_eq!(row["outcome"], "completed", "{row}");
         assert_eq!(row["provider_request_id"], id, "{row}");
         assert_eq!(row["step_ref"], id, "{row}");
         assert!(
@@ -109,7 +117,9 @@ async fn real_claude_code_records_refusal_and_retry_payer_sample() {
         .map(|line| serde_json::from_str(line).unwrap())
         .collect();
     let mut messages = Vec::new();
-    for (row, (cache_read, cache_write)) in records.iter().zip([(12, 0), (0, 12)]) {
+    for (row, (reason, cache_read, cache_write)) in
+        records.iter().zip([("refusal", 12, 0), ("end_turn", 0, 12)])
+    {
         let id = row["step_ref"].as_str().unwrap();
         let matching: Vec<_> = entries
             .iter()
@@ -118,6 +128,7 @@ async fn real_claude_code_records_refusal_and_retry_payer_sample() {
         assert_eq!(matching.len(), 1, "expected one transcript entry for {id}");
         let message = &matching[0]["message"];
         assert_eq!(message["id"], row["provider_response_id"], "{id}");
+        assert_eq!(message["stop_reason"], reason, "{id}");
         let usage = &message["usage"];
         assert_eq!(usage["input_tokens"], 17, "{id}: {usage}");
         assert_eq!(usage["output_tokens"], 6, "{id}: {usage}");
@@ -254,9 +265,12 @@ fn readme_text(
          Both requests appear in `claude-session/config/{journal}`. The refusal row joins\n\
          to assistant message `{refused_message}` with `requestId: {REFUSED}`; the retry\n\
          row joins to assistant message `{answered_message}` with `requestId: {ANSWERED}`.\n\
-         By contract, Claude Code `main` rows have NULL `usage_json`: Astrocyte gets\n\
+         Both are `main` payer rows. The refusal row's `outcome: completed` means the\n\
+         response was delivered in full, not that the model answered the prompt.\n\
+         By contract, these rows have NULL `usage_json`: Astrocyte gets\n\
          their usage from the matching assistant entry, joining by request id.\n\n\
-         `claude-session/config/` is the unedited Claude Code config tree from the capture.\n\
+         `claude-session/config/` is the unedited Claude Code config tree from the capture,\n\
+         including the journal, `.claude.json` and the backups written by Claude Code.\n\
          `claude-session/roots.json` preserves the capture-time absolute `path`; to replay\n\
          elsewhere, point a working copy of that roots entry at the copied config tree.\n\
          `payer-rows.json` contains the session declaration and its two payer records,\n\
