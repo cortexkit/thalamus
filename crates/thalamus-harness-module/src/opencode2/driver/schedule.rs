@@ -52,6 +52,8 @@ pub(crate) enum Activity {
 /// Why a pass failed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Failure {
+    /// Parking deliberately keeps the runner from taking in the host's transcript.
+    Parked { during_ingest: bool },
     /// Reading the server failed. The server may answer again shortly, so this never
     /// makes the session stuck.
     Read(String),
@@ -69,6 +71,7 @@ pub(crate) enum Failure {
 impl std::fmt::Display for Failure {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Failure::Parked { .. } => f.write_str("host_parked"),
             Failure::Read(detail) => write!(f, "reading the server failed: {detail}"),
             Failure::Busy(detail) => write!(f, "the runner was busy with other work: {detail}"),
             Failure::Ingest { detail, .. } => write!(f, "{detail}"),
@@ -79,6 +82,8 @@ impl std::fmt::Display for Failure {
 /// What a pass's outcome changed in the session's record of failures.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Note {
+    /// The session is parked; wait for another wake, not a retry timer.
+    Parked,
     /// It succeeded, and the session wasn't stuck.
     Fine,
     /// It succeeded after the session was stuck.
@@ -107,6 +112,10 @@ impl Failures {
     /// Record a pass's `outcome` at `now`.
     pub(super) fn note(&mut self, outcome: &Result<Activity, Failure>, now: Instant) -> Note {
         let failure = match outcome {
+            Err(Failure::Parked { .. }) => {
+                *self = Self::default();
+                return Note::Parked;
+            }
             Ok(_) => {
                 let stuck = self.stuck;
                 *self = Self::default();
@@ -257,7 +266,7 @@ where
         };
         let now = Instant::now();
         recheck = match outcome {
-            Ok(Activity::Idle) => {
+            Ok(Activity::Idle) | Err(Failure::Parked { .. }) => {
                 working.take();
                 *schedule.settling.lock().unwrap() = None;
                 None
@@ -299,6 +308,19 @@ mod tests {
         assert_eq!(failures.retry_at(), None);
         failures.note(&Err(Failure::Read("refused".into())), now);
         assert_eq!(failures.retry_at().unwrap() - now, BACKOFF_FIRST);
+    }
+
+    #[test]
+    fn a_parked_session_does_not_retry_transcript_intake() {
+        let now = Instant::now();
+        let mut failures = Failures::default();
+        failures.note(&Err(ingest("an earlier failure")), now);
+        let parked = super::super::handing_failure("host_parked".into(), Some("msg_a".into()));
+        for _ in 0..=STUCK_AFTER {
+            let note = failures.note(&Err(parked.clone()), now);
+            assert!(!matches!(note, Note::Stuck { .. }), "{note:?}");
+            assert_eq!(failures.retry_at(), None, "parking armed an intake retry");
+        }
     }
 
     /// The same ingest failure five times in a row makes the session stuck, reported once;
@@ -449,6 +471,21 @@ mod tests {
         // No event since: the pass after the 8 s backoff runs all the same.
         tokio::time::sleep(Duration::from_secs(7)).await;
         assert_eq!(script.passes(), 5);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn parked_intake_waits_for_a_wake_instead_of_polling() {
+        let parked = super::super::handing_failure("host_parked".into(), Some("msg_a".into()));
+        let script = Script::start(vec![Err(parked), Ok(Activity::Idle)]);
+        tokio::time::sleep(BACKOFF_MAX * 2).await;
+        assert_eq!(script.passes(), 1, "a parked pass ran again on a timer");
+        script.schedule.changed(None);
+        tokio::time::sleep(DEBOUNCE + Duration::from_millis(10)).await;
+        assert_eq!(
+            script.passes(),
+            2,
+            "the next wake must still schedule intake"
+        );
     }
 
     /// A session whose activity the server didn't say is looked at again, as a running one

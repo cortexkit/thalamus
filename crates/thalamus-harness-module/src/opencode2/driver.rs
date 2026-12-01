@@ -602,6 +602,15 @@ impl Driver {
             .note(outcome, tokio::time::Instant::now());
         let runner = self.runner.upgrade();
         match (note, outcome) {
+            (
+                Note::Parked,
+                Err(Failure::Parked {
+                    during_ingest: true,
+                }),
+            ) => {
+                tracing::warn!(target: "opencode2", session = %native, reference = %reference,
+                    reason = "host_parked", "a transcript pass was refused because the session is parked; automatic intake waits for the session to wake");
+            }
             (Note::Recovered, _) => {
                 tracing::info!(target: "opencode2", session = %native, reference = %reference, "the session's messages are taken in again");
                 if let Some(runner) = runner {
@@ -615,7 +624,7 @@ impl Driver {
                 if first {
                     let at = match failure {
                         Failure::Ingest { at, .. } => at.as_deref(),
-                        Failure::Read(_) | Failure::Busy(_) => None,
+                        Failure::Parked { .. } | Failure::Read(_) | Failure::Busy(_) => None,
                     };
                     tracing::error!(target: "opencode2", session = %native, reference = %reference,
                         message = at.unwrap_or("none"), %failure,
@@ -686,11 +695,16 @@ impl Driver {
             .get(native)
             .cloned()
             .unwrap_or_default();
-        let launched_at_ms = self.host.launched_at_ms(&client).await;
         let record = runner
             .session(&reference)
             .map_err(|refusal| stored(format!("{refusal:?}")))?
             .ok_or_else(|| stored("session_missing".into()))?;
+        if !quiet && record.parked {
+            return Err(Failure::Parked {
+                during_ingest: false,
+            });
+        }
+        let launched_at_ms = self.host.launched_at_ms(&client).await;
         // Newest first, back to the newest message the runner holds.
         let mut newest_held = runner
             .newest_stored_mid(&reference)
@@ -1263,12 +1277,16 @@ impl UndoWitness for ServerWitness<'_> {
 /// `detail`. The runner refuses `session_busy` or `store_busy` before reading anything
 /// when other work holds the session's lock or the store's writer past its wait: one
 /// session's long store work then delays another session's messages but is no fault in them,
-/// so it is [`Failure::Busy`], which is retried and never ends the session's turn. Any
-/// other refusal is about the messages themselves: [`Failure::Ingest`], with `at` the
-/// oldest message the pass couldn't get past.
+/// so it is [`Failure::Busy`], which is retried and never ends the session's turn.
+/// Parking is deliberate and likewise says nothing about the transcript. Other
+/// refusals are [`Failure::Ingest`], with `at` the oldest message the pass couldn't get past.
 fn handing_failure(detail: String, at: Option<String>) -> Failure {
     use crate::bridge::shim_v4::{SESSION_BUSY, STORE_BUSY};
-    if detail == SESSION_BUSY || detail == STORE_BUSY {
+    if detail == "host_parked" {
+        Failure::Parked {
+            during_ingest: true,
+        }
+    } else if detail == SESSION_BUSY || detail == STORE_BUSY {
         Failure::Busy(detail)
     } else {
         Failure::Ingest { detail, at }
@@ -1379,7 +1397,10 @@ pub(crate) fn turn_ends(fresh: &[Value]) -> Vec<TurnEnd> {
 /// refusal already recorded for the session (a compaction refusal, say) is kept.
 pub(crate) fn hold_up_run(runner: &Runner, reference: &str) {
     if runner.step_refusal(reference).is_none() {
-        runner.refuse_step(reference, STUCK_REASON);
+        if let Err(error) = runner.record_step_refusal(reference, STUCK_REASON) {
+            tracing::warn!(target: "opencode2", session = %reference, %error,
+                "the transcript read failure could not be recorded against its run");
+        }
     }
 }
 

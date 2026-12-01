@@ -2516,18 +2516,33 @@ impl Runner {
         }
     }
 
-    /// Record that the active run's step was refused for `reason`, so the run ends with
-    /// it once the host reports the step stopped.
+    /// Record a refused model step against its run. An intake pass can record the reason
+    /// directly with [`Self::record_step_refusal`] when it hasn't seen a refused step.
+    pub(crate) fn refuse_step(&self, session_ref: &str, reason: &str) {
+        match self.record_step_refusal(session_ref, reason) {
+            Ok(true) => {}
+            Ok(false) => {
+                tracing::warn!(target: "runner", session = session_ref, reason,
+                    "a model-step refusal was not recorded: no active or pending run");
+            }
+            Err(error) => {
+                tracing::warn!(target: "runner", session = session_ref, reason, %error,
+                    "a model-step refusal was not recorded: the session's runs could not be read");
+            }
+        }
+    }
+
+    /// Give a run a reason to end with if its host stops without an answer. Reports
+    /// whether a run was found for the refusal.
     ///
     /// The run is the active one, or else the newest still `pending`: a host can refuse
     /// a step before the runner has seen that run's prompt land (OpenCode 2 starts the
     /// step as soon as it stores the prompt), and the run stays `pending` until then.
-    ///
-    /// When no run can be named, nothing is recorded, and the run ends as the host
-    /// reports the refused step: with the host's wording of the error, not the runner's
-    /// code. That is logged, since the caller then can't tell the refusal from a host
-    /// failure.
-    pub(crate) fn refuse_step(&self, session_ref: &str, reason: &str) {
+    pub(crate) fn record_step_refusal(
+        &self,
+        session_ref: &str,
+        reason: &str,
+    ) -> Result<bool, Error> {
         let run = self.store.read(session_ref, |tx| {
             let runs = tx.live_runs::<RunRecord>()?;
             let newest = |state: &'static str| {
@@ -2537,28 +2552,20 @@ impl Runner {
                     .map(|run| (run.run_id.clone(), state))
             };
             Ok(newest("active").or_else(|| newest("pending")))
-        });
-        match run {
-            Ok(Some((run_id, state))) => {
-                tracing::info!(target: "runner", session = session_ref, run = %run_id, state,
-                    reason, "a refused model step is recorded against its run");
-                self.set_step_refusal(
-                    session_ref,
-                    Some(StepRefusal {
-                        run_id,
-                        reason: reason.to_owned(),
-                    }),
-                );
-            }
-            Ok(None) => {
-                tracing::warn!(target: "runner", session = session_ref, reason,
-                    "a refused model step found no active or pending run to end; its run ends as the host reports");
-            }
-            Err(error) => {
-                tracing::warn!(target: "runner", session = session_ref, reason, %error,
-                    "a refused model step could not be recorded, the session's runs being unreadable; its run ends as the host reports");
-            }
-        }
+        })?;
+        let Some((run_id, state)) = run else {
+            return Ok(false);
+        };
+        tracing::info!(target: "runner", session = session_ref, run = %run_id, state,
+            reason, "a step refusal is recorded against its run");
+        self.set_step_refusal(
+            session_ref,
+            Some(StepRefusal {
+                run_id,
+                reason: reason.to_owned(),
+            }),
+        );
+        Ok(true)
     }
 
     /// A run of the session ended on a model provider's length refusal (`context_overflow`),
