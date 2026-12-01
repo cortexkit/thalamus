@@ -33,10 +33,10 @@ pub(crate) mod causes;
 /// the whole event.
 pub(super) const MESSAGE_ID: bool = true;
 
-/// Before enabling `cache.chain`, identify every deployed `step.finished.v1` reader and
-/// verify that each supports llm-runner 0.10.7 or later. Older readers reject the whole
-/// event because `cache` is closed to unknown members.
-pub(super) const CACHE_CHAIN: bool = false;
+/// Whether a step event's cache facts carry `chain` (llm-runner 0.10.7). Set this to
+/// `false` to roll back while a step-event reader still runs an earlier contract: `cache`
+/// is closed to unknown members, so such a reader would drop the whole event.
+pub(super) const CACHE_CHAIN: bool = true;
 
 /// Unpublished step events and the wire switches as they stood when the store transaction
 /// began, so every event in the transaction has the same shape.

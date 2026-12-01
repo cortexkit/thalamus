@@ -936,9 +936,7 @@ async fn step_events_emit_cache_chain_only_when_enabled() {
         let publisher = publisher(&f);
         let _held = attach_payer(&f);
         let (key, run) = active_run(&f).await;
-        if enabled {
-            f.runner.set_step_cache_chain(true);
-        }
+        f.runner.set_step_cache_chain(enabled);
         let chain: Value = serde_json::from_str(raw_chain).unwrap();
         let mut cache = if with_lifetime {
             cache_json(300_000)
