@@ -26,10 +26,8 @@ the user settings and installed by the corresponding section of the deployment
 | Harness | Hosts | Settings and deployment section |
 |---|---|---|
 | `opencode2` | OpenCode 2 sessions on the shared heads server by default, with a separate workers server when enabled. Each session stays on its recorded server. | `opencode2` |
-| `pi` | One headless Pi process per session. With `pi.hosted_heads` configured, the module starts both listed heads and sessions from a send. | `pi` |
+| `pi` | One headless Pi process per session, on Unix and Windows. With `pi.hosted_heads` configured, the module starts both listed heads and sessions from a send. | `pi` |
 | `claude-code` | Claude Code sessions on Linux, macOS and Windows (below). | `claude_code` |
-
-Hosted Pi remains unavailable on Windows.
 
 The module has one daemon identity and data folder
 (`<data home>/cortexkit/thalamus-harness/`), with stores and logs shared by every host. What

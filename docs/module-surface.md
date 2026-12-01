@@ -47,8 +47,9 @@ When a daemon issues a resume token and announces an in-place upgrade, the modul
 can reconnect to the replacement daemon without restarting. Other platforms do not
 advertise this capability.
 
-The module can host Claude Code sessions with the native Windows executable. Hosted Pi
-is still unavailable on Windows. Native host support is separate from
+The module can host Claude Code sessions with the native Windows executable, and hosted
+Pi through Node and Pi's npm CLI (see [hosted heads](#32-hosted-heads)). Native host
+support is separate from
 [Windows release availability](deploy-and-rollback.md).
 
 ### 2.1 Configuration
