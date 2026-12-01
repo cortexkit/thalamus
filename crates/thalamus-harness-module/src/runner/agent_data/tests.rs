@@ -413,6 +413,71 @@ async fn busy_and_prepare_distinguish_a_user_command_from_its_policy() {
 }
 
 #[tokio::test]
+async fn export_appends_to_the_prepared_session_ref_only_after_its_first_fill() {
+    let (f, _, reference) = idle_export().await;
+    let door = Arc::new(StandInDoor::new());
+    door.stall("session.cover");
+    let producer = start_stream(&f, door.clone());
+    let named = agent_streams::cursor::Cursors::for_naming(
+        f.store.clone(),
+        agent_streams::ContainerNaming::SessionRef,
+    )
+    .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while door.held() == 0 {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the first fill did not reach cover");
+    let first = named.load(&reference.r#ref).unwrap().unwrap();
+    assert!(first.end > 0);
+    assert_eq!(first.first_fill_end, None);
+
+    let record = f.runner.session(&reference.r#ref).unwrap().unwrap();
+    let head = producer::head_of(&reference.r#ref, &record).unwrap();
+    let snapshot = f.runner.move_snapshot_for_test(&reference.r#ref);
+    let admits = door.records(&reference.r#ref);
+    let refused = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        producer.cover.runner_state(head, CUT, None, snapshot),
+    )
+    .await
+    .expect("export waited for the unfinished fill rather than refusing")
+    .expect_err("export accepted an unfinished first fill");
+    assert_eq!(refused.code, "unavailable");
+    assert_eq!(
+        refused.message,
+        "the session-ref stream is not ready for export"
+    );
+    assert_eq!(door.records(&reference.r#ref), admits);
+
+    door.release("session.cover");
+    wait_for_first_fill(&f, &producer, &reference).await;
+    let prepared: PrepareReply =
+        serde_json::from_value(cut(&f.runner, "prepare", &reference).await.unwrap()).unwrap();
+    let [item] = prepared.items.as_slice() else {
+        panic!("expected one prepared item")
+    };
+    assert_eq!(item.session_ref, reference.r#ref);
+    let snapshot = f.runner.move_snapshot_for_test(&reference.r#ref);
+    let exported = cut(&f.runner, "export", &reference).await.unwrap();
+    let cursor = named.load(&reference.r#ref).unwrap().unwrap();
+    assert_eq!(cursor.container, item.session_ref);
+    assert_eq!(cursor.first_fill_end, Some(first.end));
+    assert_eq!(
+        cursor.end,
+        exported["items"][0]["endOffset"].as_u64().unwrap()
+    );
+    assert!(cursor.end > item.end_offset);
+    assert_eq!(door.records(&reference.r#ref).last().unwrap().1, cursor.end);
+    assert_export_frame(&door, &reference, item.end_offset, &snapshot);
+    assert!(door
+        .records(&agent_streams::container_ref(&reference.r#ref))
+        .is_empty());
+}
+
+#[tokio::test]
 async fn export_replays_a_durable_reply_without_touching_engram() {
     let (mut f, _, reference) = idle_export().await;
     let door = Arc::new(StandInDoor::new());

@@ -232,13 +232,13 @@ pub(crate) async fn measure_runner_state_append(payload: Vec<u8>) {
         cursor::{Cursors, Position},
         door::Door,
         stand_in::StandInDoor,
-        Pacing,
+        ContainerNaming, Pacing,
     };
     use std::{sync::Arc, time::Instant};
 
     let dir = tempfile::tempdir().unwrap();
     let (store, _ledger) = crate::tests::open(&dir.path().join("runner-state-measurement.db"));
-    let cursors = Arc::new(Cursors::open(store).unwrap());
+    let cursors = Arc::new(Cursors::for_naming(store, ContainerNaming::SessionRef).unwrap());
     let stand_in = Arc::new(StandInDoor::new());
     let writer = Writer {
         door: Door::new(stand_in.clone()),
@@ -257,6 +257,7 @@ pub(crate) async fn measure_runner_state_append(payload: Vec<u8>) {
         unconfirmed: Vec::new(),
         cloud: 0,
         covered: true,
+        first_fill_end: None,
         partial: None,
         retention: None,
     };

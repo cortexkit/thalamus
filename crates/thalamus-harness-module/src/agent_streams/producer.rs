@@ -594,7 +594,7 @@ impl Task {
             Ok(None) => {
                 let _ = request.waiter.send(Err(DoorError::new(
                     "unavailable",
-                    "the stream cursor does not name the move container",
+                    "the session-ref stream is not ready for export",
                 )));
                 return;
             }

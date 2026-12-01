@@ -259,10 +259,10 @@ pub(crate) async fn check_move_cut(
         exported.end_offset,
         item.end_offset + super::frame::HEADER_LEN as u64 + expected.len() as u64
     );
-    let offsets = door.offsets(&container).await.unwrap();
+    let offsets = door.offsets(container).await.unwrap();
     assert_eq!(offsets.covered(), exported.end_offset);
     let mut runner_frames = Vec::new();
-    super::restore::read_stream(&door, &container, |frame| {
+    super::restore::read_stream(&door, container, |frame| {
         if frame.kind == super::frame::Kind::RunnerState {
             runner_frames.push(frame);
         }
