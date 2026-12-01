@@ -924,20 +924,35 @@ async fn real_claude_code_resumes_a_cut_step_under_the_same_run() {
     })
     .await
     .expect("the cut attempt never streamed text");
-    rig.host.kill_process(&binding.session_ref().unwrap());
+    let reference = binding.session_ref().unwrap();
+    rig.host.kill_process(&reference);
     *routed.upstream.pace.lock().unwrap() = None;
-    watch.until_ended(&rig, &run).await;
-    let status = rig
-        .call(&binding, "run.status", json!({"run_id": run}))
-        .await;
+    // Restoring Claude's journal can invalidate a subscription. Compare the provider's
+    // attempts independently of the subscription that proved the first one was cut.
+    let _ = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while routed.upstream.received.lock().unwrap().len() < asked + 2 {
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await;
     let requests: Vec<_> = routed.upstream.received.lock().unwrap()[asked..]
         .iter()
         .map(|got| String::from_utf8(got.body.clone()).unwrap())
         .collect();
+    let status = rig
+        .call(&binding, "run.status", json!({"run_id": run}))
+        .await;
     assert_eq!(requests.len(), 2, "{requests:?}; status: {status}");
     assert_eq!(requests[0], requests[1]);
+    let status = super::super::tests::settle(&rig.runner, &binding, &run, 60).await;
     assert_eq!(status["state"], "completed", "{status}");
-    watch.each_once_and_ended_last(&run);
+    let endings: Vec<_> = rig
+        .runner
+        .event_log(&reference)
+        .into_iter()
+        .filter(|e| e["event"] == "run_ended" && e["run_id"] == run)
+        .collect();
+    assert_eq!(endings.len(), 1, "{endings:?}");
     let read = rig
         .call(
             &binding,
