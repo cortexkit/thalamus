@@ -39,7 +39,7 @@ macro_rules! session_members {
                 retention, retention_policy, released, last_activity, launches, expired_at, compaction,
                 lineage_generation, host_model, render_tags, awaiting_adopt, incarnation,
                 ended_reason, relaunch_failure, tool_result_step, turn_notes, head,
-                hosted_since, step_items, imported_calls],
+                hosted_since, step_items, imported_calls, excluded_message_ids],
             launch: [session_ref, project_root, model, variant, bootstrap, selections, scope,
                 native_id, open_id, no_tools, submit, agent, host_text_rules, private_host_paths,
                 owner_session, owner_principal],

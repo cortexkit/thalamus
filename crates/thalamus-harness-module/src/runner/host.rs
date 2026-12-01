@@ -925,6 +925,17 @@ pub trait Host: Send + Sync {
         stamp: Option<&subc_protocol::scope::ScopeStamp>,
     ) -> Result<Launched, Value>;
     async fn deliver(&self, key: &str, request: DeliveryRequest) -> Result<Receipt, DeliverError>;
+    /// Ask an idle replacement host to continue the existing run, not to take a new send.
+    /// `Ok(false)` means no replacement is ready; an error is a permanent refusal.
+    async fn restart_turn(
+        &self,
+        _key: &str,
+        _session: &SessionId,
+        _trigger: &str,
+        _original_delivery: Option<&str>,
+    ) -> Result<bool, &'static str> {
+        Err("restart_unsupported")
+    }
     /// Runner hand-over, with a transient readiness refusal distinct from an adapter
     /// failure. The refusal is in memory only; it never becomes a receipt variant.
     async fn hand_over(

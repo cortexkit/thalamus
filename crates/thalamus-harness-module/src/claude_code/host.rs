@@ -4538,6 +4538,30 @@ impl Host for ClaudeCodeHost {
     /// launch; policy and permanent prerequisite failures end with their own errors.
     /// A prompt whose process exits before taking it
     /// ends with that process ([`State::exited`]), so its run ends then.
+    async fn restart_turn(
+        &self,
+        key: &str,
+        session: &SessionId,
+        _trigger: &str,
+        original_delivery: Option<&str>,
+    ) -> Result<bool, &'static str> {
+        let Some(session) = self.matching(key, session) else {
+            return Ok(false);
+        };
+        let Some(delivery) = original_delivery else {
+            return Err("restart_prompt_missing");
+        };
+        if !session.file.exists() {
+            return Err("restart_transcript_missing");
+        }
+        let uuid = delivery_uuid(&DeliveryId(delivery.to_owned()));
+        match self.ensure_running_for(&session, Some(&uuid)).await {
+            Ok(_) => Ok(true),
+            Err(StartError::Permanent(prerequisite, _)) => Err(prerequisite.code()),
+            Err(_) => Ok(false),
+        }
+    }
+
     async fn deliver(&self, key: &str, request: DeliveryRequest) -> Result<Receipt, DeliverError> {
         let session = self
             .matching(key, &request.session)

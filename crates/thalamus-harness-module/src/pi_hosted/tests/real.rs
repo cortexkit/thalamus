@@ -33,6 +33,10 @@ impl Mock {
         Self::start_with_capture(script, false)
     }
 
+    fn start_recording(script: &Path, raw: bool) -> Self {
+        Self::start_with_capture(script, raw)
+    }
+
     fn start_with_capture(script: &Path, raw: bool) -> Self {
         let mut command = open_tests::pi_python();
         if raw {
@@ -268,6 +272,10 @@ fn probe_models(port: u16) -> Value {
 }
 
 async fn rig() -> Rig {
+    rig_recording(false).await
+}
+
+async fn rig_recording(raw: bool) -> Rig {
     let commit = commit_of(
         env!("CK_THALAMUS_HARNESS_BUILD_GIT_SHA"),
         env!("CK_THALAMUS_HARNESS_BUILD_TREE_STATE"),
@@ -281,7 +289,7 @@ async fn rig() -> Rig {
     });
     let commit =
         commit.expect("this test needs a clean build: its extension folder is named by the commit");
-    rig_with_commit(commit).await
+    rig_with_provider_recording(commit, None, raw).await
 }
 
 async fn rig_with_commit(commit: String) -> Rig {
@@ -290,6 +298,10 @@ async fn rig_with_commit(commit: String) -> Rig {
 
 async fn rig_with_provider(commit: String, script: Option<&Path>) -> Rig {
     rig_with_capture(commit, script, false).await
+}
+
+async fn rig_with_provider_recording(commit: String, script: Option<&Path>, raw: bool) -> Rig {
+    rig_with_capture(commit, script, raw).await
 }
 
 async fn rig_with_capture(commit: String, script: Option<&Path>, raw: bool) -> Rig {
@@ -359,6 +371,50 @@ export default function anthropicAuthStandIn() {
     launch: Object.keys(process.env).filter((key) => key.startsWith("THALAMUS_BRIDGE_") || key.startsWith("THALAMUS_PI_")
       || key === "THALAMUS_HEAD_LAUNCH"),
   }));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN), Node and python3; loopback stand-in model"]
+#[cfg(unix)]
+async fn real_pi_resumes_a_cut_step_under_the_same_run() {
+    let rig = rig_recording(true).await;
+    let runner = open_tests::runner(&rig.f);
+    runner.set_resume_after_restart(true);
+    let hosted = rig.start().await;
+    let core = rig.core();
+    rig.adopt(&runner, true).await;
+    let mut live = runner.subscribe(&core, &json!({"live_ids": true})).await.unwrap();
+    let run = open_tests::went_out(&runner, &core, &json!({
+        "send_id": "pi-resume-exact", "prompt": "HOLD_TURN Resume this Pi step"
+    })).await;
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            if runner.next_events(&mut live).await.unwrap().iter().any(|frame| frame["event"]["type"] == "text_delta") {
+                break;
+            }
+        }
+    }).await.expect("the cut attempt never streamed text");
+    let old = head_holder(&rig.data).host.unwrap().identity;
+    assert!(matches!(signal_process(&old, libc::SIGKILL), Ok(true)));
+    let requests = || {
+        open_tests::captures(rig.mock.1).into_iter()
+            .filter_map(|row| row["raw_body"].as_str().map(str::to_owned))
+            .collect::<Vec<_>>()
+    };
+    // Let the dead connection consume the first release before releasing the retry.
+    open_tests::release_held_reply(rig.mock.1);
+    until("the cut Pi step to ask again", 45, &rig.stderr, || requests().len() >= 2).await;
+    open_tests::release_held_reply(rig.mock.1);
+    let status = ended(&runner, &core, &run["run_id"], 60).await;
+    let requests = requests();
+    assert_eq!(requests.len(), 2, "{requests:?}; status: {status}");
+    assert_eq!(requests[0], requests[1]);
+    assert_eq!(status["state"], "completed", "{status}");
+    let reference = core.session_ref().unwrap();
+    let endings: Vec<_> = runner.event_log(&reference).into_iter().filter(|e| e["event"] == "run_ended").collect();
+    assert_eq!(endings.len(), 1, "{endings:?}");
+    assert_eq!(endings[0]["run_id"], run["run_id"]);
+    hosted.shutdown().await;
 }
 "#,
     )

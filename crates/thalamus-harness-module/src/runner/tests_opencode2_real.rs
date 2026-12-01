@@ -396,7 +396,10 @@ impl Rig {
         let repo = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
         let (model, port) = stand_in_model(
             &repo,
-            matches!(label, plan_note_undo::LABEL | senders_refresh::LABEL),
+            matches!(
+                label,
+                plan_note_undo::LABEL | senders_refresh::LABEL | "opencode2-resume-cut"
+            ),
         );
         let root = crate::tests::scratch::scratch(label);
         let (store, ledger) = crate::tests::open(&root.join("store.db"));

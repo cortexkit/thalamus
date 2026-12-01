@@ -1503,6 +1503,11 @@ pub(crate) async fn store_rows(
         if model_role(&row).is_none() {
             continue;
         }
+        if let Some(mid) = row["id"].as_str() {
+            if runner.excluded_host_message(reference, mid)? {
+                continue;
+            }
+        }
         if row["type"] == "assistant" && !row["time"]["completed"].is_number() {
             let id = row["id"].as_str();
             if abandoned_before.is_some_and(|newest| id != Some(newest)) {
@@ -1515,6 +1520,10 @@ pub(crate) async fn store_rows(
                     .is_some_and(|created| created < launched)
             }) {
                 if let Some(id) = id {
+                    if runner.waits_for_restart(reference)? {
+                        runner.exclude_host_message(reference, id).await?;
+                        continue;
+                    }
                     abandoned.insert(id.to_owned());
                     abandoned_order.push(id.to_owned());
                 }

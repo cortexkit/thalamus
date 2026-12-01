@@ -67,6 +67,7 @@ pub(crate) mod provisional_reply;
 pub(crate) mod read;
 mod record_patch;
 mod recovery;
+mod restart;
 mod tool_discovery;
 /// Whether restart recovery parks a session whose relaunch got `reply` instead of
 /// retrying it, for host tests that check a refusal is final.
@@ -1545,6 +1546,10 @@ pub(crate) struct SessionRecord {
     /// Persisted by the session transaction, independently of callers' snapshots.
     #[serde(default)]
     pub history_version: u64,
+    /// Host entries the runner must never count or render, even when the host still
+    /// keeps them in its own transcript.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    excluded_message_ids: std::collections::BTreeSet<String>,
     pub owner: Owner,
     /// True when the daemon stamped this session's own scope as a head scope: the
     /// session is a long-lived agent a person talks to. The routing relay tells the
@@ -1813,6 +1818,10 @@ fn unmarked(marks: &cortexkit_role_llm_runner::message_marks::MessageMarks) -> b
 pub(crate) struct RunRecord {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub held_calls: Vec<cortexkit_role_llm_runner::run::HeldCall>,
+    /// Restart waits are stored alongside the live state so that an older build can
+    /// still recover the run as active rather than mistake the wait for an ending.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    restart: Option<restart::Restart>,
     /// The producing run's frozen tag-rendering policy, independent of later plans.
     #[serde(default)]
     pub tag_rendered: bool,
@@ -1977,6 +1986,8 @@ pub struct Runner {
     turn_system_cleared: std::sync::atomic::AtomicBool,
     /// Defaults to [`HOST_PARTS`]; unit tests can override it with `Runner::set_host_parts`.
     host_parts: std::sync::atomic::AtomicBool,
+    resume_after_restart: std::sync::atomic::AtomicBool,
+    restart_shutdown: std::sync::atomic::AtomicBool,
     #[cfg(test)]
     tool_versions_for_test: std::sync::atomic::AtomicBool,
     #[cfg(test)]
@@ -2435,6 +2446,8 @@ impl Runner {
             history_changing_refusals: std::sync::atomic::AtomicU64::new(0),
             turn_system_cleared: std::sync::atomic::AtomicBool::new(TURN_SYSTEM_CLEARED),
             host_parts: std::sync::atomic::AtomicBool::new(HOST_PARTS),
+            resume_after_restart: std::sync::atomic::AtomicBool::new(restart::RESUME_AFTER_RESTART),
+            restart_shutdown: std::sync::atomic::AtomicBool::new(false),
             #[cfg(test)]
             tool_versions_for_test: Default::default(),
             #[cfg(test)]

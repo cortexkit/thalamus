@@ -60,10 +60,52 @@ impl Tx<'_> {
         call: &HandedBack,
         now: u64,
     ) -> rusqlite::Result<bool> {
+        self.owe_late_notice(
+            key,
+            incarnation,
+            dispatches,
+            outcome,
+            call,
+            now,
+            "dispatched",
+        )
+    }
+
+    /// The provider owns this call, but the cut host can no longer read its result.
+    /// Keep the result owed to the session rather than clearing it with the old call.
+    pub(crate) fn keep_cut_held_notice(
+        &self,
+        record: &super::tool_call_records::ToolCallRecord,
+        outcome: &Value,
+        call: &HandedBack,
+        now: u64,
+    ) -> rusqlite::Result<bool> {
+        self.owe_late_notice(
+            &record.call_key,
+            &record.incarnation,
+            record.dispatches,
+            outcome,
+            call,
+            now,
+            "held",
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn owe_late_notice(
+        &self,
+        key: &str,
+        incarnation: &str,
+        dispatches: u64,
+        outcome: &Value,
+        call: &HandedBack,
+        now: u64,
+        state: &str,
+    ) -> rusqlite::Result<bool> {
         let changed = self.tx.execute(
             "UPDATE harness_runner_tool_call SET state='done', outcome=?5, args=NULL, changed_at=?6 \
-             WHERE session_ref=?1 AND call_key=?2 AND state='dispatched' AND incarnation=?3 AND dispatches=?4",
-            params![self.session_ref, key, incarnation, dispatches as i64, outcome.to_string(), now as i64],
+             WHERE session_ref=?1 AND call_key=?2 AND state=?7 AND incarnation=?3 AND dispatches=?4",
+             params![self.session_ref, key, incarnation, dispatches as i64, outcome.to_string(), now as i64, state],
         )? == 1;
         if changed {
             self.record_call_answered_at(key, now)?;

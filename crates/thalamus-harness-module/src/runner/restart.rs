@@ -1,0 +1,723 @@
+use super::{store, Error, RunRecord, Runner, SendRecord, SessionRecord};
+use cortexkit_role_llm_runner::awaits::{AwaitParty, RunAwaits};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::sync::atomic::Ordering;
+
+pub(crate) const RESUME_AFTER_RESTART: bool = false;
+const MAX_PAUSE_MS: u64 = 60 * 60 * 1_000;
+const MAX_CUTS: u8 = 3;
+pub(super) const REASON: &str = "restart";
+pub(super) const LOOP: &str = "restart_loop";
+const EXPIRED: &str = "restart_expired";
+
+/// Identifies the cut step by the last kept native entry, not by the abandoned
+/// reply or the next trigger. Those IDs change every time this step is retried.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(super) struct Restart {
+    through: Option<String>,
+    cuts: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    since_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    trigger: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) indeterminate_tool_calls: Vec<String>,
+}
+
+impl Restart {
+    pub(super) fn cut(previous: Option<&Self>, through: Option<String>, now: u64) -> Self {
+        let cuts = previous
+            .filter(|previous| previous.through == through)
+            .map_or(1, |previous| previous.cuts.saturating_add(1));
+        Self {
+            through,
+            cuts,
+            since_ms: Some(now),
+            trigger: None,
+            indeterminate_tool_calls: Vec::new(),
+        }
+    }
+
+    pub(super) fn too_many_cuts(&self) -> bool {
+        self.cuts >= MAX_CUTS
+    }
+
+    pub(super) fn expired(&self, now: u64) -> bool {
+        self.since_ms
+            .is_some_and(|since| now.saturating_sub(since) >= MAX_PAUSE_MS)
+    }
+
+    pub(super) fn resumed(&mut self) {
+        self.since_ms = None;
+    }
+
+    pub(super) fn awaits(&self) -> Option<RunAwaits> {
+        let mut wait = RunAwaits::new(AwaitParty::Runner, self.since_ms?);
+        wait.reason = Some(REASON.to_owned().into());
+        Some(wait)
+    }
+}
+
+impl RunRecord {
+    pub(super) fn restart_wait(&self) -> Option<RunAwaits> {
+        if self.terminal() {
+            return None;
+        }
+        self.restart.as_ref()?.awaits()
+    }
+}
+
+impl Runner {
+    pub(crate) fn resume_after_restart(&self) -> bool {
+        self.resume_after_restart.load(Ordering::Relaxed)
+    }
+
+    pub(super) fn fence_restart_triggers(&self) {
+        if self.resume_after_restart() {
+            self.restart_shutdown.store(true, Ordering::Release);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_resume_after_restart(&self, enabled: bool) {
+        self.resume_after_restart.store(enabled, Ordering::Relaxed);
+    }
+
+    /// Seal a run whose host can no longer finish its step. The caller must fence
+    /// that host first and only pass runs that reached it.
+    pub(super) fn seal_restart_cut(
+        &self,
+        tx: &mut store::Tx<'_>,
+        run: &mut RunRecord,
+        now: u64,
+        reason: &str,
+    ) -> rusqlite::Result<()> {
+        if run.cancel_requested {
+            return end(tx, run, now, "cancelled", None);
+        }
+        if run
+            .restart
+            .as_ref()
+            .is_some_and(|restart| restart.since_ms.is_some())
+        {
+            // A stop and the holder's exit can report the same cut, including on
+            // a later module start. Count only another attempt at the step.
+            return Ok(());
+        }
+        let through = match tx.last_run_ordinal(&run.lineage, &run.run_id)? {
+            Some(ordinal) => tx
+                .entry_index_at(&run.lineage, ordinal)?
+                .map(|entry| entry.mid),
+            None => run.start_message.clone(),
+        };
+        let mut restart = Restart::cut(run.restart.as_ref(), through, now);
+        restart.indeterminate_tool_calls = indeterminate_calls(tx, run, now)?;
+        let looped = restart.too_many_cuts();
+        let has_unknown = !restart.indeterminate_tool_calls.is_empty();
+        run.restart = Some(restart);
+        if has_unknown {
+            end(tx, run, now, "interrupted", Some(reason))
+        } else if looped {
+            end(tx, run, now, "interrupted", Some(LOOP))
+        } else {
+            run.state = "active".into();
+            tx.put_run(&run.run_id, run)
+        }
+    }
+
+    pub(super) fn publish_restart_wait(&self, session_ref: &str) -> Result<(), Error> {
+        if !self.resume_after_restart() {
+            return Ok(());
+        }
+        let wait = self.store.snapshot(session_ref, |tx| {
+            Ok(tx
+                .live_runs::<RunRecord>()?
+                .iter()
+                .find_map(|run| run.restart.as_ref()?.awaits()))
+        })?;
+        if wait.is_some() {
+            let cut_ids = self.restart_display_ids(session_ref);
+            if !cut_ids.is_empty() {
+                self.store.write(session_ref, |tx| {
+                    let Some(mut session) = tx.session::<SessionRecord>()? else {
+                        return Ok(());
+                    };
+                    for id in cut_ids {
+                        if tx.entry_by_mid(&session.lineage, &id)?.is_none() {
+                            session.excluded_message_ids.insert(id);
+                        }
+                    }
+                    tx.put_session(&session, self.now())
+                })?;
+            }
+            self.reset_restart_display(session_ref);
+            self.publish_wait_status(session_ref, wait);
+            self.wake.notify_one();
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn seal_session_restart(
+        &self,
+        reference: &str,
+        reason: &str,
+    ) -> Result<(), Error> {
+        if !self.resume_after_restart() {
+            return Ok(());
+        }
+        let _guard = self.lock(reference).await;
+        self.seal_session_restart_locked(reference, reason)
+    }
+
+    pub(super) fn seal_session_restart_locked(
+        &self,
+        reference: &str,
+        reason: &str,
+    ) -> Result<(), Error> {
+        let now = self.now();
+        self.store.write(reference, |tx| {
+            for run in tx.live_runs::<RunRecord>()? {
+                if run.state != "active" {
+                    continue;
+                }
+                let Some(mut run) = tx.run::<RunRecord>(&run.run_id)? else {
+                    continue;
+                };
+                self.seal_restart_cut(tx, &mut run, now, reason)?;
+            }
+            Ok(())
+        })?;
+        self.publish_restart_wait(reference)
+    }
+
+    pub(super) fn settle_restart_wait(
+        &self,
+        session_ref: &str,
+        permanent_host_failure: Option<&str>,
+    ) -> Result<bool, Error> {
+        if !self.resume_after_restart() {
+            return Ok(false);
+        }
+        let now = self.now();
+        self.store.write(session_ref, |tx| {
+            let mut waiting = false;
+            for mut run in tx.live_runs::<RunRecord>()? {
+                let Some(restart) = run.restart.as_ref().filter(|r| r.since_ms.is_some()) else {
+                    continue;
+                };
+                if let Some(reason) =
+                    permanent_host_failure.or_else(|| restart.expired(now).then_some(EXPIRED))
+                {
+                    run = tx.run(&run.run_id)?.ok_or(rusqlite::Error::InvalidQuery)?;
+                    end(tx, &mut run, now, "interrupted", Some(reason))?;
+                } else {
+                    waiting = true;
+                }
+            }
+            Ok(waiting)
+        })
+    }
+
+    pub(super) fn cancel_restart_wait(
+        &self,
+        session_ref: &str,
+        run: &mut RunRecord,
+    ) -> Result<bool, Error> {
+        if !self.resume_after_restart() || run.restart.as_ref().and_then(Restart::awaits).is_none()
+        {
+            return Ok(false);
+        }
+        self.store.write(session_ref, |tx| {
+            end(tx, run, self.now(), "cancelled", None)
+        })?;
+        self.publish_wait_status(session_ref, None);
+        self.wake.notify_one();
+        Ok(true)
+    }
+
+    pub(crate) fn waits_for_restart(&self, reference: &str) -> Result<bool, Error> {
+        if !self.resume_after_restart() {
+            return Ok(false);
+        }
+        self.store.snapshot(reference, |tx| {
+            Ok(tx
+                .live_runs::<RunRecord>()?
+                .iter()
+                .any(|run| run.restart.as_ref().is_some_and(|r| r.since_ms.is_some())))
+        })
+    }
+
+    pub(crate) fn restart_trigger_pending(
+        &self,
+        reference: &str,
+        trigger: &str,
+    ) -> Result<bool, Error> {
+        if !self.resume_after_restart() {
+            return Ok(false);
+        }
+        self.store.snapshot(reference, |tx| {
+            Ok(tx.live_runs::<RunRecord>()?.iter().any(|run| {
+                run.restart.as_ref().is_some_and(|restart| {
+                    restart.since_ms.is_some() && restart.trigger.as_deref() == Some(trigger)
+                })
+            }))
+        })
+    }
+
+    /// Called by the watcher before it observes idle state or offers queued sends.
+    /// The trigger is recorded before releasing the session lock to call the host.
+    pub(super) async fn try_restart_turn(
+        &self,
+        reference: &str,
+        guard: &mut Option<super::session_lock::SessionGuard>,
+    ) -> Result<bool, Error> {
+        if self.restart_shutdown.load(Ordering::Acquire) {
+            return self.waits_for_restart(reference);
+        }
+        if !self.waits_for_restart(reference)? || !self.settle_restart_wait(reference, None)? {
+            return Ok(false);
+        }
+        let Some(session) = self
+            .awaken_guarded(reference, guard)
+            .await
+            .map_err(|refusal| refusal.message)?
+        else {
+            return Ok(false);
+        };
+        if let Some(reason) = session.relaunch_failure.as_deref() {
+            self.settle_restart_wait(reference, Some(reason))?;
+            return Ok(false);
+        }
+        let Some(native) = &session.host else {
+            return Ok(true);
+        };
+        let host = match self.host_for(&session) {
+            Ok(host) => host,
+            Err(_) => {
+                self.settle_restart_wait(reference, Some("host_unavailable"))?;
+                return Ok(false);
+            }
+        };
+        let Some((run_id, trigger, original_delivery)) = self.store.write(reference, |tx| {
+            let Some(mut run) = tx
+                .live_runs::<RunRecord>()?
+                .into_iter()
+                .find(|run| run.restart.as_ref().is_some_and(|r| r.since_ms.is_some()))
+            else {
+                return Ok(None);
+            };
+            let restart = run.restart.as_mut().expect("filtered");
+            let trigger = restart
+                .trigger
+                .get_or_insert_with(crate::opencode2::message_id)
+                .clone();
+            tx.put_run_state(&run.run_id, &run)?;
+            if session.harness == crate::opencode2::HARNESS {
+                let mut stored = tx
+                    .session::<SessionRecord>()?
+                    .ok_or(rusqlite::Error::InvalidQuery)?;
+                if stored.excluded_message_ids.insert(trigger.clone()) {
+                    tx.put_session(&stored, self.now())?;
+                }
+            }
+            let send: Option<SendRecord> = tx.send(&run.send_id)?;
+            Ok(Some((run.run_id, trigger, send.map(|s| s.delivery_id))))
+        })?
+        else {
+            return Ok(false);
+        };
+        if self.restart_shutdown.load(Ordering::Acquire) {
+            return Ok(true);
+        }
+        drop(guard.take());
+        let answer = host
+            .restart_turn(
+                &session.key,
+                &native.id,
+                &trigger,
+                original_delivery.as_deref(),
+            )
+            .await;
+        *guard = Some(self.lock(reference).await);
+        match answer {
+            Ok(false) => return Ok(true),
+            Ok(true) => {
+                self.store.write(reference, |tx| {
+                    let Some(mut run): Option<RunRecord> = tx.run_state(&run_id)? else {
+                        return Ok(());
+                    };
+                    if !run.terminal() {
+                        if let Some(restart) = run
+                            .restart
+                            .as_mut()
+                            .filter(|r| r.trigger.as_deref() == Some(&trigger))
+                        {
+                            restart.resumed();
+                            tx.put_run_state(&run_id, &run)?;
+                        }
+                    }
+                    Ok(())
+                })?;
+                self.publish_wait_status(reference, None);
+            }
+            Err(reason) => {
+                self.settle_restart_wait(reference, Some(reason))?;
+            }
+        }
+        Ok(false)
+    }
+
+    pub(crate) fn excluded_host_message(&self, reference: &str, mid: &str) -> Result<bool, Error> {
+        Ok(self.resume_after_restart()
+            && self
+                .store
+                .snapshot(reference, |tx| tx.session::<SessionRecord>())?
+                .is_some_and(|session| session.excluded_message_ids.contains(mid)))
+    }
+
+    pub(crate) fn excluded_host_messages(
+        &self,
+        reference: &str,
+    ) -> Result<std::collections::BTreeSet<String>, Error> {
+        if !self.resume_after_restart() {
+            return Ok(Default::default());
+        }
+        Ok(self
+            .store
+            .snapshot(reference, |tx| tx.session::<SessionRecord>())?
+            .map_or_else(Default::default, |session| session.excluded_message_ids))
+    }
+
+    pub(crate) async fn exclude_host_message(
+        &self,
+        reference: &str,
+        mid: &str,
+    ) -> Result<(), Error> {
+        let _guard = self.lock(reference).await;
+        self.store.write(reference, |tx| {
+            let mut session = tx
+                .session::<SessionRecord>()?
+                .ok_or(rusqlite::Error::InvalidQuery)?;
+            if session.excluded_message_ids.insert(mid.to_owned()) {
+                tx.put_session(&session, self.now())?;
+            }
+            Ok(())
+        })
+    }
+
+    pub(crate) fn answer_message_exclusions(
+        &self,
+        session_ref: &str,
+        answer: &mut Value,
+    ) -> Result<(), Error> {
+        if self.resume_after_restart() {
+            if let Some(session) = self
+                .store
+                .snapshot(session_ref, |tx| tx.session::<SessionRecord>())?
+            {
+                session.answer_message_exclusions(answer);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn resume_prompt_answer(
+        &self,
+        session_ref: &str,
+        message_id: &str,
+        prompt: &Value,
+    ) -> Result<Option<Value>, Error> {
+        if !self.resume_after_restart() {
+            return Ok(None);
+        }
+        self.store.snapshot(session_ref, |tx| {
+            let Some(session) = tx.session::<SessionRecord>()? else {
+                return Ok(None);
+            };
+            if !session.excluded_message_ids.contains(message_id) {
+                return Ok(None);
+            }
+            let is_trigger = tx.live_runs::<RunRecord>()?.iter().any(|run| {
+                run.restart
+                    .as_ref()
+                    .and_then(|state| state.trigger.as_deref())
+                    == Some(message_id)
+            });
+            Ok(is_trigger.then(|| {
+                let mut answer = json!({"managed": true, "blocks": prompt, "ask_first": true});
+                session.answer_message_exclusions(&mut answer);
+                answer
+            }))
+        })
+    }
+}
+
+fn end(
+    tx: &mut store::Tx<'_>,
+    run: &mut RunRecord,
+    now: u64,
+    state: &str,
+    reason: Option<&str>,
+) -> rusqlite::Result<()> {
+    run.state = state.into();
+    run.reason = reason.map(str::to_owned);
+    run.ended_at = Some(now);
+    if let Some(restart) = &mut run.restart {
+        restart.resumed();
+    }
+    tx.put_run(&run.run_id, run)?;
+    tx.event(json!({"event": "run_ended", "run_id": run.run_id, "state": run.state, "reason": run.reason}));
+    Ok(())
+}
+
+fn indeterminate_calls(
+    tx: &store::Tx<'_>,
+    run: &RunRecord,
+    now: u64,
+) -> rusqlite::Result<Vec<String>> {
+    use store::tool_call_records::CallState;
+    let mut ids = std::collections::BTreeSet::new();
+    for call in tx.open_tool_call_records()? {
+        if run
+            .calls
+            .iter()
+            .any(|c| c.call_key.as_deref() == Some(&call.call_key) && c.result_ordinal.is_some())
+        {
+            continue;
+        }
+        if call.state == CallState::Dispatched {
+            tx.lose_tool_call(&call.call_key, &call.incarnation, call.dispatches, now)?;
+        } else if call.state == CallState::Held {
+            if let Ok(scope) = serde_json::from_str(&call.scope) {
+                let notice = crate::native_tools::HandedBack {
+                    call: cortexkit_role_llm_runner::call_yield::YieldedCall::new(
+                        crate::MODULE_ID,
+                        &call.provider_key,
+                    ),
+                    provider: call.provider.clone(),
+                    tool: call.tool.clone(),
+                    scope,
+                };
+                let interim = json!(crate::native_tools::Outcome::unknown(
+                    "restart",
+                    Value::Null
+                ));
+                tx.keep_cut_held_notice(&call, &interim, &notice, now)?;
+            }
+        }
+        ids.insert(call.tool_call_id);
+    }
+    for call in run
+        .calls
+        .iter()
+        .filter(|c| c.result_ordinal.is_none() && c.call_key.is_some())
+    {
+        let Some(record) = tx.tool_call_record(call.call_key.as_deref().expect("filtered"))? else {
+            continue;
+        };
+        if record.state != CallState::Tombstone {
+            ids.insert(record.tool_call_id);
+        }
+    }
+    Ok(ids.into_iter().collect())
+}
+
+impl SessionRecord {
+    fn answer_message_exclusions(&self, answer: &mut Value) {
+        answer["excluded_message_ids"] = json!(self.excluded_message_ids);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::tests::{fixture, owner, send, Fixture};
+    use super::*;
+
+    async fn started(f: &Fixture) -> (super::super::Binding, String, Value) {
+        f.runner.set_resume_after_restart(true);
+        let binding = owner();
+        let reference = binding.session_ref().unwrap();
+        let sent = f
+            .call(&binding, "session.send", send("initial prompt", "initial"))
+            .await
+            .unwrap();
+        f.handover_finished(&reference).await;
+        f.observe(&reference).await;
+        (binding, reference, sent["run_id"].clone())
+    }
+
+    #[tokio::test]
+    async fn a_shutdown_restarts_its_hour_clock_only_if_the_step_starts_again() {
+        let f = fixture();
+        let (binding, reference, run) = started(&f).await;
+        let first = f.runner.now();
+        f.runner.shutdown().await.unwrap();
+        f.clock.store(first + (MAX_PAUSE_MS - 1), Ordering::SeqCst);
+        f.runner
+            .seal_session_restart(&reference, "host_gone_at_start")
+            .await
+            .unwrap();
+        assert!(f.runner.settle_restart_wait(&reference, None).unwrap());
+        let status = f
+            .call(&binding, "run.status", json!({"run_id": run}))
+            .await
+            .unwrap();
+        assert_eq!(status["awaits"]["since_ms"], first);
+        f.clock.store(first + MAX_PAUSE_MS, Ordering::SeqCst);
+        assert!(!f.runner.settle_restart_wait(&reference, None).unwrap());
+        let status = f
+            .call(&binding, "run.status", json!({"run_id": run}))
+            .await
+            .unwrap();
+        assert_eq!(status["state"], "interrupted", "{status}");
+        assert_eq!(status["reason"], "restart_expired");
+    }
+
+    #[tokio::test]
+    async fn a_cut_fences_unanswered_pure_calls_and_keeps_held_results_owed() {
+        use store::tool_call_records::{CallState, ToolCallRecord};
+        let f = fixture();
+        let (binding, reference, run) = started(&f).await;
+        let call = ToolCallRecord {
+            call_key: "old-step/call-unknown".into(),
+            tool_call_id: "call-unknown".into(),
+            incarnation: "old-module".into(),
+            provider: "aft".into(),
+            tool_route: None,
+            tool: "bash".into(),
+            schema_pin: "test-pin".into(),
+            args_digest: "args".into(),
+            args: Some(json!({})),
+            execution_mode: Some("pure".into()),
+            scope:
+                json!({"owner": "reserved:prefrontal-core", "ref": "tool-notice-test", "epoch": 1})
+                    .to_string(),
+            deadline_at: f.runner.now() + 100_000,
+            state: CallState::Dispatched,
+            outcome: None,
+            provider_key: "old-step/call-unknown".into(),
+            dispatches: 1,
+            withdrawal: None,
+        };
+        assert!(f.runner.record_tool_call(&reference, &call).unwrap());
+        let held = ToolCallRecord {
+            call_key: "old-step/call-held".into(),
+            tool_call_id: "call-held".into(),
+            provider_key: "old-step/call-held".into(),
+            ..call.clone()
+        };
+        assert!(f.runner.record_tool_call(&reference, &held).unwrap());
+        assert!(f
+            .runner
+            .tool_call_held(&reference, &held.call_key, &held.incarnation, 1)
+            .unwrap());
+        f.runner
+            .seal_session_restart(&reference, "host_exited")
+            .await
+            .unwrap();
+        let status = f
+            .call(&binding, "run.status", json!({"run_id": run}))
+            .await
+            .unwrap();
+        assert_eq!(status["state"], "interrupted", "{status}");
+        assert_eq!(
+            status["indeterminate_tool_calls"],
+            json!(["call-held", "call-unknown"])
+        );
+        let record = f
+            .runner
+            .tool_call_record(&reference, &call.call_key)
+            .unwrap()
+            .unwrap();
+        assert_eq!(record.state, CallState::Unknown);
+        assert_eq!(record.dispatches, 1);
+        let debts = f.runner.waiting_notices().unwrap();
+        assert_eq!(debts.len(), 1);
+        assert_eq!(debts[0].call_key, held.call_key);
+    }
+
+    #[tokio::test]
+    async fn a_repeated_send_reports_the_parked_restart_wait_and_can_be_cancelled() {
+        let f = fixture();
+        f.runner.set_resume_after_restart(true);
+        let owner = owner();
+        let reference = owner.session_ref().unwrap();
+        let request = send("keep this run id", "repeated-send");
+        let sent = f
+            .call(&owner, "session.send", request.clone())
+            .await
+            .unwrap();
+        let run_id = sent["run_id"].as_str().unwrap();
+        f.handover_finished(&reference).await;
+        f.observe(&reference).await;
+        f.runner
+            .seal_session_restart(&reference, "host_exited")
+            .await
+            .unwrap();
+        f.runner
+            .store
+            .write(&reference, |tx| {
+                let mut session = tx.session::<SessionRecord>()?.unwrap();
+                session.parked = true;
+                tx.put_session(&session, f.runner.now())
+            })
+            .unwrap();
+
+        let repeated = f.call(&owner, "session.send", request).await.unwrap();
+        assert_eq!(repeated["run_id"], run_id);
+        assert_eq!(repeated["state"], "paused", "{repeated}");
+        assert_eq!(repeated["reason"], "restart");
+        let status = f
+            .call(&owner, "run.status", json!({"run_id": run_id}))
+            .await
+            .unwrap();
+        assert_eq!(status["state"], "paused", "{status}");
+        assert_eq!(status["reason"], "restart");
+        assert_eq!(status["awaits"]["party"], "runner");
+        let head = f.call(&owner, "session.head", json!({})).await.unwrap();
+        assert_eq!(head["last_run_state"]["run_id"], run_id, "{head}");
+        assert_eq!(head["last_run_state"]["state"], "paused", "{head}");
+        assert_eq!(head["last_run_state"]["awaits"], status["awaits"]);
+        assert_eq!(
+            f.call(&owner, "run.cancel", json!({"run_id": run_id}))
+                .await
+                .unwrap(),
+            "ack"
+        );
+        let status = f
+            .call(&owner, "run.status", json!({"run_id": run_id}))
+            .await
+            .unwrap();
+        assert_eq!(status["state"], "cancelled", "{status}");
+        let runs: Vec<RunRecord> = f.runner.store.read(&reference, |tx| tx.runs()).unwrap();
+        assert_eq!(runs.len(), 1);
+    }
+
+    #[test]
+    fn restart_wait_keeps_the_first_cut_time_through_persistence() {
+        let cut = Restart::cut(None, Some("last-kept".into()), 17);
+        let mut read: Restart = serde_json::from_value(serde_json::to_value(cut).unwrap()).unwrap();
+        assert_eq!(
+            json!(read.awaits()),
+            json!({"party":"runner", "reason":"restart", "since_ms":17})
+        );
+        assert!(!read.expired(3_600_016));
+        assert!(read.expired(3_600_017));
+        read.resumed();
+        assert!(read.awaits().is_none());
+        assert!(!read.expired(u64::MAX));
+    }
+
+    #[test]
+    fn third_cut_of_one_step_ends_but_a_new_step_starts_fresh() {
+        let mut first = Restart::cut(None, Some("prompt".into()), 1);
+        first.resumed();
+        assert!(!first.too_many_cuts());
+        let mut second = Restart::cut(Some(&first), Some("prompt".into()), 2);
+        second.resumed();
+        assert!(!second.too_many_cuts());
+        assert!(Restart::cut(Some(&second), Some("prompt".into()), 3).too_many_cuts());
+        assert!(!Restart::cut(Some(&second), Some("tool-result".into()), 3).too_many_cuts());
+    }
+}

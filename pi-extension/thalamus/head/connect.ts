@@ -282,6 +282,7 @@ export type HeadConnection = {
   ride(payload: Record<string, unknown>): Promise<unknown>;
   hold(payload: Record<string, unknown>): Promise<unknown>;
   events(payload: EventsBody): Promise<Reply>;
+  restart?(payload: { trigger: string }): Promise<{ accepted?: boolean }>;
   preUser(payload: PreUserBody, deadline?: number): Promise<PreUserAnswer>;
   surface(payload: SurfaceBody): Promise<SurfaceAnswer>;
   confirmSurface(payload: ConfirmBody): Promise<ConfirmAnswer>;
@@ -593,6 +594,7 @@ export function createHeadConnector({
     // At a run's start, the tools and system text that run must use, and whether an
     // installed change was read back.
     surface: (payload) => routePath("/pi/surface", payload),
+    restart: (payload) => routePath("/pi/restart", payload, deadlineMs, "once"),
     confirmSurface: (payload) => routePath("/pi/surface/confirm", payload),
     surfaceDiverged: (payload) => routePath("/pi/surface/diverged", payload),
     // Runs one plan tool call in the module. A call may take as long as its tool's own

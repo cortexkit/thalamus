@@ -200,6 +200,15 @@ impl Runner {
         if session.parked {
             return Err("host_parked");
         }
+        if self.resume_after_restart() && !session.excluded_message_ids.is_empty() {
+            batch
+                .messages
+                .retain(|message| !session.excluded_message_ids.contains(&message.mid));
+            for step in &mut batch.steps {
+                step.step_facts
+                    .retain(|facts| !session.excluded_message_ids.contains(&facts.mid));
+            }
+        }
         // A retry of a Pi model request (its first attempt committed, and the module
         // stopped before keeping the answer) confirms what the session's last step already
         // confirms for that same request. Recorded again, it would count the request's
@@ -543,7 +552,13 @@ impl Runner {
                 // last model step: the request did not reach the model.
                 None
             } else if let Some(parent) = entry.parent_mid {
-                messages.get(parent).cloned()
+                messages.get(parent).cloned().or_else(|| {
+                    session
+                        .excluded_message_ids
+                        .contains(parent)
+                        .then(|| current.clone())
+                        .flatten()
+                })
             } else {
                 current.clone()
             };
@@ -1168,6 +1183,7 @@ fn person_run(
 ) -> super::RunRecord {
     super::RunRecord {
         held_calls: Vec::new(),
+        restart: None,
         tag_rendered: session.render_tags,
         directives: Vec::new(),
         run_id: run_id.to_owned(),

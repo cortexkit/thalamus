@@ -376,6 +376,7 @@ impl Runner {
     /// delivery ledger keeps that prompt queued across the restart, and the run starts
     /// when it lands, or ends when the host gives the prompt up.
     pub(crate) async fn shutdown(&self) -> Result<(), Error> {
+        self.fence_restart_triggers();
         let sealing = self.seal_shutdown_runs(None);
         tokio::time::timeout(SHUTDOWN_SEAL_BUDGET, sealing).await?
     }
@@ -384,6 +385,7 @@ impl Runner {
     /// every other host: Claude Code's runs end `interrupted`/`runner_shutdown` while the
     /// sessions of the hosts the daemon carries to the next instance are left open.
     pub(crate) async fn shutdown_harness(&self, harness: &str) -> Result<(), Error> {
+        self.fence_restart_triggers();
         let sealing = self.seal_shutdown_runs(Some(harness));
         tokio::time::timeout(SHUTDOWN_SEAL_BUDGET, sealing).await?
     }
@@ -412,6 +414,10 @@ impl Runner {
                 for live in tx.live_runs::<RunRecord>()? {
                     if live.state == "active" {
                         let Some(mut run) = tx.run::<RunRecord>(&live.run_id)? else { continue };
+                        if self.resume_after_restart() {
+                            self.seal_restart_cut(tx, &mut run, now, RUNNER_SHUTDOWN)?;
+                            continue;
+                        }
                         run.state = "interrupted".into();
                         run.reason = Some(RUNNER_SHUTDOWN.into());
                         run.ended_at = Some(now);
@@ -421,6 +427,7 @@ impl Runner {
                 }
                 Ok(())
             })?;
+            self.publish_restart_wait(&session_ref)?;
             if let Some(mut session) = self
                 .store
                 .snapshot(&session_ref, |tx| tx.session::<SessionRecord>())?
@@ -1034,6 +1041,14 @@ impl Runner {
         if session.ended_reason.is_some() {
             return Ok(());
         }
+        if self.resume_after_restart() {
+            if session.harness == crate::claude_code::HARNESS {
+                // This host sends its requests through a gateway that died with the old
+                // module. Unlike a held host, its in-flight request cannot survive.
+                self.seal_session_restart_locked(session_ref, RUNNER_CRASH)?;
+            }
+            self.settle_restart_wait(session_ref, session.relaunch_failure.as_deref())?;
+        }
         if self.bind_standby_for_recovery(session_ref, &session)? {
             return Ok(());
         }
@@ -1165,6 +1180,7 @@ impl Runner {
                 // Nothing says this session resumes: it stays as it is, and its runs end
                 // only from its host's evidence.
                 None => {
+                    self.settle_restart_wait(session_ref, Some(&failure.reason))?;
                     tracing::warn!(target: "runner", session_ref, code = %failure.reason,
                         "a session on a held host was refused its resume for good; it is left as it is, its runs ending only from its host's evidence");
                 }
@@ -1311,6 +1327,9 @@ impl Runner {
         let Some(mut session) = session? else {
             return Ok(host::HostState::Unknown);
         };
+        if self.waits_for_restart(session_ref)? {
+            return Ok(host::HostState::Busy);
+        }
         if session.expired_at.is_some() {
             self.dispatched_calls.forget(session_ref);
             return Ok(host::HostState::Unknown);
@@ -1785,6 +1804,7 @@ impl Runner {
                 } else {
                     runs.push(RunRecord {
                         held_calls: Vec::new(),
+                        restart: None,
                         tag_rendered: session.render_tags,
                         directives: send.directives.clone().unwrap_or_default(),
                         run_id: send.run_id.clone(),
@@ -3483,6 +3503,7 @@ impl Runner {
             moved_uploads.push((earlier, send.delivery_id.clone()));
             runs.push(RunRecord {
                 held_calls: Vec::new(),
+                restart: None,
                 tag_rendered: session.render_tags,
                 directives: send.directives.clone().unwrap_or_default(),
                 run_id: send.run_id.clone(),
@@ -4039,6 +4060,14 @@ impl Runner {
             super::tests_sweep_cost::count("now/recovery", 1);
             return (Next::Now, false);
         }
+        match self.try_restart_turn(session_ref, &mut _guard).await {
+            Ok(true) => return (Next::Now, false),
+            Ok(false) => {}
+            Err(error) => {
+                tracing::warn!(target: "runner", session_ref, %error, "resuming the cut step will retry");
+                return (Next::Now, false);
+            }
+        }
         // Terminal user commands are deleted a day after they ended. Their time isn't
         // read here: the backstop pass deletes them at most one pass late. A command
         // still running keeps its session in `active`, for its pulls.
@@ -4424,6 +4453,7 @@ impl Runner {
                     super::send::start_untaken_steer(send, session_ref);
                     runs.push(RunRecord {
                         held_calls: Vec::new(),
+                        restart: None,
                         tag_rendered: session.render_tags,
                         directives: send.directives.clone().unwrap_or_default(),
                         run_id: send.run_id.clone(),
@@ -4819,6 +4849,7 @@ pub(crate) fn carry_concurrent_writes(
         hosted_since: _,
         // Written only by `move-sessions`, with the module stopped.
         imported_calls: _,
+        excluded_message_ids: _,
         // Kept by the store's session transaction, whatever a writer's copy holds.
         history_version: _,
     } = stored;

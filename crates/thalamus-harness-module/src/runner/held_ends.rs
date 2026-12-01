@@ -292,6 +292,7 @@ impl Runner {
                     if run.lineage != session.lineage || run.terminal() {
                         continue;
                     }
+                    let mut restartable = run.state == "active";
                     if run.state == "pending" {
                         let Some(send) = sends
                             .iter_mut()
@@ -315,12 +316,20 @@ impl Runner {
                         {
                             continue;
                         }
+                        restartable = !uncertain;
                         if uncertain && send.delivered.is_none() {
                             send.delivered = Some(Delivered::new("unknown"));
                             tx.put_send(&send.send_id, send)?;
                             tx.event(json!({"event": "delivered",
                                     "send_id": send.send_id, "as": "unknown"}));
                         }
+                    }
+                    if self.resume_after_restart() && restartable {
+                        self.seal_restart_cut(tx, run, now, reason)?;
+                        if run.terminal() {
+                            ended.push(run.run_id.clone());
+                        }
+                        continue;
                     }
                     run.state = "interrupted".into();
                     run.reason = Some(reason.to_owned());
@@ -360,6 +369,7 @@ impl Runner {
             },
         )?;
         drop(ledger);
+        self.publish_restart_wait(session_ref)?;
         if let Some((_, runs)) = written {
             for notice in notices {
                 notice.publish();
@@ -566,6 +576,7 @@ fn hand_over_withdrawn(
                 }
                 let run = RunRecord {
                     held_calls: Vec::new(),
+                    restart: None,
                     tag_rendered: session.render_tags,
                     directives: send.directives.clone().unwrap_or_default(),
                     run_id: send.run_id.clone(),

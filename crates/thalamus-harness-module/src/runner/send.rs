@@ -1172,12 +1172,16 @@ impl Runner {
         // A runner declaring `cache_policy` takes `cache`, checked above.
         let takes_cache = self.declares_cache_policy(binding.harness());
         if let Some(name) = REFUSED_FIELDS.iter().find(|f| {
-            object.contains_key(**f) && !(takes_cache && **f == super::cache_policy::FIELD)
+            object.contains_key(**f)
+                && !(takes_cache && **f == super::cache_policy::FIELD)
+                && !(self.resume_after_restart() && **f == "on_restart")
         }) {
             return Err(Refusal::invalid(*name));
         }
         if let Some(name) = object.keys().find(|name| {
-            !ACCEPTED_FIELDS.contains(&name.as_str()) && !FROZEN_FIELDS.contains(&name.as_str())
+            !ACCEPTED_FIELDS.contains(&name.as_str())
+                && !FROZEN_FIELDS.contains(&name.as_str())
+                && !(self.resume_after_restart() && name.as_str() == "on_restart")
         }) {
             return Err(Refusal::invalid(name.clone()));
         }
@@ -1395,25 +1399,31 @@ impl Runner {
         if let Some(session) = &record {
             session.check_released()?;
         }
-        let Some(session) = record
-            .as_ref()
-            .filter(|session| !session.parked && !session.parked_recovery)
-        else {
+        let Some(session) = record.as_ref() else {
             return Ok(None);
         };
+        let parked = session.parked || session.parked_recovery;
+        if parked && !self.resume_after_restart() {
+            return Ok(None);
+        }
         let Some(existing) = self.existing_send(binding, Some(session), wire_send_id)? else {
             return Ok(None);
         };
         let run: Option<RunRecord> = self
             .store
             .read(&session_ref, |tx| tx.run(&existing.run_id))?;
+        let restart_wait = run.as_ref().and_then(RunRecord::restart_wait).is_some();
+        if parked && !restart_wait {
+            return Ok(None);
+        }
         let idle_ordered = existing.ordered.is_some()
             && run.is_none()
             && self
                 .store
                 .read(&session_ref, |tx| tx.live_runs::<RunRecord>())?
                 .is_empty();
-        if !idle_ordered
+        if !restart_wait
+            && !idle_ordered
             && !run
                 .as_ref()
                 .is_some_and(|run| run.send_id == existing.send_id)
@@ -1457,7 +1467,7 @@ impl Runner {
             ));
         }
         Self::check_retracted(&existing)?;
-        if catch_up {
+        if catch_up && !restart_wait {
             super::send_clock::mark("checks");
             self.catch_up_send(&session_ref, &mut guard).await?;
             super::send_clock::mark("catch_up");
@@ -2203,6 +2213,7 @@ impl Runner {
             }),
             step_items,
             imported_calls: Vec::new(),
+            excluded_message_ids: Default::default(),
         };
         if head.is_some() {
             // Until the record is written, a refusal undoes the launch, so a refused start
@@ -2986,6 +2997,7 @@ impl Runner {
                     &run_id,
                     &RunRecord {
                         held_calls: Vec::new(),
+                        restart: None,
                         tag_rendered: session.render_tags,
                         directives: directives.clone().unwrap_or_default(),
                         run_id: run_id.clone(),
@@ -3021,6 +3033,7 @@ impl Runner {
                     &run_id,
                     &RunRecord {
                         held_calls: Vec::new(),
+                        restart: None,
                         tag_rendered: session.render_tags,
                         directives: directives.clone().unwrap_or_default(),
                         run_id: run_id.clone(),
@@ -3224,6 +3237,9 @@ impl Runner {
 
     async fn hand_over_accepted(&self, session_ref: &str, send_id: &str) -> Result<(), Refusal> {
         let mut guard = Some(self.lock(session_ref).await);
+        if self.waits_for_restart(session_ref)? {
+            return Ok(());
+        }
         let _move_activity =
             self.move_activity(session_ref, crate::agent_data::freeze::Work::Write)?;
         let (session, send, run) = self.store.read(session_ref, |tx| {
@@ -3842,6 +3858,9 @@ impl Runner {
         else {
             return Ok(json!("not_active"));
         };
+        if self.cancel_restart_wait(&session_ref, &mut run)? {
+            return Ok(json!("ack"));
+        }
         if self.stop_unknown_run(&session_ref, &session, &mut run)? {
             return Ok(json!("ack"));
         }
@@ -4499,6 +4518,18 @@ pub(super) fn reply_for(
             .with_reason(&not_delivered.reason);
         if run.is_some() {
             reply = reply.with_run_id(&send.run_id);
+        }
+        if send.first {
+            reply = reply.with_baseline(baseline.clone());
+        }
+        return serde_json::to_value(reply).expect("send reply is JSON");
+    }
+    if let Some(run) = run.filter(|run| run.restart_wait().is_some()) {
+        let mut reply = SendReply::new("paused")
+            .with_reason(super::restart::REASON)
+            .with_run_id(&run.run_id);
+        if let Some(delivered) = &send.delivered {
+            reply = reply.with_delivered(delivered.clone());
         }
         if send.first {
             reply = reply.with_baseline(baseline.clone());

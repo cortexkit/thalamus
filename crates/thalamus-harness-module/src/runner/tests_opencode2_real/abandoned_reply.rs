@@ -35,6 +35,73 @@ fn assert_unsettled(rig: &Rig, reference: &str, mid: &str) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[cfg(unix)]
+async fn real_opencode2_resumes_a_cut_step_under_the_same_run() {
+    let recording = crate::opencode2::retry_observation::start().await;
+    let rig = Rig::start("opencode2-resume-cut").await;
+    rig.runner.set_resume_after_restart(true);
+    let binding = rig.binding("ses_resume_cut");
+    let reference = binding.session_ref().unwrap();
+    let run = started(
+        &rig,
+        &binding,
+        json!({
+            "prompt": "SLOW_STREAM resume this exact step", "send_id": "resume-step",
+            "model": model(), "plan": plan(&["prefrontal-core"])
+        }),
+    )
+    .await;
+    let native = native_of(&rig, &binding);
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while !recording
+            .rows(&native)
+            .iter()
+            .any(|row| row["event"]["type"] == "session.text.delta")
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the cut attempt never streamed text");
+    let partial = rows(&rig, &native)
+        .into_iter()
+        .find(|row| row["type"] == "assistant" && !row["time"]["completed"].is_number())
+        .expect("the cut attempt has no native message");
+    let partial = partial["id"].as_str().unwrap();
+    let pid = rig.running.server_pid().await.unwrap();
+    assert!(std::process::Command::new("kill")
+        .args(["-KILL", &pid.to_string()])
+        .status()
+        .unwrap()
+        .success());
+    new_server(&rig, pid).await;
+    let status = settle(&rig.runner, &binding, &run, 60).await;
+    let requests: Vec<_> = rig
+        .captures()
+        .into_iter()
+        .filter_map(|row| row["raw_body"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(
+        requests.len(),
+        2,
+        "cut-step request bytes: {requests:?}; status: {status}"
+    );
+    assert_eq!(requests[0], requests[1]);
+    assert_eq!(status["state"], "completed", "{status}");
+    assert!(!rig.runner.message_stored(&reference, partial).unwrap());
+    let endings: Vec<_> = rig
+        .runner
+        .event_log(&reference)
+        .into_iter()
+        .filter(|e| e["event"] == "run_ended")
+        .collect();
+    assert_eq!(endings.len(), 1, "{endings:?}");
+    assert_eq!(endings[0]["run_id"], run);
+    rig.running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_takes_a_killed_servers_abandoned_reply_before_the_next_prompt() {
     let recording = crate::opencode2::retry_observation::start().await;
     let rig = Rig::start("real-opencode2-abandoned-reply").await;

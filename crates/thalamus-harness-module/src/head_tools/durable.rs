@@ -1649,6 +1649,15 @@ impl HeadTools {
             "plan tool calls inherited from an earlier module instance");
         for (reference, record) in open {
             let pending = record.withdrawal_retry_at().is_some();
+            // Until startup proves whether the preceding host survived, an unanswered
+            // dispatch might belong to a cut run. A runner that seals that run fences
+            // its dispatch in the store; an adopted host can ask for its key again.
+            if self.runner.resume_after_restart()
+                && record.state == CallState::Dispatched
+                && !pending
+            {
+                continue;
+            }
             if record.state == CallState::Dispatched || pending {
                 let map_key = (reference.clone(), record.call_key.clone());
                 let Ok((settled, answer, cancelled)) =
@@ -1689,7 +1698,7 @@ impl HeadTools {
     /// Wait again for the late result of every call an earlier run of the module handed
     /// back on the person's steer whose notice wasn't sent, and send it as that notice.
     /// This only reads the provider's late-results feed: no call is sent again.
-    fn resume_notices(&self, host: &Arc<dyn crate::runner::host::Host>) {
+    pub(super) fn resume_notices(&self, host: &Arc<dyn crate::runner::host::Host>) {
         let waiting = match self.runner.waiting_notices() {
             Ok(waiting) => waiting,
             Err(error) => {
@@ -1718,13 +1727,24 @@ impl HeadTools {
                 waiting.call_key.clone(),
             );
             let ledger = self.ledger.clone();
-            tokio::spawn(deliver_late_notice(
-                ledger,
-                waiting.call,
-                source,
-                target,
-                Some(done),
-            ));
+            let key = (waiting.session_ref, waiting.call_key);
+            let flights = self.restart_notices.clone();
+            if self.runner.resume_after_restart()
+                && !flights
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .insert(key.clone())
+            {
+                continue;
+            }
+            let deliver = deliver_late_notice(ledger, waiting.call, source, target, Some(done));
+            tokio::spawn(async move {
+                deliver.await;
+                flights
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .remove(&key);
+            });
         }
     }
 }

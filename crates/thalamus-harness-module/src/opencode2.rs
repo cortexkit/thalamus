@@ -3894,6 +3894,36 @@ impl Host for Opencode2Host {
     /// Accept, choose and record the message id, hand over, then post. The id is
     /// recorded before posting, so a reply lost in transit leaves a receipt whose message
     /// the session's history settles.
+    async fn restart_turn(
+        &self,
+        key: &str,
+        session: &SessionId,
+        trigger: &str,
+        _original_delivery: Option<&str>,
+    ) -> Result<bool, &'static str> {
+        if self.session(key).as_ref() != Some(session) {
+            return Ok(false);
+        }
+        let Ok(client) = self.client().await else {
+            return Ok(false);
+        };
+        match client.message(&session.0, trigger).await {
+            Ok(Some(_)) => return Ok(true),
+            Ok(None) => {}
+            Err(_) => return Ok(false),
+        }
+        if let Some(driver) = self.driver.get().and_then(std::sync::Weak::upgrade) {
+            if driver.bring_in(&session.0).await.is_err() {
+                return Ok(false);
+            }
+        }
+        let body = json!({"id": trigger, "text": "[Thalamus resumes the interrupted turn]", "delivery": "queue"});
+        Ok(self
+            .checked_prompt(&client, &session.0, trigger, body)
+            .await
+            .is_ok())
+    }
+
     async fn deliver(&self, key: &str, request: DeliveryRequest) -> Result<Receipt, DeliverError> {
         let _activity = self.activity();
         let session = self

@@ -79,6 +79,8 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_claude_code_real::attest::real_claude_code_attest_resolves_view_tags_and_keeps_send_marks",
     # A real server killed during streamed output leaves a partial reply for live intake.
     "thalamus-harness-module runner::tests_opencode2_real::abandoned_reply::real_opencode2_takes_a_killed_servers_abandoned_reply_before_the_next_prompt",
+    "thalamus-harness-module runner::tests_opencode2_real::abandoned_reply::real_opencode2_resumes_a_cut_step_under_the_same_run",
+    "thalamus-harness-module pi_hosted::tests::real::real_pi_resumes_a_cut_step_under_the_same_run",
     # A real server killed while a reply's call runs; the next server interrupts the call.
     "thalamus-harness-module runner::tests_opencode2_real::abandoned_reply::real_opencode2_takes_in_again_a_cut_reply_whose_call_the_next_turn_interrupted",
     "thalamus-harness-module runner::tests_opencode2_real::abandoned_reply::real_opencode2_a_start_repairs_a_cut_reply_pinned_to_its_earlier_body",
@@ -914,6 +916,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_claude_code_real::live::real_claude_code_a_two_step_turn_publishes_a_step_hint_per_step",
     "thalamus-harness-module runner::tests_claude_code_real::live::real_claude_code_a_failed_step_publishes_a_failed_hint",
     "thalamus-harness-module runner::tests_claude_code_real::live::real_claude_code_a_process_exit_ends_its_run_once_after_its_rows",
+    "thalamus-harness-module runner::tests_claude_code_real::live::real_claude_code_resumes_a_cut_step_under_the_same_run",
     "thalamus-harness-module runner::tests_claude_code_real::live::real_claude_code_a_senders_message_names_it_when_it_starts",
     "thalamus-harness-module runner::tests_claude_code_real::live::real_claude_code_a_cut_and_retried_response_leaves_only_the_stored_answer",
     "thalamus-harness-module runner::tests_claude_code_real::live::real_claude_code_a_running_calls_start_reaches_subscribers_while_it_runs",

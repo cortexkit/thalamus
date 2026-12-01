@@ -718,6 +718,14 @@ impl Endpoint {
         mut value: Value,
     ) -> Result<Value, &'static str> {
         match path {
+            shim_v4::PI_RESTART => {
+                let trigger = value["trigger"].as_str().ok_or("invalid_request")?;
+                let accepted = self
+                    .runner
+                    .restart_trigger_pending(reference, trigger)
+                    .map_err(|_| "shim_unavailable")?;
+                return Ok(json!({"accepted": accepted}));
+            }
             // The same relay the OpenCode bridge serves: the account routing chose for
             // the session's active run, or null for the plugin's own choice, and routing's
             // refusal for a plugin that asked to be told of one.
@@ -1254,6 +1262,9 @@ impl Endpoint {
         let session_record = self
             .runner
             .session(reference)
+            .map_err(|_| "shim_unavailable")?;
+        self.runner
+            .answer_message_exclusions(reference, &mut answer)
             .map_err(|_| "shim_unavailable")?;
         // The plan generation the request goes out under, which the extension names back
         // when it keeps this request (`held`).

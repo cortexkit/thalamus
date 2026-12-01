@@ -1294,6 +1294,9 @@ impl Endpoint {
                     // starts has anything to ask for (`Runner::run_start_asks`).
                     surface["run_start"] = json!({"asks": self.runner.run_start_asks(reference)});
                 }
+                self.runner
+                    .answer_message_exclusions(reference, &mut surface)
+                    .map_err(|_| "shim_unavailable")?;
                 Ok(surface)
             }
             OUTBOX => self.outbox(reference, session, &value).await,
@@ -1399,6 +1402,15 @@ impl Endpoint {
                 Ok(answer)
             }
             PRE_USER => {
+                if let Some(mid) = value["message_id"].as_str() {
+                    if let Some(answer) = self
+                        .runner
+                        .resume_prompt_answer(reference, mid, &value["blocks"])
+                        .map_err(|_| "shim_unavailable")?
+                    {
+                        return Ok(answer);
+                    }
+                }
                 // A turn the person typed starts afresh: the last run's step limit is over.
                 self.final_steps
                     .lock()

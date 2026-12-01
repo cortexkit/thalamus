@@ -88,8 +88,8 @@ pub(crate) enum Row {
     /// Code's runs are sealed and its `claude` processes stopped; this module seals no
     /// other session's runs and stops no other host.
     KeepHosts,
-    /// Today's seal-and-stop: close the Pi heads to new runs and dispatch, seal every
-    /// active run `interrupted`/`runner_shutdown`, then stop every host.
+    /// Close the Pi heads to new runs and dispatch, seal every active run under the
+    /// runner's shutdown policy, then stop every host.
     StopHosts,
 }
 

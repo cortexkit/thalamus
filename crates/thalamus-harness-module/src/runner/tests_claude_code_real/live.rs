@@ -879,6 +879,80 @@ async fn real_claude_code_each_senders_send_starts_a_row_naming_it() {
     assert_eq!(entries(&raw)[0]["sender"], "phone-sender", "{raw}");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[cfg(unix)]
+async fn real_claude_code_resumes_a_cut_step_under_the_same_run() {
+    let rig = Rig::start("claude-code-resume-cut").await;
+    rig.runner.set_resume_after_restart(true);
+    let routed = rig.route_through_gateway().await;
+    let binding = rig.binding("cc-resume-cut");
+    routed.answer([answer("msg_resume_ready", "Ready.", None)]);
+    let ready = rig
+        .turn(
+            &binding,
+            json!({
+                "prompt": "get ready", "send_id": "ready", "model": model(), "plan": plan()
+            }),
+        )
+        .await;
+    assert_eq!(ready["state"], "completed", "{ready}");
+    let asked = routed.upstream.received.lock().unwrap().len();
+    let mut watch = Watch::live(&rig, &binding).await;
+    *routed.upstream.pace.lock().unwrap() = Some(std::time::Duration::from_millis(300));
+    let mut cut = answer_opening("msg_resume_partial", "Abandoned words.");
+    cut.extend((0..60).map(|_| json!({"type":"ping"})));
+    routed.answer([
+        streamed(&cut),
+        answer("msg_resume_whole", "The completed retry.", None),
+    ]);
+    let run = rig
+        .start_run(
+            &binding,
+            json!({
+                "prompt": "resume this Claude step", "send_id": "resume-step", "model": model()
+            }),
+        )
+        .await;
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            watch.take(&rig).await;
+            if watch.seen.iter().any(|e| e["type"] == "text_delta") {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the cut attempt never streamed text");
+    rig.host.kill_process(&binding.session_ref().unwrap());
+    *routed.upstream.pace.lock().unwrap() = None;
+    watch.until_ended(&rig, &run).await;
+    let status = rig
+        .call(&binding, "run.status", json!({"run_id": run}))
+        .await;
+    let requests: Vec<_> = routed.upstream.received.lock().unwrap()[asked..]
+        .iter()
+        .map(|got| String::from_utf8(got.body.clone()).unwrap())
+        .collect();
+    assert_eq!(requests.len(), 2, "{requests:?}; status: {status}");
+    assert_eq!(requests[0], requests[1]);
+    assert_eq!(status["state"], "completed", "{status}");
+    watch.each_once_and_ended_last(&run);
+    let read = rig
+        .call(
+            &binding,
+            "session.read",
+            json!({"from_ordinal": 1, "limit": 50}),
+        )
+        .await;
+    assert!(
+        entries(&read)
+            .iter()
+            .all(|e| e["mid"] != "msg_resume_partial"),
+        "{read}"
+    );
+}
+
 /// A response cut mid-stream by an overload error, after some of its words streamed, is
 /// followed by another request, whose answer completes the turn. Whatever Claude Code
 /// keeps of the cut response, a subscriber is left holding exactly the messages stored

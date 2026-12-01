@@ -29,6 +29,7 @@ pub const PI_TOOLS_CANCEL: &str = "/pi/tools/cancel";
 /// Before each model request of a session whose plan names a compaction provider: the
 /// session's compaction runs, and the request renders from the plan it answers.
 pub const PI_STEP: &str = "/pi/step";
+pub const PI_RESTART: &str = "/pi/restart";
 /// The extension refused a model request; the run ends with its reason.
 pub const PI_STEP_REFUSED: &str = "/pi/step/refused";
 /// The extension couldn't render the session's compaction view where it says: the view's
@@ -78,6 +79,7 @@ pub fn pi_route(path: &str) -> bool {
             | PI_TOOLS_WAIT
             | PI_TOOLS_CANCEL
             | PI_STEP
+            | PI_RESTART
             | PI_STEP_REFUSED
             | PI_STEP_RENDER_FAILED
             | PI_STEP_RENDERED

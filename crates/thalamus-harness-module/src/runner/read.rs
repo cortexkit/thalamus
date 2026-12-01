@@ -856,6 +856,8 @@ fn display_tool_times(
 pub(super) struct RunMeta {
     #[serde(default)]
     pub held_calls: Vec<cortexkit_role_llm_runner::run::HeldCall>,
+    #[serde(default)]
+    restart: Option<super::restart::Restart>,
     pub run_id: String,
     /// The send that started the run.
     #[serde(default)]
@@ -887,6 +889,24 @@ pub(super) struct RunMeta {
 impl RunMeta {
     pub(super) fn terminal(&self) -> bool {
         !matches!(self.state.as_str(), "pending" | "active")
+    }
+
+    fn restart_wait(&self) -> Option<cortexkit_role_llm_runner::awaits::RunAwaits> {
+        (!self.terminal())
+            .then(|| self.restart.as_ref()?.awaits())
+            .flatten()
+    }
+
+    fn include_indeterminate_calls(&self, answer: &mut Value) {
+        if self.terminal() {
+            if let Some(restart) = self
+                .restart
+                .as_ref()
+                .filter(|r| !r.indeterminate_tool_calls.is_empty())
+            {
+                answer["indeterminate_tool_calls"] = json!(restart.indeterminate_tool_calls);
+            }
+        }
     }
 }
 
@@ -2411,19 +2431,23 @@ impl Runner {
             } else {
                 run.state.clone()
             };
-            let (paused, wait) = if run.terminal() {
-                (false, None)
+            let (paused, reason, wait) = if let Some(wait) = run.restart_wait() {
+                (true, Some(super::restart::REASON.into()), Some(wait))
+            } else if run.terminal() {
+                (false, run.reason.clone(), None)
             } else {
-                self.run_wait(&session_ref, &run.run_id)
+                let (paused, wait) = self.run_wait(&session_ref, &run.run_id);
+                let reason = if paused {
+                    Some(RunReason::ConcurrencyFull.into())
+                } else {
+                    run.reason.clone()
+                };
+                (paused, reason, wait)
             };
             meta = meta.with_last_run_state(LastRunState {
                 run_id: run.run_id.clone(),
                 state: if paused { "paused".to_owned() } else { state },
-                reason: if paused {
-                    Some(RunReason::ConcurrencyFull.into())
-                } else {
-                    run.reason.clone()
-                },
+                reason,
                 // Only a run paused for an account limit has one, and this runner
                 // never pauses for that: such a run ends with an account wait.
                 resume_not_before_ms: None,
@@ -2593,7 +2617,11 @@ impl Runner {
         if let Some(reason) = &run.reason {
             status = status.with_reason(RunReason::from(reason.clone()));
         }
-        if !run.terminal() {
+        if let Some(wait) = run.restart_wait() {
+            status.state = "paused".into();
+            status = status.with_reason(RunReason::from(super::restart::REASON.to_owned()));
+            status = status.with_awaits(wait);
+        } else if !run.terminal() {
             let (paused, wait) = self.run_wait(session_ref, &run.run_id);
             if paused {
                 status.state = "paused".into();
@@ -2642,6 +2670,7 @@ impl Runner {
             }
         }
         let mut value = serde_json::to_value(status).expect("run status is JSON");
+        run.include_indeterminate_calls(&mut value);
         if run.terminal() {
             if let Some(finish) = &facts.final_finish {
                 value["final_step_finish_reason"] = json!(finish);
@@ -2680,14 +2709,19 @@ impl Runner {
         session: &SessionRecord,
         run: &RunMeta,
     ) -> Result<Value, Refusal> {
-        let state = if run.state == "pending" {
+        let pause = run.restart_wait();
+        let state = if pause.is_some() {
+            "paused"
+        } else if run.state == "pending" {
             "active"
         } else {
             run.state.as_str()
         };
         let mut result = RunResult::new(&run.run_id, state);
         result.context_ceiling = run.context_ceiling.clone();
-        if let Some(reason) = &run.reason {
+        if pause.is_some() {
+            result = result.with_reason(super::restart::REASON);
+        } else if let Some(reason) = &run.reason {
             result = result.with_reason(reason);
         }
         if let Some(error) = run
@@ -2760,7 +2794,9 @@ impl Runner {
         if let Some(structured) = structured_of(session, run, final_text.as_deref()) {
             result = result.with_structured_output(structured);
         }
-        Ok(serde_json::to_value(result).expect("run result is JSON"))
+        let mut answer = serde_json::to_value(result).expect("run result is JSON");
+        run.include_indeterminate_calls(&mut answer);
+        Ok(answer)
     }
 }
 

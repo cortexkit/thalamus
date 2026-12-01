@@ -145,6 +145,7 @@ pub(crate) struct HeadTools {
     /// The harness served by a lane whose interrupting sends fence new calls.
     interrupts_fenced: std::sync::OnceLock<&'static str>,
     loops: loops::ToolLoops,
+    restart_notices: Arc<Mutex<std::collections::BTreeSet<(String, String)>>>,
 }
 
 impl HeadTools {
@@ -173,6 +174,7 @@ impl HeadTools {
             unnamed: Arc::default(),
             interrupts_fenced: std::sync::OnceLock::new(),
             loops: Default::default(),
+            restart_notices: Default::default(),
         });
         tools.resume();
         tools.keep_letting_go();
@@ -192,6 +194,11 @@ impl HeadTools {
                 let Some(tools) = tools.upgrade() else {
                     return;
                 };
+                if tools.runner.resume_after_restart() {
+                    if let Some(host) = &tools.host {
+                        tools.resume_notices(host);
+                    }
+                }
                 tools.let_go().await;
             }
         });

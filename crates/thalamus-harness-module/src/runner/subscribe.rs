@@ -225,6 +225,17 @@ pub struct Subscription {
 }
 
 impl Runner {
+    pub(super) fn restart_display_ids(&self, session: &str) -> Vec<String> {
+        let states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
+        states.get(session).map_or_else(Vec::new, |state| {
+            state
+                .parts
+                .values()
+                .filter_map(|part| part["mid"].as_str().map(str::to_owned))
+                .collect()
+        })
+    }
+
     /// Attach at the start, the live head, or a previously issued durable cursor.
     pub async fn subscribe(
         &self,
@@ -1883,6 +1894,13 @@ fn anthropic_result_content_bytes(content: &Value) -> u64 {
 }
 
 impl Runner {
+    pub(super) fn reset_restart_display(&self, session: &str) {
+        let mut states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(state) = states.get_mut(session) {
+            state.canonical(&json!({"type": "display_reset"}));
+        }
+    }
+
     pub(super) fn publish_wait_status(
         &self,
         session: &str,
@@ -1933,7 +1951,7 @@ impl Runner {
     pub(crate) async fn ingest_events(
         &self,
         session: &str,
-        batch: crate::bridge::shim_v4::EventBatch,
+        mut batch: crate::bridge::shim_v4::EventBatch,
     ) -> Result<(), &'static str> {
         let waited = std::time::Instant::now();
         let _guard = self.lock(session).await;
@@ -1953,6 +1971,16 @@ impl Runner {
             .ok_or("unknown_session")?;
         if record.expired_at.is_some() {
             return Err("expired");
+        }
+        if self.resume_after_restart() {
+            let excluded = self
+                .excluded_host_messages(session)
+                .map_err(super::window::unreadable!())?;
+            batch.batch.retain(|frame| {
+                !frame["event"]["mid"]
+                    .as_str()
+                    .is_some_and(|id| excluded.contains(id))
+            });
         }
         let tags_moved = match &record.native_id {
             Some(native_id) => self

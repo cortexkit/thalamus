@@ -128,6 +128,16 @@ fn counted(entry: &Value) -> bool {
     )
 }
 
+fn resume_marker(entry: &Value) -> bool {
+    entry["type"] == "custom_message" && entry["customType"] == "thalamus_resume"
+}
+
+fn abandoned_reply(entry: &Value) -> bool {
+    entry["type"] == "message"
+        && entry["message"]["role"] == "assistant"
+        && entry["message"]["stopReason"] == "aborted"
+}
+
 fn id_of(entry: &Value) -> Option<&str> {
     entry["id"].as_str().filter(|id| !id.is_empty())
 }
@@ -514,6 +524,11 @@ impl Endpoint {
             turn.user = prior_user;
         }
         let mut stored = false;
+        let restart_enabled = self.runner.resume_after_restart();
+        let restart_wait = self
+            .runner
+            .waits_for_restart(reference)
+            .map_err(|_| "shim_unavailable")?;
         loop {
             if !batch.entries.is_empty() {
                 after = Some(last_id(&batch)?);
@@ -525,11 +540,29 @@ impl Endpoint {
                 .into_iter()
                 .filter(|found| counted(&found.entry))
             {
+                let id = id_of(&found.entry).ok_or("invalid_message")?;
+                if restart_enabled
+                    && self
+                        .runner
+                        .excluded_host_message(reference, id)
+                        .map_err(|_| "shim_unavailable")?
+                {
+                    continue;
+                }
                 if prefix > 0 {
                     prefix -= 1;
                     turn.take(&found.entry, found.last_edit.as_ref());
                 } else {
-                    let id = id_of(&found.entry).ok_or("invalid_message")?;
+                    if restart_enabled
+                        && (resume_marker(&found.entry)
+                            || restart_wait && abandoned_reply(&found.entry))
+                    {
+                        self.runner
+                            .exclude_host_message(reference, id)
+                            .await
+                            .map_err(|_| "shim_unavailable")?;
+                        continue;
+                    }
                     if !previously_stored.contains(id) {
                         absent.insert(id.to_owned());
                     }
@@ -596,12 +629,17 @@ impl Endpoint {
         let mut changed: Option<u64> = None;
         let mut next;
         let mut batch = first;
+        let excluded = self
+            .runner
+            .excluded_host_messages(reference)
+            .map_err(|_| "shim_unavailable")?;
         loop {
             if checked {
                 let rows = batch
                     .entries
                     .iter()
                     .filter(|found| counted(&found.entry))
+                    .filter(|found| !id_of(&found.entry).is_some_and(|id| excluded.contains(id)))
                     .map(standing_row)
                     .collect::<Result<Vec<_>, _>>()?;
                 for standing in self.runner.line_standing(reference, &rows)? {

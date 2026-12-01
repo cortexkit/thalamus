@@ -2912,6 +2912,22 @@ impl Host for PiHeadHost {
     /// A delivery that starts a run names the model the run was started under, and Pi
     /// is switched to it first ([`Self::run_model`]); a steer joins the running turn
     /// on its model. Only then is the message given to Pi ([`Self::hand`]).
+    async fn restart_turn(
+        &self,
+        key: &str,
+        session: &SessionId,
+        trigger: &str,
+        _original_delivery: Option<&str>,
+    ) -> Result<bool, &'static str> {
+        let Some((_, Some(rpc))) = self.bound(key, session) else {
+            return Ok(false);
+        };
+        Ok(rpc
+            .command(&format!("/thalamus-resume {trigger}"))
+            .await
+            .is_ok())
+    }
+
     async fn deliver(&self, key: &str, request: DeliveryRequest) -> Result<Receipt, DeliverError> {
         let (reference, _) = self
             .bound(key, &request.session)

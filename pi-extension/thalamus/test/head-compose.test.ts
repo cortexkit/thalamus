@@ -149,6 +149,30 @@ test("a turn's end tells the module Pi wrote, and its run state is left to Pi's 
   assert.deepEqual(pi.errors, []);
 });
 
+test("the authorized resume command sends one hidden turn trigger, even when retried", async (t) => {
+  const module = connector();
+  const asked: string[] = [];
+  module.connection.restart = async ({ trigger }) => {
+    asked.push(trigger);
+    return { accepted: trigger === "reserved" };
+  };
+  const pi = await managedPi(t, { module });
+  const sent: unknown[] = [];
+  Object.assign(pi.pi, { sendMessage(message: object, options: object) {
+    sent.push({ message, options });
+    pi.manager.append(fake<SessionEntry>({ type: "custom_message", id: "resume-mid", parentId: null,
+      timestamp: "2026-10-30T00:00:00.000Z", ...message }));
+  } });
+  const resume = pi.pi.commands.get("thalamus-resume")!;
+  await assert.rejects(resume.handler("arbitrary", pi.ctx), /thalamus_resume_not_authorized/);
+  assert.deepEqual(sent, []);
+  await resume.handler("reserved", pi.ctx);
+  await resume.handler("reserved", pi.ctx);
+  assert.deepEqual(asked, ["arbitrary", "reserved", "reserved"]);
+  assert.deepEqual(sent, [{ message: { customType: "thalamus_resume", content: "", display: false,
+    details: { trigger: "reserved" } }, options: { triggerTurn: true } }]);
+});
+
 test("step recording needs its dedicated switch folder and ignores the old discovery setting", async (t) => {
   for (const enabled of [true, false]) {
     await t.test(enabled ? "dedicated folder" : "unset", async (t) => {

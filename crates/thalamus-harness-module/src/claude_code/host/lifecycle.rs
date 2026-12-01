@@ -106,6 +106,14 @@ impl ClaudeCodeHost {
     /// gone ([`Self::earlier_launch_gone`]); until then nothing starts and the answer is
     /// [`StartError::Held`].
     pub(super) async fn ensure_running(&self, session: &Arc<Session>) -> Result<u64, StartError> {
+        self.ensure_running_for(session, None).await
+    }
+
+    pub(super) async fn ensure_running_for(
+        &self,
+        session: &Arc<Session>,
+        interrupted_prompt: Option<&str>,
+    ) -> Result<u64, StartError> {
         let _start = session.starting.lock().await;
         if self.closing.load(Ordering::SeqCst) || session.closed.load(Ordering::SeqCst) {
             return Err("the Claude Code session is closing".into());
@@ -227,6 +235,7 @@ impl ClaudeCodeHost {
             project: session.project.clone(),
             session: session.id,
             resume: session.file.exists(),
+            resume_interrupted_turn: interrupted_prompt.is_some(),
             model: session.model.clone(),
             // Only the gateway applies a run's final-text instruction. The native
             // process retains the plan text it can carry across runs and resume.
@@ -263,12 +272,13 @@ impl ClaudeCodeHost {
                 change.stale = false;
             }
         }
-        let generation = install(
+        let generation = install_for(
             session,
             started,
             tools.server.clone(),
             registration,
             self.me.clone(),
+            interrupted_prompt,
         );
         tracing::info!(target: "claude_code", session = %session.reference, id = %session.id, resume = spec.resume, generation, "started Claude Code");
         Ok(generation)
@@ -592,6 +602,7 @@ pub(super) fn register_launch(
 
 /// Take a started process on as `session`'s running one: follow its stdout, reap it when
 /// it exits, and answer its start count. `registration` is what its launch registered.
+#[cfg(test)]
 pub(super) fn install(
     session: &Arc<Session>,
     started: process::Started,
@@ -599,14 +610,29 @@ pub(super) fn install(
     registration: Registration,
     host: Weak<ClaudeCodeHost>,
 ) -> u64 {
+    install_for(session, started, tools, registration, host, None)
+}
+
+fn install_for(
+    session: &Arc<Session>,
+    started: process::Started,
+    tools: Arc<super::mcp::Server>,
+    registration: Registration,
+    host: Weak<ClaudeCodeHost>,
+    interrupted_prompt: Option<&str>,
+) -> u64 {
     let generation = {
         let mut state = session.state.lock().unwrap_or_else(|p| p.into_inner());
         state.generation += 1;
         state.alive = true;
-        state.busy = false;
+        state.busy = interrupted_prompt.is_some();
         state.interrupt_pending = false;
         state.gateway_seen = false;
         state.policy_refusal = None;
+        if let Some(prompt) = interrupted_prompt {
+            let generation = state.generation;
+            state.register(prompt.to_owned(), generation);
+        }
         state.generation
     };
     let (exited_tx, exited) = tokio::sync::watch::channel(false);
@@ -759,6 +785,27 @@ async fn wait_for_exit(
                 &session,
                 "process_exited_before_gateway: no gateway request",
             );
+        }
+    }
+    if let Some(owner) = host
+        .upgrade()
+        .filter(|owner| !owner.closing.load(Ordering::SeqCst))
+    {
+        let current = session
+            .state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .generation
+            == generation;
+        if current && !session.closed.load(Ordering::SeqCst) {
+            if let Some(runner) = owner.runner.get().and_then(Weak::upgrade) {
+                if let Err(error) = runner
+                    .seal_session_restart(&session.reference, "host_exited")
+                    .await
+                {
+                    tracing::warn!(target: "claude_code", session = %session.reference, %error, "could not record the cut turn");
+                }
+            }
         }
     }
     match host.upgrade() {

@@ -49,6 +49,7 @@ pub struct Spec {
     pub session: uuid::Uuid,
     /// Continue the session file Claude Code already wrote, rather than start one.
     pub resume: bool,
+    pub resume_interrupted_turn: bool,
     pub model: String,
     /// The plan's system text, which replaces Claude Code's own system prompt. It reaches
     /// Claude Code in a file of the session's private folder ([`system_prompt_file`]),
@@ -268,6 +269,14 @@ impl Spec {
         let mut env = environment(&self.folder);
         env.insert("ANTHROPIC_BASE_URL".to_owned(), self.gateway.clone());
         env.insert("ANTHROPIC_API_KEY".to_owned(), self.launch_secret.clone());
+        if self.resume && self.resume_interrupted_turn {
+            env.insert("CLAUDE_CODE_RESUME_INTERRUPTED_TURN".into(), "1".into());
+            // The runner expires its pause independently of the transcript's age.
+            env.insert(
+                "CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS".into(),
+                "0".into(),
+            );
+        }
         env
     }
 }
@@ -687,6 +696,7 @@ pub(crate) mod tests {
             project: "/work/project".into(),
             session: uuid::Uuid::nil(),
             resume,
+            resume_interrupted_turn: false,
             model: "claude-haiku-5-5".into(),
             system: "You are the plan runner.".into(),
             mcp_config: json!({"mcpServers": {"thalamus": {"type": "http", "url": "http://127.0.0.1:1/mcp",

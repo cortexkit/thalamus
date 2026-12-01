@@ -308,6 +308,23 @@ export function registerManagedHead(pi: ExtensionAPI, {
     onError,
   });
   registerPreUser(pi, { session: (id) => managed.session(id), onError });
+  pi.registerCommand("thalamus-resume", {
+    description: "Resume an interrupted turn when instructed by Thalamus",
+    async handler(args, ctx) {
+      const trigger = args.trim();
+      const manager = ctx.sessionManager;
+      const connection = managed.session(manager.getSessionId())?.connection;
+      const allowed = await connection?.restart?.({ trigger });
+      if (allowed?.accepted !== true) throw new Error("thalamus_resume_not_authorized");
+      // Retrying a command whose answer was lost must not start a second turn.
+      if (manager.getBranch().some((entry) => entry.type === "custom_message"
+        && entry.customType === "thalamus_resume" && entry.details !== null
+        && typeof entry.details === "object" && "trigger" in entry.details
+        && entry.details.trigger === trigger)) return;
+      pi.sendMessage({ customType: "thalamus_resume", content: "", display: false, details: { trigger } },
+        { triggerTurn: true });
+    },
+  });
   // Auth plugins in Pi ask routing for an account through the same accessor our
   // OpenCode bridge plugin exposes, and read the session's turn notes and cache policy
   // there.
