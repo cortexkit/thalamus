@@ -450,7 +450,7 @@ async fn real_pi_resumes_a_cut_step_under_the_same_run() {
     let watcher = runner.spawn_watcher();
     let hosted = rig.start().await;
     let core = rig.core();
-    rig.adopt(&runner, true).await;
+    rig.adopt(&runner, false).await;
     let mut live = runner
         .subscribe(&core, &json!({"live_ids": true}))
         .await
