@@ -33,8 +33,36 @@ struct WriterTiming<'a> {
     session: &'a str,
     caller: &'static std::panic::Location<'static>,
     started: std::time::Instant,
+    callback: std::cell::Cell<Option<(std::time::Instant, std::time::Instant)>>,
     /// Work that runs once while the runner starts, before it serves any request.
     at_open: bool,
+}
+
+#[cfg(test)]
+type WriterClock = Box<dyn FnMut() -> std::time::Instant>;
+
+#[cfg(test)]
+thread_local! {
+    static WRITER_CLOCK: std::cell::RefCell<Option<WriterClock>> = const { std::cell::RefCell::new(None) };
+}
+
+fn writer_now() -> std::time::Instant {
+    #[cfg(test)]
+    if let Some(now) = WRITER_CLOCK.with_borrow_mut(|clock| clock.as_mut().map(|read| read())) {
+        return now;
+    }
+    std::time::Instant::now()
+}
+
+struct WriterCallback<'a, 's> {
+    timing: &'a WriterTiming<'s>,
+    began: std::time::Instant,
+}
+
+impl Drop for WriterCallback<'_, '_> {
+    fn drop(&mut self) {
+        self.timing.callback.set(Some((self.began, writer_now())));
+    }
 }
 
 impl<'a> WriterTiming<'a> {
@@ -43,8 +71,16 @@ impl<'a> WriterTiming<'a> {
         Self {
             session,
             caller: std::panic::Location::caller(),
-            started: std::time::Instant::now(),
+            started: writer_now(),
+            callback: Default::default(),
             at_open: false,
+        }
+    }
+
+    fn callback(&self) -> WriterCallback<'_, 'a> {
+        WriterCallback {
+            timing: self,
+            began: writer_now(),
         }
     }
 
@@ -59,7 +95,8 @@ impl<'a> WriterTiming<'a> {
         WriterTiming {
             session: "",
             caller: std::panic::Location::caller(),
-            started: std::time::Instant::now(),
+            started: writer_now(),
+            callback: Default::default(),
             at_open: true,
         }
     }
@@ -67,7 +104,8 @@ impl<'a> WriterTiming<'a> {
 
 impl Drop for WriterTiming<'_> {
     fn drop(&mut self) {
-        let elapsed = self.started.elapsed();
+        let finished = writer_now();
+        let elapsed = finished - self.started;
         if WATCHING.load(Ordering::Relaxed) > 0 && !self.session.is_empty() {
             let mut watched = WATCHED_WRITES.lock().unwrap_or_else(|p| p.into_inner());
             if let Some(longest) = watched.get_mut(self.session) {
@@ -82,9 +120,75 @@ impl Drop for WriterTiming<'_> {
         if self.at_open {
             tracing::info!(target: "store", held_ms, %caller, "store open pass");
         } else {
+            // The store exposes callback entry and exit, not the writer lock or commit.
+            // Before includes acquiring and opening the transaction (and journaling a
+            // removal); after includes commit or rollback and the return from the store.
+            let (began, ended) = self.callback.get().unwrap_or((finished, finished));
+            let before_callback_ms = (began - self.started).as_millis() as u64;
+            let callback_ms = (ended - began).as_millis() as u64;
+            let after_callback_ms = (finished - ended).as_millis() as u64;
             tracing::warn!(target: "store", session = self.session, held_ms, %caller,
+                before_callback_ms, callback_ms, after_callback_ms,
                 "long writer call");
         }
+    }
+}
+
+#[cfg(test)]
+mod writer_timing_tests {
+    use super::*;
+    use std::{cell::Cell, rc::Rc, sync::mpsc, time::Duration};
+
+    #[test]
+    fn long_writer_call_logs_callback_phases_separately() {
+        let rig = super::super::stand_in::fixture();
+        let (lines, _logs) = crate::logging::tests::Lines::of(&["long writer call"]);
+        let limit = Duration::from_secs(5);
+        std::thread::scope(|scope| {
+            let (holding, held) = mpsc::channel();
+            let (started, release) = mpsc::channel();
+            let db = rig.store.clone();
+            scope.spawn(move || {
+                db.with_conn(|_| {
+                    holding.send(()).unwrap();
+                    release.recv_timeout(limit).unwrap();
+                    Ok(())
+                })
+                .unwrap();
+            });
+            held.recv_timeout(limit).unwrap();
+
+            // A second writer starts while the first owns the store. A virtual clock
+            // makes the four observations independent of scheduling and disk speed.
+            let start = std::time::Instant::now();
+            let reads = Rc::new(Cell::new(0));
+            let clock_reads = reads.clone();
+            WRITER_CLOCK.with_borrow_mut(|clock| {
+                *clock = Some(Box::new(move || {
+                    let index = clock_reads.get();
+                    if index == 0 {
+                        started.send(()).unwrap();
+                    }
+                    clock_reads.set(index + 1);
+                    start + Duration::from_millis([0, 85, 275, 341][index])
+                }));
+            });
+            let result = rig.runner.store.write("writer-phases", |_| {
+                assert_eq!(reads.get(), 2, "callback entry must be measured first");
+                Ok(())
+            });
+            WRITER_CLOCK.with_borrow_mut(|clock| *clock = None);
+            result.unwrap();
+        });
+
+        let logged = lines.taken();
+        assert_eq!(logged.len(), 1, "{logged:?}");
+        let fields = &logged[0].fields;
+        assert_eq!(fields["session"], "writer-phases");
+        assert_eq!(fields["held_ms"], "341");
+        assert_eq!(fields["before_callback_ms"], "85");
+        assert_eq!(fields["callback_ms"], "190");
+        assert_eq!(fields["after_callback_ms"], "66");
     }
 }
 
@@ -1604,6 +1708,7 @@ impl Store {
         let result = self
             .db
             .with_conn_fenced(|tx| {
+                let _callback = timing.callback();
                 // Prepare takes the same writer. Check after it is acquired so a queued
                 // write cannot use an admission check made before the freeze committed.
                 if let Err(refusal) = self.cuts.gate.check(session_ref) {
@@ -1782,11 +1887,6 @@ impl Store {
         let line_changed = std::cell::Cell::new(false);
         let payer = self.payer.read().unwrap_or_else(|p| p.into_inner()).clone();
         let timing = WriterTiming::new(session_ref);
-        // When the erase starts and ends, to split a long removal into waiting for the
-        // writer plus syncing the removals journal (before), the erase itself, and the
-        // commit (after).
-        let erase_began = std::cell::Cell::new(None::<std::time::Instant>);
-        let erase_ended = std::cell::Cell::new(None::<std::time::Instant>);
         // Within the erase: when the retirement's own work ends, and when the batched
         // writes it left are flushed, so a long erase names which of the three took it.
         let work_ended = std::cell::Cell::new(None::<std::time::Instant>);
@@ -1794,7 +1894,7 @@ impl Store {
         let result = self
             .db
             .remove(kind, ids, |tx, _| {
-                erase_began.set(Some(std::time::Instant::now()));
+                let _callback = timing.callback();
                 #[cfg(test)]
                 let _holding = Holding::writer();
                 let mut handle = Tx {
@@ -1856,11 +1956,10 @@ impl Store {
                     refusal,
                     session_records,
                 ));
-                erase_ended.set(Some(std::time::Instant::now()));
                 Ok(())
             })
             .map_err(|error| crate::removals::describe(&error));
-        if let (Some(began), Some(ended)) = (erase_began.get(), erase_ended.get()) {
+        if let Some((began, ended)) = timing.callback.get().filter(|_| out.is_some()) {
             if timing.started.elapsed() > LONG_WRITER_CALL {
                 let ms = |d: std::time::Duration| d.as_millis() as u64;
                 let work = work_ended.get().unwrap_or(ended);
