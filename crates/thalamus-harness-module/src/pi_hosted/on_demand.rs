@@ -25,6 +25,19 @@ mod tests;
 /// Pi alone has reached session_start within 340 ms; allow time for the holder,
 /// open and tool installation, but less than Pi's own process startup budget.
 pub const SESSION_ATTACH_WITHIN: Duration = Duration::from_secs(10);
+
+/// A live test starts Pi and the daemon on the same builder; allow the rig to give
+/// their launch and tool report more time without changing the shipped deadline.
+#[cfg(feature = "test-support")]
+fn test_attach_within() -> Duration {
+    std::env::var("THALAMUS_TEST_PI_ATTACH_SECS")
+        .ok()
+        .and_then(|seconds| seconds.parse::<std::num::NonZeroU32>().ok())
+        .map_or(SESSION_ATTACH_WITHIN, |seconds| {
+            Duration::from_secs(seconds.get().into())
+        })
+}
+
 const SECRET_CLEANUP_WITHIN: Duration = Duration::from_secs(2);
 
 use crate::runner::host::OpenSurface;
@@ -644,7 +657,10 @@ impl Supervisor {
             startup: watch::Sender::new(false),
             halt,
             room: Mutex::default(),
+            #[cfg(not(feature = "test-support"))]
             attach_within: SESSION_ATTACH_WITHIN,
+            #[cfg(feature = "test-support")]
+            attach_within: test_attach_within(),
         }
     }
 

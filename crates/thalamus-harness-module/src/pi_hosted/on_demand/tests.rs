@@ -60,6 +60,42 @@ impl HeadPlanSource for NoListedPlan {
     }
 }
 
+#[test]
+fn on_demand_attach_bound_requires_test_support() {
+    const CHILD: &str = "THALAMUS_TEST_PI_ATTACH_BOUND_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        // Test the environment hook in a child so it cannot change another test's deadline.
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg(format!(
+                "{module}::on_demand_attach_bound_requires_test_support"
+            ))
+            .env(CHILD, "1")
+            .env("THALAMUS_TEST_PI_ATTACH_SECS", "60")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed;"),
+            "{stdout}"
+        );
+        return;
+    }
+
+    let layout = Layout::new("demo");
+    let (_home_dir, home) = home_with(json!(["../../auth/@cortexkit/pi-anthropic-auth"]));
+    let settings = settings(&layout, &home, Some("012345678"));
+    let (_halt, halted) = watch::channel(Halt::Run);
+    let supervisor = Supervisor::new(Arc::new(settings), Weak::new(), halted);
+    let expected = if cfg!(feature = "test-support") {
+        60
+    } else {
+        10
+    };
+    assert_eq!(supervisor.attach_within, Duration::from_secs(expected));
+}
+
 struct Rig {
     layout: Layout,
     _home: tempfile::TempDir,
