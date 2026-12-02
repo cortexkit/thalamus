@@ -14,14 +14,19 @@ use thalamus_harness::{
     ledger::{NotSentReason, Receipt, ReceiptState, Timestamp},
 };
 
+mod carry;
 mod dead_lines;
 mod recovery_pick;
+mod relaunch;
 #[cfg(test)]
 mod relaunch_open_id_tests;
 mod reseal;
 mod standby;
 #[cfg(test)]
 mod test_support;
+
+pub(crate) use carry::carry_concurrent_writes;
+use relaunch::{frozen_selections, relaunch_open_id, same_registrations};
 
 const WATCH_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 pub(super) const RECOVERY_CONCURRENCY: usize = 4;
@@ -4794,194 +4799,6 @@ impl Runner {
 }
 
 use std::collections::BTreeSet;
-
-/// Narrows each selection that took a provider's whole preset to the names that preset
-/// gave when the session froze its tools. A relaunch then registers the same tools even
-/// after the provider adds more to the preset; offering the new ones is a plan change
-/// the owner sends with `session.refresh`.
-fn frozen_selections(
-    selections: &mut [crate::native_tools::Selection],
-    registrations: &[crate::native_tools::Registration],
-) {
-    for selection in selections {
-        if !matches!(selection.allow, crate::native_tools::Allow::All(_)) {
-            continue;
-        }
-        if let Some(registered) = registrations
-            .iter()
-            .find(|r| r.module_id == selection.module_id && r.preset == selection.preset)
-        {
-            selection.allow = crate::native_tools::Allow::Names(registered.names.clone());
-        }
-    }
-}
-
-/// Whether a relaunch registered the same tools per provider as the session froze,
-/// whatever order the provider now lists them in.
-fn same_registrations(
-    launched: &[crate::native_tools::Registration],
-    frozen: &[crate::native_tools::Registration],
-) -> bool {
-    let key = |registrations: &[crate::native_tools::Registration]| {
-        let mut out: Vec<_> = registrations
-            .iter()
-            .map(|r| {
-                let mut names = r.names.clone();
-                names.sort();
-                let mut dropped = r.dropped.clone();
-                dropped.sort();
-                (r.module_id.clone(), r.preset.clone(), names, dropped)
-            })
-            .collect();
-        out.sort();
-        out
-    };
-    key(launched) == key(frozen)
-}
-
-/// A host observation pass reads the session, releases the session lock for host I/O,
-/// and writes the record back at its end. Other operations can commit to the record in
-/// that window: a plan change accepted or applied (`session.refresh`, an in-place
-/// install), a host restarted on a new plan, the model or session file a Pi head
-/// reported, a head's adoption. Each field such an operation writes that the stored
-/// record now holds differently from what the pass read was changed meanwhile, and the
-/// stored value wins, so the pass's write never puts back what another operation
-/// replaced. Fields the pass alone changed keep its value.
-pub(crate) fn carry_concurrent_writes(
-    original: &SessionRecord,
-    stored: &SessionRecord,
-    session: &mut SessionRecord,
-) {
-    // Every member of the record, by name: a member added later doesn't compile until
-    // it is put in one of these groups.
-    let SessionRecord {
-        // Written by other operations while the pass waits on its host: carried below.
-        change: _,
-        baseline: _,
-        plan_identity: _,
-        senders: _,
-        readers: _,
-        step_items: _,
-        launch: _,
-        launch_commit: _,
-        frozen: _,
-        registrations: _,
-        registrations_generation: _,
-        host: _,
-        content: _,
-        host_model: _,
-        launches: _,
-        relaunch_failure: _,
-        tool_result_step: _,
-        turn_notes: _,
-        head_selection: _,
-        head_scope: _,
-        retention: _,
-        retention_policy: _,
-        released: _,
-        compaction: _,
-        // `session.adopt` of a head records its owner.
-        owner: _,
-        awaiting_adopt: _,
-        // Startup recovery clears these once it has done what they ask.
-        parked_recovery: _,
-        restore_recovery: _,
-        // A change to any of these makes the pass's host I/O stale (`io_phase`), so the
-        // pass never writes over one; it may set `parked` itself.
-        lineage: _,
-        lineage_no: _,
-        key: _,
-        lineage_generation: _,
-        parked: _,
-        expired_at: _,
-        ended_reason: _,
-        render_tags: _,
-        // A send that lands while the pass waits sets it too: the later time is kept.
-        last_activity: _,
-        // Set when the record is made, and never changed after.
-        harness: _,
-        project_root: _,
-        session: _,
-        admission_send_id: _,
-        incarnation: _,
-        head: _,
-        hosted_since: _,
-        // Written only by `move-sessions`, with the module stopped.
-        imported_calls: _,
-        excluded_message_ids: _,
-        // Kept by the store's session transaction, whatever a writer's copy holds.
-        history_version: _,
-    } = stored;
-    macro_rules! carry {
-        ($($field:ident).+) => {
-            if stored.$($field).+ != original.$($field).+ {
-                session.$($field).+ = stored.$($field).+.clone();
-            }
-        };
-    }
-    if stored.change != original.change {
-        // The pass consumes a stopped run's reason when that run ends; keep it consumed.
-        let consumed = original.change.relaunch_abort.is_some()
-            && session.change.relaunch_abort.is_none()
-            && stored.change.relaunch_abort == original.change.relaunch_abort;
-        session.change = stored.change.clone();
-        if consumed {
-            session.change.relaunch_abort = None;
-            session.change.relaunch_abort_run = None;
-        }
-    }
-    carry!(baseline);
-    carry!(plan_identity);
-    carry!(senders);
-    carry!(readers);
-    carry!(step_items);
-    carry!(launch);
-    carry!(frozen);
-    carry!(registrations);
-    carry!(registrations_generation);
-    carry!(host);
-    carry!(content);
-    carry!(host_model);
-    carry!(launches);
-    carry!(relaunch_failure);
-    carry!(tool_result_step);
-    carry!(turn_notes);
-    carry!(head_selection);
-    carry!(head_scope);
-    carry!(retention);
-    carry!(retention_policy);
-    carry!(released);
-    carry!(owner);
-    carry!(awaiting_adopt);
-    carry!(parked_recovery);
-    carry!(restore_recovery);
-    // A plan change replaces the item's composition, or adds an item to a session that
-    // had none; the pass itself never changes it.
-    carry!(compaction);
-    // Expiry counts from the session's last activity, so the pass never moves it back to
-    // the time it read before a send that landed meanwhile.
-    session.last_activity = session.last_activity.max(stored.last_activity);
-}
-
-/// The open id of a relaunch. A retried relaunch of the same launch reuses it, so the
-/// host already started for it is found instead of a second one. The tools it selects
-/// are part of the launch: a relaunch that narrows them is a different open, and must
-/// not collide with the id a refused earlier attempt left in the ledger.
-fn relaunch_open_id(
-    session_ref: &str,
-    lineage_no: u64,
-    launches: u64,
-    selections: &[crate::native_tools::Selection],
-) -> uuid::Uuid {
-    use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    hasher.update(format!("{session_ref}:{lineage_no}:{launches}"));
-    hasher.update(serde_json::to_vec(selections).unwrap_or_default());
-    let digest = hasher.finalize();
-    let mut bytes = [0u8; 16];
-    bytes.copy_from_slice(&digest[..16]);
-    uuid::Builder::from_random_bytes(bytes).into_uuid()
-}
 
 /// Replies the reseal pass reads back from the harness in one batch.
 const RESEAL_BATCH: usize = 64;
