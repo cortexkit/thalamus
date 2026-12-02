@@ -54,7 +54,7 @@ pub(super) const HOLD_WAIT_MAX: Duration = Duration::from_secs(200);
 const HOLD_RECHECK_MIN: Duration = Duration::from_millis(100);
 
 /// One subscription the vault lets the module read.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) struct Account {
     pub credential_id: String,
     pub account_id: String,

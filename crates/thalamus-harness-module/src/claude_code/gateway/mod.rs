@@ -62,7 +62,7 @@ pub(crate) mod tests;
 #[cfg(feature = "test-support")]
 pub use credential::TestUpstreams;
 pub use credential::{UpstreamSource, Vault};
-pub(crate) use fork::{ForkAsk, ForkLane, ForkSent};
+pub(crate) use fork::{ForkAsk, ForkBase, ForkLane, ForkSent};
 #[cfg(test)]
 pub(crate) use kept::ReplyUsage;
 mod vault_upstream;

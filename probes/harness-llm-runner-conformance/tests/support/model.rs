@@ -113,10 +113,17 @@ pub struct RawRequest {
     pub body: Vec<u8>,
 }
 
-/// The fork a model request was made for, from the OpenCode session that made it: the
-/// module runs fork `fork_<id>` in a child session named `ses_fork<id>`, which OpenCode
-/// names in the request's `x-opencode-session-id` header. `None` for a head's request.
+/// The fork a model request was made for. A Claude Code test build tags its fork's
+/// request to the stand-in. OpenCode names the child session `ses_fork<id>` in its
+/// `x-opencode-session-id` header. A head's request has neither fork tag.
 pub fn fork_of(request: &tiny_http::Request) -> Option<String> {
+    if let Some(header) = request
+        .headers()
+        .iter()
+        .find(|header| header.field.equiv("x-thalamus-test-fork"))
+    {
+        return Some(header.value.as_str().to_owned());
+    }
     request
         .headers()
         .iter()

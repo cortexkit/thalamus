@@ -247,6 +247,19 @@ impl Sender {
         })
     }
 
+    /// The test fork tag may go only to a loopback subscription stand-in, never to a
+    /// company gateway or Anthropic.
+    #[cfg(feature = "test-support")]
+    pub(super) fn uses_test_upstream(&self, upstream: &Upstream) -> bool {
+        !upstream.gateway()
+            && self.base.scheme_str() == Some("http")
+            && self
+                .base
+                .authority()
+                .and_then(|authority| authority.as_str().parse::<std::net::SocketAddr>().ok())
+                .is_some_and(|address| address.ip().is_loopback())
+    }
+
     /// Send one request and wait for the response headers.
     pub(super) async fn send(
         &self,

@@ -131,6 +131,12 @@ impl Forked {
             .unwrap()
     }
 
+    fn base_file(&self, fork_id: &str) -> std::path::PathBuf {
+        crate::claude_code::process::session_folder(&self.rig.file)
+            .unwrap()
+            .join(format!("{fork_id}.base-v1"))
+    }
+
     /// The messages of the requests the stand-in provider received, in order.
     fn received(&self) -> Vec<Value> {
         self.provider
@@ -225,6 +231,134 @@ async fn a_head_with_nothing_kept_as_of_the_preparation_has_no_base() {
     let refused = f.ask(&fork_id, "ask-1", "Q?").await.unwrap_err();
     assert_eq!(refused.code, errors::FORK_BASE_UNAVAILABLE);
     assert!(f.received().is_empty());
+}
+
+#[tokio::test]
+async fn the_loopback_fork_header_is_only_sent_with_test_support() {
+    let f = forked().await;
+    let now = now_ms();
+    f.keep(now - 2_000, now - 1_500);
+    let fork = f.prepare().await.unwrap();
+    f.provider
+        .replies
+        .lock()
+        .unwrap()
+        .push_back(plain_reply("Answer."));
+    assert_eq!(
+        f.ask(&fork, "ask-1", "Q?").await.unwrap()["answer"],
+        "Answer."
+    );
+    let requests = f.provider.received.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    let header = requests[0].headers.get("x-thalamus-test-fork");
+    if cfg!(feature = "test-support") {
+        assert_eq!(header.unwrap().to_str().unwrap(), fork);
+    } else {
+        assert!(
+            header.is_none(),
+            "a default build sends no test fork header"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_fork_that_loses_its_base_after_asking_does_not_take_another() {
+    let f = forked().await;
+    let now = now_ms();
+    f.keep(now - 2_000, now - 1_500);
+    let fork = f.prepare().await.unwrap();
+    let file = f.base_file(&fork);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    f.provider
+        .replies
+        .lock()
+        .unwrap()
+        .extend([plain_reply("One."), plain_reply("Two.")]);
+    assert_eq!(
+        f.ask(&fork, "ask-1", "First?").await.unwrap()["answer"],
+        "One."
+    );
+    // The disk copy is usable even after the gateway drops its kept requests.
+    f.lane.forget(&f.rig.reference());
+    assert_eq!(
+        f.ask(&fork, "ask-2", "Second?").await.unwrap()["answer"],
+        "Two."
+    );
+    std::fs::remove_file(file).unwrap();
+    // A replacement request is not the base, even when its wall clock looks older.
+    f.keep(now - 1_000, now - 500);
+    let refused = f.ask(&fork, "ask-3", "Third?").await.unwrap_err();
+    assert_eq!(refused.code, errors::FORK_BASE_UNAVAILABLE);
+    assert_eq!(f.received().len(), 2);
+}
+
+#[tokio::test]
+async fn a_saved_fork_base_is_refused_after_its_head_undoes_the_message() {
+    let f = forked().await;
+    let now = now_ms();
+    f.keep(now - 2_000, now - 1_500);
+    let fork = f.prepare().await.unwrap();
+    let reference = f.rig.reference();
+    let session = f.rig.runner.session(&reference).unwrap().unwrap();
+    f.rig
+        .runner
+        .store
+        .write(&reference, |tx| {
+            // Cut the head's last entry, as undo does, but leave the saved base intact.
+            use crate::runner::store::truncate::{CutOutcome, LineCut};
+            let end = tx.entry_catalog(&session.lineage)?.end;
+            let cut = LineCut {
+                lineage: session.lineage.clone(),
+                end,
+                keep_end: end - 1,
+            };
+            assert!(matches!(tx.truncate_line(&cut, now)?, CutOutcome::Cut(_)));
+            Ok(())
+        })
+        .unwrap();
+    f.lane.forget(&reference);
+    assert!(f.base_file(&fork).is_file());
+    let refused = f.ask(&fork, "ask-1", "Q?").await.unwrap_err();
+    assert_eq!(refused.code, errors::FORK_BASE_UNAVAILABLE);
+    assert_eq!(refused.message, "the head no longer holds the fork's base");
+    assert!(f.received().is_empty());
+}
+
+#[tokio::test]
+async fn saved_fork_bases_are_erased_on_end_and_expiry() {
+    let f = forked().await;
+    let now = now_ms();
+    f.keep(now - 2_000, now - 1_500);
+    let ended = f.prepare().await.unwrap();
+    let expired = f.prepare().await.unwrap();
+    let ended_file = f.base_file(&ended);
+    let expired_file = f.base_file(&expired);
+    assert!(ended_file.is_file() && expired_file.is_file());
+    f.rig
+        .runner
+        .fork_call_for_test(&f.caller, ops::SESSION_FORK_END, json!({"fork_id": ended}))
+        .await
+        .unwrap();
+    f.rig.runner.fork_retention().await;
+    assert!(!ended_file.exists());
+    assert!(expired_file.is_file());
+    f.rig
+        .host
+        .fork_flights()
+        .set_test_now_ms(f.fork(&expired).active_at_ms + crate::runner::fork::FORK_IDLE_S * 1_000);
+    f.rig.runner.fork_retention().await;
+    assert!(!expired_file.exists());
+    assert!(
+        f.rig.file.is_file(),
+        "fork retention leaves the head's journal intact"
+    );
 }
 
 /// Routing holding the head's account refuses the ask before any request: the provider

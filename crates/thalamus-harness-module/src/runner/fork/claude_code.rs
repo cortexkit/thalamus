@@ -6,15 +6,13 @@
 //! nothing to one: the gateway sends the fork's request itself, and the head's session file
 //! never sees it.
 //!
-//! - Prepare creates nothing on the host. The fork's own session (`cc-fork-<id>`) names its
-//!   request to routing and to billing.
-//! - An ask's base is the newest request the head had sent by the fork's preparation, with
-//!   the head's answer when that was whole by then, finished its turn and asks for no tool.
-//!   A head the gateway keeps no request of that moment for (it ran nothing since the
-//!   module started, or sent more than the gateway keeps since), or one that no longer
-//!   holds the message it stored at the preparation (an undo), has no base: the ask is
-//!   refused `fork_base_unavailable`. The base can't be rebuilt from the session file:
-//!   Claude Code builds its requests from that file in ways the module can't reproduce.
+//! - Prepare starts no host process. It saves the newest request the head had sent, with
+//!   its answer if it was whole by then, finished its turn and asks for no tool. The
+//!   fork's own session (`cc-fork-<id>`) names its request to routing and to billing.
+//! - An ask uses the kept base if it's still in memory, or the saved copy otherwise. It
+//!   refuses `fork_base_unavailable` if neither exists, or if the head no longer holds the
+//!   message at which the fork was prepared. Claude Code builds its requests from its
+//!   journal in ways the module can't reproduce, so it never supplies a replacement base.
 //! - Routing must admit the head's account, frozen at the preparation, for each attempt
 //!   ([`fork_account`]); any refusal or hold refuses the ask before anything is sent.
 //! - Requests go out on the admitted account (the base's own when routing admitted none).
@@ -22,10 +20,13 @@
 //!   authorizes each send and each call, and records each answered request before any tool
 //!   wait. Only the legacy single-request path bills at the end of the ask.
 use super::*;
-use crate::claude_code::gateway::{ForkAsk, ForkSent};
+use crate::claude_code::gateway::{ForkAsk, ForkBase, ForkSent};
 use crate::claude_code::host::ClaudeCodeHost;
+use crate::claude_code::process;
 use crate::payer::report::{Row, Usage};
+use crate::runner::store::harness_content::ContentLocator;
 use cortexkit_role_llm_runner::usage::StepUsage;
+use std::{io, path::PathBuf};
 
 /// What a Claude Code fork's own session id starts with. The session names the fork's
 /// request to routing and to billing; no Claude Code process or session file holds it, and
@@ -39,6 +40,36 @@ pub(crate) fn is_fork_session(session: &str) -> bool {
 
 /// The provider a Claude Code head's requests go to.
 pub(crate) const PROVIDER: &str = "anthropic";
+
+fn base_path(runner: &Runner, fork: &ForkRecord) -> Result<Option<PathBuf>, crate::Error> {
+    let locator = runner.recorded_content_locator(&fork.session_ref)?;
+    let Some(ContentLocator::ClaudeCode { file, .. }) = locator else {
+        return Ok(None);
+    };
+    Ok(process::session_folder(&file)
+        .map(|folder| folder.join(format!("{}.base-v1", fork.fork_id))))
+}
+
+/// A retired fork's base goes even if Claude Code isn't configured on this module start.
+pub(super) fn erase_base(runner: &Runner, fork: &ForkRecord) -> bool {
+    match base_path(runner, fork) {
+        Ok(Some(path)) => match std::fs::remove_file(path) {
+            Ok(()) => true,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => true,
+            Err(error) => {
+                tracing::warn!(target: "runner", fork = %fork.fork_id, %error,
+                    "could not erase the Claude Code fork's saved base");
+                false
+            }
+        },
+        Ok(None) => true,
+        Err(error) => {
+            tracing::warn!(target: "runner", fork = %fork.fork_id, %error,
+                "could not locate the Claude Code fork's saved base to erase it");
+            false
+        }
+    }
+}
 
 /// The fork attempt's account: routing must admit the head's account frozen at the fork's
 /// preparation, or the attempt is refused before any request.
@@ -95,13 +126,35 @@ impl ForkHost for ClaudeCodeHost {
         Some(json!({"providerID": PROVIDER, "id": model}))
     }
 
-    /// Nothing is created for a fork: the gateway sends its requests itself.
+    /// Save this fork's base beside the head's files, never on the head's request path.
     async fn prepare(
         &self,
-        _runner: &Runner,
+        runner: &Runner,
         _session: &SessionRecord,
-        _record: &ForkRecord,
+        record: &ForkRecord,
     ) -> Result<(), Refusal> {
+        let Some(lane) = self.fork_lane() else {
+            return Ok(());
+        };
+        let deadline = tokio::time::Instant::now() + self.forks().ask_limit();
+        let Some(base) = lane
+            .wait_base(&record.session_ref, record.based_at_ms, deadline)
+            .await
+        else {
+            // A head with no kept request still gets a fork id, but its asks are refused.
+            return Ok(());
+        };
+        let path = base_path(runner, record)?
+            .ok_or_else(|| Refusal::transient("the Claude Code session folder isn't known"))?;
+        let base = tokio::task::spawn_blocking(move || base.save(&path).map(|()| base))
+            .await
+            .map_err(|_| Refusal::transient("saving the Claude Code fork's base did not finish"))?
+            .map_err(|error| {
+                tracing::warn!(target: "runner", fork = %record.fork_id, %error,
+                    "could not save the Claude Code fork's base");
+                Refusal::transient("the Claude Code fork's base couldn't be saved")
+            })?;
+        lane.remember_base(&record.fork_id, &base);
         Ok(())
     }
 
@@ -147,14 +200,20 @@ impl ForkHost for ClaudeCodeHost {
         let deadline = tokio::time::Instant::now() + self.forks().ask_limit();
         let mut stop = flight.stop.subscribe();
         let failed = || Ok(ForkReply::failed(RunUsage::new()));
-        let base = tokio::select! {
-            biased;
-            _ = stop.wait_for(|stopped| *stopped) => return failed(),
-            base = lane.wait_base(&fork.session_ref, fork.based_at_ms, deadline) => base,
-        }
-        .ok_or_else(|| {
-            base_unavailable("none of the head's requests as of the fork's preparation is kept")
-        })?;
+        let base = match lane.prepared_base(&fork.fork_id, fork.based_at_ms) {
+            Some(base) => base,
+            None => {
+                let unavailable = || base_unavailable("the fork's prepared base isn't available");
+                let path = base_path(runner, fork)?.ok_or_else(unavailable)?;
+                tokio::select! {
+                    biased;
+                    _ = stop.wait_for(|stopped| *stopped) => return failed(),
+                    saved = tokio::task::spawn_blocking(move || ForkBase::load(&path)) => {
+                        saved.ok().and_then(Result::ok).ok_or_else(unavailable)?
+                    }
+                }
+            }
+        };
         let tool_run = flight.tool_run.get();
         if tool_run.is_none() {
             if !runner.fork_base_stands(flight) {
@@ -181,6 +240,8 @@ impl ForkHost for ClaudeCodeHost {
                 crate::runner::run_params::of_session(&session.frozen).max_output_tokens
             });
         let ask = ForkAsk {
+            #[cfg(feature = "test-support")]
+            test_fork_id: Some(&fork.fork_id),
             effort: runner.fork_effort_hint(
                 crate::claude_code::HARNESS,
                 &json!({"providerID": PROVIDER, "id": base.model()}),
@@ -251,9 +312,11 @@ impl ForkHost for ClaudeCodeHost {
         }
     }
 
-    /// Nothing of a Claude Code fork is kept on the host.
-    async fn end(&self, _runner: &Runner, _fork: &ForkRecord) -> bool {
-        true
+    async fn end(&self, runner: &Runner, fork: &ForkRecord) -> bool {
+        if let Some(lane) = self.fork_lane() {
+            lane.forget_base(&fork.fork_id);
+        }
+        erase_base(runner, fork)
     }
 }
 

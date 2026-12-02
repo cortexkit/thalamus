@@ -131,6 +131,8 @@ async fn a_forks_request_extends_the_heads_and_its_tool_call_ends_the_answer() {
         .ask(
             &base,
             ForkAsk {
+                #[cfg(feature = "test-support")]
+                test_fork_id: None,
                 effort: None,
                 branch: &branch,
                 question: "Now?",
@@ -268,6 +270,8 @@ async fn the_heads_answer_joins_only_when_finished_by_then_and_without_a_tool_ca
         .ask(
             &called,
             ForkAsk {
+                #[cfg(feature = "test-support")]
+                test_fork_id: None,
                 effort: None,
                 branch: &[],
                 question: "Q?",
@@ -304,6 +308,8 @@ async fn a_stopped_request_fails_without_an_answer() {
         .ask(
             &base,
             ForkAsk {
+                #[cfg(feature = "test-support")]
+                test_fork_id: None,
                 effort: None,
                 branch: &[],
                 question: "Q?",

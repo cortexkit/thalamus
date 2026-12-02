@@ -28,7 +28,13 @@ use bytes::Bytes;
 use cortexkit_role_llm_runner::fork_answer::ForkEffort;
 use http_body_util::BodyExt;
 use serde_json::{json, Value};
-use std::{collections::HashSet, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    sync::{Arc, Mutex, Weak},
+    time::Duration,
+};
+
+mod base_file;
 
 /// The largest whole (non-streamed) reply read. Claude Code asks for a stream, which a
 /// fork's request keeps, so a whole one is only a provider's fallback.
@@ -37,6 +43,7 @@ const MESSAGE_CAP: usize = 64 * 1024 * 1024;
 /// How the module reaches what the gateway keeps for forks, and sends a fork's request.
 pub(crate) struct ForkLane {
     kept: Arc<Kept>,
+    prepared: Mutex<HashMap<String, Prepared>>,
     sender: Arc<Sender>,
     vault: Arc<credential::Vault>,
     /// The module's sessions, which a test's kept requests are kept against.
@@ -48,6 +55,14 @@ pub(crate) struct ForkLane {
 pub(crate) struct ForkBase {
     request: Arc<KeptRequest>,
     answer: Option<Vec<Value>>,
+}
+
+/// A link to the exact kept request picked at preparation, not a second request cache.
+/// If the kept-request ring drops it, the fork reads its saved base. The answer's
+/// eligibility is frozen too: a later reply can't join, even in the same millisecond.
+struct Prepared {
+    request: Weak<KeptRequest>,
+    answer_joins: bool,
 }
 
 impl ForkBase {
@@ -70,6 +85,9 @@ impl ForkBase {
 
 /// What one fork question is asked with.
 pub(crate) struct ForkAsk<'a> {
+    /// Lets the conformance stand-in identify a fork without changing its prompt.
+    #[cfg(feature = "test-support")]
+    pub test_fork_id: Option<&'a str>,
     pub effort: Option<Hint>,
     /// The fork's earlier questions and their answers, oldest first.
     pub branch: &'a [(String, String)],
@@ -114,6 +132,7 @@ impl ForkLane {
     pub(super) fn new(state: &State) -> Self {
         Self {
             kept: state.kept.clone(),
+            prepared: Mutex::default(),
             sender: state.sender.clone(),
             vault: state.vault.clone(),
             #[cfg(test)]
@@ -144,6 +163,36 @@ impl ForkLane {
             .ok()??;
         let answer = request.answer_by(at_ms);
         Some(ForkBase { request, answer })
+    }
+
+    pub(crate) fn remember_base(&self, fork_id: &str, base: &ForkBase) {
+        self.prepared
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(
+                fork_id.to_owned(),
+                Prepared {
+                    request: Arc::downgrade(&base.request),
+                    answer_joins: base.answer_joins(),
+                },
+            );
+    }
+
+    pub(crate) fn prepared_base(&self, fork_id: &str, at_ms: u64) -> Option<ForkBase> {
+        let prepared = self.prepared.lock().unwrap_or_else(|p| p.into_inner());
+        let base = prepared.get(fork_id)?;
+        let request = base.request.upgrade()?;
+        let answer_joins = base.answer_joins;
+        drop(prepared);
+        let answer = answer_joins.then(|| request.answer_by(at_ms)).flatten();
+        Some(ForkBase { request, answer })
+    }
+
+    pub(crate) fn forget_base(&self, fork_id: &str) {
+        self.prepared
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(fork_id);
     }
 
     /// The model session `session_ref`'s newest kept request went to.
@@ -296,6 +345,21 @@ impl ForkLane {
         let headers =
             forward::upstream_headers(&base.request.headers, &lease.token, &lease.upstream)
                 .map_err(|refusal| refusal.message)?;
+        #[cfg(feature = "test-support")]
+        let headers = match ask
+            .test_fork_id
+            .filter(|_| self.sender.uses_test_upstream(&lease.upstream))
+        {
+            Some(id) => {
+                let mut headers = headers;
+                headers.insert(
+                    "x-thalamus-test-fork",
+                    id.parse().map_err(|_| "invalid test fork id")?,
+                );
+                headers
+            }
+            None => headers,
+        };
         let mut sent = ForkSent {
             effort_applied: effort,
             status: None,

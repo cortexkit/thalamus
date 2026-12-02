@@ -4,9 +4,9 @@ use super::*;
 
 impl Runner {
     /// `session.fork_prepare {}`: name the fork's base, create the fork's child session
-    /// and answer its id. The base is the head's newest model request, which only the
-    /// plugin holds; it is named here by the newest message the head stores now, and
-    /// taken when the fork asks its first question (`runner::fork`).
+    /// and answer its id. The base is the head's newest model request, named here by the
+    /// newest message the head stores now. The host takes the base at preparation or at
+    /// the first question, according to how it keeps requests (`runner::fork`).
     pub(super) async fn fork_prepare(
         &self,
         binding: &Binding,
@@ -590,10 +590,10 @@ impl Runner {
 
     /// [`Self::fork_retention`] for a fork whose host this module no longer serves (its
     /// harness was disabled, say). A fork whose spend is billed only from the module's
-    /// own payer rows (the billing records it writes per model request) keeps nothing on
-    /// any host, so with no question in flight it is finished and its records go after the
-    /// hour its answers are kept, as any other fork's do. A fork whose child session is on
-    /// the OpenCode 2 server, or with a question in flight, stays as it is: only its host
+    /// own payer rows (the billing records it writes per model request) has no child on
+    /// any host. With no question in flight it is finished, its saved base (if any) is
+    /// erased, and its records go after the hour its answers are kept. A fork whose child
+    /// session is on the OpenCode 2 server, or with a question in flight, stays as it is: only its host
     /// can carry the question on, or delete the child. Astrocyte, the billing module, reads
     /// that child's spend from the server only while the host's billing roots file (the
     /// list of session folders it may read) lists the fork's record.
@@ -616,6 +616,21 @@ impl Runner {
                 return;
             }
             fork.finished_at_ms = Some(now);
+            fork.child_deleted = !claude_code::is_fork_session(&fork.child);
+            if self
+                .store
+                .write(&fork.session_ref, |tx| {
+                    tx.put_fork(&fork.fork_id, &fork.child, &fork)
+                })
+                .is_err()
+            {
+                return;
+            }
+        }
+        if !fork.child_deleted && claude_code::is_fork_session(&fork.child) {
+            if !claude_code::erase_base(self, &fork) {
+                return;
+            }
             fork.child_deleted = true;
             if self
                 .store

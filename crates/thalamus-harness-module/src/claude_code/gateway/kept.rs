@@ -12,8 +12,8 @@
 //! A session keeps its last [`KEPT`] requests, and only its newest once it has sent
 //! nothing for an hour. They stay while the session's process
 //! stops between turns, since the newest of them is still the head's newest request, and
-//! go once the module no longer hosts the session. Nothing here survives a module restart:
-//! Claude Code sessions never do either.
+//! go once the module no longer hosts the session. This ring doesn't survive a module
+//! restart; a prepared fork saves its own base separately.
 use super::{credential::Account, GatewaySessions};
 use bytes::Bytes;
 use hyper::HeaderMap;

@@ -145,6 +145,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_claude_code_real::forks::real_claude_code_fork_on_a_tool_call_leaves_the_answer_out",
     "thalamus-harness-module runner::tests_claude_code_real::forks::real_claude_code_fork_held_account_refuses_the_ask",
     "thalamus-harness-module runner::tests_claude_code_real::forks::real_claude_code_fork_after_a_module_restart_has_no_base",
+    "thalamus-harness-module runner::tests_claude_code_real::forks::real_claude_code_fork_uses_its_prepared_base_after_module_restart",
     "thalamus-harness-module runner::tests_claude_code_real::forks::tools_tests::real_claude_code_fork_tools_keeps_native_blocks_and_bills_each_request",
     "thalamus-harness-module runner::tests_claude_code_real::forks::tools_tests::real_claude_code_fork_tools_places_eighth_instruction_with_results",
     "thalamus-harness-module runner::tests_claude_code_real::forks::tools_tests::real_claude_code_fork_tools_timeout_withdraws_and_keeps_billing",

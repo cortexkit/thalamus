@@ -342,6 +342,54 @@ async fn real_claude_code_fork_held_account_refuses_the_ask() {
     assert_eq!(bodies(&routed).len(), sent, "nothing was sent");
 }
 
+/// A prepared fork keeps the head's exact request and finished answer across a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_fork_uses_its_prepared_base_after_module_restart() {
+    let mut rig = Rig::start("real-claude-code-fork-prepared-restart").await;
+    let routed = rig.forks_through_gateway().await;
+    let binding = rig.binding("cc-fork-prepared-restart");
+    let reference = binding.session_ref().unwrap();
+    routed.answer([named_reply(
+        "msg_fork_prepared_restart_head",
+        "Head answer.",
+    )]);
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "say something", "send_id": "cc-fork-prepared-restart-1",
+                "model": model(), "plan": plan()}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let head = bodies(&routed)
+        .pop()
+        .expect("the head sent a model request");
+    rig.allow_forks(&reference);
+    let caller = as_module(&binding, CALLER);
+    let fork_id = rig.fork_prepare(&caller).await;
+    drop(routed);
+
+    rig.restart().await;
+    let routed = rig.forks_through_gateway().await;
+    routed.answer([named_reply(
+        "msg_fork_prepared_restart_answer",
+        "Fork answer.",
+    )]);
+    let answer = rig
+        .fork_ask(&caller, &fork_id, "ask-1", "Q?")
+        .await
+        .unwrap();
+    assert_eq!(answer["answer"], "Fork answer.", "{answer}");
+    assert_eq!(answer["finish"], "end_turn", "{answer}");
+    let sent = bodies(&routed);
+    assert_eq!(sent.len(), 1, "only the fork's request was sent");
+    assert_eq!(
+        appended(&head, &sent[0]),
+        json!([assistant("Head answer."), user("Q?")])
+    );
+}
+
 /// After a module restart, before the head runs again, the gateway keeps none of the
 /// head's requests: the ask is refused `fork_base_unavailable` and nothing is sent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
