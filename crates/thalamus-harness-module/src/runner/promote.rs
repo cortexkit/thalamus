@@ -60,7 +60,7 @@ impl Runner {
         };
         Ok(matches!(
             crate::pi_head::promoted_steer_reply(session.content.as_ref(), &resume.mid).await,
-            Some(crate::pi_head::SteerReply::NoAssistant)
+            Some(crate::pi_head::SteerReply::NoAnswer)
         ))
     }
 

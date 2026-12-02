@@ -58,19 +58,20 @@ const IMAGE_MIME_TYPES: &[&str] = &[
 pub const PI_ENTRY_ENCODING: &str = "pi-entry-v1";
 
 pub(crate) enum SteerReply {
-    NoAssistant,
+    NoAnswer,
     WithoutText,
     WithText,
 }
 
 /// A stored steer alone cannot prove that Pi sent a request carrying it. Read the raw
-/// entries so an aborted or edited-away reply still rules out a safe resend. An
-/// unreadable tail or a missing entry for `mid` proves nothing.
+/// entries so text or a tool call still rules out starting it again if a view hides it.
+/// Pi can write an aborted row without answering; neither empty content nor thinking
+/// alone was shown to the person or ran a tool. An unreadable tail proves nothing.
 pub(crate) async fn promoted_steer_reply(
     content: Option<&crate::runner::store::harness_content::ContentLocator>,
     mid: &str,
 ) -> Option<SteerReply> {
-    let mut reply = SteerReply::NoAssistant;
+    let mut reply = SteerReply::NoAnswer;
     let mut newer_user = false;
     for row in promotion_tail(content, mid).await? {
         if row.entry["type"] != "message" {
@@ -85,16 +86,24 @@ pub(crate) async fn promoted_steer_reply(
             }
             _ => continue,
         }
-        if message["content"].as_array().is_some_and(|parts| {
-            parts.iter().any(|part| {
+        if let Some(parts) = message["content"].as_array() {
+            if parts.iter().any(|part| {
                 part["type"] == "text" && part["text"].as_str().is_some_and(|text| !text.is_empty())
-            })
-        }) {
-            return Some(SteerReply::WithText);
+            }) {
+                return Some(SteerReply::WithText);
+            }
+            if message["stopReason"] == "aborted"
+                && parts.iter().all(|part| {
+                    part["type"] == "thinking"
+                        || (part["type"] == "text" && part["text"].as_str() == Some(""))
+                })
+            {
+                continue;
+            }
         }
         reply = SteerReply::WithoutText;
     }
-    if newer_user && matches!(reply, SteerReply::NoAssistant) {
+    if newer_user && matches!(reply, SteerReply::NoAnswer) {
         return None;
     }
     Some(reply)

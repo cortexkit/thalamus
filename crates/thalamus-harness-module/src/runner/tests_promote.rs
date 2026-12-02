@@ -455,7 +455,12 @@ fn pi_fixture_rows(f: &Fixture) -> Vec<Value> {
     rows.clone()
 }
 
-async fn pi_with_a_stored_promoted_send(aborted: bool) -> (Fixture, Binding, Value, String) {
+const PI_PROMOTED_WORDS: &str = "cf-queued-words-6";
+const PI_ABORTED_ENTRY: &str = "1fc8db57";
+
+async fn pi_with_a_stored_promoted_send(
+    aborted_content: Option<Value>,
+) -> (Fixture, Binding, Value, String) {
     use crate::runner::host::Host;
     use crate::runner::store::harness_content::ContentLocator;
 
@@ -477,7 +482,10 @@ async fn pi_with_a_stored_promoted_send(aborted: bool) -> (Fixture, Binding, Val
         .await
         .unwrap();
     assert_eq!(started["state"], "active", "{started}");
-    for (id, text) in [("promoted", "Send now"), ("later", "Still behind it")] {
+    for (id, text) in [
+        ("promoted", PI_PROMOTED_WORDS),
+        ("later", "Still behind it"),
+    ] {
         let mut queued = send(text, id);
         queued["delivery"] = json!(["idle_start"]);
         let result = f.call(&binding, "session.send", queued).await.unwrap();
@@ -506,7 +514,7 @@ async fn pi_with_a_stored_promoted_send(aborted: bool) -> (Fixture, Binding, Val
     order.landed_as = Some(cortexkit_role_llm_runner::delivery_order::Mode::Steer);
     let request = f
         .runner
-        .delivery_request(&session, &stored, "Send now")
+        .delivery_request(&session, &stored, PI_PROMOTED_WORDS)
         .unwrap();
     f.runner
         .store
@@ -524,9 +532,12 @@ async fn pi_with_a_stored_promoted_send(aborted: bool) -> (Fixture, Binding, Val
     let file = f._dir.path().join("pi.jsonl");
     let mut journal = vec![json!({"type":"session", "version":3, "id":"s1", "cwd":"/project"})];
     journal.extend(pi_fixture_rows(&f));
-    if aborted {
-        journal.push(json!({"type":"message", "id":"aborted", "parentId":mid,
-            "message":{"role":"assistant", "stopReason":"aborted", "content":[]}}));
+    let aborted = aborted_content.is_some();
+    if let Some(content) = aborted_content {
+        journal.push(
+            json!({"type":"message", "id":PI_ABORTED_ENTRY, "parentId":mid,
+            "message":{"role":"assistant", "stopReason":"aborted", "content":content}}),
+        );
     }
     std::fs::write(
         &file,
@@ -574,9 +585,27 @@ async fn observe_pi_receipt(f: &Fixture, reference: &str) {
 
 #[tokio::test]
 async fn pi_starts_a_new_turn_over_the_stored_promotion_without_resending() {
+    pi_resumes_the_stored_promotion(None).await;
+}
+
+#[tokio::test]
+async fn pi_resumes_the_promoted_words_after_an_empty_aborted_reply() {
+    pi_resumes_the_stored_promotion(Some(json!([]))).await;
+}
+
+#[tokio::test]
+async fn pi_resumes_the_promoted_words_after_an_aborted_thinking_block() {
+    pi_resumes_the_stored_promotion(Some(
+        json!([{"type":"thinking", "thinking":"Let me think"}]),
+    ))
+    .await;
+}
+
+async fn pi_resumes_the_stored_promotion(aborted_content: Option<Value>) {
     use std::io::Write;
 
-    let (f, binding, original, mid) = pi_with_a_stored_promoted_send(false).await;
+    let aborted = aborted_content.is_some();
+    let (f, binding, original, mid) = pi_with_a_stored_promoted_send(aborted_content).await;
     let reference = binding.session_ref().unwrap();
     for _ in 0..3 {
         observe_pi_receipt(&f, &reference).await;
@@ -591,13 +620,13 @@ async fn pi_starts_a_new_turn_over_the_stored_promotion_without_resending() {
     assert_ne!(
         stored.run_id,
         original.as_str().unwrap(),
-        "a stored promotion with no assistant must reserve the next turn"
+        "a stored promotion without an answer must reserve the next turn"
     );
     let (resumed, resume) = f
         .runner
         .pending_pi_promotion(&reference)
         .unwrap()
-        .expect("a stored promotion with no assistant must reserve the next turn");
+        .expect("a stored promotion without an answer must reserve the next turn");
     assert_ne!(resumed, original.as_str().unwrap());
     assert_eq!(resume.mid, mid);
     assert!(!f.runner.resume_after_restart());
@@ -606,7 +635,7 @@ async fn pi_starts_a_new_turn_over_the_stored_promotion_without_resending() {
         .pi_promotion_trigger_pending(&reference, &resume.trigger)
         .await
         .unwrap());
-    assert_eq!(user_rows_saying(&f, "Send now"), 1);
+    assert_eq!(user_rows_saying(&f, PI_PROMOTED_WORDS), 1);
     assert_eq!(user_rows_saying(&f, "Still behind it"), 0);
 
     // A request from the old turn can't confirm the reserved turn until the journal
@@ -622,7 +651,7 @@ async fn pi_starts_a_new_turn_over_the_stored_promotion_without_resending() {
             .open(f._dir.path().join("pi.jsonl"))
             .unwrap(),
         "{}",
-        json!({"type":"custom_message", "id":"wake", "parentId":mid,
+        json!({"type":"custom_message", "id":"wake", "parentId": if aborted { PI_ABORTED_ENTRY } else { &mid },
             "customType":"thalamus_resume", "details":{"trigger":resume.trigger}})
     )
     .unwrap();
@@ -640,7 +669,7 @@ async fn pi_starts_a_new_turn_over_the_stored_promotion_without_resending() {
         .unwrap();
     assert_eq!(receipt["delivered"], json!({"as":"turn", "ref":resumed}));
     assert_eq!(receipt["run_id"], resumed);
-    assert_eq!(user_rows_saying(&f, "Send now"), 1);
+    assert_eq!(user_rows_saying(&f, PI_PROMOTED_WORDS), 1);
     assert!(!f
         .runner
         .pi_promotion_trigger_pending(&reference, &resume.trigger)
@@ -649,8 +678,25 @@ async fn pi_starts_a_new_turn_over_the_stored_promotion_without_resending() {
 }
 
 #[tokio::test]
-async fn pi_keeps_a_promoted_send_unknown_when_an_aborted_assistant_follows_it() {
-    let (f, binding, original, _) = pi_with_a_stored_promoted_send(true).await;
+async fn pi_does_not_resume_a_promoted_send_after_an_aborted_text_answer() {
+    pi_keeps_the_promotion_in_the_original_turn(
+        json!([{"type":"text", "text":"I started answering"}]),
+        "step",
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn pi_does_not_resume_a_promoted_send_after_an_aborted_tool_call() {
+    pi_keeps_the_promotion_in_the_original_turn(
+        json!([{"type":"toolCall", "id":"call-1", "name":"read", "arguments":{}}]),
+        "unknown",
+    )
+    .await;
+}
+
+async fn pi_keeps_the_promotion_in_the_original_turn(content: Value, delivered_as: &str) {
+    let (f, binding, original, _) = pi_with_a_stored_promoted_send(Some(content)).await;
     let reference = binding.session_ref().unwrap();
     for _ in 0..2 {
         observe_pi_receipt(&f, &reference).await;
@@ -663,9 +709,9 @@ async fn pi_keeps_a_promoted_send_unknown_when_an_aborted_assistant_follows_it()
         )
         .await
         .unwrap();
-    assert_eq!(receipt["delivered"]["as"], "unknown", "{receipt}");
+    assert_eq!(receipt["delivered"]["as"], delivered_as, "{receipt}");
     assert_eq!(receipt["run_id"], original);
-    assert_eq!(user_rows_saying(&f, "Send now"), 1);
+    assert_eq!(user_rows_saying(&f, PI_PROMOTED_WORDS), 1);
     assert!(f.runner.pending_pi_promotion(&reference).unwrap().is_none());
 }
 

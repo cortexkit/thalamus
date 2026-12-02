@@ -2785,7 +2785,7 @@ impl Runner {
                             }
                             if state == host::HostState::Idle
                                 && session.ended_reason.is_none()
-                                && matches!(reply, Some(SteerReply::NoAssistant))
+                                && matches!(reply, Some(SteerReply::NoAnswer))
                             {
                                 if runs
                                     .iter()
