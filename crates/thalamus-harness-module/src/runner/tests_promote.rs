@@ -2,7 +2,7 @@
 //! a queued delivery-list send joins the running turn as a steer, and every other send
 //! is answered as the contract says for its state, durably and without sending twice.
 use super::{fixture, owner, send, Fixture};
-use crate::runner::{stand_in::binding_as, RunRecord, SendRecord, SendState};
+use crate::runner::{stand_in::binding_as, Binding, RunRecord, SendRecord, SendState};
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
 
@@ -428,6 +428,170 @@ async fn send_promote_run_ends_before_step_starts_a_new_turn() {
     f.observe(&reference()).await;
     assert_eq!(status(&f, "canceled-promotion").await["state"], "finished");
     assert_eq!(user_rows_saying(&f, "Promoted before cancellation"), 1);
+}
+
+async fn pi_with_a_stored_promoted_send(aborted: bool) -> (Fixture, Binding, Value, String) {
+    use crate::runner::store::harness_content::ContentLocator;
+    use thalamus_harness::contract::DeliveryId;
+
+    let f = crate::runner::stand_in::fixture_for(crate::pi_head::HARNESS);
+    f.host.delivered_steers.store(true, Ordering::SeqCst);
+    f.host.step_proven_landings.store(true, Ordering::SeqCst);
+    let mut binding = owner();
+    binding.identity = subc_protocol::BindIdentity::new(crate::pi_head::HARNESS, "s1");
+    let reference = binding.session_ref().unwrap();
+    let started = f
+        .call(&binding, "session.send", send("First run", "first"))
+        .await
+        .unwrap();
+    f.observe(&reference).await;
+    for (id, text) in [("promoted", "Send now"), ("later", "Still behind it")] {
+        let mut queued = send(text, id);
+        queued["delivery"] = json!(["idle_start"]);
+        let result = f.call(&binding, "session.send", queued).await.unwrap();
+        assert_eq!(result["state"], "pending");
+    }
+    f.handover_finished(&reference).await;
+    let promoted = f
+        .call(
+            &binding,
+            "session.promote",
+            json!({"send_id": "promoted", "request_id": "promote-1"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(promoted, json!({"outcome": "promoted"}));
+    let key = json!(["prefrontal-core", "promoted"]).to_string();
+    let stored: SendRecord = f
+        .runner
+        .store
+        .read(&reference, |tx| tx.send(&key))
+        .unwrap()
+        .unwrap();
+    let mid = f
+        .ledger
+        .lock()
+        .unwrap()
+        .record(&DeliveryId(stored.delivery_id))
+        .unwrap()
+        .unwrap()
+        .host_metadata
+        .unwrap()
+        .message_id
+        .0;
+    let file = f._dir.path().join("pi.jsonl");
+    let mut journal = vec![
+        json!({"type":"session", "version":3, "id":"s1", "cwd":"/project"}),
+        json!({"type":"message", "id":mid, "parentId":null,
+            "message":{"role":"user", "content":[{"type":"text", "text":"Send now"}]}}),
+    ];
+    if aborted {
+        journal.push(json!({"type":"message", "id":"aborted", "parentId":mid,
+            "message":{"role":"assistant", "stopReason":"aborted", "content":[]}}));
+    }
+    std::fs::write(
+        &file,
+        journal
+            .into_iter()
+            .map(|row| format!("{row}\n"))
+            .collect::<String>(),
+    )
+    .unwrap();
+    let mut session = f.runner.session(&reference).unwrap().unwrap();
+    session.content = Some(ContentLocator::Pi {
+        file,
+        session: "s1".into(),
+    });
+    f.runner
+        .store
+        .write(&reference, |tx| tx.put_session(&session, 1_000_000))
+        .unwrap();
+    f.host.stop_turn(&f.host.only());
+    (f, binding, started["run_id"].clone(), mid)
+}
+
+#[tokio::test]
+async fn pi_starts_a_new_turn_over_the_stored_promotion_without_resending() {
+    use std::io::Write;
+
+    let (f, binding, original, mid) = pi_with_a_stored_promoted_send(false).await;
+    let reference = binding.session_ref().unwrap();
+    f.observe(&reference).await;
+    f.observe(&reference).await;
+    f.observe(&reference).await;
+    let (resumed, resume) = f
+        .runner
+        .pending_pi_promotion(&reference)
+        .unwrap()
+        .expect("a stored promotion with no assistant must reserve the next turn");
+    assert_ne!(resumed, original.as_str().unwrap());
+    assert_eq!(resume.mid, mid);
+    assert!(!f.runner.resume_after_restart());
+    assert!(f
+        .runner
+        .pi_promotion_trigger_pending(&reference, &resume.trigger)
+        .await
+        .unwrap());
+    assert_eq!(user_rows_saying(&f, "Send now"), 1);
+    assert_eq!(user_rows_saying(&f, "Still behind it"), 0);
+
+    // A request from the old turn can't confirm the reserved turn until the journal
+    // contains the hidden command's matching trigger.
+    f.runner
+        .confirm_pi_promotion_step(&reference)
+        .await
+        .unwrap();
+    assert!(f.runner.pending_pi_promotion(&reference).unwrap().is_some());
+    writeln!(
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(f._dir.path().join("pi.jsonl"))
+            .unwrap(),
+        "{}",
+        json!({"type":"custom_message", "id":"wake", "parentId":mid,
+            "customType":"thalamus_resume", "details":{"trigger":resume.trigger}})
+    )
+    .unwrap();
+    f.runner
+        .confirm_pi_promotion_step(&reference)
+        .await
+        .unwrap();
+    let receipt = f
+        .call(
+            &binding,
+            "session.send_status",
+            json!({"send_id":"promoted"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(receipt["delivered"], json!({"as":"turn", "ref":resumed}));
+    assert_eq!(receipt["run_id"], resumed);
+    assert_eq!(user_rows_saying(&f, "Send now"), 1);
+    assert!(!f
+        .runner
+        .pi_promotion_trigger_pending(&reference, &resume.trigger)
+        .await
+        .unwrap());
+}
+
+#[tokio::test]
+async fn pi_keeps_a_promoted_send_unknown_when_an_aborted_assistant_follows_it() {
+    let (f, binding, original, _) = pi_with_a_stored_promoted_send(true).await;
+    let reference = binding.session_ref().unwrap();
+    f.observe(&reference).await;
+    f.observe(&reference).await;
+    let receipt = f
+        .call(
+            &binding,
+            "session.send_status",
+            json!({"send_id":"promoted"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(receipt["delivered"]["as"], "unknown", "{receipt}");
+    assert_eq!(receipt["run_id"], original);
+    assert_eq!(user_rows_saying(&f, "Send now"), 1);
+    assert!(f.runner.pending_pi_promotion(&reference).unwrap().is_none());
 }
 
 #[test]

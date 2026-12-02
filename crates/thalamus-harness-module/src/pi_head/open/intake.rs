@@ -156,10 +156,13 @@ impl Intake {
 }
 
 fn counted(entry: &Value) -> bool {
-    matches!(
-        entry["type"].as_str(),
-        Some("message" | "custom_message" | "branch_summary")
-    )
+    // The trigger starts Pi's turn over the stored prompt. It is not a second entry
+    // of the turn, and neither the transcript nor a render plan should count it.
+    crate::pi_head::promotion_trigger(entry).is_none()
+        && matches!(
+            entry["type"].as_str(),
+            Some("message" | "custom_message" | "branch_summary")
+        )
 }
 
 fn resume_marker(entry: &Value) -> bool {

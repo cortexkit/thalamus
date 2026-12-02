@@ -325,6 +325,7 @@ pub(super) fn short(text: &str) -> String {
 pub(super) fn requeue_ordered_steer(send: &mut SendRecord, session_ref: &str) {
     let order = send.ordered.as_mut().expect("an ordered send");
     order.landed_as = None;
+    order.promoted = false;
     order.staged = false;
     order.offered = false;
     order.requeued += 1;

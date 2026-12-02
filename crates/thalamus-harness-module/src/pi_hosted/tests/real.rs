@@ -2913,6 +2913,110 @@ async fn real_hosted_pi_head_legacy_queue_promoted_send_joins_the_turn() {
     promoted_send_joins_the_turn(json!("queue")).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
+async fn real_hosted_pi_head_resumes_a_stored_promotion_as_the_next_turn() {
+    const TURN: &str = "TOOL_TURN before the promotion is cut";
+    const PROMOTED: &str = "PROMOTED_FROM_STORED_HISTORY";
+    let rig = rig().await;
+    let provider = open_tests::provider(&rig.f);
+    provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content": [{"type": "text", "text": "PROBE_TOOL"}]}),
+    );
+    let gate = std::sync::Arc::new(tokio::sync::Semaphore::new(0));
+    *provider.tool_gate.lock().unwrap() = Some(gate.clone());
+    let hosted = rig.start().await;
+    let runner = open_tests::runner(&rig.f);
+    let core = rig.core();
+    rig.adopt(&runner, true).await;
+    let first =
+        open_tests::went_out(&runner, &core, &json!({"send_id":"first", "prompt":TURN})).await;
+    until(
+        "the first turn's tool call to start",
+        60,
+        &rig.stderr,
+        || {
+            provider
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|(module, body)| module == "aft" && body["name"] == "bash")
+        },
+    )
+    .await;
+    let queued = open_tests::call_as(
+        &runner,
+        &core,
+        "session.send",
+        json!({"send_id":"promoted", "prompt":PROMOTED, "delivery":["idle_start"]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(queued["state"], "pending");
+    assert_eq!(
+        open_tests::call_as(
+            &runner,
+            &core,
+            "session.promote",
+            json!({"send_id":"promoted", "request_id":"send-now-cut"})
+        )
+        .await
+        .unwrap(),
+        json!({"outcome":"promoted"})
+    );
+    assert_eq!(
+        open_tests::call_as(
+            &runner,
+            &core,
+            "run.cancel",
+            json!({"run_id":first["run_id"], "at":"now"})
+        )
+        .await
+        .unwrap(),
+        "ack"
+    );
+    gate.add_permits(1);
+
+    let successor = turn_end::delivered_turn(&rig, &runner, &core, "promoted").await;
+    assert_ne!(successor["run_id"], first["run_id"]);
+    rig.requested(PROMOTED).await;
+    let requests: Vec<_> = open_tests::captures(rig.mock.1)
+        .into_iter()
+        .map(|capture| capture["body"]["messages"].clone())
+        .filter(|messages| messages.to_string().contains(TURN))
+        .collect();
+    let next = requests
+        .iter()
+        .find(|messages| messages.to_string().contains(PROMOTED))
+        .expect("the new turn must carry the stored prompt");
+    let last_user = next
+        .as_array()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|message| message["role"] == "user")
+        .unwrap();
+    assert!(last_user.to_string().contains(PROMOTED), "{next}");
+    assert!(
+        requests
+            .iter()
+            .all(|messages| messages.to_string().matches(PROMOTED).count() <= 1),
+        "{requests:?}"
+    );
+    let journal = std::fs::read_to_string(&rig.session_file).unwrap();
+    assert_eq!(journal.matches(PROMOTED).count(), 1, "{journal}");
+    assert!(
+        journal
+            .lines()
+            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+            .any(|entry| crate::pi_head::promotion_trigger(&entry).is_some()),
+        "the turn should start over the stored entry, not by resending it: {journal}"
+    );
+    hosted.shutdown().await;
+}
+
 async fn promoted_send_joins_the_turn(delivery: Value) {
     const TURN: &str = "TOOL_TURN before send now";
     const PROMOTED: &str = "PROMOTED_WHILE_THE_TOOL_RAN";

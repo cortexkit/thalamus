@@ -24,6 +24,13 @@ use cortexkit_role_llm_runner::{
     send::{delivered_as, Delivery},
 };
 
+/// A stored Pi user entry that will start a new turn without sending its words again.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct PiResume {
+    pub mid: String,
+    pub trigger: String,
+}
+
 /// What a promotion found the send to be, before anything is written.
 enum Found {
     /// A runner-held queued send and the active run it joins.
@@ -33,6 +40,205 @@ enum Found {
 }
 
 impl Runner {
+    /// Authorize only the hidden command reserved for this session's pending turn.
+    pub(crate) async fn pi_promotion_trigger_pending(
+        &self,
+        reference: &str,
+        trigger: &str,
+    ) -> Result<bool, Error> {
+        if !trigger.starts_with("promoted-") {
+            return Ok(false);
+        }
+        let Some((_, resume)) = self
+            .pending_pi_promotion(reference)?
+            .filter(|(_, resume)| resume.trigger == trigger)
+        else {
+            return Ok(false);
+        };
+        let Some(session) = self.session(reference).map_err(|error| error.message)? else {
+            return Ok(false);
+        };
+        Ok(matches!(
+            crate::pi_head::promoted_steer_reply(session.content.as_ref(), &resume.mid).await,
+            Some(crate::pi_head::SteerReply::NoAssistant)
+        ))
+    }
+
+    pub(crate) fn pending_pi_promotion(
+        &self,
+        reference: &str,
+    ) -> Result<Option<(String, PiResume)>, Error> {
+        self.store.snapshot(reference, |tx| {
+            for run in tx.live_runs::<RunRecord>()? {
+                if run.state != "pending" {
+                    continue;
+                }
+                if let Some(resume) = tx
+                    .send::<SendRecord>(&run.send_id)?
+                    .and_then(|send| send.ordered?.pi_resume)
+                {
+                    return Ok(Some((run.run_id, resume)));
+                }
+            }
+            Ok(None)
+        })
+    }
+
+    /// Reserve the next turn before asking Pi to start it. The original delivery stays
+    /// landed: only ownership of that same journal entry moves to the new run.
+    pub(super) fn reserve_pi_promotion_resume(
+        &self,
+        reference: &str,
+        session: &SessionRecord,
+        send: &SendRecord,
+        mid: &str,
+        expected_runs: &[(String, String)],
+    ) -> Result<bool, Error> {
+        let written = self.store.write(reference, |tx| {
+            if tx.live_run_rows()?.as_slice() != expected_runs {
+                return Ok(false);
+            }
+            let Some(mut stored) = tx.send::<SendRecord>(&send.send_id)?.filter(|stored| {
+                stored.state == SendState::Accepted
+                    && stored.delivery_id == send.delivery_id
+                    && stored.run_id == send.run_id
+                    && stored.delivery == "steer"
+                    && stored
+                        .delivered
+                        .as_ref()
+                        .is_none_or(|d| d.r#as == delivered_as::PENDING)
+            }) else {
+                return Ok(false);
+            };
+            let left = stored.run_id.clone();
+            if !tx
+                .run_state::<RunRecord>(&left)?
+                .is_some_and(|run| run.terminal())
+            {
+                return Ok(false);
+            }
+            tx.leave_run(&left, &stored.send_id)?;
+            super::send::start_untaken_steer(&mut stored, reference);
+            stored.prompt = None;
+            let order = stored
+                .ordered
+                .as_mut()
+                .expect("a promoted send has a delivery list");
+            order.pi_resume = Some(PiResume {
+                mid: mid.to_owned(),
+                trigger: format!("promoted-{}", crate::opencode2::message_id()),
+            });
+            let run = super::events::pending_ordered_run(session, &stored);
+            let delivered =
+                serde_json::to_string(&order::EntryDelivery::new(order::Mode::IdleStart))
+                    .expect("delivery JSON");
+            tx.put_run_state(&run.run_id, &run)?;
+            tx.attribute_receipt(&session.lineage, mid, &run.run_id, Some(&delivered))?;
+            tx.put_send(&stored.send_id, &stored)?;
+            tx.event(json!({"event": "send_requeued", "send_id": stored.send_id, "run_id": left}));
+            Ok(true)
+        })?;
+        if written {
+            self.store.window_changed(reference);
+        }
+        Ok(written)
+    }
+
+    /// End a reserved turn when Pi is gone or its journal no longer proves the prompt
+    /// can safely be used to start a new turn.
+    pub(super) fn abandon_pi_promotion(&self, reference: &str, run_id: &str) -> Result<(), Error> {
+        let now = self.now();
+        self.store.write(reference, |tx| {
+            let Some(mut run) = tx
+                .run_state::<RunRecord>(run_id)?
+                .filter(|run| run.state == "pending")
+            else {
+                return Ok(());
+            };
+            let Some(mut send) = tx
+                .send::<SendRecord>(&run.send_id)?
+                .filter(|send| send.run_id == run_id)
+            else {
+                return Ok(());
+            };
+            if send
+                .ordered
+                .as_mut()
+                .and_then(|order| order.pi_resume.take())
+                .is_none()
+            {
+                return Ok(());
+            }
+            send.delivered = Some(Delivered::new(delivered_as::UNKNOWN));
+            run.state = "interrupted".into();
+            run.ended_at = Some(now);
+            tx.put_run_state(run_id, &run)?;
+            tx.put_send(&send.send_id, &send)?;
+            tx.event(json!({"event":"delivered", "send_id":send.send_id, "as":"unknown"}));
+            tx.event(json!({"event":"run_ended", "run_id":run_id, "state":run.state}));
+            Ok(())
+        })
+    }
+
+    /// The extension asked for the new turn's first request, and the journal holds
+    /// its hidden trigger after the promoted user entry. The receipt belongs to this
+    /// turn, not to the turn that originally wrote the user entry.
+    pub(crate) async fn confirm_pi_promotion_step(&self, reference: &str) -> Result<(), Error> {
+        let Some((run_id, resume)) = self.pending_pi_promotion(reference)? else {
+            return Ok(());
+        };
+        let Some(session) = self.session(reference).map_err(|error| error.message)? else {
+            return Ok(());
+        };
+        if !crate::pi_head::promotion_started(
+            session.content.as_ref(),
+            &resume.mid,
+            &resume.trigger,
+        )
+        .await
+        {
+            return Ok(());
+        }
+        let _guard = self.lock(reference).await;
+        let now = self.now();
+        self.store.write(reference, |tx| {
+            let Some(mut run) = tx
+                .run_state::<RunRecord>(&run_id)?
+                .filter(|run| run.state == "pending")
+            else {
+                return Ok(());
+            };
+            let Some(mut send) = tx
+                .send::<SendRecord>(&run.send_id)?
+                .filter(|send| send.run_id == run_id)
+            else {
+                return Ok(());
+            };
+            let Some(order) = send.ordered.as_mut().filter(|order| {
+                order
+                    .pi_resume
+                    .as_ref()
+                    .is_some_and(|record| record.trigger == resume.trigger)
+            }) else {
+                return Ok(());
+            };
+            order.pi_resume = None;
+            run.state = "active".into();
+            run.start_message = Some(resume.mid);
+            run.started_at = Some(now);
+            run.rich_ui = super::rich_ui::for_start(&session);
+            run.cache = super::cache_policy::of_frozen(&session.frozen);
+            send.delivered = Some(Delivered::new(delivered_as::TURN).with_ref(&run_id));
+            tx.put_run_state(&run_id, &run)?;
+            tx.put_send(&send.send_id, &send)?;
+            tx.event(super::rich_ui::run_started(&run_id, run.rich_ui.as_ref()));
+            tx.event(
+                json!({"event":"delivered", "send_id":send.send_id, "as":"turn", "ref":run_id}),
+            );
+            Ok(())
+        })
+    }
+
     pub(super) fn promotion_delivered(
         &self,
         binding: &Binding,
@@ -246,6 +452,7 @@ fn runner_held(send: &SendRecord, session: &SessionRecord) -> bool {
 fn join_as_steer(send: &mut SendRecord, run_id: &str) {
     if let Some(order) = send.ordered.as_mut() {
         order.landed_as = Some(Mode::Steer);
+        order.promoted = true;
     }
     send.delivery = "steer".into();
     send.run_id = run_id.to_owned();

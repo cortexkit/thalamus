@@ -723,7 +723,12 @@ impl Endpoint {
                 let accepted = self
                     .runner
                     .restart_trigger_pending(reference, trigger)
-                    .map_err(|_| "shim_unavailable")?;
+                    .map_err(|_| "shim_unavailable")?
+                    || self
+                        .runner
+                        .pi_promotion_trigger_pending(reference, trigger)
+                        .await
+                        .map_err(|_| "shim_unavailable")?;
                 return Ok(json!({"accepted": accepted}));
             }
             // The same relay the OpenCode bridge serves: the account routing chose for
@@ -808,14 +813,24 @@ impl Endpoint {
                     Some(surface) => Ok(surface),
                     None => self.runner.run_start_surface(reference).await,
                 }
-                .map(|mut surface| {
+                .map_err(|_| "shim_unavailable")
+                .and_then(|mut surface| {
                     // Whether the run's first request has anything to ask the module
                     // for (`Runner::run_start_asks`); the extension reports what it
                     // would have done, and still asks.
-                    surface["run_start"] = json!({"asks": self.runner.run_start_asks(reference)});
-                    surface
+                    let asks = if self
+                        .runner
+                        .pending_pi_promotion(reference)
+                        .map_err(|_| "shim_unavailable")?
+                        .is_some()
+                    {
+                        Some("promoted_resume")
+                    } else {
+                        self.runner.run_start_asks(reference)
+                    };
+                    surface["run_start"] = json!({"asks": asks});
+                    Ok(surface)
                 })
-                .map_err(|_| "shim_unavailable")
                 .and_then(|mut surface| {
                     let mut limits = self
                         .runner
@@ -1320,6 +1335,10 @@ impl Endpoint {
         }
         // What the extension keys a report about this request with, should it have to
         // queue one: the run the request belongs to and the store it was answered from.
+        self.runner
+            .confirm_pi_promotion_step(reference)
+            .await
+            .map_err(|_| "shim_unavailable")?;
         answer["store_epoch"] = json!(self.runner.store_epoch_token());
         if let Some(run_id) = self.runner.active_run_id(reference) {
             answer["report"] = json!({"run_id": run_id});

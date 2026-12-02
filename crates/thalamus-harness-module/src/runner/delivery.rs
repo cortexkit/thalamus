@@ -12,7 +12,7 @@ pub(super) enum Offer {
     Unhanded,
 }
 
-struct DeliveryOffer<'a> {
+pub(super) struct DeliveryOffer<'a> {
     runner: &'a Runner,
     id: String,
 }
@@ -24,6 +24,17 @@ impl Drop for DeliveryOffer<'_> {
 }
 
 impl Runner {
+    pub(super) fn claim_delivery_offer(&self, id: &str) -> Option<DeliveryOffer<'_>> {
+        self.delivery_offers
+            .lock()
+            .unwrap()
+            .insert(id.to_owned())
+            .then(|| DeliveryOffer {
+                runner: self,
+                id: id.to_owned(),
+            })
+    }
+
     pub(super) fn delivery_offer_in_flight(&self, id: &str) -> bool {
         self.delivery_offers.lock().unwrap().contains(id)
     }
@@ -39,11 +50,9 @@ impl Runner {
         request: DeliveryRequest,
         offer: Offer,
     ) -> Result<Option<Result<Receipt, host::HandoverError>>, crate::Error> {
-        let id = request.delivery_id.0.clone();
-        if !self.delivery_offers.lock().unwrap().insert(id.clone()) {
+        let Some(_flight) = self.claim_delivery_offer(&request.delivery_id.0) else {
             return Ok(None);
-        }
-        let _flight = DeliveryOffer { runner: self, id };
+        };
         // Preflight can release the session lock too. Check what the ledger holds now,
         // not what the caller saw before preflight ran.
         if let Some(receipt) = self
@@ -73,6 +82,11 @@ pub(crate) struct OrderedSend {
     pub dedupe_key: Option<String>,
     pub expires_at_ms: Option<u64>,
     pub landed_as: Option<Mode>,
+    /// The send was moved from the queue into a running turn by a promotion request.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub promoted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pi_resume: Option<super::promote::PiResume>,
     /// The id of the plan template the send's text was rendered from. A host that
     /// stores template text in its own form (Pi stores it as an extension message)
     /// delivers it that way.
@@ -118,6 +132,8 @@ pub(super) fn idle_start(sender: String) -> OrderedSend {
         expires_at_ms: None,
         template: None,
         landed_as: None,
+        promoted: false,
+        pi_resume: None,
         tool_result: None,
         staged: false,
         withdraw_requested: false,

@@ -1501,6 +1501,58 @@ impl Runner {
         let mut sends: Vec<SendRecord> = self
             .store
             .read(session_ref, |tx| tx.live_sends_on(&session.lineage))?;
+        if session.harness == crate::pi_head::HARNESS
+            && sends.iter().any(|send| {
+                send.ordered
+                    .as_ref()
+                    .is_some_and(|order| order.pi_resume.is_some())
+            })
+        {
+            if let Some((run_id, resume)) = self.pending_pi_promotion(session_ref)? {
+                // This prompt is already in Pi's history, ahead of any queued send.
+                // Give its turn the next request before handing Pi any more words.
+                if state == host::HostState::Ended {
+                    self.abandon_pi_promotion(session_ref, &run_id)?;
+                    return Ok(state);
+                }
+                if state == host::HostState::Idle {
+                    if let Some(send) = sends.iter().find(|send| send.run_id == run_id) {
+                        if let Some(_flight) = self.claim_delivery_offer(&send.delivery_id) {
+                            let allowed = self
+                                .session_io(
+                                    session_ref,
+                                    guard,
+                                    self.pi_promotion_trigger_pending(session_ref, &resume.trigger),
+                                )
+                                .await??;
+                            if !allowed {
+                                self.abandon_pi_promotion(session_ref, &run_id)?;
+                                return Ok(state);
+                            }
+                            let adapter = self.host_for(&session)?;
+                            if self
+                                .session_io_host(
+                                    session_ref,
+                                    guard,
+                                    adapter.restart_turn(
+                                        &session.key,
+                                        &host.id,
+                                        &resume.trigger,
+                                        Some(&send.delivery_id),
+                                    ),
+                                )
+                                .await?
+                                .is_err()
+                            {
+                                self.abandon_pi_promotion(session_ref, &run_id)?;
+                                return Ok(state);
+                            }
+                        }
+                    }
+                }
+                return Ok(host::HostState::Busy);
+            }
+        }
         // A recovered interrupt must finish stopping the previous turn before its prompt
         // is delivered. A send with tools to install at run start also holds the send
         // gate so no other prompt reaches the old process. Neither path waits for the gate.
@@ -1695,6 +1747,7 @@ impl Runner {
             .filter(|_| refusal_live && limit_stop.is_none())
             .map(|refusal| (refusal.run_id.clone(), refusal.run_error(&session)));
         let mut refusal_reported = false;
+        let mut ended_before_promoted_step = None;
         // Receipt reconciliation reads only the message named by an uncertain handoff.
         // A failed point read is not evidence that the handoff did not land.
         let mut point_read = false;
@@ -2706,6 +2759,71 @@ impl Runner {
                 continue;
             }
             let ordered_steer = send.ordered.is_some() && send.delivery == "steer";
+            if session.harness == crate::pi_head::HARNESS
+                && matches!(receipt.state, ReceiptState::Landed { .. })
+            {
+                use crate::pi_head::SteerReply;
+                if let Some(order) = send.ordered.as_ref().filter(|order| order.promoted) {
+                    if ordered_steer {
+                        let mid = receipt
+                            .host_metadata
+                            .as_ref()
+                            .map(|ids| ids.message_id.0.as_str());
+                        let reply = if let Some(mid) = mid {
+                            self.session_io(
+                                session_ref,
+                                guard,
+                                crate::pi_head::promoted_steer_reply(session.content.as_ref(), mid),
+                            )
+                            .await?
+                        } else {
+                            None
+                        };
+                        if !matches!(reply, Some(SteerReply::WithText)) {
+                            if !matches!(state, host::HostState::Idle | host::HostState::Ended) {
+                                continue;
+                            }
+                            if state == host::HostState::Idle
+                                && session.ended_reason.is_none()
+                                && matches!(reply, Some(SteerReply::NoAssistant))
+                            {
+                                if runs
+                                    .iter()
+                                    .any(|run| run.run_id == send.run_id && !run.terminal())
+                                {
+                                    // Finish the old turn before assigning its prompt to
+                                    // the successor. Leave other queued sends untouched.
+                                    ended_before_promoted_step = Some(send.run_id.clone());
+                                    break;
+                                }
+                                if !self.reserve_pi_promotion_resume(
+                                    session_ref,
+                                    &session,
+                                    send,
+                                    mid.expect("journal evidence names a message"),
+                                    &stored_runs,
+                                )? {
+                                    return Err(runs_changed(session_ref));
+                                }
+                                return Ok(host::HostState::Busy);
+                            }
+                            send.delivered = Some(Delivered::new("unknown"));
+                            changed_sends.push(index);
+                            events.push(json!({"event":"delivered", "send_id":send.send_id, "as":"unknown"}));
+                            continue;
+                        }
+                    } else if order.pi_resume.is_some() {
+                        // The reserved run ended before Pi asked for its first request.
+                        // Its older landed receipt does not prove this turn started.
+                        send.delivered = Some(Delivered::new("unknown"));
+                        changed_sends.push(index);
+                        events.push(
+                            json!({"event":"delivered", "send_id":send.send_id, "as":"unknown"}),
+                        );
+                        continue;
+                    }
+                }
+            }
             if matches!(receipt.state, ReceiptState::Landed { .. }) && !ordered_steer {
                 let assigned = match &receipt.host_metadata {
                     Some(ids) => self.store.snapshot(session_ref, |tx| {
@@ -3113,6 +3231,11 @@ impl Runner {
             if let Some(ending) = ending {
                 host_endings.insert(run.run_id.clone(), ending);
             }
+        }
+        if let Some(run) = ended_before_promoted_step {
+            host_endings
+                .entry(run)
+                .or_insert(host::TurnEnding::Interrupted);
         }
         // Runs this pass ends because the host stopped them at their start for want of the
         // plan's tools, whose sends go to the host again as new runs (`redeliver_aborted`).
@@ -4547,38 +4670,7 @@ impl Runner {
                     left_runs.push((send.run_id.clone(), send.send_id.clone()));
                     let left = send.run_id.clone();
                     super::send::start_untaken_steer(send, session_ref);
-                    runs.push(RunRecord {
-                        held_calls: Vec::new(),
-                        restart: None,
-                        tag_rendered: session.render_tags,
-                        directives: send.directives.clone().unwrap_or_default(),
-                        run_id: send.run_id.clone(),
-                        lineage: session.lineage.clone(),
-                        send_id: send.send_id.clone(),
-                        state: "pending".into(),
-                        reason: None,
-                        error: None,
-                        end_detail: None,
-                        context_ceiling: None,
-                        calls: vec![],
-                        call_cursors: BTreeMap::new(),
-                        calls_lineage_changed: false,
-                        start_message: None,
-                        steers: vec![],
-                        cancel_requested: false,
-                        started_at: None,
-                        ended_at: None,
-                        structured_output: None,
-                        structured_request: send.structured_request.clone(),
-                        accepted_submits: Vec::new(),
-                        // Provisional, as for a send's run: landing fixes them from the
-                        // plan in effect as the run starts.
-                        rich_ui: super::rich_ui::for_start(session),
-                        route_decision_id: send.route_decision_id.clone(),
-                        model: send.model.clone(),
-                        effort_change_cache: None,
-                        cache: super::cache_policy::of_frozen(&session.frozen),
-                    });
+                    runs.push(pending_ordered_run(session, send));
                     changed_runs.insert(send.run_id.clone());
                     changed_sends.push(first);
                     tracing::info!(target: "runner", session = session_ref, run = %left, send = %send.send_id,
@@ -4831,6 +4923,40 @@ impl Runner {
 }
 
 use std::collections::BTreeSet;
+
+pub(super) fn pending_ordered_run(session: &SessionRecord, send: &SendRecord) -> RunRecord {
+    RunRecord {
+        held_calls: Vec::new(),
+        restart: None,
+        tag_rendered: session.render_tags,
+        directives: send.directives.clone().unwrap_or_default(),
+        run_id: send.run_id.clone(),
+        lineage: session.lineage.clone(),
+        send_id: send.send_id.clone(),
+        state: "pending".into(),
+        reason: None,
+        error: None,
+        end_detail: None,
+        context_ceiling: None,
+        calls: vec![],
+        call_cursors: BTreeMap::new(),
+        calls_lineage_changed: false,
+        start_message: None,
+        steers: vec![],
+        cancel_requested: false,
+        started_at: None,
+        ended_at: None,
+        structured_output: None,
+        structured_request: send.structured_request.clone(),
+        accepted_submits: Vec::new(),
+        // Provisional: landing fixes the stamp and cache from the plan in effect at start.
+        rich_ui: super::rich_ui::for_start(session),
+        route_decision_id: send.route_decision_id.clone(),
+        model: send.model.clone(),
+        effort_change_cache: None,
+        cache: super::cache_policy::of_frozen(&session.frozen),
+    }
+}
 
 /// Replies the reseal pass reads back from the harness in one batch.
 const RESEAL_BATCH: usize = 64;

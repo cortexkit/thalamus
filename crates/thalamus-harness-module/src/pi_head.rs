@@ -56,6 +56,92 @@ const IMAGE_MIME_TYPES: &[&str] = &[
 /// The encoding recorded with a Pi landing: the receipt's message id is the id of
 /// the Pi session entry that stored the delivery, and there is no part id.
 pub const PI_ENTRY_ENCODING: &str = "pi-entry-v1";
+
+pub(crate) enum SteerReply {
+    NoAssistant,
+    WithoutText,
+    WithText,
+}
+
+/// A stored steer alone cannot prove that Pi sent a request carrying it. Read the raw
+/// entries so an aborted or edited-away reply still rules out a safe resend. An
+/// unreadable tail or a missing entry for `mid` proves nothing.
+pub(crate) async fn promoted_steer_reply(
+    content: Option<&crate::runner::store::harness_content::ContentLocator>,
+    mid: &str,
+) -> Option<SteerReply> {
+    let mut reply = SteerReply::NoAssistant;
+    let mut newer_user = false;
+    for row in promotion_tail(content, mid).await? {
+        if row.entry["type"] != "message" {
+            continue;
+        }
+        let message = &row.entry["message"];
+        match message["role"].as_str()? {
+            "assistant" => {}
+            "user" => {
+                newer_user = true;
+                continue;
+            }
+            _ => continue,
+        }
+        if message["content"].as_array().is_some_and(|parts| {
+            parts.iter().any(|part| {
+                part["type"] == "text" && part["text"].as_str().is_some_and(|text| !text.is_empty())
+            })
+        }) {
+            return Some(SteerReply::WithText);
+        }
+        reply = SteerReply::WithoutText;
+    }
+    if newer_user && matches!(reply, SteerReply::NoAssistant) {
+        return None;
+    }
+    Some(reply)
+}
+
+pub(crate) fn promotion_trigger(entry: &Value) -> Option<&str> {
+    if entry["type"] != "custom_message" || entry["customType"] != "thalamus_resume" {
+        return None;
+    }
+    entry["details"]["trigger"]
+        .as_str()
+        .filter(|trigger| trigger.starts_with("promoted-"))
+}
+
+pub(crate) async fn promotion_started(
+    content: Option<&crate::runner::store::harness_content::ContentLocator>,
+    mid: &str,
+    trigger: &str,
+) -> bool {
+    promotion_tail(content, mid).await.is_some_and(|rows| {
+        rows.iter()
+            .rev()
+            .find(|row| {
+                promotion_trigger(&row.entry).is_some()
+                    || row.entry["type"] == "message" && row.entry["message"]["role"] == "user"
+            })
+            .is_some_and(|row| promotion_trigger(&row.entry) == Some(trigger))
+    })
+}
+
+async fn promotion_tail(
+    content: Option<&crate::runner::store::harness_content::ContentLocator>,
+    mid: &str,
+) -> Option<Vec<thalamus_harness_pi::content::Found>> {
+    use crate::runner::store::harness_content::ContentLocator;
+    let Some(ContentLocator::Pi { file, session }) = content else {
+        return None;
+    };
+    let (file, session, mid) = (file.clone(), session.clone(), mid.to_owned());
+    tokio::task::spawn_blocking(move || {
+        let mut journal = thalamus_harness_pi::content::Journal::new(&file, &session);
+        journal.path_after(Some(&mid)).ok().flatten()
+    })
+    .await
+    .ok()?
+}
+
 /// The encoding recorded with a delivery Pi never got because Pi refused the model its
 /// run names: the message id names that refusal ([`Host::refused_delivery`]), not an
 /// entry, and there is no part id.
@@ -2846,8 +2932,8 @@ impl Host for PiHeadHost {
         crate::runner::host::SteerHandoff::Delivered
     }
 
-    /// Pi stores a steer only when it takes the steer into its turn, just before the
-    /// model request that carries it, so a steer that landed is on its way to the model.
+    /// For an ordinary steer, the receipt follows the user entry Pi writes as it takes
+    /// the steer into its turn. The runner checks for a reply separately for promotions.
     fn landing_proves_step(&self) -> bool {
         true
     }

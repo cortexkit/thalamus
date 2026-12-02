@@ -253,6 +253,7 @@ LOCAL_HOST_BINARY = {
     # RPC steer and joins the turn after the tool's result, never inside it.
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_promoted_send_joins_the_turn_after_its_tools_result",
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_legacy_queue_promoted_send_joins_the_turn",
+    "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_resumes_a_stored_promotion_as_the_next_turn",
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_restarted_mid_turn_reads_pis_state_back",
     # The same on Pi: a turn in flight finishes under its run id after a start that opens
     # the store again and adopts the held Pi; Pi killed ends a run host_exited, its holder
