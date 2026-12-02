@@ -71,10 +71,12 @@ and rolling forward again can't recover them. A rollback to a build that predate
   of native entries excluded from history, so a run waiting to resume isn't resumed, and
   an excluded partial reply can reach the model.
 - **After rolling forward again:** an OpenCode 2 session the older build rewrote no
-  longer excludes those entries. On Pi, the reasoning seal of entries indexed before the
-  rollback can read differently, and a session whose record lost its reasoning-floor rule
-  falls back to the legacy reasoning rule. Each costs that session one prompt-cache
-  rewrite. Claude Code reads its exclusions from the session file again.
+  longer excludes those entries. On Pi, OpenAI reasoning indexed before the rollback can
+  be marked as signed again rather than encrypted, which changes how a compaction view may
+  edit around it. A session whose record lost its rule for which earlier reasoning a
+  request may still carry (its signed floor) falls back to the legacy rule. Each costs
+  that session one prompt-cache rewrite. Claude Code reads its exclusions from the
+  session file again.
 
 ### 2.1 The store's migration chains
 
