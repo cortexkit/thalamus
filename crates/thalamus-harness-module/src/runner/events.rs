@@ -2391,32 +2391,44 @@ impl Runner {
                 if read_host {
                     self.reattach_evidence.attached(session_ref, now);
                 }
+                use super::reattach_evidence::Due;
                 let due = self
                     .reattach_evidence
                     .due(session_ref, &send.delivery_id, now)
-                    .filter(|due| read_host || *due == super::reattach_evidence::Due::Now);
+                    .filter(|due| read_host || *due != Due::AtRead);
                 if let Some(due) = due {
-                    let shown = if read_host {
+                    let shown = if read_host && due != Due::CommitUnknown {
                         point_read = true;
                         self.reattach_shows(session_ref, guard, &session, &host.id, &receipt)
                             .await?
                     } else {
                         None
                     };
-                    let settle = match shown {
-                        Some(true) => false,
-                        Some(false) => true,
-                        None => due == super::reattach_evidence::Due::Now,
-                    };
-                    if shown == Some(true) {
-                        self.reattach_evidence.close(session_ref, &send.delivery_id);
-                    } else if settle {
+                    // Another pass can finish reading evidence while this one waits on
+                    // the host. Once unknown, the window stays open until a send write.
+                    let current_due =
+                        self.reattach_evidence
+                            .due(session_ref, &send.delivery_id, now);
+                    let retry = current_due == Some(Due::CommitUnknown);
+                    if retry
+                        || current_due.is_some()
+                            && (shown == Some(false) || (shown.is_none() && due == Due::Now))
+                    {
                         receipt = self.settle_reattached_unknown(&send.delivery_id, now)?;
                         reattach_settled = receipt.state == ReceiptState::OutcomeUnknown;
+                        if reattach_settled {
+                            self.reattach_evidence
+                                .keep_unknown(session_ref, &send.delivery_id);
+                        } else {
+                            self.reattach_evidence.close(session_ref, &send.delivery_id);
+                        }
+                        if !retry {
+                            tracing::info!(target: "runner", session = session_ref, send = %send.send_id,
+                                complete_read = shown.is_some(), settled = reattach_settled,
+                                "a prompt handed to a held host before the restart showed no landing after reattach; its outcome is unknown and it is never handed again");
+                        }
+                    } else if shown == Some(true) {
                         self.reattach_evidence.close(session_ref, &send.delivery_id);
-                        tracing::info!(target: "runner", session = session_ref, send = %send.send_id,
-                            complete_read = shown.is_some(), settled = reattach_settled,
-                            "a prompt handed to a held host before the restart showed no landing after reattach; its outcome is unknown and it is never handed again");
                     }
                 }
             }
@@ -3768,6 +3780,13 @@ impl Runner {
             drop(ledger);
             if !written {
                 return Err(runs_changed(session_ref));
+            }
+            if holder_managed {
+                for send in changed_sends.iter().map(|index| &sends[*index]) {
+                    if send.delivered.is_some() {
+                        self.reattach_evidence.close(session_ref, &send.delivery_id);
+                    }
+                }
             }
             if let Some(request_tokens) = length_refused {
                 self.length_refused(session_ref, request_tokens);

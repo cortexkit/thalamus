@@ -35,7 +35,8 @@ pub(crate) const REATTACH_EVIDENCE_WAIT_MS: u64 = 120_000;
 /// hasn't reopened it), and the bound doesn't run until it does.
 struct Window {
     reattached_at: Option<u64>,
-    deliveries: BTreeSet<String>,
+    // True once reattach evidence settles the receipt as unknown, until the send commits.
+    deliveries: BTreeMap<String, bool>,
 }
 
 /// Every held session's [`Window`], by runner session reference.
@@ -49,6 +50,8 @@ pub(super) enum Due {
     AtRead,
     /// The bound after reattach has passed: settle it now, read or not.
     Now,
+    /// Evidence already settled the receipt as unknown; retry writing the send.
+    CommitUnknown,
 }
 
 impl Windows {
@@ -71,7 +74,10 @@ impl Windows {
             .entry(session.to_owned())
             .or_insert(Window {
                 reattached_at,
-                deliveries,
+                deliveries: deliveries
+                    .into_iter()
+                    .map(|delivery| (delivery, false))
+                    .collect(),
             });
     }
 
@@ -93,8 +99,8 @@ impl Windows {
     pub(super) fn due(&self, session: &str, delivery: &str, now: u64) -> Option<Due> {
         let windows = self.0.lock().unwrap_or_else(|p| p.into_inner());
         let window = windows.get(session)?;
-        if !window.deliveries.contains(delivery) {
-            return None;
+        if *window.deliveries.get(delivery)? {
+            return Some(Due::CommitUnknown);
         }
         let reattached_at = window.reattached_at?;
         Some(
@@ -104,6 +110,16 @@ impl Windows {
                 Due::AtRead
             },
         )
+    }
+
+    pub(super) fn keep_unknown(&self, session: &str, delivery: &str) {
+        let mut windows = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(waiting_to_commit) = windows
+            .get_mut(session)
+            .and_then(|window| window.deliveries.get_mut(delivery))
+        {
+            *waiting_to_commit = true;
+        }
     }
 
     /// `delivery` of `session` needs no more settling: it settled, or the host showed it.

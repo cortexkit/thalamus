@@ -1177,18 +1177,58 @@ impl Runner {
         guard: &mut Option<SessionGuard>,
         holds_send_gate: bool,
     ) -> Result<bool, crate::Error> {
+        loop {
+            let Some((mut session, between_runs)) =
+                self.idle_change_session(session_ref, guard).await?
+            else {
+                return Ok(false);
+            };
+            if !between_runs
+                && session
+                    .change
+                    .pending
+                    .as_ref()
+                    .is_some_and(|p| p.tools_changed)
+            {
+                let Some((current, ())) = self
+                    .floor_catalog_io(
+                        session_ref,
+                        guard,
+                        &session,
+                        self.refresh_session_reasoning(&session),
+                    )
+                    .await?
+                else {
+                    continue;
+                };
+                if !self.quiescent(session_ref) {
+                    return Ok(false);
+                }
+                session = current;
+            }
+            return self
+                .apply_idle_change(session_ref, guard, holds_send_gate, session, between_runs)
+                .await;
+        }
+    }
+
+    async fn idle_change_session(
+        &self,
+        session_ref: &str,
+        guard: &mut Option<SessionGuard>,
+    ) -> Result<Option<(SessionRecord, bool)>, crate::Error> {
         let Some(session) = self.session(session_ref).map_err(|r| r.message)? else {
-            return Ok(false);
+            return Ok(None);
         };
         if self.tool_change_at_run_start(&session).is_some() {
-            return Ok(false);
+            return Ok(None);
         }
         if session.change.pending.is_none()
             && session.change.flush_requested
             && self.discovers_tools(&session)
         {
             // Keep an explicit flush until the request that actually rebuilds the prefix.
-            return Ok(false);
+            return Ok(None);
         }
         // Unchanged model input needs no idle-boundary work. Its generation advances
         // only when a run starts, not when a refresh or the idle sweep visits it.
@@ -1198,7 +1238,7 @@ impl Runner {
             .as_ref()
             .is_some_and(|pending| pending.surfaces().is_empty())
         {
-            return Ok(false);
+            return Ok(None);
         }
         // A host that installs its surface itself takes a pending change at its next
         // run's start (`run_start_surface`), never here, unless it takes a due change
@@ -1208,7 +1248,7 @@ impl Runner {
             && self.host_for(&session)?.reinstalls_in_place()
             && !between_runs
         {
-            return Ok(false);
+            return Ok(None);
         }
         let due = match &session.change.pending {
             Some(pending) => ready(&session, pending, self.now()),
@@ -1222,7 +1262,7 @@ impl Runner {
             || session.expired_at.is_some()
             || !self.quiescent(session_ref)
         {
-            return Ok(false);
+            return Ok(None);
         }
         let host = session.host.clone().expect("host checked above");
         let state = self
@@ -1233,15 +1273,26 @@ impl Runner {
             )
             .await?;
         if !matches!(state, Ok((host::HostState::Idle, _))) || !self.quiescent(session_ref) {
-            return Ok(false);
+            return Ok(None);
         }
         // Re-read under the guard: the host reads above ran without it.
-        let Some(mut session) = self.session(session_ref).map_err(|r| r.message)? else {
-            return Ok(false);
+        let Some(session) = self.session(session_ref).map_err(|r| r.message)? else {
+            return Ok(None);
         };
         if self.tool_change_at_run_start(&session).is_some() {
-            return Ok(false);
+            return Ok(None);
         }
+        Ok(Some((session, between_runs)))
+    }
+
+    async fn apply_idle_change(
+        &self,
+        session_ref: &str,
+        guard: &mut Option<SessionGuard>,
+        holds_send_gate: bool,
+        mut session: SessionRecord,
+        between_runs: bool,
+    ) -> Result<bool, crate::Error> {
         let declared_before = billing::declared_part(&session);
         let Some(pending) = session.change.pending.clone() else {
             // A flush with nothing pending: the next request freezes the host's
@@ -1276,9 +1327,6 @@ impl Runner {
         }
         // A host that takes changes between runs is not restarted: it puts the new tools
         // on its process before the next prompt reaches it.
-        if pending.tools_changed {
-            self.refresh_session_reasoning(&session).await;
-        }
         if pending.tools_changed && !between_runs {
             match self.restart_with(session_ref, &mut session, &pending).await {
                 Ok(registrations) => {
@@ -1938,19 +1986,33 @@ impl Runner {
         reason: &str,
         pi_names: Option<Vec<String>>,
     ) -> Result<Value, Refusal> {
-        let _guard = self.lock(session_ref).await;
-        let mut session = self
-            .session(session_ref)?
-            .ok_or_else(|| Refusal::invalid("session_id"))?;
-        let catalog = self.offered_catalog(session_ref, &session, Some(generation))?;
-        if verified
-            && (catalog.is_some()
-                || session.change.pending.as_ref().is_some_and(|pending| {
-                    pending.generation == generation && pending.tools_changed
-                }))
-        {
-            self.refresh_session_reasoning(&session).await;
-        }
+        let mut guard = Some(self.lock(session_ref).await);
+        let (mut session, catalog) = loop {
+            let session = self
+                .session(session_ref)?
+                .ok_or_else(|| Refusal::invalid("session_id"))?;
+            let catalog = self.offered_catalog(session_ref, &session, Some(generation))?;
+            if !verified
+                || !(catalog.is_some()
+                    || session.change.pending.as_ref().is_some_and(|pending| {
+                        pending.generation == generation && pending.tools_changed
+                    }))
+            {
+                break (session, catalog);
+            }
+            if let Some((current, ())) = self
+                .floor_catalog_io(
+                    session_ref,
+                    &mut guard,
+                    &session,
+                    self.refresh_session_reasoning(&session),
+                )
+                .await?
+            {
+                let catalog = self.offered_catalog(session_ref, &current, Some(generation))?;
+                break (current, catalog);
+            }
+        };
         if let Some(catalog) = &catalog {
             if !verified {
                 self.store

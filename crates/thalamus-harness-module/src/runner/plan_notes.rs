@@ -722,9 +722,33 @@ impl Runner {
         start: RunStart,
         thinking: Option<super::ThinkingMode>,
     ) -> Result<bool, Refusal> {
-        let _guard = self.lock(session_ref).await;
-        let Some(mut session) = self.session(session_ref)? else {
-            return Ok(false);
+        let mut guard = Some(self.lock(session_ref).await);
+        let (mut session, binds) = loop {
+            let Some(session) = self.session(session_ref)? else {
+                return Ok(false);
+            };
+            let previous = session
+                .change
+                .last_request
+                .as_ref()
+                .and_then(|mark| mark.route.as_deref());
+            let Some((provider, model)) = route
+                .filter(|_| previous.is_some() && previous != route)
+                .and_then(|route| route.split_once('/'))
+            else {
+                break (session, false);
+            };
+            if let Some((current, fact)) = self
+                .floor_catalog_io(
+                    session_ref,
+                    &mut guard,
+                    &session,
+                    self.preserved_reasoning(provider, model),
+                )
+                .await?
+            {
+                break (current, super::signed_floor::binds(Some(model), fact));
+            }
         };
         let requested =
             start == RunStart::Runner && self.run_requested(session_ref, &session.change);
@@ -819,15 +843,7 @@ impl Runner {
         // (llm-runner §11.1.1). That also retires reasoning from before a tool change this
         // build never saw. The route only counts as switched against one a request of this
         // session went to before, so a restart or a deploy never moves the floor.
-        let switched = if let Some((provider, model)) = route
-            .filter(|_| route_changed)
-            .and_then(|route| route.split_once('/'))
-        {
-            let fact = self.preserved_reasoning(provider, model).await;
-            super::signed_floor::binds(Some(model), fact)
-        } else {
-            false
-        };
+        let switched = route_changed && binds;
         let standalone_flush =
             discovers && session.change.flush_requested && session.change.pending.is_none();
         if standalone_flush {

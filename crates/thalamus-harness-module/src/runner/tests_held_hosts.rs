@@ -1184,6 +1184,46 @@ async fn a_prompt_a_reattached_held_host_shows_nothing_of_settles_unknown_at_the
     assert_eq!(run_state(&f, &first["run_id"]), "interrupted");
 }
 
+#[tokio::test]
+async fn reattach_retries_a_send_settlement_discarded_after_the_ledger_changed() {
+    let mut f = held_fixture();
+    let key = owner().session_ref().unwrap();
+    let sent = queued_behind_a_turn(&f).await;
+    let run = &sent["run_id"];
+    let host = f.host.only();
+    f.host
+        .sessions
+        .lock()
+        .unwrap()
+        .get_mut(&host)
+        .unwrap()
+        .inbox
+        .clear();
+    f.host.answer(&host, "first answer");
+
+    f.restart();
+    crate::wire::sweep_in_flight(&f.ledger, &f.runner.held_host_sessions().unwrap()).unwrap();
+    assert_eq!(receipt(&f, run).state, ReceiptState::HandedToHost);
+    let conn = rusqlite::Connection::open(f._dir.path().join("store.db")).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER reject_unknown_send BEFORE UPDATE ON harness_runner_send
+         WHEN json_extract(NEW.record,'$.delivered.as')='unknown'
+         BEGIN SELECT RAISE(ABORT,'fixture rejects unknown send settlement'); END;",
+    )
+    .unwrap();
+    f.runner.recover().await.unwrap();
+    assert_eq!(receipt(&f, run).state, ReceiptState::OutcomeUnknown);
+    assert_eq!(delivered(&f, run), None);
+    assert_eq!(run_state(&f, run), "pending");
+
+    conn.execute_batch("DROP TRIGGER reject_unknown_send")
+        .unwrap();
+    f.observe(&key).await;
+    assert_eq!(delivered(&f, run).as_deref(), Some("unknown"));
+    assert_eq!(run_state(&f, run), "interrupted");
+    assert_eq!(given_to_host(&f, "queued prompt"), 0);
+}
+
 /// When no read of the reattached held host completes (it can't be asked what it holds),
 /// the prompt it was handed before the restart settles `outcome_unknown` 120 s after
 /// reattach, not before, and the send queued behind it goes ahead.

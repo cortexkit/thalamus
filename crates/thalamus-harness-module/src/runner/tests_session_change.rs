@@ -223,6 +223,21 @@ async fn a_model_selected_during_an_observation_pass_survives_its_write() {
     assert_eq!(pass.last_activity, original.last_activity + 1);
 }
 
+#[tokio::test]
+async fn a_restart_exclusion_during_an_observation_pass_survives_its_write() {
+    let (f, reference) = idle_session().await;
+    let original = f.runner.session(&reference).unwrap().unwrap();
+    let mut stored = original.clone();
+    stored.excluded_message_ids.insert("abandoned-reply".into());
+    let mut pass = original.clone();
+    pass.last_activity += 1;
+
+    super::events::carry_concurrent_writes(&original, &stored, &mut pass);
+
+    assert!(pass.excluded_message_ids.contains("abandoned-reply"));
+    assert_eq!(pass.last_activity, original.last_activity + 1);
+}
+
 /// A head's adoption. `session.adopt` records the head's owner while an observation pass
 /// waits on the host (one starts as soon as the head's Pi reports its state at attach);
 /// the pass's write must not put back the owner from before, which would refuse the

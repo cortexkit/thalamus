@@ -320,6 +320,33 @@ impl Runner {
         self.session_io_check(reference, guard, work, Scope::Host, caller)
     }
 
+    /// Read the catalog outside the session lock. A plan or route change invalidates
+    /// the decision that requested the fact, even if the host is still the same.
+    pub(super) async fn floor_catalog_io<T>(
+        &self,
+        reference: &str,
+        guard: &mut Option<SessionGuard>,
+        before: &super::SessionRecord,
+        work: impl std::future::Future<Output = T>,
+    ) -> Result<Option<(super::SessionRecord, T)>, crate::Error> {
+        let fact = match self.session_io_host(reference, guard, work).await {
+            Ok(fact) => fact,
+            Err(error) if stale(&error) => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        let latest = self.session(reference).map_err(|error| error.message)?;
+        Ok(latest
+            .filter(|latest| {
+                latest.baseline.applied_generation == before.baseline.applied_generation
+                    && latest.plan_identity == before.plan_identity
+                    && latest.change == before.change
+                    && latest.frozen == before.frozen
+                    && latest.host_model == before.host_model
+                    && latest.launch.model == before.launch.model
+            })
+            .map(|latest| (latest, fact)))
+    }
+
     async fn session_io_check<T>(
         &self,
         reference: &str,

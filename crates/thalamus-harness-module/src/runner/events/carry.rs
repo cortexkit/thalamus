@@ -27,7 +27,6 @@ pub(crate) fn carry_concurrent_writes(
         readers: _,
         step_items: _,
         launch: _,
-        launch_commit: _,
         frozen: _,
         registrations: _,
         registrations_generation: _,
@@ -44,6 +43,7 @@ pub(crate) fn carry_concurrent_writes(
         retention_policy: _,
         released: _,
         compaction: _,
+        excluded_message_ids: _,
         // `session.adopt` of a head records its owner.
         owner: _,
         awaiting_adopt: _,
@@ -72,7 +72,8 @@ pub(crate) fn carry_concurrent_writes(
         hosted_since: _,
         // Written only by `move-sessions`, with the module stopped.
         imported_calls: _,
-        excluded_message_ids: _,
+        // The store consumes `launch_commit`; it is not part of the stored record.
+        launch_commit: _,
         // Kept by the store's session transaction, whatever a writer's copy holds.
         history_version: _,
     } = stored;
@@ -119,6 +120,7 @@ pub(crate) fn carry_concurrent_writes(
     carry!(awaiting_adopt);
     carry!(parked_recovery);
     carry!(restore_recovery);
+    carry!(excluded_message_ids);
     // A plan change replaces the item's composition, or adds an item to a session that
     // had none; the pass itself never changes it.
     carry!(compaction);

@@ -2547,7 +2547,7 @@ impl Runner {
             }
             Err(error) => {
                 tracing::warn!(target: "runner", session = session_ref, reason, %error,
-                    "a model-step refusal was not recorded: the session's runs could not be read");
+                    "a model-step refusal could not be recorded");
             }
         }
     }
@@ -2576,15 +2576,15 @@ impl Runner {
         let Some((run_id, state)) = run else {
             return Ok(false);
         };
-        tracing::info!(target: "runner", session = session_ref, run = %run_id, state,
+        let refusal = StepRefusal {
+            run_id,
+            reason: reason.to_owned(),
+        };
+        self.store.write(session_ref, |tx| {
+            tx.set_step_refusal(Some(&refusal), self.now())
+        })?;
+        tracing::info!(target: "runner", session = session_ref, run = %refusal.run_id, state,
             reason, "a step refusal is recorded against its run");
-        self.set_step_refusal(
-            session_ref,
-            Some(StepRefusal {
-                run_id,
-                reason: reason.to_owned(),
-            }),
-        );
         Ok(true)
     }
 

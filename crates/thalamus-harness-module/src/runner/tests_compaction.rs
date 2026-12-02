@@ -5,6 +5,37 @@ use crate::runner::stand_in::{fixture, owner, Fixture};
 use crate::sqlite_integer::read_u64;
 use std::sync::atomic::Ordering;
 
+#[tokio::test]
+async fn recording_a_step_refusal_reports_the_store_error() {
+    let f = fixture();
+    let reference = owner().session_ref().unwrap();
+    f.call(&owner(), "session.send", send("hello", "failed-refusal"))
+        .await
+        .unwrap();
+    f.handover_finished(&reference).await;
+    f.observe(&reference).await;
+    let run_id = f.runner.active_run_id(&reference).unwrap();
+    let conn = rusqlite::Connection::open(f._dir.path().join("store.db")).unwrap();
+    conn.execute_batch(
+        "CREATE TRIGGER reject_refusal BEFORE INSERT ON harness_runner_step_refusals
+         BEGIN SELECT RAISE(ABORT,'fixture rejects step refusal'); END;",
+    )
+    .unwrap();
+    let error = f
+        .runner
+        .record_step_refusal(&reference, "transcript_unreadable")
+        .unwrap_err();
+    assert!(error.to_string().contains("fixture rejects step refusal"));
+    assert_eq!(f.runner.step_refusal(&reference), None);
+
+    conn.execute_batch("DROP TRIGGER reject_refusal").unwrap();
+    assert!(f
+        .runner
+        .record_step_refusal(&reference, "transcript_unreadable")
+        .unwrap());
+    assert_eq!(f.runner.step_refusal(&reference).unwrap().run_id, run_id);
+}
+
 /// A host that renders compaction and lists a Pi session's journal rows, so the
 /// runner's compaction notices and steps run against it. It takes no prompts.
 #[derive(Default)]

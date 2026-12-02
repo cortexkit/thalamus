@@ -2,6 +2,9 @@ use super::*;
 use crate::compaction::client::Error;
 use crate::runner::{stand_in, RunRecord};
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use tokio::sync::oneshot;
+
+type Pause = (oneshot::Sender<()>, oneshot::Receiver<()>);
 
 #[derive(Default)]
 pub(crate) struct Fusiform {
@@ -10,6 +13,7 @@ pub(crate) struct Fusiform {
     pub down: AtomicBool,
     version: AtomicI64,
     pub calls: Mutex<Vec<Value>>,
+    pause_next_get: Mutex<Option<Pause>>,
 }
 
 #[async_trait::async_trait]
@@ -17,6 +21,13 @@ impl Transport for Fusiform {
     async fn request(&self, body: Vec<u8>, _: Duration) -> Result<Vec<u8>, Error> {
         let body: Value = serde_json::from_slice(&body).unwrap();
         self.calls.lock().unwrap().push(body.clone());
+        if body["name"] == "catalog.get" {
+            let pause = self.pause_next_get.lock().unwrap().take();
+            if let Some((entered, release)) = pause {
+                entered.send(()).unwrap();
+                release.await.unwrap();
+            }
+        }
         if self.down.load(Ordering::SeqCst) {
             return Err(Error::Unavailable);
         }
@@ -141,6 +152,76 @@ async fn start(f: &stand_in::Fixture) -> RunRecord {
     f.observe(&reference).await;
     let session = f.runner.session(&reference).unwrap().unwrap();
     f.runner.request_run(&reference, &session).unwrap().unwrap()
+}
+
+#[tokio::test]
+async fn route_reconcile_allows_a_send_during_catalog_io_and_rechecks_the_route() {
+    use super::super::plan_notes::RunStart;
+
+    let f = stand_in::fixture();
+    start(&f).await;
+    let owner = stand_in::owner();
+    let reference = owner.session_ref().unwrap();
+    f.host.answer(&f.host.only(), "first answer");
+    f.observe(&reference).await;
+    f.runner
+        .run_start_reconcile(
+            &reference,
+            Some("anthropic/claude-opus-5-5"),
+            None,
+            RunStart::Runner,
+        )
+        .await
+        .unwrap();
+    assert!(f.runner.stored_floor(&reference).is_none());
+
+    let fusiform = Arc::new(Fusiform::default());
+    *fusiform.preserved_reasoning.lock().unwrap() = Some(true);
+    let (entered, reading) = oneshot::channel();
+    let (release, paused) = oneshot::channel();
+    *fusiform.pause_next_get.lock().unwrap() = Some((entered, paused));
+    f.runner.set_effort_catalog(Catalog::new(fusiform));
+
+    let route = "anthropic/claude-sonnet-5";
+    let (result, send) = tokio::join!(
+        f.runner
+            .run_start_reconcile(&reference, Some(route), None, RunStart::Runner),
+        async {
+            tokio::time::timeout(Duration::from_secs(5), reading)
+                .await
+                .unwrap()
+                .unwrap();
+            let send = tokio::time::timeout(
+                Duration::from_secs(5),
+                f.call(
+                    &owner,
+                    "session.send",
+                    super::super::tests::send("second", "second"),
+                ),
+            )
+            .await;
+            if send.is_ok() {
+                // Another writer already recorded this route. The waiting reconcile
+                // must no longer treat it as a route switch that moves the floor.
+                let _guard = f.runner.lock(&reference).await;
+                let mut session = f.runner.session(&reference).unwrap().unwrap();
+                session.change.last_request.as_mut().unwrap().route = Some(route.into());
+                f.runner
+                    .store
+                    .write(&reference, |tx| tx.put_session(&session, f.runner.now()))
+                    .unwrap();
+            }
+            release.send(()).unwrap();
+            send
+        },
+    );
+    send.expect("catalog read held the session lock across a send")
+        .unwrap();
+    result.unwrap();
+    assert!(
+        f.runner.stored_floor(&reference).is_none(),
+        "a stale route decision moved the floor"
+    );
 }
 
 /// Pause the stand-in before it records the delivery, so tests can choose when
