@@ -92,7 +92,8 @@ The module:
   for the same provider and model for the life of the run;
 - calls tool providers (`tool-provider/v1`) for the plan's catalogs and tool calls,
   step-transform providers for `pre_user` hooks, and Fusiform (`catalog.get`,
-  `catalog.status`) for whether a model keeps its prompt cache across effort changes.
+  `catalog.status`) for whether a model keeps its prompt cache across effort changes
+  and preserves signed reasoning.
 
 For a Pi head, it also asks Prefrontal core for the head's plan when the head attaches
 (`runner_head.attach`). Flags, configuration and health are in the
@@ -459,15 +460,20 @@ the [data model](docs/data-model.md) and [deploy and roll back](docs/deploy-and-
   notice says why the module stops. On a `restart`, the user setting `carry_containment`
   allows the module to keep its held hosts for the next instance. The daemon must also
   be configured to keep the containment, and the next build must be able to adopt every
-  held host. When those conditions hold, Claude Code's
-  active runs end `interrupted`/`runner_shutdown` and each `claude` is stopped; every other
-  session's runs stay open, and the OpenCode 2 servers and the hosted Pi heads are let go
-  to their holders for the next instance to adopt with their turns in flight. A restart
-  that cannot keep its hosts, or any other stop, ends the hosts: the Pi heads are closed
-  to new runs and dispatch, every active run ends `interrupted`/`runner_shutdown` (the
-  seal takes at most 5 s), and only then is each host stopped, for a held host through
-  a stop its holder accepts only from the newest module instance; a run the seal didn't reach ends `runner_shutdown` at the
-  next start, from the holder's record of that stop. Either way the stop ends
+  held host. When those conditions hold, each `claude` is stopped and its active runs
+  are sealed as cut; every other session's runs stay open, and the OpenCode 2 servers
+  and the hosted Pi heads are let go to their holders for the next instance to adopt
+  with their turns in flight. A restart that cannot keep its hosts, or any other stop,
+  ends the hosts: the Pi heads are closed to new runs and dispatch, every active run is
+  sealed as cut (the seal takes at most 5 s), and only then is each host stopped, for a
+  held host through a stop its holder accepts only from the newest module instance; a
+  run the seal didn't reach is sealed at the next start, from the holder's record of
+  that stop. A run sealed as cut, here or when its host ends under it, keeps its run id
+  and shows as waiting on the runner (`restart`); the next instance replays its cut
+  step from the stored records, without the half-written reply. It ends `interrupted`
+  instead when a tool call was in flight (its outcome is unknown), when the same step is
+  cut a third time (`restart_loop`) or after an hour's wait (`restart_expired`), and
+  `cancelled` when its owner had asked to cancel it. Either way the stop ends
   within 20 s of the end of the control connection, whatever deadline the notice named
   (that deadline is how long the daemon waits for the module's routes to go quiet); then the
   ledger is swept again (as at a start for a stop that keeps the hosts, every in-flight

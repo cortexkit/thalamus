@@ -90,7 +90,7 @@ checks serially on a 16-core Linux machine (or one named part) from a clean chec
 `thalamus-high-water`, workspace tests, the `keeper-test-seams` `host_supervisor`
 start-gap test, `cargo nextest` on `real_daemon_e2e` with `THALAMUS_SUBCONSCIOUS_ROOT`,
 npm typechecks and `node --test` suites, repository probes (`ckdev_test_names.py`,
-`ignored_unit_tests.py`, `file_sizes.py`, `no_duplicate_subc.py`,
+`ignored_unit_tests.py`, `file_sizes.py`, `path_lengths.py`, `no_duplicate_subc.py`,
 `no_external_path_deps.py`), the `.cortexkit/` layout check, and the Python unit
 suites in `ci.yml` except the pin-reachability suite. The subconscious checkout must contain the
 daemon commit pinned in `Cargo.toml`'s `[workspace.metadata.subc-test-daemon]`.
@@ -157,6 +157,7 @@ Tests that inject holder failures also require `THALAMUS_TEST_HOLDER_IMAGE` to n
 | `probes/no_external_path_deps.py` | A Cargo path dependency outside this repository. |
 | `probes/ignored_unit_tests.py` | An `#[ignore]`d unit test that is not in its register: neither `cargo test` nor the nextest slice would run it. |
 | `probes/file_sizes.py` | A tracked Rust, TypeScript, MJS or Python source file at 5,000 lines or more, or a baselined oversized file that grows. Exemptions use specific test names and test, fixture, vendor or generated paths, or a recognized generated-file header. |
+| `probes/path_lengths.py` | A tracked path over 160 UTF-16 code units, reserving room for Windows checkouts. |
 | `probes/ckdev_test_names.py` | An integration test that launches a production-named binary instead of a `ckdev-` copy. |
 | `probes/rollback_floor_check.py` | A build whose migration chains the rollback build could not follow (run at deploy; its tests run in CI). |
 

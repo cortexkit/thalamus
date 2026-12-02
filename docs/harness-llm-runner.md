@@ -554,6 +554,26 @@ there is one, and otherwise places the note according to the provider's message-
   a request refused by the gateway also counts a step without usage: Claude Code
   writes its own error row for the request the gateway answered itself.
 
+### Runs cut by a restart
+
+A run whose model step is cut by a module restart, a daemon cut or its host ending is
+not ended. It keeps its `run_id`, stays active, and shows `awaits {party: "runner",
+reason: "restart"}` until it continues. When the module and the host are back, the
+runner replays the cut step from the stored history, leaving out the half-written
+reply, so the model sees the same request it was answering.
+
+The run ends instead when continuing could repeat or lose work:
+
+- `interrupted`, with the stop's reason, when a tool call was in flight at the cut,
+  since its outcome is unknown;
+- `interrupted` with `restart_loop` when the same step is cut a third time;
+- `interrupted` with `restart_expired` after an hour without continuing;
+- `cancelled` when its owner had asked to cancel it.
+
+An OpenCode 2 server or a hosted Pi that a module restart keeps running is not cut at
+all, because the host makes the model request itself. A Claude Code session, whose
+requests pass through the module, is started again on its session file.
+
 ## Structured results (`structured_output`)
 
 On OpenCode 2, Claude Code and send-started Pi sessions a send may carry `structured_output {mode, schema, name?}`
