@@ -113,11 +113,10 @@ pub(crate) fn of_run(error: &Value) -> Option<MediaOver> {
     if error["provider_code"] != provider_codes::MEDIA_LIMIT_EXCEEDED {
         return None;
     }
-    let limit: MediaLimit = serde_json::from_value(error["detail"]["limit"].clone()).ok()?;
+    let error: RunError = serde_json::from_value(error.clone()).ok()?;
+    let limit = error.media_limit_detail()?.limit;
     let (actual, value) = if limit == MediaLimit::Count {
-        error["message"]
-            .as_str()
-            .and_then(anthropic_count)
+        anthropic_count(&error.message)
             .map_or((None, None), |(actual, value)| (Some(actual), Some(value)))
     } else {
         (None, None)

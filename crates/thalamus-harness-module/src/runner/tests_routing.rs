@@ -22,6 +22,35 @@ async fn started(admitted: bool) -> (super::super::stand_in::Fixture, Binding, S
     started_with_account_reuse(admitted, true).await
 }
 
+#[tokio::test]
+async fn run_status_preserves_a_stored_routing_error_with_open_detail() {
+    let (f, binding, session, _) = started(false).await;
+    let id = f.runner.active_run_id(&session).unwrap();
+    let error = json!({
+        "class": "transient",
+        "message": "no account could be chosen for this request",
+        "provider_code": "account_selection_refused",
+        "routing_code": "no_route",
+        "detail": {"reason": "capacity", "waiting": 4, "resets_at_ms": FAILED_AT},
+    });
+    f.runner
+        .store
+        .write(&session, |tx| {
+            let mut run = tx.run::<RunRecord>(&id)?.unwrap();
+            run.state = "error".into();
+            run.error = Some(error.clone());
+            run.ended_at = Some(FAILED_AT);
+            tx.put_run_state(&id, &run)
+        })
+        .unwrap();
+    let status = f
+        .call(&binding, "run.status", json!({"run_id":id}))
+        .await
+        .unwrap();
+    assert_eq!(status["state"], "error", "{status}");
+    assert_eq!(status["error"], error, "{status}");
+}
+
 async fn started_with_account_reuse(
     admitted: bool,
     enable_reuse: bool,
