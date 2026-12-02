@@ -31,6 +31,16 @@ async fn real_opencode2_omits_a_cut_tool_before_continuing_the_turn() {
         None,
     )
     .await;
+    // Recording step records makes the plugin render every request in full and compare
+    // its counted numbers with the plan's; a joined request would skip that comparison.
+    let records = rig.root.join("cut-tool-step-records");
+    std::fs::create_dir_all(rig.root.join("opencode2-server/state")).unwrap();
+    std::fs::write(
+        rig.root
+            .join("opencode2-server/state/thalamus-step-records.json"),
+        json!({"until_ms": u64::MAX / 2, "dir": records}).to_string(),
+    )
+    .unwrap();
     let binding = rig.binding("ses_cut_tool_stream");
     let mut managed = plan(&["aft", "prefrontal-core"]);
     managed["compaction_item"] = json!({"provider":"magic-context","preset":"head"});
@@ -141,15 +151,41 @@ async fn real_opencode2_omits_a_cut_tool_before_continuing_the_turn() {
 
     assert_eq!(part["omitted"], true, "first notice's cut tool: {part}");
     assert!(part["tag"].is_null(), "first notice's cut tool: {part}");
+    // The plugin sends each render's report after its request has gone out.
+    let compared = || {
+        reports
+            .0
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|fields| {
+                fields.get("session") == Some(&native) && fields["message"] == "step numbers"
+            })
+            .count()
+    };
+    let _ = tokio::time::timeout(Duration::from_secs(10), async {
+        while compared() < 2 {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await;
     {
         let comparisons = reports.0.lock().unwrap();
         let own: Vec<_> = comparisons
             .iter()
             .filter(|fields| fields.get("session") == Some(&native))
             .collect();
-        assert!(own.len() >= 2, "{comparisons:?}");
+        // The first request, and the continuation that carries the cut row.
         assert!(
-            own.iter().all(|fields| fields["message"] == "step numbers"),
+            own.iter()
+                .filter(|fields| fields["message"] == "step numbers")
+                .count()
+                >= 2,
+            "{comparisons:?}"
+        );
+        assert!(
+            !own.iter()
+                .any(|fields| fields["message"] == "step numbers differ"),
             "{comparisons:?}"
         );
     }

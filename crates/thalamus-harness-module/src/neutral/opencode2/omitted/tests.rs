@@ -68,10 +68,10 @@ fn a_finished_reply_does_not_apply_cut_filters() {
 fn a_failed_reply_is_settled_once_none_of_its_calls_is_unfinished() {
     let row = |status: &str| {
         json!({"type":"assistant", "finish":"error", "error":{"type":"provider.transport"},
-            "content":[
-                {"type":"tool", "time":{"ran":1}, "state":{"status":"completed"}},
-                {"type":"tool", "state":{"status":status}}
-            ]})
+        "content":[
+            {"type":"tool", "time":{"ran":1}, "state":{"status":"completed"}},
+            {"type":"tool", "state":{"status":status}}
+        ]})
     };
     assert!(failed_and_settled(&row("error")));
     for unfinished in ["streaming", "pending", "running"] {

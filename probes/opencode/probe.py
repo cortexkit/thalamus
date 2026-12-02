@@ -475,6 +475,10 @@ class Mock(BaseHTTPRequestHandler):
             ]
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
+        if reset:
+            # Promise more body than is sent, so the reset below reads to the host as a
+            # connection lost mid-response, not as a body that simply ended early.
+            self.send_header("Content-Length", "999999")
         self.end_headers()
         payload = "".join("event: %s\ndata: %s\n\n" % (name, json.dumps(data)) for name, data in events)
         try:

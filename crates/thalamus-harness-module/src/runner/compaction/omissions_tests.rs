@@ -15,18 +15,18 @@ use crate::runner::RunRecord;
 fn failed_reply(n: usize, at: u64) -> Value {
     let reset = json!({"type": "provider.transport", "message": "Connection reset by peer"});
     json!({"id": mid(n), "type": "assistant", "finish": "error", "error": reset,
-        "time": {"created": at, "completed": at + 3},
-        "content": [
-            {"type": "reasoning", "text": "Checking the example first."},
-            {"type": "tool", "id": "call_ran", "name": "bash",
-                "time": {"created": at, "ran": at + 1, "completed": at + 2},
-                "state": {"status": "completed",
-                    "input": {"command": "printf ran", "description": "Print a marker"},
-                    "content": [{"type": "text", "text": "ran"}]}},
-            {"type": "tool", "id": "call_unrun", "name": "bash",
-                "time": {"created": at + 2, "completed": at + 3},
-                "state": {"status": "error", "error": reset, "input": {}}},
-        ]})
+    "time": {"created": at, "completed": at + 3},
+    "content": [
+        {"type": "reasoning", "text": "Checking the example first."},
+        {"type": "tool", "id": "call_ran", "name": "bash",
+            "time": {"created": at, "ran": at + 1, "completed": at + 2},
+            "state": {"status": "completed",
+                "input": {"command": "printf ran", "description": "Print a marker"},
+                "content": [{"type": "text", "text": "ran"}]}},
+        {"type": "tool", "id": "call_unrun", "name": "bash",
+            "time": {"created": at + 2, "completed": at + 3},
+            "state": {"status": "error", "error": reset, "input": {}}},
+    ]})
 }
 
 fn part<'a>(entry: &'a Value, call_id: &str) -> &'a Value {
@@ -69,10 +69,7 @@ async fn a_failed_newest_reply_is_handed_over_with_its_unrun_call_omitted() {
         .push(COMPACTION_OMITTED_PARTS_PROVIDES.into());
     let (system, tools) = surface();
     rig.set_up(&system, &tools).await;
-    assert!(rig
-        .compaction()
-        .sessions
-        .has_omitted_declaration(&rig.key));
+    assert!(rig.compaction().sessions.has_omitted_declaration(&rig.key));
 
     // The failed reply is the session's newest row, and the run that wrote it is still
     // active: OpenCode goes on with the turn in a new message because a call had run.

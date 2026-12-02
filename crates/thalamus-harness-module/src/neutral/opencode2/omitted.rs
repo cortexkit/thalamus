@@ -19,7 +19,10 @@ pub(crate) fn failed_and_settled(row: &Value) -> bool {
         && !row["error"].is_null()
         && super::array(&row["content"]).iter().all(|item| {
             item["type"] != "tool"
-                || matches!(item["state"]["status"].as_str(), Some("completed" | "error"))
+                || matches!(
+                    item["state"]["status"].as_str(),
+                    Some("completed" | "error")
+                )
         })
 }
 
