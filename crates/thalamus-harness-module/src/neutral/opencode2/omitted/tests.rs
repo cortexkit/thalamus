@@ -63,3 +63,21 @@ fn a_finished_reply_does_not_apply_cut_filters() {
     row["content"][2]["text"] = json!("\u{0085}");
     assert_eq!(replay_omissions(&row), [true, false, false]);
 }
+
+#[test]
+fn a_failed_reply_is_settled_once_none_of_its_calls_is_unfinished() {
+    let row = |status: &str| {
+        json!({"type":"assistant", "finish":"error", "error":{"type":"provider.transport"},
+            "content":[
+                {"type":"tool", "time":{"ran":1}, "state":{"status":"completed"}},
+                {"type":"tool", "state":{"status":status}}
+            ]})
+    };
+    assert!(failed_and_settled(&row("error")));
+    for unfinished in ["streaming", "pending", "running"] {
+        assert!(!failed_and_settled(&row(unfinished)), "{unfinished}");
+    }
+    let mut unfailed = row("error");
+    unfailed.as_object_mut().unwrap().remove("error");
+    assert!(!failed_and_settled(&unfailed));
+}

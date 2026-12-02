@@ -1,5 +1,5 @@
 use super::*;
-use crate::neutral::opencode2::omitted::cut;
+use crate::neutral::opencode2::omitted::{cut, failed_and_settled};
 use crate::runner::RunRecord;
 
 impl Runner {
@@ -31,7 +31,12 @@ impl Runner {
             let Some(mid) = row["id"].as_str() else {
                 continue;
             };
+            // A failed row is final as soon as OpenCode stores its error, even while it is
+            // the session's newest row and its run goes on. Deciding then means the first
+            // notice that carries it already marks its unrun calls omitted, so they never
+            // take a number the plugin's count leaves out.
             let final_row = index + 1 < rows.len()
+                || failed_and_settled(row)
                 || self.store.read(session_ref, |tx| {
                     let Some(run) = tx
                         .entry_index_by_mid(&session.lineage, mid)?

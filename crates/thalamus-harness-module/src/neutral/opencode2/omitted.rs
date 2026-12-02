@@ -8,6 +8,21 @@ pub(crate) fn cut(row: &Value) -> bool {
     row["type"] == "assistant" && (!row["error"].is_null() || row["finish"].is_null())
 }
 
+/// Whether a cut reply is final without anything stored after it. OpenCode 2.4.3 sets
+/// an assistant message's `error` only when the step fails, after every call in it has
+/// ended, and writes nothing to that message afterwards: a retry or continuation goes
+/// into a new message. A call still streaming or running means the step hasn't failed
+/// yet, or the message was abandoned and OpenCode closes the call at the next turn, so
+/// the row can still change.
+pub(crate) fn failed_and_settled(row: &Value) -> bool {
+    row["type"] == "assistant"
+        && !row["error"].is_null()
+        && super::array(&row["content"]).iter().all(|item| {
+            item["type"] != "tool"
+                || matches!(item["state"]["status"].as_str(), Some("completed" | "error"))
+        })
+}
+
 /// One decision per stored item, in content order. IDs in the neutral entry
 /// are positions in this array, even when an empty text item isn't mapped.
 pub(crate) fn replay_omissions(row: &Value) -> Vec<bool> {

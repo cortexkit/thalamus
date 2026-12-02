@@ -3209,6 +3209,8 @@ pub(crate) mod numbers;
 mod numbers_tests;
 mod omissions;
 #[cfg(test)]
+mod omissions_tests;
+#[cfg(test)]
 mod pi_seal_tests;
 pub(crate) mod read_retry;
 #[cfg(test)]

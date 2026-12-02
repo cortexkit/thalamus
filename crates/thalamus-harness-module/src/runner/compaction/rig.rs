@@ -665,16 +665,22 @@ impl Rig {
     /// entry represents a send stored separately from its tool result. Each inserted
     /// entry advances the ordinals of all subsequent entries by one.
     pub fn index_with(&self, extra: &[(usize, &str)]) {
-        self.index_with_digests(extra);
+        self.index_with_digests(extra, None);
+    }
+
+    /// [`Self::index`], with each newly indexed message written by run `run_id`, as the
+    /// intake records the run a reply belongs to.
+    pub fn index_in_run(&self, run_id: &str) {
+        self.index_with_digests(&[], Some(run_id));
     }
 
     /// Index with real intake digests, so the held bodies can be released and reads
     /// checked against an HTTP stand-in rather than the rig's kept fixture copies.
     pub fn index_with_host_digests(&self, extra: &[(usize, &str)]) {
-        self.index_with_digests(extra);
+        self.index_with_digests(extra, None);
     }
 
-    fn index_with_digests(&self, extra: &[(usize, &str)]) {
+    fn index_with_digests(&self, extra: &[(usize, &str)], run: Option<&str>) {
         use crate::runner::store::entries::{EntryInput, SourceCheckpoint};
         const LINE: u64 = 100;
         if self
@@ -741,7 +747,7 @@ impl Rig {
                         origin,
                         host_semantic_digest: digest,
                         entry_digest: digest,
-                        run_id: None,
+                        run_id: run,
                         delivered_as: delivered.as_deref(),
                         anchor_mid: None,
                         tag_rendered: false,
