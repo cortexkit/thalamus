@@ -94,6 +94,53 @@ fn fork() -> ForkRecord {
     .unwrap()
 }
 
+#[tokio::test]
+async fn retention_erases_a_pi_fork_base_even_without_the_pi_host() {
+    let f = crate::runner::stand_in::fixture();
+    let owner = crate::runner::stand_in::owner();
+    let reference = owner.session_ref().unwrap();
+    f.call(
+        &owner,
+        "session.send",
+        crate::runner::tests::send("hello", "first"),
+    )
+    .await
+    .unwrap();
+    f.handover_finished(&reference).await;
+    let dir = tempfile::tempdir().unwrap();
+    let base = dir.path().join(".thalamus-fork_1.json");
+    std::fs::write(&base, b"kept conversation").unwrap();
+    let mut head = f.runner.session(&reference).unwrap().unwrap();
+    head.content = Some(crate::runner::store::harness_content::ContentLocator::Pi {
+        file: dir.path().join("session.jsonl"),
+        session: "pi-head".into(),
+    });
+    let mut fork = fork();
+    fork.session_ref = reference.clone();
+    // The hour for replaying answers elapsed while the Pi host was disabled.
+    fork.finished_at_ms = Some(0);
+    assert!(f.runner.fork_host_of(&fork).is_none());
+    f.runner
+        .store
+        .write(&reference, |tx| {
+            tx.put_session(&head, f.runner.now())?;
+            tx.put_fork(&fork.fork_id, &fork.child, &fork)
+        })
+        .unwrap();
+
+    f.runner.fork_retention().await;
+    assert!(
+        !base.exists(),
+        "the private base must not outlive the fork's record"
+    );
+    assert!(f
+        .runner
+        .store
+        .read(&reference, |tx| tx.fork::<ForkRecord>(&fork.fork_id))
+        .unwrap()
+        .is_none());
+}
+
 fn billed() -> crate::payer::store::Billed {
     crate::payer::store::Billed {
         auth_selection: "cred-head".into(),

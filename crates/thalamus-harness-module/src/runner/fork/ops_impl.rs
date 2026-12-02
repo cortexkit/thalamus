@@ -589,20 +589,20 @@ impl Runner {
     }
 
     /// [`Self::fork_retention`] for a fork whose host this module no longer serves (its
-    /// harness was disabled, say). A fork whose spend is billed only from the module's
-    /// own payer rows (the billing records it writes per model request) has no child on
-    /// any host. With no question in flight it is finished, its saved base (if any) is
-    /// erased, and its records go after the hour its answers are kept. A fork whose child
-    /// session is on the OpenCode 2 server, or with a question in flight, stays as it is: only its host
-    /// can carry the question on, or delete the child. Astrocyte, the billing module, reads
-    /// that child's spend from the server only while the host's billing roots file (the
-    /// list of session folders it may read) lists the fork's record.
+    /// harness was disabled, say). With no question in flight, a fork billed for the
+    /// model usage the module recorded can finish without its host. A Pi or Claude Code
+    /// fork's saved base has to go before the fork's records can be removed. A fork whose
+    /// child session is on the OpenCode 2 server, or with a question in flight, stays as
+    /// it is: only its host can carry the question on, or delete the child. Astrocyte, the
+    /// billing module, reads that child's spend from the server only while the host's
+    /// billing roots file (the list of session folders it may read) lists the fork's record.
     fn fork_retention_without_host(&self, mut fork: ForkRecord) {
         if !billed_by_rows(&fork.child) {
             return;
         }
         let now = state::clock_ms();
-        if fork.finished_at_ms.is_none() {
+        let finishing = fork.finished_at_ms.is_none();
+        if finishing {
             if !fork.revoked && fork.finished_at(now).is_none() {
                 return;
             }
@@ -616,21 +616,21 @@ impl Runner {
                 return;
             }
             fork.finished_at_ms = Some(now);
-            fork.child_deleted = !claude_code::is_fork_session(&fork.child);
-            if self
-                .store
-                .write(&fork.session_ref, |tx| {
-                    tx.put_fork(&fork.fork_id, &fork.child, &fork)
-                })
-                .is_err()
-            {
-                return;
-            }
         }
-        if !fork.child_deleted && claude_code::is_fork_session(&fork.child) {
-            if !claude_code::erase_base(self, &fork) {
-                return;
-            }
+        // A Pi or Claude Code fork keeps its base in a private file beside the head's
+        // session files; it goes before the fork's records can be removed.
+        let removing_base = !fork.child_deleted
+            && (pi::is_fork_session(&fork.child) || claude_code::is_fork_session(&fork.child));
+        let removed = !removing_base
+            || if pi::is_fork_session(&fork.child) {
+                pi::remove_base(self, &fork)
+            } else {
+                claude_code::erase_base(self, &fork)
+            };
+        if !removed {
+            return;
+        }
+        if finishing || removing_base {
             fork.child_deleted = true;
             if self
                 .store

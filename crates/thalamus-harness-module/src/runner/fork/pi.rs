@@ -282,28 +282,33 @@ impl ForkHost for PiHeadHost {
     }
 
     async fn end(&self, runner: &Runner, fork: &ForkRecord) -> bool {
-        let session = match runner.session(&fork.session_ref) {
-            Ok(session) => session,
-            Err(_) => return false,
-        };
-        let Some(crate::runner::store::harness_content::ContentLocator::Pi { file, .. }) =
-            session.and_then(|head| head.content)
-        else {
-            return true;
-        };
-        let Some(dir) = file.parent() else {
-            return true;
-        };
-        // The extension writes this beside Pi's journal, not into the journal.
-        let base = dir.join(format!(".thalamus-{}.json", fork.fork_id));
-        match std::fs::remove_file(base) {
-            Ok(()) => true,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
-            Err(error) => {
-                tracing::warn!(target: "runner", fork = %fork.fork_id, %error,
-                    "a Pi fork's base file couldn't be removed; cleanup will retry");
-                false
-            }
+        remove_base(runner, fork)
+    }
+}
+
+/// A Pi base sits beside its head's journal. Erasing it needs the stored path, not
+/// a running Pi or an enabled Pi host.
+pub(super) fn remove_base(runner: &Runner, fork: &ForkRecord) -> bool {
+    let session = match runner.session(&fork.session_ref) {
+        Ok(session) => session,
+        Err(_) => return false,
+    };
+    let Some(crate::runner::store::harness_content::ContentLocator::Pi { file, .. }) =
+        session.and_then(|head| head.content)
+    else {
+        return true;
+    };
+    let Some(dir) = file.parent() else {
+        return true;
+    };
+    let base = dir.join(format!(".thalamus-{}.json", fork.fork_id));
+    match std::fs::remove_file(base) {
+        Ok(()) => true,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+        Err(error) => {
+            tracing::warn!(target: "runner", fork = %fork.fork_id, %error,
+                "a Pi fork's base file couldn't be removed; cleanup will retry");
+            false
         }
     }
 }
