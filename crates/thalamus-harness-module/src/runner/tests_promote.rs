@@ -63,7 +63,12 @@ fn user_rows_saying(f: &Fixture, text: &str) -> usize {
     f.host.session(|s| {
         s.rows
             .iter()
-            .filter(|row| row["type"] == "user" && row["text"] == text)
+            .filter(|row| {
+                (row["type"] == "user" && row["text"] == text)
+                    || (row["type"] == "message"
+                        && row["message"]["role"] == "user"
+                        && row["message"]["content"][0]["text"] == text)
+            })
             .count()
     })
 }
@@ -430,11 +435,32 @@ async fn send_promote_run_ends_before_step_starts_a_new_turn() {
     assert_eq!(user_rows_saying(&f, "Promoted before cancellation"), 1);
 }
 
+/// The stand-in writes OpenCode rows. Give its Pi session native Pi user rows before
+/// the runner takes them in, and write exactly those same rows to the test journal.
+fn pi_fixture_rows(f: &Fixture) -> Vec<Value> {
+    let id = f.host.only();
+    let mut sessions = f.host.sessions.lock().unwrap();
+    let rows = &mut sessions.get_mut(&id).unwrap().rows;
+    let mut parent = Value::Null;
+    for row in rows.iter_mut() {
+        if row["type"] == "user" {
+            *row = json!({
+                "type": "message", "id": row["id"], "parentId": parent,
+                "timestamp": "2026-10-31T10:00:00.000Z",
+                "message": {"role": "user", "content": [{"type": "text", "text": row["text"]}]}
+            });
+        }
+        parent = row["id"].clone();
+    }
+    rows.clone()
+}
+
 async fn pi_with_a_stored_promoted_send(aborted: bool) -> (Fixture, Binding, Value, String) {
     use crate::runner::host::Host;
     use crate::runner::store::harness_content::ContentLocator;
 
     let f = crate::runner::stand_in::fixture_for(crate::pi_head::HARNESS);
+    f.runner.set_resume_after_restart(false);
     f.host.delivered_steers.store(true, Ordering::SeqCst);
     f.host.step_proven_landings.store(true, Ordering::SeqCst);
     let mut binding = owner();
@@ -444,6 +470,7 @@ async fn pi_with_a_stored_promoted_send(aborted: bool) -> (Fixture, Binding, Val
     start["delivery"] = json!(["idle_start"]);
     f.call(&binding, "session.send", start).await.unwrap();
     f.handover_finished(&reference).await;
+    pi_fixture_rows(&f);
     f.observe(&reference).await;
     let started = f
         .call(&binding, "session.send_status", json!({"send_id":"first"}))
@@ -488,21 +515,15 @@ async fn pi_with_a_stored_promoted_send(aborted: bool) -> (Fixture, Binding, Val
             tx.join_run(&stored.run_id, &stored.send_id)
         })
         .unwrap();
-    let mid = f
-        .host
-        .deliver(&session.key, request)
-        .await
-        .unwrap()
-        .host_metadata
-        .unwrap()
-        .message_id
-        .0;
+    let receipt = f.host.deliver(&session.key, request).await.unwrap();
+    assert!(matches!(
+        receipt.state,
+        thalamus_harness::ledger::ReceiptState::Landed { .. }
+    ));
+    let mid = receipt.host_metadata.unwrap().message_id.0;
     let file = f._dir.path().join("pi.jsonl");
-    let mut journal = vec![
-        json!({"type":"session", "version":3, "id":"s1", "cwd":"/project"}),
-        json!({"type":"message", "id":mid, "parentId":null,
-            "message":{"role":"user", "content":[{"type":"text", "text":"Send now"}]}}),
-    ];
+    let mut journal = vec![json!({"type":"session", "version":3, "id":"s1", "cwd":"/project"})];
+    journal.extend(pi_fixture_rows(&f));
     if aborted {
         journal.push(json!({"type":"message", "id":"aborted", "parentId":mid,
             "message":{"role":"assistant", "stopReason":"aborted", "content":[]}}));
@@ -515,16 +536,40 @@ async fn pi_with_a_stored_promoted_send(aborted: bool) -> (Fixture, Binding, Val
             .collect::<String>(),
     )
     .unwrap();
+    let tail = thalamus_harness_pi::content::Journal::new(&file, "s1")
+        .path_after(Some(&mid))
+        .expect("the test journal must be readable")
+        .expect("the promoted entry must be on the active path");
+    assert_eq!(tail.len(), if aborted { 1 } else { 0 });
     session.content = Some(ContentLocator::Pi {
         file,
         session: "s1".into(),
     });
+    // The scenario begins after the old turn ended. The stand-in's replies are
+    // OpenCode-shaped, so don't ask it to manufacture Pi's turn-ending evidence.
     f.runner
         .store
-        .write(&reference, |tx| tx.put_session(&session, 1_000_000))
+        .write(&reference, |tx| {
+            let mut old = tx.run_state::<RunRecord>(&stored.run_id)?.unwrap();
+            old.cancel_requested = true;
+            old.state = "cancelled".into();
+            old.ended_at = Some(1_000_000);
+            tx.put_run_state(&old.run_id, &old)?;
+            tx.put_session(&session, 1_000_000)
+        })
         .unwrap();
+    f.runner.catch_up(&reference).await;
     f.host.stop_turn(&f.host.only());
     (f, binding, started["run_id"].clone(), mid)
+}
+
+async fn observe_pi_receipt(f: &Fixture, reference: &str) {
+    f.runner.observe(reference).await;
+    let errors = f.runner.observation_errors.lock().unwrap();
+    assert!(
+        errors.get(reference).is_none(),
+        "Pi receipt observation failed: {errors:?}"
+    );
 }
 
 #[tokio::test]
@@ -533,9 +578,21 @@ async fn pi_starts_a_new_turn_over_the_stored_promotion_without_resending() {
 
     let (f, binding, original, mid) = pi_with_a_stored_promoted_send(false).await;
     let reference = binding.session_ref().unwrap();
-    f.observe(&reference).await;
-    f.observe(&reference).await;
-    f.observe(&reference).await;
+    for _ in 0..3 {
+        observe_pi_receipt(&f, &reference).await;
+    }
+    let key = json!(["prefrontal-core", "promoted"]).to_string();
+    let stored: SendRecord = f
+        .runner
+        .store
+        .read(&reference, |tx| tx.send(&key))
+        .unwrap()
+        .unwrap();
+    assert_ne!(
+        stored.run_id,
+        original.as_str().unwrap(),
+        "a stored promotion with no assistant must reserve the next turn"
+    );
     let (resumed, resume) = f
         .runner
         .pending_pi_promotion(&reference)
@@ -595,8 +652,9 @@ async fn pi_starts_a_new_turn_over_the_stored_promotion_without_resending() {
 async fn pi_keeps_a_promoted_send_unknown_when_an_aborted_assistant_follows_it() {
     let (f, binding, original, _) = pi_with_a_stored_promoted_send(true).await;
     let reference = binding.session_ref().unwrap();
-    f.observe(&reference).await;
-    f.observe(&reference).await;
+    for _ in 0..2 {
+        observe_pi_receipt(&f, &reference).await;
+    }
     let receipt = f
         .call(
             &binding,
