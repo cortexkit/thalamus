@@ -1207,10 +1207,10 @@ fn head_holder(data: &std::path::Path) -> crate::holder::record::HolderRecord {
 /// A turn in flight when the module stops keeping its heads finishes after the next start
 /// under its original run id, on the same Pi: the new instance, over the store opened again
 /// from its file and with nothing of the old instance's memory, adopts the Pi its holder
-/// kept once Pi answers through it, the extension attaches to it again, and the turn's end
-/// comes from Pi. Then runs end only from the holder's evidence, each `interrupted` with its
-/// reason: Pi killed mid-turn (`host_exited`, its holder's report), and the holder killed
-/// mid-turn, after which its keeper stops Pi (`holder_lost`, once Pi is proven gone).
+/// kept once Pi answers through it, and the extension attaches to it again. If Pi or its
+/// holder is killed mid-turn, the run instead pauses for restart. Once the old Pi is proven
+/// gone, the replacement resends the interrupted model request and the original run
+/// completes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
 async fn real_hosted_pi_head_turn_survives_a_restart_and_runs_end_by_holder_evidence() {
@@ -1285,42 +1285,113 @@ async fn real_hosted_pi_head_turn_survives_a_restart_and_runs_end_by_holder_evid
 
     #[cfg(unix)]
     {
-        // Pi is killed mid-turn: its holder reports Pi's exit.
-        let run = open_tests::went_out(
-            &runner,
-            &core,
-            &json!({"send_id": "pi-killed", "prompt": "HOLD_TURN while Pi is killed"}),
-        )
-        .await;
-        rig.requested("HOLD_TURN while Pi").await;
-        assert!(matches!(signal_process(&identity, libc::SIGKILL), Ok(true)));
-        let status = ended(&runner, &core, &run["run_id"], 60).await;
-        assert_eq!(status["state"], "interrupted", "{status}");
-        assert_eq!(status["reason"], "host_exited", "{status}");
+        // The reopened fixture runs startup recovery once. Like the module, it also
+        // needs a watcher to resume runs interrupted by a later host exit.
+        let watcher = runner.spawn_watcher();
+        for (send_id, prompt, kill_holder) in [
+            ("pi-killed", "HOLD_TURN while Pi is killed", false),
+            (
+                "holder-killed",
+                "HOLD_TURN while its holder is killed",
+                true,
+            ),
+        ] {
+            let record = head_holder(&rig.data);
+            let old = record.host.unwrap().identity;
+            let target = if kill_holder {
+                &record.holder.identity
+            } else {
+                &old
+            };
+            let before = open_tests::captures(rig.mock.1).len();
+            let requests = || {
+                open_tests::captures(rig.mock.1)
+                    .into_iter()
+                    .skip(before)
+                    .collect::<Vec<_>>()
+            };
+            let run = open_tests::went_out(
+                &runner,
+                &core,
+                &json!({"send_id": send_id, "prompt": prompt}),
+            )
+            .await;
+            let run_id = &run["run_id"];
+            rig.requested(prompt).await;
+            assert_eq!(requests().len(), 1, "{send_id}");
+            assert!(matches!(signal_process(target, libc::SIGKILL), Ok(true)));
 
-        // The holder is killed mid-turn: its keeper stops Pi.
-        until("the head's Pi to start again", 60, &rig.stderr, || {
-            running_pid(&rig.data).is_some_and(|now| now != pi)
-                && open_tests::attached(&rig.f, &rig.session)
-        })
-        .await;
-        let record = head_holder(&rig.data);
-        let second = record.host.clone().unwrap().identity;
-        let run = open_tests::went_out(
-            &runner,
-            &core,
-            &json!({"send_id": "holder-killed", "prompt": "HOLD_TURN while its holder is killed"}),
-        )
-        .await;
-        rig.requested("HOLD_TURN while its holder").await;
-        assert!(matches!(
-            signal_process(&record.holder.identity, libc::SIGKILL),
-            Ok(true)
-        ));
-        let status = ended(&runner, &core, &run["run_id"], 60).await;
-        assert_eq!(status["state"], "interrupted", "{status}");
-        assert_eq!(status["reason"], "holder_lost", "{status}");
-        assert!(proven_gone(&second), "the run ended before its Pi was gone");
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let paused = loop {
+                let status =
+                    open_tests::call_as(&runner, &core, "run.status", json!({"run_id": run_id}))
+                        .await
+                        .unwrap();
+                if status["state"] == "paused" {
+                    break status;
+                }
+                assert!(
+                    Instant::now() < deadline
+                        && matches!(status["state"].as_str(), Some("active" | "pending")),
+                    "{send_id}: the run did not pause for restart: {status}"
+                );
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            };
+            assert_eq!(paused["reason"], "restart", "{send_id}: {paused}");
+            assert_eq!(paused["awaits"]["party"], "runner", "{send_id}: {paused}");
+            assert_eq!(paused["awaits"]["reason"], "restart", "{send_id}: {paused}");
+            assert!(
+                proven_gone(&old),
+                "{send_id}: Pi was still alive at the restart pause"
+            );
+            assert_eq!(
+                requests().len(),
+                1,
+                "{send_id}: replay preceded proof of Pi's exit"
+            );
+
+            until("the replacement Pi to attach", 60, &rig.stderr, || {
+                running_pid(&rig.data).is_some_and(|pid| pid != old.pid)
+                    && open_tests::attached(&rig.f, &rig.session)
+            })
+            .await;
+            let replacement = running_pid(&rig.data).unwrap();
+            until(
+                "the cut step to reach the model again",
+                30,
+                &rig.stderr,
+                || requests().len() >= 2,
+            )
+            .await;
+            let replayed = requests();
+            assert_eq!(replayed.len(), 2, "{send_id}: {replayed:?}");
+            assert_eq!(
+                replayed[0]["body"]["messages"], replayed[1]["body"]["messages"],
+                "{send_id}"
+            );
+
+            // The replacement's request contains HOLD_TURN too. Wait for it before
+            // releasing the mock's shared hold.
+            open_tests::release_held_reply(rig.mock.1);
+            let status = ended(&runner, &core, run_id, 60).await;
+            assert_eq!(status["state"], "completed", "{send_id}: {status}");
+            assert!(status["reason"].is_null(), "{send_id}: {status}");
+            assert_eq!(
+                requests().len(),
+                2,
+                "{send_id}: an extra request reached the model"
+            );
+            assert_eq!(
+                running_pid(&rig.data),
+                Some(replacement),
+                "{send_id}: another Pi started"
+            );
+            eprintln!(
+                "{send_id}: Pi {} proven gone at pause (runner/restart); Pi {replacement} resent the cut step once; run {run_id} completed",
+                old.pid
+            );
+        }
+        watcher.abort();
     }
     hosted.shutdown().await;
 }
