@@ -4,29 +4,25 @@ use thalamus_harness_module::wire;
 
 /// The manifest declares what every hosted harness needs: flow-scoped routes (for the
 /// `events_get` flow operation), workdir scopes, routes that bind no project (a Pi
-/// head's folder comes from Pi), and the compaction provider's runner surface. A build
-/// with `test-support` also serves the agent-data move participant, which shipping
-/// builds don't offer yet.
+/// head's folder comes from Pi), and the compaction provider's runner surface. The
+/// manifest also declares the internal agent-data move participant.
 #[test]
 fn the_manifest_is_the_union_of_every_hosted_harness() {
     let manifest = wire::manifest(None);
     assert_eq!(manifest.module_id, "thalamus-harness");
     let manifest = serde_json::to_value(manifest).unwrap();
-    let mut provides = vec![
+    let provides = [
         subc_protocol::scope::FLOW_SCOPES_CAPABILITY,
         subc_protocol::scope::SCOPE_WORKDIR_CAPABILITY,
         subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY,
         cortexkit_role_compaction::COMPACTION_RUNNER_PROVIDES,
+        cortexkit_role_agent_data::PROVIDES,
     ];
-    if cfg!(feature = "test-support") {
-        provides.push(cortexkit_role_agent_data::PROVIDES);
-    }
     assert_eq!(
         manifest["capabilities"]["provides"],
         serde_json::json!(provides)
     );
-    let services = if cfg!(feature = "test-support") { 2 } else { 1 };
-    assert_eq!(manifest["provides"].as_array().unwrap().len(), services);
+    assert_eq!(manifest["provides"].as_array().unwrap().len(), 2);
     // One routing runner entry lists every harness that follows routing's account choice.
     let declarations = manifest["role_declarations"].as_object().unwrap();
     assert_eq!(declarations.keys().collect::<Vec<_>>(), ["routing/v1"]);

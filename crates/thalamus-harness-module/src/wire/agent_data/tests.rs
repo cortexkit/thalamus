@@ -7,36 +7,26 @@ use serde_json::{json, Value};
 use subc_protocol::{Flags, Principal, Priority};
 
 #[test]
-fn manifest_offers_the_exact_internal_agent_data_role_only_in_test_support() {
+fn manifest_offers_the_exact_internal_agent_data_role_in_shipping_builds() {
     let manifest = serde_json::to_value(crate::wire::manifest(None)).unwrap();
-    assert_eq!(
-        manifest["capabilities"]["provides"]
-            .as_array()
-            .unwrap()
-            .contains(&json!(role::PROVIDES)),
-        cfg!(feature = "test-support")
-    );
+    assert!(manifest["capabilities"]["provides"]
+        .as_array()
+        .unwrap()
+        .contains(&json!(role::PROVIDES)));
     let service = manifest["provides"]
         .as_array()
         .unwrap()
         .iter()
         .find(|role| role["service_id"] == "agent-data");
+    assert!(matches!(
+        data::STREAM_NAMING,
+        crate::agent_streams::ContainerNaming::SessionRef
+    ));
     assert_eq!(
-        matches!(
-            data::STREAM_NAMING,
-            crate::agent_streams::ContainerNaming::SessionRef
-        ),
-        service.is_some()
+        service.unwrap(),
+        &json!({"role":"internal_service","service_id":"agent-data",
+        "transport":"bulk", "agent_facing":false,"operations":role::REQUIRED_OPS})
     );
-    if cfg!(feature = "test-support") {
-        assert_eq!(
-            service.unwrap(),
-            &json!({"role":"internal_service","service_id":"agent-data",
-            "transport":"bulk", "agent_facing":false,"operations":role::REQUIRED_OPS})
-        );
-    } else {
-        assert!(service.is_none());
-    }
 }
 
 #[test]

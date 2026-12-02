@@ -358,6 +358,26 @@ older build relaunches a workers-server session empty on the original shared
 OpenCode 2 server (the heads server) and lists its billing under that server's
 store. If the setting has never been on, it does not raise the rollback floor.
 
+### Agent moves and backup backfill
+
+On the first start of the move-enabled build, Thalamus writes each existing head's
+history to a new Engram container named by its session reference. The backup producer
+uses the existing 8 MiB per-pass budget, 1 GiB per-head and 2 GiB aggregate first-fill
+windows, and resumes from its separate cursor after a restart. To estimate the time on
+a computer, divide its history bytes by its observed sustained first-fill rate; those
+windows limit bytes ahead of Engram, not bytes per second. Inspect `head backup
+first-fill progress` for the covered offset and completion of each head.
+
+Before reverting to a build without moves, finish or abort in-flight cuts while both
+ends still serve `agent-data/v1`. Do not roll back a machine that must continue hosting
+a moved head or reopening a released cut: a build without moves cannot resume these
+cuts. Older snapshot decoders can also reject the `source` field, which identifies the
+agent and the harness version that wrote the moved conversation. Rolling back an
+ordinary, unmoved head does not convert its backup; the older build uses its hashed
+container and cursor, and the new containers remain in Engram. Rolling forward resumes
+the session-reference backfill at its own cursor. A store upgrading from before the
+agent-data chain applies its existing version 1; the switch does not revise that chain.
+
 Copying the rollback copy over `<placed binary>` and restarting, without these checks,
 is not a planned rollback: the store may be past what the copy can open, and what
 happens to the hosts is left to the outgoing module's check when its control connection

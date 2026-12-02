@@ -1516,6 +1516,18 @@ impl Task {
             return;
         };
         stream.covering = false;
+        if outcome == Outcome::Done
+            && self.naming == ContainerNaming::SessionRef
+            && stream
+                .cursor
+                .as_ref()
+                .is_some_and(|c| c.first_fill_end.is_none())
+        {
+            tracing::info!(target: "agent_streams", session = %key, harness = %cursor.harness,
+                admitted_bytes = cursor.end, covered_bytes = cursor.cloud,
+                cover_bytes = bytes, cover_ms = took.as_millis() as u64,
+                complete = cursor.first_fill_end.is_some(), "head backup first-fill progress");
+        }
         stream.cursor = Some(cursor);
         if outcome == Outcome::Done && !self.measured && bytes > 0 {
             self.measured = true;

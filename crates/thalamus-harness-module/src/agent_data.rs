@@ -17,8 +17,8 @@ mod fences;
 pub(crate) mod freeze;
 pub(crate) mod receive;
 
-/// Advertise and serve moves only in builds used to prove the move end to end.
-pub(crate) const DECLARED: bool = cfg!(feature = "test-support");
+/// Enable the internal move route and its session-reference streams together.
+pub(crate) const DECLARED: bool = true;
 
 /// The agent-data service uses a session reference to find its Engram backup when
 /// transferring the session to another computer. Only builds that register the

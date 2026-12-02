@@ -31,7 +31,7 @@ async fn response(
         .json_sent(
             "POST",
             path,
-            b"{}".to_vec(),
+            b"{}".to_vec().into(),
             Duration::from_millis(100),
             cap,
             None,

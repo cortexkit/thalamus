@@ -116,7 +116,11 @@ fn describe_declares_exactly_the_served_groups_and_the_delete_extension() {
         serde_json::from_value(value.clone()).unwrap();
     cortexkit_role_llm_runner::describe::check_describe(&value)
         .expect("describe fails the consumer check");
-    let expected: Vec<_> = GROUPS.iter().copied().chain([groups::SERVES]).collect();
+    let expected: Vec<_> = GROUPS
+        .iter()
+        .copied()
+        .chain([groups::SERVES, cortexkit_role_agent_data::PROVIDES])
+        .collect();
     assert_eq!(decoded.capabilities, expected);
     assert_eq!(
         decoded.delivery_order_modes,

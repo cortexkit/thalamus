@@ -122,6 +122,7 @@ fn pi_describe_lists_exactly_the_head_groups() {
     // Declared at run time, while the fork-effort list names a model on Pi.
     expected.push("fork_effort".to_owned());
     expected.push(groups::SERVES.to_owned());
+    expected.push("agent-data/v1".to_owned());
     expected.sort();
     assert_eq!(capabilities, expected);
     // Every op a declared group requires is served, and nothing else beyond the

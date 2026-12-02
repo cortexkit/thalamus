@@ -174,14 +174,9 @@ fn the_move_container_is_the_unmodified_session_reference() {
 }
 
 #[tokio::test]
-async fn legacy_naming_preserves_the_shipping_container_and_bytes() {
+async fn legacy_naming_preserves_the_hashed_container_and_bytes_for_rollback() {
     let rig = rig(StandInDoor::uploading());
     let path = rig.file_head(MOVE_HEAD, "head.jsonl", 1);
-    let mode = if cfg!(feature = "test-support") {
-        ContainerNaming::Legacy
-    } else {
-        crate::agent_data::STREAM_NAMING
-    };
     append(&path, &[r#"{"first":1}"#]);
     let mut driver = rig.driver(pacing(), false);
     driver.settle().await;
@@ -191,7 +186,8 @@ async fn legacy_naming_preserves_the_shipping_container_and_bytes() {
 
     append(&path, &[r#"{"next":2}"#]);
     expected.extend(frame::encode(Kind::FileAppend, b"{\"next\":2}\n"));
-    let mut driver = rig.driver_with_naming(rig.door.clone(), pacing(), false, mode);
+    let mut driver =
+        rig.driver_with_naming(rig.door.clone(), pacing(), false, ContainerNaming::Legacy);
     driver.settle().await;
     assert_eq!(rig.door.stream(LEGACY_HEAD), (0, expected));
     assert!(rig.door.records(MOVE_HEAD).is_empty());

@@ -52,6 +52,21 @@ Pi through Node and Pi's npm CLI (see [hosted heads](#32-hosted-heads)). Native 
 support is separate from
 [Windows release availability](deploy-and-rollback.md).
 
+### Agent moves
+
+The manifest and `role.describe` advertise `agent-data/v1`. Its `agent-data` service
+uses the internal bulk transport and only admits the daemon-stamped Entorhinal
+principal. The service's own `describe` names the ref kinds and formats the destination
+can import: OpenCode 2, hosted Pi, and Claude Code, subject to the installed host and
+the format recorded in the cut. This is separate from the offline `move-sessions`
+command and from the operator's `restore-agents` command.
+
+The first start after this switch begins filling Engram containers named by session
+reference for existing heads. It uses the normal background backup pacing and logs
+`head backup first-fill progress` per head with admitted and covered bytes, and
+`complete=true` once the first fill is covered. It does not copy or rename the old
+containers. See the [rollback note](deploy-and-rollback.md#agent-moves-and-backup-backfill).
+
 ### 2.1 Configuration
 
 The module reads two files at start: user settings choose how it runs, and the

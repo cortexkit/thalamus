@@ -65,9 +65,14 @@ Paths are under `crates/thalamus-harness-module/` unless they name another folde
   hosts keep their access across module restarts; once a host is proven gone, the relay
   revokes its token and closes its connections. If the relay cannot open, hosts start
   without relay access to the vault, and health reports the relay unavailable.
-- **Agent streams** (`src/agent_streams/`): back up every agent head's harness history to
-  Engram's `session-door` in the background, and serve the operator-only
-  `agent_streams.restore` operation to rebuild missing harness data.
+- **Agent streams and moves** (`src/agent_streams/`, `src/agent_data/`): back up every
+  agent head's harness history to Engram's `session-door`, with its session reference
+  as the container name. The internal `agent-data/v1` service lets Entorhinal move
+  heads between computers. Engram seals the move at a byte offset and records the
+  history's SHA-256 digest. The receiver verifies both, then spools the native history
+  privately before rebuilding the journal or streaming an OpenCode 2 import.
+  `agent_streams.restore` remains the operator-only operation for rebuilding missing
+  harness data. See [agent moves](docs/module-surface.md#agent-moves).
 - **Compaction** (`src/neutral/`, `src/runner/compaction.rs`): the runner's side of the
   compaction contract.
 - **Tool lane** (`src/head_tools.rs`, `src/native_tools.rs`): runs plan tool calls
