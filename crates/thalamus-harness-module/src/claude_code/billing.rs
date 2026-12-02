@@ -116,6 +116,8 @@ pub struct Billing {
     folder: PathBuf,
     /// Astrocyte's acknowledgement file, under the data home (the module root's parent).
     acks: Option<PathBuf>,
+    #[cfg(feature = "test-support")]
+    test_reader_watermark: Option<PathBuf>,
     /// The roots file as last written, read from disk on first use. A file that can't be
     /// read is never written over, since it may list done sessions still waiting for
     /// Astrocyte.
@@ -138,6 +140,9 @@ impl Billing {
         Self {
             folder: folder.to_path_buf(),
             acks,
+            #[cfg(feature = "test-support")]
+            test_reader_watermark: std::env::var_os("THALAMUS_TEST_READER_WATERMARK_FILE")
+                .map(PathBuf::from),
             document: Source::new("Claude Code", folder),
             owner_session: std::sync::atomic::AtomicBool::new(STEP_KEY_AND_OWNER_SESSION),
             #[cfg(test)]
@@ -282,7 +287,7 @@ impl Billing {
                 )),
             };
         };
-        if !Self::read_covers(&current.roots[at], &acknowledged, now)? {
+        if !self.read_covers(&current.roots[at], &acknowledged, now)? {
             return Ok(Deletion::Waiting);
         }
         if let Some(folder) = folder {
@@ -312,12 +317,13 @@ impl Billing {
         let current = self.loaded(&mut document)?;
         let id = session.to_string();
         match current.roots.iter().find(|root| root.session == id) {
-            Some(root) => Self::read_covers(root, &acknowledged, now),
+            Some(root) => self.read_covers(root, &acknowledged, now),
             None => Ok(self.session_folder(session)?.is_none()),
         }
     }
 
     fn read_covers(
+        &self,
         root: &Root,
         acknowledged: &std::collections::BTreeSet<String>,
         now: u64,
@@ -331,7 +337,17 @@ impl Billing {
                 ))
             }
         };
-        Ok(acknowledged.contains(&root.session) && now >= done.saturating_add(DELETE_AFTER_MS))
+        let safe_at = done.saturating_add(DELETE_AFTER_MS);
+        // The test reader's watermark stands in for acknowledgement and elapsed grace.
+        // Shipping builds require the session acknowledgement and elapsed wall time.
+        #[cfg(feature = "test-support")]
+        if let Some(path) = &self.test_reader_watermark {
+            return Ok(std::fs::read_to_string(path)
+                .ok()
+                .and_then(|text| text.trim().parse::<u64>().ok())
+                .is_some_and(|watermark| watermark >= safe_at));
+        }
+        Ok(acknowledged.contains(&root.session) && now >= safe_at)
     }
 
     fn sync_session_directory(&self) -> Result<(), String> {

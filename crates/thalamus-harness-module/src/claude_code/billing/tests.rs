@@ -298,6 +298,31 @@ fn a_done_folder_is_deleted_only_after_the_ack_and_an_hour() {
     assert!(home.session_folder(active).exists());
 }
 
+#[cfg(feature = "test-support")]
+#[test]
+fn the_test_reader_watermark_has_to_cover_a_done_sessions_grace_period() {
+    let mut home = Home::new();
+    let watermark = home.dir.path().join("watermark");
+    home.billing.test_reader_watermark = Some(watermark.clone());
+    let (done, active) = (home.session(), home.session());
+    for (id, reference) in [(done, "runner/a"), (active, "runner/b")] {
+        home.billing
+            .declare(id, reference, "prefrontal-core", "runner-session")
+            .unwrap();
+    }
+    home.billing.retire(done, T).unwrap();
+    assert_eq!(home.billing.reader_ready(done, T), Ok(false));
+    std::fs::write(&watermark, (T + DELETE_AFTER_MS - 1).to_string()).unwrap();
+    assert_eq!(home.billing.reader_ready(done, T), Ok(false));
+    assert_eq!(home.billing.delete_if_read(done, T), Ok(Deletion::Waiting));
+    std::fs::write(&watermark, (T + DELETE_AFTER_MS).to_string()).unwrap();
+    assert_eq!(home.billing.reader_ready(done, T), Ok(true));
+    assert_eq!(home.billing.delete_if_read(done, T), Ok(Deletion::Deleted));
+    assert!(!home.session_folder(done).exists());
+    assert!(home.billing.delete_if_read(active, T).is_err());
+    assert!(home.session_folder(active).exists());
+}
+
 /// A done session Astrocyte still hasn't acknowledged more than a day after it became
 /// done is named in the module's health; one it acknowledged, or an active one, never is.
 #[test]
