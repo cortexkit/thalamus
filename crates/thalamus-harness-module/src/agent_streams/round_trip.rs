@@ -127,9 +127,8 @@ impl StreamMove {
         cortexkit_role_agent_data::request::Request::decode(method, &params).unwrap()
     }
 
-    /// Before an archive restore, give up one restore attempt after its import, as
-    /// Entorhinal does when a restore stops partway: the abort carries the archive's cut
-    /// too, and leaves the closed copy for the restore that follows.
+    /// Abort a staged archive restore. The abort names the archive's original cut and
+    /// leaves the released local copy intact for the next restore attempt.
     pub(crate) async fn abort_a_restore(&self, runner: &Arc<Runner>, end: u64) {
         const ABORTED: &str = "5e1f0c8a2d7b4e9f8a6c3b1d0e2f4a77";
         if self.rebuild {

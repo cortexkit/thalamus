@@ -1,4 +1,4 @@
-//! Writes one runner snapshot as an ordinary stream frame, with bounded admit chunks.
+//! Appends a runner snapshot as one stream frame across bounded writes to Engram.
 
 use super::{
     cursor::{Cursor, IdChanges, Partial, Unconfirmed},

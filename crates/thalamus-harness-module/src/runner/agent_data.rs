@@ -320,9 +320,8 @@ impl Runner {
                     .move_receiver
                     .get()
                     .ok_or_else(|| data::unsupported(request.op()))?;
-                // Prefrontal starting a brand-new head and a move arriving for the same
-                // session must not both create it.
-                // Lock in ref order so concurrent cuts with overlapping sets cannot deadlock.
+                // A new head and an incoming move must not both create the same session.
+                // Lock in ref order so concurrent moves with overlapping sets cannot deadlock.
                 let mut keys: Vec<_> = req
                     .refs
                     .as_slice()
@@ -518,7 +517,7 @@ impl Runner {
         }
     }
 
-    /// Export writes nothing: prepare already put the frozen runner state in the stream
+    /// Export does not append to the stream: prepare already wrote the frozen runner state
     /// and returned the end and digest that cover it. Export confirms that the frozen
     /// snapshot still frames to those bytes, and records the evidence a later return
     /// uses to reopen the closed local copy.
@@ -827,8 +826,8 @@ fn snapshot_for_export(
         .map_err(cuts::store_error)?
 }
 
-/// A stream that is not ready or whose source file is missing is a passing state, so
-/// prepare answers busy and Entorhinal retries; anything else is unavailable.
+/// Prepare returns busy for a stream still filling or a missing source file, so the
+/// move coordinator can retry. Other stream errors return unavailable.
 fn cover_refusal(reference: &Ref, error: agent_streams::door::DoorError) -> ErrorBody {
     if matches!(
         error.code.as_str(),

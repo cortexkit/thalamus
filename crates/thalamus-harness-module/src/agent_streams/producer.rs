@@ -577,8 +577,10 @@ impl Task {
                     if on_disk.contains(key) || self.streams.get(key).is_some_and(|s| s.covering) {
                         return true;
                     }
-                    // Activation can replace the cursor while the source is suspended.
-                    // Reload before writing again, including after a return with no seed.
+                    // Activation can replace the cursor and record index while the
+                    // producer is suspended. Drop both caches before the next sweep or
+                    // write; no producer pass reads the index until this suspension ends.
+                    self.cursors.forget_message_bytes(key);
                     self.streams.remove(key);
                     self.swept = None;
                     false

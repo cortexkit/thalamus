@@ -169,8 +169,8 @@ pub(crate) struct Cursors {
     streams: &'static str,
     ids: &'static str,
     fill_end: &'static str,
-    // Only the producer writes the index. Within that instance, totals are loaded
-    // once and moved with committed index changes, with no durable format change.
+    // Load totals on demand and update them with committed index changes. Activation
+    // can replace a suspended stream's index, so the producer forgets its total on resume.
     message_totals: std::sync::Mutex<HashMap<String, u64>>,
     #[cfg(test)]
     pub(crate) digest_rows_read: std::sync::atomic::AtomicUsize,
@@ -596,6 +596,14 @@ impl Cursors {
             )?
             .collect()
         })?)
+    }
+
+    /// Forget the cached total when a different index may have replaced it.
+    pub(crate) fn forget_message_bytes(&self, session_ref: &str) {
+        self.message_totals
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(session_ref);
     }
 
     /// The session's message bytes as the stream holds them: the newest payload size of

@@ -1477,6 +1477,83 @@ async fn a_record_stream_follows_puts_edits_and_removals() {
     assert_eq!(ids, ["msg_1".to_string(), "msg_2".to_string()].into());
 }
 
+#[tokio::test]
+async fn a_returning_record_stream_uses_the_replaced_index_on_its_first_pass() {
+    use std::sync::atomic::Ordering;
+
+    let (rig, db) = record_rig_with(StandInDoor::uploading(), MOVE_HEAD);
+    let driver = || {
+        rig.driver_with_naming(
+            rig.door.clone(),
+            pacing(),
+            false,
+            ContainerNaming::SessionRef,
+        )
+    };
+    let cut = "00000000000000000000000000000001";
+    db.put(
+        "msg_1",
+        "user",
+        1,
+        10,
+        r#"{"time":{"created":1},"text":"source"}"#,
+    );
+    driver().settle().await;
+    let old_len = db.expected()[0].1.len() as u64;
+    rig.store
+        .with_conn_fenced(|tx| {
+            tx.execute(
+                "INSERT INTO runner_move_cut VALUES (?1,'[]','released')",
+                [cut],
+            )?;
+            tx.execute(
+                "INSERT INTO runner_move_freeze VALUES (?1,?2,'ses_1','ses_1')",
+                [MOVE_HEAD, cut],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let mut producer = driver();
+    // Prime the total the producer would have cached before releasing the chat.
+    assert_eq!(
+        producer.cursors().message_bytes(MOVE_HEAD).unwrap(),
+        old_len
+    );
+    assert!(!producer.round().await, "the released stream is suspended");
+
+    db.put(
+        "msg_1",
+        "user",
+        1,
+        11,
+        r#"{"time":{"created":1},"text":"a longer edit on the other computer"}"#,
+    );
+    let messages = db.expected();
+    let (id, body) = &messages[0];
+    let new_len = body.len() as u64;
+    assert!(new_len > old_len);
+    // Model the activation commit: it can replace the record index and remove
+    // the outgoing freeze in one transaction.
+    rig.store.with_conn_fenced(|tx| {
+        tx.execute("DELETE FROM harness_runner_move_stream_id WHERE session_ref=?1", [MOVE_HEAD])?;
+        tx.execute("INSERT INTO harness_runner_move_stream_id (session_ref,record_id,bytes,digest,put_at)
+            VALUES (?1,?2,?3,?4,(SELECT stream_end FROM harness_runner_move_stream WHERE session_ref=?1))",
+            rusqlite::params![MOVE_HEAD, id, new_len as i64, hash::digest_hex(body)])?;
+        tx.execute("DELETE FROM runner_move_freeze WHERE session_ref=?1", [MOVE_HEAD])?;
+        Ok(())
+    }).unwrap();
+
+    producer.round().await;
+    let cursors = producer.cursors();
+    assert_eq!(
+        cursors.byte_total_scans.load(Ordering::Relaxed),
+        2,
+        "the first pass after activation must read the new index"
+    );
+    assert_eq!(cursors.message_bytes(MOVE_HEAD).unwrap(), new_len);
+}
+
 /// A record stream that grew past twice its message bytes is rewritten as one
 /// `record_snapshot`, checkpointed and trimmed to; a read from the floor still rebuilds
 /// the session.

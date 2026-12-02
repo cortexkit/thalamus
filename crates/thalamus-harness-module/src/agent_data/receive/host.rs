@@ -216,9 +216,8 @@ fn server_error(error: impl std::fmt::Display) -> ErrorBody {
     unavailable(format!("the OpenCode 2 server could not answer: {error}"))
 }
 
-/// Verify the restored inputs to rendering, not a provider request: the receiver's plan
-/// only arrives at adoption. A real OpenCode test sends under the same plan on each side
-/// and compares the raw request bytes.
+/// Compare the restored session and message records. The receiver has not yet been
+/// given its execution plan, so it cannot render a provider request at this stage.
 pub(super) async fn verify(
     server: &dyn Server,
     replay: &Replay,

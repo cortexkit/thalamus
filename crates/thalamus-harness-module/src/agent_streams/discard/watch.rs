@@ -121,7 +121,7 @@ impl Worker {
                     AND session_ref IN (SELECT f.session_ref FROM runner_move_freeze f JOIN runner_move_cut c ON c.cut_id=f.cut_id WHERE c.step='released')",
                     params![agent, now])?;
             }
-            // Advance the resume point only in the same commit that schedules removals.
+            // Save the watch token in the same commit that schedules retirement checks.
             tx.execute("INSERT OR IGNORE INTO runner_move_cut VALUES (?1,'[]','none')", [JOURNAL])?;
             tx.execute("INSERT INTO runner_move_reply VALUES (?1,?1,'null',?2)
                 ON CONFLICT(cut_id,op) DO UPDATE SET reply=excluded.reply", params![JOURNAL, token])?;

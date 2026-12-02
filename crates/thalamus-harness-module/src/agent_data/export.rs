@@ -1,8 +1,8 @@
 //! A move's runner-state frame is journaled alongside the cut's completed replies.
 //! Prepare writes the frame; the freeze keeps the runner rows unchanged, so a
 //! restarted producer can rebuild the same frame without storing its payload twice.
-//! Once the frame is covered, the journal also keeps the stream end and digest that
-//! prepare returned, so export can confirm them without asking Engram again.
+//! Once Engram confirms it holds the frame durably, the journal keeps the stream end
+//! and digest that prepare returned, so export can verify the snapshot locally.
 
 use crate::agent_streams::door::Digest;
 use cortexkit_store::SqliteStore;

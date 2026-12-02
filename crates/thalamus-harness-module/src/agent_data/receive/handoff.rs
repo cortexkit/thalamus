@@ -53,9 +53,8 @@ pub(super) async fn prepare(
         Target::File(_) => {
             let file = loaded.file.clone();
             let position = tokio::task::spawn_blocking(move || {
-                // Pi's verified local bytes already include the replacement first line:
-                // this offset is the raw journal length plus the change in header length,
-                // not the framed Engram offset used below.
+                // Pi's local journal already includes the rewritten first line. Its
+                // byte length is the next journal read position, not the stream offset.
                 let mut prefix = hash::State::default();
                 prefix.update(&file);
                 Position::File {

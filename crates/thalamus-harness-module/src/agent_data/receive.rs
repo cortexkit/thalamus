@@ -325,9 +325,8 @@ impl Receiver {
                 let present = target.present().await?;
                 match &pending.closed {
                     Some(closed) if present && closed.native == pending.native => {
-                        // Only a restore naming another cut than the one that closed this
-                        // copy gets here with an equal end; that copy can't be told apart
-                        // from the archive's, so it is never reopened or overwritten.
+                        // If the digests match but the archive names a different cut,
+                        // there is no proof that this is the copy the archive closed.
                         if return_mode(key, closed, &pending.digest)? == Return::Reopen {
                             return Err(held(key));
                         }
@@ -785,8 +784,8 @@ fn load_from_replay(
         journal::native(kind, &stream.replay.file)?
     };
     if let Some(header) = &stream.replay.header {
-        // A header of another frame version may name its members differently; the
-        // caller refuses its format before anything else reads the stream.
+        // Check these member names only for the current format. The caller checks
+        // the format before importing the stream into the host.
         if header["format"] == FRAME_VERSION
             && (header["session_ref"] != key
                 || header["harness"] != source.harness
@@ -895,8 +894,8 @@ pub(crate) fn admission(conn: &Connection, key: &str) -> rusqlite::Result<Option
     .optional()
 }
 
-/// A reopened copy still has the old local plan. Prefrontal first adopts the
-/// head, then refreshes its plan; the adoption reports the plan actually applied.
+/// A reopened copy still has its previous execution plan. The runner reports that
+/// plan when the controller (Prefrontal) adopts the head, before any plan refresh.
 pub(crate) fn reopen_adoption(
     conn: &Connection,
     key: &str,
