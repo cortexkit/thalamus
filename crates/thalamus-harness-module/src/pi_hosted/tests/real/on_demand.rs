@@ -11,6 +11,7 @@ async fn real_pi_fork_keeps_its_base_bytes_after_idle_stop() {
 
     let rig = rig_with_capture("012345678".into(), None, true).await;
     let (hosted, owner) = start_sessions(&rig);
+    let before_head = open_tests::captures(rig.mock.1).len();
     let runner = open_tests::runner(&rig.f);
     let reference = owner.session_ref().unwrap();
     let sent = open_tests::went_out(
@@ -71,7 +72,7 @@ async fn real_pi_fork_keeps_its_base_bytes_after_idle_stop() {
         .await
         .unwrap();
     assert_eq!(fresh["finish"], "end_turn", "{fresh}");
-    let captures = open_tests::captures(rig.mock.1);
+    let captures = open_tests::captures(rig.mock.1).split_off(before_head);
     assert_eq!(captures.len(), 4, "{captures:?}");
     let prefix = |index: usize, first_question| {
         captures[index]["raw_body"]
@@ -123,7 +124,7 @@ async fn real_pi_fork_keeps_its_base_bytes_after_idle_stop() {
     assert_eq!(refused.code, "fork_base_unavailable", "{refused:?}");
     assert!(!base(&stale).exists());
     assert_eq!(
-        open_tests::captures(rig.mock.1).len(),
+        open_tests::captures(rig.mock.1).len() - before_head,
         5,
         "the stale ask reached no model"
     );

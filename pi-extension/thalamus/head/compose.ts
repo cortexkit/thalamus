@@ -309,6 +309,11 @@ export function registerManagedHead(pi: ExtensionAPI, {
       const { sessionManager: manager, model } = ctx;
       const helper = helpers.get(manager.getSessionId());
       if (!helper || model?.provider !== take.model.provider || model.id !== take.model.id || !Array.isArray(surface.tools)) return undefined;
+      // Pi keeps its own tool order when it installs a plan (built-ins can precede
+      // extension tools). Use that order, but the declarations of the effective plan.
+      const tools = new Map(surface.tools.map((tool) => [tool.name, tool]));
+      const order = pi.getActiveTools();
+      if (tools.size !== order.length || !order.every((name) => tools.has(name))) return undefined;
       // The module checks its stored entries. Pi can have appended another entry
       // before the module sees it; check the journal's active path as well.
       const leaf = manager.getLeafId();
@@ -329,7 +334,10 @@ export function registerManagedHead(pi: ExtensionAPI, {
       notes.missing(messages);
       const system = {
         role: "system", content: surface.system_text ?? ctx.getSystemPrompt(),
-        toolsAdded: surface.tools.map((tool) => ({ name: tool.name, description: tool.description ?? "", parameters: parameters(tool) })),
+        toolsAdded: order.map((name) => {
+          const tool = tools.get(name)!;
+          return { name, description: tool.description ?? "", parameters: parameters(tool) };
+        }),
         timestamp: take.based_at_ms,
       } as AgentMessage;
       return {
