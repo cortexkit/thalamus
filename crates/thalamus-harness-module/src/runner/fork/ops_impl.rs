@@ -113,9 +113,22 @@ impl Runner {
             finished_at_ms: None,
             child_deleted: false,
         };
-        // The fork's session is declared for billing through its record, so the record is
-        // written first; a fork its host can't prepare has its record and declaration
-        // dropped again.
+        // A Claude base can still be published while prepare is waiting for its file
+        // writer. Publish the claim before making the row visible to retirement.
+        let publishing = if binding.harness() == crate::claude_code::HARNESS {
+            let runner = self
+                .self_ref
+                .upgrade()
+                .ok_or_else(|| Refusal::transient("the runner is stopping"))?;
+            let activity =
+                self.move_activity(&session_ref, crate::agent_data::freeze::Work::Write)?;
+            let claim = forks.claim(&fork_id).expect("new fork id");
+            Some((runner, activity, claim))
+        } else {
+            None
+        };
+        // The fork's session is declared for billing through its record, so the record
+        // is written first. A failed prepare with no saved base can drop it immediately.
         let forget = || {
             let _ = self
                 .store
@@ -140,13 +153,67 @@ impl Runner {
         if let Some(payer) = self.payer() {
             payer.observe_fork(&record);
         }
-        if let Err(refusal) = host.prepare(self, &session, &record).await {
+        if let Some((runner, activity, claim)) = publishing {
+            // A dropped request cannot abandon the claim while the blocking file
+            // writer can still publish. This task keeps the row available for cleanup
+            // if preparation fails or the caller was revoked.
+            tokio::spawn(async move {
+                let (_activity, _claim) = (activity, claim);
+                runner.prepare_private_fork(&session, &record).await
+            })
+            .await
+            .map_err(|_| Refusal::transient("the fork's preparation did not finish"))??;
+        } else if let Err(refusal) = host.prepare(self, &session, &record).await {
             forget();
             return Err(refusal);
         }
         tracing::info!(target: "runner", session = %session_ref, fork = %fork_id, %child,
             "a fork was prepared");
         Ok(serde_json::to_value(ForkPrepareReply::new(fork_id)).expect("a reply is JSON"))
+    }
+
+    async fn prepare_private_fork(
+        &self,
+        session: &SessionRecord,
+        record: &ForkRecord,
+    ) -> Result<(), Refusal> {
+        let host = self.fork_host_of(record).ok_or_else(unsupported)?;
+        let result = match host.prepare(self, session, record).await {
+            Ok(()) => self
+                .store
+                .read(&record.session_ref, |tx| {
+                    tx.fork::<ForkRecord>(&record.fork_id)
+                })
+                .map_err(Refusal::from)
+                .and_then(|current| {
+                    current
+                        .filter(|fork| {
+                            !fork.revoked
+                                && fork.ended_at_ms.is_none()
+                                && fork.finished_at_ms.is_none()
+                                && !fork.child_deleted
+                                && host.forks().now_ms() < fork.expires_at()
+                        })
+                        .map(|_| ())
+                        .ok_or_else(|| Refusal::not_owner(None))
+                }),
+            Err(error) => Err(error),
+        };
+        if result.is_err() {
+            // Keep the row until retirement can confirm the sidecar is gone, even
+            // if saving or rolling back the publication failed.
+            let retired = self.store.write(&record.session_ref, |tx| {
+                if let Some(mut fork) = tx.fork::<ForkRecord>(&record.fork_id)? {
+                    fork.revoked = true;
+                    tx.put_fork(&fork.fork_id, &fork.child, &fork)?;
+                }
+                Ok(())
+            });
+            if let Err(error) = retired {
+                tracing::warn!(target: "runner", fork = %record.fork_id, %error, "could not retire a failed fork preparation");
+            }
+        }
+        result
     }
 
     /// The fork `fork_id` on the route's session, when `binding`'s caller prepared it and
@@ -196,6 +263,10 @@ impl Runner {
                 return Ok(answer);
             }
         }
+        // A move must not freeze the head between the attempt write and the answer
+        // write, even while the fork is waiting on its host or a model.
+        let _activity =
+            self.move_activity(&fork.session_ref, crate::agent_data::freeze::Work::Write)?;
         self.fork_recover(host, &fork).await?;
         if let Some(payer) = self.payer() {
             payer.observe_fork(&fork);
@@ -297,8 +368,10 @@ impl Runner {
             } else {
                 outcome.map(|reply| run.finish_reply(&flight, reply))
             }
-        } else if binding.harness() == crate::claude_code::HARNESS
-            && !matches!(self.fork_of_caller(binding, &fork.fork_id), Ok(current) if current.ended_at_ms.is_none())
+        } else if matches!(
+            binding.harness(),
+            crate::claude_code::HARNESS | crate::pi_head::HARNESS
+        ) && !matches!(self.fork_of_caller(binding, &fork.fork_id), Ok(current) if current.ended_at_ms.is_none())
         {
             // An end before the claim published its flight had no stop handle to signal.
             Ok(ForkReply::failed(RunUsage::new()))
@@ -423,6 +496,11 @@ impl Runner {
         let asks: Vec<(String, AskRecord)> = self
             .store
             .read(&fork.session_ref, |tx| tx.fork_asks(&fork.fork_id))?;
+        if !asks.iter().any(|(_, ask)| ask.flight.is_some()) {
+            return Ok(());
+        }
+        let _activity =
+            self.move_activity(&fork.session_ref, crate::agent_data::freeze::Work::Write)?;
         for (ask_id, _) in asks.into_iter().filter(|(_, ask)| ask.flight.is_some()) {
             // Another call carries this attempt on already.
             let Some(mut claim) = forks.claim(&fork.fork_id) else {
@@ -1146,6 +1224,8 @@ impl Runner {
             if let Some(flight) = host.forks().flying(fork_id) {
                 if let Some(run) = flight.tool_run.get() {
                     run.close(tools::RunClose::Stopped);
+                } else if harness == crate::pi_head::HARNESS {
+                    flight.stop.send_replace(true);
                 }
             }
         }

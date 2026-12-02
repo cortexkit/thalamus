@@ -143,6 +143,113 @@ fn kept(effort: &str, thinking_type: &str, beta: bool) -> KeptRequest {
     )
 }
 
+#[test]
+fn saved_fork_keeps_only_replay_headers_and_preserves_beta_order() {
+    use super::forward::{AuthScheme, GatewayAuth, GatewayUpstream, Upstream};
+
+    let mut headers = hyper::HeaderMap::new();
+    for (name, value) in [
+        ("connection", "x-only-for-this-connection"),
+        ("x-only-for-this-connection", "connection-marker"),
+        ("proxy-authorization", "proxy-marker"),
+        ("authorization", "launch-marker"),
+        ("x-api-key", "launch-key-marker"),
+        ("cookie", "cookie-marker"),
+        ("x-gateway-secret", "auth-marker"),
+        ("x-gateway-fixed", "would-be-replaced"),
+        ("x-app", "app-marker"),
+        ("content-type", "application/json"),
+        ("anthropic-beta", "first-beta"),
+        ("anthropic-beta", "second-beta"),
+    ] {
+        headers.append(name, value.parse().unwrap());
+    }
+    let mut request = kept("high", "adaptive", false);
+    request.headers = headers.clone();
+    let request = request.with_upstream(
+        &headers,
+        &Upstream::Gateway(GatewayUpstream {
+            base_url: "http://127.0.0.1:3210".into(),
+            auth: GatewayAuth {
+                header: "X-Gateway-Secret".into(),
+                scheme: AuthScheme::Bearer,
+            },
+            headers: [("X-Gateway-Fixed".into(), "fresh-fixed".into())].into(),
+            hosts: Vec::new(),
+        }),
+    );
+    let base = ForkBase {
+        request: Arc::new(request),
+        answer: None,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("fork.base-v1");
+    base.save(&file, "head", "fork", || {}).unwrap();
+    let bytes = std::fs::read(&file).unwrap();
+    let (metadata, body) = bytes.split_at(bytes.iter().position(|byte| *byte == b'\n').unwrap());
+    let saved: Value = serde_json::from_slice(metadata).unwrap();
+    let saved: Vec<(String, Vec<u8>)> = serde_json::from_value(saved["headers"].clone()).unwrap();
+    assert_eq!(
+        saved.len(),
+        3,
+        "unexpected raw header in saved bytes: {saved:?}"
+    );
+    assert_eq!(
+        saved
+            .iter()
+            .filter(|(name, _)| name == "anthropic-beta")
+            .map(|(_, value)| value.as_slice())
+            .collect::<Vec<_>>(),
+        [b"first-beta".as_slice(), b"second-beta".as_slice()]
+    );
+    assert!(saved
+        .iter()
+        .any(|(name, value)| name == "content-type" && value == b"application/json"));
+    assert_eq!(&body[1..], base.body());
+}
+
+#[test]
+fn saved_fork_refuses_a_mismatched_head_or_fork_and_nonregular_files() {
+    let base = ForkBase {
+        request: Arc::new(kept("high", "adaptive", false)),
+        answer: None,
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("fork.base-v1");
+    base.save(&file, "head", "fork", || {}).unwrap();
+    assert_eq!(
+        ForkBase::load(&file, "head", "fork").unwrap().body(),
+        base.body()
+    );
+    assert!(
+        ForkBase::load(&file, "other-head", "fork").is_err(),
+        "a copied base cannot cross heads"
+    );
+    assert!(
+        ForkBase::load(&file, "head", "other-fork").is_err(),
+        "a copied base cannot cross forks"
+    );
+    assert!(
+        ForkBase::load(dir.path(), "head", "fork").is_err(),
+        "a directory is not a base"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let link = dir.path().join("linked.base-v1");
+        symlink(&file, &link).unwrap();
+        assert!(
+            ForkBase::load(&link, "head", "fork").is_err(),
+            "a link is not a base"
+        );
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(
+            ForkBase::load(&file, "head", "fork").is_err(),
+            "a broadly readable file is not a private base"
+        );
+    }
+}
+
 /// The hint lowers a question only below the head's own effort, under the per-turn beta,
 /// and, for a model that needs it, under adaptive thinking.
 #[test]

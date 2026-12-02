@@ -221,6 +221,7 @@ impl ForkHost for PiHeadHost {
             }
         }
         let limit = self.forks().ask_limit();
+        let mut stopped = flight.stop.subscribe();
         let started = tokio::time::Instant::now();
         loop {
             if let Some(reply) = flight.take_reply() {
@@ -241,7 +242,14 @@ impl ForkHost for PiHeadHost {
                 stop(&rpc, fork, flight).await;
                 return Ok(ForkReply::failed(RunUsage::new()));
             }
-            tokio::time::sleep(ANSWER_POLL).await;
+            let stopping = tokio::select! {
+                _ = stopped.wait_for(|stopped| *stopped) => true,
+                _ = tokio::time::sleep(ANSWER_POLL) => false,
+            };
+            if stopping {
+                stop(&rpc, fork, flight).await;
+                return Ok(ForkReply::failed(RunUsage::new()));
+            }
         }
     }
 
@@ -302,7 +310,8 @@ pub(super) fn remove_base(runner: &Runner, fork: &ForkRecord) -> bool {
         return true;
     };
     let base = dir.join(format!(".thalamus-{}.json", fork.fork_id));
-    match std::fs::remove_file(base) {
+    let temp = dir.join(format!(".thalamus-{}.json.tmp", fork.fork_id));
+    let remove = |path| match std::fs::remove_file(path) {
         Ok(()) => true,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
         Err(error) => {
@@ -310,11 +319,13 @@ pub(super) fn remove_base(runner: &Runner, fork: &ForkRecord) -> bool {
                 "a Pi fork's base file couldn't be removed; cleanup will retry");
             false
         }
-    }
+    };
+    remove(temp) & remove(base)
 }
 
 /// Stop only this run; two consecutive asks can have the same attempt number.
 async fn stop(rpc: &crate::pi_hosted::rpc::PiRpc, fork: &ForkRecord, flight: &Flight) {
+    flight.stop.send_replace(true);
     let attempt = flight.attempt;
     let line = format!(
         "{STOP_COMMAND} {} {attempt} {}",
@@ -451,6 +462,35 @@ fn payer_row(
 }
 
 impl Runner {
+    #[cfg(windows)]
+    fn pi_fork_private_folder(&self, reference: &str, fork_id: &str) -> bool {
+        use crate::runner::store::harness_content::ContentLocator;
+        use std::{io::ErrorKind, os::windows::fs::MetadataExt};
+
+        const REPARSE_POINT: u32 = 0x0400;
+        let Ok(Some(ContentLocator::Pi { file, .. })) = self.recorded_content_locator(reference)
+        else {
+            return false;
+        };
+        let Some(dir) = file.parent() else {
+            return false;
+        };
+        if !dir
+            .symlink_metadata()
+            .is_ok_and(|stat| stat.is_dir() && stat.file_attributes() & REPARSE_POINT == 0)
+            || broca_owner_only::validate_inheritable_directory(dir).is_err()
+        {
+            return false;
+        }
+        match dir
+            .join(format!(".thalamus-{fork_id}.json"))
+            .symlink_metadata()
+        {
+            Ok(stat) => stat.is_file() && stat.file_attributes() & REPARSE_POINT == 0,
+            Err(error) => error.kind() == ErrorKind::NotFound,
+        }
+    }
+
     /// The Pi host's forks.
     fn pi_forks(&self) -> Option<&Arc<Forks>> {
         self.fork_host(crate::pi_head::HARNESS)
@@ -506,8 +546,17 @@ impl Runner {
                 attempt = %value["attempt"], "a fork's question was taken after the module stopped waiting for it");
             return refused(NOT_WAITING, "the module no longer waits for this attempt");
         };
+        if *flight.stop.borrow() {
+            return refused(NOT_WAITING, "the module no longer waits for this attempt");
+        }
+        #[cfg(windows)]
+        if !self.pi_fork_private_folder(reference, &flight.fork_id) {
+            let refusal = base_unavailable("the Pi session folder or fork base is not private");
+            flight.refuse(refusal.clone());
+            return refused(&refusal.code, &refusal.message);
+        }
         if value["fork_base"] == true {
-            if flight.step["asked_before"] != false
+            if !self.pi_fork_may_rebuild(&flight, value)
                 || flight
                     .tool_run
                     .get()
@@ -534,15 +583,55 @@ impl Runner {
             return take;
         }
         match self.pi_fork_admit(&flight).await {
-            Ok(()) => {
+            Ok(()) if !*flight.stop.borrow() => {
                 #[cfg(test)]
                 if let Some(host) = self.fork_host(crate::pi_head::HARNESS) {
                     host.forks().observe_effort_handoff(&flight.step);
                 }
                 flight.step.clone()
             }
+            Ok(()) => refused(NOT_WAITING, "the module no longer waits for this attempt"),
             Err(refusal) => refused(&refusal.code, &refusal.message),
         }
+    }
+
+    fn pi_fork_may_rebuild(&self, flight: &Flight, value: &Value) -> bool {
+        if flight.step["asked_before"] == false {
+            return true;
+        }
+        // Only Unix can make the absence of the staging name durable before send.
+        if cfg!(windows)
+            || flight.step["branch"]
+                .as_array()
+                .is_none_or(|branch| !branch.is_empty())
+        {
+            return false;
+        }
+        let Some(interrupted) = value["interrupted_base_run_id"].as_str().filter(|id| {
+            id.strip_prefix("fork_run_").is_some_and(|nonce| {
+                nonce.len() == 32
+                    && nonce
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            })
+        }) else {
+            return false;
+        };
+        // The extension only supplies a run stamped in a private stage that preceded
+        // publication, with the final base absent. Check it belongs to this fork.
+        self.store
+            .read(&flight.session_ref, |tx| {
+                tx.fork_asks::<AskRecord>(&flight.fork_id)
+            })
+            .is_ok_and(|asks| {
+                asks.iter().any(|(_, ask)| {
+                    ask.run_id.as_deref() == Some(interrupted)
+                        && ask
+                            .answer
+                            .as_ref()
+                            .is_some_and(|answer| answer.finish == ForkFinish::ModelError)
+                })
+            })
     }
 
     pub(crate) async fn pi_fork_step(&self, reference: &str, value: &Value) -> Value {

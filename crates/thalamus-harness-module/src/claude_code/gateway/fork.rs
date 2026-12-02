@@ -49,7 +49,15 @@ pub(crate) struct ForkLane {
     /// The module's sessions, which a test's kept requests are kept against.
     #[cfg(test)]
     sessions: Arc<dyn super::GatewaySessions>,
+    #[cfg(test)]
+    before_publication: Mutex<Option<PublicationHold>>,
 }
+
+#[cfg(test)]
+type PublicationHold = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
 
 /// The request a fork is based on, and the head's answer to it when that joins.
 pub(crate) struct ForkBase {
@@ -137,7 +145,41 @@ impl ForkLane {
             vault: state.vault.clone(),
             #[cfg(test)]
             sessions: state.sessions.clone(),
+            #[cfg(test)]
+            before_publication: Mutex::default(),
         }
+    }
+
+    pub(crate) fn save_base(
+        &self,
+        base: &ForkBase,
+        path: &std::path::Path,
+        head: &str,
+        fork_id: &str,
+    ) -> std::io::Result<()> {
+        base.save(path, head, fork_id, || {
+            #[cfg(test)]
+            {
+                let hold = self.before_publication.lock().unwrap().take();
+                if let Some((paused, release)) = hold {
+                    let _ = paused.send(());
+                    let _ = release.blocking_recv();
+                }
+            }
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn hold_next_base_publication(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (paused, waiting) = tokio::sync::oneshot::channel();
+        let (release, held) = tokio::sync::oneshot::channel();
+        *self.before_publication.lock().unwrap() = Some((paused, held));
+        (waiting, release)
     }
 
     /// The base of a fork of session `session_ref` prepared at `at_ms`: the newest request

@@ -302,6 +302,7 @@ export type RoutingBody = ({ op: "account_for"; provider: unknown; model: unknow
 // `at`, the head's newest stored entry then. `branch` is the fork's earlier questions and
 // answers, oldest first. `session` is the fork's own session, which the model call names.
 export type ForkTakeBody = { fork_id: string; attempt: number; run_id?: string };
+export type ForkBaseBody = ForkTakeBody & { interrupted_base_run_id?: string };
 export type ForkTake = {
   fork_id: string;
   attempt: number;

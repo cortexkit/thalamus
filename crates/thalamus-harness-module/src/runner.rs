@@ -1926,6 +1926,7 @@ pub struct Runner {
     sweep_skips: Mutex<BTreeMap<String, SweepSkip>>,
     /// Which sessions the watcher's sweep visits on a tick ([`SweepSets`]).
     sweep_sets: Mutex<SweepSets>,
+    fork_base_reconciliation: Mutex<fork::BaseReconciliation>,
     send_gates: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
     observation_errors: Mutex<BTreeMap<String, String>>,
     /// Per session on a host its holder keeps, the open runs that host has gone quiet on
@@ -2421,6 +2422,7 @@ impl Runner {
             locks: Mutex::new(BTreeMap::new()),
             sweep_skips: Default::default(),
             sweep_sets: Default::default(),
+            fork_base_reconciliation: Default::default(),
             send_gates: Mutex::new(BTreeMap::new()),
             observation_errors: Mutex::new(BTreeMap::new()),
             held_stalls: Mutex::new(BTreeMap::new()),

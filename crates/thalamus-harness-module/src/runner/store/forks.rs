@@ -57,6 +57,21 @@ pub(crate) fn billing_forks(
 }
 
 impl Tx<'_> {
+    pub(crate) fn next_fork_base_locator(
+        &self,
+        after: &str,
+    ) -> rusqlite::Result<Option<(String, Option<super::harness_content::ContentLocator>)>> {
+        self.tx.query_row(
+            "SELECT session_ref, locator FROM harness_runner_content_source WHERE session_ref>?1 ORDER BY session_ref LIMIT 1",
+            [after],
+            |row| {
+                let reference = row.get(0)?;
+                let locator = decode(&row.get::<_, String>(1)?).ok();
+                Ok((reference, locator))
+            },
+        ).optional()
+    }
+
     /// The head's assistant row records the model and variant of its request. Find
     /// only its id at or before `at`, without reading any message body.
     pub(crate) fn fork_request_mid(

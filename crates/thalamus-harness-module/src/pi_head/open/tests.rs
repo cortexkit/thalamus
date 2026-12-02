@@ -1680,9 +1680,19 @@ async fn start_real_pi_capturing(
     let port: u16 = port.trim().parse().unwrap();
     eprintln!("pi head test: mock up");
 
-    for name in ["home", "agent", "sessions", "work", "tmp"] {
+    for name in ["home", "agent", "work", "tmp"] {
         std::fs::create_dir(root.path().join(name)).unwrap();
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(root.path().join("sessions"))
+            .unwrap();
+    }
+    #[cfg(windows)]
+    broca_owner_only::create_dir(&root.path().join("sessions")).unwrap();
     let agent = root.path().join("agent");
     std::fs::write(
         agent.join("models.json"),

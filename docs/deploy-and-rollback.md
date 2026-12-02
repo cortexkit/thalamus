@@ -378,6 +378,20 @@ container and cursor, and the new containers remain in Engram. Rolling forward r
 the session-reference backfill at its own cursor. A store upgrading from before the
 agent-data chain applies its existing version 1; the switch does not revise that chain.
 
+### Saved fork bases
+
+Before reverting to a build that does not remove saved fork bases, stop preparing and
+asking Pi and Claude Code forks. Let in-flight asks settle and end the forks while the
+current build is still running. Wait for retention to remove their private sidecars
+(`.thalamus-fork_*.json` and its `.tmp` staging file beside a Pi journal, and
+`fork_*.base-v1` in a Claude Code session folder). Verify removal without reading or
+copying those files. Do not rely on the rollback build to delete them when the fork
+records expire. On upgrade, the watcher scans recorded head folders in bounded batches
+for orphan sidecars, including ones whose fork record already marks cleanup complete.
+
+A Pi fork used by an older extension needs a fresh fork after upgrading: a used fork
+cannot rebuild a missing base or use a saved model object from an older format.
+
 Copying the rollback copy over `<placed binary>` and restarting, without these checks,
 is not a planned rollback: the store may be past what the copy can open, and what
 happens to the hosts is left to the outgoing module's check when its control connection

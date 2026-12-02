@@ -341,6 +341,69 @@ fn connection_named(headers: &HeaderMap) -> Vec<String> {
         .collect()
 }
 
+const OAUTH_REPLACED: &[&str] = &[
+    "authorization",
+    "x-api-key",
+    "accept-encoding",
+    BETA_HEADER,
+    VERSION_HEADER,
+    "x-app",
+];
+const BETA_HEADER: &str = "anthropic-beta";
+const VERSION_HEADER: &str = "anthropic-version";
+const GATEWAY_REPLACED: &[&str] = &["authorization", "x-api-key", "x-app", "accept-encoding"];
+
+fn passes_untouched(name: &HeaderName, named: &[String], replaced: &[&str]) -> bool {
+    let name = name.as_str();
+    !HOP_BY_HOP.contains(&name) && !replaced.contains(&name) && !named.iter().any(|n| n == name)
+}
+
+fn gateway_passes(name: &HeaderName, named: &[String], credential: &str, auth: &str) -> bool {
+    passes_untouched(name, named, GATEWAY_REPLACED)
+        && name.as_str() != credential
+        && !name.as_str().eq_ignore_ascii_case(auth)
+}
+
+/// Input lines used by the forward policy, without credentials or transport framing.
+/// Keep the original Anthropic beta headers so forwarding can apply its policy again.
+pub(super) fn fork_replay_headers(incoming: &HeaderMap, upstream: &Upstream) -> HeaderMap {
+    let named = connection_named(incoming);
+    let mut headers = HeaderMap::new();
+    for (name, value) in incoming {
+        if [
+            "authorization",
+            "x-api-key",
+            "proxy-authorization",
+            "cookie",
+        ]
+        .contains(&name.as_str())
+        {
+            continue;
+        }
+        let replay = match upstream {
+            Upstream::Gateway(gateway) => {
+                let policy = cortexkit_anthropic_policy::header_policy(
+                    cortexkit_anthropic_policy::AuthKind::ApiKey,
+                    cortexkit_anthropic_policy::Features::default(),
+                );
+                gateway_passes(name, &named, policy.credential.name, &gateway.auth.header)
+                    && !gateway
+                        .headers
+                        .keys()
+                        .any(|fixed| name.as_str().eq_ignore_ascii_case(fixed))
+            }
+            _ => {
+                passes_untouched(name, &named, OAUTH_REPLACED)
+                    || matches!(name.as_str(), BETA_HEADER | VERSION_HEADER)
+            }
+        };
+        if replay {
+            headers.append(name.clone(), value.clone());
+        }
+    }
+    headers
+}
+
 /// The headers sent upstream: [`without_credential`], with the account's OAuth credential.
 pub(super) fn upstream_headers(
     incoming: &HeaderMap,
@@ -383,18 +446,7 @@ fn gateway_headers(
     let named = connection_named(incoming);
     let mut headers = HeaderMap::new();
     for (name, value) in incoming {
-        if HOP_BY_HOP.contains(&name.as_str())
-            || [
-                "authorization",
-                "x-api-key",
-                "x-app",
-                "accept-encoding",
-                policy.credential.name,
-            ]
-            .contains(&name.as_str())
-            || name == auth
-            || named.iter().any(|n| n == name.as_str())
-        {
+        if !gateway_passes(name, &named, policy.credential.name, auth.as_str()) {
             continue;
         }
         // API-key forwarding adds no OAuth betas or app header. In particular, keep
@@ -430,7 +482,7 @@ fn gateway_headers(
 /// The response must arrive uncompressed so the tool names in it can be renamed back;
 /// that's why Claude Code's `accept-encoding` is replaced.
 pub(super) fn without_credential(incoming: &HeaderMap) -> Result<HeaderMap, Refusal> {
-    for version in incoming.get_all("anthropic-version") {
+    for version in incoming.get_all(VERSION_HEADER) {
         if version.as_bytes() != ANTHROPIC_VERSION.as_bytes() {
             return Err(Refusal::invalid(
                 "the request asks for an Anthropic API version this gateway doesn't forward",
@@ -442,27 +494,15 @@ pub(super) fn without_credential(incoming: &HeaderMap) -> Result<HeaderMap, Refu
         cortexkit_anthropic_policy::Features::default(),
     );
     let named = connection_named(incoming);
-    let replaced = [
-        "authorization",
-        "x-api-key",
-        "accept-encoding",
-        "anthropic-beta",
-        "anthropic-version",
-        "x-app",
-    ];
     let mut headers = HeaderMap::new();
     for (name, value) in incoming {
-        let name_str = name.as_str();
-        if HOP_BY_HOP.contains(&name_str)
-            || replaced.contains(&name_str)
-            || named.iter().any(|n| n == name_str)
-        {
+        if !passes_untouched(name, &named, OAUTH_REPLACED) {
             continue;
         }
         headers.append(name.clone(), value.clone());
     }
     let lines = incoming
-        .get_all("anthropic-beta")
+        .get_all(BETA_HEADER)
         .iter()
         .map(|line| {
             line.to_str()
@@ -475,15 +515,12 @@ pub(super) fn without_credential(incoming: &HeaderMap) -> Result<HeaderMap, Refu
     .map_err(|_| Refusal::invalid("an anthropic-beta header is malformed"))?;
     if !betas.is_empty() {
         headers.insert(
-            "anthropic-beta",
+            BETA_HEADER,
             HeaderValue::from_str(&betas)
                 .map_err(|_| Refusal::invalid("an anthropic-beta header is malformed"))?,
         );
     }
-    headers.insert(
-        "anthropic-version",
-        HeaderValue::from_static(ANTHROPIC_VERSION),
-    );
+    headers.insert(VERSION_HEADER, HeaderValue::from_static(ANTHROPIC_VERSION));
     if let Some(app) = policy.x_app {
         headers.insert("x-app", HeaderValue::from_static(app));
     }

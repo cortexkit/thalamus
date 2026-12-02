@@ -10,7 +10,7 @@ import { createPlanNotes } from "./plan-notes.ts";
 import type { PlanNotes } from "./plan-notes.ts";
 import { createRecorder } from "./record.ts";
 import type { Recorder } from "./record.ts";
-import { createKeptRequests, registerForks } from "./forks.ts";
+import { createKeptRequests, modelRoute, registerForks } from "./forks.ts";
 import { copyCachePolicy, installRouting, validCachePolicy, validOutputCap, validTurnNotes } from "./routing.ts";
 import { createStep, loadPiHelpers, renderRestored } from "./step.ts";
 import type { Clean, PiHelpers } from "./step.ts";
@@ -341,7 +341,7 @@ export function registerManagedHead(pi: ExtensionAPI, {
         timestamp: take.based_at_ms,
       } as AgentMessage;
       return {
-        messages: [system, ...messages.filter((message) => message.role !== "system")], model, thinking: pi.getThinkingLevel(),
+         messages: [system, ...messages.filter((message) => message.role !== "system")], route: modelRoute(model), thinking: pi.getThinkingLevel(),
         generation: surface.generation, turnNotes: validTurnNotes(surface.turn_notes), planNotes: notes.held(),
       };
     },

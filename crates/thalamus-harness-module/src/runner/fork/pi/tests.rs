@@ -94,6 +94,61 @@ fn fork() -> ForkRecord {
     .unwrap()
 }
 
+#[test]
+fn an_interrupted_pi_base_must_name_a_failed_attempt_of_the_same_fork() {
+    let f = crate::runner::stand_in::fixture();
+    let fork = fork();
+    let prior_run = "fork_run_abcdabcdabcdabcdabcdabcdabcdabcd";
+    let ask = AskRecord {
+        question: "previous question".into(),
+        effort: None,
+        policy: Default::default(),
+        attempts: 1,
+        answer: Some(decide_reply("ask-first", ForkReply::failed(RunUsage::new())).reply),
+        run_id: Some(prior_run.into()),
+        flight: None,
+    };
+    f.runner
+        .store
+        .write(&fork.session_ref, |tx| {
+            tx.put_fork_ask("fork_other", "ask-first", &ask)
+        })
+        .unwrap();
+    let flight = Flight::new(
+        fork.fork_id.clone(),
+        "ask-next".into(),
+        1,
+        "next-run".into(),
+        fork.session_ref.clone(),
+        fork.child.clone(),
+        json!({"asked_before": true, "branch": []}),
+        None,
+        Value::Null,
+    );
+    let proof = json!({"interrupted_base_run_id": prior_run});
+    assert!(
+        !f.runner.pi_fork_may_rebuild(&flight, &proof),
+        "a different fork's attempt is not evidence"
+    );
+    f.runner
+        .store
+        .write(&fork.session_ref, |tx| {
+            tx.put_fork_ask(&fork.fork_id, "ask-first", &ask)
+        })
+        .unwrap();
+    assert!(
+        !f.runner.pi_fork_may_rebuild(&flight, &json!({})),
+        "a missing saved base alone is not evidence"
+    );
+    #[cfg(unix)]
+    assert!(f.runner.pi_fork_may_rebuild(&flight, &proof));
+    #[cfg(windows)]
+    assert!(
+        !f.runner.pi_fork_may_rebuild(&flight, &proof),
+        "Windows cannot prove no send from a surviving stage"
+    );
+}
+
 #[tokio::test]
 async fn retention_erases_a_pi_fork_base_even_without_the_pi_host() {
     let f = crate::runner::stand_in::fixture();

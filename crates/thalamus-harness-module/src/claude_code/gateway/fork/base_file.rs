@@ -6,7 +6,7 @@ use hyper::header::{HeaderMap, HeaderName, HeaderValue};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    fs::File,
+    fs::{File, OpenOptions},
     io::{self, BufRead, BufReader, BufWriter, Read, Write},
     path::Path,
     sync::Arc,
@@ -14,6 +14,8 @@ use std::{
 
 #[derive(Serialize, Deserialize)]
 struct Metadata {
+    head: String,
+    fork_id: String,
     headers: Vec<(String, Vec<u8>)>,
     path: String,
     model: String,
@@ -26,11 +28,19 @@ struct Metadata {
 
 impl ForkBase {
     /// Publish only a complete base, with mode 0600 or an owner-only ACL.
-    pub(crate) fn save(&self, path: &Path) -> io::Result<()> {
+    pub(super) fn save(
+        &self,
+        path: &Path,
+        head: &str,
+        fork_id: &str,
+        before_publish: impl FnOnce(),
+    ) -> io::Result<()> {
         let request = &self.request;
         let metadata = Metadata {
+            head: head.to_owned(),
+            fork_id: fork_id.to_owned(),
             headers: request
-                .headers
+                .replay_headers
                 .iter()
                 .map(|(name, value)| (name.to_string(), value.as_bytes().to_vec()))
                 .collect(),
@@ -54,7 +64,8 @@ impl ForkBase {
             writer.flush()?;
         }
         file.as_file().sync_all()?;
-        file.persist(path)?;
+        before_publish();
+        file.persist_noclobber(path)?;
         #[cfg(unix)]
         if let Err(error) = File::open(dir).and_then(|dir| dir.sync_all()) {
             let _ = std::fs::remove_file(path);
@@ -63,11 +74,17 @@ impl ForkBase {
         Ok(())
     }
 
-    pub(crate) fn load(path: &Path) -> io::Result<Self> {
-        let mut file = BufReader::new(File::open(path)?);
+    pub(crate) fn load(path: &Path, head: &str, fork_id: &str) -> io::Result<Self> {
+        let mut file = BufReader::new(open_private(path)?);
         let mut line = Vec::new();
         file.read_until(b'\n', &mut line)?;
         let metadata: Metadata = serde_json::from_slice(&line)?;
+        if metadata.head != head || metadata.fork_id != fork_id {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "base belongs to a different head or fork",
+            ));
+        }
         let mut headers = HeaderMap::new();
         for (name, value) in metadata.headers {
             let name = HeaderName::from_bytes(name.as_bytes()).map_err(io::Error::other)?;
@@ -97,4 +114,43 @@ impl ForkBase {
             answer: metadata.answer,
         })
     }
+}
+
+fn open_private(path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = options.open(path)?;
+    let metadata = file.metadata()?;
+    let private = metadata.is_file();
+    #[cfg(unix)]
+    let private = {
+        use std::os::unix::fs::MetadataExt;
+        private
+            && metadata.uid() == rustix::process::geteuid().as_raw()
+            && metadata.mode() & 0o077 == 0
+    };
+    #[cfg(windows)]
+    let private = {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        private && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0
+    };
+    if !private {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "not a private regular fork base",
+        ));
+    }
+    Ok(file)
 }

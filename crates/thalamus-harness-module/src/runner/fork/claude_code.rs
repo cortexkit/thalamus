@@ -146,14 +146,20 @@ impl ForkHost for ClaudeCodeHost {
         };
         let path = base_path(runner, record)?
             .ok_or_else(|| Refusal::transient("the Claude Code session folder isn't known"))?;
-        let base = tokio::task::spawn_blocking(move || base.save(&path).map(|()| base))
-            .await
-            .map_err(|_| Refusal::transient("saving the Claude Code fork's base did not finish"))?
-            .map_err(|error| {
-                tracing::warn!(target: "runner", fork = %record.fork_id, %error,
+        let (head, fork_id) = (record.head.clone(), record.fork_id.clone());
+        let writer = lane.clone();
+        let base = tokio::task::spawn_blocking(move || {
+            writer
+                .save_base(&base, &path, &head, &fork_id)
+                .map(|()| base)
+        })
+        .await
+        .map_err(|_| Refusal::transient("saving the Claude Code fork's base did not finish"))?
+        .map_err(|error| {
+            tracing::warn!(target: "runner", fork = %record.fork_id, %error,
                     "could not save the Claude Code fork's base");
-                Refusal::transient("the Claude Code fork's base couldn't be saved")
-            })?;
+            Refusal::transient("the Claude Code fork's base couldn't be saved")
+        })?;
         lane.remember_base(&record.fork_id, &base);
         Ok(())
     }
@@ -205,10 +211,11 @@ impl ForkHost for ClaudeCodeHost {
             None => {
                 let unavailable = || base_unavailable("the fork's prepared base isn't available");
                 let path = base_path(runner, fork)?.ok_or_else(unavailable)?;
+                let (head, fork_id) = (fork.head.clone(), fork.fork_id.clone());
                 tokio::select! {
                     biased;
                     _ = stop.wait_for(|stopped| *stopped) => return failed(),
-                    saved = tokio::task::spawn_blocking(move || ForkBase::load(&path)) => {
+                    saved = tokio::task::spawn_blocking(move || ForkBase::load(&path, &head, &fork_id)) => {
                         saved.ok().and_then(Result::ok).ok_or_else(unavailable)?
                     }
                 }

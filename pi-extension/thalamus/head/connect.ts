@@ -6,7 +6,7 @@ import type { CodedError } from "../transport.ts";
 import { fileQueue } from "./outbox.ts";
 import type { QueuedReport, ReportKey, ReportQueue } from "./outbox.ts";
 import type {
-  ConfirmAnswer, ConfirmBody, DivergedBody, EventsBody, ForkAnswerBody, ForkBaseAnswer, ForkTakeAnswer, ForkTakeBody, MarkerAnswer, OpenAnswer, OpenBody, PiToolOrder,
+  ConfirmAnswer, ConfirmBody, DivergedBody, EventsBody, ForkAnswerBody, ForkBaseAnswer, ForkBaseBody, ForkTakeAnswer, ForkTakeBody, MarkerAnswer, OpenAnswer, OpenBody, PiToolOrder,
   ForkReportBody, ForkStepAnswer, ForkStepBody, ForkToolBody, ToolOutcome,
   OpenState, PreUserAnswer, PreUserBody, RenderFailedAnswer, RenderFailedBody, Reply, RoutingAnswer, RoutingBody, StepAnswer, StepBody, StepRefusedBody,
   StepRenderedBody, SurfaceAnswer, SurfaceBody, ToolCallKey, ToolExecuteBody, ToolReply, WatchBody, WindowState,
@@ -292,7 +292,7 @@ export type HeadConnection = {
   cancelTool(payload: ToolCallKey): Promise<ToolReply>;
   routing(payload: RoutingBody, deadline?: number): Promise<RoutingAnswer>;
   forkTake(payload: ForkTakeBody): Promise<ForkTakeAnswer>;
-  forkBase(payload: ForkTakeBody): Promise<ForkBaseAnswer>;
+  forkBase(payload: ForkBaseBody): Promise<ForkBaseAnswer>;
   forkAnswer(payload: ForkAnswerBody): Promise<unknown>;
   forkStep(payload: ForkStepBody): Promise<ForkStepAnswer>;
   forkReport(payload: ForkReportBody): Promise<{ accepted?: boolean }>;

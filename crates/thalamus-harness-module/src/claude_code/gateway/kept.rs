@@ -40,6 +40,8 @@ pub(crate) struct KeptRequest {
     pub(super) body: Bytes,
     /// Claude Code's request headers, without its credential.
     pub(super) headers: HeaderMap,
+    /// Only persisted on disk; the original headers still drive in-process asks.
+    pub(super) replay_headers: HeaderMap,
     /// The path and query the request went to.
     pub(super) path: String,
     /// The model the request named.
@@ -82,6 +84,10 @@ impl KeptRequest {
         }
         Self {
             body,
+            replay_headers: super::forward::fork_replay_headers(
+                incoming,
+                &super::forward::Upstream::Subscription,
+            ),
             headers,
             path: path.to_owned(),
             model: model.to_owned(),
@@ -90,6 +96,17 @@ impl KeptRequest {
             generation: None,
             reply: Mutex::new(None),
         }
+    }
+
+    pub(super) fn with_upstream(
+        mut self,
+        incoming: &HeaderMap,
+        upstream: &super::forward::Upstream,
+    ) -> Self {
+        if upstream.gateway() {
+            self.replay_headers = super::forward::fork_replay_headers(incoming, upstream);
+        }
+        self
     }
 
     pub(super) fn with_generation(mut self, generation: Option<u64>) -> Self {

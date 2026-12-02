@@ -1290,7 +1290,8 @@ async fn serve(
                 sent_at_ms,
                 chosen.lease.account.clone(),
             )
-            .with_generation(handed),
+            .with_generation(handed)
+            .with_upstream(&parts.headers, &chosen.lease.upstream),
         );
 
     let status = response.status();

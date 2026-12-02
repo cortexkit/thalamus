@@ -1238,7 +1238,19 @@ prefix so a provider can serve that prefix from its prompt cache.
   without it ran at the head's effort. `effort` is part of the ask's identity: the same
   `ask_id` with another effort is `ask_id_reuse`.
 - **On Pi.** Prepare does not create a Pi process or a journal. The head's extension
-  keeps its recent requests and sends the fork's request outside Pi's agent loop.
+  keeps its recent requests and sends the fork's request outside Pi's agent loop. The
+  first ask saves a private base beside the head's journal before it sends. A later
+  ask can load that base after a restart; the provider, model, API and endpoint must
+  still match Pi's live registry. An unasked fork can instead rebuild when the head's
+  history and tool declarations still fit. That rebuild uses the current Pi model and
+  thinking settings; it does not prove that the entire original request was identical.
+  If a used fork's saved base is missing or unreadable, its asks are refused rather
+  than rebuilt. On Unix, a private staging file stamped for a failed attempt can
+  prove that publication and sending never finished, so an interrupted first save
+  can retry the usual first-ask checks. Windows does not use this proof; after an
+  answered ask there, a missing base is always refused. An ask on a parked managed Pi
+  head uses the session mutation lock to coordinate the wake with other changes to
+  that head.
   The fork has a separate session name for auth and billing, but nothing is written
   to the head's journal.
 - **On Claude Code.** Every request of a Claude Code head passes through the module's
@@ -1247,15 +1259,18 @@ prefix so a provider can serve that prefix from its prompt cache.
   request itself, on the fork's account: the kept request as it went out, then the
   head's answer to it when that answer had ended a turn by the prepare without asking
   for a tool, the fork's earlier questions and answers, and the question. No Claude Code
-  process is involved, and nothing is written to the head's session file. A head with no
-  kept request as of the prepare (it has run nothing since the module started) is refused
-  `fork_base_unavailable`: Claude Code builds its requests from its own session file in
-  ways the module can't rebuild. Each fork request is billed as one `fork_answer` payer
-  row under the fork's own session, which no billing roots file lists.
+  process is involved, and nothing is written to the head's session file. Prepare saves
+  the kept base in a private file beside the head's files, so that fork can still ask
+  after a restart empties the gateway's memory. A prepare without a kept request can
+  return a fork id, but its asks are refused `fork_base_unavailable`: the gateway cannot
+  rebuild Claude Code's request from its journal. Each fork request is billed as one
+  `fork_answer` payer row under the fork's own session, which no billing roots file lists.
+- **Saved-base cleanup.** Thalamus retention removes the Pi and Claude Code base files
+  when the fork ends, expires or is revoked and has no ask in flight.
 - **The head never sees it.** A fork writes nothing of the head's transcript, events,
-  notices, conditions or usage, never reaches its compaction provider, and takes no
-  head lock. Its spend is returned in the ask's `usage` and kept on the fork's own ask
-  record, under the attempt's own run id.
+  notices, conditions or usage and never reaches its compaction provider. Apart from
+  waking a parked Pi, the fork does not take a head lock. Its spend is returned in the
+  ask's `usage` and kept on the fork's own ask record, under the attempt's own run id.
 - **Accounts.** When routing admitted the head's account, each attempt asks routing for
   that account itself (`requested_account`, `hold_wait_max_s: 0`, a `fork:` conversation
   key and admission id, without a `warm_credential` hint) when the plugin asks for its model request, before any model

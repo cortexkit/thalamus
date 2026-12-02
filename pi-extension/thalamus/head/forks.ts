@@ -16,9 +16,11 @@
 // (`cortexkitFork`), so the auth plugin asks for the head's account through the routing
 // accessor (head/routing.ts) and shapes the request like the head's. A base this
 // fork already used is never replaced by a newer request.
-import { constants } from "node:fs";
-import { open, writeFile } from "node:fs/promises";
+import { createHash } from "node:crypto";
+import { close, closeSync, constants, fsync, fsyncSync, linkSync, openSync, unlinkSync, writeFile } from "node:fs";
+import { lstat, open } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { promisify } from "node:util";
 import type { ForkRoute } from "./routing.ts";
 import type { HeadConnection } from "./connect.ts";
 import { piResult, TOOL_OUTCOME_UNKNOWN } from "./tools.ts";
@@ -74,7 +76,19 @@ export type KeptRequest = {
   planNotes?: HeldPlanNote[];
 };
 
-type ForkBase = Pick<KeptRequest, "messages" | "model" | "thinking" | "generation" | "turnNotes" | "planNotes">;
+type RenderBase = Pick<KeptRequest, "messages" | "thinking" | "generation" | "turnNotes" | "planNotes">;
+type RouteIdentity = Pick<PiModel, "provider" | "id" | "api"> & { endpoint: string };
+type ForkBase = RenderBase & { route: RouteIdentity };
+
+export function modelRoute({ provider, id, api, baseUrl }: PiModel): RouteIdentity {
+  // Compare the entire URL without storing userinfo or a query that may carry a secret.
+  return { provider, id, api, endpoint: createHash("sha256").update(baseUrl).digest("hex") };
+}
+
+function sameRoute(model: PiModel, route: RouteIdentity): boolean {
+  const live = modelRoute(model);
+  return live.provider === route.provider && live.id === route.id && live.api === route.api && live.endpoint === route.endpoint;
+}
 
 function baseFile(ctx: ExtensionContext, forkId: string): string | undefined {
   const file = ctx.sessionManager.getSessionFile?.();
@@ -82,24 +96,121 @@ function baseFile(ctx: ExtensionContext, forkId: string): string | undefined {
   return file && /^[a-zA-Z0-9_-]+$/.test(forkId) ? join(dirname(file), `.thalamus-${forkId}.json`) : undefined;
 }
 
-async function loadBase(file: string): Promise<{ base: ForkBase; bytes: number } | undefined> {
+async function openPrivateBase(file: string) {
   let handle;
+  let before;
   try {
-    handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW);
+    // On Windows the module checks the enclosing directory's owner-only ACL before
+    // handing out the question. Node has no Windows equivalent of O_NOFOLLOW.
+    if (process.platform === "win32") {
+      before = await lstat(file, { bigint: true });
+      if (!before.isFile()) throw new Error("not a regular Pi fork base");
+    }
+    handle = await open(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     throw error;
   }
   try {
+    const stat = await handle.stat({ bigint: true });
+    if (!stat.isFile() || (process.geteuid && (stat.uid !== BigInt(process.geteuid()) || (stat.mode & 0o077n) !== 0n))
+        || (before && (stat.dev !== before.dev || stat.ino !== before.ino))) {
+      throw new Error("not a private Pi fork base");
+    }
+    return handle;
+  } catch (error) {
+    await handle.close();
+    throw error;
+  }
+}
+
+async function loadBase(file: string, forkId: string): Promise<{ base: ForkBase; bytes: number } | undefined> {
+  const handle = await openPrivateBase(file);
+  if (!handle) return undefined;
+  try {
     const text = await handle.readFile("utf8");
     let saved;
     try { saved = JSON.parse(text); } catch { throw new Error("unreadable Pi fork base"); }
-    if (saved?.version !== 1 || !Array.isArray(saved.base?.messages) || !Array.isArray(saved.base?.turnNotes)) {
+    if (saved?.version !== 2 || saved.fork_id !== forkId || !Array.isArray(saved.base?.messages) || !Array.isArray(saved.base?.turnNotes)) {
       throw new Error("unreadable Pi fork base");
     }
     return { base: saved.base, bytes: Buffer.byteLength(text) };
   } finally {
     await handle.close();
+  }
+}
+
+async function interruptedRun(file: string, forkId: string): Promise<string | undefined> {
+  // Node cannot sync a Windows directory. There, a surviving stage is not proof
+  // that an older attempt never sent a model request.
+  if (process.platform === "win32") return undefined;
+  const handle = await openPrivateBase(`${file}.tmp`);
+  if (!handle) return undefined;
+  try {
+    // Only the leading stamp needs to be intact; an interrupted write may have
+    // lost some of the render description after it.
+    const prefix = Buffer.alloc(256);
+    const { bytesRead } = await handle.read(prefix, 0, prefix.length, 0);
+    const match = /^\{"version":2,"fork_id":"([\w-]+)","run_id":"(fork_run_[0-9a-f]{32})","base":/.exec(prefix.toString("utf8", 0, bytesRead));
+    return match?.[1] === forkId ? match[2] : undefined;
+  } finally {
+    await handle.close();
+  }
+}
+
+async function checkFolder(file: string) {
+  const dir = await lstat(dirname(file));
+  if (!dir.isDirectory() || (process.geteuid && (dir.uid !== process.geteuid() || (dir.mode & 0o077) !== 0))) {
+    throw new Error("not a private Pi session folder");
+  }
+}
+
+const write = promisify(writeFile);
+const sync = promisify(fsync);
+const closeFile = promisify(close);
+
+function unlinkIfPresent(file: string) {
+  try { unlinkSync(file); return true; } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    return false;
+  }
+}
+
+function syncBaseFolder(file: string) {
+  if (process.platform === "win32") return;
+  const dir = openSync(dirname(file), constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW);
+  try { fsyncSync(dir); } finally { closeSync(dir); }
+}
+
+async function saveBase(file: string, text: string, state: Attempt, beforePublish?: () => Promise<void>) {
+  const temp = `${file}.tmp`;
+  const signal = state.stop.signal;
+  signal.throwIfAborted();
+  // The attempt owns the name until stop or publication; a previous process's
+  // incomplete write can be unlinked without ever opening the published base.
+  unlinkIfPresent(temp);
+  const fd = openSync(temp, "wx", 0o600);
+  state.cleanup = () => unlinkIfPresent(temp);
+  try {
+    try {
+      await write(fd, text);
+      await sync(fd);
+    } finally {
+      await closeFile(fd);
+    }
+    await beforePublish?.();
+    signal.throwIfAborted();
+    // No stop handler can run between the check and the exclusive publication.
+    linkSync(temp, file);
+    state.cleanup = () => {
+      unlinkIfPresent(file);
+      unlinkIfPresent(temp);
+    };
+    unlinkIfPresent(temp);
+    syncBaseFolder(file);
+  } catch (error) {
+    cleanAttempt(state);
+    throw error;
   }
 }
 
@@ -175,6 +286,7 @@ export type ForkDeps = {
   planNotes?: (session: string) => HeldPlanNote[];
   kept: KeptRequests;
   rebuild?: (ctx: ExtensionContext, take: ForkTake, answer: ForkBaseAnswer) => Promise<ForkBase | undefined>;
+  beforeBasePublish?: () => Promise<void>;
   // Pi's own conversion of a session's messages to what a provider receives.
   convertToLlm: () => Promise<(messages: AgentMessage[]) => unknown[] | Promise<unknown[]>>;
   onError?: (error: unknown) => void;
@@ -185,6 +297,22 @@ const refused = (code: string, message: string) => ({ refused: { code, message }
 
 // A fork being asked: its attempt, its stop, and what the routing accessor relays.
 type Flight = { attempt: number; stop: AbortController; session: string; route: ForkRoute };
+type Attempt = { attempt: number; runId?: string; stop: AbortController; cleanup?: () => void };
+
+function cleanAttempt(state: Attempt) {
+  const cleanup = state.cleanup;
+  // Never retry an unlink by name in a stale attempt; the name could now belong to
+  // another attempt. The runner's retention pass retries failed file cleanup.
+  state.cleanup = undefined;
+  cleanup?.();
+}
+
+const ATTEMPTS = Symbol.for("thalamus.pi.fork-attempts.v1");
+function sharedAttempts(): Map<string, Attempt> {
+  const shared = globalThis as { [ATTEMPTS]?: Map<string, Attempt> };
+  return (shared[ATTEMPTS] ??= new Map());
+}
+
 // The forks being asked in this Pi, by fork, shared by every version of this extension
 // the loader runs in the process (loader/index.ts). The loader can switch versions while a
 // fork an earlier version started still waits on the model: the stop command and the
@@ -238,6 +366,11 @@ export function registerForks(pi: ExtensionAPI, deps: ForkDeps) {
     }
   }
   const flights = sharedFlights();
+  const attempts = sharedAttempts();
+  function stopAttempt(state: Attempt) {
+    state.stop.abort();
+    try { cleanAttempt(state); } catch (error) { onError(error); }
+  }
   // The questions this version is asking, each until its answer went to the module: a
   // retired version keeps its connections open until these settle.
   const running = new Set<Promise<unknown>>();
@@ -248,65 +381,87 @@ export function registerForks(pi: ExtensionAPI, deps: ForkDeps) {
     return undefined;
   }
 
-  async function ask(head: string, ctx: ExtensionContext, forkId: string, attempt: number, runId?: string) {
+  async function ask(head: string, ctx: ExtensionContext, forkId: string, state: Attempt) {
+    const { attempt, stop } = state;
+    let runId = state.runId;
     await ready?.(head);
+    stop.signal.throwIfAborted();
     const link = connection(head);
     if (!link) return;
     const take = await link.forkTake({ fork_id: forkId, attempt, ...(runId ? { run_id: runId } : {}) });
+    stop.signal.throwIfAborted();
     if ("refused" in take) return;
     if (take.run_id && runId && take.run_id !== runId) return;
-    runId = take.run_id ?? runId;
+    state.runId = runId = take.run_id ?? runId;
     const run: ForkRun | undefined = runId && take.fork_tools ? { fork_id: forkId, run_id: runId } : undefined;
     if (take.fork_tools && !run) return;
+    const key = { fork_id: forkId, attempt, ...(runId ? { run_id: runId } : {}) };
     const answer = (body: { message: unknown; effort_applied?: ForkEffort } | ReturnType<typeof refused>) =>
-      link.forkAnswer({ fork_id: forkId, attempt, ...(runId ? { run_id: runId } : {}), ...body });
+      link.forkAnswer({ ...key, ...body });
     const entries = ctx.sessionManager as unknown as Entries;
     if (!answerAfter(entries, take.at, take.based_at_ms).ok) {
       return answer(refused("fork_base_unavailable", "the head's history changed since the fork's preparation"));
     }
     const file = baseFile(ctx, forkId);
-    const matchesModel = (base: ForkBase | undefined): base is ForkBase =>
-      base?.model?.provider === take.model.provider && base?.model?.id === take.model.id;
+    if (!file) return answer(refused("fork_base_unavailable", "the head's session folder is unavailable"));
+    const matchesModel = (model: { provider: string; id: string } | undefined) =>
+      model?.provider === take.model.provider && model?.id === take.model.id;
     let held = bases.get(forkId);
     try {
-      held ??= file ? await loadBase(file) : undefined;
-      if (!held && !take.asked_before && take.branch.length === 0) {
+      await checkFolder(file);
+      stop.signal.throwIfAborted();
+      const cached = held !== undefined;
+      held ??= await loadBase(file, forkId);
+      stop.signal.throwIfAborted();
+      if (held) {
+        const unlinked = unlinkIfPresent(`${file}.tmp`);
+        // A restart may have interrupted the first publication after the link but
+        // before the directory sync. Make the final name durable before reusing it.
+        if (!cached || unlinked) syncBaseFolder(file);
+      }
+      let restoredSurface: ForkBaseAnswer | undefined;
+      if (!held && take.asked_before && take.branch.length === 0) {
+        const interrupted = await interruptedRun(file, forkId);
+        stop.signal.throwIfAborted();
+        if (interrupted) {
+          const surface = await link.forkBase({ ...key, interrupted_base_run_id: interrupted });
+          if (surface.managed === true && !surface.refused) restoredSurface = surface;
+        }
+      }
+      if (!held && (!take.asked_before || restoredSurface) && take.branch.length === 0) {
         const request = kept.sentBy(head, take.based_at_ms);
         let taken: ForkBase | undefined;
-        if (request && matchesModel(request)) {
+        if (request && matchesModel(request.model)) {
           const after = answerAfter(entries, request.leaf, take.based_at_ms);
           if (after.ok) taken = {
-            messages: [...asSent(request), ...(after.answer ? [after.answer] : [])], model: request.model,
+            messages: [...asSent(request), ...(after.answer ? [after.answer] : [])], route: modelRoute(request.model),
             thinking: request.thinking, generation: request.generation, turnNotes: request.turnNotes, planNotes: request.planNotes,
           };
         } else if (!kept.keeps(head) && rebuild) {
-          const surface = await link.forkBase({ fork_id: forkId, attempt, ...(runId ? { run_id: runId } : {}) });
+          const surface = restoredSurface ?? await link.forkBase(key);
           if (surface.managed === true && !surface.refused) taken = await rebuild(ctx, take, surface);
         }
-        if (matchesModel(taken)) {
-          const text = JSON.stringify({ version: 1, base: taken });
-          // A later request must never see a different base. Finish writing before
-          // asking the model, and refuse rather than replace an existing file.
-          if (file) await writeFile(file, text, { mode: 0o600, flag: "wx" });
+        if (taken && matchesModel(taken.route)) {
+          const text = JSON.stringify({ version: 2, fork_id: forkId, run_id: runId ?? null, base: taken });
+          await saveBase(file, text, state, deps.beforeBasePublish);
           held = { base: taken, bytes: Buffer.byteLength(text) };
         }
       }
     } catch (error) {
-      onError(error);
+      held = undefined;
+      if (!stop.signal.aborted) onError(error);
     }
-    if (!held || !matchesModel(held.base)) {
+    stop.signal.throwIfAborted();
+    if (!held || !matchesModel(held.base.route)) {
       return answer(refused("fork_base_unavailable", "the head's request as of the fork's preparation isn't kept"));
     }
     if (!answerAfter(entries, take.at, take.based_at_ms).ok) {
       return answer(refused("fork_base_unavailable", "the head's history changed since the fork's preparation"));
     }
-    keepBase(forkId, held);
     const base = held.base;
-    const stop = new AbortController();
-    flights.get(forkId)?.stop.abort();
     flights.set(forkId, { attempt, stop, session: take.session, route: { head, connection: link, turnNotes: base.turnNotes, ...(base.planNotes?.length ? { planNotes: base.planNotes } : {}), ...(runId ? { runId } : {}) } });
     try {
-      const final = await send(base, link, take).catch((error: unknown) => {
+      const final = await send(held, link, take).catch((error: unknown) => {
         // This failure is not a model reply, so it has no step report of its own.
         const text = error instanceof Error ? error.message : String(error);
         return { message: { role: "assistant", content: [], stopReason: "error", errorMessage: text.slice(0, 300) } };
@@ -316,9 +471,10 @@ export function registerForks(pi: ExtensionAPI, deps: ForkDeps) {
       if (flights.get(forkId)?.stop === stop) flights.delete(forkId);
     }
 
-    async function send(base: ForkBase, link: HeadConnection, take: ForkTake) {
+    async function send(held: { base: ForkBase; bytes: number }, link: HeadConnection, take: ForkTake) {
+      const { base } = held;
       const question = userMessage(take.framing === undefined ? take.question : `${take.framing}\n\n${take.question}`, now());
-      const branch = branchOf(forkId, take, base.model);
+      const branch = branchOf(forkId, take, base.route);
       const prefix = [...base.messages, ...branch, question];
       const convert = await convertToLlm();
       const settings = pi.getSettings();
@@ -336,15 +492,23 @@ export function registerForks(pi: ExtensionAPI, deps: ForkDeps) {
       };
       const suffix: AgentMessage[] = [];
       for (;;) {
+        stop.signal.throwIfAborted();
         const grant = run && await link.forkStep({ ...run, generation: base.generation });
         if (grant && grant.step === undefined) return refused(grant.refused ?? "fork_step_refused", "the fork cannot send another model request");
         const messages = [...prefix, ...suffix, ...(grant?.append ? [userMessage(grant.append, now())] : [])];
         const llm = await convert(messages);
         stop.signal.throwIfAborted();
-        const sendOptions = grant?.append && base.model.api === "anthropic-messages"
+        const model = ctx.modelRegistry.find(base.route.provider, base.route.id);
+        if (!model || !sameRoute(model, base.route)) {
+          return refused("fork_base_unavailable", "the head's prepared model route has changed");
+        }
+        const sendOptions = grant?.append && model.api === "anthropic-messages"
           ? { ...options, onPayload: appendAfterToolResults(grant.append) }
           : options;
-        const message: AssistantMessage = await ctx.modelRegistry.streamSimple(base.model, { messages: llm } as never, sendOptions as never).result();
+        // From the first send on, later asks must see these exact saved base bytes.
+        state.cleanup = undefined;
+        keepBase(forkId, held);
+        const message: AssistantMessage = await ctx.modelRegistry.streamSimple(model, { messages: llm } as never, sendOptions as never).result();
         const applied = effort ? appliedEffort(message) : undefined;
         const final = { message, ...(applied ? { effort_applied: applied } : {}) };
         if (!run || grant?.step === undefined) {
@@ -432,9 +596,19 @@ export function registerForks(pi: ExtensionAPI, deps: ForkDeps) {
       const attempt = Number(attemptText);
       const head = ctx.sessionManager.getSessionId();
       if (!forkId || !Number.isSafeInteger(attempt)) return;
+      const prior = attempts.get(forkId);
+      if (runId && prior?.attempt === attempt && prior.runId === runId) return;
+      if (prior) stopAttempt(prior);
+      flights.get(forkId)?.stop.abort();
+      const state: Attempt = { attempt, runId, stop: new AbortController() };
+      attempts.set(forkId, state);
       // The work runs on its own: Pi's prompt for this command answers at once, and the
       // head's own turn is never held by a fork.
-      const task = ask(head, ctx, forkId, attempt, runId).catch(onError);
+      const task = ask(head, ctx, forkId, state).catch((error: unknown) => {
+        if (!state.stop.signal.aborted) onError(error);
+      }).finally(() => {
+        if (attempts.get(forkId) === state) attempts.delete(forkId);
+      });
       running.add(task);
       void task.finally(() => running.delete(task));
     },
@@ -443,6 +617,8 @@ export function registerForks(pi: ExtensionAPI, deps: ForkDeps) {
     description: "Stops a fork's question for Thalamus; sent by the module, not typed.",
     handler: async (args: string) => {
       const [forkId, attemptText, runId] = args.trim().split(/\s+/);
+      const state = forkId ? attempts.get(forkId) : undefined;
+      if (state && state.attempt === Number(attemptText) && state.runId === runId) stopAttempt(state);
       const flight = forkId ? flights.get(forkId) : undefined;
       if (flight && flight.attempt === Number(attemptText) && flight.route.runId === runId) flight.stop.abort();
     },

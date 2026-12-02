@@ -927,17 +927,22 @@ fn durable_reason(
             SELECT run_id FROM harness_runner_run WHERE session_ref=?1
               AND json_extract(summary,'$.state') IN ('active','pending')
             ORDER BY json_extract(summary,'$.state')='active' DESC, seq LIMIT 1
+        ), current_fork AS (
+            SELECT json_extract(a.record,'$.flight.run_id') AS run_id
+            FROM harness_runner_fork f JOIN harness_runner_fork_ask a USING (fork_id)
+            WHERE f.session_ref=?1 AND json_type(a.record,'$.flight')='object'
+            ORDER BY f.fork_id, a.ask_id LIMIT 1
         )
          SELECT CASE
             WHEN EXISTS(SELECT 1 FROM harness_runner_tool_call WHERE session_ref=?1 AND state IN ('dispatched','held'))
               OR EXISTS(SELECT 1 FROM harness_runner_live_call WHERE session_ref=?1)
               OR EXISTS(SELECT 1 FROM harness_runner_native_pending WHERE session_ref=?1)
               OR EXISTS(SELECT 1 FROM harness_runner_call WHERE session_ref=?1 AND outcome='pending') THEN 1
-            WHEN EXISTS(SELECT 1 FROM current_run) THEN 2
+            WHEN EXISTS(SELECT 1 FROM current_run) OR EXISTS(SELECT 1 FROM current_fork) THEN 2
             WHEN EXISTS(SELECT 1 FROM harness_runner_send WHERE session_ref=?1 AND json_extract(record,'$.state')='accepted'
                AND (COALESCE(json_extract(record,'$.delivered.as'),'pending')='pending' OR json_extract(record,'$.reconcile_deadline_ms') IS NOT NULL)) THEN 3
             WHEN EXISTS(SELECT 1 FROM harness_runner_user_command WHERE session_ref=?1 AND invocation_id<>'' AND terminal_ms IS NULL) THEN 4
-            ELSE 0 END, (SELECT run_id FROM current_run)",
+            ELSE 0 END, COALESCE((SELECT run_id FROM current_run), (SELECT run_id FROM current_fork))",
         [session], |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     let reason = match reason {

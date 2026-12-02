@@ -3874,6 +3874,7 @@ impl Runner {
         // after it finishes), and it polls what decides a fork's end and its child's
         // deletion, a fork's own deadline, Astrocyte's read watermark and the backoff
         // after a failed delete, none of which writes anything a tick could wait for.
+        self.reconcile_fork_bases();
         self.fork_retention().await;
         // Every tick: it checks one in-memory set and reads nothing while it is empty.
         self.delete_changed_lines_later();

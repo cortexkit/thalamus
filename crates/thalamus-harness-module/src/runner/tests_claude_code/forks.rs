@@ -159,6 +159,171 @@ fn assistant(text: &str) -> Value {
     json!({"role": "assistant", "content": [{"type": "text", "text": text}]})
 }
 
+#[tokio::test]
+async fn move_prepare_is_busy_while_a_fork_ask_waits_for_its_answer() {
+    use cortexkit_role_agent_data::{refs::Ref, request::Request};
+    use std::time::Duration;
+
+    let f = forked().await;
+    let reference = f.rig.reference();
+    let mut head = f.rig.runner.session(&reference).unwrap().unwrap();
+    head.launch.agent = Some("fork-move-fixture".into());
+    head.owner.principal = f.caller.principal.clone().unwrap();
+    f.rig
+        .runner
+        .store
+        .write(&reference, |tx| tx.put_session(&head, now_ms()))
+        .unwrap();
+    let now = now_ms();
+    f.keep(now - 2_000, now - 1_500);
+    let id = f.prepare().await.unwrap();
+    f.provider
+        .replies
+        .lock()
+        .unwrap()
+        .push_back(plain_reply("fork answer"));
+    let [release] = f.provider.hold_next_stream([1]);
+    let ask = f.ask(&id, "ask_move", "a question while moving");
+    tokio::pin!(ask);
+    tokio::select! {
+        reply = &mut ask => panic!("the ask settled before the move attempt: {reply:?}"),
+        received = tokio::time::timeout(Duration::from_secs(5), async {
+            while f.received().is_empty() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }) => { received.unwrap(); }
+    }
+    let prepare = Request::decode(
+        "agent_data.prepare",
+        &json!({
+            "refs":[Ref::new("claude-code-session", reference)],
+            "cutId":"c001c001c001c001c001c001c001c001"
+        }),
+    )
+    .unwrap();
+    let refused = f.rig.runner.agent_data(prepare).await.unwrap_err();
+    release.notify_one();
+    assert_eq!(refused.code.as_str(), "busy");
+    assert_eq!(
+        refused.detail.unwrap()["refs"][0]["reason_code"],
+        "run_active"
+    );
+    let answer = ask.await.unwrap();
+    assert_eq!(answer["answer"], "fork answer");
+    assert_eq!(
+        f.ask(&id, "ask_move", "a question while moving")
+            .await
+            .unwrap(),
+        answer
+    );
+    assert_eq!(f.received().len(), 1);
+}
+
+#[tokio::test]
+async fn revoked_claude_prepare_keeps_cleanup_pending_until_publication_finishes() {
+    let f = forked().await;
+    let now = now_ms();
+    f.keep(now - 2_000, now - 1_500);
+    let (paused, release) = f.lane.hold_next_base_publication();
+    let prepare = f.prepare();
+    tokio::pin!(prepare);
+    tokio::select! {
+        reply = &mut prepare => panic!("the prepare settled before publication: {reply:?}"),
+        paused = tokio::time::timeout(std::time::Duration::from_secs(5), paused) => { paused.unwrap().unwrap(); }
+    }
+    let records = f
+        .rig
+        .runner
+        .store
+        .read(&f.rig.reference(), |tx| {
+            tx.session_forks::<crate::runner::fork::ForkRecord>()
+        })
+        .unwrap();
+    assert_eq!(records.len(), 1);
+    let id = &records[0].fork_id;
+    let file = f.base_file(id);
+    f.rig
+        .runner
+        .fork_refreshed(&f.caller, &json!({"fork_callers": []}));
+    f.rig.runner.fork_retention().await;
+    assert!(
+        f.fork(id).revoked && !f.fork(id).child_deleted,
+        "retirement must not mark the unpublished file gone"
+    );
+    assert!(!file.exists());
+    release.send(()).unwrap();
+    assert!(
+        prepare.await.is_err(),
+        "prepare must not return an already revoked id"
+    );
+    f.rig.runner.fork_retention().await;
+    assert!(
+        f.fork(id).child_deleted && !file.exists(),
+        "the cleanup mark and the base file must agree"
+    );
+}
+
+#[tokio::test]
+async fn startup_reconciles_fork_sidecars_without_live_records() {
+    use crate::runner::store::harness_content::ContentLocator;
+    let f = forked().await;
+    let now = now_ms();
+    f.keep(now - 2_000, now - 1_500);
+    let live = f.prepare().await.unwrap();
+    let no_row = "fork_aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    let retired_id = "fork_bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    let mut retired = f.fork(&live);
+    retired.fork_id = retired_id.into();
+    retired.child = "cc-fork-already-deleted".into();
+    retired.child_deleted = true;
+    retired.finished_at_ms = Some(now);
+    f.rig
+        .runner
+        .store
+        .write(&f.rig.reference(), |tx| {
+            tx.put_fork(retired_id, &retired.child, &retired)
+        })
+        .unwrap();
+    let pi_dir = tempfile::tempdir().unwrap();
+    f.rig
+        .runner
+        .store
+        .write("pi-fixture", |tx| {
+            tx.put_content_locator(&ContentLocator::Pi {
+                file: pi_dir.path().join("session.jsonl"),
+                session: "pi-fixture".into(),
+            })
+        })
+        .unwrap();
+
+    let orphaned = [
+        f.base_file(no_row),
+        f.base_file(retired_id),
+        pi_dir.path().join(format!(".thalamus-{no_row}.json")),
+        pi_dir.path().join(format!(".thalamus-{no_row}.json.tmp")),
+    ];
+    let unrelated = [
+        f.base_file("fork_not-a-validated-id"),
+        pi_dir.path().join(".thalamus-fork_not-a-validated-id.json"),
+    ];
+    for path in orphaned.iter().chain(&unrelated) {
+        std::fs::write(path, b"disposable fixture").unwrap();
+    }
+    f.rig.runner.sweep().await;
+    assert!(
+        f.base_file(&live).exists(),
+        "the live fork's base must survive startup"
+    );
+    assert!(unrelated.iter().all(|path| path.exists()));
+    for path in orphaned {
+        assert!(
+            !path.exists(),
+            "orphan sidecar survived startup: {}",
+            path.display()
+        );
+    }
+}
+
 /// A fork's question goes out on the head's request as of the fork's preparation (never a
 /// newer one), with the head's finished answer to it, then the question; its answer is the
 /// ask's. The next question carries the first and its answer as the branch.

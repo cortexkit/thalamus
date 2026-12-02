@@ -779,6 +779,8 @@ pub(crate) mod claude_code;
 mod opencode2;
 mod ops_impl;
 pub(crate) mod pi;
+mod reconcile;
+pub(super) use reconcile::BaseReconciliation;
 
 #[cfg(test)]
 pub(crate) mod stand_in;
