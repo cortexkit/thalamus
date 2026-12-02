@@ -335,9 +335,19 @@ async fn a_restore_aborted_after_import_drops_its_staging() {
 #[tokio::test]
 async fn version_refusal_does_not_leave_staging() {
     let rig = Fixture::new("2.4.2", true).await;
+    // Through the daemon's handler, so a recording run keeps the request and its refusal.
+    let refused = crate::wire::move_samples::Samples::new("opencode2-session", true)
+        .call_with_request(
+            &rig.local.runner,
+            rig.request("import"),
+            "import-incompatible-format",
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, RefusalCode::IncompatibleVersion);
     assert_eq!(
-        rig.call("import").await.unwrap_err().code,
-        RefusalCode::IncompatibleVersion
+        refused.detail.unwrap(),
+        json!({"found":"opencode2/2.4.2/1","required":"opencode2/2.4.3/1"})
     );
     assert_eq!(rig.call("status").await.unwrap(), json!({"step":"none"}));
     assert!(!rig.stage_exists());

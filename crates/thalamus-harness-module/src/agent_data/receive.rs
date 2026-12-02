@@ -980,24 +980,32 @@ pub(crate) fn write_format(kind: Kind, version: &str) -> Option<String> {
     proven.then(|| super::format(kind.harness(), version, FRAME_VERSION))
 }
 
-/// What `describe` declares. A ref kind is written in the format of the harness version
-/// this computer launches: OpenCode 2's running server or configured executable, and the
-/// pinned Pi and Claude Code versions moves are proven at. OpenCode 2 is left out where
-/// no OpenCode 2 host is configured. `reads` holds exactly the `writes` formats.
+/// What `describe` declares: a write format for each harness whose host is enabled and
+/// installed on this computer, and no other. A ref kind is written in the format of the
+/// harness version this computer launches: OpenCode 2's running server or configured
+/// executable, and the pinned Pi and Claude Code versions moves are proven at. `reads`
+/// holds exactly the `writes` formats.
 pub(crate) async fn formats(receiver: Option<&Receiver>) -> Result<Formats, ErrorBody> {
-    let opencode = match receiver {
-        Some(receiver) => receiver.opencode_version().await?,
-        None => None,
-    };
-    let writes: BTreeMap<String, String> = [
-        opencode.map(|version| (Kind::OpenCode, version)),
-        Some((Kind::Pi, PI_MOVE_VERSION.to_owned())),
-        Some((Kind::ClaudeCode, CLAUDE_MOVE_VERSION.to_owned())),
-    ]
-    .into_iter()
-    .flatten()
-    .filter_map(|(kind, version)| Some((kind.ref_kind().to_owned(), write_format(kind, &version)?)))
-    .collect();
+    let mut versions = Vec::new();
+    if let Some(receiver) = receiver {
+        if let Some(version) = receiver.opencode_version().await? {
+            versions.push((Kind::OpenCode, version));
+        }
+        for (kind, version) in [
+            (Kind::Pi, PI_MOVE_VERSION),
+            (Kind::ClaudeCode, CLAUDE_MOVE_VERSION),
+        ] {
+            if receiver.host(kind).is_ok() {
+                versions.push((kind, version.to_owned()));
+            }
+        }
+    }
+    let writes: BTreeMap<String, String> = versions
+        .into_iter()
+        .filter_map(|(kind, version)| {
+            Some((kind.ref_kind().to_owned(), write_format(kind, &version)?))
+        })
+        .collect();
     let reads = writes.values().cloned().collect();
     Ok(Formats::new(writes, reads))
 }

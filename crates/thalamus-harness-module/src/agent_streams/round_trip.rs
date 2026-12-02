@@ -85,13 +85,30 @@ impl StreamMove {
     ) -> Result<Value, ErrorBody> {
         let path = if self.rebuild { "advanced" } else { "exact" };
         let step = method.strip_prefix("agent_data.").unwrap();
-        Samples::new(self.kind, true)
+        let samples = Samples::new(self.kind, true);
+        let reply = samples
             .call(
                 runner,
                 self.return_request(method, cut),
                 &format!("return-{path}-{step}"),
             )
-            .await
+            .await;
+        if reply.is_ok() && !self.rebuild && step == "import" {
+            // The steps are keyed by the restore's own cutId, so the same import naming
+            // another archive's cut is a different request for that key.
+            let mut params = self.return_request(method, cut).params();
+            params["sourceCutId"] = json!("0f".repeat(16));
+            let refused = samples
+                .call(
+                    runner,
+                    cortexkit_role_agent_data::request::Request::decode(method, &params).unwrap(),
+                    "return-exact-import-other-source",
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(refused.code, RefusalCode::IdReused);
+        }
+        reply
     }
 
     /// A step of the move back under `cut`. Without an advanced copy elsewhere the source
@@ -367,11 +384,6 @@ impl StreamMove {
         };
         let samples = moved.ordinary_samples();
         if !rebuild {
-            // OpenCode 2's formats name the version of the server the move receiver runs,
-            // so its test records `describe` once it has given a runner its receiver.
-            if kind != "opencode2-session" {
-                moved.describe(source).await;
-            }
             samples
                 .busy_idle(source, busy_request(kind, reference))
                 .await;
@@ -437,6 +449,16 @@ impl StreamMove {
             .with_file_hosts(pi, claude_code),
         );
         let samples = Samples::new(self.kind, primary && !self.rebuild);
+        // `describe` declares only the harnesses whose hosts this receiver runs.
+        let described = samples
+            .call(
+                receiver,
+                Request::decode("agent_data.describe", &json!({})).unwrap(),
+                "describe",
+            )
+            .await
+            .unwrap();
+        assert_eq!(described["ref_kinds"], json!([self.kind]));
         samples
             .call(receiver, self.request("agent_data.import"), "import")
             .await

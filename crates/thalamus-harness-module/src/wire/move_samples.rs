@@ -34,9 +34,31 @@ impl Samples {
         request: Request,
         name: &str,
     ) -> Result<Value, ErrorBody> {
-        if self.0.is_some() && request.params().get("sourceCutId").is_some() {
-            // A restore from an archive file is the one place a driver's request differs
-            // from a move's, so keep the request body it sends beside the reply.
+        // A restore from an archive file is the one place a driver's request differs from
+        // a move's, so keep the request body it sends beside the reply.
+        let restore = request.params().get("sourceCutId").is_some();
+        self.record(runner, request, name, restore).await
+    }
+
+    /// [`Self::call`], keeping the request body beside the reply whatever it carries, for
+    /// a refusal a reader needs to see with the request that caused it.
+    pub(crate) async fn call_with_request(
+        &self,
+        runner: &Arc<Runner>,
+        request: Request,
+        name: &str,
+    ) -> Result<Value, ErrorBody> {
+        self.record(runner, request, name, true).await
+    }
+
+    async fn record(
+        &self,
+        runner: &Arc<Runner>,
+        request: Request,
+        name: &str,
+        with_request: bool,
+    ) -> Result<Value, ErrorBody> {
+        if self.0.is_some() && with_request {
             let body = json!({"method": request.op().method(), "params": request.params()});
             self.write(
                 &format!("{name}-request"),

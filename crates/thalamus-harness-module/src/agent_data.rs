@@ -56,10 +56,16 @@ pub(crate) fn format(harness: &str, version: &str, frame: impl std::fmt::Display
 /// Code conversation travels inside the Engram stream like every other harness; no host
 /// program ships any part of it separately. `archive` is true because `release` also
 /// accepts an archive target and enforces it like a hand-off to another holder.
-/// `formats` names what this build writes and reads ([`receive::formats`]).
+/// `formats` names what this computer writes and reads ([`receive::formats`]). A ref kind
+/// is declared only when it has a write format there, so a move this computer can't host
+/// is refused when Entorhinal compares ref kinds, before the source freezes anything.
 pub(crate) fn describe(formats: Formats) -> DescribeReply {
     DescribeReply::new(
-        REF_KINDS.iter().map(|(_, kind)| (*kind).into()).collect(),
+        REF_KINDS
+            .iter()
+            .filter(|(_, kind)| formats.writes.contains_key(*kind))
+            .map(|(_, kind)| (*kind).into())
+            .collect(),
         [
             ("conversation", sync_class::AGENT),
             ("runner_rows", sync_class::AGENT),

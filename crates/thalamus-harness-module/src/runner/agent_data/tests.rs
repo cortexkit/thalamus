@@ -1084,17 +1084,33 @@ impl crate::agent_data::receive::Host for OpenCodeVersions {
     }
 }
 
-fn describe_with(f: &Fixture, opencode: Option<Arc<OpenCodeVersions>>) {
-    use crate::agent_data::receive::{Receiver, TestInventory};
-    f.runner.set_move_receiver(Receiver::new(
-        f._dir.path(),
-        Arc::new(StandInDoor::new()),
-        Arc::new(TestInventory {
-            roots: Vec::new(),
-            resolves: "the-project",
-        }),
-        opencode.map(|host| host as Arc<dyn crate::agent_data::receive::Host>),
-    ));
+/// Give `f` a move receiver with the OpenCode 2 host `opencode` and, from `files`, the
+/// Pi and Claude Code hosts enabled on this computer.
+fn describe_with(
+    f: &Fixture,
+    opencode: Option<Arc<OpenCodeVersions>>,
+    files: &[crate::agent_data::receive::Kind],
+) {
+    use crate::agent_data::receive::{FileHost, Kind, Receiver, TestInventory};
+    let file_host = |kind| {
+        files.contains(&kind).then(|| FileHost::Fixture {
+            kind,
+            root: f._dir.path().to_owned(),
+            version: "unused".into(),
+        })
+    };
+    f.runner.set_move_receiver(
+        Receiver::new(
+            f._dir.path(),
+            Arc::new(StandInDoor::new()),
+            Arc::new(TestInventory {
+                roots: Vec::new(),
+                resolves: "the-project",
+            }),
+            opencode.map(|host| host as Arc<dyn crate::agent_data::receive::Host>),
+        )
+        .with_file_hosts(file_host(Kind::Pi), file_host(Kind::ClaudeCode)),
+    );
 }
 
 async fn describe(f: &Fixture) -> Result<Value, ErrorBody> {
@@ -1113,9 +1129,10 @@ async fn describe_declares_archive_release_and_no_externally_shipped_data() {
 
 #[tokio::test]
 async fn describe_names_the_formats_this_build_writes_and_reads_only_those() {
+    use crate::agent_data::receive::Kind;
     let f = fixture();
     let opencode = OpenCodeVersions::new(Ok("2.4.3"));
-    describe_with(&f, Some(opencode.clone()));
+    describe_with(&f, Some(opencode.clone()), &[Kind::Pi, Kind::ClaudeCode]);
     let formats = |opencode: &str| {
         json!({
             "writes": {
@@ -1129,6 +1146,10 @@ async fn describe_names_the_formats_this_build_writes_and_reads_only_those() {
     // With no server running, the configured executable is asked once per module start.
     for _ in 0..2 {
         let reply = describe(&f).await.unwrap();
+        assert_eq!(
+            reply["ref_kinds"],
+            json!(["opencode2-session", "pi-session", "claude-code-session"])
+        );
         assert_eq!(reply["formats"], formats("opencode2/2.4.3/1"));
     }
     assert_eq!(opencode.probes(), 1);
@@ -1140,24 +1161,51 @@ async fn describe_names_the_formats_this_build_writes_and_reads_only_those() {
 }
 
 #[tokio::test]
+async fn describe_leaves_out_every_ref_kind_whose_host_is_not_enabled_here() {
+    use crate::agent_data::receive::Kind;
+    let only_pi = fixture();
+    describe_with(&only_pi, None, &[Kind::Pi]);
+    let reply = describe(&only_pi).await.unwrap();
+    assert_eq!(reply["ref_kinds"], json!(["pi-session"]));
+    assert_eq!(
+        reply["formats"],
+        json!({"writes": {"pi-session": "pi/1.7.0/1"}, "reads": ["pi/1.7.0/1"]})
+    );
+
+    let opencode_and_claude = fixture();
+    describe_with(
+        &opencode_and_claude,
+        Some(OpenCodeVersions::new(Ok("2.4.3"))),
+        &[Kind::ClaudeCode],
+    );
+    let reply = describe(&opencode_and_claude).await.unwrap();
+    assert_eq!(
+        reply["ref_kinds"],
+        json!(["opencode2-session", "claude-code-session"])
+    );
+    assert_eq!(
+        reply["formats"]["writes"],
+        json!({"claude-code-session": "claude-code/2.1.332/1", "opencode2-session": "opencode2/2.4.3/1"})
+    );
+
+    let none = fixture();
+    describe_with(&none, None, &[]);
+    let reply = describe(&none).await.unwrap();
+    assert_eq!(reply["ref_kinds"], json!([]));
+    assert_eq!(reply["formats"], json!({"writes": {}, "reads": []}));
+}
+
+#[tokio::test]
 async fn describe_is_unavailable_while_the_opencode_version_is_unknown() {
     let f = fixture();
     let opencode = OpenCodeVersions::new(Err(()));
-    describe_with(&f, Some(opencode.clone()));
+    describe_with(&f, Some(opencode.clone()), &[]);
     for probes in [1, 2] {
         let refused = describe(&f).await.unwrap_err();
         assert_eq!(refused.code, RefusalCode::Unavailable);
         // A failed probe is not remembered, so Entorhinal's retry asks again.
         assert_eq!(opencode.probes(), probes);
     }
-
-    let without = fixture();
-    describe_with(&without, None);
-    let reply = describe(&without).await.unwrap();
-    assert_eq!(
-        reply["formats"]["writes"],
-        json!({"claude-code-session": "claude-code/2.1.332/1", "pi-session": "pi/1.7.0/1"})
-    );
 }
 
 #[tokio::test]
