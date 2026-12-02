@@ -2,13 +2,80 @@
 use base64::Engine;
 use bytes::Bytes;
 use http_body_util::{BodyExt, Full, Limited};
-use hyper::{body::Incoming, header, Request, Response, Uri};
+use hyper::{
+    body::{Body, Frame, Incoming, SizeHint},
+    header, Request, Response, Uri,
+};
 use hyper_util::{
     client::legacy::{connect::HttpConnector, Client},
     rt::TokioExecutor,
 };
 use serde_json::Value;
-use std::time::Duration;
+use std::{
+    io,
+    pin::Pin,
+    task::{Context, Poll},
+    time::Duration,
+};
+use tokio::io::{AsyncRead, ReadBuf};
+
+enum RequestBody {
+    Bytes(Full<Bytes>),
+    File { file: tokio::fs::File, left: u64 },
+}
+
+impl From<Vec<u8>> for RequestBody {
+    fn from(bytes: Vec<u8>) -> Self {
+        Self::Bytes(Full::new(Bytes::from(bytes)))
+    }
+}
+
+impl Body for RequestBody {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, io::Error>>> {
+        match self.as_mut().get_mut() {
+            Self::Bytes(body) => Pin::new(body)
+                .poll_frame(cx)
+                .map(|result| result.map(|frame| frame.map_err(|never| match never {}))),
+            Self::File { file, left } => {
+                if *left == 0 {
+                    return Poll::Ready(None);
+                }
+                let mut bytes = [0; 64 * 1024];
+                let len = (*left).min(bytes.len() as u64) as usize;
+                let mut buf = ReadBuf::new(&mut bytes[..len]);
+                let data = match std::task::ready!(Pin::new(file).poll_read(cx, &mut buf)) {
+                    Ok(()) if buf.filled().is_empty() => Err(io::ErrorKind::UnexpectedEof.into()),
+                    Ok(()) => {
+                        *left -= buf.filled().len() as u64;
+                        Ok(Frame::data(Bytes::copy_from_slice(buf.filled())))
+                    }
+                    Err(error) => Err(error),
+                };
+                if data.is_err() {
+                    *left = 0;
+                }
+                Poll::Ready(Some(data))
+            }
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.size_hint().exact() == Some(0)
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        match self {
+            Self::Bytes(body) => body.size_hint(),
+            Self::File { left, .. } => SizeHint::with_exact(*left),
+        }
+    }
+}
 
 /// An authenticated loopback HTTP address. Connecting grants no authority to kill the server.
 /// Passwords are never debug-printed.
@@ -154,7 +221,7 @@ pub(crate) struct Http {
     /// Through a holder: the generation the token is for, as its header value, or `None`
     /// for a read-only grant.
     holder: Option<Option<String>>,
-    client: Client<HttpConnector, Full<Bytes>>,
+    client: Client<HttpConnector, RequestBody>,
 }
 
 /// Whether `base_url` is a loopback HTTP origin with a port and nothing else.
@@ -281,14 +348,14 @@ impl Http {
             .transpose()
             .map_err(|_| ClientError::InvalidResponse)?
             .unwrap_or_default();
-        self.request_bytes(method, path, bytes, subject).await
+        self.request_body(method, path, bytes.into(), subject).await
     }
 
-    async fn request_bytes(
+    async fn request_body(
         &self,
         method: &str,
         path: &str,
-        bytes: Vec<u8>,
+        body: RequestBody,
         subject: Option<String>,
     ) -> Result<Response<Incoming>, ClientError> {
         #[cfg(feature = "test-support")]
@@ -317,7 +384,7 @@ impl Http {
             }
         }
         let request = request
-            .body(Full::new(Bytes::from(bytes)))
+            .body(body)
             .map_err(|_| ClientError::InvalidResponse)?;
         self.client
             .request(request)
@@ -411,7 +478,7 @@ impl Http {
             .transpose()
             .map_err(|_| ClientError::InvalidResponse)?
             .unwrap_or_default();
-        self.json_sent(method, path, bytes, budget, cap, subject)
+        self.json_sent(method, path, bytes.into(), budget, cap, subject)
             .await
     }
 
@@ -426,7 +493,32 @@ impl Http {
         budget: Duration,
         cap: usize,
     ) -> Result<Option<Value>, ClientError> {
-        self.json_sent(method, path, bytes, budget, cap, None).await
+        self.json_sent(method, path, bytes.into(), budget, cap, None)
+            .await
+    }
+
+    /// Send a private spool without reading it into memory. The exact length keeps
+    /// the request's Content-Length and holder mutation headers unchanged.
+    pub(crate) async fn json_file(
+        &self,
+        path: &str,
+        file: std::fs::File,
+        len: u64,
+        budget: Duration,
+        cap: usize,
+    ) -> Result<Option<Value>, ClientError> {
+        self.json_sent(
+            "POST",
+            path,
+            RequestBody::File {
+                file: tokio::fs::File::from_std(file),
+                left: len,
+            },
+            budget,
+            cap,
+            None,
+        )
+        .await
     }
 
     /// [`Self::json_bytes`] naming `subject` for the holder ([`subject_of`]).
@@ -434,7 +526,7 @@ impl Http {
         &self,
         method: &str,
         path: &str,
-        bytes: Vec<u8>,
+        body: RequestBody,
         budget: Duration,
         cap: usize,
         subject: Option<String>,
@@ -443,7 +535,7 @@ impl Http {
             method == "POST" && path.starts_with("/api/session/") && path.ends_with("/prompt");
         let mut answered = false;
         let result = tokio::time::timeout(budget, async {
-            let response = self.request_bytes(method, path, bytes, subject).await?;
+            let response = self.request_body(method, path, body, subject).await?;
             answered = self.holder.is_none()
                 || response
                     .headers()

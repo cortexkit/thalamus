@@ -49,14 +49,15 @@ impl host::Server for Server {
         Ok(self.info.lock().unwrap().clone())
     }
 
-    async fn import(&self, bytes: Vec<u8>) -> Result<Value, ErrorBody> {
+    async fn import(&self, file: fs::File, len: u64) -> Result<Value, ErrorBody> {
         #[derive(Deserialize)]
         struct Body {
             info: Value,
             location: Value,
             messages: Vec<Box<RawValue>>,
         }
-        let body: Body = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(file.metadata().unwrap().len(), len);
+        let body: Body = serde_json::from_reader(std::io::BufReader::new(file)).unwrap();
         self.imports.fetch_add(1, Ordering::SeqCst);
         let mut info = body.info;
         info["location"] = body.location;

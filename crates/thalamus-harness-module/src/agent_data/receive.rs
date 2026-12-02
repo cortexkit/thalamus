@@ -36,6 +36,9 @@ mod folder;
 pub(crate) mod handoff;
 mod host;
 mod journal;
+#[cfg(all(test, target_os = "linux"))]
+mod memory_tests;
+mod spool;
 mod stage;
 #[cfg(test)]
 mod tests;
@@ -217,7 +220,7 @@ impl Receiver {
         let id = req.cut_id.as_str();
         let result = self.stage(runner, cuts, request, req).await;
         if result.is_err() && matches!(cuts.status(id), Ok(Step::None)) {
-            self.remove_files(id);
+            self.remove_files(id).await;
         }
         result
     }
@@ -299,14 +302,21 @@ impl Receiver {
                         continue;
                     }
                 }
-                stage::mkdir(&self.root)?;
-                stage::mkdir(&self.root.join(id))?;
+                let root = self.root.clone();
+                let cut = root.join(id);
+                stage::blocking(move || {
+                    stage::mkdir(&root)?;
+                    stage::mkdir(&cut)
+                })
+                .await?;
                 let digest = stage::download(&self.door, id, key, &path).await?;
                 let loaded = load(cuts, key, path, digest.clone(), kind).await?;
                 check_format(kind, &loaded.format, &version)?;
                 let folder = folder::find(self.registry.as_ref(), &loaded.source.agent_id).await?;
                 let pi_header = if kind == Kind::Pi {
-                    Some(journal::pi_header(&loaded.file, &folder.path)?.lengths)
+                    let file = loaded.journal().clone();
+                    let path = folder.path.clone();
+                    Some(stage::blocking(move || journal::pi_lengths(&file, &path)).await?)
                 } else {
                     None
                 };
@@ -455,22 +465,17 @@ impl Receiver {
                 if kind == Kind::Pi {
                     let folder = pending.folder.path.clone();
                     let lengths = pending.pi_header;
-                    loaded = tokio::task::spawn_blocking(move || {
-                        let edit = journal::pi_header(&loaded.file, &folder)?;
-                        if lengths != Some(edit.lengths) {
+                    loaded = stage::blocking(move || {
+                        if lengths.is_none() {
                             return Err(digest_mismatch(
                                 "staging_identity_mismatch",
-                                "the staged Pi header lengths differ from the recorded cut",
+                                "the cut has no recorded Pi header lengths",
                             ));
                         }
-                        edit.apply(
-                            Arc::get_mut(&mut loaded.file)
-                                .expect("loaded journal has no other holders"),
-                        );
+                        loaded.rewrite_pi(&folder, lengths)?;
                         Ok(loaded)
                     })
-                    .await
-                    .map_err(cuts::store_error)??;
+                    .await?;
                 }
                 let target = host.target(&key, &pending)?;
                 let present = target.present().await?;
@@ -559,7 +564,7 @@ impl Receiver {
                 cuts.gate.thaw(&closed.cut, [key.as_str()]);
             }
         }
-        self.remove_files(id);
+        self.remove_files(id).await;
         Ok(reply)
     }
 
@@ -572,29 +577,28 @@ impl Receiver {
         target: &host::Target<'_>,
     ) -> Result<(), ErrorBody> {
         let closed = pending.closed.as_ref().expect("return has a closed cut");
-        let mut loaded = {
+        let loaded = {
             let path = self.path(id, key);
             let old = closed.digest.clone();
             let new = pending.digest.clone();
             let kind = pending.kind;
             let db = cuts.db.clone();
             let key = key.to_owned();
-            tokio::task::spawn_blocking(move || {
-                load_from_replay(
+            let folder = pending.folder.path.clone();
+            stage::blocking(move || {
+                let mut loaded = load_from_replay(
                     &db,
                     &key,
                     kind,
                     stage::replay_prefix(&path, &new, &old, kind)?,
-                )
+                )?;
+                if kind == Kind::Pi {
+                    loaded.rewrite_pi(&folder, None)?;
+                }
+                Ok(loaded)
             })
-            .await
-            .map_err(cuts::store_error)??
+            .await?
         };
-        if pending.kind == Kind::Pi {
-            journal::pi_header(&loaded.file, &pending.folder.path)?.apply(
-                Arc::get_mut(&mut loaded.file).expect("closed journal has no other holders"),
-            );
-        }
         if loaded.native != pending.native || loaded.source.agent_id != pending.agent {
             return Err(held(key));
         }
@@ -637,15 +641,21 @@ impl Receiver {
         self.root.join(cut).join(reference)
     }
 
-    pub(crate) fn remove_files(&self, cut: &str) {
-        match fs::remove_dir_all(self.root.join(cut)) {
-            Ok(()) => {
-                if let Err(error) = stage::sync_directory(&self.root) {
-                    tracing::warn!(cut, reason = %error.message, "could not sync move staging cleanup");
+    pub(crate) async fn remove_files(&self, cut: &str) {
+        let root = self.root.clone();
+        let name = cut.to_owned();
+        if let Err(error) = tokio::task::spawn_blocking(move || {
+            match fs::remove_dir_all(root.join(&name)) {
+                Ok(()) => {
+                    if let Err(error) = stage::sync_directory(&root) {
+                        tracing::warn!(cut = name, reason = %error.message, "could not sync move staging cleanup");
+                    }
                 }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => tracing::warn!(cut = name, %error, "could not remove private move staging"),
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => tracing::warn!(cut, %error, "could not remove private move staging"),
+        }).await {
+            tracing::warn!(cut, %error, "move staging cleanup did not finish");
         }
     }
 }
@@ -717,13 +727,33 @@ async fn check_exact(
 
 struct Loaded {
     stream: stage::Stream,
-    file: Arc<Vec<u8>>,
     native: String,
     source: runner_snapshot::Source,
     newest: Option<String>,
     /// The cut's format, from the harness version its runner state recorded and the
     /// frame version its header names.
     format: String,
+}
+
+impl Loaded {
+    fn journal(&self) -> &Arc<spool::File> {
+        self.stream.journal.as_ref().expect("file stream")
+    }
+
+    fn records(&self) -> &spool::RecordSpool {
+        self.stream.records.as_ref().expect("record stream")
+    }
+
+    fn rewrite_pi(
+        &mut self,
+        folder: &str,
+        lengths: Option<journal::PiHeaderLengths>,
+    ) -> Result<(), ErrorBody> {
+        if let Some(rewritten) = journal::rewrite_pi(self.journal(), folder, lengths)? {
+            self.stream.journal = Some(Arc::new(rewritten));
+        }
+        Ok(())
+    }
 }
 
 async fn load(
@@ -746,7 +776,7 @@ fn load_from_replay(
     db: &cortexkit_store::SqliteStore,
     key: &str,
     kind: Kind,
-    mut stream: stage::Stream,
+    stream: stage::Stream,
 ) -> Result<Loaded, ErrorBody> {
     let (source, newest) = db
         .with_read(|conn| Ok(runner_snapshot::inspect_move(conn, &stream.state, key)))
@@ -761,19 +791,20 @@ fn load_from_replay(
     let native = if kind == Kind::OpenCode {
         let info: Value = serde_json::from_slice(
             stream
-                .replay
                 .info
                 .as_deref()
                 .ok_or_else(|| bad("the cut has no session info"))?,
         )
         .map_err(|error| failed("invalid_cut_stream", error.to_string()))?;
-        if newest
-            .as_ref()
-            .is_some_and(|newest| !stream.replay.records.iter().any(|(id, _)| id == newest))
-        {
-            return Err(bad(
-                "the native history does not hold the runner's newest indexed entry",
-            ));
+        if let Some(newest) = &newest {
+            if !spool::lock(stream.records.as_ref().expect("record stream"))
+                .contains(newest)
+                .map_err(stage::io_error)?
+            {
+                return Err(bad(
+                    "the native history does not hold the runner's newest indexed entry",
+                ));
+            }
         }
         info["id"]
             .as_str()
@@ -781,9 +812,9 @@ fn load_from_replay(
             .ok_or_else(|| bad("the cut has no native session id"))?
             .to_owned()
     } else {
-        journal::native(kind, &stream.replay.file)?
+        journal::native(kind, stream.journal.as_deref().expect("file stream"))?
     };
-    if let Some(header) = &stream.replay.header {
+    if let Some(header) = &stream.header {
         // Check these member names only for the current format. The caller checks
         // the format before importing the stream into the host.
         if header["format"] == FRAME_VERSION
@@ -799,13 +830,12 @@ fn load_from_replay(
     }
     // A cut trimmed past its header frame still decoded under this build's frame layout,
     // which is all the header's version would tell.
-    let frame = stream.replay.header.as_ref().map_or_else(
+    let frame = stream.header.as_ref().map_or_else(
         || FRAME_VERSION.to_string(),
         |header| header["format"].to_string(),
     );
     Ok(Loaded {
         format: super::format(&source.harness, &source.host_version, frame),
-        file: Arc::new(std::mem::take(&mut stream.replay.file)),
         stream,
         native,
         source,

@@ -1,10 +1,7 @@
-use super::{cuts, digest_mismatch, failed, unavailable, ErrorBody};
-use crate::agent_streams::{
-    restore::{import_body, Replay},
-    server::client_version,
-};
+use super::{digest_mismatch, failed, spool, stage, unavailable, ErrorBody};
+use crate::agent_streams::server::client_version;
 use serde_json::{value::RawValue, Value};
-use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
+use std::{collections::BTreeMap, fs::File, path::PathBuf, sync::Arc};
 use thalamus_harness_opencode::v2::Client;
 
 #[async_trait::async_trait]
@@ -73,20 +70,22 @@ impl Target<'_> {
         replace: bool,
         record_intent: impl FnOnce() -> Result<(), ErrorBody>,
     ) -> Result<(), ErrorBody> {
-        let replay = &loaded.stream.replay;
         match self {
             Self::OpenCode(server, native) => {
-                let body = import_body(
-                    replay.info.as_deref().expect("validated session info"),
-                    &replay.records,
-                    &pending.folder.path,
-                )
-                .map_err(|why| failed("invalid_cut_stream", why.to_string()))?;
+                let info = loaded.stream.info.clone().expect("validated session info");
+                let records = loaded.records().clone();
+                let folder = pending.folder.path.clone();
+                let (body, file) = stage::blocking(move || {
+                    let body = spool::lock(&records).import_body(&info, &folder)?;
+                    let file = body.open().map_err(stage::io_error)?;
+                    Ok((body, file))
+                })
+                .await?;
                 record_intent()?;
                 if replace {
                     server.remove(native).await?;
                 }
-                let reply = server.import(body).await?;
+                let reply = server.import(file, body.len()).await?;
                 if reply["id"].as_str() != Some(native) {
                     return Err(failed(
                         "opencode_import_identity",
@@ -98,10 +97,8 @@ impl Target<'_> {
             Self::File(path) => {
                 record_intent()?;
                 let path = path.clone();
-                let file = loaded.file.clone();
-                tokio::task::spawn_blocking(move || super::journal::write(&path, &file, replace))
-                    .await
-                    .map_err(cuts::store_error)?
+                let file = loaded.journal().clone();
+                stage::blocking(move || super::journal::write(&path, &file, replace)).await
             }
         }
     }
@@ -113,19 +110,18 @@ impl Target<'_> {
     ) -> Result<(), ErrorBody> {
         match self {
             Self::OpenCode(server, native) => {
-                verify(*server, &loaded.stream.replay, native, &pending.folder.path).await
+                verify(*server, &loaded.stream, native, &pending.folder.path).await
             }
             Self::File(path) => {
                 let path = path.clone();
-                let file = loaded.file.clone();
+                let file = loaded.journal().clone();
                 let newest = loaded.newest.clone();
                 let kind = pending.kind;
                 let native = pending.native.clone();
-                tokio::task::spawn_blocking(move || {
+                stage::blocking(move || {
                     super::journal::verify(&path, &file, kind, &native, newest.as_deref())
                 })
                 .await
-                .map_err(cuts::store_error)?
             }
         }
     }
@@ -164,7 +160,7 @@ impl Host for crate::opencode2::Opencode2Host {
 pub(crate) trait Server: Send + Sync {
     async fn version(&self) -> Result<String, ErrorBody>;
     async fn session_info(&self, native: &str) -> Result<Option<Value>, ErrorBody>;
-    async fn import(&self, body: Vec<u8>) -> Result<Value, ErrorBody>;
+    async fn import(&self, body: File, len: u64) -> Result<Value, ErrorBody>;
     async fn remove(&self, native: &str) -> Result<(), ErrorBody>;
     async fn messages(
         &self,
@@ -183,8 +179,8 @@ impl Server for Client {
         self.session(native).await.map_err(server_error)
     }
 
-    async fn import(&self, body: Vec<u8>) -> Result<Value, ErrorBody> {
-        self.session_import(body)
+    async fn import(&self, body: File, len: u64) -> Result<Value, ErrorBody> {
+        self.session_import_file(body, len)
             .await
             .map_err(|error| match error {
                 thalamus_harness_opencode::http::ClientError::Gone => failed(
@@ -220,7 +216,7 @@ fn server_error(error: impl std::fmt::Display) -> ErrorBody {
 /// given its execution plan, so it cannot render a provider request at this stage.
 pub(super) async fn verify(
     server: &dyn Server,
-    replay: &Replay,
+    stream: &stage::Stream,
     native: &str,
     folder: &str,
 ) -> Result<(), ErrorBody> {
@@ -230,7 +226,7 @@ pub(super) async fn verify(
         .await?
         .ok_or_else(|| mismatch("the imported OpenCode session was not found"))?;
     let expected: Value =
-        serde_json::from_slice(replay.info.as_deref().expect("validated session info"))
+        serde_json::from_slice(stream.info.as_deref().expect("validated session info"))
             .map_err(|why| failed("invalid_cut_stream", why.to_string()))?;
     if read["location"]["directory"].as_str() != Some(folder)
         || normalize_info(read) != normalize_info(expected)
@@ -239,39 +235,52 @@ pub(super) async fn verify(
             "the imported OpenCode session info or folder differs from the cut",
         ));
     }
-    let mut consumed = 0;
+    let records = stream.records.as_ref().expect("record stream");
+    let mut after = 0;
     let mut cursor = None;
     loop {
         let (rows, next) = server.messages(native, cursor.as_deref()).await?;
-        if (next.is_some() && (rows.is_empty() || next == cursor))
-            || rows.len() > replay.records.len() - consumed
-        {
+        if next.is_some() && (rows.is_empty() || next == cursor) {
             return Err(mismatch(
                 "the imported OpenCode history has a different length or invalid cursor",
             ));
         }
-        for actual in rows {
-            let (_, expected) = &replay.records[consumed];
-            let expected = std::str::from_utf8(expected)
-                .map_err(|why| failed("invalid_cut_stream", why.to_string()))?;
-            if !same_message(expected, actual.get())
-                .map_err(|why| failed("invalid_cut_stream", why.to_string()))?
-            {
+        let records = records.clone();
+        let last = next.is_none();
+        after = stage::blocking(move || {
+            let mut index = spool::lock(&records);
+            let count = rows.len();
+            let mut rows = rows.into_iter();
+            let read = index.visit(&mut after, count, |expected| {
+                let actual = rows.next().expect("one comparison per server row");
+                let expected = std::str::from_utf8(expected)
+                    .map_err(|why| stage::malformed(why.to_string()))?;
+                if !same_message(expected, actual.get())
+                    .map_err(|why| stage::malformed(why.to_string()))?
+                {
+                    return Err(mismatch(
+                        "the imported OpenCode message or its tool input differs from the cut",
+                    ));
+                }
+                Ok(())
+            })?;
+            if read != count {
                 return Err(mismatch(
-                    "the imported OpenCode message or its tool input differs from the cut",
+                    "the imported OpenCode history has a different length or invalid cursor",
                 ));
             }
-            consumed += 1;
-        }
-        if next.is_none() {
+            if last && index.has_after(after).map_err(stage::io_error)? {
+                return Err(mismatch(
+                    "the imported OpenCode history ended before the cut's newest message",
+                ));
+            }
+            Ok(after)
+        })
+        .await?;
+        if last {
             break;
         }
         cursor = next;
-    }
-    if consumed != replay.records.len() {
-        return Err(mismatch(
-            "the imported OpenCode history ended before the cut's newest message",
-        ));
     }
     Ok(())
 }

@@ -179,6 +179,81 @@ pub struct Journal {
 }
 
 impl Journal {
+    /// Validate the active path of a fixed journal, or check a single named entry
+    /// on that path. Unlike a history read, verification does not retain rows or
+    /// build an index for subsequent queries.
+    pub fn verify_path(path: &Path, session: &str, wanted: Option<&str>) -> Result<bool, Error> {
+        let mut reader = Self::new(path, session);
+        let mut file = File::open(path)?;
+        reader.refresh(&mut file)?;
+        let mut last_edit = wanted.and_then(|id| reader.index.edits.get(id).copied());
+        if let Some(leaf) = reader.index.leaf.as_deref() {
+            if wanted.is_none() || wanted == Some(leaf) {
+                let offset = reader.index.on_path[leaf];
+                if reader.read_entry(&mut file, offset)?["id"].as_str()
+                    != reader.index.leaf.as_deref()
+                {
+                    return Err(Error::Invalid(
+                        "journal changed while it was being read".into(),
+                    ));
+                }
+                if wanted.is_some() {
+                    return reader.verify_edit(&mut file, wanted, last_edit);
+                }
+            }
+        }
+        let mut frontier = reader.index.frontier.take();
+        while let Some((mut end, parent)) = frontier.take() {
+            loop {
+                let Some((offset, line)) = reader.line_before(&mut file, end)? else {
+                    return Err(Error::Invalid(format!(
+                        "entry {parent} named as a parent is not in the journal"
+                    )));
+                };
+                end = offset;
+                let Some(fields) = parse(&line)? else {
+                    continue;
+                };
+                let id = fields.id.as_deref();
+                if id == Some(parent.as_str()) {
+                    if last_edit.is_none()
+                        && fields.kind == "context_edit"
+                        && wanted.is_some()
+                        && fields.target_id.as_deref() == wanted
+                    {
+                        last_edit = Some(offset);
+                    }
+                    if wanted == id {
+                        return reader.verify_edit(&mut file, wanted, last_edit);
+                    }
+                    frontier = fields.parent_id.map(|parent| (offset, parent));
+                    break;
+                }
+                if wanted.is_some() && wanted == id && fields.kind != "session" {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(wanted.is_none())
+    }
+
+    fn verify_edit(
+        &mut self,
+        file: &mut File,
+        wanted: Option<&str>,
+        offset: Option<u64>,
+    ) -> Result<bool, Error> {
+        if let Some(offset) = offset {
+            let edit = self.read_entry(file, offset)?;
+            if edit["type"] != "context_edit" || edit["targetId"].as_str() != wanted {
+                return Err(Error::Invalid(
+                    "journal changed while it was being read".into(),
+                ));
+            }
+        }
+        Ok(true)
+    }
+
     pub fn new(path: &Path, session: &str) -> Self {
         Self {
             path: path.to_owned(),

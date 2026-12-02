@@ -51,6 +51,27 @@ impl Client {
         Ok(reply.get("data").cloned().unwrap_or(Value::Null))
     }
 
+    /// Import the encoded session starting at byte zero of a private file.
+    pub async fn session_import_file(
+        &self,
+        body: std::fs::File,
+        len: u64,
+    ) -> Result<Value, ClientError> {
+        use crate::http::Mutation;
+        let reply = self
+            .http
+            .json_file(
+                Mutation::IMPORT_PATH,
+                body,
+                len,
+                Mutation::SessionImport.budget(),
+                8 * 1024 * 1024,
+            )
+            .await?
+            .ok_or(ClientError::Gone)?;
+        Ok(reply.get("data").cloned().unwrap_or(Value::Null))
+    }
+
     /// Create a session in `directory` under the runner's chosen `id`, so a retried
     /// create after a lost reply names the same session.
     pub async fn create_session(

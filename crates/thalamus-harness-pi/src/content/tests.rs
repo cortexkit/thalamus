@@ -87,6 +87,37 @@ fn reads_active_path_entries_with_their_last_edit_and_never_an_abandoned_branch(
 }
 
 #[test]
+fn fixed_journal_verification_checks_the_active_branch() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session.jsonl");
+    write(
+        &path,
+        &[
+            header(),
+            message("root", None, "one"),
+            message("abandoned", Some("root"), "two"),
+            message("current", Some("root"), "three"),
+            edit("edit", "current", "root", json!({"content": "four"})),
+        ],
+    );
+    for (wanted, found) in [
+        (None, true),
+        (Some("root"), true),
+        (Some("current"), true),
+        (Some("abandoned"), false),
+        (Some("absent"), false),
+    ] {
+        assert_eq!(Journal::verify_path(&path, SESSION, wanted).unwrap(), found);
+    }
+    append(&path, &[message("broken", Some("missing-parent"), "five")]);
+    assert!(Journal::verify_path(&path, SESSION, None).is_err());
+    // The point reader can prove the root is off the path without resolving the
+    // missing parent. A whole-path verification still refuses the broken path.
+    assert!(!Journal::verify_path(&path, SESSION, Some("root")).unwrap());
+    assert!(Journal::verify_path(&path, SESSION, Some("broken")).unwrap());
+}
+
+#[test]
 fn appends_extend_the_path_and_a_branch_switch_rebuilds_it() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("session.jsonl");

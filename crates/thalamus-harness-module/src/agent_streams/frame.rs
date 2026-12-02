@@ -272,7 +272,7 @@ fn check_prefix(bytes: &[u8], offset: u64) -> Result<(), DecodeError> {
     Ok(())
 }
 
-fn parse_header(bytes: &[u8], offset: u64) -> Result<(Kind, u64), DecodeError> {
+pub(crate) fn parse_header(bytes: &[u8], offset: u64) -> Result<(Kind, u64), DecodeError> {
     check_prefix(&bytes[..HEADER_LEN], offset)?;
     let kind = Kind::from_byte(bytes[4]).expect("checked above");
     let len = u64::from_be_bytes(bytes[8..16].try_into().expect("eight bytes"));

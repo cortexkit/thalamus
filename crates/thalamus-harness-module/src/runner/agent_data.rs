@@ -303,7 +303,7 @@ impl Runner {
                 cortexkit_role_agent_data::Op::Activate | cortexkit_role_agent_data::Op::Abort
             ) {
                 if let Some(receiver) = self.move_receiver.get() {
-                    receiver.remove_files(cut_id);
+                    receiver.remove_files(cut_id).await;
                 }
             }
             return Ok(reply);
@@ -318,7 +318,7 @@ impl Runner {
                 let reply = data::value(EmptyReply::new());
                 cuts.finish_abort(&request, &reply)?;
                 if let Some(receiver) = self.move_receiver.get() {
-                    receiver.remove_files(cut_id);
+                    receiver.remove_files(cut_id).await;
                 }
                 Ok(reply)
             }

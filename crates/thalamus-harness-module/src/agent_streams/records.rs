@@ -330,8 +330,9 @@ pub(crate) fn move_baseline(
     database: &std::path::Path,
     native: &str,
     info: &[u8],
-    expected: &std::collections::BTreeSet<String>,
-) -> Result<(Position, Vec<Put>), crate::Error> {
+    expected: u64,
+    mut include: impl FnMut(&Put) -> rusqlite::Result<bool>,
+) -> Result<Position, crate::Error> {
     let reader = crate::host_db::open_readonly(database)?;
     let mut position = Position::records();
     let Position::Records {
@@ -345,35 +346,35 @@ pub(crate) fn move_baseline(
         unreachable!("record baseline starts at a record position")
     };
     *saved_info = Some(super::hash::digest_hex(info));
-    let puts = reader.read(|conn| {
+    let rows_seen = reader.read(|conn| {
         let mut stmt = conn.prepare(
             "SELECT id, type, seq, time_updated, data FROM session_message WHERE session_id=?1",
         )?;
         let mut rows = stmt.query([native])?;
-        let mut puts = Vec::new();
+        let mut rows_seen = 0;
         while let Some(row) = rows.next()? {
             let id: String = row.get(0)?;
-            if !expected.contains(&id) {
-                return Err("the rebuilt OpenCode database has a message outside the cut".into());
-            }
             let kind: String = row.get(1)?;
             let data: String = row.get(4)?;
             let payload = record(&id, &kind, &data);
             *seq = (*seq).max(row.get(2)?);
             *time_updated = (*time_updated).max(row.get(3)?);
-            puts.push(Put {
+            if !include(&Put {
                 id,
                 bytes: payload.len() as u64,
                 digest: super::hash::digest_hex(&payload),
-            });
+            })? {
+                return Err("the rebuilt OpenCode database has a message outside the cut".into());
+            }
+            rows_seen += 1;
         }
-        Ok(puts)
+        Ok(rows_seen)
     })?;
-    if puts.len() != expected.len() {
+    if rows_seen != expected {
         return Err("the rebuilt OpenCode database is missing messages from the cut".into());
     }
-    *count = puts.len() as u64;
-    Ok((position, puts))
+    *count = rows_seen;
+    Ok(position)
 }
 
 fn rows(

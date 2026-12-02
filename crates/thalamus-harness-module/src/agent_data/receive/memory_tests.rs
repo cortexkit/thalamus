@@ -1,0 +1,449 @@
+use super::*;
+use crate::agent_streams::{
+    cursor::{Position, WINDOW},
+    frame::{header, Kind as Frame},
+    hash,
+};
+use std::{
+    io::{BufWriter, Read, Seek, SeekFrom, Write},
+    process::Command,
+};
+
+const CASE: &str = "THALAMUS_RECEIVE_MEMORY_CASE";
+const NATIVE: &str = "aa000000-0000-4000-8000-000000000001";
+const INFO: &str = r#"{"id":"aa000000-0000-4000-8000-000000000001"}"#;
+const FROM: &str = "/source";
+const TO: &str = "/receiver/rewritten";
+const MSGS: usize = 64;
+
+#[test]
+fn receive_peak_is_bounded_and_preserves_native_bytes_and_cursors() {
+    if let Ok(case) = std::env::var(CASE) {
+        let (mode, count) = case.split_once(':').unwrap();
+        let (kind, snapshot) = match mode {
+            "pi-appends" => (Kind::Pi, false),
+            "pi-snapshot" => (Kind::Pi, true),
+            "claude-appends" => (Kind::ClaudeCode, false),
+            "opencode-puts" => (Kind::OpenCode, false),
+            "opencode-snapshot" => (Kind::OpenCode, true),
+            _ => panic!("unknown case: {mode}"),
+        };
+        let spool_peak = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(check_round_trip(kind, snapshot, count.parse().unwrap()));
+        println!(
+            "\nspool_peak_kib={spool_peak}\nreceive_peak_kib={}",
+            peak_kib()
+        );
+        return;
+    }
+
+    // A fresh subprocess for each measurement excludes the other tests' allocator
+    // and high-water marks. Both sizes use the same read pages and individual records.
+    for mode in [
+        "pi-appends",
+        "pi-snapshot",
+        "opencode-puts",
+        "opencode-snapshot",
+        "claude-appends",
+    ] {
+        let measure = |count| {
+            let output = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "agent_data::receive::memory_tests::receive_peak_is_bounded_and_preserves_native_bytes_and_cursors", "--nocapture"])
+                .env(CASE, format!("{mode}:{count}"))
+                .output().unwrap();
+            let out = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success(),
+                "{mode}/{count}: {out}\n{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let peak = |prefix| {
+                out.lines()
+                    .find_map(|line| line.strip_prefix(prefix))
+                    .expect("the child measured its peak")
+                    .parse::<u64>()
+                    .unwrap()
+            };
+            (peak("spool_peak_kib="), peak("receive_peak_kib="))
+        };
+        let ((small_spool, small), (large_spool, large)) = (measure(10_000), measure(100_000));
+        println!("{mode}: 10,000 rows {small} KiB; 100,000 rows {large} KiB");
+        // libc/SQLite and scheduling vary slightly between processes. The added
+        // 90,000 records exceed this margin many times over if held in memory.
+        let (small, large) = if mode == "claude-appends" {
+            println!(
+                "{mode} before the host's journal index: {small_spool} KiB and {large_spool} KiB"
+            );
+            (small_spool, large_spool)
+        } else {
+            (small, large)
+        };
+        assert!(
+            large <= small + 12 * 1024,
+            "{mode}: peak rose from {small} to {large} KiB"
+        );
+    }
+}
+
+fn peak_kib() -> u64 {
+    let status = fs::read_to_string("/proc/self/status").unwrap();
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("VmHWM:"))
+        .and_then(|value| value.split_whitespace().next())
+        .unwrap()
+        .parse()
+        .unwrap()
+}
+
+fn write_frame(out: &mut impl Write, kind: Frame, payload: &[u8]) {
+    out.write_all(&header(kind, payload.len() as u64)).unwrap();
+    out.write_all(payload).unwrap();
+}
+
+fn pi_header(folder: &str) -> String {
+    format!("{{\"type\":\"session\", \"version\":3, \"id\":\"{NATIVE}\", \"cwd\":\"{folder}\"}}\n")
+}
+
+fn row(kind: Kind, i: usize, text: &str) -> String {
+    match kind {
+        Kind::Pi => {
+            let parent = if i == 0 { "null".into() } else { format!("\"m{:06}\"", i - 1) };
+            format!("{{\"type\":\"message\",\"id\":\"m{i:06}\",\"parentId\":{parent},\"message\":{{\"content\":\"{text}\"}}}}\n")
+        }
+        Kind::ClaudeCode => format!("{{\"type\":\"api-request-blob\",\"sessionId\":\"{NATIVE}\",\"hash\":\"{i:064x}\",\"message\":{{\"role\":\"user\",\"content\":\"{text}\"}}}}\n"),
+        Kind::OpenCode => format!("{{\"id\":\"m{i:06}\",\"type\":\"assistant\",\"input\":{{\"z\":\"{text}\",\"a\":0}}}}"),
+    }
+}
+
+fn generate_cut(
+    path: &Path,
+    expected: &Path,
+    kind: Kind,
+    snapshot: bool,
+    count: usize,
+    text: &str,
+) -> Digest {
+    let mut out = BufWriter::new(fs::File::create(path).unwrap());
+    let mut native = BufWriter::new(fs::File::create(expected).unwrap());
+    write_frame(&mut out, Frame::Header, b"{}");
+    let is_oc = kind == Kind::OpenCode;
+    let snapshot_start = format!("{{\"info\":{INFO},\"messages\":[");
+    match kind {
+        Kind::Pi => {
+            native.write_all(pi_header(TO).as_bytes()).unwrap();
+            if snapshot {
+                write_frame(&mut out, Frame::FileAppend, b"obsolete bytes");
+                let len = pi_header(FROM).len()
+                    + row(kind, 0, text).len()
+                    + (count - 1) * row(kind, 1, text).len();
+                out.write_all(&header(Frame::FileSnapshot, len as u64))
+                    .unwrap();
+                out.write_all(pi_header(FROM).as_bytes()).unwrap();
+            } else {
+                write_frame(&mut out, Frame::FileAppend, pi_header(FROM).as_bytes());
+            }
+        }
+        Kind::OpenCode => {
+            native.write_all(snapshot_start.as_bytes()).unwrap();
+            if snapshot {
+                write_frame(&mut out, Frame::RecordPut, br#"{"id":"obsolete"}"#);
+                let len = snapshot_start.len() + count * row(kind, 0, text).len() + count + 1;
+                out.write_all(&header(Frame::RecordSnapshot, len as u64))
+                    .unwrap();
+                out.write_all(snapshot_start.as_bytes()).unwrap();
+            } else {
+                write_frame(&mut out, Frame::SessionInfo, INFO.as_bytes());
+            }
+        }
+        Kind::ClaudeCode => {}
+    }
+    for i in 0..count {
+        let row = row(kind, i, text);
+        if is_oc && i != 0 {
+            native.write_all(b",").unwrap();
+            if snapshot {
+                out.write_all(b",").unwrap();
+            }
+        }
+        native.write_all(row.as_bytes()).unwrap();
+        if snapshot {
+            out.write_all(row.as_bytes()).unwrap();
+        } else {
+            write_frame(
+                &mut out,
+                if is_oc {
+                    Frame::RecordPut
+                } else {
+                    Frame::FileAppend
+                },
+                row.as_bytes(),
+            );
+        }
+    }
+    if is_oc {
+        write!(&mut native, "],\"location\":{{\"directory\":\"{TO}\"}}}}").unwrap();
+        if snapshot {
+            out.write_all(b"]}").unwrap();
+        }
+    }
+    write_frame(&mut out, Frame::RunnerState, b"last runner state");
+    out.flush().unwrap();
+    native.flush().unwrap();
+    let state = file_hash(path);
+    Digest {
+        floor: 0,
+        end: state.len(),
+        digest: state.hex(),
+        midstate: hash::midstate(&hash::State::default()),
+    }
+}
+
+fn file_hash(path: &Path) -> hash::State {
+    let mut file = fs::File::open(path).unwrap();
+    let mut buffer = vec![0; 64 * 1024];
+    let mut state = hash::State::default();
+    loop {
+        let len = file.read(&mut buffer).unwrap();
+        if len == 0 {
+            return state;
+        }
+        state.update(&buffer[..len]);
+    }
+}
+
+fn same_bytes(mut actual: fs::File, expected: &Path) {
+    let mut expected = fs::File::open(expected).unwrap();
+    let len = expected.metadata().unwrap().len();
+    assert_eq!(actual.metadata().unwrap().len(), len);
+    let mut actual_buf = vec![0; 64 * 1024];
+    let mut expected_buf = vec![0; actual_buf.len()];
+    let mut left = len;
+    while left != 0 {
+        let take = left.min(actual_buf.len() as u64) as usize;
+        actual.read_exact(&mut actual_buf[..take]).unwrap();
+        expected.read_exact(&mut expected_buf[..take]).unwrap();
+        assert!(
+            actual_buf[..take] == expected_buf[..take],
+            "different native bytes at or after {}",
+            len - left
+        );
+        left -= take as u64;
+    }
+}
+
+async fn check_round_trip(kind: Kind, snapshot: bool, count: usize) -> u64 {
+    let temp = tempfile::tempdir().unwrap();
+    let cut = temp.path().join("cut");
+    let expected = temp.path().join("expected");
+    let text = "z".repeat(1_024);
+    let digest = generate_cut(&cut, &expected, kind, snapshot, count, &text);
+    let stream = stage::replay(&cut, &digest, kind).unwrap();
+    assert_eq!(stream.state, b"last runner state");
+    let source = runner_snapshot::Source {
+        agent_id: "agent".into(),
+        harness: kind.harness().into(),
+        host_version: "version".into(),
+    };
+    let mut loaded = Loaded {
+        native: NATIVE.into(),
+        source,
+        stream,
+        format: "unused".into(),
+        newest: (kind == Kind::Pi).then(|| "m000000".into()),
+    };
+    if kind == Kind::Pi {
+        loaded.rewrite_pi(TO, None).unwrap();
+    }
+    let pending = Pending {
+        kind,
+        native: NATIVE.into(),
+        version: "version".into(),
+        agent: "agent".into(),
+        folder: folder::Folder {
+            project: "project".into(),
+            path: TO.into(),
+        },
+        pi_header: None,
+        digest,
+        closed: None,
+        pi_paths: None,
+    };
+    let native_path = temp.path().join("host");
+    let server = Arc::new(PagedServer {
+        expected: expected.clone(),
+        count,
+        text,
+        database: native_path.clone(),
+    });
+    let target = if kind == Kind::OpenCode {
+        server.create_database();
+        host::Target::OpenCode(server.as_ref(), NATIVE)
+    } else {
+        assert_eq!(journal::native(kind, loaded.journal()).unwrap(), NATIVE);
+        host::Target::File(native_path.clone())
+    };
+    target
+        .rebuild(&loaded, &pending, false, || Ok(()))
+        .await
+        .unwrap();
+    let spool_peak = peak_kib();
+    target.verify(&loaded, &pending).await.unwrap();
+    let seed = handoff::prepare("head", &pending, &loaded, &target, &server)
+        .await
+        .unwrap();
+    let mut db = Connection::open(temp.path().join("cursor.sqlite")).unwrap();
+    db.execute_batch(include_str!("../../agent_streams/session_ref.sql"))
+        .unwrap();
+    let tx = db.transaction().unwrap();
+    seed.write(&tx).unwrap();
+    tx.commit().unwrap();
+
+    let expected_position = if kind == Kind::OpenCode {
+        let info = serde_json::to_vec(&server.info()).unwrap();
+        let Position::Records {
+            blobs,
+            since_snapshot,
+            ..
+        } = Position::records()
+        else {
+            unreachable!()
+        };
+        assert_eq!(
+            db.query_row(
+                "SELECT count(*) FROM harness_runner_move_stream_id",
+                [],
+                |row| row.get::<_, i64>(0)
+            )
+            .unwrap(),
+            count as i64
+        );
+        Position::Records {
+            seq: count as i64,
+            time_updated: 10 + count as i64,
+            count: count as u64,
+            info: Some(hash::digest_hex(&info)),
+            since_snapshot,
+            blobs,
+        }
+    } else {
+        same_bytes(fs::File::open(&native_path).unwrap(), &expected);
+        let prefix = file_hash(&expected);
+        let offset = prefix.len();
+        let mut file = fs::File::open(&expected).unwrap();
+        let mut tail = vec![0; offset.min(WINDOW) as usize];
+        file.seek(SeekFrom::Start(offset.saturating_sub(WINDOW)))
+            .unwrap();
+        file.read_exact(&mut tail).unwrap();
+        Position::File {
+            offset,
+            prefix: hash::save(&prefix),
+            window: hash::digest_hex(&tail),
+        }
+    };
+    let (end, cloud, through, state, position, rewind) = db.query_row(
+        "SELECT stream_end, cloud_end, first_fill_end, hash_state, position, unconfirmed FROM harness_runner_move_stream WHERE session_ref='head'",
+        [], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?,
+            row.get::<_, String>(3)?, row.get::<_, String>(4)?, row.get::<_, String>(5)?)),
+    ).unwrap();
+    assert_eq!([end, cloud, through], [pending.digest.end as i64; 3]);
+    assert_eq!(state, hash::save(&file_hash(&cut)));
+    assert_eq!(
+        serde_json::from_str::<Position>(&position).unwrap(),
+        expected_position
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&rewind).unwrap(),
+        serde_json::json!([{
+            "end": end, "hash": state, "position": expected_position,
+        }])
+    );
+    spool_peak
+}
+
+struct PagedServer {
+    expected: PathBuf,
+    count: usize,
+    text: String,
+    database: PathBuf,
+}
+
+impl PagedServer {
+    fn create_database(&self) {
+        let mut db = Connection::open(&self.database).unwrap();
+        db.execute_batch(
+            "CREATE TABLE session_message (session_id TEXT, id TEXT,
+            type TEXT, seq INTEGER, time_updated INTEGER, data TEXT);",
+        )
+        .unwrap();
+        let tx = db.transaction().unwrap();
+        {
+            let mut add = tx
+                .prepare("INSERT INTO session_message VALUES (?1,?2,'assistant',?3,?4,?5)")
+                .unwrap();
+            let data = format!("{{\"input\":{{\"z\":\"{}\",\"a\":0}}}}", self.text);
+            for i in 0..self.count {
+                let seq = i as i64 + 1;
+                add.execute(params![NATIVE, format!("m{i:06}"), seq, seq + 10, data])
+                    .unwrap();
+            }
+        }
+        tx.commit().unwrap();
+    }
+
+    fn info(&self) -> Value {
+        serde_json::json!({"id": NATIVE, "location": {"directory": TO}})
+    }
+}
+
+#[async_trait::async_trait]
+impl Host for Arc<PagedServer> {
+    async fn connect(&self) -> Result<host::Connected, ErrorBody> {
+        Ok(host::Connected::OpenCode(self.clone()))
+    }
+
+    fn stream_database(&self) -> Option<PathBuf> {
+        Some(self.database.clone())
+    }
+}
+
+#[async_trait::async_trait]
+impl host::Server for PagedServer {
+    async fn version(&self) -> Result<String, ErrorBody> {
+        Ok("version".into())
+    }
+
+    async fn session_info(&self, native: &str) -> Result<Option<Value>, ErrorBody> {
+        assert_eq!(native, NATIVE);
+        Ok(Some(self.info()))
+    }
+
+    async fn import(&self, file: fs::File, len: u64) -> Result<Value, ErrorBody> {
+        assert_eq!(file.metadata().unwrap().len(), len);
+        same_bytes(file, &self.expected);
+        Ok(self.info())
+    }
+
+    async fn remove(&self, _: &str) -> Result<(), ErrorBody> {
+        unreachable!("no closed copy in this fixture")
+    }
+
+    async fn messages(
+        &self,
+        _: &str,
+        cursor: Option<&str>,
+    ) -> Result<(Vec<Box<serde_json::value::RawValue>>, Option<String>), ErrorBody> {
+        let start = cursor.map_or(0, |cursor| cursor.parse::<usize>().unwrap());
+        let end = (start + MSGS).min(self.count);
+        let page = (start..end)
+            .map(|i| {
+                serde_json::value::RawValue::from_string(row(Kind::OpenCode, i, &self.text))
+                    .unwrap()
+            })
+            .collect();
+        Ok((page, (end != self.count).then(|| end.to_string())))
+    }
+}

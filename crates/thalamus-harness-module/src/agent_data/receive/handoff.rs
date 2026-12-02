@@ -1,8 +1,8 @@
 //! Continue the producer from the verified cut and the receiver's local host data.
-use super::{cuts, failed, host::Target, ErrorBody, Host, Loaded, Pending};
+use super::{failed, host::Target, spool, stage, ErrorBody, Host, Loaded, Pending};
 use crate::agent_streams::{
-    cursor::{Cursor, Position, Put, Unconfirmed, WINDOW},
-    hash, records,
+    cursor::{Cursor, Position, Unconfirmed},
+    hash,
 };
 use cortexkit_store::SqliteStore;
 use rusqlite::{params, Transaction};
@@ -10,7 +10,7 @@ use std::collections::BTreeSet;
 
 pub(super) struct Seed {
     cursor: Cursor,
-    records: Vec<Put>,
+    records: Option<spool::RecordSpool>,
 }
 
 pub(super) async fn prepare(
@@ -36,36 +36,31 @@ pub(super) async fn prepare(
             })?;
             let info = serde_json::to_vec(&info).expect("session info encodes");
             let native = pending.native.clone();
-            let ids = loaded
-                .stream
-                .replay
-                .records
-                .iter()
-                .map(|(id, _)| id.clone())
-                .collect();
-            tokio::task::spawn_blocking(move || {
-                records::move_baseline(&database, &native, &info, &ids)
-            })
-            .await
-            .map_err(cuts::store_error)?
-            .map_err(|why| failed("stream_source_mismatch", why.to_string()))?
-        }
-        Target::File(_) => {
-            let file = loaded.file.clone();
-            let position = tokio::task::spawn_blocking(move || {
-                // Pi's local journal already includes the rewritten first line. Its
-                // byte length is the next journal read position, not the stream offset.
-                let mut prefix = hash::State::default();
-                prefix.update(&file);
-                Position::File {
-                    offset: file.len() as u64,
-                    prefix: hash::save(&prefix),
-                    window: hash::digest_hex(&file[file.len().saturating_sub(WINDOW as usize)..]),
+            let records = loaded.records().clone();
+            let position = stage::blocking({
+                let records = records.clone();
+                move || {
+                    let mut index = spool::lock(&records);
+                    index
+                        .native_baseline(&database, &native, &info)
+                        .map_err(|why| failed("stream_source_mismatch", why.to_string()))
                 }
             })
-            .await
-            .map_err(cuts::store_error)?;
-            (position, Vec::new())
+            .await?;
+            (position, Some(records))
+        }
+        Target::File(_) => {
+            let file = loaded.journal();
+            // Pi's local journal already includes the rewritten first line. Its
+            // byte length is the next journal read position, not the stream offset.
+            (
+                Position::File {
+                    offset: file.len(),
+                    prefix: hash::save(&file.hash),
+                    window: file.window.clone(),
+                },
+                None,
+            )
         }
     };
     let end = pending.digest.end;
@@ -109,18 +104,15 @@ impl Seed {
                 serde_json::to_string(&c.unconfirmed).expect("a cursor's rewind points encode"),
                 crate::now().0 as i64],
         )?;
-        let mut insert = tx.prepare(
-            "INSERT INTO harness_runner_move_stream_id
-                (session_ref, record_id, bytes, digest, put_at) VALUES (?1,?2,?3,?4,?5)",
-        )?;
-        for put in &self.records {
-            insert.execute(params![
-                c.session_ref,
-                put.id,
-                put.bytes as i64,
-                put.digest,
-                end
-            ])?;
+        if let Some(records) = &self.records {
+            let mut insert = tx.prepare(
+                "INSERT INTO harness_runner_move_stream_id
+                     (session_ref, record_id, bytes, digest, put_at) VALUES (?1,?2,?3,?4,?5)",
+            )?;
+            spool::lock(records).visit_native(|id, len, digest| {
+                insert.execute(params![c.session_ref, id, len, digest, end])?;
+                Ok(())
+            })?;
         }
         Ok(())
     }

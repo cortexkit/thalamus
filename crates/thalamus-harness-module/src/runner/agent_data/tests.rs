@@ -568,7 +568,7 @@ impl crate::agent_data::receive::Server for ClosedServer {
         Ok(Some(json!({"id": native})))
     }
 
-    async fn import(&self, _: Vec<u8>) -> Result<Value, ErrorBody> {
+    async fn import(&self, _: std::fs::File, _: u64) -> Result<Value, ErrorBody> {
         panic!("a reopened copy is never imported again")
     }
 

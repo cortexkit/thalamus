@@ -1,5 +1,6 @@
 use super::{
-    digest_mismatch, failed, host::Connected, stage, unavailable, ErrorBody, Host, Kind, Pending,
+    digest_mismatch, failed, host::Connected, spool, stage, unavailable, ErrorBody, Host, Kind,
+    Pending,
 };
 use crate::claude_code::{journal::Journal, process};
 #[cfg(any(unix, windows))]
@@ -7,7 +8,7 @@ use crate::pi_hosted::sessions;
 use serde_json::{value::RawValue, Value};
 use std::{
     fs,
-    io::{self, BufRead, Read, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -37,11 +38,44 @@ pub(super) struct PiHeaderEdit {
 }
 
 impl PiHeaderEdit {
-    pub(super) fn apply(self, journal: &mut Vec<u8>) {
+    pub(super) fn apply(self, header: &mut Vec<u8>) {
         if let Some(replacement) = self.replacement {
-            journal.splice(self.cwd, replacement.into_bytes());
+            header.splice(self.cwd, replacement.into_bytes());
         }
     }
+}
+
+pub(super) fn pi_lengths(file: &spool::File, folder: &str) -> Result<PiHeaderLengths, ErrorBody> {
+    let mut line = Vec::new();
+    BufReader::new(file.open().map_err(io_error)?)
+        .read_until(b'\n', &mut line)
+        .map_err(io_error)?;
+    Ok(pi_header(&line, folder)?.lengths)
+}
+
+pub(super) fn rewrite_pi(
+    file: &spool::File,
+    folder: &str,
+    expected: Option<PiHeaderLengths>,
+) -> Result<Option<spool::File>, ErrorBody> {
+    let mut reader = BufReader::new(file.open().map_err(io_error)?);
+    let mut header = Vec::new();
+    reader.read_until(b'\n', &mut header).map_err(io_error)?;
+    let edit = pi_header(&header, folder)?;
+    if expected.is_some_and(|expected| expected != edit.lengths) {
+        return Err(digest_mismatch(
+            "staging_identity_mismatch",
+            "the staged Pi header lengths differ from the recorded cut",
+        ));
+    }
+    if edit.replacement.is_none() {
+        return Ok(None);
+    }
+    edit.apply(&mut header);
+    let mut out = spool::Writer::create(file.path().parent().expect("staging folder"))?;
+    out.write_all(&header).map_err(io_error)?;
+    io::copy(&mut reader, &mut out).map_err(io_error)?;
+    Ok(Some(out.finish()?))
 }
 
 pub(super) fn pi_header(bytes: &[u8], folder: &str) -> Result<PiHeaderEdit, ErrorBody> {
@@ -272,7 +306,7 @@ fn io_error(error: impl std::fmt::Display) -> ErrorBody {
     unavailable(format!("receiver session journal: {error}"))
 }
 
-pub(super) fn write(path: &Path, bytes: &[u8], replace: bool) -> Result<(), ErrorBody> {
+pub(super) fn write(path: &Path, expected: &spool::File, replace: bool) -> Result<(), ErrorBody> {
     if present(path)? && !replace {
         return Err(occupied());
     }
@@ -286,7 +320,8 @@ pub(super) fn write(path: &Path, bytes: &[u8], replace: bool) -> Result<(), Erro
     }
     let parent = path.parent().expect("journal is in a private directory");
     let mut staged = crate::private_fs::temp_file_in(parent).map_err(io_error)?;
-    staged.write_all(bytes).map_err(io_error)?;
+    let mut input = expected.open().map_err(io_error)?;
+    check_bytes(&mut input, expected, |bytes| staged.write_all(bytes))?;
     staged.as_file().sync_all().map_err(io_error)?;
     let result = if replace {
         staged.persist(path)
@@ -303,42 +338,44 @@ pub(super) fn write(path: &Path, bytes: &[u8], replace: bool) -> Result<(), Erro
     stage::sync_directory(parent)
 }
 
-pub(super) fn native(kind: Kind, bytes: &[u8]) -> Result<String, ErrorBody> {
-    let mut rows = bytes.split(|byte| *byte == b'\n');
+pub(super) fn native(kind: Kind, file: &spool::File) -> Result<String, ErrorBody> {
+    let mut reader = BufReader::new(file.open().map_err(io_error)?);
     let bad = |message| failed("invalid_cut_stream", message);
-    let id = match kind {
-        Kind::Pi => rows
-            .find_map(|row| serde_json::from_slice::<Value>(row).ok())
-            .filter(|header| header["type"] == "session")
-            .and_then(|header| header["id"].as_str().map(str::to_owned)),
-        Kind::ClaudeCode => rows
-            .rev()
-            .filter_map(|row| serde_json::from_slice::<Value>(row).ok())
-            .find_map(|row| {
-                row["sessionId"]
-                    .as_str()
-                    .and_then(|id| uuid::Uuid::parse_str(id).ok())
-            })
-            .map(|id| id.to_string()),
-        Kind::OpenCode => unreachable!("OpenCode does not have a session journal"),
-    };
+    let mut line = Vec::new();
+    let mut id = None;
+    while reader.read_until(b'\n', &mut line).map_err(io_error)? != 0 {
+        if let Ok(row) = serde_json::from_slice::<Value>(&line) {
+            match kind {
+                Kind::Pi => {
+                    id = (row["type"] == "session")
+                        .then(|| row["id"].as_str().map(str::to_owned))
+                        .flatten();
+                    break;
+                }
+                Kind::ClaudeCode => {
+                    if let Some(uuid) = row["sessionId"]
+                        .as_str()
+                        .and_then(|id| uuid::Uuid::parse_str(id).ok())
+                    {
+                        id = Some(uuid.to_string());
+                    }
+                }
+                Kind::OpenCode => unreachable!("OpenCode does not have a session journal"),
+            }
+        }
+        line.clear();
+    }
     id.filter(|id| !id.is_empty())
         .ok_or_else(|| bad("the cut's journal has no native session id"))
 }
 
-pub(super) fn verify(
-    path: &Path,
-    expected: &[u8],
-    kind: Kind,
-    native: &str,
-    newest: Option<&str>,
+fn check_bytes(
+    mut file: impl Read,
+    expected: &spool::File,
+    mut copy: impl FnMut(&[u8]) -> io::Result<()>,
 ) -> Result<(), ErrorBody> {
     let mismatch = |reason| digest_mismatch("native_digest_mismatch", reason);
-    if !present(path)? {
-        return Err(mismatch("the imported journal was not found"));
-    }
     let mut hash = crate::agent_streams::hash::State::default();
-    let mut file = fs::File::open(path).map_err(io_error)?;
     let mut buffer = vec![0; 64 * 1024];
     let mut left = expected.len();
     loop {
@@ -347,16 +384,33 @@ pub(super) fn verify(
             break;
         }
         left = left
-            .checked_sub(len)
+            .checked_sub(len as u64)
             .ok_or_else(|| mismatch("the imported journal differs from the cut"))?;
         hash.update(&buffer[..len]);
+        copy(&buffer[..len]).map_err(io_error)?;
     }
-    let mut staged = crate::agent_streams::hash::State::default();
-    staged.update(expected);
-    if left != 0 || hash.hex() != staged.hex() {
+    if left != 0 || hash.hex() != expected.hash.hex() {
         return Err(mismatch("the imported journal differs from the cut"));
     }
+    Ok(())
+}
 
+pub(super) fn verify(
+    path: &Path,
+    expected: &spool::File,
+    kind: Kind,
+    native: &str,
+    newest: Option<&str>,
+) -> Result<(), ErrorBody> {
+    let mismatch = |reason| digest_mismatch("native_digest_mismatch", reason);
+    if !present(path)? {
+        return Err(mismatch("the imported journal was not found"));
+    }
+    check_bytes(
+        fs::File::open(path).map_err(io_error)?,
+        expected,
+        |_| Ok(()),
+    )?;
     let invalid = |why: String| failed("invalid_cut_journal", why);
     let found = match kind {
         Kind::Pi => {
@@ -364,22 +418,15 @@ pub(super) fn verify(
             if !header.is_some_and(|header| header["id"] == native) {
                 return Err(mismatch("Pi read a different session id from the journal"));
             }
-            let mut reader = thalamus_harness_pi::content::Journal::new(path, native);
-            match newest {
-                Some(id) => reader
-                    .entries(&[id])
-                    .map_err(|why| invalid(why.to_string()))?
-                    .contains_key(id),
-                None => {
-                    reader.path().map_err(|why| invalid(why.to_string()))?;
-                    true
-                }
-            }
+            thalamus_harness_pi::content::Journal::verify_path(path, native, newest)
+                .map_err(|why| invalid(why.to_string()))?
         }
         Kind::ClaudeCode => {
+            // Use the same message index the host builds to serve this journal. Its
+            // metadata grows with history, but the verified backup bytes stay on disk.
             let mut reader = Journal::new(path);
             reader.refresh().map_err(|why| invalid(why.to_string()))?;
-            if reader.read_through() != expected.len() as u64 {
+            if reader.read_through() != expected.len() {
                 return Err(invalid(
                     "Claude Code's journal ends in an incomplete record".into(),
                 ));
