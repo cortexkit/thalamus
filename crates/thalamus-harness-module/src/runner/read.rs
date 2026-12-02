@@ -3278,7 +3278,8 @@ mod loop_tests {
     }
 
     /// Only exactly that `error.type` with one of the two codes names a runner error.
-    /// Anything else in a body keeps today's reading, and a length refusal still wins.
+    /// Anything else in a body keeps the host's ordinary error mapping (OpenCode 2
+    /// `provider.invalid-request`, Pi `ProviderError`), and a length refusal still wins.
     #[test]
     fn a_body_that_isnt_a_plugins_runner_error_changes_nothing() {
         use cortexkit_role_llm_runner::errors::provider_codes::CONTEXT_OVERFLOW;

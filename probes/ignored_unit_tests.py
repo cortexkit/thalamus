@@ -850,7 +850,7 @@ LOCAL_HOST_BINARY = {
     # The same gateway rig with routing refusing the account, or unreachable: the gateway
     # forwards nothing and each run ends with routing's answer as its error.
     "thalamus-harness-module runner::tests_claude_code_real::account_wait::real_claude_code_runs_refused_an_account_end_with_routings_answer",
-    "thalamus-harness-module runner::tests_claude_code_real::account_wait::real_claude_code_run_with_routing_unreachable_ends_as_a_selection_refused",
+    "thalamus-harness-module runner::tests_claude_code_real::account_wait::real_claude_code_run_with_routing_unreachable_waits_until_cancelled",
     # The same gateway rig: after a turn that ended on the provider's 429, which Claude Code
     # drops, the history keeps every message of each later turn's request (one Claude Code
     # sends again under an id the runner numbered before the drop included), and the
