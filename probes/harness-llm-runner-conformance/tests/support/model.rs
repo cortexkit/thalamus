@@ -138,7 +138,9 @@ fn fork_of(headers: &[tiny_http::Header]) -> Option<String> {
         .iter()
         .filter(|header| header.field.equiv("x-session-affinity"));
     let id = claims.next()?.value.as_str().strip_prefix("pi-fork-")?;
-    // The runner uses a simple UUID, not a head's session id or a free-form cache key.
+    // A fork's Pi session id is `pi-fork-` and a simple UUID (32 lowercase hex digits).
+    // Anything else, such as an agent's own session id or a free-form cache key, is not
+    // a fork.
     if claims.next().is_some()
         || id.len() != 32
         || !id
