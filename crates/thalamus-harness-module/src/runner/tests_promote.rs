@@ -440,11 +440,16 @@ async fn pi_with_a_stored_promoted_send(aborted: bool) -> (Fixture, Binding, Val
     let mut binding = owner();
     binding.identity = subc_protocol::BindIdentity::new(crate::pi_head::HARNESS, "s1");
     let reference = binding.session_ref().unwrap();
+    let mut start = send("First run", "first");
+    start["delivery"] = json!(["idle_start"]);
+    f.call(&binding, "session.send", start).await.unwrap();
+    f.handover_finished(&reference).await;
+    f.observe(&reference).await;
     let started = f
-        .call(&binding, "session.send", send("First run", "first"))
+        .call(&binding, "session.send_status", json!({"send_id":"first"}))
         .await
         .unwrap();
-    f.observe(&reference).await;
+    assert_eq!(started["state"], "active", "{started}");
     for (id, text) in [("promoted", "Send now"), ("later", "Still behind it")] {
         let mut queued = send(text, id);
         queued["delivery"] = json!(["idle_start"]);
