@@ -431,8 +431,8 @@ async fn send_promote_run_ends_before_step_starts_a_new_turn() {
 }
 
 async fn pi_with_a_stored_promoted_send(aborted: bool) -> (Fixture, Binding, Value, String) {
+    use crate::runner::host::Host;
     use crate::runner::store::harness_content::ContentLocator;
-    use thalamus_harness::contract::DeliveryId;
 
     let f = crate::runner::stand_in::fixture_for(crate::pi_head::HARNESS);
     f.host.delivered_steers.store(true, Ordering::SeqCst);
@@ -457,28 +457,41 @@ async fn pi_with_a_stored_promoted_send(aborted: bool) -> (Fixture, Binding, Val
         assert_eq!(result["state"], "pending");
     }
     f.handover_finished(&reference).await;
-    let promoted = f
-        .call(
-            &binding,
-            "session.promote",
-            json!({"send_id": "promoted", "request_id": "promote-1"}),
-        )
-        .await
-        .unwrap();
-    assert_eq!(promoted, json!({"outcome": "promoted"}));
+    // Install the state Pi leaves when its user message lands, before the runner
+    // reads it. The stand-in does not execute Pi's tool loop or write its journal.
     let key = json!(["prefrontal-core", "promoted"]).to_string();
-    let stored: SendRecord = f
+    let mut stored: SendRecord = f
         .runner
         .store
         .read(&reference, |tx| tx.send(&key))
         .unwrap()
         .unwrap();
+    let mut session = f.runner.session(&reference).unwrap().unwrap();
+    stored.run_id = started["run_id"].as_str().unwrap().to_owned();
+    stored.delivery = "steer".into();
+    stored.delivery_id = format!(
+        "{}:join",
+        stored.delivery_id.strip_suffix(":start").unwrap()
+    );
+    let order = stored.ordered.as_mut().unwrap();
+    order.promoted = true;
+    order.staged = true;
+    order.landed_as = Some(cortexkit_role_llm_runner::delivery_order::Mode::Steer);
+    let request = f
+        .runner
+        .delivery_request(&session, &stored, "Send now")
+        .unwrap();
+    f.runner
+        .store
+        .write(&reference, |tx| {
+            tx.put_send(&stored.send_id, &stored)?;
+            tx.join_run(&stored.run_id, &stored.send_id)
+        })
+        .unwrap();
     let mid = f
-        .ledger
-        .lock()
-        .unwrap()
-        .record(&DeliveryId(stored.delivery_id))
-        .unwrap()
+        .host
+        .deliver(&session.key, request)
+        .await
         .unwrap()
         .host_metadata
         .unwrap()
@@ -502,7 +515,6 @@ async fn pi_with_a_stored_promoted_send(aborted: bool) -> (Fixture, Binding, Val
             .collect::<String>(),
     )
     .unwrap();
-    let mut session = f.runner.session(&reference).unwrap().unwrap();
     session.content = Some(ContentLocator::Pi {
         file,
         session: "s1".into(),
