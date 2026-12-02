@@ -103,11 +103,20 @@ fn stage_build(root: &Path, repo: &Path, address: &str, commit: &str) -> Result<
             "compaction": {"enabled": false}, "cacheWarming": "off", "retry": {"enabled": false}
         }),
     )?;
+    // The attachment cases switch the scripted request to a media or text-only twin.
     let models: Vec<_> = (0..1024)
-        .map(|n| {
-            let id = format!("script-{n}");
-            json!({"id":id, "name":id, "input":["text"], "reasoning":false,
-            "contextWindow":1048576, "maxTokens":32768})
+        .flat_map(|n| {
+            [
+                ("", &["text"][..]),
+                ("-media", &["text", "image"][..]),
+                ("-text", &["text"][..]),
+            ]
+            .into_iter()
+            .map(move |(suffix, input)| {
+                let id = format!("script-{n}{suffix}");
+                json!({"id":id, "name":id, "input":input, "reasoning":false,
+                    "contextWindow":1048576, "maxTokens":32768})
+            })
         })
         .collect();
     json_file(
@@ -136,4 +145,25 @@ fn pi_stages_on_demand_settings_and_no_listed_heads() {
     assert_eq!(provider["baseUrl"], "http://127.0.0.1:8172/v1");
     assert_eq!(provider["models"][0]["id"], settings["defaultModel"]);
     assert_eq!(settings["compaction"]["enabled"], false);
+}
+
+#[test]
+fn pi_stages_both_attachment_model_variants() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    stage_build(dir.path(), &repo, "127.0.0.1:8172", "012345678").unwrap();
+    let file = dir
+        .path()
+        .join("data/cortexkit/thalamus-harness/pi-sessions-agent/models.json");
+    let catalog: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+    let models = catalog["providers"]["conformance"]["models"]
+        .as_array()
+        .unwrap();
+    for (id, input) in [
+        ("script-38-media", json!(["text", "image"])),
+        ("script-38-text", json!(["text"])),
+    ] {
+        let model = models.iter().find(|model| model["id"] == id);
+        assert_eq!(model.map(|model| &model["input"]), Some(&input), "{id}");
+    }
 }
