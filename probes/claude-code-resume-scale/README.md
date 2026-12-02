@@ -12,11 +12,16 @@ PYTHONDONTWRITEBYTECODE=1 python3 probes/claude-code-resume-scale/probe.py \
   --out target/claude-code-resume-scale/run all
 ```
 
-Use a fresh `--out` directory for a full rerun. `capture` writes the real
+Use a fresh `--out` directory for a full rerun. The probe creates it owner-only
+and refuses an existing output root that is not an owner-only directory owned
+by the invoking user. `capture` writes the real
 session-file and request samples without timing large files. `measure` runs
 the scale cases (limit by repeating `--case 10k`, `--case 60k`, `--case 180k`, or
 `--case 180k-large`). `journal` runs the journal comparisons. Each mode captures
-its own seed if one does not already exist in `--out`.
+its own seed if one does not already exist in `--out`. The seed is the native
+transcript of the first synthetic conversation. `CLAUDE_CODE_ELEGANT_MEADOW=1`
+enables Claude Code's request journal so the capture includes the journal rows
+used by the comparison.
 
 The probe makes a real `/compact` with a synthetic summary and captures a tool
 round-trip through the echo MCP server. Scale runs expand the observed

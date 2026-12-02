@@ -8,6 +8,7 @@ import os
 import re
 import selectors
 import signal
+import stat
 import subprocess
 import statistics
 import time
@@ -18,6 +19,7 @@ from pathlib import Path
 import loopback
 from generate import Conversation, Seed, ident
 from journal_checks import experiment as journal_experiment
+from private_output import open_output, private_directory, write_output
 
 MODEL = "claude-haiku-5-5"
 MARKER = '<thalamus-marker id="00000000-0000-4000-8000-000000000001" checkpoint="4"/>'
@@ -54,10 +56,11 @@ class Launch:
                 "type": "stdio", "command": "python3", "args": [str(loopback.SPIKE / "mcp_stub.py")],
             }
         mcp_file = run / "mcp.json"
-        mcp_file.write_bytes(encoded(mcp))
+        write_output(mcp_file, encoded(mcp))
         system_file = run / "system.txt"
-        system_file.write_text("This session contains only synthetic data for a resume measurement.")
+        write_output(system_file, b"This session contains only synthetic data for a resume measurement.")
         self.rss_file = run / "time.txt"
+        write_output(self.rss_file, b"")
         self.args = [
             "/usr/bin/time", "-v", "-o", str(self.rss_file), str(binary), "-p",
             "--input-format", "stream-json", "--output-format", "stream-json", "--verbose",
@@ -71,7 +74,7 @@ class Launch:
     @contextmanager
     def process(self, session, resume):
         args = self.args + ["--resume" if resume else "--session-id", session]
-        with (self.run / "stderr.txt").open("wb") as stderr:
+        with open_output(self.run / "stderr.txt") as stderr:
             start = time.monotonic_ns()
             child = subprocess.Popen(args, cwd=self.project, env=self.env, stdin=subprocess.PIPE,
                                      stdout=subprocess.PIPE, stderr=stderr, start_new_session=True)
@@ -132,7 +135,7 @@ def capture(binary, root, project):
             assert child.stdin is not None and child.stdout is not None
             selector.register(child.stdout, selectors.EVENT_READ)
             buffer = bytearray()
-            with (run / "stdout.jsonl").open("wb") as transcript:
+            with open_output(run / "stdout.jsonl") as transcript:
                 for text in (loopback.SEED_TOOL, "SEED-BEFORE", f"/compact {MARKER}",
                              "SEED-TAIL-1", "SEED-TAIL-2"):
                     seed_turn(child, selector, buffer, transcript, text)
@@ -141,11 +144,11 @@ def capture(binary, root, project):
                     raise RuntimeError(f"seed exited {child.returncode}")
                 transcript.write(buffer)
                 transcript.write(child.stdout.read())
-        (run / "requests.json").write_bytes(encoded(server.requests) + b"\n")
+        write_output(run / "requests.json", encoded(server.requests) + b"\n")
     [original] = launch.config.glob(f"projects/*/{session}.jsonl")
     target = run / "observed.jsonl"
-    target.write_bytes(original.read_bytes())
-    (run / "seed.json").write_bytes(encoded({"project_dir": original.parent.name, "session": session}) + b"\n")
+    write_output(target, original.read_bytes())
+    write_output(run / "seed.json", encoded({"project_dir": original.parent.name, "session": session}) + b"\n")
     print(f"Observed session: {target}", flush=True)
     for line in target.read_bytes().splitlines():
         row = json.loads(line)
@@ -156,7 +159,7 @@ def capture(binary, root, project):
 
 def write_rows(path, rows):
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("wb") as stream:
+    with open_output(path) as stream:
         for row in rows:
             stream.write(row if isinstance(row, bytes) else encoded(row) + b"\n")
 
@@ -184,8 +187,8 @@ def fingerprint(path, original_size):
 def resume(launch, server, session):
     with launch.process(session, resume=True) as (child, start):
         stdout, _ = child.communicate(prompt(loopback.RESUME), timeout=180)
-    (launch.run / "stdout.jsonl").write_bytes(stdout)
-    (launch.run / "requests.json").write_bytes(encoded(server.requests) + b"\n")
+    write_output(launch.run / "stdout.jsonl", stdout)
+    write_output(launch.run / "requests.json", encoded(server.requests) + b"\n")
     events = [json.loads(line) for line in stdout.splitlines()]
     result(events)
     if child.returncode:
@@ -262,7 +265,7 @@ def measurements(binary, root, project, seed, seed_meta, selected):
         runs = [trial(binary, root, project, seed, seed_meta, f"{label}-{index}", count, realistic)
                 for index in range(1, 4)]
         cases[label] = {"preflight": preflight, "trials": runs, "summary": summarize(runs)}
-        (root / "measurements.json").write_text(json.dumps(cases, indent=2) + "\n")
+        write_output(root / "measurements.json", (json.dumps(cases, indent=2) + "\n").encode())
 
 
 def journal_resume(binary, root, project, seed_meta, label, rows, session):
@@ -275,7 +278,7 @@ def journal_resume(binary, root, project, seed_meta, label, rows, session):
         original_size = path.stat().st_size
         metrics, first = resume(launch, server, session)
     suffix = path.read_bytes()[original_size:]
-    (run / "appended.jsonl").write_bytes(suffix)
+    write_output(run / "appended.jsonl", suffix)
     metrics["appended_requests"] = [
         {"id": row["id"], "base": row.get("base"), "keep": row["keep"], "tail_count": len(row["tail"])}
         for row in (json.loads(line) for line in suffix.splitlines()) if row["type"] == "api-request"
@@ -290,9 +293,13 @@ def main():
     parser.add_argument("mode", choices=["capture", "measure", "journal", "all"])
     parser.add_argument("--case", action="append", choices=["10k", "60k", "180k", "180k-large"])
     args = parser.parse_args()
-    root = args.out.resolve()
+    # Claude Code and GNU time also create files inside the output root.
+    os.umask(stat.S_IRWXG | stat.S_IRWXO)
+    root = args.out.absolute()
+    private_directory(root)
+    root = root.resolve()
     project = root / "project"
-    project.mkdir(parents=True, exist_ok=True)
+    private_directory(project)
     binary = args.claude.resolve()
     if not (root / "capture" / "observed.jsonl").exists():
         capture(binary, root, project)

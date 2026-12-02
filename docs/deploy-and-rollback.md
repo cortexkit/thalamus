@@ -368,15 +368,16 @@ a computer, divide its history bytes by its observed sustained first-fill rate; 
 windows limit bytes ahead of Engram, not bytes per second. Inspect `head backup
 first-fill progress` for the covered offset and completion of each head.
 
-Before reverting to a build without moves, finish or abort in-flight cuts while both
-ends still serve `agent-data/v1`. Do not roll back a machine that must continue hosting
-a moved head or reopening a released cut: a build without moves cannot resume these
+Before reverting to a build without moves, finish or abort in-flight cuts (sealed move
+snapshots) while both ends still serve `agent-data/v1`. Do not roll back a machine that
+must continue hosting a moved head or reopening a released cut: a build without moves cannot resume these
 cuts. Older snapshot decoders can also reject the `source` field, which identifies the
 agent and the harness version that wrote the moved conversation. Rolling back an
 ordinary, unmoved head does not convert its backup; the older build uses its hashed
 container and cursor, and the new containers remain in Engram. Rolling forward resumes
 the session-reference backfill at its own cursor. A store upgrading from before the
-agent-data chain applies its existing version 1; the switch does not revise that chain.
+`thalamus_agent_data` migration namespace, which tracks the store schema for move
+state, applies its existing version 1. The move-enabled build does not revise that chain.
 
 ### Saved fork bases
 

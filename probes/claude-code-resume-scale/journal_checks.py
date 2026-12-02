@@ -4,6 +4,7 @@ import json
 
 from generate import Conversation, ident
 from loopback import RESUME, TAIL
+from private_output import write_output
 from reader import Journal, as_blocks, canon, is_billing_block, request_digest, sha, wire_digest  # pyright: ignore[reportMissingImports]
 
 JOURNAL_TYPES = {"api-request", "api-request-blob", "api-request-shape"}
@@ -40,7 +41,7 @@ def verify_hashes(root):
         evidence["shapes"].append({"hash": stored, "matches": sha(canon(shape)) == stored})
     if not evidence["requests"]:
         raise RuntimeError("observed capture has no api-request records")
-    (root / "hashes.json").write_text(json.dumps(evidence, indent=2) + "\n")
+    write_output(root / "hashes.json", (json.dumps(evidence, indent=2) + "\n").encode())
     return journal
 
 
@@ -91,5 +92,5 @@ def experiment(root, seed, seed_meta, run):
         "original": original_result, "stripped": stripped_result,
         "unrecorded": plain_result, "handwritten": hand_result, "handwritten_record": hand,
     }
-    (root / "journal.json").write_text(json.dumps(evidence, indent=2) + "\n")
+    write_output(root / "journal.json", (json.dumps(evidence, indent=2) + "\n").encode())
     print(json.dumps(evidence), flush=True)
