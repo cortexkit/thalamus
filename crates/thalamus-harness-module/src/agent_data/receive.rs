@@ -43,9 +43,9 @@ mod tests;
 #[cfg(test)]
 pub(crate) use folder::tests::{root as test_root, Inventory as TestInventory};
 pub(crate) use folder::Registry;
+pub(crate) use host::Host;
 #[cfg(test)]
 pub(crate) use host::{Connected, Server};
-pub(crate) use host::Host;
 pub(crate) use journal::FileHost;
 pub(crate) use journal::{CLAUDE_MOVE_VERSION, PI_MOVE_VERSION};
 
