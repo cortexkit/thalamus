@@ -74,7 +74,7 @@ cortexkit-role-step-transform-provider = "=0.5.2"
 cortexkit-role-agent-data = "0.4.2"
 # The Claude Code gateway uses this protocol to serve history reads with message tags
 # it assigns.
-cortexkit-role-llm-runner = "=0.10.10"
+cortexkit-role-llm-runner = "=0.10.11"
 fusiform-protocol = "=0.81.0"
 # The daemon's own project-root canonicalization: the spelling every route bind presents.
 cortexkit-paths = "=0.1.2"
@@ -88,7 +88,7 @@ cortexkit-length-refusal = "=0.1.0"
 cortexkit-claustrum-client = "=0.17.3"
 
 # The compaction wire contract and the library that renders replacement history views.
-cortexkit-role-compaction = "=0.5.2"
+cortexkit-role-compaction = "=0.5.3"
 cortexkit-tokens = "=0.2.0"
 cortexkit-compaction-view = "=0.7.0"
 
