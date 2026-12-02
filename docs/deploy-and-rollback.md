@@ -60,10 +60,21 @@ question and neither answers the other's:
 
 A build that passes the first can still be unable to serve the hosts that are running,
 and a build that can serve them can still migrate the store past the rollback copy.
-Neither check alone makes a placement, or a rollback, safe. A rollback build that
-predates [cut-step recovery](harness-llm-runner.md#runs-cut-by-a-restart) also
-does not understand restart waits or the list of native entries excluded from
-history. Passing both checks does not preserve that recovery state.
+Neither check alone makes a placement, or a rollback, safe.
+
+A rollback build can also lose session facts that only newer builds store. An older
+build reads a session's record but writes it back without the members it doesn't know,
+and rolling forward again can't recover them. A rollback to a build that predates
+[cut-step recovery](harness-llm-runner.md#runs-cut-by-a-restart) has two effects:
+
+- **During the rollback:** the older build doesn't understand restart waits or the list
+  of native entries excluded from history, so a run waiting to resume isn't resumed, and
+  an excluded partial reply can reach the model.
+- **After rolling forward again:** an OpenCode 2 session the older build rewrote no
+  longer excludes those entries. On Pi, the reasoning seal of entries indexed before the
+  rollback can read differently, and a session whose record lost its reasoning-floor rule
+  falls back to the legacy reasoning rule. Each costs that session one prompt-cache
+  rewrite. Claude Code reads its exclusions from the session file again.
 
 ### 2.1 The store's migration chains
 
