@@ -275,7 +275,7 @@ async fn real_daemon_handshake_role_describe_and_unrequested_registration_eof() 
         {
             // The daemon took the manifest's display name and lists the module under
             // it, as the CortexKit apps show it.
-            assert_eq!(entry["display_name"], "Thalamus", "{entry}");
+            assert_eq!(entry["display_name"], "Third-Party Harnesses", "{entry}");
             break;
         }
         assert!(
