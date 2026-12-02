@@ -712,6 +712,7 @@ pub(super) fn encoded(name: &str) -> Vec<u8> {
 mod tests {
     use super::to_model_names;
     use serde_json::{json, Value};
+    use std::collections::BTreeSet;
 
     fn renamed(body: &str) -> String {
         String::from_utf8(to_model_names(body.as_bytes()).unwrap().body).unwrap()
