@@ -386,9 +386,9 @@ impl Runner {
         tokio::time::timeout(SHUTDOWN_SEAL_BUDGET, sealing).await?
     }
 
-    /// [`Runner::shutdown`] for the sessions of one harness only, at a stop that keeps
-    /// every other host: Claude Code's runs end `interrupted`/`runner_shutdown` while the
-    /// sessions of the hosts the daemon carries to the next instance are left open.
+    /// [`Runner::shutdown`] for the sessions of one harness only. A restart that keeps
+    /// OpenCode 2 and hosted Pi seals Claude Code's active runs here; the sessions on
+    /// the held hosts are left open.
     pub(crate) async fn shutdown_harness(&self, harness: &str) -> Result<(), Error> {
         self.fence_restart_triggers();
         let sealing = self.seal_shutdown_runs(Some(harness));

@@ -327,13 +327,14 @@ there is one, and otherwise places the note according to the provider's message-
   `unknown` means the host's history can't confirm it landed.
 - **Provider retry waits.** The run stays `active` in `run.status` and `session.head`
   while its host waits at least one second to retry a model request. `awaits` has
-  `party: "runner"`, `since_ms`, `next_ms` and `attempt`. The reason is `rate_limited`
-  for rate limits, `server_busy` for overload, and `provider_retry` for other retries
-  or when the host only reports error text (as Pi does). A `run_status` live frame
-  reports the wait and another reports when it clears. The host decides whether and
-  when to retry; the runner only reports the wait. If the runner pauses the run because
-  an account has no free concurrency slot, that `concurrency_full` wait takes precedence.
-  If the pause clears first, the outstanding host retry is shown.
+  `party: "runner"`, `since_ms` and `attempt`, with `next_ms` only while the scheduled
+  retry is still in the future. The reason is `rate_limited` for rate limits,
+  `server_busy` for overload, and `provider_retry` for other retries or when the host
+  only reports error text (as Pi does). A `run_status` live frame reports the wait and
+  another reports when it clears. The host decides whether and when to retry; the
+  runner only reports the wait. A routing wait takes precedence: `concurrency_full`
+  pauses the run, while `account_selection_unavailable` leaves it active. If the
+  routing wait clears first, the outstanding host retry is shown.
 - **Run limits** (OpenCode 2). `tools: []` on the admitting send gives a session no tools.
   `generation.max_output_tokens` and `stop_when.max_steps` are frozen at admission; the
   plugin sets each request's output cap, and the last allowed step's tool calls do not
@@ -556,11 +557,11 @@ there is one, and otherwise places the note according to the provider's message-
 
 ### Runs cut by a restart
 
-A run whose model step is cut by a module restart, a daemon cut or its host ending is
-not ended. It keeps its `run_id`, stays active, and shows `awaits {party: "runner",
-reason: "restart"}` until it continues. When the module and the host are back, the
-runner replays the cut step from the stored history, leaving out the half-written
-reply, so the model sees the same request it was answering.
+A run whose model step is cut by a module restart, a daemon cut or its host ending
+normally keeps its `run_id` and reports `paused` with reason `restart` until it
+continues. `run.status` and `session.head` show `awaits {party: "runner", reason:
+"restart", since_ms}`. When the module and the host are back, the runner replays the
+cut step from the stored history, leaving out the half-written reply.
 
 The run ends instead when continuing could repeat or lose work:
 
@@ -646,15 +647,14 @@ the host process exited.
 ## Auth-plugin account questions
 
 OpenCode 2 and Pi auth plugins ask their session's routing accessor with
-`accountFor({provider, modelId, warm_credential?, candidates?, refusals?, waits_for_capacity?, mode?})`;
-OpenCode 2 also accepts `hold_wait_max_s`. The accessor relays these to the module's
+`accountFor({provider, modelId, warm_credential?, candidates?, hold_wait_max_s?, refusals?, waits_for_capacity?, waits_for_selection?, mode?})`.
+The accessor relays these to the module's
 `/oc2/routing` or `/pi/routing` endpoint as
-`{op: "account_for", provider, model, warm_credential?, candidates?, hold_wait_max_s?, refusals?, waits_for_capacity?, mode?}`
+`{op: "account_for", provider, model, warm_credential?, candidates?, hold_wait_max_s?, refusals?, waits_for_capacity?, waits_for_selection?, mode?}`
 (OpenCode 2 also includes `session_id`; Pi uses its attached session scope).
 Both accessors also send `deadline_ms`, the plugin's own deadline for the ask (at most
-2 s). The module waits for routing 300 ms less than that (and never more than 2 s), so its
-answer reaches the plugin before the plugin gives up on the ask and reads it as no
-answer.
+2 s). The module's routing budget is 300 ms shorter, down to zero, to leave time to
+return an answer before the plugin gives up on the ask.
 
 ### When routing doesn't answer
 
@@ -716,10 +716,9 @@ its contract class and the text as its message:
 | `No account is available yet. The wait for an account ended; send the message again to keep waiting.` | `account_selection_refused` |
 | `The account for this agent needs a new sign-in. Sign in again, then send the message again.` | `auth_required` |
 
-They mirror `@cortexkit/common-auth/routing-accessor`'s `SELECTION_WAIT_ENDED_MESSAGE`
-and `SIGN_IN_REQUIRED_MESSAGE`, which change only after this module accepts new text.
-The same text with anything added or removed, or under another error type, is read as
-before.
+Auth plugins must keep emitting these exact messages until the runner recognizes their
+replacements. The same text with anything added or removed, or under another error type,
+is read as before.
 
 ### Sign-in a host can't hold
 

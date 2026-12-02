@@ -53,9 +53,10 @@ const SELECTION_RETRY_MAX_MS: u64 = 30_000;
 /// gives up on the ask and reads it as no answer.
 const PLUGIN_REPLY_MARGIN: Duration = Duration::from_millis(300);
 
-/// How long the relay waits for routing's answer to an auth plugin that gave up after
-/// `plugin_deadline_ms`: [`TIMEOUT`] at most, and [`PLUGIN_REPLY_MARGIN`] short of the
-/// plugin's deadline. A plugin that names no deadline gets [`TIMEOUT`].
+/// How long the relay waits for routing when an auth plugin has `plugin_deadline_ms`
+/// milliseconds for its ask. Reserve [`PLUGIN_REPLY_MARGIN`] to return the answer,
+/// without waiting longer than [`TIMEOUT`]. A plugin that names no deadline gets
+/// [`TIMEOUT`].
 pub(crate) fn plugin_reply_wait(plugin_deadline_ms: Option<u64>) -> Duration {
     match plugin_deadline_ms {
         Some(ms) => Duration::from_millis(ms)
@@ -814,11 +815,12 @@ impl Selection {
 
 /// The times a routing refusal's `detail` names, as [`Selection`] keeps them, the answer
 /// having arrived at `now_ms`. The two members mean different things to a caller:
-/// `retry_after_secs` is when to ask again and takes precedence, while `resets_at_ms` is
-/// only the refused account's own usage-limit reset. A hold's `until_ms` is routing
-/// saying when to ask again, so without a `retry_after_s` it becomes the wait from this
-/// answer to that time, in whole seconds rounded up and never below zero; it never stands
-/// for the account's reset. A value that isn't a finite, non-negative number is left out.
+/// `retry_after_secs` is a relative delay, while `resets_at_ms` is the absolute reset
+/// time. The selection keeps both; the plugin reply prefers the reset. A hold's `until_ms`
+/// says when to ask again. Without an explicit delay, it becomes the wait from this
+/// answer to that time, rounded up to whole seconds and never below zero. It never
+/// stands for the account's reset. A value that isn't a finite, non-negative number is
+/// left out.
 fn refusal_timing(detail: &Value, now_ms: u64) -> (Option<f64>, Option<u64>) {
     let retry_after_secs = detail["retry_after_s"]
         .as_u64()

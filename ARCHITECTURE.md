@@ -480,8 +480,10 @@ the [data model](docs/data-model.md) and [deploy and roll back](docs/deploy-and-
   ledger is swept again (as at a start for a stop that keeps the hosts, every in-flight
   delivery otherwise) and high-water closed. A daemon shutdown or any other terminal end
   kills the whole containment, holders and hosts included, even when the module itself
-  is gone: a run it leaves open (a shutdown inside a declared shutdown window drains as
-  `restart`, so nothing is sealed) ends `host_gone_at_start` at the next start.
+  is gone. The daemon can send a `restart` notice for a shutdown inside a declared
+  shutdown window. If the shutdown leaves a run open, recovery uses the holder's end
+  evidence at the next start: it can resume a cut step whose prompt reached the host,
+  or end the run as `host_gone_at_start` when its delivery is uncertain.
 - **Health.** `health.check` answers `Ok` or `Degraded`, never `Failing`, while the
   process can answer.
 

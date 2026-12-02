@@ -259,7 +259,7 @@ fn readme_text(
     let journal = journal.display();
     format!(
         "# Claude Code refusal and retry payer sample\n\n\
-         Captured with real Claude Code {version} on Linux, Agent Runner build `{revision}`,\n\
+         Captured with real Claude Code {version} on Linux, Thalamus build `{revision}`,\n\
          and a loopback Anthropic stand-in (no signed-in account or real usage).\n\n\
          - Refused request: `payer_record.seq = {refused_seq}`, `{REFUSED}` (`stop_reason: refusal`).\n\
          - Answered retry: `payer_record.seq = {answered_seq}`, `{ANSWERED}` (`stop_reason: end_turn`).\n\n\
