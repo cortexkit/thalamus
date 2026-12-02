@@ -177,11 +177,19 @@ impl Route {
 #[async_trait::async_trait]
 impl RunnerRoute for Route {
     async fn request(&self, method: &str, params: Value) -> Result<Reply, RouteFailure> {
+        let trace_receipt = method == "session.send"
+            && params["send_id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("cf-queued-"))
+            && std::env::var_os("KIT_TRACE_PROMOTED_SEND").is_some();
         let body = json!({"method":method,"params":params});
         let reply = match self.stream.try_lock() {
             Ok(mut stream) => rpc(&mut stream, self.channel, self.epoch, 1000, body).await?,
             Err(_) => self.overlapping(body).await?,
         };
+        if trace_receipt {
+            eprintln!("KIT_PROMOTED_SEND_RECEIPT {reply:?}");
+        }
         match reply {
             Reply::Response(body) => Ok(Reply::Response(role_answer(method, body)?)),
             refusal => Ok(refusal),

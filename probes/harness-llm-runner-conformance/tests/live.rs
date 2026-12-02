@@ -155,6 +155,15 @@ async fn real_runner_conformance() {
     let report = cortexkit_role_llm_runner_conformance::run_suite_with(&subject, &work, options)
         .await
         .unwrap();
+    if std::env::var_os("KIT_KEEP_LOGS").is_some_and(|value| value == "1") {
+        // The loopback knows which requests really reached the model, not just
+        // which requests the host started to render.
+        std::fs::write(
+            root.path().join("model-requests.log"),
+            serde_json::to_vec(&subject.model.shared.0.lock().unwrap().requests).unwrap(),
+        )
+        .unwrap();
+    }
     subject.assert_shutdown_succeeded();
     let rendered = report.render();
     println!("{rendered}");
