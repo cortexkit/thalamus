@@ -36,6 +36,7 @@ use super::*;
 use crate::management::SessionScope;
 use crate::native_tools::{self, OpenedRoute, Outcome, Provider, Route};
 use crate::payer::report::Row;
+use crate::runner::host::ToolPosition;
 use cortexkit_role_llm_runner::run::StepUsage;
 use cortexkit_role_tool_provider::{
     catalog::CatalogTool, result::ResultFormat, withdraw::WithdrawArguments,
@@ -247,6 +248,7 @@ struct CallState {
     call: Arc<Call>,
     completed: watch::Sender<Option<Outcome>>,
     dispatched: Option<Arc<dyn Route>>,
+    sent: bool,
 }
 
 struct Call {
@@ -255,6 +257,8 @@ struct Call {
     preset: Option<String>,
     tool_result_v1: bool,
     key: String,
+    model_id: String,
+    position: Option<ToolPosition>,
     runner: Weak<Runner>,
     flight: Weak<Flight>,
     withdrawal: Mutex<Option<Value>>,
@@ -267,6 +271,7 @@ pub(crate) struct ToolRun {
     pub(super) deadline: Instant,
     catalog: OnceLock<Option<Arc<FrozenCatalog>>>,
     calls: Mutex<Calls>,
+    pub(super) pi_reply: Mutex<Option<(u64, Value)>>,
     closed: watch::Sender<Option<RunClose>>,
     pub(super) step_gate: tokio::sync::Mutex<()>,
 }
@@ -280,6 +285,7 @@ impl ToolRun {
             deadline,
             catalog: OnceLock::new(),
             calls: Mutex::default(),
+            pi_reply: Mutex::default(),
             closed: watch::channel(None).0,
             step_gate: tokio::sync::Mutex::new(()),
         }
@@ -403,9 +409,54 @@ impl ToolRun {
                 call,
                 completed: watch::channel(None).0,
                 dispatched: None,
+                sent: false,
             },
         );
         true
+    }
+
+    fn call_step(
+        &self,
+        step: u64,
+        call: &Call,
+    ) -> Option<cortexkit_role_tool_provider::call::CallStep> {
+        use native_tools::step::{self, Sibling};
+
+        let position = call.position.as_ref()?;
+        let calls = self.calls();
+        Some(step::for_provider(position, |earlier| {
+            if let Some(state) = calls.by_key.values().find(|state| {
+                state.call.model_id == earlier.id
+                    && state
+                        .call
+                        .position
+                        .as_ref()
+                        .is_some_and(|other| other.message_id == position.message_id)
+            }) {
+                if state.call.route.provider != call.route.provider {
+                    return Sibling::Other;
+                }
+                if let Some(outcome) = &*state.completed.borrow() {
+                    return if !state.sent {
+                        Sibling::Other
+                    } else if matches!(
+                        outcome,
+                        Outcome::DeadlineExceeded | Outcome::OutcomeUnknown { .. }
+                    ) {
+                        Sibling::Pending
+                    } else {
+                        Sibling::Done
+                    };
+                }
+                return Sibling::Pending;
+            }
+            match self.admitted_tool(step, &earlier.name, &earlier.arguments) {
+                Some((_, tool)) if !earlier.refused && tool.provider == call.route.provider => {
+                    Sibling::Pending
+                }
+                _ => Sibling::Other,
+            }
+        }))
     }
 
     async fn wait(&self, fork_id: &str, run_id: &str, key: &str) -> Outcome {
@@ -520,7 +571,7 @@ impl Call {
         }
     }
 
-    async fn dispatch(self: Arc<Self>, run: Arc<ToolRun>, mut body: Value) {
+    async fn dispatch(self: Arc<Self>, run: Arc<ToolRun>, step: u64, mut body: Value) {
         let opened = tokio::select! {
             biased;
             _ = run.stopped() => return,
@@ -539,6 +590,17 @@ impl Call {
         let drain = tokio::spawn(async move { while pushes.recv().await.is_some() {} });
         if let Some(preset) = &self.preset {
             body["preset"] = json!(preset);
+        }
+        if let Some(step) = run.call_step(step, &self) {
+            match cortexkit_role_tool_provider::call::step_body(body, &step) {
+                Ok(stepped) => body = stepped,
+                Err(_) => {
+                    drain.abort();
+                    close_route(route).await;
+                    run.result(&run.fork_id, &run.run_id, &self.key, refused_tool());
+                    return;
+                }
+            }
         }
         let mut request = std::pin::pin!(
             route.request_tool(body, run.deadline.saturating_duration_since(Instant::now()))
@@ -565,11 +627,9 @@ impl Call {
                     return Poll::Ready(Some(Err(Outcome::Cancelled)));
                 }
             }
-            calls
-                .by_key
-                .get_mut(&self.key)
-                .expect("registered call")
-                .dispatched = Some(route.clone());
+            let state = calls.by_key.get_mut(&self.key).expect("registered call");
+            state.dispatched = Some(route.clone());
+            state.sent = true;
             sent = true;
             request.as_mut().poll(cx).map(Some)
         });
@@ -809,6 +869,7 @@ impl Runner {
         name: &str,
         tool_call_id: &str,
         arguments: Value,
+        position: Option<ToolPosition>,
     ) -> Outcome {
         let Some(flight) = self.fork_run_flight(harness, fork_id, run_id) else {
             return Outcome::Cancelled;
@@ -844,6 +905,8 @@ impl Runner {
             preset: tool.preset,
             tool_result_v1: tool.tool_result_v1,
             key: key.clone(),
+            model_id: tool_call_id.to_owned(),
+            position,
             runner: self.self_ref.clone(),
             flight: Arc::downgrade(&flight),
             withdrawal: Mutex::new(None),
@@ -851,7 +914,7 @@ impl Runner {
         if !run.register(&flight, step, call.clone()) {
             return Outcome::Cancelled;
         }
-        tokio::spawn(call.dispatch(run.clone(), body));
+        tokio::spawn(call.dispatch(run.clone(), step, body));
         run.wait(fork_id, run_id, &key).await
     }
 

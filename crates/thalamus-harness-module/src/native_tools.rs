@@ -596,6 +596,7 @@ pub struct ProviderNotice {
 }
 mod call_yield;
 pub(crate) mod late_events;
+pub(crate) mod step;
 pub(crate) use call_yield::{
     deliver_late_notice, deliver_uncertain_notice, hand_back, HandedBack, NoticeDone,
     PERSON_MESSAGE, URGENT_NOTICE,
@@ -677,12 +678,16 @@ pub struct Lane {
 }
 
 type DispatchRecorder<'a> = dyn Fn(&str, &str) -> Result<(), ()> + Send + Sync + 'a;
+type StepSnapshot<'a> =
+    dyn Fn(&str) -> Option<cortexkit_role_tool_provider::call::CallStep> + Send + Sync + 'a;
 
 /// The provider sees the model id for display and the durable part id for identity.
 pub(crate) struct CallIdentity<'a> {
     pub tool_call_id: &'a str,
     pub call_key: &'a str,
     pub record: Option<&'a DispatchRecorder<'a>>,
+    /// Sample sibling results after opening the route, immediately before dispatch.
+    pub step: Option<&'a StepSnapshot<'a>>,
     /// The call's durable record, when the caller keeps one (`head_tools`).
     pub log: Option<Arc<dyn CallLog>>,
     /// A stop accepted since the host first claimed this key, even before the lane existed.
@@ -3339,6 +3344,19 @@ impl OwnerLane {
             let mut body = json!({"name":name,"arguments":args,"tool_call_id":identity.tool_call_id,"call_key":call_id,"schema_pin":pin});
             if let Some(preset) = &self.preset {
                 body["preset"] = json!(preset);
+            }
+            if let Some(step) = identity.step.and_then(|sample| sample(&self.module_id)) {
+                match cortexkit_role_tool_provider::call::step_body(body, &step) {
+                    Ok(with_step) => body = with_step,
+                    Err(_) => {
+                        self.leave(call_id);
+                        return Outcome::ProviderError {
+                            code: "invalid_request".into(),
+                            message: "the model's tool position could not be encoded".into(),
+                            detail: json!({"field":"step"}),
+                        };
+                    }
+                }
             }
             let mut retried = false;
             let ToolReply {

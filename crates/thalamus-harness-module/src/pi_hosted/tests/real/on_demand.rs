@@ -451,6 +451,70 @@ fn journal_rows(session: &SessionRecord) -> Vec<Value> {
         .collect()
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
+async fn real_pi_provider_step_pair() {
+    let rig = structured_rig().await;
+    let (_hosted, owner) = start_sessions(&rig);
+    let runner = open_tests::runner(&rig.f);
+    let provider = open_tests::provider(&rig.f);
+    provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content":[{"type":"text","text":"ok"}]}),
+    );
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *provider.tool_gate.lock().unwrap() = Some(gate.clone());
+    let run = structured_send(&runner, &owner, "steps", "provider step pair", None, true).await;
+    let mut calls = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let calls: Vec<_> = provider
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(owner, body)| owner == "aft" && body["name"] == "bash")
+                .map(|(_, body)| body.clone())
+                .collect();
+            if calls.len() == 2 {
+                break calls;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("Pi starts both sibling calls before either returns");
+    gate.add_permits(2);
+    let status = ended(&runner, &owner, &run, 30).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    calls.sort_by_key(|body| body["tool_call_id"].to_string());
+    let mid = calls[0]["call_key"]
+        .as_str()
+        .unwrap()
+        .split('/')
+        .nth(1)
+        .unwrap();
+    let read = open_tests::call_as(&runner, &owner, "session.read", json!({"from_ordinal":1}))
+        .await
+        .unwrap();
+    assert!(
+        read["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["mid"] == mid),
+        "{read}"
+    );
+    assert_eq!(
+        calls[0]["step"],
+        json!({"message_id":mid,"index":0,"earlier":[],"done":[]})
+    );
+    assert_eq!(
+        calls[1]["step"],
+        json!({"message_id":mid,"index":1,"earlier":[0],"done":[]})
+    );
+    eprintln!("PI_PROVIDER_STEP_BODY {}", calls[1]);
+}
+
 async fn vector(
     runner: &crate::runner::Runner,
     owner: &crate::runner::Binding,

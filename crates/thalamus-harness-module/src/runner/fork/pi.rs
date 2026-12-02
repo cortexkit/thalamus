@@ -684,7 +684,14 @@ impl Runner {
             payer,
         );
         match recorded {
-            Ok(accepted) => json!({"accepted": accepted}),
+            Ok(accepted) => {
+                if accepted {
+                    if let Some(run) = flight.tool_run.get() {
+                        *run.pi_reply.lock().unwrap() = Some((step, json!({"message": message})));
+                    }
+                }
+                json!({"accepted": accepted})
+            }
             Err(error) => {
                 tracing::warn!(target: "runner", fork = %flight.fork_id, step, code = %error.code,
                     "could not record a Pi fork reply");
@@ -697,15 +704,31 @@ impl Runner {
         let Some(flight) = self.pi_tool_flight(reference, value) else {
             return json!({"outcome": "cancelled"});
         };
+        let step = value["step"].as_u64().unwrap_or_default();
+        let call_id = value["tool_call_id"].as_str().unwrap_or_default();
+        // Pi's out-of-process fork replies don't have journal entry IDs. The run grant
+        // identifies the reply within a fork, including when a model reuses a tool ID.
+        let position = flight.tool_run.get().and_then(|run| {
+            let reply = run.pi_reply.lock().unwrap();
+            let (_, row) = reply
+                .as_ref()
+                .filter(|(reported_step, _)| *reported_step == step)?;
+            crate::pi_head::structured::tool_position(
+                &format!("{}/{}", flight.run_id, step),
+                call_id,
+                row,
+            )
+        });
         let outcome = self
             .fork_tool_execute(
                 crate::pi_head::HARNESS,
                 &flight.fork_id,
                 &flight.run_id,
-                value["step"].as_u64().unwrap_or_default(),
+                step,
                 value["name"].as_str().unwrap_or_default(),
-                value["tool_call_id"].as_str().unwrap_or_default(),
+                call_id,
                 value["arguments"].clone(),
+                position,
             )
             .await;
         json!(outcome)

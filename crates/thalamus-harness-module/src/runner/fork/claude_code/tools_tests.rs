@@ -282,6 +282,7 @@ async fn real_claude_code_fork_tools_keeps_native_blocks_and_bills_each_request(
             json!({
                     "name":"echo", "arguments":{"text":"hi"}, "tool_call_id":"toolu_allowed",
             "call_key":keys[0], "fork_id":id, "preset":"worker",
+                    "step":{"message_id":"msg_tools_1","index":0,"earlier":[],"done":[]},
                     "schema_pin": cortexkit_role_tool_provider::call::SchemaPin::new("echo", "a".repeat(64), 1).encode().unwrap(),
                 })
         )]

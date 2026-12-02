@@ -3875,6 +3875,21 @@ impl ClaudeCodeHost {
 
 #[async_trait]
 impl Host for ClaudeCodeHost {
+    async fn tool_position(
+        &self,
+        reference: &str,
+        _native: &str,
+        key: &str,
+        call: &str,
+    ) -> Option<crate::runner::host::ToolPosition> {
+        let (mid, id) = key.split_once('/')?;
+        if call != id {
+            return None;
+        }
+        let session = self.by_reference(reference)?;
+        session_keys::tool_position(&session, mid, call).await
+    }
+
     fn starts_sessions(&self) -> bool {
         Self::STARTS_SESSIONS
     }

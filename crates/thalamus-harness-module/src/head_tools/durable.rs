@@ -889,6 +889,9 @@ impl HeadTools {
         tokio::spawn(async move {
             let loop_ticket = sending.loop_ticket.take();
             let sent = &sending;
+            let position = runner
+                .model_tool_position(&sent.reference, &sent.key, &sent.call)
+                .await;
             let prior_outcome = Mutex::new(None);
             let dispatch = |module: &str, pin: &str| -> Result<(), ()> {
                 if let Some((prior_key, scope)) = &sent.prior {
@@ -914,10 +917,40 @@ impl HeadTools {
                 deadline: sent.deadline,
             });
             let late_ready = Arc::new(tokio::sync::Notify::new());
+            let step = |provider: &str| {
+                let position = position.as_ref()?;
+                let prefix = sent.key.strip_suffix(&sent.call)?;
+                let mut records = runner
+                    .sibling_records(
+                        &sent.reference,
+                        position
+                            .earlier
+                            .iter()
+                            .map(|call| format!("{prefix}{}", call.id)),
+                    )
+                    .ok()?
+                    .into_iter();
+                let lifetime = transport.lifetime(&sent.reference).ok().flatten();
+                use crate::native_tools::step;
+                Some(step::for_provider(position, |call| {
+                    step::head_sibling(provider, call, records.next().flatten(), || {
+                        if lifetime.as_ref().is_some_and(|lifetime| {
+                            lifetime.removed.contains(&call.name)
+                                || lifetime.withheld.contains(&call.name)
+                        }) {
+                            return None;
+                        }
+                        lane.resolve_dispatch(&call.name, &call.arguments)
+                            .ok()
+                            .map(|dispatch| dispatch.facts.module_id)
+                    })
+                }))
+            };
             let identity = CallIdentity {
                 tool_call_id: &sent.call,
                 call_key: &sent.provider_key,
                 record: Some(&dispatch),
+                step: Some(&step),
                 log: Some(log),
                 cancelled: Some(&sent.cancelled),
                 upgrade: Some(&runner.daemon_upgrade),

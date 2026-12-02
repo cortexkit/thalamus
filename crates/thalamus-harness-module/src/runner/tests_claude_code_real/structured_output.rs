@@ -1,4 +1,62 @@
 use super::*;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs the pinned Claude Code in THALAMUS_CLAUDE_CODE_BIN and python3"]
+async fn real_claude_code_provider_step_pair() {
+    let rig = Rig::start("cc-provider-step-pair").await;
+    let routed = rig.route_through_gateway().await;
+    let binding = rig.binding("cc-provider-step-pair");
+    routed.answer([
+        tool_reply(
+            "provider_step_pair",
+            &[
+                ("echo", json!({"text":"first"})),
+                ("echo", json!({"text":"second"})),
+            ],
+        ),
+        named_reply("msg_provider_step_final", "Done."),
+    ]);
+    let run = rig
+        .start_run(
+            &binding,
+            json!({"send_id":"steps", "prompt":"Use both calls.","plan":plan(),"model":model()}),
+        )
+        .await;
+    let status = settle(&rig.runner, &binding, &run, 20).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let calls: Vec<_> = rig
+        .provider
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(_, body)| body["name"] == "echo")
+        .map(|(_, body)| body.clone())
+        .collect();
+    assert_eq!(calls.len(), 2, "{calls:?}");
+    let mid = "msg_provider_step_pair";
+    let read = rig
+        .call(&binding, "session.read", json!({"from_ordinal":1}))
+        .await;
+    assert!(
+        read["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["mid"] == mid),
+        "{read}"
+    );
+    assert_eq!(
+        calls[0]["step"],
+        json!({"message_id":mid,"index":0,"earlier":[],"done":[]})
+    );
+    assert_eq!(
+        calls[1]["step"],
+        json!({"message_id":mid,"index":1,"earlier":[0],"done":[0]})
+    );
+    eprintln!("CLAUDE_CODE_PROVIDER_STEP_BODY {}", calls[1]);
+}
+
 use crate::claude_code::gateway::tests::Reply;
 
 fn member(mode: &str) -> Value {

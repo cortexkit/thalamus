@@ -66,6 +66,42 @@ pub(super) fn unanswered_by_stop(
 }
 
 impl Runner {
+    pub(crate) async fn model_tool_position(
+        &self,
+        reference: &str,
+        key: &str,
+        call: &str,
+    ) -> Option<super::host::ToolPosition> {
+        let session = self.session(reference).ok()??;
+        self.host_for(&session)
+            .ok()?
+            .tool_position(reference, &session.host.as_ref()?.native_id.0, key, call)
+            .await
+    }
+
+    /// Read the whole sibling prefix in one snapshot, so `done` describes one point
+    /// in time even when several providers are settling calls concurrently.
+    pub(crate) fn sibling_records(
+        &self,
+        reference: &str,
+        keys: impl Iterator<Item = String>,
+    ) -> Result<Vec<Option<crate::native_tools::step::RecordedSibling>>, Error> {
+        self.store.snapshot(reference, |tx| {
+            keys.map(|key| {
+                let Some(record) = tx.tool_call_record(&key)? else {
+                    return Ok(None);
+                };
+                Ok(Some(crate::native_tools::step::RecordedSibling {
+                    provider: record.provider,
+                    state: record.state,
+                    dispatched: tx.call_dispatch(&key)?.is_some(),
+                    answered: tx.call_times(&key)?.answered_at.is_some(),
+                }))
+            })
+            .collect()
+        })
+    }
+
     /// The session's record of call `key`, if one was written.
     pub(crate) fn tool_call_record(
         &self,

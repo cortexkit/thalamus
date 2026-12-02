@@ -5,6 +5,47 @@ use cortexkit_role_llm_runner::structured_output::{SkippedSibling, SUBMIT_RESULT
 use serde_json::Value;
 use thalamus_harness_pi::content::{Found, Journal};
 
+pub(crate) fn tool_position(
+    mid: &str,
+    call: &str,
+    row: &Value,
+) -> Option<crate::runner::host::ToolPosition> {
+    use crate::runner::{
+        call_identity::pi_calls,
+        host::{ModelToolCall, ToolPosition},
+    };
+
+    if row["message"]["role"] != "assistant" {
+        return None;
+    }
+    ToolPosition::find(
+        mid,
+        call,
+        pi_calls(row)
+            .map(|block| ModelToolCall {
+                id: block["id"].as_str().unwrap_or_default().to_owned(),
+                name: block["name"].as_str().unwrap_or_default().to_owned(),
+                arguments: block["arguments"].clone(),
+                refused: false,
+            })
+            .collect(),
+    )
+}
+
+#[test]
+fn pi_provider_step_includes_only_eligible_siblings() {
+    use crate::native_tools::step::tests::{arguments, assert_sibling_step, CALLS};
+    use serde_json::json;
+
+    let mid = "284ba0cb";
+    let mut content = vec![json!({"type":"text","text":"Checking"})];
+    content.extend(CALLS.iter().map(
+        |(id, name)| json!({"type":"toolCall","id":id,"name":name,"arguments":arguments(id)}),
+    ));
+    let entry = json!({"id":mid,"type":"message","message":{"role":"assistant","content":content}});
+    assert_sibling_step(tool_position(mid, "later", &entry).unwrap());
+}
+
 pub(super) fn key<'a>(session: &str, value: &'a Value) -> Option<(&'a str, &'a str)> {
     let key = value["call_key"].as_str()?;
     let (native, rest) = key.split_once('/')?;

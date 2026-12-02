@@ -328,6 +328,7 @@ impl Rig {
                 name,
                 "model-call",
                 args,
+                None,
             )
             .await
     }
@@ -972,7 +973,8 @@ async fn restart_withdraws_only_the_dispatched_key_and_replays_recorded_usage() 
                 1,
                 "read",
                 "model-call",
-                json!({})
+                json!({}),
+                None,
             )
             .await,
         Outcome::Cancelled

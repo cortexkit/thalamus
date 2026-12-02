@@ -66,6 +66,7 @@ pub(crate) mod ending;
 pub(crate) mod held;
 mod idle;
 mod servers;
+mod tool_step;
 pub(crate) use idle::{worker_host, CallClient};
 pub(crate) use servers::ServerRole;
 pub(crate) use servers::{expects_workers, holder_of_session};
@@ -3362,6 +3363,20 @@ impl Opencode2Host {
 
 #[async_trait]
 impl Host for Opencode2Host {
+    async fn tool_position(
+        &self,
+        _reference: &str,
+        native: &str,
+        key: &str,
+        call: &str,
+    ) -> Option<crate::runner::host::ToolPosition> {
+        let (mid, id) = key.split_once('/')?;
+        if id != call {
+            return None;
+        }
+        self.tool_position_for(native, mid, call).await
+    }
+
     fn bind_standby(
         &self,
         runner: &crate::runner::Runner,

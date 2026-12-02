@@ -2043,6 +2043,23 @@ impl Journal {
             .unwrap_or_default()
     }
 
+    pub(super) fn tool_position(
+        &self,
+        mid: &str,
+        call: &str,
+    ) -> Result<Option<crate::runner::host::ToolPosition>, JournalError> {
+        let Some(hash) = self.assistant_bodies.get(mid) else {
+            return Ok(None);
+        };
+        let body = self.read_message(&mut self.open()?, hash)?;
+        tool_position_in(mid, call, &body, |id| {
+            Ok(matches!(
+                self.stored_result(mid, id)?,
+                Some(StoredResult::NotExecuted)
+            ))
+        })
+    }
+
     pub fn has_tool_use_holder(&self, tool_use: &str, message: &str) -> bool {
         self.tool_messages
             .get(tool_use)
@@ -3392,5 +3409,56 @@ pub(crate) mod lockstep_tests;
 mod reference;
 #[cfg(test)]
 mod tests;
+fn tool_position_in(
+    mid: &str,
+    call: &str,
+    body: &Value,
+    refused: impl Fn(&str) -> Result<bool, JournalError>,
+) -> Result<Option<crate::runner::host::ToolPosition>, JournalError> {
+    use crate::runner::host::{ModelToolCall, ToolPosition};
+
+    let mut position = ToolPosition::find(
+        mid,
+        call,
+        as_blocks(&body["content"])
+            .into_iter()
+            .filter(|block| block["type"] == "tool_use")
+            .map(|block| ModelToolCall {
+                id: block["id"].as_str().unwrap_or_default().to_owned(),
+                name: block["name"]
+                    .as_str()
+                    .and_then(super::tool_names::model_name)
+                    .unwrap_or_default()
+                    .to_owned(),
+                arguments: block["input"].clone(),
+                refused: false,
+            })
+            .collect(),
+    );
+    if let Some(position) = &mut position {
+        for earlier in &mut position.earlier {
+            earlier.refused = refused(&earlier.id)?;
+        }
+    }
+    Ok(position)
+}
+
+#[test]
+fn claude_code_provider_step_includes_only_eligible_siblings() {
+    use crate::native_tools::step::tests::{arguments, assert_sibling_step, CALLS};
+    use serde_json::json;
+
+    let mid = "msg_claude";
+    let mut content = vec![json!({"type":"text","text":"Checking"})];
+    content.extend(CALLS.iter().map(|(id, name)| json!({"type":"tool_use","id":id,"name":super::tool_names::claude_name(name),"input":arguments(id)})));
+    let position = tool_position_in(mid, "later", &json!({"content":content}), |id| {
+        Ok(id == "refused")
+    })
+    .unwrap()
+    .unwrap();
+    assert!(position.earlier[2].refused);
+    assert_sibling_step(position);
+}
+
 #[cfg(test)]
 mod work_tests;

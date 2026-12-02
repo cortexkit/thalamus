@@ -2423,6 +2423,18 @@ impl PiHeadHost {
 
 #[async_trait]
 impl Host for PiHeadHost {
+    async fn tool_position(
+        &self,
+        reference: &str,
+        native: &str,
+        key: &str,
+        call: &str,
+    ) -> Option<crate::runner::host::ToolPosition> {
+        self.intake
+            .tool_position(reference, native, key, call)
+            .await
+    }
+
     fn declares_tool_versions(&self) -> bool {
         true
     }

@@ -1567,13 +1567,13 @@ impl Endpoint {
                     ) else {
                         return tool_refusal();
                     };
-                    if !matched
-                        || step == 0
-                        || flight.steps() != step
-                        || !self.host.fork_tool_reply_matches(flight, step, mid).await
-                    {
+                    if !matched || step == 0 || flight.steps() != step {
                         return tool_refusal();
                     }
+                    let Some(reply) = self.host.fork_tool_reply(flight, step, mid).await else {
+                        return tool_refusal();
+                    };
+                    let position = super::tool_step::stored_position(mid, call_id, &reply);
                     let outcome = self
                         .runner
                         .fork_tool_execute(
@@ -1584,6 +1584,7 @@ impl Endpoint {
                             tool,
                             call_id,
                             value["args"].clone(),
+                            position,
                         )
                         .await;
                     return json!({"accepted": true, "result": outcome});

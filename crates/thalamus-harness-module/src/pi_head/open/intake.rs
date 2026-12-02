@@ -98,6 +98,40 @@ pub(in crate::pi_head) struct Intake {
 }
 
 impl Intake {
+    pub(in crate::pi_head) async fn tool_position(
+        &self,
+        reference: &str,
+        native: &str,
+        key: &str,
+        call: &str,
+    ) -> Option<crate::runner::host::ToolPosition> {
+        let (mid, id) = key
+            .strip_prefix(native)?
+            .strip_prefix('/')?
+            .split_once('/')?;
+        if id != call {
+            return None;
+        }
+        let reader = {
+            let readers = self.readers.lock().unwrap();
+            let shared = readers
+                .get(reference)
+                .filter(|shared| shared.session == native)?;
+            shared.reader.clone()
+        };
+        let journal = reader.lock().await.journal.clone();
+        let mid = mid.to_owned();
+        let call = call.to_owned();
+        read(&journal, move |journal| {
+            Ok(journal
+                .entries(&[&mid])?
+                .get(&mid)
+                .and_then(|row| super::super::structured::tool_position(&mid, &call, &row.entry)))
+        })
+        .await
+        .ok()?
+    }
+
     /// Forget `reference`'s place in its journal: its Pi attached again.
     pub(super) fn forget(&self, reference: &str) {
         self.readers.lock().unwrap().remove(reference);

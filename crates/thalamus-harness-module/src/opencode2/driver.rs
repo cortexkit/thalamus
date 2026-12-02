@@ -96,6 +96,7 @@ pub struct Driver {
     /// before it was final, so it may still change on the server ([`provisional`]). A
     /// session not listed has a newest reply not checked since the driver started.
     newest_replies: Mutex<HashMap<String, provisional::NewestReply>>,
+    pub(super) tool_steps: super::tool_step::Streams,
     /// For tests: simulate an earlier driver that never checked for changed replies.
     #[cfg(test)]
     pub(crate) skip_reply_checks: std::sync::atomic::AtomicBool,
@@ -187,6 +188,7 @@ impl Driver {
             server_ready: Arc::default(),
             refused: Mutex::new(HashMap::new()),
             newest_replies: Mutex::new(HashMap::new()),
+            tool_steps: Default::default(),
             #[cfg(test)]
             skip_reply_checks: Default::default(),
             #[cfg(test)]
@@ -246,6 +248,7 @@ impl Driver {
     /// pass when it can change what the runner holds, and pass the reply events among
     /// them to the session's live task, which turns them into live frames.
     pub(super) fn event(self: &Arc<Self>, native: &str, event: &Value) {
+        self.tool_steps.observe(native, event);
         #[cfg(test)]
         super::retry_observation::record(
             native,
@@ -521,6 +524,7 @@ impl Driver {
         self.seqs.lock().unwrap().remove(native);
         self.refused.lock().unwrap().remove(native);
         self.newest_replies.lock().unwrap().remove(native);
+        self.tool_steps.forget(native);
     }
 
     /// Whether a step of `native` needs a pass before it reads the session: `false` only
@@ -1694,6 +1698,7 @@ async fn follow(driver: Weak<Driver>) {
                     gap_activity = current.host.activity();
                 }
                 current.gaps.lock().unwrap().note(session_id.as_deref());
+                current.tool_steps.gap(session_id.as_deref());
                 current.mark_live_gap(session_id.as_deref());
                 if !waiting {
                     recover_queued(&current, &mut recovery);

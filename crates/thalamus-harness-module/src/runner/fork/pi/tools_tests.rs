@@ -403,6 +403,11 @@ async fn real_pi_fork_tools_siblings_keep_the_head_bytes_and_bill_each_request()
     assert_eq!(call["tool_call_id"], "fork_call_1_0");
     assert_eq!(call["arguments"], json!({}));
     assert!(call["call_key"].as_str().unwrap().starts_with("fork_run_"));
+    let (run, _) = call["call_key"].as_str().unwrap().split_once('/').unwrap();
+    assert_eq!(
+        call["step"],
+        json!({"message_id":format!("{run}/1"),"index":0,"earlier":[],"done":[]})
+    );
     assert!(call["schema_pin"]
         .as_str()
         .is_some_and(|pin| !pin.is_empty()));

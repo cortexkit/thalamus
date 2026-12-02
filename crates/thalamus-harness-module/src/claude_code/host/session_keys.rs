@@ -2,6 +2,26 @@
 
 use super::*;
 
+pub(super) async fn tool_position(
+    session: &Session,
+    mid: &str,
+    call: &str,
+) -> Option<crate::runner::host::ToolPosition> {
+    // The gateway can key an MCP call just before Claude Code writes its journal row.
+    let deadline = Instant::now() + JOURNAL_WAIT;
+    loop {
+        let journal = session.refreshed_journal().await.ok()?;
+        if let Some(position) = journal.tool_position(mid, call).ok()? {
+            return Some(position);
+        }
+        drop(journal);
+        if Instant::now() >= deadline {
+            return None;
+        }
+        tokio::time::sleep(KEY_POLL).await;
+    }
+}
+
 impl Session {
     /// Only observations that the journal can't answer still need the gateway's copy.
     /// Remove individual holders, not the whole id: another response may use the same id.

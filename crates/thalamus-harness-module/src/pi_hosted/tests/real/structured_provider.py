@@ -28,6 +28,8 @@ class Provider(BaseHTTPRequestHandler):
         text = "ordinary reply"
         if "final valid" in prompt:
             text = '{"answer":"final"}'
+        if "provider step pair" in prompt and not tool_results:
+            tools = [(f"step_{i}", "bash", {"command": f"step {i}"}) for i in range(2)]
         if "ordered siblings" in prompt and not tool_results:
             tools = [
                 ("first", "bash", {"command": "first"}),

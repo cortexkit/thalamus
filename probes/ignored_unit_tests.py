@@ -265,6 +265,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module pi_hosted::tests::real::on_demand::real_pi_structured_final_text_is_validated",
     "thalamus-harness-module pi_hosted::tests::real::on_demand::real_pi_structured_invalid_submit_does_not_end_the_turn",
     "thalamus-harness-module pi_hosted::tests::real::on_demand::real_pi_structured_submit_orders_siblings_and_ends_one_turn",
+    "thalamus-harness-module pi_hosted::tests::real::on_demand::real_pi_provider_step_pair",
     "thalamus-harness-module pi_hosted::tests::real::shared_groups::real_pi_shared_groups_head_sender_reports_each_callers_own_grant",
     "thalamus-harness-module pi_hosted::tests::real::shared_groups::real_pi_shared_groups_rich_ui_stamps_only_the_writing_runs_assistant_rows",
     "thalamus-harness-module pi_hosted::tests::real::shared_groups::real_pi_shared_groups_run_usage_counts_a_tool_turn_once",
@@ -564,6 +565,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_runs_tool_calls_are_listed",
     "thalamus-harness-module runner::tests_opencode2_real::tool_versions::real_opencode2_tool_versions",
     "thalamus-harness-module runner::tests_opencode2_real::structured_output::real_opencode2_structured_output_freezes_tools_and_records_the_submit_lane",
+    "thalamus-harness-module runner::tests_opencode2_real::structured_output::real_opencode2_provider_step_pair",
     # Each tag a user row shows names the row's own text by its place in the contract's
     # OpenCode 2 projection (skill text first, then the row's text, then files), for
     # prompts the runner sends and for a person's messages sent through the apps.
@@ -801,6 +803,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_claude_code_real::structured_output::real_claude_code_structured_submit_ends_without_another_model_request",
     "thalamus-harness-module runner::tests_claude_code_real::structured_output::real_claude_code_structured_submit_takes_precedence_at_the_step_limit",
     "thalamus-harness-module runner::tests_claude_code_real::structured_output::real_claude_code_structured_submit_gates_plain_and_read_only_siblings",
+    "thalamus-harness-module runner::tests_claude_code_real::structured_output::real_claude_code_provider_step_pair",
     "thalamus-harness-module runner::tests_claude_code_real::structured_output::real_claude_code_structured_submit_failed_absent_and_follow_up",
     "thalamus-harness-module runner::tests_claude_code_real::structured_output::real_claude_code_structured_final_text_uses_per_run_system_text",
     "thalamus-harness-module runner::tests_claude_code_real::structured_output::real_claude_code_without_structured_output_preserves_request_bytes",

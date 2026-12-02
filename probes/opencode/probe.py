@@ -287,6 +287,13 @@ class Mock(BaseHTTPRequestHandler):
                 "tool_calls": [{"id": "call_absent", "type": "function", "function": {
                     "name": "todowrite", "arguments": '{"todos":[]}'}}]}
             answer["choices"][0]["finish_reason"] = "tool_calls"
+        elif "PROVIDER_STEP_PAIR" in text and not any(m.get("role") == "tool" for m in messages):
+            answer["choices"][0]["message"] = {"role": "assistant", "content": "Two calls.", "tool_calls": [
+                {"id": f"call_step_{i}", "type": "function", "function": {"name": "bash",
+                 "arguments": json.dumps({"command": f"printf STEP_{i}", "description": f"Probe position {i}"})}}
+                for i in range(2)
+            ]}
+            answer["choices"][0]["finish_reason"] = "tool_calls"
         elif "TWO_STEP_SUBMIT" in text and not any(m.get("tool_call_id") == "call_submit" for m in messages):
             # A normal tool step first, then submit: both requests must carry exactly
             # the same submit_result definition from the run's frozen schema.

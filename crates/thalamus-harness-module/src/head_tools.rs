@@ -677,6 +677,7 @@ impl HeadTools {
                     handle,
                     &tool,
                     CallIdentity {
+                        step: None,
                         tool_call_id: &call,
                         call_key: &key,
                         record: Some(&dispatch),

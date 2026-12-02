@@ -36,6 +36,7 @@ impl Lane {
             session,
             name,
             CallIdentity {
+                step: None,
                 tool_call_id: call_id,
                 call_key: call_id,
                 record: None,

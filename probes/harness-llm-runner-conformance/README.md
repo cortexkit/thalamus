@@ -218,7 +218,7 @@ scope. The kit reads the augmented schema at the model boundary and the
 provider id and raw arguments at the dispatch boundary.
 
 ```sh
-KIT_CASES=tool_routes_admission_refusals,tool_routes_offered_definition,tool_routes_strips_argument \
+KIT_CASES=tool_routes_admission_refusals,tool_routes_offered_definition,tool_routes_strips_argument,tool_routes_call_step \
   probes/harness-llm-runner-conformance/filtered-kit.sh
 ```
 

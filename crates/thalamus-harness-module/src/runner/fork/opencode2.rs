@@ -362,24 +362,24 @@ impl Opencode2Host {
     }
 
     /// A late executor callback from an earlier question cannot borrow the current grant.
-    pub(crate) async fn fork_tool_reply_matches(
+    pub(crate) async fn fork_tool_reply(
         &self,
         flight: &Flight,
         step: u64,
         message_id: &str,
-    ) -> bool {
+    ) -> Option<Value> {
         let Ok(client) = self.fork_client().await else {
-            return false;
+            return None;
         };
         let Ok(rows) = fork_rows_after(&client, &flight.child, question_of(flight), true).await
         else {
-            return false;
+            return None;
         };
         let Ok(index) = usize::try_from(step.saturating_sub(1)) else {
-            return false;
+            return None;
         };
         let row = assistant_rows(&rows).nth(index);
-        row.is_some_and(|row| row["id"] == message_id)
+        row.filter(|row| row["id"] == message_id).cloned()
     }
 
     /// OpenCode finalizes the prior reply before asking to send another request.

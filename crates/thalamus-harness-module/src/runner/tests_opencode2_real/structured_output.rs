@@ -2,6 +2,71 @@ use super::*;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_provider_step_pair() {
+    let rig = Rig::start("oc2-provider-step-pair").await;
+    let binding = rig.binding("ses_provider_step_pair");
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *rig.provider.tool_gate.lock().unwrap() = Some(gate.clone());
+    rig.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content":[{"type":"text","text":"ok"}]}),
+    );
+    let started = rig.call(&binding, "session.send", json!({
+        "prompt":"PROVIDER_STEP_PAIR", "send_id":"steps", "model":model(), "plan":plan(&["aft"])
+    })).await;
+    let mut calls = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let calls: Vec<_> = rig
+                .provider
+                .requests
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|(provider, body)| provider == "aft" && body["name"] == "bash")
+                .map(|(_, body)| body.clone())
+                .collect();
+            if calls.len() == 2 {
+                break calls;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("both calls must reach their provider while the first is held");
+    gate.add_permits(2);
+    let status = settle(&rig.runner, &binding, &started["run_id"], 30).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    calls.sort_by_key(|body| body["tool_call_id"].to_string());
+    let (mid, _) = calls[0]["call_key"]
+        .as_str()
+        .unwrap()
+        .split_once('/')
+        .unwrap();
+    let read = rig
+        .call(&binding, "session.read", json!({"from_ordinal":1}))
+        .await;
+    assert!(
+        read["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["mid"] == mid),
+        "{read}"
+    );
+    assert_eq!(
+        calls[0]["step"],
+        json!({"message_id":mid,"index":0,"earlier":[],"done":[]})
+    );
+    assert_eq!(
+        calls[1]["step"],
+        json!({"message_id":mid,"index":1,"earlier":[0],"done":[]})
+    );
+    eprintln!("OPENCODE2_PROVIDER_STEP_BODY {}", calls[1]);
+    rig.running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_structured_output_freezes_tools_and_records_the_submit_lane() {
     let rig = Rig::start("real-opencode2-structured-output").await;
     rig.provider.tool_replies.lock().unwrap().insert(

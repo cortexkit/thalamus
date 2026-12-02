@@ -1307,10 +1307,13 @@ impl LlmRunnerSubject for Subject {
     }
     fn capabilities(&self) -> BTreeSet<Capability> {
         let mut declared = advertised_host(self.host);
-        // The one fixture capability the rig implements: the provider holds a call
-        // with `hold: true` until the case releases it.
+        // The provider holds a call with `hold: true` until the case releases it.
         declared.insert(Capability::HoldToolCalls);
         declared.insert(Capability::RenderedModelInput);
+        if self.host == Host::OpenCode2 {
+            // These cases can observe the raw call at both the default and routed providers.
+            declared.insert(Capability::ToolRoutesFixture);
+        }
         if self.host == Host::Pi {
             return declared;
         }

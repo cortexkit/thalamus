@@ -353,8 +353,51 @@ pub struct ModelsUnknown;
 pub type ProjectRootCheck<'a> =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Value>> + Send + 'a>>;
 
+/// A tool call in the model's order. Refused calls still occupy their original positions.
+#[derive(Clone, Debug)]
+pub struct ModelToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: Value,
+    pub refused: bool,
+}
+
+/// A call's position in the assistant message readers are served, and its lower positions.
+pub struct ToolPosition {
+    pub message_id: String,
+    pub index: u32,
+    pub earlier: Vec<ModelToolCall>,
+}
+
+impl ToolPosition {
+    pub(crate) fn find(message_id: &str, id: &str, mut calls: Vec<ModelToolCall>) -> Option<Self> {
+        let index = calls.iter().position(|call| call.id == id)?;
+        if calls[index + 1..].iter().any(|call| call.id == id) {
+            return None;
+        }
+        calls.truncate(index);
+        Some(Self {
+            message_id: message_id.to_owned(),
+            index: u32::try_from(index).ok()?,
+            earlier: calls,
+        })
+    }
+}
+
 #[async_trait]
 pub trait Host: Send + Sync {
+    /// The assistant message and lower tool-call positions the host knows for `key`.
+    /// An older host that cannot identify the message or position returns nothing.
+    async fn tool_position(
+        &self,
+        _reference: &str,
+        _native: &str,
+        _key: &str,
+        _call: &str,
+    ) -> Option<ToolPosition> {
+        None
+    }
+
     /// An alternate instance of this host serving the recorded content. A host
     /// with one server needs no alternate. Resolving it does not perform host I/O.
     fn for_content(

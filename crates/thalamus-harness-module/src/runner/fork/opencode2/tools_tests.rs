@@ -218,6 +218,11 @@ async fn real_opencode2_fork_tools_continuation_is_isolated_and_billed() {
     assert_eq!(calls[0].0, TOOL_OWNER);
     assert_eq!(calls[0].1["name"], READ_TOOL);
     assert!(calls[0].1["call_key"].is_string());
+    let step = cortexkit_role_tool_provider::call::step(&calls[0].1)
+        .unwrap()
+        .expect("fork model call has a position");
+    assert_eq!(step.index, 0);
+    assert!(step.earlier.is_empty() && step.done.is_empty());
     let sent = requests(&rig);
     let sent = &sent[captures.len()..];
     assert_eq!(sent.len(), 2);
@@ -259,6 +264,7 @@ async fn real_opencode2_fork_tools_continuation_is_isolated_and_billed() {
         &format!("/api/session/{child}/message?order=asc&limit=50"),
         None,
     );
+    assert!(history.to_string().contains(&step.message_id), "{history}");
     for (row, input, output) in [(&rows[0], 11, 21), (&rows[1], 12, 22)] {
         assert_eq!(row.credential, "vault:fork-probe");
         assert_eq!(row.account, "acct-fork-probe");

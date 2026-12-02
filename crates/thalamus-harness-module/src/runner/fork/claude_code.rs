@@ -384,6 +384,7 @@ impl ToolAsk<'_> {
         name: &str,
         id: &str,
         input: Value,
+        position: Option<crate::runner::host::ToolPosition>,
     ) -> crate::native_tools::Outcome {
         self.runner
             .fork_tool_execute(
@@ -394,6 +395,7 @@ impl ToolAsk<'_> {
                 name,
                 id,
                 input,
+                position,
             )
             .await
     }

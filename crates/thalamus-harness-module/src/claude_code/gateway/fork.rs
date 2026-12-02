@@ -343,9 +343,23 @@ impl ForkLane {
             let Some(calls) = tool_calls(&sent.blocks) else {
                 return Ok(failed());
             };
+            use crate::runner::host::{ModelToolCall, ToolPosition};
+            let model_calls: Vec<_> = calls
+                .iter()
+                .map(|(id, name, input)| ModelToolCall {
+                    id: (*id).to_owned(),
+                    name: (*name).to_owned(),
+                    arguments: input.clone(),
+                    refused: false,
+                })
+                .collect();
             let mut results = Vec::with_capacity(calls.len());
             for (id, name, input) in calls {
-                let outcome = run.execute(step, name, id, input).await;
+                let position = sent
+                    .message_id
+                    .as_deref()
+                    .and_then(|mid| ToolPosition::find(mid, id, model_calls.clone()));
+                let outcome = run.execute(step, name, id, input, position).await;
                 results.push(tool_result(id, outcome));
             }
             if last.is_some() {
