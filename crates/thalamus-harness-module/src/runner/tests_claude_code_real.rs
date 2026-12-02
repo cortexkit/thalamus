@@ -67,7 +67,7 @@ mod tools;
 mod turn_end_steers;
 mod whole_reply;
 
-struct Kill(std::process::Child);
+pub(super) struct Kill(std::process::Child);
 impl Drop for Kill {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -176,7 +176,7 @@ fn repo() -> PathBuf {
 
 /// The stand-in Anthropic server, writing what it receives under `out`, with `plans` (a
 /// JSON object of the stand-in's scripted plans, by name) added to its own.
-fn standin(out: &Path, plans: &Value) -> (Kill, u16) {
+pub(super) fn standin(out: &Path, plans: &Value) -> (Kill, u16) {
     use std::io::BufRead;
     std::fs::create_dir_all(out).unwrap();
     let script = repo().join("probes/claude-code-linux/standin.py");

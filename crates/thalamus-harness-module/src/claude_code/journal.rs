@@ -487,6 +487,9 @@ pub struct Journal {
     /// The first message Claude Code sent after a marker, by its blob's hash: the hash of
     /// that message without the marker and the command's records ([`marker::split`]).
     unmerged: HashMap<Hash, Hash>,
+    /// Omit a standalone `/compact` marker and its command records ([`marker`]) from
+    /// displayed history. The raw request path still counts it in `base` and `keep`.
+    standalone_marker: Option<Hash>,
     /// When a request first carried each message, in Unix milliseconds.
     carried_at: HashMap<Hash, u64>,
     /// The part id of each block of a message as served, by the message's hash, kept once
@@ -851,6 +854,7 @@ impl Journal {
             boundaries: Vec::new(),
             segment_open: false,
             unmerged: HashMap::new(),
+            standalone_marker: None,
             carried_at: HashMap::new(),
             part_ids: HashMap::new(),
             marker_read: Default::default(),
@@ -982,6 +986,7 @@ impl Journal {
                     time_ms: timestamp_ms(&entry),
                     marker: None,
                 });
+                self.standalone_marker = None;
                 self.run = None;
                 self.last_main_refusal = None;
                 self.priming = Priming::Start;
@@ -1179,6 +1184,7 @@ impl Journal {
                 let shown = self.shown(path, self.boundaries.len());
                 self.latest_mids =
                     self.segment_mids(&shown, self.reply_ids.get(id).map(String::as_str));
+                let kept = kept.saturating_sub(self.standalone_prefix(path));
                 self.latest_mids[..kept].clone_from_slice(&previous[..kept]);
             }
             return;
@@ -1187,18 +1193,24 @@ impl Journal {
     }
 
     fn update_open_index(&mut self, keep: usize, id: &str) {
-        self.open_index.truncate(keep);
+        let skip = self
+            .latest
+            .as_ref()
+            .map_or(0, |path| self.standalone_prefix(path));
+        let visible_keep = keep.saturating_sub(skip);
+        self.open_index.truncate(visible_keep);
         #[cfg(test)]
         {
             self.open_index_valid = true;
-            self.latest_mids.truncate(keep);
+            self.latest_mids.truncate(visible_keep);
         }
         let Ok(path) = &self.latest else { return };
         let first = path.first().map(|hash| self.shown_first(*hash));
         let resume = &self.restart_continuations;
+        let start = keep.max(skip);
         let suffix = || {
-            path[keep..].iter().enumerate().map(|(offset, hash)| {
-                if keep + offset == 0 {
+            path[start..].iter().enumerate().map(|(offset, hash)| {
+                if start + offset == 0 {
                     first.unwrap()
                 } else {
                     resume
@@ -1630,6 +1642,21 @@ impl Journal {
     /// the command's records is indexed under its own hash, read from the blob.
     fn take_marker_blob(&mut self, hash: Hash, content: &Value, span: Span) {
         let blocks = as_blocks(content);
+        if marker::standalone(&blocks).is_some_and(|text| {
+            self.boundaries.last().and_then(|b| b.marker.as_deref()) == Some(text)
+        }) {
+            self.standalone_marker = Some(hash);
+            if self
+                .latest
+                .as_ref()
+                .is_ok_and(|path| path.first() == Some(&hash))
+            {
+                if let Some(id) = self.requests.last().map(|request| request.id.clone()) {
+                    self.update_open_index(0, &id);
+                }
+            }
+            return;
+        }
         let Some((_, skip)) = marker::split(&blocks) else {
             return;
         };
@@ -1732,6 +1759,10 @@ impl Journal {
             }
         }
         if segment > 0 {
+            if self.standalone_prefix(path) > 0 {
+                shown.remove(0);
+                return shown;
+            }
             if let Some(first) = shown.first_mut() {
                 if let Some(unmerged) = self.unmerged.get(first) {
                     *first = *unmerged;
@@ -1739,6 +1770,13 @@ impl Journal {
             }
         }
         shown
+    }
+
+    fn standalone_prefix(&self, path: &[Hash]) -> usize {
+        usize::from(
+            self.standalone_marker
+                .is_some_and(|hash| path.first() == Some(&hash)),
+        )
     }
 
     fn shown_first(&self, hash: Hash) -> Hash {
@@ -2621,6 +2659,11 @@ impl Journal {
             }
         }
         Ok(format!("{{{}}}", out.join(",")).into_bytes())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn marker_body_reads(&self) -> u64 {
+        self.wire_reads.load(std::sync::atomic::Ordering::Relaxed) as u64
     }
 
     /// The line at `span`, as the file holds it.

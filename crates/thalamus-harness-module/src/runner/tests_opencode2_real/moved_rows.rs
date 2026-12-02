@@ -27,7 +27,7 @@ async fn rig(label: &str) -> Rig {
 /// The rows of a seed session of real turns, oldest first, as the server serves them: a
 /// plain prompt, a reply that calls a tool, a prompt with an image attached, and a reply
 /// that reasons, with the `idle` and switch rows OpenCode writes around them.
-async fn template(rig: &Rig) -> (String, Vec<Value>) {
+pub(super) async fn template(rig: &Rig) -> (String, Vec<Value>) {
     use base64::Engine;
     let seed = rig.binding("ses_rowsseed");
     let turns = [
@@ -78,7 +78,7 @@ async fn template(rig: &Rig) -> (String, Vec<Value>) {
 /// A history of `copies` copies of `template`, the rows of session `seed`, as session
 /// `id`'s: each copy's messages under ids and creation times of their own, in order, and
 /// without the seed's delivery receipts.
-fn history(template: &[Value], seed: &str, id: &str, copies: usize) -> Vec<Value> {
+pub(super) fn history(template: &[Value], seed: &str, id: &str, copies: usize) -> Vec<Value> {
     let start_ms = 1_780_000_000_000u64;
     // Message ids are unique across a server: each session's carry a tag from its id.
     let tag = &id[id.len() - 4..];
@@ -114,7 +114,7 @@ fn history(template: &[Value], seed: &str, id: &str, copies: usize) -> Vec<Value
 }
 
 /// Session `id` on the rig's server, holding `rows`, in `folder`.
-fn import(rig: &Rig, id: &str, folder: &std::path::Path, rows: &[Value]) {
+pub(super) fn import(rig: &Rig, id: &str, folder: &std::path::Path, rows: &[Value]) {
     let mut info = server_api(
         rig,
         "POST",

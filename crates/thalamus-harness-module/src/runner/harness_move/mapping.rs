@@ -1,0 +1,261 @@
+//! The OpenCode 2 rows that make up a Claude Code entry, before transcript encoding.
+
+use crate::runner::store::entry_codec::opencode2::inline_media;
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use serde_json::{json, Value};
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(super) struct Source {
+    pub mid: String,
+    pub ordinal: u64,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum Role {
+    User,
+    Assistant,
+}
+
+impl Role {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Assistant => "assistant",
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(super) struct Entry {
+    /// `None` for a tool-results entry belonging to the preceding assistant entry.
+    pub source: Option<Source>,
+    pub role: Role,
+    pub blocks: Vec<Value>,
+    pub time_ms: u64,
+    pub model: Option<String>,
+}
+
+impl Entry {
+    pub fn message(&self) -> Value {
+        json!({"role": self.role.as_str(), "content": self.blocks})
+    }
+
+    pub fn has_tools(&self) -> bool {
+        self.blocks
+            .iter()
+            .any(|b| matches!(b["type"].as_str(), Some("tool_use" | "tool_result")))
+    }
+}
+
+pub(super) enum Row {
+    Entry(Entry),
+    NoEntry(Source),
+}
+
+/// A pending user entry can absorb the next user message. Only that entry's body
+/// survives between pushes; intervening discarded rows carry ids and ordinals only.
+#[derive(Default)]
+pub(super) struct Mapping {
+    user: Option<Entry>,
+    discarded: Vec<Source>,
+}
+
+impl Mapping {
+    pub fn push(&mut self, source: Source, row: &Value) -> Result<Vec<Row>, String> {
+        let time_ms = row["time"]["created"].as_u64().unwrap_or_default();
+        match row["type"].as_str() {
+            Some("user") | Some("synthetic")
+                if row["type"] == "user"
+                    || row["metadata"]
+                        .get(crate::runner::store::entry_codec::opencode2::DELIVERY_KEY)
+                        .is_some() =>
+            {
+                let mut blocks = Vec::new();
+                for skill in array(&row["skills"]) {
+                    if let Some(text) = text_block(&skill["text"]) {
+                        blocks.push(text);
+                    }
+                }
+                blocks.extend(text_block(&row["text"]));
+                for file in array(&row["files"]) {
+                    blocks.push(attachment(file));
+                }
+                if blocks.is_empty() {
+                    return Ok(self.discard(source));
+                }
+                let mut ready = Vec::new();
+                if let Some(user) = &mut self.user {
+                    user.blocks.append(&mut blocks);
+                    if user.source.is_some() {
+                        self.discarded.push(source);
+                    } else {
+                        // Results belong to this user entry, rather than to an added
+                        // entry, when there is user text immediately after them.
+                        user.source = Some(source);
+                        ready.extend(self.discarded.drain(..).map(Row::NoEntry));
+                    }
+                } else {
+                    self.user = Some(Entry {
+                        source: Some(source),
+                        role: Role::User,
+                        blocks,
+                        time_ms,
+                        model: None,
+                    });
+                }
+                Ok(ready)
+            }
+            Some("assistant") => {
+                let (blocks, results) = assistant(row)?;
+                if blocks.is_empty() {
+                    return Ok(self.discard(source));
+                }
+                let mut ready = self.finish();
+                ready.push(Row::Entry(Entry {
+                    source: Some(source),
+                    role: Role::Assistant,
+                    blocks,
+                    time_ms,
+                    model: row["model"]["id"].as_str().map(str::to_owned),
+                }));
+                if !results.is_empty() {
+                    self.user = Some(Entry {
+                        source: None,
+                        role: Role::User,
+                        blocks: results,
+                        time_ms: row["time"]["completed"].as_u64().unwrap_or(time_ms),
+                        model: None,
+                    });
+                }
+                Ok(ready)
+            }
+            // Host-only notes, activity markers and switches aren't conversation rows.
+            _ => Ok(self.discard(source)),
+        }
+    }
+
+    fn discard(&mut self, source: Source) -> Vec<Row> {
+        if self.user.is_some() {
+            self.discarded.push(source);
+            Vec::new()
+        } else {
+            vec![Row::NoEntry(source)]
+        }
+    }
+
+    pub fn finish(&mut self) -> Vec<Row> {
+        self.user
+            .take()
+            .map(Row::Entry)
+            .into_iter()
+            .chain(self.discarded.drain(..).map(Row::NoEntry))
+            .collect()
+    }
+}
+
+fn assistant(row: &Value) -> Result<(Vec<Value>, Vec<Value>), String> {
+    let anthropic = row["model"]["providerID"] == "anthropic";
+    let mut blocks = Vec::new();
+    let mut results = Vec::new();
+    for part in array(&row["content"]) {
+        match part["type"].as_str() {
+            Some("text") => blocks.extend(text_block(&part["text"])),
+            Some("reasoning") if anthropic => {
+                if let (Some(thinking), Some(signature)) = (
+                    part["text"].as_str(),
+                    part["native"]["signature"].as_str().filter(|signature| {
+                        !signature.trim().is_empty() && !signature.starts_with("cortexkit-")
+                    }),
+                ) {
+                    blocks.push(
+                        json!({"type": "thinking", "thinking": thinking, "signature": signature}),
+                    );
+                }
+            }
+            Some("tool") => {
+                let (call, result) = tool(part)?;
+                blocks.push(call);
+                results.extend(result);
+            }
+            _ => {}
+        }
+    }
+    Ok((blocks, results))
+}
+
+fn tool(part: &Value) -> Result<(Value, Option<Value>), String> {
+    let id = part["id"].as_str().ok_or("tool call has no id")?;
+    let name = part["name"].as_str().ok_or("tool call has no name")?;
+    let state = &part["state"];
+    let input = match &state["input"] {
+        Value::String(raw) => serde_json::from_str::<Value>(raw).ok(),
+        value => Some(value.clone()),
+    }
+    .filter(Value::is_object)
+    .unwrap_or_else(|| json!({}));
+    let call = json!({"type": "tool_use", "id": id, "name": format!("mcp__thalamus__{name}"), "input": input});
+    let result = match state["status"].as_str() {
+        Some("completed") => {
+            let mut content = Vec::new();
+            for block in array(&state["content"]) {
+                if block["type"] == "text" {
+                    content.extend(text_block(&block["text"]));
+                } else {
+                    content.push(attachment(block));
+                }
+            }
+            Some(json!({"type": "tool_result", "tool_use_id": id, "content": content}))
+        }
+        Some("error") => {
+            let error = &state["error"];
+            let detail = error["message"]
+                .as_str()
+                .or_else(|| error.as_str())
+                .map_or_else(|| error.to_string(), str::to_owned);
+            Some(
+                json!({"type": "tool_result", "tool_use_id": id, "is_error": true, "content": detail}),
+            )
+        }
+        _ => None,
+    };
+    Ok((call, result))
+}
+
+fn text_block(value: &Value) -> Option<Value> {
+    let text = value.as_str().filter(|text| !text.is_empty())?;
+    Some(json!({"type": "text", "text": text}))
+}
+
+fn attachment(file: &Value) -> Value {
+    let inline = inline_media(file);
+    let mime = inline
+        .as_ref()
+        .map(|(_, mime, _)| mime.as_str())
+        .or_else(|| file["mime"].as_str())
+        .or_else(|| file["mediaType"].as_str())
+        .unwrap_or("application/octet-stream");
+    let name = file["name"].as_str().unwrap_or("attachment");
+    let placeholder =
+        || json!({"type":"text", "text":format!("[file not carried: {name} ({mime})]")});
+    match (mime, inline.as_ref().map(|(_, _, bytes)| bytes.as_slice())) {
+        ("image/jpeg" | "image/png" | "image/gif" | "image/webp", Some(bytes)) => {
+            json!({"type":"image","source":{"type":"base64","media_type":mime,"data":STANDARD.encode(bytes)}})
+        }
+        ("application/pdf", Some(bytes)) => {
+            json!({"type":"document","source":{"type":"base64","media_type":mime,"data":STANDARD.encode(bytes)}})
+        }
+        (mime, Some(bytes)) if mime.starts_with("text/") => std::str::from_utf8(bytes).map_or_else(
+            |_| placeholder(),
+            |text| {
+                json!({
+                    "type":"document","source":{"type":"text","media_type":"text/plain","data":text}
+                })
+            },
+        ),
+        _ => placeholder(),
+    }
+}
+
+fn array(value: &Value) -> &[Value] {
+    value.as_array().map_or(&[], Vec::as_slice)
+}

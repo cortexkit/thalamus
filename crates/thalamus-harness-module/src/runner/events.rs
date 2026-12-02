@@ -563,7 +563,7 @@ impl Runner {
         guard: &mut Option<super::session_lock::SessionGuard>,
         holds_send_gate: bool,
     ) {
-        if super::recovery_reads::local_only() {
+        if super::recovery_reads::local_only() || self.has_moving_index(session_ref) {
             return;
         }
         match self
@@ -588,7 +588,7 @@ impl Runner {
                     .remove(session_ref);
             }
             Err(error) => {
-                if super::io_phase::stale(&error) {
+                if super::io_phase::stale(&error) || self.has_moving_index(session_ref) {
                     return;
                 }
                 self.observation_errors
@@ -601,6 +601,11 @@ impl Runner {
     }
 
     pub(super) fn observed(&self, session_ref: &str) -> Result<(), Refusal> {
+        // A move fences the indexed history, so a read needs no fresh host observation.
+        // A released session still follows the separate held-elsewhere path.
+        if self.has_moving_index(session_ref) {
+            return Ok(());
+        }
         match self
             .observation_errors
             .lock()
@@ -618,6 +623,13 @@ impl Runner {
             Some(_) => Ok(()),
             None => Ok(()),
         }
+    }
+
+    fn has_moving_index(&self, session_ref: &str) -> bool {
+        matches!(
+            self.store.cuts.gate.check(session_ref),
+            Err(crate::agent_data::freeze::Frozen::Moving(_))
+        )
     }
 
     /// Relaunch the private host for a lineage whose host this module no longer holds

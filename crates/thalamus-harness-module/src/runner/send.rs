@@ -1695,6 +1695,28 @@ impl Runner {
         let moving_pi = moving
             .as_ref()
             .is_some_and(|(_, pending)| pending.kind == crate::agent_data::receive::Kind::Pi);
+        let translated = self.store.read(session_ref, |tx| {
+            super::harness_move::admission(tx.tx, &binding.identity.session, session_ref)
+        })?;
+        if let Some((intent, ready)) = &translated {
+            let matches_scope = binding.stamp.as_ref().is_some_and(|stamp| {
+                stamp.kind == subc_protocol::scope::ScopeKind::Head
+                    && stamp.attributes.agent_id.as_deref() == Some(intent.agent.as_str())
+                    && stamp.project_id == intent.project
+            });
+            if !ready
+                || moving.is_some()
+                || head.is_none()
+                || !matches_scope
+                || folder.as_deref() != Some(intent.folder.as_str())
+                || !binding
+                    .attested()
+                    .is_some_and(crate::module_identity::is_prefrontal)
+            {
+                return Err(Refusal::new("session_moving",
+                    "the translated head must be started by Prefrontal in its staged project folder", None));
+            }
+        }
         let native_id = if let Some((activated, pending)) = &moving {
             let matches_scope = binding.stamp.as_ref().is_some_and(|stamp| {
                 stamp.kind == subc_protocol::scope::ScopeKind::Head
@@ -1881,6 +1903,13 @@ impl Runner {
                 (Some(admitted), Some(spec.identity))
             }
         };
+        if translated.is_some() && (compaction_item.is_none() || self.compaction().is_none()) {
+            return Err(Refusal::new(
+                "compaction_unavailable",
+                "a translated head needs a compaction provider to install its moved view",
+                None,
+            ));
+        }
         let project_root = folder.ok_or_else(no_folder)?;
         // On a harness with head selection, the first run runs under the send's own model,
         // else the plan's; either must be one the host can select in this folder.
@@ -2252,8 +2281,11 @@ impl Runner {
                 tx.put_session(&session, now)?;
                 // Prefrontal's head start creates the receiver record with its local plan.
                 // The portable indexes must land with it, before any driver can ingest.
-                let lineage = if moving.is_some() {
+                let lineage = if moving.is_some() || translated.is_some() {
                     crate::agent_data::receive::take_pending(tx.tx, session_ref)?;
+                    if let Some((intent, _)) = &translated {
+                        super::harness_move::commit(tx.tx, intent)?;
+                    }
                     tx.session::<SessionRecord>()?
                         .ok_or(rusqlite::Error::InvalidQuery)?
                         .lineage

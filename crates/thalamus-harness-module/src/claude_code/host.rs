@@ -1432,9 +1432,16 @@ impl ClaudeCodeHost {
             .by_reference(session_ref)
             .ok_or("the session is no longer hosted")?;
         let runner = self.runner().ok_or("the runner isn't attached")?;
-        let cut = runner
+        let mut cut = runner
             .compaction_cut(session_ref)
             .map_err(|refusal| refusal.message)?;
+        if cut.is_none() {
+            // Until its first moved view applies, the translated boundary is already
+            // a cut. There is no model request that may restore its older bodies.
+            cut = runner
+                .translated_marker_cut(session_ref)
+                .map_err(|refusal| refusal.message)?;
+        }
         let text = super::journal::marker::text(&marker.id, marker.checkpoint);
         let journal = session
             .refreshed_journal()
@@ -1444,6 +1451,15 @@ impl ClaudeCodeHost {
             .marker_messages(&text, cut.as_deref())
             .map_err(|error| error.to_string())?
             .ok_or_else(|| format!("the session holds no compaction marker {}", marker.id))
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn marker_body_reads(&self, reference: &str) -> u64 {
+        let session = self
+            .by_reference(reference)
+            .expect("the test session is hosted");
+        let reads = session.journal.lock().await.marker_body_reads();
+        reads
     }
 
     /// The render plan of `session_ref`'s next model request, rendered at `at_ms` by the

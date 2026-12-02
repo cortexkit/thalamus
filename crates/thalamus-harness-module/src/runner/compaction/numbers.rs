@@ -60,6 +60,41 @@ fn hash_of(value: impl Hash) -> u64 {
 }
 
 impl Runner {
+    pub(super) fn seed_moved_tail_numbers(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        entries: &mut [Entry],
+        window: Option<&crate::neutral::views::WindowBase>,
+    ) -> Result<(), crate::runner::Refusal> {
+        if !session.lineage.starts_with("lin_move_") {
+            return Ok(());
+        }
+        let Some((tail, numbers, floor)) = self.store.read(session_ref, |tx| {
+            crate::runner::harness_move::seed(tx.tx, &session.lineage)
+        })?
+        else {
+            return Ok(());
+        };
+        let Some(at) = entries
+            .iter()
+            .position(|entry| entry.mid == tail.mid && entry.ordinal == tail.ordinal)
+        else {
+            return Ok(());
+        };
+        if let Some((low, high)) = numbers {
+            if crate::neutral::numbered_parts(&entries[at]) != high - low + 1 {
+                return Err(super::unavailable(
+                    "the moved tail's numbered parts disagree with its OpenCode seed",
+                ));
+            }
+            crate::neutral::number(low.saturating_sub(1), &mut entries[at..=at]);
+        }
+        let checkpoint = window.map_or(floor, |base| base.checkpoint.max(floor));
+        crate::neutral::number(checkpoint, &mut entries[at + 1..]);
+        Ok(())
+    }
+
     /// Compare the numbers `entries` (numbered, as a read maps them) carry with the ones
     /// the index holds for the same messages (see the module doc). With `seed`, `entries`
     /// are the session's window, and the rows of its messages the index lacks are written

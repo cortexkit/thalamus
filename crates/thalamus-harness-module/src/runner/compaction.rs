@@ -1078,6 +1078,7 @@ impl Runner {
                 crate::neutral::number_session(&mut entries, moved.as_ref());
             }
         }
+        self.seed_moved_tail_numbers(session_ref, session, &mut entries, window)?;
         Ok(entries)
     }
 
@@ -1167,7 +1168,8 @@ impl Runner {
                 )))
             }
         };
-        let (entries, sizes) = entries.map_err(transcript_unreadable)?;
+        let (mut entries, sizes) = entries.map_err(transcript_unreadable)?;
+        self.seed_moved_tail_numbers(session_ref, session, &mut entries, base)?;
         Ok((entries, Some(sizes)))
     }
 
@@ -2399,18 +2401,47 @@ impl Runner {
         else {
             return Ok(());
         };
-        if compaction
+        let views = compaction
             .sessions
-            .moved(session_ref)
-            .map_err(unavailable)?
-            .is_none()
-        {
+            .views(session_ref)
+            .map_err(unavailable)?;
+        let translated = self.store.read(session_ref, |tx| {
+            super::harness_move::seed(tx.tx, &session.lineage)
+        })?;
+        let seeded = translated.is_some() && views.applied.is_none() && views.base.is_none();
+        if views.moved.is_none() || seeded {
             // The first view is checked over the window after its own cut, numbered from
             // the provider's checkpoint, so the moved history is never read. A view whose
             // cut the host no longer holds on the session's path, or that names a message
             // outside that window, is refused; it stays waiting.
             let version = waiting.view.version;
             let cut = crate::neutral::views::cut_through(&waiting.view).cloned();
+            if let (Some((tail, _, _)), Some(moved), Some(cut)) = (&translated, &views.moved, &cut)
+            {
+                if waiting.tag_checkpoint < moved.checkpoint {
+                    return Err(unavailable(format!(
+                        "the moved view's checkpoint {} is below the recorded floor {}",
+                        waiting.tag_checkpoint, moved.checkpoint
+                    )));
+                }
+                let ordinal = self
+                    .store
+                    .read(session_ref, |tx| tx.entry_ordinal(&session.lineage, cut))?;
+                match ordinal {
+                    Some(ordinal) if ordinal < tail.ordinal - 1 => {
+                        let refusal = crate::neutral::views::CUT_BEFORE_MOVE_REFUSAL(moved);
+                        return Err(unavailable(format!(
+                            "the moved session's first view was refused: {refusal:?}"
+                        )));
+                    }
+                    None if cut != &moved.through => {
+                        return Err(unavailable(
+                            "the moved view's cut is not in the destination index",
+                        ))
+                    }
+                    _ => (),
+                }
+            }
             let window = match &cut {
                 Some(cut) => self
                     .moved_cut_window(session_ref, session, cut, waiting.tag_checkpoint)
@@ -2471,7 +2502,10 @@ impl Runner {
             // The messages after the move's cut were taken into the index numbered on from
             // the moved history, before the move's checkpoint was known: their rows take
             // the installed numbering, and the messages after them follow it.
-            if let (Some(entries), Some(cut)) = (after_cut, &cut) {
+            if let (Some(mut entries), Some(cut)) = (after_cut, &cut) {
+                if let Some((tail, _, _)) = &translated {
+                    entries.retain(|entry| entry.mid != tail.mid);
+                }
                 self.number_moved_window(session_ref, session, cut, &entries);
             }
             tracing::info!(target: "runner", session = %session_ref, version,

@@ -82,6 +82,16 @@ pub(crate) fn manifest_with_harnesses(
                     description: None,
                 },
                 ManagementOperation {
+                    name: crate::runner::harness_move::TRANSLATE.into(),
+                    kind: ManagementOperationKind::Mutate,
+                    description: None,
+                },
+                ManagementOperation {
+                    name: crate::runner::harness_move::ABORT.into(),
+                    kind: ManagementOperationKind::Mutate,
+                    description: None,
+                },
+                ManagementOperation {
                     name: crate::scenario_copy::OPERATION.into(),
                     kind: ManagementOperationKind::Mutate,
                     description: None,
@@ -556,6 +566,7 @@ pub(crate) fn open_runner(
         upgrade,
     )?;
     runner.set_fork_tools_on(crate::claude_code::HARNESS, claude_code_fork_tools);
+    runner.set_harness_move_root(root.to_path_buf());
     if let Some(config) = opencode2_config {
         runner.configure_opencode2_fork_tools(config);
     }
@@ -2297,6 +2308,36 @@ async fn serve_control<R: AsyncRead + Unpin>(
                                     serde_json::json!({"result": result}),
                                 ),
                                 Err((code, message)) => error(&frame, code, &message),
+                            };
+                            if let Ok(response) = response {
+                                let _ = send(&egress, response).await;
+                            }
+                        });
+                        continue;
+                    }
+                    if let Some(operation) = (frame.body.len() <= MAX_REQUEST_BYTES)
+                        .then(|| crate::runner::harness_move::operation(&frame.body))
+                        .flatten()
+                    {
+                        let principal = binding.as_ref().and_then(|(principal, ..)| principal.as_ref());
+                        let scoped = binding.as_ref().is_some_and(|(_, _, stamp, _)| stamp.is_some());
+                        if let Err(refusal) = crate::runner::harness_move::admit(operation, principal, scoped) {
+                            send(tx, refusal_frame(&frame, &refusal)?).await?;
+                            continue;
+                        }
+                        while event_jobs.try_join_next().is_some() {}
+                        if event_jobs.len() >= QUEUE_CAPACITY {
+                            send(tx, error(&frame, "busy", "bounded query queue full")?).await?;
+                            continue;
+                        }
+                        let (runner, egress) = (serving.clone(), tx.clone());
+                        event_jobs.spawn(async move {
+                            let response = match served_once_started(runner).await {
+                                Ok((runner, _, _)) => match crate::runner::harness_move::serve(&runner, &frame.body).await {
+                                    Ok(result) => reply(&frame, FrameType::Response, serde_json::json!({"result": result})),
+                                    Err(refusal) => refusal_frame(&frame, &refusal),
+                                },
+                                Err(why) => error(&frame, "unavailable", &why),
                             };
                             if let Ok(response) = response {
                                 let _ = send(&egress, response).await;

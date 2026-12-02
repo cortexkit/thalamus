@@ -272,6 +272,8 @@ pub enum InstallRefusal {
     HasView,
     /// The view has no cut, so it wouldn't cover the moved history.
     NoCut,
+    /// The provider's first view cannot lower the move's recorded part-number floor.
+    CheckpointBeforeMove { checkpoint: u64, floor: u64 },
     /// The view doesn't apply to the session's transcript, as `session.apply_view`
     /// would refuse it.
     Refused(ViewRefusal),
@@ -362,6 +364,12 @@ pub struct Marker {
 }
 
 impl Views {
+    pub(crate) fn seeded_move(moved: Moved) -> Self {
+        Self {
+            moved: Some(moved),
+            ..Self::default()
+        }
+    }
     /// The applied view's name, as notices and Setup report it.
     pub fn applied_name(&self) -> Option<AppliedView> {
         self.applied.as_ref().map(View::applied)
@@ -717,8 +725,21 @@ impl Views {
         rules: &ProviderRules,
         floor: Floor<'_>,
     ) -> Result<(), InstallRefusal> {
-        if self.applied.is_some() || self.pending.is_some() || self.moved.is_some() {
+        if self.applied.is_some()
+            || self.pending.is_some()
+            || (self.moved.is_some() && self.base.is_some())
+        {
             return Err(InstallRefusal::HasView);
+        }
+        if let Some(moved) = self
+            .moved
+            .as_ref()
+            .filter(|moved| checkpoint < moved.checkpoint)
+        {
+            return Err(InstallRefusal::CheckpointBeforeMove {
+                checkpoint,
+                floor: moved.checkpoint,
+            });
         }
         let through = cut_through(&view).ok_or(InstallRefusal::NoCut)?.clone();
         let ordinal = match window {

@@ -18,6 +18,7 @@ mod auth_plugins;
 mod dispatched_at_restart;
 mod first_send_hooks;
 mod fork_effort;
+mod harness_move;
 mod head_effort;
 #[cfg(unix)]
 mod host_unavailable;

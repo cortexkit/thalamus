@@ -488,6 +488,32 @@ can rebuild missing harness data from agent streams. Other callers are refused
 `caller_forbidden`; a restorer that is not running or cannot complete the request
 returns `unavailable`.
 
+`harness_move.translate` (mutate) admits the same unscoped operator. After wrapping
+up the source and holding its agent, send `{session_ref, to: "claude-code", through_mid}`.
+`session_ref` is the OpenCode 2 head's hosted reference and `through_mid` is the newest
+message at wrap-up. The operation freezes that head's writes (reads still work) and
+returns `{session_ref_new, session_id_new, file, move_list}`. With `dry_run: true`,
+`through_mid` is optional and the reply is `{move_list, would_refuse?}`; only the
+move-list file is written. Reverse translation is not yet supported.
+The newest message must be a standalone assistant answer: Claude Code would merge
+a newest user entry with the next prompt, losing the old entry and its part numbers.
+
+The move-list JSON has `source_runner_entries: true`, `tag_floor`, `messages`, and
+`newest: {mid, ordinal}`. Each ordered row has `source_entry` (source ordinal or
+null), `entry` (destination ordinal or null), and `mid` (destination content id, or
+the source id for a row without an entry). `source_mid` is present when the source
+id differs from `mid`. A destination-only tool result has `source_entry: null` and
+`added: true` and belongs to the source entry before it. Repeated content ids keep
+their `.<n>` suffix.
+
+The operator or the reserved `prefrontal` module can call `harness_move.abort`
+(mutate) with `{session_ref}` to remove an unconsumed translation and lift the
+source freeze. It answers `{aborted: false}` when there was nothing to remove and
+`{aborted: true}` when it removed the translation. A successful scoped
+`harness.host_start` consumes the import; after that, abort returns
+`harness_move_committed` and Prefrontal retries `session.adopt` instead. The source
+then stays frozen as the rollback copy.
+
 `scenario.copy` (mutate) takes `{session}`, the native id of an idle session on the
 shared OpenCode 2 server. It admits the same unscoped operator as
 `agent_streams.restore`. It requires OpenCode 2 to be enabled and installed, and

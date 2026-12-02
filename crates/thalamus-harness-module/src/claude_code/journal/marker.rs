@@ -86,6 +86,28 @@ fn block_text(block: &Value) -> Option<&str> {
 /// marker and the three records exactly as Claude Code merges them, each followed by its
 /// line feed (the last only when a text block follows it). `None` for any other message.
 pub fn split(blocks: &[Value]) -> Option<(&str, usize)> {
+    let marker = records(blocks)?;
+    // The command's records are followed by the prompt that sent the request.
+    (blocks.len() > 4).then_some((marker, 4))
+}
+
+/// A marker's standalone user message, not merged into a later user prompt.
+pub(super) fn standalone(blocks: &[Value]) -> Option<&str> {
+    if blocks.len() != 4
+        || blocks.iter().any(|block| {
+            !block.as_object().is_some_and(|fields| {
+                fields
+                    .keys()
+                    .all(|key| matches!(key.as_str(), "type" | "text" | "cache_control"))
+            })
+        })
+    {
+        return None;
+    }
+    records(blocks)
+}
+
+fn records(blocks: &[Value]) -> Option<&str> {
     let marker = block_text(blocks.first()?)?.strip_suffix('\n')?;
     id_of(marker)?;
     let line = |at: usize, record: &str| {
@@ -101,8 +123,7 @@ pub fn split(blocks: &[Value]) -> Option<(&str, usize)> {
     line(1, CAVEAT)?;
     line(2, &command_record(marker))?;
     line(3, COMPACTED)?;
-    // The command's records are followed by the prompt that sent the request.
-    (blocks.len() > 4).then_some((marker, 4))
+    Some(marker)
 }
 
 #[cfg(test)]

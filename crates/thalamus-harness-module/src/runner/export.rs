@@ -818,7 +818,11 @@ impl Runner {
     /// shown only by such a request on a message an undo has since removed is not counted.
     /// `None` for a session whose requests show no numbers: its plan names no compaction
     /// provider, or no request has been numbered yet.
-    fn tag_floor(&self, reference: &str, session: &SessionRecord) -> Result<Option<u64>, Refusal> {
+    pub(super) fn tag_floor(
+        &self,
+        reference: &str,
+        session: &SessionRecord,
+    ) -> Result<Option<u64>, Refusal> {
         if session.compaction.is_none() {
             return Ok(None);
         }

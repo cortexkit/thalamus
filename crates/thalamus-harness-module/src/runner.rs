@@ -38,6 +38,7 @@ mod event_publish;
 mod events;
 pub mod export;
 mod forget_sessions;
+pub(crate) mod harness_move;
 // Fork answers on hosts that declare the llm-runner `fork_answer` capability.
 pub(crate) mod answers;
 mod deferred_interrupts;
@@ -1982,6 +1983,7 @@ pub struct Runner {
     pub(crate) daemon_upgrade: Arc<daemon_upgrade::Upgrade>,
     move_cover: std::sync::OnceLock<crate::agent_streams::producer::Cover>,
     move_receiver: std::sync::OnceLock<crate::agent_data::receive::Receiver>,
+    harness_move_root: std::sync::OnceLock<std::path::PathBuf>,
     pi_move_versions: Mutex<BTreeMap<String, (String, String)>>,
     /// Sessions whose recorded scope moved since their tool lane was frozen
     /// ([`Runner::rescoped`]).
@@ -2454,6 +2456,7 @@ impl Runner {
             daemon_upgrade,
             move_cover: Default::default(),
             move_receiver: Default::default(),
+            harness_move_root: Default::default(),
             pi_move_versions: Default::default(),
             rescoped: Default::default(),
             cache: Default::default(),

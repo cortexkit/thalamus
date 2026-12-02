@@ -1,0 +1,624 @@
+//! Translate a frozen head into a pending admission on another harness.
+
+mod files;
+mod mapping;
+mod state;
+#[cfg(test)]
+mod tests;
+mod transcript;
+
+use super::{
+    agent_data::{durable_reason, reason},
+    store::message_numbers::{Numbers, Stored},
+    Refusal, Runner, SessionRecord,
+};
+use crate::{agent_data::cuts, claude_code::HARNESS, neutral::views::Moved, runner_snapshot};
+use cortexkit_role_agent_data::refs::{is_session_ref, Ref};
+use files::Files;
+use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use state::{Intent, Phase, Ready};
+use std::{
+    io::{self, BufWriter, Write},
+    path::PathBuf,
+};
+use transcript::{Finished, MoveList, Transcript};
+use uuid::Uuid;
+
+pub(crate) const TRANSLATE: &str = "harness_move.translate";
+pub(crate) const ABORT: &str = "harness_move.abort";
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+struct Translate {
+    session_ref: String,
+    to: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    through_mid: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    dry_run: bool,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Abort {
+    session_ref: String,
+}
+
+#[derive(Deserialize)]
+struct Body {
+    method: String,
+    params: Value,
+}
+
+pub(crate) fn operation(bytes: &[u8]) -> Option<&'static str> {
+    #[derive(Deserialize)]
+    struct Method<'a> {
+        #[serde(borrow)]
+        method: &'a str,
+    }
+    match serde_json::from_slice::<Method<'_>>(bytes).ok()?.method {
+        TRANSLATE => Some(TRANSLATE),
+        ABORT => Some(ABORT),
+        _ => None,
+    }
+}
+
+pub(crate) fn admit(
+    method: &str,
+    principal: Option<&subc_protocol::Principal>,
+    scoped: bool,
+) -> Result<(), Refusal> {
+    if method == ABORT
+        && matches!(principal, Some(subc_protocol::Principal::Reserved { module_id }) if module_id == "prefrontal")
+    {
+        return Ok(());
+    }
+    crate::agent_streams::admit_operator(method, principal, scoped)
+        .map_err(|(code, message)| Refusal::new(code, &message, None))
+}
+
+pub(crate) async fn serve(runner: &Runner, bytes: &[u8]) -> Result<Value, Refusal> {
+    let body: Body = serde_json::from_slice(bytes).map_err(invalid)?;
+    match body.method.as_str() {
+        TRANSLATE => {
+            runner
+                .translate(serde_json::from_value(body.params).map_err(invalid)?)
+                .await
+        }
+        ABORT => {
+            runner
+                .abort_translation(serde_json::from_value(body.params).map_err(invalid)?)
+                .await
+        }
+        _ => Err(invalid("unknown harness_move method")),
+    }
+}
+
+fn invalid(why: impl std::fmt::Display) -> Refusal {
+    Refusal::new("invalid_request", &why.to_string(), None)
+}
+
+fn unavailable(why: impl std::fmt::Display) -> Refusal {
+    Refusal::new("unavailable", &why.to_string(), None)
+}
+
+fn source_ref(reference: &str) -> Result<(), Refusal> {
+    if is_session_ref(reference) {
+        Ok(())
+    } else {
+        Err(invalid("session_ref must be a hosted session reference"))
+    }
+}
+
+struct Head {
+    session: SessionRecord,
+    first: u64,
+    end: u64,
+    newest: Option<String>,
+}
+
+impl Head {
+    fn read(tx: &super::store::Tx<'_>) -> rusqlite::Result<Result<Self, Refusal>> {
+        let session = tx.session::<SessionRecord>()?;
+        let Some(session) = session.filter(crate::agent_streams::is_agent_head) else {
+            return Ok(Err(Refusal::new(
+                "session_not_found",
+                "the runner does not hold this agent head",
+                None,
+            )));
+        };
+        if session.harness != crate::opencode2::HARNESS {
+            return Ok(Err(Refusal::new(
+                "harness_move_not_supported",
+                "this translation requires an OpenCode 2 source",
+                None,
+            )));
+        }
+        let entries = tx.entry_catalog(&session.lineage)?;
+        Ok(Ok(Self {
+            session,
+            first: entries.first_ordinal,
+            end: entries.end,
+            newest: entries.last_mid,
+        }))
+    }
+
+    fn through_refusal(&self, through: Option<&str>) -> Option<Refusal> {
+        through
+            .filter(|mid| self.newest.as_deref() != Some(*mid))
+            .map(|_| {
+                let newest = self.newest.as_deref().unwrap_or("no message");
+                Refusal::new(
+                    "harness_move_newer_message",
+                    &format!("the fenced source's newest message is {newest}"),
+                    Some(json!({"newest_mid": self.newest})),
+                )
+            })
+    }
+
+    /// The idle head's last entry must be an assistant answer. A user tail would
+    /// merge with the next prompt on resume and lose its entry id and old numbers.
+    fn tail_refusal(&self, translated: &Finished) -> Option<Refusal> {
+        if translated.tail_has_tools {
+            return Some(Refusal::new(
+                "harness_move_newest_has_tools",
+                "the newest entry has tool calls or tool results across the cut",
+                None,
+            ));
+        }
+        (translated.cut.is_none()
+            || translated.tail_role != Some(mapping::Role::Assistant)
+            || self.newest.as_deref() != translated.tail_source.as_ref().map(|s| s.mid.as_str()))
+        .then(|| {
+            Refusal::new(
+                "harness_move_newest_not_standalone",
+                "the newest message must map to a standalone assistant entry after a nonempty cut",
+                None,
+            )
+        })
+    }
+}
+
+pub(in crate::runner) use state::{admission, commit, seed};
+
+impl Runner {
+    pub(crate) fn translated_marker_cut(&self, reference: &str) -> Result<Option<String>, Refusal> {
+        self.store
+            .read(reference, |tx| {
+                let Some(session) = tx.session::<SessionRecord>()? else {
+                    return Ok(None);
+                };
+                state::cut(tx.tx, &session.lineage)
+            })
+            .map_err(Into::into)
+    }
+    pub(crate) fn set_harness_move_root(&self, root: PathBuf) {
+        let _ = self.harness_move_root.set(root);
+    }
+
+    fn move_root(&self) -> Result<&std::path::Path, Refusal> {
+        self.harness_move_root
+            .get()
+            .map(PathBuf::as_path)
+            .ok_or_else(|| unavailable("no harness move data directory"))
+    }
+
+    async fn translate(&self, request: Translate) -> Result<Value, Refusal> {
+        source_ref(&request.session_ref)?;
+        if request.to != HARNESS {
+            return Err(Refusal::new(
+                "harness_move_not_supported",
+                "only OpenCode 2 to Claude Code translation is supported",
+                None,
+            ));
+        }
+        if request.through_mid.as_deref() == Some("")
+            || (!request.dry_run && request.through_mid.is_none())
+        {
+            return Err(invalid(
+                "through_mid must name the newest source message after wrap-up",
+            ));
+        }
+        let root = self.move_root()?;
+        if request.dry_run {
+            return self.preview_translation(root, request).await;
+        }
+        if !self.hosts.contains_key(HARNESS) {
+            return Err(unavailable("the Claude Code host is not enabled"));
+        }
+        let reference = &request.session_ref;
+        let _source = self.send_gate(reference).await;
+        if self
+            .store
+            .read(reference, |tx| state::at_source(tx.tx, reference))?
+            .is_none()
+        {
+            // Observation can normally deliver queued work. Refuse work the store
+            // already knows about rather than starting it while taking the cut.
+            if let Some(refusal) = self
+                .store
+                .snapshot(reference, |tx| self.busy_translation(tx.tx, reference))?
+            {
+                return Err(refusal);
+            }
+            let mut guard = Some(self.lock(reference).await);
+            self.observe_locked_at_send(reference, &mut guard).await;
+            self.observed(reference)?;
+        }
+        let (head, intent, phase, ready) = self.freeze_translation(&request)?;
+        let _destination = self.send_gate(&intent.destination).await;
+        let files = Files::new(root, &intent);
+        let ready = match phase {
+            Phase::Pending | Phase::Committed => {
+                files.clear_staging()?;
+                return Ok(intent.answer(&files));
+            }
+            Phase::Aborting => {
+                return Err(unavailable(
+                    "translation abort was interrupted; retry harness_move.abort",
+                ))
+            }
+            Phase::Ready => {
+                ready.ok_or_else(|| unavailable("ready translation has no recorded output"))?
+            }
+            Phase::Building => {
+                let ready = self
+                    .build_translation(&files, &head, reference, &intent)
+                    .await?;
+                let ready = match ready {
+                    Ok(ready) => ready,
+                    Err(refusal) => {
+                        self.remove_translation(reference, &files, &intent, None)?;
+                        return Err(refusal);
+                    }
+                };
+                self.store
+                    .cuts
+                    .db
+                    .with_conn_fenced(|tx| {
+                        state::stage(tx, &intent, Phase::Ready, Some(ready.clone()))
+                    })
+                    .map_err(unavailable)?;
+                ready
+            }
+        };
+        self.publish_translation(reference, &head, &files, &intent, &ready)?;
+        files.clear_staging()?;
+        Ok(intent.answer(&files))
+    }
+
+    fn freeze_translation(
+        &self,
+        request: &Translate,
+    ) -> Result<(Head, Intent, Phase, Option<Ready>), Refusal> {
+        let reference = &request.session_ref;
+        let cuts = &self.store.cuts;
+        let (head, intent, phase, ready, reservation) = cuts
+            .db
+            .with_conn_fenced(|tx| {
+                let head = match Head::read(&self.store.reading(tx, reference))? {
+                    Ok(head) => head,
+                    Err(refusal) => return Ok(Err(refusal)),
+                };
+                if let Some(refusal) = head.through_refusal(request.through_mid.as_deref()) {
+                    return Ok(Err(refusal));
+                }
+                if let Some((intent, phase, ready)) = state::at_source(tx, reference)? {
+                    return Ok(Ok((head, intent, phase, ready, None)));
+                }
+                if let Some(refusal) = self.busy_translation(tx, reference)? {
+                    return Ok(Err(refusal));
+                }
+                let Some(native) = &head.session.launch.native_id else {
+                    return Ok(Err(unavailable(
+                        "the source has no recorded native session",
+                    )));
+                };
+                let intent = Intent::new(&head.session);
+                let cut = intent.cut_id();
+                let reservation = match cuts.gate.reserve(&cut, &[reference]) {
+                    Ok(reservation) => reservation,
+                    Err(blocked) => {
+                        let (code, text) =
+                            reason(Some(blocked[0].1), None).expect("blocked reserve has a reason");
+                        return Ok(Err(Refusal::new(code, text, None)));
+                    }
+                };
+                let refs = vec![Ref::new("opencode2-session", reference.as_str())]
+                    .try_into()
+                    .map_err(|_| rusqlite::Error::InvalidQuery)?;
+                cuts::begin(
+                    tx,
+                    &cut,
+                    &refs,
+                    std::iter::once((
+                        reference.as_str(),
+                        head.session.session.as_str(),
+                        native.0.as_str(),
+                    )),
+                )?;
+                state::begin(tx, &intent, request)?;
+                Ok(Ok((head, intent, Phase::Building, None, Some(reservation))))
+            })
+            .map_err(unavailable)??;
+        if let Some(reservation) = reservation {
+            reservation.committed();
+        }
+        Ok((head, intent, phase, ready))
+    }
+
+    fn busy_translation(
+        &self,
+        tx: &Connection,
+        reference: &str,
+    ) -> rusqlite::Result<Option<Refusal>> {
+        let (durable, run) = durable_reason(tx, reference)?;
+        Ok(
+            reason(self.store.cuts.gate.blocked(reference, None), durable).map(
+                |(code, message)| {
+                    Refusal::new(code, message, run.map(|run_id| json!({"run_id": run_id})))
+                },
+            ),
+        )
+    }
+
+    async fn preview_translation(
+        &self,
+        root: &std::path::Path,
+        request: Translate,
+    ) -> Result<Value, Refusal> {
+        let reference = &request.session_ref;
+        let (head, busy) = self.store.snapshot(reference, |tx| {
+            Ok((Head::read(tx)?, self.busy_translation(tx.tx, reference)?))
+        })?;
+        let head = head?;
+        let id = Uuid::new_v4();
+        let floor = self.tag_floor(reference, &head.session)?.unwrap_or(0);
+        let translated = self
+            .map_translation(
+                reference,
+                &head,
+                Transcript::new(io::sink(), id, &head.session.launch.project_root, floor),
+            )
+            .await?;
+        let still_current = self.store.snapshot(reference, Head::read)??;
+        if head.session.lineage != still_current.session.lineage
+            || head.end != still_current.end
+            || head.newest != still_current.newest
+            || floor
+                != self
+                    .tag_floor(reference, &still_current.session)?
+                    .unwrap_or(0)
+        {
+            return Err(unavailable(
+                "the source changed while its move list was being read; retry",
+            ));
+        }
+        let refusal = head
+            .through_refusal(request.through_mid.as_deref())
+            .or(busy)
+            .or_else(|| head.tail_refusal(&translated));
+        let list = root
+            .join("harness-move-previews")
+            .join(format!("{id}.json"));
+        files::write(&list, &translated.list)?;
+        let mut reply = json!({"move_list": list});
+        if let Some(refusal) = refusal {
+            reply["would_refuse"] = json!(refusal);
+        }
+        Ok(reply)
+    }
+
+    async fn build_translation(
+        &self,
+        files: &Files,
+        head: &Head,
+        reference: &str,
+        intent: &Intent,
+    ) -> Result<Result<Ready, Refusal>, Refusal> {
+        files.prepare()?;
+        let floor = self.tag_floor(reference, &head.session)?.unwrap_or(0);
+        let mut file = crate::private_fs::temp_file_in(
+            files
+                .staged_file
+                .parent()
+                .expect("journal stage has a parent"),
+        )
+        .map_err(unavailable)?;
+        let translated = self
+            .map_translation(
+                reference,
+                head,
+                Transcript::new(BufWriter::new(&mut file), intent.id, &intent.folder, floor),
+            )
+            .await?;
+        if let Some(refusal) = head.tail_refusal(&translated) {
+            return Ok(Err(refusal));
+        }
+        let newest = head
+            .newest
+            .as_deref()
+            .expect("standalone tail has a source");
+        let numbers = self
+            .store
+            .read(reference, |tx| tx.message_numbers(&[newest]))?;
+        let numbers = match numbers.as_slice() {
+            [Stored::Row(numbers)] => *numbers,
+            _ if floor == 0 => None,
+            _ => {
+                return Err(unavailable(
+                    "the source's newest message has no recorded part numbers",
+                ))
+            }
+        };
+        files::persist(file, &files.staged_file)?;
+        files::write(&files.staged_list, &translated.list)?;
+        Ok(Ok(Ready {
+            journal: files::digest(&files.staged_file)?,
+            list: files::digest(&files.staged_list)?,
+            cut: translated.cut.expect("the translated cut was checked").mid,
+            tail: translated
+                .list
+                .newest
+                .expect("the translated tail was checked"),
+            numbers,
+            tag_floor: floor,
+        }))
+    }
+
+    async fn map_translation<W: Write>(
+        &self,
+        reference: &str,
+        head: &Head,
+        mut transcript: Transcript<'_, W>,
+    ) -> Result<Finished, Refusal> {
+        let mut mapping = mapping::Mapping::default();
+        let mut next = head.first;
+        while next < head.end {
+            let page = self.store.snapshot(reference, |tx| {
+                tx.entry_page_index(&head.session.lineage, next, 16, usize::MAX)
+            })?;
+            let entries = page
+                .entries
+                .into_iter()
+                .take_while(|entry| entry.ordinal < head.end)
+                .collect::<Vec<_>>();
+            if entries.first().is_none_or(|entry| entry.ordinal != next) {
+                return Err(unavailable(
+                    "the source's message index changed while translating",
+                ));
+            }
+            let wanted: Vec<_> = entries
+                .iter()
+                .filter(|entry| entry.origin == "host")
+                .map(|entry| entry.mid.clone())
+                .collect();
+            let mut bodies = self
+                .host_messages(reference, &head.session, &wanted)
+                .await
+                .map_err(unavailable)?;
+            for entry in entries {
+                next = entry.ordinal + 1;
+                let body = if entry.origin == "host" {
+                    bodies.remove(&entry.mid).ok_or_else(|| {
+                        unavailable(format!("OpenCode 2 did not return {}", entry.mid))
+                    })?
+                } else {
+                    serde_json::from_str(&entry.raw).map_err(unavailable)?
+                };
+                let source = mapping::Source {
+                    mid: entry.mid,
+                    ordinal: entry.ordinal,
+                };
+                for row in mapping.push(source, &body).map_err(unavailable)? {
+                    transcript.push(row).map_err(unavailable)?;
+                }
+            }
+        }
+        for row in mapping.finish() {
+            transcript.push(row).map_err(unavailable)?;
+        }
+        transcript.finish().map_err(unavailable)
+    }
+
+    fn publish_translation(
+        &self,
+        reference: &str,
+        head: &Head,
+        files: &Files,
+        intent: &Intent,
+        ready: &Ready,
+    ) -> Result<(), Refusal> {
+        files.publish(&ready.journal, &ready.list)?;
+        let list: MoveList = serde_json::from_reader(std::io::BufReader::new(
+            std::fs::File::open(&files.list).map_err(unavailable)?,
+        ))
+        .map_err(unavailable)?;
+        let newest = list
+            .newest
+            .as_ref()
+            .ok_or_else(|| unavailable("published move list has no newest entry"))?;
+        self.store
+            .cuts
+            .db
+            .with_conn_fenced(|tx| {
+                runner_snapshot::stage_translation(
+                    tx,
+                    runner_snapshot::Translation {
+                        source: reference,
+                        destination: &intent.destination,
+                        session: &intent.id.to_string(),
+                        lineage: &format!("lin_move_{}", intent.id.simple()),
+                        last_activity: head.session.last_activity,
+                        moved: Moved {
+                            through: ready.cut.clone(),
+                            checkpoint: list.tag_floor,
+                        },
+                        newest: &newest.mid,
+                        ordinal: newest.ordinal,
+                        numbers: ready.numbers,
+                        message_ids: &list.message_ids(),
+                    },
+                )
+                .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+                state::stage(tx, intent, Phase::Pending, Some(ready.clone()))
+            })
+            .map_err(unavailable)
+    }
+
+    /// Abort is safe until scoped `harness.host_start` consumes the pending import.
+    /// From then on the controller rolls forward by retrying `session.adopt`.
+    async fn abort_translation(&self, request: Abort) -> Result<Value, Refusal> {
+        let reference = &request.session_ref;
+        source_ref(reference)?;
+        let _source = self.send_gate(reference).await;
+        let Some((intent, phase, ready)) = self
+            .store
+            .read(reference, |tx| state::at_source(tx.tx, reference))?
+        else {
+            return Ok(json!({"aborted": false}));
+        };
+        let _destination = self.send_gate(&intent.destination).await;
+        if matches!(phase, Phase::Committed) || self.session(&intent.destination)?.is_some() {
+            return Err(Refusal::new(
+                "harness_move_committed",
+                "scoped harness.host_start consumed the pending import; retry session.adopt",
+                None,
+            ));
+        }
+        let files = Files::new(self.move_root()?, &intent);
+        self.remove_translation(reference, &files, &intent, ready.as_ref())?;
+        Ok(json!({"aborted": true}))
+    }
+
+    fn remove_translation(
+        &self,
+        reference: &str,
+        files: &Files,
+        intent: &Intent,
+        ready: Option<&Ready>,
+    ) -> Result<(), Refusal> {
+        let cut = intent.cut_id();
+        self.store
+            .cuts
+            .db
+            .with_conn_fenced(|tx| state::stage(tx, intent, Phase::Aborting, ready.cloned()))
+            .map_err(unavailable)?;
+        files.discard(ready.map(|ready| (ready.journal.as_str(), ready.list.as_str())))?;
+        self.store
+            .cuts
+            .db
+            .with_conn_fenced(|tx| {
+                runner_snapshot::abort(tx, &intent.destination)
+                    .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
+                crate::agent_data::fences::remove(tx, &cut)?;
+                tx.execute("DELETE FROM runner_move_cut WHERE cut_id=?1", [&cut])?;
+                Ok(())
+            })
+            .map_err(unavailable)?;
+        self.store.cuts.gate.thaw(&cut, [reference]);
+        Ok(())
+    }
+}

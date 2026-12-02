@@ -1005,6 +1005,51 @@ fn a_moved_window_keeps_the_whole_transcripts_numbers_and_marker_checkpoint() {
     );
 }
 
+#[test]
+fn harness_move_seeded_view_checks_cut_and_checkpoint_before_installing() {
+    let entries = entries();
+    let rules = rules(SignedParts::None);
+    let mut views = Views::seeded_move(super::Moved {
+        through: "a1".into(),
+        checkpoint: 40,
+    });
+    let cut = |through: &str| {
+        View::seal(
+            1,
+            vec![Edit::new(
+                1,
+                EditOp::Cut {
+                    through: through.into(),
+                },
+            )],
+        )
+    };
+    let floor = cortexkit_compaction_view::rules::Floor::none();
+    assert!(matches!(
+        views.install_moved(cut("u1"), 40, &entries, None, &rules, floor),
+        Err(super::InstallRefusal::Refused(
+            ViewRefusal::CutBeforeMove { .. }
+        ))
+    ));
+    assert!(matches!(
+        views.install_moved(cut("a1"), 39, &entries, None, &rules, floor),
+        Err(super::InstallRefusal::CheckpointBeforeMove {
+            checkpoint: 39,
+            floor: 40
+        })
+    ));
+    assert!(views.applied.is_none());
+    views
+        .install_moved(cut("a1"), 42, &entries, None, &rules, floor)
+        .unwrap();
+    assert_eq!(views.moved.as_ref().unwrap().checkpoint, 42);
+    assert_eq!(views.applied.as_ref().unwrap().version, 1);
+    assert!(matches!(
+        views.install_moved(cut("a1"), 42, &entries, None, &rules, floor),
+        Err(super::InstallRefusal::HasView)
+    ));
+}
+
 /// Rule MV7: a session moved here from another host takes only views that cut through
 /// its move's own cut or a later entry. A view with no cut, or with a cut before the
 /// move's, is refused as `cut_before_move`, whether handed over or

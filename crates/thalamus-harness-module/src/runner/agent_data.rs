@@ -877,7 +877,7 @@ fn held_session(
         .ok_or_else(|| unknown_ref(reference))
 }
 
-type BusyReason = (&'static str, &'static str);
+pub(super) type BusyReason = (&'static str, &'static str);
 
 fn busy_reply(refs: &[Ref], busy: impl Iterator<Item = (usize, BusyReason)>) -> ErrorBody {
     let refs = busy
@@ -892,7 +892,7 @@ fn busy_reply(refs: &[Ref], busy: impl Iterator<Item = (usize, BusyReason)>) -> 
     )
 }
 
-fn reason(blocked: Option<Blocked>, durable: Option<BusyReason>) -> Option<BusyReason> {
+pub(super) fn reason(blocked: Option<Blocked>, durable: Option<BusyReason>) -> Option<BusyReason> {
     match blocked {
         Some(Blocked::Frozen) => Some((
             "session_moving",
@@ -910,7 +910,7 @@ fn reason(blocked: Option<Blocked>, durable: Option<BusyReason>) -> Option<BusyR
     }
 }
 
-fn durable_reason(
+pub(super) fn durable_reason(
     conn: &Connection,
     session: &str,
 ) -> rusqlite::Result<(Option<BusyReason>, Option<String>)> {

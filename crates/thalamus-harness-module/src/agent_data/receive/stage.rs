@@ -402,7 +402,7 @@ pub(super) fn io_error(error: impl std::fmt::Display) -> ErrorBody {
     super::super::unavailable(format!("move staging: {error}"))
 }
 
-pub(super) fn sync_directory(path: &Path) -> Result<(), ErrorBody> {
+pub(crate) fn sync_directory(path: &Path) -> Result<(), ErrorBody> {
     #[cfg(unix)]
     fs::File::open(path)
         .and_then(|dir| dir.sync_all())
@@ -412,7 +412,7 @@ pub(super) fn sync_directory(path: &Path) -> Result<(), ErrorBody> {
     Ok(())
 }
 
-pub(super) fn mkdir(path: &Path) -> Result<(), ErrorBody> {
+pub(crate) fn mkdir(path: &Path) -> Result<(), ErrorBody> {
     match crate::private_fs::create_dir(path) {
         Ok(()) => sync_directory(path.parent().expect("staging parent")),
         Err(error)

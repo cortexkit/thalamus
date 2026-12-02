@@ -39,7 +39,7 @@ mod journal;
 #[cfg(all(test, target_os = "linux"))]
 mod memory_tests;
 mod spool;
-mod stage;
+pub(crate) mod stage;
 #[cfg(test)]
 mod tests;
 

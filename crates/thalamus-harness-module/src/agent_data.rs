@@ -14,7 +14,7 @@ use subc_protocol::Principal;
 pub(crate) mod bounded;
 pub(crate) mod cuts;
 pub(crate) mod export;
-mod fences;
+pub(crate) mod fences;
 pub(crate) mod freeze;
 pub(crate) mod receive;
 

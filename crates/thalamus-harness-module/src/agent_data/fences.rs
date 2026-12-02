@@ -112,7 +112,7 @@ pub(super) fn install(conn: &Connection, cut: &str) -> rusqlite::Result<()> {
     Ok(())
 }
 
-pub(super) fn remove(conn: &Connection, cut: &str) -> rusqlite::Result<()> {
+pub(crate) fn remove(conn: &Connection, cut: &str) -> rusqlite::Result<()> {
     let pattern = format!("{PREFIX}{}_*", checked_cut(cut)?);
     let triggers = conn
         .prepare("SELECT name FROM sqlite_schema WHERE type='trigger' AND name GLOB ?1")?

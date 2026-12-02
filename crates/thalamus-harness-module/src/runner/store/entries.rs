@@ -1345,6 +1345,12 @@ impl Tx<'_> {
         // The highest part number given through the message before each one stored here,
         // which its own numbers follow (`message_numbers`).
         let mut through = self.numbers_before_append(start.saturating_sub(1), last)?;
+        let translated_tail = super::super::harness_move::seed(self.tx, lineage)?;
+        if let Some((tail, _, floor)) = &translated_tail {
+            if last == Some(tail.mid.as_str()) && start == tail.ordinal + 1 {
+                through = through.max(Some(*floor));
+            }
+        }
         for (offset, input) in inputs.iter().enumerate() {
             if input.raw.len() > MAX_ENTRY_BYTES {
                 return Err(refusal(EntryError::StorageTooLarge {
@@ -1437,7 +1443,16 @@ impl Tx<'_> {
             } else {
                 Some(0)
             };
-            through = self.put_message_numbers(ordinal, input.mid, through, counted)?;
+            through = match &translated_tail {
+                Some((tail, numbers, floor))
+                    if input.mid == tail.mid && ordinal == tail.ordinal =>
+                {
+                    // This entry already has its original OpenCode part numbers. Its
+                    // successor still starts above the move's numbering checkpoint.
+                    Some(*floor).max(numbers.map(|(_, high)| high))
+                }
+                _ => self.put_message_numbers(ordinal, input.mid, through, counted)?,
+            };
             if let Some(run) = input.run_id {
                 self.count_step_facts(&crate::runner::step_events::RecordedStep {
                     lineage,

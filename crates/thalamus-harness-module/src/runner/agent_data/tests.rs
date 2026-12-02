@@ -238,6 +238,30 @@ async fn an_open_idle_watch_does_not_block_prepare() {
     cut(&f.runner, "abort", &reference).await.unwrap();
 }
 
+#[tokio::test]
+async fn harness_move_reads_during_computer_move_freeze() {
+    let (f, binding, reference) = idle_export().await;
+    let _producer = stream(&f, &Arc::new(StandInDoor::new()), &reference).await;
+    let selection = json!({"from_ordinal":1,"limit":2});
+    let before = f
+        .call(&binding, ops::SESSION_READ, selection.clone())
+        .await
+        .unwrap();
+    cut(&f.runner, "prepare", &reference).await.unwrap();
+    let head = f
+        .call(&binding, ops::SESSION_READ, json!({}))
+        .await
+        .unwrap();
+    let frozen = f
+        .call(&binding, ops::SESSION_READ, selection)
+        .await
+        .unwrap();
+    assert_eq!(frozen["messages"], before["messages"]);
+    assert_eq!(frozen["messages"].as_array().unwrap().len(), 2);
+    assert_eq!(head["history_version"], frozen["history_version"]);
+    cut(&f.runner, "abort", &reference).await.unwrap();
+}
+
 async fn start() -> (Fixture, Binding, Ref) {
     let (f, binding, reference, _) = start_with_receipt().await;
     (f, binding, reference)
