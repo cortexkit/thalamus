@@ -706,8 +706,10 @@ impl Runner {
         };
         let step = value["step"].as_u64().unwrap_or_default();
         let call_id = value["tool_call_id"].as_str().unwrap_or_default();
-        // Pi's out-of-process fork replies don't have journal entry IDs. The run grant
-        // identifies the reply within a fork, including when a model reuses a tool ID.
+        // Pi's out-of-process fork replies don't have journal entry IDs, so the step's
+        // message id is the fork's run id and the model step's number within that run
+        // (`<run>/<step>`). It names one reply within the fork, even when the model reuses
+        // a tool call id.
         let position = flight.tool_run.get().and_then(|run| {
             let reply = run.pi_reply.lock().unwrap();
             let (_, row) = reply
