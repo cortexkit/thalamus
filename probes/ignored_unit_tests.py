@@ -602,6 +602,15 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_reports_host_retry_wait",
     "thalamus-harness-module runner::tests_opencode2_real::account_wait::real_opencode2_routing_capacity_wait_resumes_the_same_run_on_its_account",
     "thalamus-harness-module runner::tests_opencode2_real::account_wait::real_opencode2_routing_capacity_without_opt_in_still_ends_final",
+    # With routing silent, a run that holds no account waits instead of sending on the
+    # plugin's own login; a sign-in refusal ends the run for the person to sign in again.
+    "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_auth_required_ends_the_run_for_a_sign_in",
+    "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_routing_silence_holds_the_first_request_until_routing_answers",
+    "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_auth_required_ends_the_run_for_a_sign_in",
+    "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_routing_silence_holds_the_first_request_until_routing_answers",
+    "thalamus-harness-module runner::tests_opencode2_real::account_wait::real_opencode2_a_plugin_that_throws_the_wait_end_text_ends_on_an_account_wait",
+    "thalamus-harness-module runner::tests_opencode2_real::account_wait::real_opencode2_auth_required_ends_the_run_for_a_sign_in",
+    "thalamus-harness-module runner::tests_opencode2_real::account_wait::real_opencode2_routing_silence_holds_the_first_request_until_routing_answers",
     # The same server started with the module's vault relay switched on and a stand-in vault
     # behind it: a stand-in auth plugin reads its share through the accessor the bridge
     # plugin installs, gets the vault's receipt field for field and not_found outside it.
