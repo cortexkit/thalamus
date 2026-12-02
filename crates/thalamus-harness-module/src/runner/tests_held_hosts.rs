@@ -400,9 +400,12 @@ fn recovery_reads_do_not_inline_the_send_future_into_every_dispatch() {
     let f = held_fixture();
     let binding = owner();
     let params = json!({});
-    let recovery = f
-        .runner
-        .stored_during_recovery(&binding, "session.head", &params);
+    let recovery = f.runner.stored_during_recovery(
+        &binding,
+        "session.head",
+        &params,
+        tokio::time::Instant::now(),
+    );
     let dispatch = f
         .runner
         .dispatch(&binding, br#"{"method":"session.head","params":{}}"#);
@@ -884,6 +887,52 @@ async fn held_recovery_serves_stored_metadata_and_refuses_mutations_without_writ
     assert_eq!(refused.code, errors::TRANSIENT);
     assert_eq!(refused.detail.unwrap()["reason"], "recovering");
     assert_eq!(snapshot(), before);
+}
+
+#[tokio::test]
+async fn held_recovery_replays_a_forwarded_user_command_without_admitting_a_new_one() {
+    let f = held_fixture();
+    f.call(&owner(), "session.send", send("first turn", "first"))
+        .await
+        .unwrap();
+    let reference = owner().session_ref().unwrap();
+    let now = f.runner.now();
+    let invocation: super::super::user_commands::Invocation = serde_json::from_value(json!({
+        "invocation_id":"forwarded", "call_key":"call", "provider":"tool-provider",
+        "first":null, "latest":null, "forwarded":true, "progress":[], "seen":[],
+        "started_ms":now, "next_pull_ms":now, "terminal_ms":null
+    }))
+    .unwrap();
+    f.runner
+        .store
+        .write(&reference, |tx| tx.put_user_command(&invocation))
+        .unwrap();
+    *f.host.held_classification.lock().unwrap() = host::HeldClassification::Unknown;
+    f.runner.expect_recovery();
+
+    let request = |id| json!({"command":"status", "input":"", "invocation_id":id});
+    let retry = f
+        .call(&owner(), "session.user_command", request("forwarded"))
+        .await
+        .unwrap();
+    assert_eq!(retry["call_key"], "call");
+    assert_eq!(retry["reply"]["state"], "outcome_unknown");
+    let status = f
+        .call(
+            &owner(),
+            "session.user_command_status",
+            json!({"call_key":"call"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(status["state"], "outcome_unknown");
+    assert_eq!(status["text"], retry["reply"]["text"]);
+    let new = f
+        .call(&owner(), "session.user_command", request("new"))
+        .await
+        .unwrap_err();
+    assert_eq!(new.code, errors::TRANSIENT);
+    assert_eq!(new.detail.unwrap()["reason"], "recovering");
 }
 
 /// The receipt of the owner's send that started run `run_id`.

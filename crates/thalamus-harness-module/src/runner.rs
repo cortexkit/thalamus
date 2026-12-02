@@ -3137,11 +3137,12 @@ impl Runner {
             })
         };
         if held_recovering {
-            if method == ops::SESSION_SEND && !provider_notice {
-                return Box::pin(self.stored_during_recovery(binding, method, &params)).await;
-            }
-            if recovery_reads::stored_read(method) {
-                return Box::pin(self.stored_during_recovery(binding, method, &params)).await;
+            if (method == ops::SESSION_SEND && !provider_notice)
+                || recovery_reads::stored_read(method)
+                || recovery_reads::command_replay(method)
+            {
+                return Box::pin(self.stored_during_recovery(binding, method, &params, deadline))
+                    .await;
             }
             if method != ops::RUN_CANCEL && method != ops::SESSION_STOP_ALL {
                 return Err(recovery_reads::recovering());
@@ -3158,8 +3159,13 @@ impl Runner {
                 .is_empty()
             {
                 self.wake.notify_one();
-                if method == ops::SESSION_SEND && !provider_notice {
-                    return Box::pin(self.stored_during_recovery(binding, method, &params)).await;
+                if (method == ops::SESSION_SEND && !provider_notice)
+                    || recovery_reads::command_replay(method)
+                {
+                    return Box::pin(
+                        self.stored_during_recovery(binding, method, &params, deadline),
+                    )
+                    .await;
                 }
                 return Err(recovery_reads::recovering());
             }

@@ -1243,36 +1243,39 @@ impl LlmRunnerSubject for Subject {
     ) -> Result<cortexkit_role_llm_runner_conformance::UserCommandObservation, HarnessError> {
         use cortexkit_role_llm_runner_conformance::RunnerRoute;
         let root = self.captures.lock().unwrap().root_for(session)?;
-        // Confirm recovery through the owner route, then query the same private
-        // host directly. Missing or failed menu observations never mean no menus.
-        let route = self.bound_root(&root, session, &self.owner_stamp()).await?;
-        match route.request("session.head", json!({})).await {
-            Ok(cortexkit_role_llm_runner_conformance::Reply::Response(_)) => {}
-            other => return Err(error(format!("host observation read failed: {other:?}"))),
-        }
-        // The frozen commands name what the runner could have put in the menu;
-        // the host's own built-ins and skills are not the runner's registrations.
-        let frozen = match route.request("session.baseline", json!({})).await {
-            Ok(cortexkit_role_llm_runner_conformance::Reply::Response(value)) => {
-                serde_json::from_value::<cortexkit_role_llm_runner::baseline::BaselineReply>(value)
+        let host_commands = if self.host == Host::Pi {
+            // The inventory is captured during the first turn and can be read even
+            // after a crash left the host stopped.
+            super::pi::runner_commands(&root, session)?
+        } else {
+            let route = self.bound_root(&root, session, &self.owner_stamp()).await?;
+            match route.request("session.head", json!({})).await {
+                Ok(cortexkit_role_llm_runner_conformance::Reply::Response(_)) => {}
+                other => return Err(error(format!("host observation read failed: {other:?}"))),
+            }
+            // The frozen names distinguish the runner's registrations from built-ins.
+            let frozen = match route.request("session.baseline", json!({})).await {
+                Ok(cortexkit_role_llm_runner_conformance::Reply::Response(value)) => {
+                    serde_json::from_value::<cortexkit_role_llm_runner::baseline::BaselineReply>(
+                        value,
+                    )
                     .map_err(|e| error(format!("baseline for the menu observation: {e}")))?
                     .baseline
                     .ok_or_else(|| error("no frozen baseline for the menu observation"))?
                     .user_commands
-            }
-            other => return Err(error(format!("baseline read failed: {other:?}"))),
-        };
-        let host_commands = match self.host {
-            Host::OpenCode2 => {
+                }
+                other => return Err(error(format!("baseline read failed: {other:?}"))),
+            };
+            if self.host == Host::OpenCode2 {
                 native::runner_commands(&root, session, &frozen, &self.native_read_grants).await?
+            } else {
+                claude_code::runner_commands(
+                    &root,
+                    session,
+                    &frozen,
+                    &self.repo.join("claude-code-plugin/thalamus"),
+                )?
             }
-            Host::ClaudeCode => claude_code::runner_commands(
-                &root,
-                session,
-                &frozen,
-                &self.repo.join("claude-code-plugin/thalamus"),
-            )?,
-            Host::Pi => return Err(error("the Pi adapter cannot observe native command menus")),
         };
         let (calls, requests) = {
             let state = self.model.shared.0.lock().unwrap();

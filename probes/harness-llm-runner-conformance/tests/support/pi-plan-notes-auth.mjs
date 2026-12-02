@@ -1,4 +1,6 @@
 // Stands in for anthropic-auth's plan-note placement on Pi's scripted loopback route.
+import { renameSync, writeFileSync } from "node:fs";
+
 const routing = Symbol.for("cortexkit.routing");
 
 function textOf(content) {
@@ -12,6 +14,14 @@ export default function planNotesAuthStandIn(pi) {
   pi.on("before_provider_request", ({ payload }, { model, sessionManager }) => {
     if (model?.provider !== "conformance" || !/^script-\d+$/.test(model.id)) return;
     const session = sessionManager.getSessionId();
+    // At the model boundary Pi has installed the commands for the session. Capture
+    // the native menu in the test harness instead of reconstructing it from the plan.
+    if (/^[A-Za-z0-9_-]+$/.test(session)) {
+      const menu = new URL(`${session}.commands.json`, import.meta.url);
+      const next = new URL(`${session}.commands.next`, import.meta.url);
+      writeFileSync(next, JSON.stringify(pi.getCommands().map(({ name }) => ({ name }))));
+      renameSync(next, menu);
+    }
     const handle = globalThis[routing]?.(session);
     if (!handle) return;
     const key = `${session}\n${model.id}`;

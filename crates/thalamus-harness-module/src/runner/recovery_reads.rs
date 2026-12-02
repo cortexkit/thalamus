@@ -31,12 +31,20 @@ pub(super) fn stored_read(method: &str) -> bool {
     )
 }
 
+pub(super) fn command_replay(method: &str) -> bool {
+    matches!(
+        method,
+        ops::SESSION_USER_COMMAND | ops::SESSION_USER_COMMAND_STATUS
+    )
+}
+
 impl Runner {
     pub(super) async fn stored_during_recovery(
         &self,
         binding: &Binding,
         method: &str,
         params: &Value,
+        deadline: tokio::time::Instant,
     ) -> Result<String, Refusal> {
         LOCAL_BODIES
             .scope((), async {
@@ -52,6 +60,12 @@ impl Runner {
                     ops::RUN_RESULT => text(self.run_result(binding, params).await?),
                     ops::SESSION_SEND_STATUS | ops::SEND_STATUS => {
                         text(self.send_status(binding, params).await?)
+                    }
+                    ops::SESSION_USER_COMMAND => {
+                        text(Box::pin(self.user_command(binding, params, deadline)).await?)
+                    }
+                    ops::SESSION_USER_COMMAND_STATUS => {
+                        text(Box::pin(self.user_command_status(binding, params, deadline)).await?)
                     }
                     _ => return Err(Refusal::invalid("method")),
                 };

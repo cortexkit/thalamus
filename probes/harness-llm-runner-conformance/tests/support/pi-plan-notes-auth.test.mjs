@@ -1,15 +1,27 @@
 import assert from "node:assert/strict";
+import { copyFile, mkdtemp, readFile, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
+import { pathToFileURL } from "node:url";
 
-import standIn from "./pi-plan-notes-auth.mjs";
+async function privateExtension(t) {
+  const dir = await mkdtemp(join(tmpdir(), "pi-kit-auth-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const extension = join(dir, "index.mjs");
+  await copyFile(new URL("./pi-plan-notes-auth.mjs", import.meta.url), extension);
+  const { default: standIn } = await import(pathToFileURL(extension).href);
+  return { dir, standIn };
+}
 
-test("reports only plan-note support and inserts the listed system messages at their anchors", (t) => {
+test("reports only plan-note support and inserts the listed system messages at their anchors", async (t) => {
+  const { standIn } = await privateExtension(t);
   const routing = Symbol.for("cortexkit.routing");
   let beforeProviderRequest;
   standIn({ on(name, handler) {
     assert.equal(name, "before_provider_request");
     beforeProviderRequest = handler;
-  } });
+  }, getCommands: () => [] });
 
   const reported = [];
   let notes = [];
@@ -49,4 +61,21 @@ test("reports only plan-note support and inserts the listed system messages at t
 
   assert.equal(beforeProviderRequest({ payload: { ...payload, messages: [older, newer] } }, ctx), undefined);
   assert.deepEqual(reported.at(-1), { kind: "plan_note_unanchored", after_user_timestamp: 2 });
+});
+
+test("records the observed Pi commands without adding them to the model request", async (t) => {
+  const { dir, standIn } = await privateExtension(t);
+  let hook;
+  standIn({
+    on: (_, handler) => { hook = handler; },
+    getCommands: () => [{ name: "review-status", description: "host menu only" }],
+  });
+  const payload = { model: "script-4", messages: [] };
+  assert.equal(hook({ payload }, {
+    model: { provider: "conformance", id: "script-4" },
+    sessionManager: { getSessionId: () => "session-4" },
+  }), undefined);
+  const observed = JSON.parse(await readFile(join(dir, "session-4.commands.json"), "utf8"));
+  assert.deepEqual(observed, [{ name: "review-status" }]);
+  assert.deepEqual(payload, { model: "script-4", messages: [] });
 });

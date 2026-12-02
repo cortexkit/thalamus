@@ -518,6 +518,11 @@ impl Runner {
             }
             return record.answer();
         }
+        if super::recovery_reads::local_only() {
+            // Return a recorded invocation without waiting for the native session.
+            // A new one still needs normal admission before contacting a provider.
+            return Err(super::recovery_reads::recovering());
+        }
         let declared = session.as_ref().and_then(|s| {
             s.baseline
                 .user_commands
@@ -713,7 +718,10 @@ impl Runner {
         let key = string(params, "call_key")?;
         let guard = self.command_lock(&session_ref, deadline).await?;
         self.command_policy(&session_ref)?;
-        if let Some(session) = self.owned(binding)? {
+        if let Some(session) = self
+            .owned(binding)?
+            .filter(|_| !super::recovery_reads::local_only())
+        {
             self.poll_user_commands(&session_ref, &session).await?;
         }
         self.expire_commands_if_needed(&session_ref)?;

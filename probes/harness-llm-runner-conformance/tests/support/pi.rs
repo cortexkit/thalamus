@@ -5,9 +5,31 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use cortexkit_role_harness::HarnessError;
+use cortexkit_role_llm_runner::baseline::Baseline;
 use serde_json::{json, Value};
 
 use super::rig::{error, json_file, private_dir};
+
+const AUTH_FIXTURE: &str = "home/auth/@cortexkit/pi-anthropic-auth";
+
+pub fn runner_commands(root: &Path, name: &str) -> Result<Vec<String>, HarnessError> {
+    let session = super::native::session(root, name)?;
+    let native = session["launch"]["native_id"]
+        .as_str()
+        .filter(|id| {
+            !id.is_empty()
+                && id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        })
+        .ok_or_else(|| error("recorded Pi session has no native id"))?;
+    let file = root.join(AUTH_FIXTURE).join(format!("{native}.commands.json"));
+    let raw = std::fs::read(&file)
+        .map_err(|why| error(format!("reading Pi command inventory {}: {why}", file.display())))?;
+    let menu = serde_json::from_slice(&raw).map_err(error)?;
+    let baseline: Baseline = serde_json::from_value(session["baseline"].clone()).map_err(error)?;
+    super::native::runner_command_names(&menu, &baseline.user_commands)
+}
 
 pub fn executable() -> PathBuf {
     let path = PathBuf::from(std::env::var_os("PI_BIN").expect("PI_BIN names the pinned Pi binary"));
@@ -69,7 +91,7 @@ fn stage_build(root: &Path, repo: &Path, address: &str, commit: &str) -> Result<
 
     // The stand-in places plan notes on the kit's loopback requests without using
     // real credentials. The hosted lookup expects the anthropic-auth package name.
-    let auth = root.join("home/auth/@cortexkit/pi-anthropic-auth");
+    let auth = root.join(AUTH_FIXTURE);
     let user_agent = root.join("home/.pi/agent");
     private_dir(&auth)?;
     private_dir(&user_agent)?;
