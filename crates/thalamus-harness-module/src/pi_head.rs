@@ -57,6 +57,7 @@ const IMAGE_MIME_TYPES: &[&str] = &[
 /// the Pi session entry that stored the delivery, and there is no part id.
 pub const PI_ENTRY_ENCODING: &str = "pi-entry-v1";
 
+#[derive(Debug)]
 pub(crate) enum SteerReply {
     NoAnswer,
     WithoutText,
@@ -74,10 +75,17 @@ pub(crate) async fn promoted_steer_reply(
     let mut reply = SteerReply::NoAnswer;
     let mut newer_user = false;
     for row in promotion_tail(content, mid).await? {
+        let message = &row.entry["message"];
+        let parts = message["content"].as_array();
+        tracing::debug!(target: "pi_head", after = %mid, entry = ?row.entry["id"].as_str(),
+            kind = ?row.entry["type"].as_str(), role = ?message["role"].as_str(),
+            stop_reason = ?message["stopReason"].as_str(), blocks = ?parts.map(Vec::len),
+            has_text = parts.is_some_and(|parts| parts.iter().any(|part| part["type"] == "text" && part["text"].as_str().is_some_and(|text| !text.is_empty()))),
+            has_tool_call = parts.is_some_and(|parts| parts.iter().any(|part| part["type"] == "toolCall")),
+            "read an entry after a promoted Pi message");
         if row.entry["type"] != "message" {
             continue;
         }
-        let message = &row.entry["message"];
         match message["role"].as_str()? {
             "assistant" => {}
             "user" => {
@@ -86,7 +94,7 @@ pub(crate) async fn promoted_steer_reply(
             }
             _ => continue,
         }
-        if let Some(parts) = message["content"].as_array() {
+        if let Some(parts) = parts {
             if parts.iter().any(|part| {
                 part["type"] == "text" && part["text"].as_str().is_some_and(|text| !text.is_empty())
             }) {
@@ -140,12 +148,23 @@ async fn promotion_tail(
 ) -> Option<Vec<thalamus_harness_pi::content::Found>> {
     use crate::runner::store::harness_content::ContentLocator;
     let Some(ContentLocator::Pi { file, session }) = content else {
+        tracing::debug!(target: "pi_head", after = %mid, reason = "no_pi_locator", "Pi promotion journal tail unavailable");
         return None;
     };
     let (file, session, mid) = (file.clone(), session.clone(), mid.to_owned());
     tokio::task::spawn_blocking(move || {
         let mut journal = thalamus_harness_pi::content::Journal::new(&file, &session);
-        journal.path_after(Some(&mid)).ok().flatten()
+        match journal.path_after(Some(&mid)) {
+            Ok(Some(rows)) => Some(rows),
+            Ok(None) => {
+                tracing::debug!(target: "pi_head", native_session = %session, after = %mid, reason = "entry_not_on_path", "Pi promotion journal tail unavailable");
+                None
+            }
+            Err(_) => {
+                tracing::debug!(target: "pi_head", native_session = %session, after = %mid, reason = "journal_read_failed", "Pi promotion journal tail unavailable");
+                None
+            }
+        }
     })
     .await
     .ok()?

@@ -96,6 +96,8 @@ impl Runner {
     ) -> Result<bool, Error> {
         let written = self.store.write(reference, |tx| {
             if tx.live_run_rows()?.as_slice() != expected_runs {
+                tracing::debug!(target: "runner", session = reference, send = %send.send_id, run = %send.run_id,
+                    reason = "live_runs_changed", "discarded a Pi promotion reservation");
                 return Ok(false);
             }
             let Some(mut stored) = tx.send::<SendRecord>(&send.send_id)?.filter(|stored| {
@@ -108,13 +110,16 @@ impl Runner {
                         .as_ref()
                         .is_none_or(|d| d.r#as == delivered_as::PENDING)
             }) else {
+                tracing::debug!(target: "runner", session = reference, send = %send.send_id, run = %send.run_id,
+                    reason = "send_no_longer_pending_on_run", "discarded a Pi promotion reservation");
                 return Ok(false);
             };
             let left = stored.run_id.clone();
-            if !tx
-                .run_state::<RunRecord>(&left)?
-                .is_some_and(|run| run.terminal())
-            {
+            let previous = tx.run_state::<RunRecord>(&left)?;
+            if !previous.as_ref().is_some_and(|run| run.terminal()) {
+                tracing::debug!(target: "runner", session = reference, send = %send.send_id, run = %left,
+                    run_state = ?previous.as_ref().map(|run| run.state.as_str()), reason = "original_run_not_terminal",
+                    "discarded a Pi promotion reservation");
                 return Ok(false);
             }
             tx.leave_run(&left, &stored.send_id)?;
