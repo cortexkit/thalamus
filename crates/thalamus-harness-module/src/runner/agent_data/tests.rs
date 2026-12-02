@@ -520,6 +520,39 @@ async fn diverged_uses_only_the_named_cut_and_durable_closed_position() {
     );
 }
 
+#[tokio::test]
+async fn a_closed_copy_rebuild_unlocks_during_stop_and_refuses_a_changed_target() {
+    let (f, _, reference) = idle_export().await;
+    let key = reference.r#ref.as_str();
+    let (reached, stopping) = tokio::sync::oneshot::channel();
+    let (resume, paused) = tokio::sync::oneshot::channel();
+    *f.host.pause_next_stop.lock().unwrap() = Some((reached, paused));
+
+    let stop = f.runner.stop_closed_for_rebuild(key, true);
+    tokio::pin!(stop);
+    tokio::select! {
+        result = &mut stop => panic!("the native stop was not reached: {result:?}"),
+        reached = stopping => reached.unwrap(),
+    }
+    let access = f.runner.lock(key);
+    tokio::pin!(access);
+    let std::task::Poll::Ready(guard) = futures_util::poll!(&mut access) else {
+        panic!("the closed copy's lock was held during native stop");
+    };
+    f.runner
+        .store
+        .write(key, |tx| tx.set_parking_flags(true, false))
+        .unwrap();
+    drop(guard);
+    resume.send(()).unwrap();
+    let refusal = stop.await.unwrap_err();
+    assert_eq!(refusal.code, RefusalCode::Unavailable);
+    assert_eq!(
+        refusal.message,
+        "the closed copy changed during native stop; repeat activate"
+    );
+}
+
 /// The OpenCode 2 server on the computer that closed a copy: it still holds the closed
 /// native session, so a reopen finds it and nothing is imported into it.
 struct ClosedServer(String);

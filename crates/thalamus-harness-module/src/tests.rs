@@ -660,7 +660,7 @@ fn manifest_declares_this_runner_to_routing() {
                 "opencode2": starts_sessions,
                 "claude-code": starts_sessions,
                 "pi": {
-                    "starts_sessions": cfg!(unix),
+                    "starts_sessions": cfg!(any(unix, windows)),
                     "capabilities": pi_routing_capabilities(),
                 },
             },
@@ -677,7 +677,7 @@ fn pi_routing_capabilities() -> Vec<&'static str> {
         "output_cap",
     ];
     // Only a test build declares tool-free sessions on Pi (`routing_declarations`).
-    if cfg!(feature = "test-support") && cfg!(unix) {
+    if cfg!(feature = "test-support") && cfg!(any(unix, windows)) {
         expected.push("one_off");
     }
     expected
@@ -690,10 +690,10 @@ fn the_manifest_covers_pi_heads_routing() {
         serde_json::to_value(crate::wire::manifest_with_harnesses(None, &["pi"])).unwrap();
     let runner =
         &manifest["role_declarations"][cortexkit_role_routing::ROLE_DECLARATIONS_KEY]["runner"];
-    assert_eq!(runner["starts_sessions"], cfg!(unix));
+    assert_eq!(runner["starts_sessions"], cfg!(any(unix, windows)));
     assert_eq!(
         runner["harness_limits"]["pi"]["starts_sessions"],
-        cfg!(unix)
+        cfg!(any(unix, windows))
     );
     assert_eq!(runner["harnesses"], serde_json::json!(["pi"]));
     assert_eq!(runner["default_harness"], "pi");

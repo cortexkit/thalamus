@@ -2407,7 +2407,7 @@ fn live_held_identity(
 }
 
 impl PiHeadHost {
-    pub(crate) const STARTS_SESSIONS: bool = cfg!(unix);
+    pub(crate) const STARTS_SESSIONS: bool = cfg!(any(unix, windows));
 
     #[cfg(any(unix, windows))]
     fn is_on_demand_reference(&self, reference: &str, data: Option<&Path>) -> bool {

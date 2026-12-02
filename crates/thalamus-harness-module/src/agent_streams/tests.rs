@@ -1478,6 +1478,57 @@ async fn a_record_stream_follows_puts_edits_and_removals() {
 }
 
 #[tokio::test]
+async fn a_restored_stream_can_resume_before_its_replacement_is_admitted() {
+    let rig = rig(StandInDoor::uploading());
+    let path = rig.file_head(MOVE_HEAD, "pi.jsonl", 1);
+    std::fs::write(path, b"native history\n").unwrap();
+    let driver = |restored| {
+        rig.driver_with_naming(
+            rig.door.clone(),
+            pacing(),
+            restored,
+            ContainerNaming::SessionRef,
+        )
+    };
+    driver(false).settle().await;
+    let cut = "00000000000000000000000000000001";
+    rig.store
+        .with_conn_fenced(|tx| {
+            tx.execute(
+                "INSERT INTO runner_move_cut VALUES (?1,'[]','released')",
+                [cut],
+            )?;
+            tx.execute(
+                "INSERT INTO runner_move_freeze VALUES (?1,?2,'ses_1','ses_1')",
+                [MOVE_HEAD, cut],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let mut producer = driver(true);
+    assert!(!producer.round().await, "the restored stream is suspended");
+    assert!(
+        producer.cursor(MOVE_HEAD).is_some(),
+        "the sweep loaded its cursor"
+    );
+
+    // The old head is gone and the freeze is lifted, but the imported head is not admitted yet.
+    rig.heads.0.lock().unwrap().clear();
+    rig.store
+        .with_conn_fenced(|tx| {
+            tx.execute(
+                "DELETE FROM runner_move_freeze WHERE session_ref=?1",
+                [MOVE_HEAD],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert!(!producer.round().await);
+    assert!(producer.cursor(MOVE_HEAD).is_none());
+}
+
+#[tokio::test]
 async fn a_returning_record_stream_uses_the_replaced_index_on_its_first_pass() {
     use std::sync::atomic::Ordering;
 

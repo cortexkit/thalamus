@@ -35,6 +35,7 @@ pub const SUPPORTED_VERSIONS: &[&str] = &["2.1.330", "2.1.331", PINNED_VERSION];
 
 /// How long `claude --version` may take.
 const VERSION_GRACE: Duration = Duration::from_secs(20);
+const VERSION_STDOUT_LIMIT: u64 = 64 * 1024;
 
 /// Everything one start of a session's process needs.
 #[derive(Clone, Debug)]
@@ -454,8 +455,21 @@ async fn read_version_output(
     stdout: &mut ChildStdout,
 ) -> Result<(std::process::ExitStatus, Vec<u8>), String> {
     let mut bytes = Vec::new();
-    let (status, _) = tokio::try_join!(wait, stdout.read_to_end(&mut bytes))
-        .map_err(|error| error.to_string())?;
+    let read = async {
+        stdout
+            .take(VERSION_STDOUT_LIMIT + 1)
+            .read_to_end(&mut bytes)
+            .await
+            .map_err(|error| error.to_string())?;
+        if bytes.len() as u64 > VERSION_STDOUT_LIMIT {
+            return Err("claude --version exceeded 64 KiB of stdout".into());
+        }
+        Ok(())
+    };
+    let (status, ()) = tokio::try_join!(
+        async { wait.await.map_err(|error| error.to_string()) },
+        read
+    )?;
     Ok((status, bytes))
 }
 
@@ -1191,6 +1205,30 @@ pub(crate) mod tests {
             );
             let result = check_version(&executable, &folder.path().join("probe")).await;
             assert_eq!(result.is_ok(), accepted, "{line}; {status}: {result:?}");
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn claude_version_probe_rejects_more_than_64_kib() {
+        let folder = tempfile::tempdir().unwrap();
+        let version = "2.1.332 (Claude Code)";
+        let probe = folder.path().join("probe");
+        for bytes in [65_536, 65_537] {
+            let executable = script(
+                folder.path(),
+                "claude",
+                &format!("printf '%{}s%s' '' '{version}'", bytes - version.len()),
+            );
+            let result = check_version(&executable, &probe).await;
+            if bytes == 65_536 {
+                result.unwrap();
+            } else {
+                assert_eq!(
+                    result.unwrap_err(),
+                    "claude --version exceeded 64 KiB of stdout"
+                );
+            }
         }
     }
 }

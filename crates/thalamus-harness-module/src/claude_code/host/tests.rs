@@ -1054,13 +1054,43 @@ impl ClaudeCodeHost {
 
     /// Install a child that stays up until stopped, exercising the real exit handler.
     pub(crate) async fn stdin_waiting_process(&self, key: &str) {
+        self.stdin_script(key, "while IFS= read -r line; do :; done")
+            .await;
+    }
+
+    pub(crate) async fn buffered_result_process(
+        &self,
+        key: &str,
+    ) -> (
+        tokio::sync::watch::Receiver<bool>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let session = self.session(key).expect("the session is hosted");
+        let (resume, paused) = tokio::sync::oneshot::channel();
+        super::lifecycle::PAUSED_STDOUT
+            .lock()
+            .unwrap()
+            .insert(session.id, paused);
+        self.stdin_script(
+            key,
+            r#"while IFS= read -r line; do :; done
+printf '%s\n' '{"type":"result","subtype":"success","is_error":false}'"#,
+        )
+        .await;
+        (session.running().unwrap().exited.clone(), resume)
+    }
+
+    /// Record the gateway observation for a request the test wrote into the journal.
+    pub(crate) fn played_gateway_request(&self, key: &str) {
+        self.session(key)
+            .expect("the session is hosted")
+            .mark(|state| state.gateway_seen = true);
+    }
+
+    async fn stdin_script(&self, key: &str, body: &str) {
         use crate::claude_code::process::tests::{script, script_spec, start_script};
         let session = self.session(key).expect("the session is hosted");
-        let executable = script(
-            &session.folder,
-            "wait-for-stdin-close",
-            "while IFS= read -r line; do :; done",
-        );
+        let executable = script(&session.folder, "wait-for-stdin-close", body);
         let started = start_script(&script_spec(&session.folder, executable)).await;
         let server = crate::claude_code::mcp::Server::new();
         let registration = registered(&session, &server);

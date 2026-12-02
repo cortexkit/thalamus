@@ -182,6 +182,13 @@ pub(crate) struct StandInHost {
             tokio::sync::oneshot::Receiver<()>,
         )>,
     >,
+    /// Pause a native stop after it starts so a test can mutate the runner's record.
+    pub pause_next_stop: Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
     /// How many message ids the host listed from sessions' histories, newest first.
     pub history_ids_listed: std::sync::atomic::AtomicUsize,
     /// While set, the host installs the plan's tools itself (`Host::reinstalls_in_place`),
@@ -259,6 +266,7 @@ impl StandInHost {
             pause_next_interrupt: Mutex::default(),
             pause_next_model: Mutex::default(),
             pause_next_delete: Mutex::default(),
+            pause_next_stop: Mutex::default(),
             history_ids_listed: std::sync::atomic::AtomicUsize::new(0),
             in_place: std::sync::atomic::AtomicBool::new(false),
             references: Mutex::default(),
@@ -1030,6 +1038,11 @@ impl host::Host for StandInHost {
     }
 
     async fn stop(&self, key: &str, session: &SessionId) -> Result<(), crate::Error> {
+        let pause = self.pause_next_stop.lock().unwrap().take();
+        if let Some((reached, resume)) = pause {
+            let _ = reached.send(());
+            let _ = resume.await;
+        }
         if let Some(host) = self.sessions.lock().unwrap().get_mut(&session.0) {
             host.ended = true;
         }

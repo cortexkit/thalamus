@@ -597,6 +597,69 @@ async fn a_run_its_process_exit_ended_ends_once_after_its_rows() {
 }
 
 #[cfg(unix)]
+#[tokio::test]
+async fn a_clean_exit_commits_the_buffered_result_instead_of_cutting_the_run() {
+    use crate::claude_code::host::PAUSED_PASSES;
+    use std::time::Duration;
+
+    let rig = Rig::named("", Some("cc-buffered-result")).await;
+    let reference = rig.reference();
+    assert!(rig.runner.resume_after_restart());
+    let (mut exited, resume_stdout) = rig.host.buffered_result_process(&rig.key).await;
+    let uuid = rig.send("let it finish", "buffered-1").await;
+    rig.took(&uuid, &says("user", "let it finish"), "buffered-1");
+    rig.host.played_gateway_request(&rig.key);
+    rig.catch_up().await;
+    let send = rig
+        .call("session.send_status", json!({"send_id": "buffered-1"}))
+        .await;
+    let request = json!({"run_id": send["run_id"].as_str().expect("the send started a run")});
+    assert_eq!(
+        rig.call("run.status", request.clone()).await["state"],
+        "active"
+    );
+
+    PAUSED_PASSES.lock().unwrap().insert(reference.clone());
+    let mut answer: Value = serde_json::from_str(&facts_row(
+        "msg_buffered",
+        json!([{"type":"text","text":"All done."}]),
+        1,
+        "end_turn",
+        10,
+        2,
+    ))
+    .unwrap();
+    answer["requestRef"] = json!("buffered-1");
+    rig.append(&[answer.to_string()]);
+    rig.host.close_stdin(&rig.key).await;
+    tokio::time::timeout(Duration::from_secs(5), exited.wait_for(|done| *done))
+        .await
+        .unwrap()
+        .unwrap();
+    PAUSED_PASSES.lock().unwrap().remove(&reference);
+    resume_stdout.send(()).unwrap();
+
+    let status = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let status = rig.call("run.status", request.clone()).await;
+            if status["state"] != "active" || !status["awaits"].is_null() {
+                break status;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the reaper must commit the run's ending");
+    assert_eq!(status["state"], "completed", "{status}");
+    assert!(status["awaits"].is_null(), "{status}");
+    assert!(rig
+        .runner
+        .holds_message(&reference, "msg_buffered")
+        .unwrap());
+    assert_eq!(rig.host.process_starts(&reference), 1);
+}
+
+#[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_policy_refused_process_stop_ends_the_run_without_restart() {
     use crate::claude_code::gateway::HOST_POLICY_REFUSED;

@@ -153,15 +153,29 @@ impl Runner {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(crate) async fn seal_session_restart(
         &self,
         reference: &str,
         reason: &str,
     ) -> Result<(), Error> {
+        self.seal_session_restart_if(reference, reason, || true)
+            .await
+    }
+
+    pub(crate) async fn seal_session_restart_if(
+        &self,
+        reference: &str,
+        reason: &str,
+        current: impl FnOnce() -> bool,
+    ) -> Result<(), Error> {
         if !self.resume_after_restart() {
             return Ok(());
         }
         let _guard = self.lock(reference).await;
+        if !current() {
+            return Ok(());
+        }
         self.seal_session_restart_locked(reference, reason)
     }
 

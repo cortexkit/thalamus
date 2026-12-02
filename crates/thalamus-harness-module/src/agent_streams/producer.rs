@@ -582,6 +582,7 @@ impl Task {
                     // write; no producer pass reads the index until this suspension ends.
                     self.cursors.forget_message_bytes(key);
                     self.streams.remove(key);
+                    self.recheck.remove(key);
                     self.swept = None;
                     false
                 });
@@ -1622,6 +1623,7 @@ impl Task {
     /// stream back and stand the cursor at Engram's end, verified. Never admits at a
     /// guessed offset.
     async fn check(&mut self, now: Instant) {
+        self.recheck.retain(|key| self.streams.contains_key(key));
         let keys: Vec<_> = self
             .recheck
             .iter()

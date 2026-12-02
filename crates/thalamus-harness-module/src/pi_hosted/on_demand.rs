@@ -567,6 +567,8 @@ impl Supervisor {
 
     pub(crate) async fn move_version(&self) -> Result<String, String> {
         use std::{process::Stdio, time::Duration};
+        use tokio::io::AsyncReadExt;
+        const STDOUT_LIMIT: u64 = 64 * 1024;
         let config = &self.settings.hosted;
         let scratch = tempfile::tempdir_in(&self.settings.data)
             .map_err(|why| format!("Pi version probe needs a private folder: {why}"))?;
@@ -587,18 +589,32 @@ impl Supervisor {
             .env("HOME", scratch.path())
             .env("PI_CODING_AGENT_DIR", scratch.path())
             .stdin(Stdio::null())
+            .stdout(Stdio::piped())
             .stderr(Stdio::null());
-        let output = tokio::time::timeout(Duration::from_secs(10), command.output())
-            .await
-            .map_err(|_| "pi --version did not answer".to_owned())?
-            .map_err(|why| format!("pi --version: {why}"))?;
-        let version = std::str::from_utf8(&output.stdout)
-            .unwrap_or_default()
-            .trim();
-        if !output.status.success()
-            || version.is_empty()
-            || version.chars().any(char::is_whitespace)
-        {
+        let (status, bytes) = tokio::time::timeout(Duration::from_secs(10), async {
+            let io_error = |why| format!("pi --version: {why}");
+            let mut child = command.spawn().map_err(io_error)?;
+            let mut stdout = child
+                .stdout
+                .take()
+                .ok_or("pi --version has no stdout")?
+                .take(STDOUT_LIMIT + 1);
+            let mut bytes = Vec::new();
+            let read = async {
+                stdout.read_to_end(&mut bytes).await.map_err(io_error)?;
+                if bytes.len() as u64 > STDOUT_LIMIT {
+                    return Err("pi --version exceeded 64 KiB of stdout".to_owned());
+                }
+                Ok(())
+            };
+            let (status, ()) =
+                tokio::try_join!(async { child.wait().await.map_err(io_error) }, read)?;
+            Ok::<_, String>((status, bytes))
+        })
+        .await
+        .map_err(|_| "pi --version did not answer".to_owned())??;
+        let version = std::str::from_utf8(&bytes).unwrap_or_default().trim();
+        if !status.success() || version.is_empty() || version.chars().any(char::is_whitespace) {
             return Err("pi --version did not report a version".into());
         }
         Ok(version.to_owned())

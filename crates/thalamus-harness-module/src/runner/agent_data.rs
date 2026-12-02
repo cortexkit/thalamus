@@ -60,10 +60,18 @@ impl Runner {
             ));
         }
         if let Some(host) = &session.host {
-            self.host_for(&session)
-                .map_err(cuts::store_error)?
-                .stop(&session.key, &host.id)
+            let adapter = self.host_for(&session).map_err(cuts::store_error)?;
+            self.session_io(key, &mut guard, adapter.stop(&session.key, &host.id))
                 .await
+                .map_err(|why| {
+                    if super::io_phase::stale(&why) {
+                        data::unavailable(
+                            "the closed copy changed during native stop; repeat activate",
+                        )
+                    } else {
+                        cuts::store_error(why)
+                    }
+                })?
                 .map_err(cuts::store_error)?;
         }
         Ok(())

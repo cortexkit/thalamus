@@ -28,6 +28,29 @@ done
 #[path = "tests/sessions.rs"]
 mod sessions;
 
+#[tokio::test]
+async fn pi_move_version_probe_rejects_more_than_64_kib() {
+    let layout = Layout::new("demo");
+    let settings = settings(&layout, &layout.root, None);
+    let executable = settings.hosted.pi.clone();
+    std::fs::create_dir_all(executable.parent().unwrap()).unwrap();
+    let (_halt, halted) = watch::channel(Halt::Run);
+    let supervisor = Supervisor::new(Arc::new(settings), Weak::new(), halted);
+    for bytes in [65_536, 65_537] {
+        let body = format!("#!/bin/sh\nprintf '%{}s%s' '' '1.7.0'\n", bytes - 5);
+        thalamus_harness::test_support::write_executable(&executable, body.as_bytes()).unwrap();
+        let result = supervisor.move_version().await;
+        if bytes == 65_536 {
+            assert_eq!(result.unwrap(), "1.7.0");
+        } else {
+            assert_eq!(
+                result.unwrap_err(),
+                "pi --version exceeded 64 KiB of stdout"
+            );
+        }
+    }
+}
+
 struct NoListedPlan;
 
 #[async_trait::async_trait]

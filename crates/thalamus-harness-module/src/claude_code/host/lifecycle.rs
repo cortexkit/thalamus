@@ -687,7 +687,7 @@ fn install_for(
     let (exited_tx, exited) = tokio::sync::watch::channel(false);
     #[cfg(windows)]
     let owned = started.child.clone();
-    tokio::spawn(read_events(
+    let stdout = tokio::spawn(read_events(
         Arc::downgrade(session),
         started.stdout,
         generation,
@@ -695,7 +695,7 @@ fn install_for(
     ));
     tokio::spawn(wait_for_exit(
         (Arc::downgrade(session), host),
-        started.child,
+        (started.child, stdout),
         generation,
         exited_tx,
         tools,
@@ -720,6 +720,15 @@ async fn read_events(
     generation: u64,
     host: Weak<ClaudeCodeHost>,
 ) {
+    #[cfg(all(test, unix))]
+    {
+        let pause = session
+            .upgrade()
+            .and_then(|session| PAUSED_STDOUT.lock().unwrap().remove(&session.id));
+        if let Some(pause) = pause {
+            let _ = pause.await;
+        }
+    }
     let mut lines = tokio::io::BufReader::new(stdout).lines();
     while let Ok(Some(line)) = lines.next_line().await {
         let Some(session) = session.upgrade() else {
@@ -782,12 +791,11 @@ async fn read_events(
     }
 }
 
-/// Wait for a process to exit and reap it, and log its exit status. The turn it ran,
-/// and every prompt it held, ended without an answer
-/// ([`State::exited`]).
+/// Reap the process before waiting for stdout, so a stop never waits for the reader.
+/// A buffered result can still finish its run once the runner stores the journal rows.
 async fn wait_for_exit(
     (session, host): (Weak<Session>, Weak<ClaudeCodeHost>),
-    child: process::Child,
+    (child, mut stdout): (process::Child, tokio::task::JoinHandle<()>),
     generation: u64,
     exited: tokio::sync::watch::Sender<bool>,
     tools: Arc<super::mcp::Server>,
@@ -832,6 +840,30 @@ async fn wait_for_exit(
             tracing::warn!(target: "claude_code", session = %session.reference, generation, reason = "process_wait_failed", "Claude Code exit status unavailable");
         }
     }
+    let unexpected = || {
+        let state = session.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.generation == generation
+            && !state.stop_requested
+            && !session.closed.load(Ordering::SeqCst)
+    };
+    if unexpected() {
+        // The result can still be in the pipe, and accepting it is not enough: the
+        // runner commits the ending only once journal intake has stored its rows.
+        // A descendant can keep the pipe open after Claude Code has exited.
+        let intake = async {
+            let _ = (&mut stdout).await;
+            if let Some(owner) = host.upgrade().filter(|_| unexpected()) {
+                session.mark(|_| {});
+                owner.sync(&session).await;
+            }
+        };
+        if tokio::time::timeout(Duration::from_secs(2), intake)
+            .await
+            .is_err()
+        {
+            stdout.abort();
+        }
+    }
     let unseen = {
         let state = session.state.lock().unwrap_or_else(|p| p.into_inner());
         state.generation == generation && !state.gateway_seen
@@ -848,16 +880,14 @@ async fn wait_for_exit(
         .upgrade()
         .filter(|owner| !owner.closing.load(Ordering::SeqCst))
     {
-        let unexpected = {
-            let state = session.state.lock().unwrap_or_else(|p| p.into_inner());
-            state.generation == generation && !state.stop_requested
-        };
         // An intentional stop leaves the host's ending for the runner to observe.
         // Only a process lost unexpectedly needs its active runs parked for restart.
-        if unexpected && !session.closed.load(Ordering::SeqCst) {
+        if unexpected() {
             if let Some(runner) = owner.runner.get().and_then(Weak::upgrade) {
                 if let Err(error) = runner
-                    .seal_session_restart(&session.reference, "host_exited")
+                    .seal_session_restart_if(&session.reference, "host_exited", || {
+                        unexpected() && !owner.closing.load(Ordering::SeqCst)
+                    })
                     .await
                 {
                     tracing::warn!(target: "claude_code", session = %session.reference, %error, "could not record the cut turn");
@@ -872,6 +902,12 @@ async fn wait_for_exit(
         }),
     }
 }
+
+/// A test can leave a child's result in the pipe until its exit has been reaped.
+#[cfg(all(test, unix))]
+pub(super) static PAUSED_STDOUT: Mutex<
+    std::collections::BTreeMap<uuid::Uuid, tokio::sync::oneshot::Receiver<()>>,
+> = Mutex::new(std::collections::BTreeMap::new());
 
 /// For tests: the sessions whose processes' exits wait, once published, before what their
 /// launch registered is withdrawn, until the test adds a permit ([`held_teardown`]).
