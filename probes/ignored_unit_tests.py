@@ -747,6 +747,7 @@ LOCAL_HOST_BINARY = {
     # (no media_ref, no media index row) gets its record from the media backfill after a
     # module restart, and its session's history version rises once.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_tool_result_image_stored_without_a_media_record_gets_one",
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_tool_result_media_sizes_respect_the_session_boundary",
     # The same server: a fork's request in an empty child session of a head is the head's
     # last request byte for byte with the fork's messages after it (on the Anthropic route
     # one prompt-cache breakpoint moves to the fork's newest message), sent with the

@@ -977,6 +977,14 @@ impl Endpoint {
                     }
                     phases.mark("bring_in");
                 }
+                if value.get("ask").is_some() {
+                    if !step {
+                        return Ok(
+                            json!({"media_outcome":"refused", "refused":"invalid_media_ask"}),
+                        );
+                    }
+                    return Ok(self.runner.answer_media_step_wire(reference, &value).await);
+                }
                 // A plan change applies only at a run boundary: a model request is offered
                 // a pending change only when it is its run's first (or its run isn't
                 // recorded yet); later requests of the run get the surface in effect.
@@ -1300,6 +1308,11 @@ impl Endpoint {
                     // A prompt is being admitted: whether the first request of the run it
                     // starts has anything to ask for (`Runner::run_start_asks`).
                     surface["run_start"] = json!({"asks": self.runner.run_start_asks(reference)});
+                }
+                if first || resuming {
+                    if let Some(media) = self.runner.request_media_limits(reference).await {
+                        surface["media_limits"] = media;
+                    }
                 }
                 self.runner
                     .answer_message_exclusions(reference, &mut surface)

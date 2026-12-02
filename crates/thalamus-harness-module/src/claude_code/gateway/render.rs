@@ -113,6 +113,10 @@ pub struct Rendering {
     /// started; llm-runner §9.3.6). The request-level effort then stays where the
     /// request's first control message puts it ([`pin_effort`]).
     pub effort_keeps_cache: bool,
+    /// The serving model's frozen limits, used only by the gateway's held-request
+    /// media check. This metadata never goes in the provider request body.
+    #[allow(dead_code)]
+    pub(crate) media_limits: Option<Box<Value>>,
     /// The cache lifetime the run's frozen policy asks for (llm-runner `cache_policy`,
     /// §9.3.5), which every cache marker of the request carries ([`apply_cache_ttl`]).
     /// `None` leaves Claude Code's own markers.
@@ -993,6 +997,7 @@ mod tests {
             max_tokens: None,
             generation: None,
             effort_keeps_cache: false,
+            media_limits: None,
             cache_ttl: None,
             account: None,
         }

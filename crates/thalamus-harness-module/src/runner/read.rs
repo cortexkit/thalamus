@@ -452,6 +452,17 @@ pub(crate) fn provider_status_error(
 pub(crate) fn host_error(error: &Value) -> RunError {
     let name = error["name"].as_str().unwrap_or("error");
     let message = error["data"]["message"].as_str().unwrap_or(name).to_owned();
+    let status = error["data"]["status"]
+        .as_u64()
+        .and_then(|status| u16::try_from(status).ok());
+    if let Some(media) = status.and_then(|status| {
+        let body = error["data"]["response_body"].as_str().unwrap_or(&message);
+        crate::neutral::media_refusal::parse(status, body.as_bytes())
+    }) {
+        let mut run = provider_status_error(media.status, message, Some(name.to_owned()), None);
+        media.classify(&mut run);
+        return run;
+    }
     let length_refused = crate::neutral::length_refusal::parse(&message).is_some()
         || error["data"]["response_body"]
             .as_str()

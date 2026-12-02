@@ -331,9 +331,13 @@ impl Runner {
                 unavailable(format!("the session's signed floor is unreadable: {error}"))
             })?;
         let model = model.ok_or_else(|| unavailable("the session has no model"))?;
-        let preserved_reasoning = self
-            .preserved_reasoning(&model.provider, &model.model)
-            .await;
+        let serving_facts = self
+            .frozen_serving_facts(&reference, session, &model.provider, &model.model)
+            .await?;
+        let preserved_reasoning = serving_facts
+            .as_ref()
+            .and_then(|facts| facts.preserved_reasoning);
+        let media = serving_facts.and_then(|facts| facts.media.request);
         let host_model = crate::management::OpenModel {
             provider: model.provider.clone(),
             id: model.model.clone(),
@@ -367,6 +371,7 @@ impl Runner {
                 preset: item.preset.clone(),
                 model,
                 preserved_reasoning,
+                media,
                 context_window,
                 output_reserve,
                 surface: None,
@@ -1201,6 +1206,9 @@ impl Runner {
         };
         // Only the messages being mapped can be notices here.
         let mids: Vec<&str> = rows.iter().filter_map(|row| row["id"].as_str()).collect();
+        known.media_sizes = self
+            .store
+            .read(session_ref, |tx| tx.media_sized_messages(&mids))?;
         if session.harness == crate::pi_head::HARNESS {
             let encrypted: Vec<_> = rows
                 .iter()
@@ -2744,6 +2752,129 @@ impl Runner {
                 .map_err(unavailable)?;
         }
         Ok(())
+    }
+
+    pub(super) async fn ride_for_media(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        over: Vec<cortexkit_role_compaction::media::MediaOver>,
+        held_at_ms: Option<u64>,
+    ) -> Result<Option<super::media_limits::Answer>, Refusal> {
+        if !self.implements_compaction_for(&session.harness) || session.compaction.is_none() {
+            return Ok(None);
+        }
+        let compaction = self
+            .compaction()
+            .expect("checked by implements_compaction_for");
+        let Some(mut facts) = self.compaction_facts(session).await? else {
+            return Ok(None);
+        };
+        let route = self.compaction_route(session, &facts)?;
+        let (rows, entries, _) = self.compaction_transcript(session_ref, session).await?;
+        facts.fills = step_fills(&session.harness, &rows);
+        if held_at_ms.is_some()
+            && compaction
+                .sessions
+                .media_setup_needed(session_ref, &facts)
+                .map_err(unavailable)?
+        {
+            compaction
+                .sessions
+                .setup(session_ref, &facts, route.as_ref(), &entries, self.now())
+                .await
+                .map_err(unavailable)?;
+        }
+        let route = self.ordered_ride_route(session_ref, route);
+        let deadline = if held_at_ms.is_some() {
+            crate::neutral::rides::DEADLINE_MS
+        } else {
+            crate::neutral::rides::REFUSAL_DEADLINE_MS
+        };
+        let outcome = compaction
+            .sessions
+            .media_ride(
+                session_ref,
+                &facts,
+                route.as_ref(),
+                &entries,
+                over,
+                deadline,
+            )
+            .await
+            .map_err(unavailable)?;
+        let Some(view) = outcome.and_then(|outcome| outcome.view) else {
+            return Ok(None);
+        };
+        let version = view.version;
+        let cut = crate::neutral::views::cut_through(&view).cloned();
+        self.compaction_answer_for(
+            &facts.provider,
+            session_ref,
+            cortexkit_role_compaction::ops::SESSION_APPLY_VIEW,
+            json!({"view": view}),
+        )
+        .await?;
+        let Some(at_ms) = held_at_ms else {
+            return Ok(None);
+        };
+        let (_, entries, window) = self
+            .compaction_transcript_as(session_ref, session, Read::Window(cut.as_deref()))
+            .await?;
+        let applied = compaction
+            .sessions
+            .apply_media_ride_view(session_ref, &facts, version, &entries, window.as_ref())
+            .await
+            .map_err(unavailable)?;
+        if let Some(runner) = self.self_ref.upgrade() {
+            runner.compaction_wrote(session_ref);
+        }
+        if let Some((plan, render_epoch)) = applied {
+            let estimate = crate::neutral::plan::request_tokens_sized(
+                &entries,
+                &plan,
+                None,
+                Default::default(),
+            );
+            compaction
+                .sessions
+                .rendered_from(session_ref, at_ms, &entries, plan.shown(&entries), estimate)
+                .await
+                .map_err(unavailable)?;
+            return Ok(Some(super::media_limits::Answer::View {
+                plan,
+                render_epoch,
+                view_version: version,
+            }));
+        }
+        Ok(None)
+    }
+
+    pub(crate) fn media_refused(
+        &self,
+        session_ref: &str,
+        over: cortexkit_role_compaction::media::MediaOver,
+    ) {
+        let Some(runner) = self.self_ref.upgrade() else {
+            return;
+        };
+        let reference = session_ref.to_owned();
+        tokio::spawn(async move {
+            let ride = async {
+                let _activity = runner
+                    .move_activity(&reference, crate::agent_data::freeze::Work::Compaction)?;
+                if let Some(session) = runner.session(&reference)? {
+                    runner
+                        .ride_for_media(&reference, &session, vec![over], None)
+                        .await?;
+                }
+                Ok::<_, Refusal>(())
+            };
+            if let Err(refusal) = ride.await {
+                tracing::warn!(target: "compaction", session = %reference, error = %refusal.message,
+                    "compaction ride after provider media refusal failed");
+            }
+        });
     }
 
     /// One call of the session's compaction provider on its `compaction-runner/v1` route.

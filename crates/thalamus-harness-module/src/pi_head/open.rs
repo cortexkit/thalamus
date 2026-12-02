@@ -809,7 +809,7 @@ impl Endpoint {
                 } else {
                     None
                 };
-                return match offered {
+                let mut surface = match offered {
                     Some(surface) => Ok(surface),
                     None => self.runner.run_start_surface(reference).await,
                 }
@@ -853,7 +853,11 @@ impl Endpoint {
                         )
                         .map_err(|_| "shim_unavailable")?;
                     Ok(surface)
-                });
+                })?;
+                if let Some(media) = self.runner.request_media_limits(reference).await {
+                    surface["media_limits"] = media;
+                }
+                return Ok(surface);
             }
             shim_v4::PI_SURFACE_CONFIRM => {
                 return self.confirm_surface(reference, session, &value).await
@@ -1145,6 +1149,9 @@ impl Endpoint {
             Err(reason) => return Ok(json!({"refused": reason})),
         }
         phases.mark("bring_in");
+        if value.get("ask").is_some() {
+            return Ok(self.runner.answer_media_step_wire(reference, value).await);
+        }
         let limits = self
             .runner
             .pi_step_limits(reference)

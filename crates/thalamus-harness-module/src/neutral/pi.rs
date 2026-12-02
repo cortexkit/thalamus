@@ -249,6 +249,7 @@ pub fn inputs<'a>(
     results: &Results<'a>,
 ) -> InputsRef<'a> {
     InputsRef {
+        media_sizes: known.media_sizes.contains(mid),
         omitted: known.omitted.get(mid),
         host_parts: None,
         host_frames: None,
@@ -298,7 +299,11 @@ fn part(
             Seal::None,
             text(block["text"].as_str().unwrap_or_default())?,
         ),
-        "image" => (key.to_owned(), Seal::None, PartBody::File(image(block))),
+        "image" => (
+            key.to_owned(),
+            Seal::None,
+            PartBody::File(image(block, known.media_sizes.contains(mid))),
+        ),
         "thinking" => {
             let visible = block["thinking"].as_str().unwrap_or_default();
             // The seal is part of the entry digest the compaction provider keeps. Only
@@ -326,7 +331,12 @@ fn part(
         }
         "toolCall" => {
             let call_id = block["id"].as_str().unwrap_or(key).to_owned();
-            let tool = tool(block, results.get(&(mid, call_id.as_str())).copied(), known);
+            let tool = tool(
+                block,
+                results.get(&(mid, call_id.as_str())).copied(),
+                known,
+                known.media_sizes.contains(mid),
+            );
             (call_id, Seal::None, PartBody::Tool(tool))
         }
         other => (
@@ -342,7 +352,7 @@ fn part(
 /// answer Pi gives a call it closed without one ([`results_in_runs`]), when there is one
 /// yet. Pi sends the result's text blocks and images; the text blocks are joined
 /// into the output with a newline between them.
-fn tool(call: &Value, result: Option<&Value>, known: &Known) -> ToolPart {
+fn tool(call: &Value, result: Option<&Value>, known: &Known, media_sizes: bool) -> ToolPart {
     let call_id = call["id"].as_str().unwrap_or_default().to_owned();
     let (status, output, attachments) = match result {
         None => (ToolStatus::Running, None, Vec::new()),
@@ -365,7 +375,10 @@ fn tool(call: &Value, result: Option<&Value>, known: &Known) -> ToolPart {
                 .enumerate()
                 .filter(|(_, block)| block["type"] == "image")
                 .map(|(index, block)| {
-                    Attachment::new(index.to_string(), AttachmentItem::File(image(block)))
+                    Attachment::new(
+                        index.to_string(),
+                        AttachmentItem::File(image(block, media_sizes)),
+                    )
                 })
                 .collect();
             let status = if result["isError"] == true {
@@ -395,11 +408,15 @@ fn tool(call: &Value, result: Option<&Value>, known: &Known) -> ToolPart {
 }
 
 /// An image block, which Pi carries as base64 bytes.
-fn image(block: &Value) -> FileMedia {
+fn image(block: &Value, media_sizes: bool) -> FileMedia {
     let data = block["data"].as_str().unwrap_or_default();
     let padding = data.bytes().rev().take_while(|&b| b == b'=').count() as u64;
     let size = (data.len() as u64 / 4 * 3).checked_sub(padding);
-    FileMedia::inline(block["mimeType"].as_str().unwrap_or_default(), size)
+    let mut media = FileMedia::inline(block["mimeType"].as_str().unwrap_or_default(), size);
+    if media_sizes {
+        super::media::describe(&mut media, Some(data));
+    }
+    media
 }
 
 /// The counts Pi stored for an assistant step. Pi stores all four as 0 when the provider

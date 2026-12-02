@@ -430,6 +430,16 @@ pub trait GatewaySessions: Send + Sync {
     /// the turn on it.
     fn provider_refused_as_too_long(&self, _session_ref: &str, _message: &str) {}
 
+    /// Remember the last response's media refusal, if one was recognized, before
+    /// the provider's body goes back to Claude Code. Other responses clear it.
+    fn provider_media_answered(
+        &self,
+        _session_ref: &str,
+        _status: u16,
+        _refusal: Option<(String, cortexkit_role_compaction::media::MediaOver)>,
+    ) {
+    }
+
     /// The render plan for one main-thread request. Asked before the credential is
     /// chosen, so a refusal costs no account.
     async fn render_plan(&self, _session_ref: &str, _request: &MainRequest<'_>) -> RenderPlan {
@@ -571,6 +581,13 @@ pub trait GatewaySessions: Send + Sync {
         _account: Option<&str>,
     ) -> Result<Option<(crate::neutral::plan::HostPlan, u32, Option<u64>)>, String> {
         Ok(None)
+    }
+
+    /// Ask about the media in this held request, without forwarding it or
+    /// recording another model step. The caller must rerender any returned view.
+    #[allow(dead_code)] // Called by the gateway's request media check.
+    async fn media_step_ask(&self, _session_ref: &str, _body: &Value) -> Value {
+        json!({"media_outcome":"refused", "refused":"shim_unavailable"})
     }
 
     /// The gateway couldn't render the edits view `view_version` makes to part `part` of
@@ -1305,13 +1322,15 @@ async fn serve(
     );
     // A 400's body is read for the provider's words on a length refusal; a 401 or 403 from
     // a company gateway for its code. Every other response streams through unread.
-    let (response, provider_code, too_long) = if status == StatusCode::BAD_REQUEST {
-        let (response, too_long) = refused::length_refusal(response).await?;
-        (response, None, too_long)
+    let (response, provider_code, too_long, media) = if status == StatusCode::BAD_REQUEST
+        || crate::neutral::media_refusal::observes_status(status.as_u16())
+    {
+        let (response, too_long, media) = refused::limit_refusal(response).await?;
+        (response, None, too_long, media)
     } else {
         let (response, provider_code) =
             vault_upstream::auth_response(response, &chosen.lease).await;
-        (response, provider_code, None)
+        (response, provider_code, None, None)
     };
     let retry_after_secs = if chosen.lease.upstream.gateway() {
         credential::gateway_retry_wait_secs(status.as_u16(), response.headers(), now)
@@ -1324,6 +1343,11 @@ async fn serve(
             .sessions
             .provider_refused_as_too_long(&hosted.session_ref, message);
     }
+    state.sessions.provider_media_answered(
+        &hosted.session_ref,
+        status.as_u16(),
+        media.map(|media| (media.message, media.over)),
+    );
     state.sessions.provider_answered(
         &hosted.session_ref,
         status.as_u16(),

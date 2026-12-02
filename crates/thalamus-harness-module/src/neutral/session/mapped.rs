@@ -70,6 +70,7 @@ pub struct Scope {
 /// needlessly, never reuse a stale entry.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Inputs {
+    pub media_sizes: bool,
     pub omitted: Option<std::collections::HashSet<String>>,
     pub host_parts: Option<Vec<cortexkit_role_llm_runner::read::HostPart>>,
     pub host_frames: Option<crate::neutral::FrameFacts>,
@@ -85,6 +86,7 @@ pub struct Inputs {
 /// them, so a kept entry is checked without copying anything.
 #[derive(Debug, Default)]
 pub struct InputsRef<'a> {
+    pub media_sizes: bool,
     pub omitted: Option<&'a std::collections::HashSet<String>>,
     pub host_parts: Option<&'a Vec<cortexkit_role_llm_runner::read::HostPart>>,
     pub host_frames: Option<&'a crate::neutral::FrameFacts>,
@@ -98,7 +100,8 @@ pub struct InputsRef<'a> {
 
 impl Inputs {
     fn matches(&self, now: &InputsRef<'_>) -> bool {
-        self.notice.as_ref() == now.notice
+        self.media_sizes == now.media_sizes
+            && self.notice.as_ref() == now.notice
             && self.omitted.as_ref() == now.omitted
             && self.host_parts.as_ref() == now.host_parts
             && self.host_frames.as_ref() == now.host_frames
@@ -118,6 +121,7 @@ impl Inputs {
 impl InputsRef<'_> {
     fn to_owned(&self) -> Inputs {
         Inputs {
+            media_sizes: self.media_sizes,
             omitted: self.omitted.cloned(),
             host_parts: self.host_parts.cloned(),
             host_frames: self.host_frames.cloned(),

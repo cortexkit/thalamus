@@ -255,6 +255,7 @@ pub fn inputs<'a>(
     results: &HashMap<String, &'a Value>,
 ) -> InputsRef<'a> {
     InputsRef {
+        media_sizes: known.media_sizes.contains(mid),
         pi_encrypted: false,
         omitted: None,
         host_parts: known.host_parts.get(mid),
@@ -320,7 +321,10 @@ fn part(
     let id = part_id(at, block)?;
     let (seal, body) = match block["type"].as_str().unwrap_or_default() {
         "text" => return text_part(&id, block["text"].as_str().unwrap_or_default(), role),
-        "image" | "document" => (Seal::None, PartBody::File(media(block))),
+        "image" | "document" => (
+            Seal::None,
+            PartBody::File(media(block, known.media_sizes.contains(mid))),
+        ),
         "thinking" => {
             let visible = block["thinking"].as_str().unwrap_or_default();
             let signed = block["signature"].as_str().is_some_and(|s| !s.is_empty());
@@ -343,7 +347,13 @@ fn part(
             let key = call_key(mid, &id);
             (
                 Seal::None,
-                PartBody::Tool(tool(block, results.get(&key).copied(), known, &key)),
+                PartBody::Tool(tool(
+                    block,
+                    results.get(&key).copied(),
+                    known,
+                    &key,
+                    known.media_sizes.contains(mid),
+                )),
             )
         }
         other => (
@@ -357,7 +367,13 @@ fn part(
 /// A `tool_use` block with its `tool_result`, when the history holds it yet. Claude Code
 /// sends the result's text blocks and images; the text blocks are joined into the output
 /// with a newline between them.
-fn tool(call: &Value, result: Option<&Value>, known: &Known, key: &str) -> ToolPart {
+fn tool(
+    call: &Value,
+    result: Option<&Value>,
+    known: &Known,
+    key: &str,
+    media_sizes: bool,
+) -> ToolPart {
     let (status, output, attachments) = match result {
         None => (ToolStatus::Running, None, Vec::new()),
         Some(result) => {
@@ -377,7 +393,10 @@ fn tool(call: &Value, result: Option<&Value>, known: &Known, key: &str) -> ToolP
                 .enumerate()
                 .filter(|(_, block)| matches!(block["type"].as_str(), Some("image" | "document")))
                 .map(|(index, block)| {
-                    Attachment::new(index.to_string(), AttachmentItem::File(media(block)))
+                    Attachment::new(
+                        index.to_string(),
+                        AttachmentItem::File(media(block, media_sizes)),
+                    )
                 })
                 .collect();
             let status = if result["is_error"] == true {
@@ -406,7 +425,7 @@ fn tool(call: &Value, result: Option<&Value>, known: &Known, key: &str) -> ToolP
 }
 
 /// An image or document block: inline base64 bytes, or a reference (a URL or a file id).
-fn media(block: &Value) -> FileMedia {
+fn media(block: &Value, media_sizes: bool) -> FileMedia {
     let source = &block["source"];
     let mime = source["media_type"]
         .as_str()
@@ -418,7 +437,12 @@ fn media(block: &Value) -> FileMedia {
         Some("base64") => {
             let data = source["data"].as_str().unwrap_or_default();
             let padding = data.bytes().rev().take_while(|&b| b == b'=').count() as u64;
-            FileMedia::inline(mime, (data.len() as u64 / 4 * 3).checked_sub(padding))
+            let mut media =
+                FileMedia::inline(mime, (data.len() as u64 / 4 * 3).checked_sub(padding));
+            if media_sizes {
+                super::media::describe(&mut media, Some(data));
+            }
+            media
         }
         Some("text") => FileMedia::inline(
             mime,

@@ -151,6 +151,7 @@ fn facts(fills: StepFills) -> Facts {
         preset: "head".into(),
         model: ModelRef::new("anthropic", "claude-opus-5-5"),
         preserved_reasoning: None,
+        media: None,
         context_window: 1_000_000,
         output_reserve: 32_000,
         surface: None,

@@ -22,6 +22,8 @@ use cortexkit_role_compaction::view::AppliedView;
 pub mod claude_code;
 pub mod counts;
 pub mod length_refusal;
+pub mod media;
+pub(crate) mod media_refusal;
 pub mod notices;
 pub mod opencode2;
 pub mod pi;
@@ -39,6 +41,8 @@ pub mod views;
 /// What the runner records about a session's messages that the host does not store.
 #[derive(Clone, Debug, Default)]
 pub struct Known {
+    /// Messages created at or after their session's media-size boundary.
+    pub media_sizes: HashSet<String>,
     /// Raw journal-derived host facts, keyed as the served message's parts are. Each
     /// host's entry mapping chooses which facts belong on its compaction entries.
     pub host_parts: HashMap<String, Vec<cortexkit_role_llm_runner::read::HostPart>>,

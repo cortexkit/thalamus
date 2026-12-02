@@ -99,7 +99,7 @@ pub fn entry(
     let (role, parts) = match kind {
         "compaction" | "idle" | "agent-switched" => return Ok(None),
         "shell" if row["metadata"]["background"] == true => return Ok(None),
-        "user" => (Role::User, user_parts(row)),
+        "user" => (Role::User, user_parts(row, known.media_sizes.contains(id))),
         "synthetic" | "skill" => (Role::User, text_part("text", row["text"].as_str())),
         "system" => (Role::System, text_part("text", row["text"].as_str())),
         "location-switched" => {
@@ -160,6 +160,7 @@ pub fn entry(
 /// each tool call's result, by the key [`tool`] reads them under.
 pub fn inputs<'a>(mid: &str, entry: Option<&Entry>, known: &'a Known) -> InputsRef<'a> {
     InputsRef {
+        media_sizes: known.media_sizes.contains(mid),
         pi_encrypted: false,
         omitted: known.omitted.get(mid),
         host_parts: None,
@@ -198,7 +199,7 @@ fn shell_text(row: &Value) -> String {
     )
 }
 
-fn user_parts(row: &Value) -> Vec<Part> {
+fn user_parts(row: &Value, media_sizes: bool) -> Vec<Part> {
     let mut out = Vec::new();
     for (index, skill) in array(&row["skills"]).iter().enumerate() {
         if let Some(text) = skill["text"].as_str() {
@@ -216,7 +217,7 @@ fn user_parts(row: &Value) -> Vec<Part> {
                 text: attachment_text(file).into(),
             },
             _ if mime.starts_with("image/") || mime == "application/pdf" => {
-                PartBody::File(media(file))
+                PartBody::File(media(file, media_sizes))
             }
             _ => continue,
         };
@@ -261,14 +262,19 @@ fn decode_base64_text(data: &str) -> String {
         .unwrap_or_default()
 }
 
-fn media(file: &Value) -> FileMedia {
+fn media(file: &Value, media_sizes: bool) -> FileMedia {
     let data = file["data"].as_str().unwrap_or_default();
     let inline = file["source"]["type"] == "inline" || !data.is_empty();
-    let size = inline.then(|| (data.len() as u64 / 4) * 3 - padding(data));
+    let size = inline
+        .then(|| (data.len() as u64 / 4) * 3)
+        .and_then(|n| n.checked_sub(padding(data)));
     let mut media = FileMedia::inline(file["mime"].as_str().unwrap_or_default(), size);
     media.name = file["name"].as_str().map(str::to_owned);
     if !inline {
         media.transport = Transport::Reference;
+    }
+    if media_sizes && inline {
+        super::media::describe(&mut media, Some(data));
     }
     media
 }
@@ -355,7 +361,7 @@ fn tool(mid: &str, item: &Value, known: &Known) -> ToolPart {
         status,
     )
     .with_provider_executed(item["executed"] == true)
-    .with_attachments(attachments(content))
+    .with_attachments(attachments(content, known.media_sizes.contains(mid)))
     .with_delivered(known.delivered.get(&call_key).cloned().unwrap_or_default());
     if let Some(output) = output {
         part = part
@@ -385,7 +391,7 @@ fn error_text(error: &Value) -> String {
 }
 
 /// A result's media blocks, which the model is sent beside its text.
-fn attachments(content: &[Value]) -> Vec<Attachment> {
+fn attachments(content: &[Value], media_sizes: bool) -> Vec<Attachment> {
     content
         .iter()
         .enumerate()
@@ -395,10 +401,12 @@ fn attachments(content: &[Value]) -> Vec<Attachment> {
                 .as_str()
                 .or_else(|| block["mediaType"].as_str())
                 .unwrap_or_default();
-            Attachment::new(
-                index.to_string(),
-                AttachmentItem::File(FileMedia::inline(mime, None)),
-            )
+            let mut media = FileMedia::inline(mime, None);
+            if media_sizes {
+                let uri = block["uri"].as_str().filter(|uri| uri.starts_with("data:"));
+                super::media::describe(&mut media, uri.or_else(|| block["data"].as_str()));
+            }
+            Attachment::new(index.to_string(), AttachmentItem::File(media))
         })
         .collect()
 }

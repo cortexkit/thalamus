@@ -1783,6 +1783,7 @@ impl Runner {
         let mut compaction_item = None;
         let mut interactive = true;
         let mut plan_model = None;
+        let mut serving_facts = None;
         let limits = super::run_params::parse(&object)?;
         let mut step_items = Vec::new();
         // The session's cache policy (`cache_policy`): a planless session's own `cache`,
@@ -1868,6 +1869,13 @@ impl Runner {
                         project_root,
                     )
                     .await?;
+                if let Some((provider, model)) =
+                    super::head_selection::named(&Value::Object(plan.clone()))
+                {
+                    serving_facts = self
+                        .session_io_host(session_ref, guard, self.serving_facts(&provider, &model))
+                        .await?;
+                }
                 let provider = self.plans.clone().ok_or_else(|| {
                     let provider = spec
                         .tool_items
@@ -2216,6 +2224,7 @@ impl Runner {
             launches: 1,
             expired_at: None,
             compaction: compaction_item,
+            serving_facts,
             lineage_generation: self.store.lineage_floor(),
             host_model: launched.model,
             head_selection: {

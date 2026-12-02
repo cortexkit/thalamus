@@ -125,6 +125,7 @@ pub struct Facts {
     pub preset: String,
     pub model: ModelRef,
     pub preserved_reasoning: Option<bool>,
+    pub media: Option<cortexkit_role_compaction::media::MediaLimits>,
     pub context_window: u64,
     pub output_reserve: u64,
     /// The token counts of the system text and tool definitions the runner handed the
@@ -239,6 +240,32 @@ fn tool_tokens_for(
 }
 
 impl Facts {
+    fn serving_route(&self) -> (String, String, String) {
+        (
+            self.provider.clone(),
+            self.model.provider.clone(),
+            self.model.model.clone(),
+        )
+    }
+
+    fn serving_route_matches(&self, route: &(String, String, String)) -> bool {
+        route.0 == self.provider && route.1 == self.model.provider && route.2 == self.model.model
+    }
+
+    fn media_for(&self, setup: &super::store::SetupState) -> bool {
+        setup
+            .media_route
+            .as_ref()
+            .is_some_and(|route| self.serving_route_matches(route))
+    }
+
+    fn project_media(&self, mut conditions: Conditions, declared: bool) -> Conditions {
+        conditions.rules = conditions
+            .rules
+            .with_media_limits(self.media.clone(), declared);
+        conditions
+    }
+
     fn rules(&self) -> ProviderRules {
         super::setup::rules(&self.model.model, self.preserved_reasoning)
     }
@@ -899,8 +926,13 @@ impl Compaction {
                     "the catalog couldn't say whether the compaction provider takes the signed floor; it isn't sent until the next Setup");
                 false
             });
+        let media_declared = route
+            .provides(cortexkit_role_compaction::COMPACTION_MEDIA_LIMITS_PROVIDES)
+            .await
+            .unwrap_or(false);
         let mut request =
-            super::setup::request(&facts.setup_session(signed_floor), applied, newest, now_ms);
+            super::setup::request(&facts.setup_session(signed_floor), applied, newest, now_ms)
+                .with_media_limits(facts.media.clone(), media_declared);
         if let Some(seq) = statement_seq {
             request = request.with_statement_order(generation.clone(), seq, true)?;
         }
@@ -956,6 +988,7 @@ impl Compaction {
         match &outcome {
             SetupOutcome::Ready => {
                 stored.setup.ready = true;
+                stored.setup.media_route = media_declared.then(|| facts.serving_route());
                 stored.setup.failed_at_ms = None;
                 stored.outbox.set_up(named);
                 self.setups
@@ -1414,12 +1447,146 @@ impl Compaction {
         entries: &[Entry],
         request_tokens: Option<u64>,
     ) -> Result<provider::RideOutcome, String> {
+        Ok(self
+            .limit_ride(session_ref, facts, route, entries, request_tokens, None)
+            .await?
+            .expect("a length refusal does not require the media declaration"))
+    }
+
+    pub(crate) async fn media_ride(
+        &self,
+        session_ref: &str,
+        facts: &Facts,
+        route: &dyn Route,
+        entries: &[Entry],
+        media_over: Vec<cortexkit_role_compaction::media::MediaOver>,
+        deadline_ms: u64,
+    ) -> Result<Option<provider::RideOutcome>, String> {
+        self.limit_ride(
+            session_ref,
+            facts,
+            route,
+            entries,
+            None,
+            Some((media_over, deadline_ms)),
+        )
+        .await
+    }
+
+    pub(crate) fn media_setup_needed(
+        &self,
+        session_ref: &str,
+        facts: &Facts,
+    ) -> Result<bool, String> {
+        let setup = self.read(session_ref)?.setup;
+        Ok(!setup.ready
+            || setup
+                .media_route
+                .as_ref()
+                .is_some_and(|route| !facts.serving_route_matches(route)))
+    }
+
+    /// Apply a view a held media request just received. An out-of-band provider
+    /// refusal only queues its view; the next ordinary step applies it instead.
+    pub(crate) async fn apply_media_ride_view(
+        &self,
+        session_ref: &str,
+        facts: &Facts,
+        version: u64,
+        entries: &[Entry],
+        window: Option<&WindowBase>,
+    ) -> Result<Option<(HostPlan, u32)>, String> {
+        let _guard = self.lock(session_ref).lock_owned().await;
+        let mut stored = self.load(session_ref)?;
+        let rules = facts.rules();
+        if stored
+            .views
+            .pending
+            .as_ref()
+            .is_some_and(|view| view.version == version)
+        {
+            let refusal = Views::refuse_pending_before_numbers(
+                &mut stored.views,
+                entries,
+                window,
+                facts.unknown_through.as_deref(),
+            )
+            .or_else(|| {
+                Views::at_step_boundary_shared(
+                    &mut stored.views,
+                    entries,
+                    window,
+                    &rules,
+                    facts.check_floor_for_view(&rules),
+                )
+            });
+            if let Some((version, refusal)) = refusal {
+                log_refused(session_ref, version, &refusal, "media ride answer");
+                stored.outbox.event(Event::ViewRefused { version, refusal });
+            }
+            Views::rebase_shared(&mut stored.views, entries, window);
+            clear_answered_refusal(session_ref, &mut stored);
+            if stored
+                .views
+                .applied
+                .as_ref()
+                .is_some_and(|view| view.version == version)
+            {
+                stored.promote_floor = facts.promoted_floor(&rules);
+            }
+        }
+        let plan = if stored
+            .views
+            .applied
+            .as_ref()
+            .is_some_and(|view| view.version == version)
+        {
+            let rendering = stored.views.rendering_rules(&facts.model.model, &rules);
+            super::plan::host_plan(
+                entries,
+                stored.views.served().as_deref(),
+                stored.views.applied_plan_version(),
+                window,
+                &rendering,
+                facts.floor_after_promotion(stored.promote_floor.as_ref()),
+            )
+            .ok()
+            .map(|plan| (plan, stored.views.applied_render_epoch()))
+        } else {
+            None
+        };
+        self.save(session_ref, &mut stored)?;
+        if plan.is_some() {
+            let after = entries
+                .last()
+                .map(|entry| entry.ordinal)
+                .or_else(|| window.map(|base| base.ordinal))
+                .unwrap_or(0);
+            self.steps.record(session_ref, after, Some(version));
+        }
+        Ok(plan)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn limit_ride(
+        &self,
+        session_ref: &str,
+        facts: &Facts,
+        route: &dyn Route,
+        entries: &[Entry],
+        request_tokens: Option<u64>,
+        media: Option<(Vec<cortexkit_role_compaction::media::MediaOver>, u64)>,
+    ) -> Result<Option<provider::RideOutcome>, String> {
         // The provider may read the session's history to answer.
         self.provider_reads(session_ref);
         // Read in one locked section with the ride's stamp, as a step's ride reads them.
-        let (reading, order, applied, moved, floor_declared, generation) = {
+        let (reading, order, applied, moved, floor_declared, generation, media_declared) = {
             let _guard = self.lock(session_ref).lock_owned().await;
             let stored = self.load(session_ref)?;
+            let media_declared = facts.media_for(&stored.setup);
+            if media.is_some() && (!stored.setup.ready || !media_declared) {
+                return Ok(None);
+            }
             let order = self.statement_order(session_ref)?;
             (
                 self.steps.of(session_ref),
@@ -1428,25 +1595,33 @@ impl Compaction {
                 stored.views.moved.clone(),
                 stored.setup.signed_floor,
                 self.setup_generation(session_ref),
+                media_declared,
             )
         };
-        let mut conditions = facts.conditions(entries, moved.as_ref(), &reading, floor_declared);
+        let mut conditions = facts.project_media(
+            facts.conditions(entries, moved.as_ref(), &reading, floor_declared),
+            media_declared,
+        );
         if let Some((epoch, seq)) = order {
             conditions = conditions.with_statement_order(epoch, seq, true)?;
         }
-        let mut request = RideRequest::new(
-            vec![cortexkit_role_compaction::ride::RideCause::OverLimit],
-            super::rides::REFUSAL_DEADLINE_MS,
-            conditions,
-        );
+        let mut request = if let Some((over, deadline)) = media {
+            RideRequest::new(Vec::new(), deadline, conditions).with_media_over(Some(over), true)
+        } else {
+            RideRequest::new(
+                vec![cortexkit_role_compaction::ride::RideCause::OverLimit],
+                super::rides::REFUSAL_DEADLINE_MS,
+                conditions,
+            )
+        };
         if let Some(applied) = applied {
             request = request.with_applied_view(applied);
         }
         if let Some(tokens) = request_tokens {
             request = request.with_request_tokens(tokens);
         }
-        tracing::info!(target: "compaction", session = session_ref, ?request_tokens,
-            "asked the compaction provider for a view after a model provider's length refusal");
+        tracing::info!(target: "compaction", session = session_ref, ?request_tokens, causes = ?request.causes,
+            "asked the compaction provider for a view for a request over a limit");
         let started = std::time::Instant::now();
         let outcome = provider::ride(route, &request).await;
         if outcome.absence == Some(crate::absent::Absence::Away) {
@@ -1457,7 +1632,7 @@ impl Compaction {
         tracing::info!(target: "compaction", session = session_ref,
             elapsed_ms = crate::logging::elapsed_ms(started),
             with_view = outcome.view.is_some(), setup_required = outcome.setup_required,
-            "compaction ride after a length refusal round trip");
+            "compaction ride for a request over a limit round trip");
         if outcome.setup_required {
             let _guard = self.lock(session_ref).lock_owned().await;
             let mut stored = self.load(session_ref)?;
@@ -1466,7 +1641,7 @@ impl Compaction {
                 self.save(session_ref, &mut stored)?;
             }
         }
-        Ok(outcome)
+        Ok(Some(outcome))
     }
 
     /// The ride sent right after the session's length refusal brought a view the runner
@@ -1763,6 +1938,7 @@ impl Compaction {
                 stored.setup.signed_floor,
                 notes_declared.unwrap_or(stored.setup.notes_tokens),
             );
+            let conditions = facts.project_media(conditions, facts.media_for(&stored.setup));
             let counting = self.counts.counting(&facts.model);
             let speaks_for = stored.setup.entry_speaks_for;
             let was_dirty = stored.outbox.dirty;
@@ -1970,7 +2146,12 @@ impl Compaction {
                 });
             self.save(session_ref, &mut stored)?;
             (
-                stored.setup.ready,
+                stored.setup.ready
+                    && stored
+                        .setup
+                        .media_route
+                        .as_ref()
+                        .is_none_or(|route| facts.serving_route_matches(route)),
                 stored.setup.failed_at_ms,
                 stored.views.applied_name(),
                 stored.views.applied.clone(),
@@ -2110,19 +2291,23 @@ impl Compaction {
                 // would let a notice built in between carry a higher stamp with an older
                 // reading than this ride's. Taken after a Setup this step made, it is
                 // above that Setup's stamp and beside that Setup's epoch.
-                let (reading, ride_order, ride_applied, generation) = {
+                let (reading, ride_order, ride_applied, generation, media_declared) = {
                     let _guard = self.lock(session_ref).lock_owned().await;
-                    let ride_applied = self.load(session_ref)?.views.applied_name();
+                    let stored = self.load(session_ref)?;
+                    let ride_applied = stored.views.applied_name();
                     let ride_order = self.statement_order(session_ref)?;
                     (
                         self.steps.of(session_ref),
                         ride_order,
                         ride_applied,
                         self.setup_generation(session_ref),
+                        facts.media_for(&stored.setup),
                     )
                 };
-                let mut conditions =
-                    facts.conditions(entries, moved.as_ref(), &reading, floor_declared);
+                let mut conditions = facts.project_media(
+                    facts.conditions(entries, moved.as_ref(), &reading, floor_declared),
+                    media_declared,
+                );
                 if let Some((epoch, seq)) = ride_order {
                     conditions = conditions.with_statement_order(epoch, seq, true)?;
                 }

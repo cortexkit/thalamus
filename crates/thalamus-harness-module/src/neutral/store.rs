@@ -119,6 +119,9 @@ pub struct SetupState {
     /// session.
     #[serde(default)]
     pub ready: bool,
+    /// Compaction provider, serving provider and serving model at the last media Setup.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_route: Option<(String, String, String)>,
     /// When the last Setup failed or was refused, so the next one waits for the next
     /// step instead of being sent in a loop.
     #[serde(default, skip_serializing_if = "Option::is_none")]

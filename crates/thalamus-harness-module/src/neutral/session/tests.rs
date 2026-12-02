@@ -92,6 +92,7 @@ fn facts() -> Facts {
         preset: "head".into(),
         model: opus(),
         preserved_reasoning: None,
+        media: None,
         context_window: 200_000,
         output_reserve: 32_000,
         surface: None,

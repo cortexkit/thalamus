@@ -169,6 +169,7 @@ fn rendering() -> Rendering {
         max_tokens: None,
         generation: None,
         effort_keeps_cache: false,
+        media_limits: None,
         cache_ttl: None,
         account: None,
     }

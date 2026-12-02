@@ -10,6 +10,7 @@ type Pause = (oneshot::Sender<()>, oneshot::Receiver<()>);
 pub(crate) struct Fusiform {
     pub fact: Mutex<Option<bool>>,
     pub preserved_reasoning: Mutex<Option<bool>>,
+    pub media: Mutex<serde_json::Map<String, Value>>,
     pub down: AtomicBool,
     version: AtomicI64,
     pub calls: Mutex<Vec<Value>>,
@@ -35,7 +36,18 @@ impl Transport for Fusiform {
         let version = self.version.load(Ordering::SeqCst);
         let response = match body["name"].as_str() {
             Some("catalog.get") => {
-                assert_eq!(args["fact_prefixes"], json!([FACT, PRESERVED_REASONING]));
+                assert_eq!(
+                    args["fact_prefixes"],
+                    json!([
+                        FACT,
+                        PRESERVED_REASONING,
+                        IMAGE_COUNT,
+                        IMAGE_EDGE,
+                        REQUEST_BYTES,
+                        IMAGE_BYTES,
+                        IMAGE_FORMATS
+                    ])
+                );
                 let key = format!(
                     "{}/{}",
                     args["provider_id"].as_str().unwrap(),
@@ -49,6 +61,10 @@ impl Transport for Fusiform {
                 if let Some(preserved) = *self.preserved_reasoning.lock().unwrap() {
                     facts[PRESERVED_REASONING] = json!(preserved);
                 }
+                facts
+                    .as_object_mut()
+                    .unwrap()
+                    .extend(self.media.lock().unwrap().clone());
                 json!({"source":"models.dev", "resolved_at_ms":1, "catalog_version":version,
                     "models": {(key):facts}})
             }
@@ -58,6 +74,59 @@ impl Transport for Fusiform {
         };
         Ok(serde_json::to_vec(&response).unwrap())
     }
+}
+
+#[tokio::test]
+async fn media_catalog_facts_freeze_for_the_route_and_absence_is_unknown() {
+    let harness = stand_in::fixture();
+    start(&harness).await;
+    let reference = stand_in::owner().session_ref().unwrap();
+    let legacy = harness.runner.session(&reference).unwrap().unwrap();
+    assert!(legacy.serving_facts.is_none());
+    let fusiform = Arc::new(Fusiform::default());
+    let catalog = Catalog::new(fusiform.clone());
+    harness.runner.set_effort_catalog(catalog.clone());
+    *fusiform.media.lock().unwrap() = json!({
+        (IMAGE_COUNT): 20, (COUNTED_KINDS): ["image", "document"],
+        "limit.image_long_edge_px.above_images.8": 2000,
+        "limit.image_long_edge_px.above_images.2": 3000,
+        (IMAGE_BYTES): 5000, (IMAGE_FORMATS): ["png", "jpeg"],
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+    let frozen = harness
+        .runner
+        .frozen_serving_facts(&reference, &legacy, "anthropic", "opus")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        serde_json::to_value(&frozen.media).unwrap(),
+        json!({
+            "request":{"count":{"max":20,"kinds":["document","image"]},
+                "long_edge_above":[{"above":2,"px":3000},{"above":8,"px":2000}]},
+            "image_bytes":5000,"image_formats":["png","jpeg"],
+        })
+    );
+    *fusiform.media.lock().unwrap() = Default::default();
+    fusiform.version.store(1, Ordering::SeqCst);
+    catalog.poll().await;
+    let unchanged = harness
+        .runner
+        .frozen_serving_facts(&reference, &legacy, "anthropic", "opus")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(unchanged, frozen);
+    let switched = harness
+        .runner
+        .frozen_serving_facts(&reference, &legacy, "other", "opus")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(switched.media, MediaFacts::default());
+    assert_eq!(fusiform.calls.lock().unwrap().len(), 3);
 }
 
 #[tokio::test]

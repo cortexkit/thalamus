@@ -86,6 +86,7 @@ fn facts() -> Facts {
         preset: "head".into(),
         model: ModelRef::new("example-provider", "example-model").with_variant("standard"),
         preserved_reasoning: None,
+        media: None,
         context_window: 32_768,
         output_reserve: 4_096,
         surface: None,

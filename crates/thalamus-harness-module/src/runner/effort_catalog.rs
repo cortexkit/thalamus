@@ -2,6 +2,7 @@
 
 use super::{Refusal, RunRecord, Runner, SendRecord, SendState, SessionRecord};
 use crate::compaction::client::Transport;
+use cortexkit_role_compaction::media::{MediaCount, MediaKind, MediaLimits, MediaLongEdge};
 use fusiform_protocol::{CatalogGetResponse, StatusResponse};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
@@ -13,6 +14,13 @@ use std::{
 
 const FACT: &str = "capability.effort_change_cache";
 const PRESERVED_REASONING: &str = "capability.preserved_reasoning";
+const IMAGE_COUNT: &str = "limit.images_per_request";
+const COUNTED_KINDS: &str = "limit.images_per_request.counted_kinds";
+const IMAGE_EDGE: &str = "limit.image_long_edge_px";
+const IMAGE_EDGE_ABOVE: &str = "limit.image_long_edge_px.above_images.";
+const REQUEST_BYTES: &str = "limit.request_bytes";
+const IMAGE_BYTES: &str = "limit.image_bytes";
+const IMAGE_FORMATS: &str = "capability.image_formats";
 pub(crate) const MODULE: &str = "fusiform";
 const POLL: Duration = Duration::from_secs(15 * 60);
 const READ_BUDGET: Duration = Duration::from_secs(2);
@@ -23,10 +31,82 @@ pub(crate) struct Catalog {
     state: Mutex<State>,
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Default)]
 struct ModelFacts {
     effort_change_cache: bool,
     preserved_reasoning: Option<bool>,
+    media: MediaFacts,
+}
+
+/// A session's snapshot of the serving route, not a live catalog lookup. Even a
+/// successful catalog row with no supported facts must not fill in mid-session.
+#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+pub(super) struct ServingFacts {
+    pub provider: String,
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preserved_reasoning: Option<bool>,
+    #[serde(default)]
+    pub media: MediaFacts,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, serde::Deserialize, serde::Serialize)]
+pub(super) struct MediaFacts {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<MediaLimits>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_long_edge_px: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image_formats: Option<Vec<String>>,
+}
+
+impl MediaFacts {
+    fn from_catalog(row: Option<&std::collections::BTreeMap<String, Value>>) -> Self {
+        let Some(row) = row else {
+            return Self::default();
+        };
+        let number = |name| row.get(name).and_then(Value::as_u64);
+        let mut rules = MediaLimits::new();
+        if let Some(max) = number(IMAGE_COUNT) {
+            let kinds = row.get(COUNTED_KINDS).and_then(|kinds| {
+                let mut kinds: Vec<MediaKind> = serde_json::from_value(kinds.clone()).ok()?;
+                kinds.sort_unstable();
+                kinds.dedup();
+                Some(kinds)
+            });
+            rules = rules.with_count(MediaCount::new(max, kinds));
+        }
+        let edges: std::collections::BTreeMap<u64, u64> = row
+            .iter()
+            .filter_map(|(name, value)| {
+                Some((
+                    name.strip_prefix(IMAGE_EDGE_ABOVE)?.parse().ok()?,
+                    value.as_u64()?,
+                ))
+            })
+            .collect();
+        if !edges.is_empty() {
+            rules = rules.with_long_edge_above(
+                edges
+                    .into_iter()
+                    .map(|(above, px)| MediaLongEdge::new(above, px))
+                    .collect(),
+            );
+        }
+        if let Some(bytes) = number(REQUEST_BYTES) {
+            rules = rules.with_request_bytes(bytes);
+        }
+        Self {
+            request: (rules != MediaLimits::default()).then_some(rules),
+            image_bytes: number(IMAGE_BYTES),
+            image_long_edge_px: number(IMAGE_EDGE),
+            image_formats: row
+                .get(IMAGE_FORMATS)
+                .and_then(|value| serde_json::from_value(value.clone()).ok()),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -59,17 +139,17 @@ impl State {
 
     fn reusable(&self, row: &ModelRow, retry_if_away: bool) -> Option<ModelFacts> {
         if row.current == Some(self.revision) {
-            Some(row.facts)
+            Some(row.facts.clone())
         } else if !retry_if_away
             && row
                 .retry
                 .is_some_and(|(revision, at)| revision == self.revision && Instant::now() < at)
         {
-            // An outage must not delay every step. Only reasoning can use the last
+            // An outage must not delay every step. The serving rules can use the last
             // successful value; an effort change still assumes a cache miss.
             Some(ModelFacts {
                 effort_change_cache: false,
-                ..row.facts
+                ..row.facts.clone()
             })
         } else {
             None
@@ -166,7 +246,8 @@ impl Catalog {
             .call::<CatalogGetResponse>(
                 "catalog.get",
                 json!({
-                    "provider_id": provider, "model_id": model, "fact_prefixes": [FACT, PRESERVED_REASONING],
+                    "provider_id": provider, "model_id": model,
+                    "fact_prefixes": [FACT, PRESERVED_REASONING, IMAGE_COUNT, IMAGE_EDGE, REQUEST_BYTES, IMAGE_BYTES, IMAGE_FORMATS],
                 }),
             )
             .await
@@ -174,7 +255,7 @@ impl Catalog {
             let mut state = self.state.lock().unwrap();
             let row = state.row_mut(provider, model);
             row.retry = Some((revision, Instant::now() + RETRY));
-            return ModelFacts { effort_change_cache: false, ..row.facts };
+            return ModelFacts { effort_change_cache: false, ..row.facts.clone() };
         };
         let facts = reply.models.get(&format!("{provider}/{model}"));
         let fact = |key| {
@@ -185,6 +266,7 @@ impl Catalog {
         let facts = ModelFacts {
             effort_change_cache: fact(FACT) == Some(true),
             preserved_reasoning: fact(PRESERVED_REASONING),
+            media: MediaFacts::from_catalog(facts),
         };
         let mut state = self.state.lock().unwrap();
         // A poll or event can invalidate an in-flight read. Never give a run a true
@@ -196,16 +278,17 @@ impl Catalog {
         {
             return ModelFacts {
                 effort_change_cache: false,
-                preserved_reasoning: state
+                ..state
                     .row(provider, model)
-                    .and_then(|row| row.facts.preserved_reasoning),
+                    .map(|row| row.facts.clone())
+                    .unwrap_or_default()
             };
         }
         state.invalidate(Some(reply.catalog_version));
         let current = state.revision;
         let row = state.row_mut(provider, model);
         row.current = Some(current);
-        row.facts = facts;
+        row.facts = facts.clone();
         row.retry = None;
         facts
     }
@@ -251,6 +334,58 @@ impl Runner {
             .model_facts(provider, model, false)
             .await
             .preserved_reasoning
+    }
+
+    pub(super) async fn serving_facts(
+        &self,
+        provider: &str,
+        model: &str,
+    ) -> Option<Box<ServingFacts>> {
+        let facts = self
+            .effort_catalog
+            .get()?
+            .model_facts(provider, model, false)
+            .await;
+        Some(Box::new(ServingFacts {
+            provider: provider.to_owned(),
+            model: model.to_owned(),
+            preserved_reasoning: facts.preserved_reasoning,
+            media: facts.media,
+        }))
+    }
+
+    pub(super) async fn frozen_serving_facts(
+        &self,
+        reference: &str,
+        session: &SessionRecord,
+        provider: &str,
+        model: &str,
+    ) -> Result<Option<Box<ServingFacts>>, Refusal> {
+        let matches = |facts: &&ServingFacts| facts.provider == provider && facts.model == model;
+        if let Some(facts) = session.serving_facts.as_deref().filter(matches) {
+            return Ok(Some(Box::new(facts.clone())));
+        }
+        let mut current = self.session(reference)?;
+        if let Some(facts) = current
+            .as_ref()
+            .and_then(|current| current.serving_facts.as_deref().filter(matches))
+        {
+            return Ok(Some(Box::new(facts.clone())));
+        }
+        let facts = self.serving_facts(provider, model).await;
+        if let (Some(facts), Some(before)) = (&facts, current.take()) {
+            self.store.write(reference, |tx| {
+                if let Some(mut latest) = tx.session::<SessionRecord>()?.filter(|latest| {
+                    latest.lineage == session.lineage
+                        && latest.serving_facts == before.serving_facts
+                }) {
+                    latest.serving_facts = Some(facts.clone());
+                    tx.put_session(&latest, self.now())?;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(facts)
     }
 
     /// Whether the run `session_ref`'s next request belongs to froze

@@ -14463,6 +14463,74 @@ async fn real_opencode2_tool_result_image_stored_without_a_media_record_gets_one
     rig.running.shutdown().await;
 }
 
+/// A tool-result image from before the media boundary keeps its compaction
+/// entry byte-for-byte; only the image stored after the boundary gets dimensions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_tool_result_media_sizes_respect_the_session_boundary() {
+    use cortexkit_role_compaction::part::PartBody;
+
+    async fn images(rig: &Rig, reference: &str) -> Vec<(String, Value)> {
+        let session = rig.runner.session(reference).unwrap().unwrap();
+        let rows = rig
+            .runner
+            .host_rows(reference, &session, None)
+            .await
+            .unwrap()
+            .unwrap();
+        rig.runner.map_rows(reference, &session, &rows, None).await.unwrap()
+            .into_iter().filter_map(|entry| {
+                let part = entry.parts.iter().find_map(|part| {
+                    let PartBody::Tool(tool) = &part.body else { return None; };
+                    tool.attachments().iter().find(|attachment| {
+                        matches!(&attachment.item, cortexkit_role_compaction::part::AttachmentItem::File(file) if file.mime == "image/png")
+                    })
+                })?;
+                Some((serde_json::to_string(&entry).unwrap(), json!(part)))
+            }).collect()
+    }
+
+    let mut rig = Rig::start("real-opencode2-media-boundary").await;
+    rig.provider.tool_replies.lock().unwrap().insert(("aft".into(), "bash".into()), json!({
+        "content":[{"type":"text","text":"PROBE_TOOL"}, {"type":"image","data":PNG,"mimeType":"image/png"}]
+    }));
+    let binding = rig.binding("ses_mediaboundary01");
+    let reference = binding.session_ref().unwrap();
+    let first = rig
+        .turn(
+            &binding,
+            json!({"prompt":"TOOL_TURN, then answer.", "send_id":"image-old",
+        "model":model(), "plan":plan(&["aft", "prefrontal-core"])}),
+        )
+        .await;
+    assert_eq!(first["state"], "completed", "{first}");
+    // Reproduce the record an older build wrote before any compaction reader
+    // saw the historical entry. The next newly indexed message fixes its boundary.
+    rig.store.with_conn(|db| db.execute(
+        "UPDATE harness_runner_session SET record=json_remove(record,'$.media_size_boundary') WHERE session_ref=?1",
+        [&reference],
+    )).unwrap();
+    let old = images(&rig, &reference).await;
+    assert_eq!(old.len(), 1, "{old:?}");
+    assert!(old[0].1.get("size").is_none());
+    let second = rig
+        .turn(
+            &binding,
+            json!({"prompt":"TOOL_TURN EACH_TOOL, then answer.", "send_id":"image-new"}),
+        )
+        .await;
+    assert_eq!(second["state"], "completed", "{second}");
+    let new = images(&rig, &reference).await;
+    assert_eq!(new.len(), 2, "{new:?}");
+    assert_eq!(new[0], old[0]);
+    assert_eq!(new[1].1["size"], 70);
+    assert_eq!(new[1].1["width"], 1);
+    assert_eq!(new[1].1["height"], 1);
+    rig.restart().await;
+    assert_eq!(images(&rig, &reference).await, new);
+    rig.running.shutdown().await;
+}
+
 /// One entry of a descriptors read page as [`descriptor_rows_checked`] reports it.
 type CheckedEntry = (String, String, Vec<String>, Result<(), String>);
 

@@ -1900,6 +1900,7 @@ async fn a_request_refused_before_it_is_sent_is_not_recorded_as_forwarded() {
         max_tokens: None,
         generation: Some(7),
         effort_keeps_cache: false,
+        media_limits: None,
         cache_ttl: None,
         account: None,
     });
@@ -1934,6 +1935,7 @@ fn compacting(sessions: &Sessions, captured: &Captured) {
         max_tokens: None,
         generation: None,
         effort_keeps_cache: false,
+        media_limits: None,
         cache_ttl: None,
         account: None,
     });
@@ -2406,6 +2408,7 @@ pub(crate) async fn compaction_step_body(
         max_tokens: None,
         generation: None,
         effort_keeps_cache: false,
+        media_limits: None,
         cache_ttl: None,
         account: None,
     };

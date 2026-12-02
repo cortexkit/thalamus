@@ -2877,7 +2877,7 @@ impl Runner {
             };
             host_failed.insert(run.run_id.clone());
             run.state = "error".to_owned();
-            run.error = Some(serde_json::to_value(error).expect("run error is JSON"));
+            run.error = Some(crate::neutral::media_refusal::run_error_wire(error));
             run.ended_at = Some(now);
             changed_runs.insert(run.run_id.clone());
             session.last_activity = now;
@@ -2904,7 +2904,7 @@ impl Runner {
             };
             run.error = error
                 .filter(|_| !run.cancel_requested)
-                .map(|error| serde_json::to_value(error).expect("run error is JSON"));
+                .map(crate::neutral::media_refusal::run_error_wire);
             if run.state == cortexkit_role_llm_runner::run::states::INTERRUPTED {
                 run.reason = Some(interrupted_reason(
                     recovering,
@@ -3275,7 +3275,7 @@ impl Runner {
                 }
                 run.error = self
                     .cut_native_error(session_ref, &session.lineage, run, error)?
-                    .map(|e| serde_json::to_value(e).expect("run error is JSON"));
+                    .map(crate::neutral::media_refusal::run_error_wire);
                 if run.state == "error" && run.error.is_some() && !runner_made {
                     host_failed.insert(run.run_id.clone());
                 }
@@ -3556,16 +3556,28 @@ impl Runner {
         // The newest run this pass ends on a model provider's length refusal, with the
         // request's size the provider stated: once the pass is written, the session's
         // compaction provider is asked for a smaller view (`Runner::length_refused`).
-        let length_refused = {
+        let (length_refused, media_refused) = {
             let ended: BTreeSet<&str> = events
                 .iter()
                 .filter(|event| event["event"] == "run_ended")
                 .filter_map(|event| event["run_id"].as_str())
                 .collect();
-            runs.iter()
+            let mut ended_errors = runs
+                .iter()
                 .rev()
                 .filter(|run| run.state == "error" && ended.contains(run.run_id.as_str()))
-                .find_map(|run| super::compaction::length_refusal_of(run.error.as_ref()))
+                .filter_map(|run| run.error.as_ref());
+            let length = ended_errors
+                .clone()
+                .find_map(|error| super::compaction::length_refusal_of(Some(error)));
+            // The Claude gateway already asks for a smaller view when it reads
+            // the upstream refusal body.
+            let media = if session.harness == crate::claude_code::HARNESS {
+                None
+            } else {
+                ended_errors.find_map(crate::neutral::media_refusal::of_run)
+            };
+            (length, media)
         };
         let no_surface_start = events
             .iter()
@@ -3726,6 +3738,9 @@ impl Runner {
             }
             if let Some(request_tokens) = length_refused {
                 self.length_refused(session_ref, request_tokens);
+            }
+            if let Some(over) = media_refused {
+                self.media_refused(session_ref, over);
             }
             for notice in retired {
                 notice.publish();

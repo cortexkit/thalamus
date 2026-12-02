@@ -207,6 +207,13 @@ pub(super) fn apply(state: &mut State, generation: u64, event: Event) {
                     error.message = message;
                 }
             }
+            if let (TurnEnding::Failed(error), Some(media)) =
+                (&mut ending, state.media_refusal.take())
+            {
+                if error.status == Some(media.status) {
+                    media.classify(error);
+                }
+            }
             state.refusal = None;
             state.interrupt_requested = false;
             state.turns += 1;

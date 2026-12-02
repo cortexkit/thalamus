@@ -57,6 +57,7 @@ mod io_phase;
 mod lifecycle;
 mod lineage;
 pub(crate) mod media;
+pub(crate) mod media_limits;
 mod notices;
 pub(crate) mod outbox;
 mod output_refs;
@@ -1634,6 +1635,9 @@ pub(crate) struct SessionRecord {
     /// be several megabytes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compaction: Option<crate::neutral::session::Item>,
+    /// Old builds ignore the serving facts and may drop them on rewrite.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    serving_facts: Option<Box<effort_catalog::ServingFacts>>,
     /// How many times this admission's lineage was replaced; lineage ids the runner
     /// mints after admission name it, so none repeats.
     #[serde(default)]

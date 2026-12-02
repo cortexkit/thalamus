@@ -328,6 +328,34 @@ fn claude_code_runner_snapshot_round_trip() {
 }
 
 #[test]
+fn media_size_boundary_moves_as_given_including_legacy_absence() {
+    for boundary in [None, Some(3i64)] {
+        let mut source = store();
+        let source = source.transaction().unwrap();
+        let reference = seed(&source, "opencode2");
+        if let Some(boundary) = boundary {
+            source.execute("UPDATE harness_runner_session SET record=json_set(record,'$.media_size_boundary',?2) WHERE session_ref=?1", params![reference, boundary]).unwrap();
+        }
+        let bytes = snapshot(&source, &reference).unwrap();
+        let mut receiver = store();
+        let admit = receiver.transaction().unwrap();
+        apply(&admit, &bytes).unwrap();
+        write_session(
+            &admit,
+            &reference,
+            &json!({"harness":"opencode2", "session":NATIVE,
+            "lineage":"receiver-line", "media_size_boundary":0}),
+        );
+        assert!(take_pending(&admit, &reference).unwrap());
+        let saved = session::read(&admit, &reference).unwrap().unwrap();
+        assert_eq!(
+            saved.get("media_size_boundary").and_then(Value::as_i64),
+            boundary
+        );
+    }
+}
+
+#[test]
 fn refuses_unknown_version_and_dangling_reference_without_staging() {
     let mut source = store();
     let source = source.transaction().unwrap();

@@ -34,6 +34,7 @@ const MEMBERS: &[Member] = &[
     Member::new::<String>(&["incarnation"], false),
     Member::new::<u64>(&["history_version"], false),
     Member::new::<u64>(&["pi_seal_boundary"], false),
+    Member::new::<u64>(&["media_size_boundary"], false),
     Member::new::<u64>(&["render_seq"], false),
     Member::new::<u64>(&["last_activity"], true),
     Member::new::<Option<u64>>(&["retention"], false),

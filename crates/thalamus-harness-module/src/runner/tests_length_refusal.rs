@@ -126,6 +126,39 @@ async fn run_status(f: &Fixture, run_id: &str) -> Value {
         .unwrap()
 }
 
+#[tokio::test(start_paused = true)]
+async fn recorded_provider_media_refusal_ends_the_run_and_rides_only_media() {
+    let (f, mc, key) = session().await;
+    mc.provides
+        .lock()
+        .unwrap()
+        .push(cortexkit_role_compaction::COMPACTION_MEDIA_LIMITS_PROVIDES.into());
+    let run = f.runner.active_run_id(&key).unwrap();
+    step(&f, &key, 100).await;
+    let body =
+        include_str!("../../test-vectors/provider-media-refusals-v1/anthropic-count-400.json");
+    refuse(&f, &key, "provider rejected the request", Some(body)).await;
+    let status = run_status(&f, &run).await;
+    assert_eq!(status["state"], "error");
+    assert_eq!(
+        status["error"]["provider_code"], "media_limit_exceeded",
+        "{status}"
+    );
+    assert_eq!(status["error"]["detail"], json!({"limit":"count"}));
+    until("the media ride", || {
+        !mc.calls_to("compaction.ride").is_empty()
+    })
+    .await;
+    let rides = mc.calls_to("compaction.ride");
+    assert_eq!(rides.len(), 1);
+    assert_eq!(rides[0]["params"]["causes"], json!(["media_over_limit"]));
+    assert_eq!(
+        rides[0]["params"]["media_over"],
+        json!([{"limit":"count","value":600,"actual":601}])
+    );
+    assert!(kept(&f, &key).is_none());
+}
+
 /// A provider's length refusal ends the run `error` / `context_overflow` with the
 /// provider's message as it is, and the session's compaction provider is asked once, at
 /// once, for a smaller view: `over_limit` with the provider's count, and with no count

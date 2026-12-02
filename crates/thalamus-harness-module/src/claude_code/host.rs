@@ -384,6 +384,7 @@ struct State {
     /// long", so a turn ending on a provider's context overflow takes the provider's words
     /// (and the size they state) from here. A turn's end clears it.
     too_long: Option<String>,
+    media_refusal: Option<crate::neutral::media_refusal::MediaRefusal>,
     /// Whether this run has sent a main-thread model request through our gateway,
     /// excluding Claude Code's side requests (such as token counting).
     gateway_seen: bool,
@@ -3466,6 +3467,7 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
             max_tokens: limits.max_output_tokens,
             generation: surface["generation"].as_u64(),
             effort_keeps_cache: runner.run_keeps_cache_on_effort(session_ref),
+            media_limits: runner.request_media_limits(session_ref).await.map(Box::new),
             cache_ttl: runner
                 .request_cache(session_ref)
                 .ok()
@@ -3574,6 +3576,33 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .too_long = Some(message.to_owned());
+        }
+    }
+
+    fn provider_media_answered(
+        &self,
+        session_ref: &str,
+        status: u16,
+        refusal: Option<(String, cortexkit_role_compaction::media::MediaOver)>,
+    ) {
+        if let Some(session) = self.by_reference(session_ref) {
+            let over = refusal.as_ref().map(|(_, over)| over.clone());
+            let refusal =
+                refusal.map(
+                    |(message, over)| crate::neutral::media_refusal::MediaRefusal {
+                        status,
+                        message,
+                        over,
+                    },
+                );
+            session
+                .state
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .media_refusal = refusal;
+            if let (Some(runner), Some(over)) = (self.runner(), over) {
+                runner.media_refused(session_ref, over);
+            }
         }
     }
 
@@ -3837,6 +3866,13 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         account: Option<&str>,
     ) -> Result<Option<(crate::neutral::plan::HostPlan, u32, Option<u64>)>, String> {
         ClaudeCodeHost::compaction_step(self, session_ref, at_ms, thinking, account).await
+    }
+
+    async fn media_step_ask(&self, session_ref: &str, body: &Value) -> Value {
+        match self.runner() {
+            Some(runner) => runner.answer_media_step_wire(session_ref, body).await,
+            None => json!({"media_outcome":"refused", "refused":"shim_unavailable"}),
+        }
     }
 
     async fn render_failed(

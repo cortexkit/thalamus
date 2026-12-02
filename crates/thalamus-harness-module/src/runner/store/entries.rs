@@ -677,6 +677,32 @@ mod recovery_body_tests {
 }
 
 impl Tx<'_> {
+    pub(crate) fn media_size_boundary(&self) -> rusqlite::Result<Option<u64>> {
+        self.tx.query_row(
+            "SELECT json_extract(record,'$.media_size_boundary') FROM harness_runner_session WHERE session_ref=?1",
+            [self.session_ref],
+            |row| read_optional_u64(row, 0),
+        ).optional().map(Option::flatten)
+    }
+
+    /// Like the Pi seal boundary, use the stored index, not the position in the
+    /// host's returned window. A cut, marker or runner-only entry can shift that.
+    pub(crate) fn media_sized_messages(
+        &self,
+        mids: &[&str],
+    ) -> rusqlite::Result<std::collections::HashSet<String>> {
+        let Some(boundary) = self.media_size_boundary()? else {
+            return Ok(Default::default());
+        };
+        if boundary == 0 {
+            return Ok(mids.iter().map(|mid| (*mid).to_owned()).collect());
+        }
+        self.tx.prepare_cached(
+            "SELECT i.mid FROM json_each(?2) requested CROSS JOIN harness_runner_message_index i
+             WHERE i.session_ref=?1 AND i.mid=requested.value AND i.ordinal>=?3",
+        )?.query_map(params![self.session_ref, super::encode(&mids)?, sql_i64(boundary)?], |row| row.get(0))?.collect()
+    }
+
     /// Fill in each entry's body the runner doesn't hold from the harness's store
     /// ([`fill_bodies`]), within this transaction. A reader that can wait for the
     /// harness should use [`Tx::body_read`] instead and fill after the transaction.
@@ -1322,6 +1348,7 @@ impl Tx<'_> {
             .first()
             .is_some_and(|entry| entry.codec.profile() == crate::compaction::PI_SERIALIZER_PROFILE)
             && self.pi_seal_boundary()?.is_none();
+        let mut needs_media_boundary = self.media_size_boundary()?.is_none();
         let cleans = self.cleans_replies()?;
         // Summaries that do not describe exactly the entries before this append (rows
         // stored before summaries existed, or a reset catalog) are rebuilt first.
@@ -1429,6 +1456,14 @@ impl Tx<'_> {
             if needs_pi_boundary && self.message_assignment(input.mid)?.is_none() {
                 self.set_pi_seal_boundary(ordinal)?;
                 needs_pi_boundary = false;
+            }
+            if needs_media_boundary && self.message_assignment(input.mid)?.is_none() {
+                self.tx.execute(
+                    "UPDATE harness_runner_session SET record=json_set(record,'$.media_size_boundary',?2)
+                     WHERE session_ref=?1 AND json_type(record,'$.media_size_boundary') IS NULL",
+                    params![self.session_ref, sql_i64(ordinal)?],
+                )?;
+                needs_media_boundary = false;
             }
             self.tx.execute("INSERT INTO harness_runner_message_index(session_ref,mid,ordinal,written_at) VALUES (?1,?2,?3,?4) ON CONFLICT(session_ref,mid) DO UPDATE SET ordinal=excluded.ordinal,written_at=excluded.written_at WHERE ordinal<>excluded.ordinal", params![self.session_ref,input.mid,sql_i64(ordinal)?,sql_i64(input.written_at)?])?;
             // An entry the runner wrote itself is no message of the host's transcript, so

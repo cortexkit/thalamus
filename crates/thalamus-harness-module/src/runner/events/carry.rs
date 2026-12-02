@@ -43,6 +43,7 @@ pub(crate) fn carry_concurrent_writes(
         retention_policy: _,
         released: _,
         compaction: _,
+        serving_facts: _,
         excluded_message_ids: _,
         // `session.adopt` of a head records its owner.
         owner: _,
@@ -124,6 +125,7 @@ pub(crate) fn carry_concurrent_writes(
     // A plan change replaces the item's composition, or adds an item to a session that
     // had none; the pass itself never changes it.
     carry!(compaction);
+    carry!(serving_facts);
     // Expiry counts from the session's last activity, so the pass never moves it back to
     // the time it read before a send that landed meanwhile.
     session.last_activity = session.last_activity.max(stored.last_activity);

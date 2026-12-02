@@ -121,6 +121,153 @@ async fn pi_setup_declares_the_serving_models_catalog_rule() {
     }
 }
 
+#[tokio::test]
+async fn media_setup_is_projected_and_a_held_media_ride_applies_its_view() {
+    use crate::runner::effort_catalog::{tests::Fusiform, Catalog};
+    use std::sync::{atomic::Ordering, Arc};
+
+    let mut fixtures = serde_json::Map::new();
+    for (shape, declared) in [
+        (Shape::Pi, false),
+        (Shape::Opencode2, true),
+        (Shape::Pi, true),
+        (Shape::ClaudeCode, true),
+    ] {
+        const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+        const GIF: &str = "R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==";
+        let mut rows = shape.turns(0, 2, 1, 1_000);
+        let prompt = &mut rows[0];
+        let supplied = [("image/png", PNG), ("image/png", PNG), ("image/gif", GIF)];
+        let ids = match shape {
+            Shape::Opencode2 => {
+                prompt["files"] = json!(supplied.map(
+                    |(mime, data)| json!({"mime":mime,"data":data,"source":{"type":"inline"}})
+                ));
+                ["file:0", "file:1", "file:2"]
+            }
+            Shape::Pi => {
+                prompt["message"]["content"].as_array_mut().unwrap().extend(
+                    supplied
+                        .map(|(mime, data)| json!({"type":"image","mimeType":mime,"data":data})),
+                );
+                ["1", "2", "3"]
+            }
+            Shape::ClaudeCode => {
+                let text = prompt["message"]["content"].as_str().unwrap();
+                let mut blocks = vec![json!({"type":"text","text":text})];
+                blocks.extend(supplied.map(|(mime, data)| json!({"type":"image", "source":{"type":"base64","media_type":mime,"data":data}})));
+                prompt["message"]["content"] = json!(blocks);
+                ["1", "2", "3"]
+            }
+        };
+        let mid = prompt["id"].clone();
+        let newest = rows.last().unwrap()["id"].clone();
+        let mut rig = Rig::new(shape, rows).await;
+        let fusiform = Arc::new(Fusiform::default());
+        *fusiform.media.lock().unwrap() =
+            json!({"limit.images_per_request": 1, "capability.image_formats":["png"]})
+                .as_object()
+                .unwrap()
+                .clone();
+        rig.runner.set_effort_catalog(Catalog::new(fusiform));
+        rig.mc.unrecorded.store(false, Ordering::Relaxed);
+        if declared {
+            rig.mc
+                .provides
+                .lock()
+                .unwrap()
+                .push(cortexkit_role_compaction::COMPACTION_MEDIA_LIMITS_PROVIDES.into());
+        }
+        let (system, tools) = surface();
+        rig.step(&system, &tools).await;
+        let setup = rig.mc.calls_to("compaction.setup").pop().unwrap();
+        assert_eq!(
+            setup["params"]["rules"].get("media"),
+            declared.then(|| json!({"count":{"max":1}})).as_ref()
+        );
+        assert_eq!(
+            setup["params"]["detects"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("media_over_limit")),
+            declared
+        );
+
+        let mut ask = json!({"ask":"media_over_limit","media_over":[{"limit":"count","value":1,"actual":2}],
+            "inventory":[{"mid":mid,"part":ids[0],"wire_bytes":130},{"mid":mid,"part":ids[1],"wire_bytes":130}],"request_bytes":1000});
+        if shape != Shape::ClaudeCode {
+            ask["session_id"] = json!(rig.runner.session(&rig.key).unwrap().unwrap().session);
+        }
+        if shape == Shape::Opencode2 {
+            ask["step"] = json!(true);
+            ask["newest"] = newest;
+        }
+        let nothing = rig.runner.answer_media_step_wire(&rig.key, &ask).await;
+        assert_eq!(nothing, json!({"media_outcome":"nothing"}));
+        let rides = rig.mc.calls_to("compaction.ride");
+        assert_eq!(rides.len(), usize::from(declared));
+        if !declared {
+            continue;
+        }
+        assert_eq!(rides[0]["params"]["causes"], json!(["media_over_limit"]));
+        assert_eq!(rides[0]["params"]["media_over"], ask["media_over"]);
+        let view = cortexkit_role_compaction::view::View::seal(1, Vec::new());
+        *rig.mc.ride_view.lock().unwrap() = Some(json!(view));
+        let applied = rig.runner.answer_media_step_wire(&rig.key, &ask).await;
+        assert_eq!(applied["media_outcome"], "view", "{applied}");
+        assert_eq!(applied["view_version"], 1, "{applied}");
+        assert!(applied["plan"].is_object());
+        assert_eq!(
+            rig.compaction()
+                .sessions
+                .views(&rig.key)
+                .unwrap()
+                .applied
+                .as_ref()
+                .unwrap()
+                .version,
+            1
+        );
+        let mut fallback = ask.clone();
+        fallback["phase"] = json!("fallback");
+        let replaced = rig.runner.answer_media_step_wire(&rig.key, &fallback).await;
+        assert_eq!(
+            replaced["media_replacements"][0]["reason"], "request_cap",
+            "{replaced}"
+        );
+        assert_eq!(replaced["media_replacements"][0]["part"], ids[0]);
+        let mut item = ask.clone();
+        item["media_over"] = json!([]);
+        item["inventory"] = json!([{"mid":mid,"part":ids[2],"wire_bytes":90}]);
+        let note = rig.runner.answer_media_step_wire(&rig.key, &item).await;
+        assert_eq!(note["media_replacements"][0]["reason"], "mime", "{note}");
+        assert_eq!(rig.mc.calls_to("compaction.ride").len(), 2);
+        let run_facts = rig.runner.request_media_limits(&rig.key).await.unwrap();
+        assert_eq!(
+            run_facts,
+            json!({"count":{"max":1},"image_formats":["png"]})
+        );
+        fixtures.insert(
+            shape.harness().into(),
+            json!({
+                "run_facts": {"media_limits": run_facts},
+                "first": {"ask": ask, "view": applied, "nothing": nothing},
+                "fallback": {"ask": fallback, "answer": replaced},
+                "item_only": {"ask": item, "answer": note},
+            }),
+        );
+    }
+    if let Some(path) = std::env::var_os("THALAMUS_TEST_MEDIA_ASK_RECORD") {
+        let path = std::path::PathBuf::from(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(
+            path,
+            serde_json::to_string_pretty(&fixtures).unwrap() + "\n",
+        )
+        .unwrap();
+    }
+}
+
 #[derive(Debug)]
 struct SetupWarning {
     level: tracing::Level,
