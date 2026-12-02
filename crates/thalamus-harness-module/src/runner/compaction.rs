@@ -2092,7 +2092,9 @@ impl Runner {
         // tells the provider why its view went is sent, as for any withheld step.
         let withheld = compaction
             .sessions
-            .withheld_now(session_ref, true)
+            // A translated head already has a durable cut. Don't wait for Setup
+            // (which would otherwise read a window) to require its initial view.
+            .withheld_now(session_ref, !session.lineage.starts_with("lin_move_"))
             .map_err(|error| refuse(self, unavailable(error)))?;
         if let Some(reason) = withheld {
             tracing::warn!(target: "compaction", session = session_ref, reason,

@@ -370,8 +370,14 @@ impl Runner {
         request: Translate,
     ) -> Result<Value, Refusal> {
         let reference = &request.session_ref;
-        let (head, busy) = self.store.snapshot(reference, |tx| {
-            Ok((Head::read(tx)?, self.busy_translation(tx.tx, reference)?))
+        let (head, busy, existing) = self.store.snapshot(reference, |tx| {
+            let existing = state::at_source(tx.tx, reference)?.map(|(_, phase, _)| phase);
+            let busy = if existing.is_none() {
+                self.busy_translation(tx.tx, reference)?
+            } else {
+                None
+            };
+            Ok((Head::read(tx)?, busy, existing))
         })?;
         let head = head?;
         let id = Uuid::new_v4();
@@ -385,6 +391,7 @@ impl Runner {
             .await?;
         let still_current = self.store.snapshot(reference, Head::read)??;
         if head.session.lineage != still_current.session.lineage
+            || head.session.history_version != still_current.session.history_version
             || head.end != still_current.end
             || head.newest != still_current.newest
             || floor
@@ -398,8 +405,18 @@ impl Runner {
         }
         let refusal = head
             .through_refusal(request.through_mid.as_deref())
+            .or_else(|| {
+                (!self.hosts.contains_key(HARNESS))
+                    .then(|| unavailable("the Claude Code host is not enabled"))
+            })
             .or(busy)
-            .or_else(|| head.tail_refusal(&translated));
+            .or_else(|| match existing {
+                Some(Phase::Aborting) => Some(unavailable(
+                    "translation abort was interrupted; retry harness_move.abort",
+                )),
+                Some(Phase::Pending | Phase::Committed | Phase::Ready) => None,
+                Some(Phase::Building) | None => head.tail_refusal(&translated),
+            });
         let list = root
             .join("harness-move-previews")
             .join(format!("{id}.json"));

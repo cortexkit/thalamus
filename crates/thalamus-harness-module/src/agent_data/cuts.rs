@@ -207,7 +207,7 @@ impl Cuts {
     pub(crate) fn next(&self, request: &Request) -> Result<Option<Value>, ErrorBody> {
         let op = request.op();
         let id = request.cut_id().expect("cut operation").as_str();
-        let (previous, (current, started)) =
+        let (previous, (current, started), harness_move) =
             self.db
                 .with_read(|conn| {
                     let previous = conn.query_row(
@@ -215,9 +215,22 @@ impl Cuts {
                 params![id, op.method()],
                 |r| Ok((read_json::<Value>(r, 0)?, read_json::<Value>(r, 1)?)),
             ).optional()?;
-                    Ok((previous, cut(conn, id)?))
+                    let harness_move: bool = conn.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM runner_move_reply WHERE cut_id=?1 AND op=?2)",
+                        params![id, crate::runner::harness_move::TRANSLATE],
+                        |row| row.get(0),
+                    )?;
+                    Ok((previous, cut(conn, id)?, harness_move))
                 })
                 .map_err(store_error)?;
+        // A harness switch uses the same store-write fence as a computer-to-computer
+        // move, but only harness_move may finish or abort its cut.
+        if harness_move {
+            return Err(ErrorBody::new(
+                RefusalCode::IdReused,
+                "this cut belongs to a harness move",
+            ));
+        }
         if let Some((params, reply)) = previous {
             let first = Request::decode(op.method(), &params)
                 .map_err(|_| unavailable("the saved agent-data request is malformed"))?;

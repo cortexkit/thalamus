@@ -25,8 +25,8 @@ impl Files {
             intent.id,
         );
         Self {
+            list: file.with_extension("move-list.json"),
             file,
-            list: session.join("harness-move.json"),
             staged_file: session.join(".harness-move-journal"),
             staged_list: session.join(".harness-move-list"),
         }

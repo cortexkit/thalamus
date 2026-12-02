@@ -393,6 +393,38 @@ async fn harness_move_refuses_and_names_a_message_newer_than_wrap_up() {
 }
 
 #[tokio::test]
+async fn harness_move_cut_is_not_an_agent_data_cut() {
+    let (f, _, request) = source(false).await;
+    let (_, intent, _, _) = f
+        .runner
+        .freeze_translation(&request)
+        .unwrap_or_else(|refusal| panic!("{refusal:?}"));
+    let abort = cortexkit_role_agent_data::request::Request::decode(
+        "agent_data.abort",
+        &json!({
+            "cutId": intent.cut_id(),
+            "refs": [Ref::new("opencode2-session", request.session_ref.as_str())],
+        }),
+    )
+    .unwrap();
+    let refusal = f.runner.store.cuts.next(&abort).unwrap_err();
+    assert_eq!(
+        refusal.code,
+        cortexkit_role_agent_data::errors::RefusalCode::IdReused
+    );
+    assert_eq!(
+        f.runner
+            .store
+            .cuts
+            .gate
+            .check(&request.session_ref)
+            .unwrap_err()
+            .code(),
+        "session_moving"
+    );
+}
+
+#[tokio::test]
 async fn harness_move_refuses_the_reverse_direction() {
     let (f, _, mut request) = source(false).await;
     request.to = "opencode2".into();

@@ -236,6 +236,7 @@ async fn real_harness_move_opencode_to_claude_and_abort() {
         &json!(committed),
     );
     frozen_reads(&runner, &source, "after-host-start", &mut samples).await;
+    write_evidence(&samples);
     call(
         &runner,
         &destination,
@@ -262,6 +263,16 @@ async fn real_harness_move_opencode_to_claude_and_abort() {
         checkpoint: list["tag_floor"].as_u64().unwrap(),
     };
     assert_eq!(runner.compaction_cut(destination_ref).unwrap(), None);
+    assert!(
+        runner
+            .compaction()
+            .unwrap()
+            .sessions
+            .withheld_now(destination_ref, false)
+            .unwrap()
+            .is_some(),
+        "no request may render before the move's waiting view is installed"
+    );
     let before = claude.marker_body_reads(destination_ref).await;
     assert!(claude
         .marker_messages(destination_ref, &marker)
@@ -330,8 +341,7 @@ async fn real_harness_move_opencode_to_claude_and_abort() {
     )
     .await
     .unwrap();
-    let run = accepted["run_id"].as_str().unwrap();
-    let finished = settle(&runner, &destination, run, 60).await;
+    let finished = settle(&runner, &destination, &accepted["run_id"], 60).await;
     assert_eq!(finished["state"], "completed", "{finished}");
     let tagged_raw = first_request(&capture);
     let tagged: Value = serde_json::from_str(&tagged_raw).unwrap();
@@ -349,10 +359,14 @@ async fn real_harness_move_opencode_to_claude_and_abort() {
         "HARNESS_MOVE_TAGGED_REQUEST_BYTES={} newest_old_tag={tag}",
         tagged_raw.len()
     );
-    if let Some(path) = std::env::var_os("THALAMUS_MOVE_EVIDENCE") {
-        fs::write(path, serde_json::to_vec_pretty(&samples).unwrap()).unwrap();
-    }
+    write_evidence(&samples);
     rig.running.shutdown().await;
+}
+
+fn write_evidence(samples: &BTreeMap<String, Value>) {
+    if let Some(path) = std::env::var_os("THALAMUS_MOVE_EVIDENCE") {
+        fs::write(path, serde_json::to_vec_pretty(samples).unwrap()).unwrap();
+    }
 }
 
 fn pending(runner: &Runner, reference: &str) -> bool {
