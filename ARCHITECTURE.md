@@ -93,7 +93,8 @@ The module:
 - calls tool providers (`tool-provider/v1`) for the plan's catalogs and tool calls,
   step-transform providers for `pre_user` hooks, and Fusiform (`catalog.get`,
   `catalog.status`) for whether a model keeps its prompt cache across effort changes
-  and preserves signed reasoning.
+  and whether its provider checks earlier reasoning against everything sent before it,
+  so that reasoning must be left out once that earlier part changes.
 
 For a Pi head, it also asks Prefrontal core for the head's plan when the head attaches
 (`runner_head.attach`). Flags, configuration and health are in the

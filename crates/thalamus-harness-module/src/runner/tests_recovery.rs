@@ -651,7 +651,7 @@ async fn a_pending_pi_stop_does_not_keep_the_server_from_stopping_after_sealing(
 /// A terminal stop whose seal runs past `SHUTDOWN_SEAL_BUDGET` (an operation holds a
 /// session's lock and never lets go) still stops the hosts, after the seal gave up and
 /// within the stop's bound. The run the seal didn't reach stays open for startup to
-/// recover from the holder's record of the stop.
+/// recover from the stop that the host's holder process recorded.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_seal_past_its_budget_still_stops_the_hosts_within_the_stop_bound() {
     use crate::drain::{Row, STOP_BOUND};

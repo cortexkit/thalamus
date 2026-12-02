@@ -397,8 +397,9 @@ impl Runner {
         if !self.resume_after_restart() {
             return Ok(Default::default());
         }
-        // A step answer reads this on every asked step, so read only the one member: a
-        // head's record also holds its whole plan, hundreds of kilobytes to decode.
+        // A step answer reads this on every asked step, so read only the one member: the
+        // record of an agent's main session also holds its whole plan, hundreds of
+        // kilobytes to decode.
         Ok(self
             .store
             .snapshot(reference, |tx| {
