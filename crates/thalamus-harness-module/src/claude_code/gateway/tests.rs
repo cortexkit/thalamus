@@ -146,6 +146,11 @@ struct Sessions {
     step_accounts: Mutex<Vec<Option<String>>>,
     held_reasons: Mutex<Vec<String>>,
     credential_refusals: Mutex<Vec<(String, u64, crate::routing::GatewayCredentialRefused)>>,
+    /// Every media ask the gateway made, and what the runner answers them with, in turn.
+    media_asks: Mutex<Vec<Value>>,
+    media_answers: Mutex<VecDeque<Value>>,
+    /// The limit each media refusal ended its run with.
+    media_refusals: Mutex<Vec<String>>,
 }
 
 impl Sessions {
@@ -348,6 +353,20 @@ impl GatewaySessions for Sessions {
             .lock()
             .unwrap()
             .push((code.to_owned(), why.to_owned()));
+    }
+
+    async fn media_step_ask(&self, _session_ref: &str, body: &Value) -> Value {
+        self.media_asks.lock().unwrap().push(body.clone());
+        self.media_answers
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| json!({"media_outcome": "refused", "refused": "shim_unavailable"}))
+    }
+
+    async fn media_step_refused(&self, _session_ref: &str, limit: &str) -> bool {
+        self.media_refusals.lock().unwrap().push(limit.to_owned());
+        true
     }
 }
 
@@ -2030,6 +2049,68 @@ async fn a_compacted_request_keeps_claude_codes_system_and_tools_and_carries_the
     // the request's last.
     assert_eq!(marked, [(5, 0), (10, 0)]);
     assert!(rig.sessions.refused_steps.lock().unwrap().is_empty());
+}
+
+fn media_limits(sessions: &Sessions, limits: Value) {
+    sessions
+        .rendering
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .media_limits = Some(Box::new(limits));
+}
+
+/// A request under every media limit the runner states goes out as it is, asking the
+/// runner nothing about its media.
+#[tokio::test]
+async fn a_request_under_its_media_limits_asks_nothing() {
+    let rig = rig().await;
+    let captured = &main_requests()[3];
+    compacting(&rig.sessions, captured);
+    media_limits(
+        &rig.sessions,
+        json!({"count": {"max": 600}, "request_bytes": 128_000_000}),
+    );
+    assert_eq!(
+        rig.send_captured(captured, |_| {}).await.status,
+        StatusCode::OK
+    );
+    assert_eq!(rig.received(), 1);
+    assert!(rig.sessions.media_asks.lock().unwrap().is_empty());
+}
+
+/// A request over a stated limit rides once: the view the runner applied has it rendered
+/// again, on the account already chosen for it. Still over, it asks for the runner's last
+/// resort; one the last resort can't help is refused, never forwarded, and its run ends
+/// with the limit it breaks.
+#[tokio::test]
+async fn a_request_over_its_media_limits_rides_once_then_is_refused_with_its_limit() {
+    let rig = rig().await;
+    let captured = &main_requests()[3];
+    compacting(&rig.sessions, captured);
+    media_limits(&rig.sessions, json!({"request_bytes": 10}));
+    rig.sessions.media_answers.lock().unwrap().extend([
+        json!({"media_outcome": "view", "view_version": 2}),
+        json!({"media_outcome": "refused", "refused": "media_too_large"}),
+    ]);
+    let answer = rig.send_captured(captured, |_| {}).await;
+    assert_eq!(answer.status, StatusCode::BAD_REQUEST);
+    assert!(String::from_utf8_lossy(&answer.body).contains("media_too_large"));
+    assert_eq!(rig.received(), 0);
+    let asks = rig.sessions.media_asks.lock().unwrap().clone();
+    assert_eq!(asks.len(), 2);
+    assert_eq!(asks[0]["media_over"][0]["limit"], "request_bytes");
+    assert_eq!(asks[0].get("phase"), None);
+    assert_eq!(asks[1]["phase"], "fallback");
+    assert_eq!(asks[1]["request_bytes"], asks[1]["media_over"][0]["actual"]);
+    assert_eq!(
+        *rig.sessions.media_refusals.lock().unwrap(),
+        ["request_bytes"]
+    );
+    // Rendered twice from the view, on one account choice.
+    assert_eq!(rig.sessions.step_accounts.lock().unwrap().len(), 2);
+    assert_eq!(rig.sessions.calls("account_for").len(), 1);
 }
 
 /// A compacted session's first prompt may quote a compaction marker. In a session where

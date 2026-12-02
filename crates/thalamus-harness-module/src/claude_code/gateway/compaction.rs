@@ -98,6 +98,10 @@ pub(super) struct Compacted {
     /// The compaction view the request was rendered from, `None` before the session's
     /// first view applies.
     pub view_version: Option<u64>,
+    /// The entry each of the request's messages renders, in order; `None` for a message
+    /// the plan inserts or a note. The media check names a message's media by it
+    /// (`media`).
+    pub mids: Vec<Option<String>>,
     /// Where the time went.
     pub spent: ViewSpent,
 }
@@ -548,6 +552,7 @@ fn render_once(
         .next_back()
         .unwrap_or_else(|| br#"{"type":"ephemeral"}"#.to_vec());
     anthropic::cache_markers(&mut out, anthropic::run_start(&ready.messages), &marker)?;
+    let mids = out.iter().map(|message| message.mid.clone()).collect();
     let messages: Vec<Vec<u8>> = out.into_iter().map(|message| message.bytes).collect();
     // The comparison renders the whole request a second time, so it runs only in tests.
     #[cfg(test)]
@@ -560,6 +565,7 @@ fn render_once(
         missing,
         unplaced,
         view_version: ready.view_version,
+        mids,
         spent: ViewSpent {
             render: lap(&mut mark),
             ..ready.spent

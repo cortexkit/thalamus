@@ -41,6 +41,7 @@ mod fork;
 mod forward;
 mod ingress;
 mod kept;
+mod media;
 mod outbound;
 #[cfg(feature = "test-support")]
 mod pass_through;
@@ -585,13 +586,14 @@ pub trait GatewaySessions: Send + Sync {
 
     /// Ask about the media in this held request, without forwarding it or
     /// recording another model step. The caller must rerender any returned view.
-    #[allow(dead_code)] // Called by the gateway's request media check.
     async fn media_step_ask(&self, _session_ref: &str, _body: &Value) -> Value {
         json!({"media_outcome":"refused", "refused":"shim_unavailable"})
     }
 
-    /// The gateway is refusing the held request before forwarding it. Record
-    /// its first broken media limit as the run's terminal error.
+    /// The gateway refused a request its media can't be brought under the model's
+    /// `limit` for (a limit name, such as `count`): the run ends `error` with
+    /// `provider_code: media_limit_exceeded` and that limit as its detail, and its turn
+    /// stops. Answers whether a run was ended.
     async fn media_step_refused(&self, _session_ref: &str, _detail: &str) -> bool {
         false
     }
@@ -988,192 +990,255 @@ async fn serve(
     // The account a compacted session's request goes out on, chosen before its step, and
     // the time choosing it took.
     let mut early: Option<(credential::Picked, u64)> = None;
-    let sent = match plan {
-        RenderPlan::AsWritten => request.body,
-        RenderPlan::Render(mut rendering) => {
-            handed = rendering.generation;
-            let compacts = state.sessions.compacts(&hosted.session_ref).await;
-            // A compacted session's account is chosen before its step, so the step can
-            // ride `account_change` when it differs from the previous request's: a later
-            // ride would come after the request already lost its cache. Its token is read
-            // only once the request is ready to send. A request refused after this leaves
-            // its admission unstarted; routing frees it when the run ends, as for any
-            // admission whose request didn't go out.
-            if compacts && !passes_through {
-                let picked =
-                    credential::pick(&*state.sessions, &state.vault, &hosted.session_ref, model)
-                        .await?;
-                rendering.account = Some(picked.account.account_id.clone());
-                early = Some((picked, Spent::lap(&mut mark)));
-            }
-            // A session whose plan names a compaction provider has its messages rendered
-            // from its view first, from the request as Claude Code sent it; the rendering
-            // below then places its plan text and output cap, and Claude Code's image notes
-            // are already out.
-            let compacted = if compacts {
-                compaction::messages(&*state.sessions, hosted, &body, &rendering)
+    // A request over its model's media limits may ride for a new view once, and is then
+    // rendered again under it (`check_media`): `next_plan` is the plan the next render
+    // uses, and `media_rode` says the ride was taken.
+    let mut next_plan = Some(plan);
+    let mut media_rode = false;
+    let sent = loop {
+        let plan = match next_plan.take() {
+            Some(plan) => plan,
+            None => {
+                state
+                    .sessions
+                    .render_plan(
+                        &hosted.session_ref,
+                        &MainRequest {
+                            model,
+                            body: &request.body,
+                            sent: &value,
+                        },
+                    )
                     .await
-                    .map_err(|refused| Refusal::step(&refused))?
-            } else {
-                None
-            };
-            if let Some(compacted) = &compacted {
-                spent.view_parts = compacted.spent;
-                if !compacted.missing.is_empty() {
-                    state
-                        .sessions
-                        .notes_missing(&hosted.session_ref, &compacted.missing)
-                        .await;
-                }
-                if !compacted.unplaced.is_empty() {
-                    tracing::warn!(target: "claude_code", session = %hosted.session_ref,
-                        calls = ?compacted.unplaced,
-                        "turn notes were left out of a request: it doesn't carry their calls' results");
-                }
             }
-            let (input, top) = match &compacted {
-                Some(compacted) => (
-                    compacted.body.as_slice(),
-                    Rendering {
-                        notes: Vec::new(),
-                        sends: Vec::new(),
-                        answers: Vec::new(),
-                        ..rendering.clone()
-                    },
-                ),
-                None => (request.body.as_slice(), rendering),
-            };
-            spent.view = Spent::lap(&mut mark);
-            causes = Some((
-                top.system.clone(),
-                Value::Array(top.tools.clone()),
-                compacted
-                    .as_ref()
-                    .and_then(|compacted| compacted.view_version),
-            ));
-            let rendered = render::render(input, &value, &top);
-            spent.render = Spent::lap(&mut mark);
-            match rendered {
-                Ok(rendered) => {
-                    if let Some((written, sent)) = rendered.thinking_budget {
-                        state
-                            .sessions
-                            .thinking_budget_lowered(&hosted.session_ref, written, sent);
+        };
+        // The media limits the request is checked against, and, for a request rendered from
+        // its compaction view, the entry each of its messages renders.
+        let mut media: Option<(media::Limits, Option<Vec<Option<String>>>)> = None;
+        let sent = match plan {
+            RenderPlan::AsWritten => request.body.clone(),
+            RenderPlan::Render(mut rendering) => {
+                handed = rendering.generation;
+                let compacts = state.sessions.compacts(&hosted.session_ref).await;
+                // A compacted session's account is chosen before its step, so the step can
+                // ride `account_change` when it differs from the previous request's: a later
+                // ride would come after the request already lost its cache. Its token is read
+                // only once the request is ready to send. A request refused after this leaves
+                // its admission unstarted; routing frees it when the run ends, as for any
+                // admission whose request didn't go out. A request rendered again after a
+                // media ride keeps the account chosen for it.
+                if compacts && !passes_through {
+                    if early.is_none() {
+                        let picked = credential::pick(
+                            &*state.sessions,
+                            &state.vault,
+                            &hosted.session_ref,
+                            model,
+                        )
+                        .await?;
+                        early = Some((picked, Spent::lap(&mut mark)));
                     }
-                    if !rendered.missing.is_empty() {
+                    rendering.account = early
+                        .as_ref()
+                        .map(|(picked, _)| picked.account.account_id.clone());
+                }
+                // A session whose plan names a compaction provider has its messages rendered
+                // from its view first, from the request as Claude Code sent it; the rendering
+                // below then places its plan text and output cap, and Claude Code's image notes
+                // are already out.
+                let compacted = if compacts {
+                    compaction::messages(&*state.sessions, hosted, &body, &rendering)
+                        .await
+                        .map_err(|refused| Refusal::step(&refused))?
+                } else {
+                    None
+                };
+                if let Some(compacted) = &compacted {
+                    spent.view_parts = compacted.spent;
+                    if !compacted.missing.is_empty() {
                         state
                             .sessions
-                            .notes_missing(&hosted.session_ref, &rendered.missing)
+                            .notes_missing(&hosted.session_ref, &compacted.missing)
                             .await;
                     }
-                    if !rendered.unplaced.is_empty() {
+                    if !compacted.unplaced.is_empty() {
                         tracing::warn!(target: "claude_code", session = %hosted.session_ref,
+                        calls = ?compacted.unplaced,
+                        "turn notes were left out of a request: it doesn't carry their calls' results");
+                    }
+                }
+                let (input, top) = match &compacted {
+                    Some(compacted) => (
+                        compacted.body.as_slice(),
+                        Rendering {
+                            notes: Vec::new(),
+                            sends: Vec::new(),
+                            answers: Vec::new(),
+                            ..rendering.clone()
+                        },
+                    ),
+                    None => (request.body.as_slice(), rendering),
+                };
+                spent.view = Spent::lap(&mut mark);
+                media = top
+                    .media_limits
+                    .as_deref()
+                    .and_then(media::Limits::from_value)
+                    .map(|limits| {
+                        (
+                            limits,
+                            compacted.as_ref().map(|compacted| compacted.mids.clone()),
+                        )
+                    });
+                causes = Some((
+                    top.system.clone(),
+                    Value::Array(top.tools.clone()),
+                    compacted
+                        .as_ref()
+                        .and_then(|compacted| compacted.view_version),
+                ));
+                let rendered = render::render(input, &value, &top);
+                spent.render = Spent::lap(&mut mark);
+                match rendered {
+                    Ok(rendered) => {
+                        if let Some((written, sent)) = rendered.thinking_budget {
+                            state.sessions.thinking_budget_lowered(
+                                &hosted.session_ref,
+                                written,
+                                sent,
+                            );
+                        }
+                        if !rendered.missing.is_empty() {
+                            state
+                                .sessions
+                                .notes_missing(&hosted.session_ref, &rendered.missing)
+                                .await;
+                        }
+                        if !rendered.unplaced.is_empty() {
+                            tracing::warn!(target: "claude_code", session = %hosted.session_ref,
                             calls = ?rendered.unplaced,
                             "sends that rode tool results were left out of a request: it doesn't carry those calls' results, or can't tell which answer holds them");
+                        }
+                        notes_out = compacted.is_some();
+                        rendered.body
                     }
-                    notes_out = compacted.is_some();
-                    rendered.body
+                    Err(render::Unrendered::PlanText(why)) => {
+                        #[cfg(test)]
+                        HELD.lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .push((hosted.session_ref.clone(), request.body.clone()));
+                        return Err(hold(state, hosted, render::PLAN_TEXT_MISSING, &why).await);
+                    }
+                    Err(render::Unrendered::Malformed(why)) => return Err(Refusal::invalid(&why)),
                 }
-                Err(render::Unrendered::PlanText(why)) => {
-                    #[cfg(test)]
-                    HELD.lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .push((hosted.session_ref.clone(), request.body.clone()));
-                    return Err(hold(state, hosted, render::PLAN_TEXT_MISSING, &why).await);
-                }
-                Err(render::Unrendered::Malformed(why)) => return Err(Refusal::invalid(&why)),
             }
-        }
-        RenderPlan::Unavailable(why) => return Err(Refusal::plan_unavailable(&why)),
-        RenderPlan::Held(why) => {
-            #[cfg(test)]
-            HELD.lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .push((hosted.session_ref.clone(), request.body.clone()));
-            return Err(hold(state, hosted, render::PLAN_TEXT_MISSING, &why).await);
-        }
-        RenderPlan::HeldForTools(why) => {
-            #[cfg(test)]
-            HELD.lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .push((hosted.session_ref.clone(), request.body.clone()));
-            return Err(hold(state, hosted, TOOLS_MISMATCH, &why).await);
-        }
-        RenderPlan::HeldForSelection { reason, why } => {
-            #[cfg(test)]
-            HELD.lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .push((hosted.session_ref.clone(), request.body.clone()));
-            return Err(hold(state, hosted, reason, &why).await);
-        }
-        RenderPlan::HeldAtStepLimit(why) => {
-            #[cfg(test)]
-            HELD.lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .push((hosted.session_ref.clone(), request.body.clone()));
-            return Err(hold(state, hosted, MAX_STEPS_REACHED, &why).await);
-        }
-        RenderPlan::HeldAtOutputCap(why) => {
-            #[cfg(test)]
-            HELD.lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .push((hosted.session_ref.clone(), request.body.clone()));
-            return Err(hold(state, hosted, OUTPUT_LIMIT_REACHED, &why).await);
-        }
-    };
-    // Taken out last, from the request as rendered: the rendering finds blocks by their
-    // position in the request Claude Code sent. A request rendered from its compaction view
-    // had them taken out before its view was applied.
-    let sent = if hosted.continuations_out && !notes_out {
-        request::strip_held_continuations(&sent).map_err(|error| Refusal::invalid(&error))?
-    } else {
-        sent
-    };
-    let sent = if hosted.resume_continuations_out && !notes_out {
-        let merged =
-            request::proven_resume_merges(state.sessions.as_ref(), &hosted.session_ref, &sent)
-                .await
-                .map_err(|error| Refusal::invalid(&error))?;
-        request::strip_resume_continuations(&sent, &merged)
-            .map_err(|error| Refusal::invalid(&error))?
-    } else {
-        sent
-    };
-    let sent = match &hosted.image_notes {
-        Some(notes) if !notes_out => {
-            request::strip_image_notes(&sent, notes).map_err(|error| Refusal::invalid(&error))?
-        }
-        _ => sent,
-    };
-    spent.strips = Spent::lap(&mut mark);
-    // The signed reasoning the session's signed floor retires goes the same way, by its
-    // own bytes wherever the rendering left its block. A request rendered from the view's
-    // plan already left it out.
-    let sent = match notes_out {
-        false => {
-            let retired = state
+            RenderPlan::Unavailable(why) => return Err(Refusal::plan_unavailable(&why)),
+            RenderPlan::Held(why) => {
+                #[cfg(test)]
+                HELD.lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push((hosted.session_ref.clone(), request.body.clone()));
+                return Err(hold(state, hosted, render::PLAN_TEXT_MISSING, &why).await);
+            }
+            RenderPlan::HeldForTools(why) => {
+                #[cfg(test)]
+                HELD.lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push((hosted.session_ref.clone(), request.body.clone()));
+                return Err(hold(state, hosted, TOOLS_MISMATCH, &why).await);
+            }
+            RenderPlan::HeldForSelection { reason, why } => {
+                #[cfg(test)]
+                HELD.lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push((hosted.session_ref.clone(), request.body.clone()));
+                return Err(hold(state, hosted, reason, &why).await);
+            }
+            RenderPlan::HeldAtStepLimit(why) => {
+                #[cfg(test)]
+                HELD.lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push((hosted.session_ref.clone(), request.body.clone()));
+                return Err(hold(state, hosted, MAX_STEPS_REACHED, &why).await);
+            }
+            RenderPlan::HeldAtOutputCap(why) => {
+                #[cfg(test)]
+                HELD.lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .push((hosted.session_ref.clone(), request.body.clone()));
+                return Err(hold(state, hosted, OUTPUT_LIMIT_REACHED, &why).await);
+            }
+        };
+        // Taken out last, from the request as rendered: the rendering finds blocks by their
+        // position in the request Claude Code sent. A request rendered from its compaction view
+        // had them taken out before its view was applied.
+        let sent = if hosted.continuations_out && !notes_out {
+            request::strip_held_continuations(&sent).map_err(|error| Refusal::invalid(&error))?
+        } else {
+            sent
+        };
+        let sent = if hosted.resume_continuations_out && !notes_out {
+            let merged =
+                request::proven_resume_merges(state.sessions.as_ref(), &hosted.session_ref, &sent)
+                    .await
+                    .map_err(|error| Refusal::invalid(&error))?;
+            request::strip_resume_continuations(&sent, &merged)
+                .map_err(|error| Refusal::invalid(&error))?
+        } else {
+            sent
+        };
+        let sent = match &hosted.image_notes {
+            Some(notes) if !notes_out => request::strip_image_notes(&sent, notes)
+                .map_err(|error| Refusal::invalid(&error))?,
+            _ => sent,
+        };
+        spent.strips = Spent::lap(&mut mark);
+        // The signed reasoning the session's signed floor retires goes the same way, by its
+        // own bytes wherever the rendering left its block. A request rendered from the view's
+        // plan already left it out.
+        let sent = match notes_out {
+            false => {
+                let retired = state
+                    .sessions
+                    .signed_floor(&hosted.session_ref, &value)
+                    .await
+                    .map_err(|why| Refusal::plan_unavailable(&why))?;
+                request::strip_signed(&sent, &retired).map_err(|error| Refusal::invalid(&error))?
+            }
+            true => sent,
+        };
+        spent.floor = Spent::lap(&mut mark);
+        let candidates = request::submit_interrupt_candidates(&value);
+        let sent = if candidates.is_empty() {
+            sent
+        } else {
+            let counted = state
                 .sessions
-                .signed_floor(&hosted.session_ref, &value)
-                .await
-                .map_err(|why| Refusal::plan_unavailable(&why))?;
-            request::strip_signed(&sent, &retired).map_err(|error| Refusal::invalid(&error))?
+                .committed_submits(&hosted.session_ref, &candidates)
+                .await;
+            request::strip_submit_interrupts(sent, &counted)
+                .map_err(|error| Refusal::invalid(&error))?
+        };
+        outbound::check(&sent).map_err(|error| Refusal::invalid(&error))?;
+        spent.check = Spent::lap(&mut mark);
+        let Some((limits, mids)) = media else {
+            break sent;
+        };
+        match check_media(
+            state,
+            hosted,
+            &body[..],
+            sent,
+            &limits,
+            mids,
+            &mut media_rode,
+        )
+        .await?
+        {
+            Checked::Send(sent) => break sent,
+            Checked::Rerender => continue,
         }
-        true => sent,
     };
-    spent.floor = Spent::lap(&mut mark);
-    let candidates = request::submit_interrupt_candidates(&value);
-    let sent = if candidates.is_empty() {
-        sent
-    } else {
-        let counted = state
-            .sessions
-            .committed_submits(&hosted.session_ref, &candidates)
-            .await;
-        request::strip_submit_interrupts(sent, &counted)
-            .map_err(|error| Refusal::invalid(&error))?
-    };
-    outbound::check(&sent).map_err(|error| Refusal::invalid(&error))?;
-    spent.check = Spent::lap(&mut mark);
     #[cfg(test)]
     FORWARDED.lock().unwrap_or_else(|p| p.into_inner()).push((
         hosted.session_ref.clone(),
@@ -1540,6 +1605,157 @@ fn step_now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64
+}
+
+/// What becomes of a rendered request after its media check ([`check_media`]).
+enum Checked {
+    /// Forward these bytes.
+    Send(Vec<u8>),
+    /// The runner applied a new compaction view for it: render the request again.
+    Rerender,
+}
+
+/// Checks `sent`, a request ready to forward, against its session's media limits
+/// ([`media`]). A request under every limit goes out as it is and asks nothing. One over
+/// a stated limit first asks the runner once to ride for a new view (`rode` says it has);
+/// a view the runner applied has the request rendered again. Still over, or over only an
+/// item's own limit, it asks for the runner's last resort and sends each item the runner
+/// names as its note. A request the last resort can't bring under its limits is refused
+/// `media_too_large`, and its run ends with the first limit it breaks.
+///
+/// `mids` names the entry of each of the request's messages when it was rendered from its
+/// compaction view; otherwise its messages are Claude Code's own, named from `written`,
+/// the body as Claude Code sent it, only when an ask needs them.
+async fn check_media(
+    state: &State,
+    hosted: &HostedSession,
+    written: &[u8],
+    sent: Vec<u8>,
+    limits: &media::Limits,
+    mids: Option<Vec<Option<String>>>,
+    rode: &mut bool,
+) -> Result<Checked, Refusal> {
+    let found = media::find(&sent, limits).map_err(|why| Refusal::invalid(&why))?;
+    let over = found.over(limits, sent.len() as u64);
+    if over.is_empty() && !found.item_over() {
+        return Ok(Checked::Send(sent));
+    }
+    let mids = match mids {
+        Some(mids) => mids,
+        None => written_mids(state, hosted, written, &sent).await,
+    };
+    let limit = over
+        .first()
+        .and_then(|over| over["limit"].as_str())
+        .unwrap_or("count")
+        .to_owned();
+    let mut ask = json!({
+        "ask": "media_over_limit",
+        "media_over": over,
+        "inventory": found.inventory(&mids),
+        "request_bytes": sent.len(),
+        "at_ms": step_now_ms(),
+    });
+    let unanswered =
+        || Refusal::plan_unavailable("the runner didn't answer the request's media ask");
+    if !over.is_empty() && !*rode {
+        *rode = true;
+        let answer = state
+            .sessions
+            .media_step_ask(&hosted.session_ref, &ask)
+            .await;
+        match answer["media_outcome"].as_str() {
+            Some("view") => return Ok(Checked::Rerender),
+            // The compaction provider brought no view, and the last resort follows.
+            Some("nothing") => {}
+            Some("refused") => return Err(media_refused(state, hosted, &answer, &limit).await),
+            _ => return Err(unanswered()),
+        }
+    }
+    if *rode {
+        ask["phase"] = json!("fallback");
+    }
+    let answer = state
+        .sessions
+        .media_step_ask(&hosted.session_ref, &ask)
+        .await;
+    match answer["media_outcome"].as_str() {
+        Some("replace") => {
+            let rows = answer["media_replacements"]
+                .as_array()
+                .ok_or_else(unanswered)?;
+            found
+                .with_notes(&sent, &mids, rows)
+                .map(Checked::Send)
+                .map_err(|why| Refusal::invalid(&why))
+        }
+        Some("refused") => Err(media_refused(state, hosted, &answer, &limit).await),
+        _ => Err(unanswered()),
+    }
+}
+
+/// The entry of each message of `sent`, from the body as Claude Code wrote it
+/// (`written`), whose messages the session's history knows by Claude Code's hash of each.
+/// A message the history doesn't know is `None`, and so is every message when the two
+/// bodies don't hold the same number of messages.
+async fn written_mids(
+    state: &State,
+    hosted: &HostedSession,
+    written: &[u8],
+    sent: &[u8],
+) -> Vec<Option<String>> {
+    let count = |body: &[u8]| {
+        serde_json::from_slice::<Value>(body)
+            .ok()
+            .and_then(|value| value["messages"].as_array().cloned())
+    };
+    let (Some(messages), Some(rendered)) = (count(written), count(sent)) else {
+        return Vec::new();
+    };
+    if messages.len() != rendered.len() {
+        return vec![None; rendered.len()];
+    }
+    let hashes: Vec<String> = messages
+        .iter()
+        .map(crate::claude_code::journal::message_hash)
+        .collect();
+    match state
+        .sessions
+        .known_messages(&hosted.session_ref, &hashes)
+        .await
+    {
+        Ok(known) => known
+            .into_iter()
+            .map(|known| known.map(|known| known.mid))
+            .collect(),
+        Err(_) => vec![None; rendered.len()],
+    }
+}
+
+/// The refusal for a request whose media ask the runner refused: `media_too_large` ends
+/// the run with `limit`, and Claude Code doesn't send the request again; any other code
+/// (the runner couldn't answer) is a refusal Claude Code tries again after its backoff.
+async fn media_refused(
+    state: &State,
+    hosted: &HostedSession,
+    answer: &Value,
+    limit: &str,
+) -> Refusal {
+    if answer["refused"] != "media_too_large" {
+        return Refusal::plan_unavailable("the runner couldn't answer the request's media ask");
+    }
+    tracing::warn!(target: "claude_code", session = %hosted.session_ref, limit,
+        "a model step was refused: its media can't be brought under the model's limits");
+    state
+        .sessions
+        .media_step_refused(&hosted.session_ref, limit)
+        .await;
+    Refusal::new(
+        StatusCode::BAD_REQUEST,
+        "invalid_request_error",
+        &format!("the model step was refused (media_too_large): the request breaks the model's {limit} limit"),
+        false,
+    )
 }
 
 /// Hold a request that can't be rendered from the session's plan, or doesn't carry its
