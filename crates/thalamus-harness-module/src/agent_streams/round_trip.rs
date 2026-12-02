@@ -48,6 +48,18 @@ impl StreamMove {
             .unwrap()
     }
 
+    /// Ask `runner` what it declares, recording the answer with the ordinary move's samples.
+    pub(crate) async fn describe(&self, runner: &Arc<Runner>) -> Value {
+        self.ordinary_samples()
+            .call(
+                runner,
+                Request::decode("agent_data.describe", &json!({})).unwrap(),
+                "describe",
+            )
+            .await
+            .unwrap()
+    }
+
     pub(crate) async fn release(&self, runner: &Arc<Runner>, archive: Option<&str>) -> Value {
         let name = if archive.is_some() {
             "release-archive"
@@ -76,10 +88,47 @@ impl StreamMove {
         Samples::new(self.kind, true)
             .call(
                 runner,
-                self.request_at(method, cut),
+                self.return_request(method, cut),
                 &format!("return-{path}-{step}"),
             )
             .await
+    }
+
+    /// A step of the move back under `cut`. Without an advanced copy elsewhere the source
+    /// restores the archive it released to, so `import`, `activate` and `abort` also name
+    /// the cut the archive was sealed under.
+    pub(crate) fn return_request(
+        &self,
+        method: &str,
+        cut: &str,
+    ) -> cortexkit_role_agent_data::request::Request {
+        let mut params =
+            serde_json::json!({"cutId":cut,"refs":[{"ref_kind":self.kind,"ref":self.reference}]});
+        if !self.rebuild && method != "agent_data.diverged" {
+            params["sourceCutId"] = serde_json::json!(FILE_MOVE_CUT);
+        }
+        cortexkit_role_agent_data::request::Request::decode(method, &params).unwrap()
+    }
+
+    /// Before an archive restore, give up one restore attempt after its import, as
+    /// Entorhinal does when a restore stops partway: the abort carries the archive's cut
+    /// too, and leaves the closed copy for the restore that follows.
+    pub(crate) async fn abort_a_restore(&self, runner: &Arc<Runner>, end: u64) {
+        const ABORTED: &str = "5e1f0c8a2d7b4e9f8a6c3b1d0e2f4a77";
+        if self.rebuild {
+            return;
+        }
+        self.door().seal_for_move(ABORTED, &self.reference, end);
+        runner
+            .agent_data(self.return_request("agent_data.import", ABORTED))
+            .await
+            .unwrap();
+        assert_eq!(
+            self.return_step(runner, "agent_data.abort", ABORTED)
+                .await
+                .unwrap(),
+            json!({})
+        );
     }
 
     pub(crate) fn request(&self, operation: &str) -> cortexkit_role_agent_data::request::Request {
@@ -204,6 +253,7 @@ impl StreamMove {
             );
         }
         self.door().seal_for_move(RESTORE, &self.reference, end);
+        self.abort_a_restore(source, end).await;
         let payload_reads = self.door().cut_payload_reads();
         for method in [
             "agent_data.diverged",
@@ -317,14 +367,11 @@ impl StreamMove {
         };
         let samples = moved.ordinary_samples();
         if !rebuild {
-            samples
-                .call(
-                    source,
-                    Request::decode("agent_data.describe", &json!({})).unwrap(),
-                    "describe",
-                )
-                .await
-                .unwrap();
+            // OpenCode 2's formats name the version of the server the move receiver runs,
+            // so its test records `describe` once it has given a runner its receiver.
+            if kind != "opencode2-session" {
+                moved.describe(source).await;
+            }
             samples
                 .busy_idle(source, busy_request(kind, reference))
                 .await;

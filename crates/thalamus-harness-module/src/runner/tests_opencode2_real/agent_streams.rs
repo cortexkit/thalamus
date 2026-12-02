@@ -158,6 +158,11 @@ async fn opencode_move_and_return(rebuild: bool) {
         }),
         Some(destination_host.clone()),
     ));
+    let described = cut.describe(&receiver.runner).await;
+    assert_eq!(
+        described["formats"]["writes"]["opencode2-session"],
+        "opencode2/2.4.3/1"
+    );
     cut.receive_step(&receiver.runner, "import").await;
     let client = destination_host.running_client().await.unwrap();
     assert!(
@@ -298,6 +303,7 @@ async fn opencode_move_and_return(rebuild: bool) {
     }
     cut.stop_source();
     door.seal_for_move(restored_cut, &reference, end);
+    cut.abort_a_restore(&source.runner, end).await;
     let payload_reads = door.cut_payload_reads();
     let cursors = Cursors::for_naming(
         source.runner.move_store_for_test(),

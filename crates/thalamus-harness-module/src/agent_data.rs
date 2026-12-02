@@ -3,7 +3,7 @@
 use crate::agent_streams::ContainerNaming;
 use cortexkit_role_agent_data::{
     self as role,
-    describe::{sync_class, DescribeReply, Store},
+    describe::{sync_class, DescribeReply, Formats, Store},
     errors::{ErrorBody, RefusalCode},
     request::Request,
     Op,
@@ -34,13 +34,30 @@ pub(crate) const REF_KINDS: [(&str, &str); 3] = [
     (crate::pi_head::HARNESS, "pi-session"),
     (crate::claude_code::HARNESS, "claude-code-session"),
 ];
-pub(crate) const STREAM_FORMAT: &str = "thalamus-agent-stream/v1";
+/// The ref kind a harness's sessions move under.
+pub(crate) fn ref_kind(harness: &str) -> Option<&'static str> {
+    REF_KINDS
+        .iter()
+        .find(|(name, _)| *name == harness)
+        .map(|(_, kind)| *kind)
+}
+
+/// The format string a move names for a conversation, both a prepared item's `format`
+/// and an entry of `describe`'s formats: `<harness>/<harness version>/<frame version>`,
+/// such as `opencode2/2.4.3/1`. The harness version is the one recorded with the
+/// conversation; the frame version is the stream layout ([`FRAME_VERSION`]).
+///
+/// [`FRAME_VERSION`]: crate::agent_streams::frame::FRAME_VERSION
+pub(crate) fn format(harness: &str, version: &str, frame: impl std::fmt::Display) -> String {
+    format!("{harness}/{version}/{frame}")
+}
 
 /// What Entorhinal may ask of this participant. `external` is false because a Claude
 /// Code conversation travels inside the Engram stream like every other harness; no host
 /// program ships any part of it separately. `archive` is true because `release` also
 /// accepts an archive target and enforces it like a hand-off to another holder.
-pub(crate) fn describe() -> DescribeReply {
+/// `formats` names what this build writes and reads ([`receive::formats`]).
+pub(crate) fn describe(formats: Formats) -> DescribeReply {
     DescribeReply::new(
         REF_KINDS.iter().map(|(_, kind)| (*kind).into()).collect(),
         [
@@ -57,6 +74,7 @@ pub(crate) fn describe() -> DescribeReply {
         false,
     )
     .with_archive(true)
+    .with_formats(formats)
 }
 
 pub(crate) fn admit(principal: Option<&Principal>) -> Result<(), ErrorBody> {

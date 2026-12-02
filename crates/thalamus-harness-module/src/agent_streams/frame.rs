@@ -12,6 +12,11 @@
 pub const MAGIC: [u8; 4] = *b"TAS1";
 /// Bytes before a frame's payload.
 pub const HEADER_LEN: usize = 16;
+/// The layout of the frames below and of the runner-state frame a move ends with. The
+/// header frame's `format` member carries it, and it is the last part of the format
+/// strings an agent move names (`<harness>/<harness version>/<frame version>`). Raise it
+/// whenever a change means a build that reads this version could misread the stream.
+pub const FRAME_VERSION: u64 = 1;
 
 /// What a frame does. Kinds name the operation, never a harness: record frames serve a
 /// harness that stores a session as database records (OpenCode 2), file frames one that

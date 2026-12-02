@@ -34,6 +34,15 @@ impl Samples {
         request: Request,
         name: &str,
     ) -> Result<Value, ErrorBody> {
+        if self.0.is_some() && request.params().get("sourceCutId").is_some() {
+            // A restore from an archive file is the one place a driver's request differs
+            // from a move's, so keep the request body it sends beside the reply.
+            let body = json!({"method": request.op().method(), "params": request.params()});
+            self.write(
+                &format!("{name}-request"),
+                &serde_json::to_vec(&body).unwrap(),
+            );
+        }
         let (reply, wire) = self.answer(runner, request).await;
         if let Some(wire) = wire {
             self.write(name, &wire.body);

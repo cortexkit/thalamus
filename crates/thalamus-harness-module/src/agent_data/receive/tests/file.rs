@@ -212,9 +212,10 @@ async fn file_move_refuses_mismatched_and_unproven_pairs() {
             let rig = FileCut::new(kind, old, Some(receiver), false).await;
             let error = rig.call("import").await.unwrap_err();
             assert_eq!(error.code, RefusalCode::IncompatibleVersion, "{kind:?}");
+            let format = |version| crate::agent_data::format(kind.harness(), version, 1);
             assert_eq!(
                 error.detail.unwrap(),
-                json!({"found":old,"required":receiver})
+                json!({"found":format(old),"required":format(pin)})
             );
             assert!(!rig.target.exists());
         }

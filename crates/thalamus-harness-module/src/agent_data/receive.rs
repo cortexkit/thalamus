@@ -3,10 +3,14 @@ use super::{
     unavailable, value,
 };
 use crate::{
-    agent_streams::door::{Digest, Door, DoorError, Transport},
+    agent_streams::{
+        door::{Digest, Door, DoorError, Transport},
+        frame::FRAME_VERSION,
+    },
     runner_snapshot,
 };
 use cortexkit_role_agent_data::{
+    describe::Formats,
     diverged::{DivergedEntry, DivergedReply, DivergedState},
     errors::{
         Detail, DigestMismatchDetail, ErrorBody, IncompatibleVersionDetail,
@@ -22,6 +26,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
+    collections::BTreeMap,
     fs,
     path::{Path, PathBuf},
     sync::Arc,
@@ -38,6 +43,8 @@ mod tests;
 #[cfg(test)]
 pub(crate) use folder::tests::{root as test_root, Inventory as TestInventory};
 pub(crate) use folder::Registry;
+#[cfg(test)]
+pub(crate) use host::{Connected, Server};
 pub(crate) use host::Host;
 pub(crate) use journal::FileHost;
 pub(crate) use journal::{CLAUDE_MOVE_VERSION, PI_MOVE_VERSION};
@@ -82,6 +89,10 @@ impl Kind {
             Self::ClaudeCode => "Claude Code",
         }
     }
+
+    fn ref_kind(self) -> &'static str {
+        super::ref_kind(self.harness()).expect("every harness Kind names has a ref kind")
+    }
 }
 
 pub(crate) struct Receiver {
@@ -89,6 +100,9 @@ pub(crate) struct Receiver {
     door: Door<dyn Transport>,
     registry: Arc<dyn Registry>,
     opencode: Option<Arc<dyn Host>>,
+    /// What the configured OpenCode 2 executable reported when no server was running.
+    /// The executable is fixed for the module's life, so it is asked at most once.
+    probed_opencode: tokio::sync::OnceCell<String>,
     pi: Option<FileHost>,
     claude_code: Option<FileHost>,
 }
@@ -124,6 +138,7 @@ impl Receiver {
             door: Door::new(door),
             registry,
             opencode,
+            probed_opencode: tokio::sync::OnceCell::new(),
             pi: None,
             claude_code: None,
         }
@@ -156,6 +171,23 @@ impl Receiver {
                 )
             })?
             .pi_paths(key)
+    }
+
+    /// The OpenCode 2 version this computer runs for moves: the running server's, or else
+    /// what the configured executable reports. `None` when no OpenCode 2 host is
+    /// configured here.
+    async fn opencode_version(&self) -> Result<Option<String>, ErrorBody> {
+        let Some(host) = &self.opencode else {
+            return Ok(None);
+        };
+        if let Some(version) = host.running_version().await? {
+            return Ok(Some(version));
+        }
+        self.probed_opencode
+            .get_or_try_init(|| host.probe_version())
+            .await
+            .cloned()
+            .map(Some)
     }
 
     fn host(&self, kind: Kind) -> Result<&dyn Host, ErrorBody> {
@@ -234,7 +266,7 @@ impl Receiver {
                         .cut_metadata(id, key)
                         .await
                         .map_err(door_refusal)?;
-                    if return_mode(key, closed, &cut)? == Return::Reopen {
+                    if return_mode(key, closed, &cut)? == Return::Reopen && reopens(closed, req) {
                         let (proof, source, root) = check_exact(runner, cuts, key, closed).await?;
                         if source.harness != kind.harness() {
                             return Err(held(key));
@@ -271,7 +303,7 @@ impl Receiver {
                 stage::mkdir(&self.root.join(id))?;
                 let digest = stage::download(&self.door, id, key, &path).await?;
                 let loaded = load(cuts, key, path, digest.clone(), kind).await?;
-                check_version(kind, &loaded.source.host_version, &version)?;
+                check_format(kind, &loaded.format, &version)?;
                 let folder = folder::find(self.registry.as_ref(), &loaded.source.agent_id).await?;
                 let pi_header = if kind == Kind::Pi {
                     Some(journal::pi_header(&loaded.file, &folder.path)?.lengths)
@@ -293,7 +325,12 @@ impl Receiver {
                 let present = target.present().await?;
                 match &pending.closed {
                     Some(closed) if present && closed.native == pending.native => {
-                        return_mode(key, closed, &pending.digest)?;
+                        // Only a restore naming another cut than the one that closed this
+                        // copy gets here with an equal end; that copy can't be told apart
+                        // from the archive's, so it is never reopened or overwritten.
+                        if return_mode(key, closed, &pending.digest)? == Return::Reopen {
+                            return Err(held(key));
+                        }
                         self.verify_closed_prefix(cuts, id, key, &pending, &target)
                             .await?;
                     }
@@ -361,7 +398,7 @@ impl Receiver {
                 let receiver_host = self.host(kind)?;
                 let host = receiver_host.connect().await?;
                 let version = host.version().await?;
-                if !version_pair(kind, &pending.version, &version) {
+                if check_version(kind, &pending.version, &version).is_err() {
                     return Err(failed(
                         "receiver_host_version_changed",
                         format!(
@@ -685,6 +722,9 @@ struct Loaded {
     native: String,
     source: runner_snapshot::Source,
     newest: Option<String>,
+    /// The cut's format, from the harness version its runner state recorded and the
+    /// frame version its header names.
+    format: String,
 }
 
 async fn load(
@@ -745,18 +785,27 @@ fn load_from_replay(
         journal::native(kind, &stream.replay.file)?
     };
     if let Some(header) = &stream.replay.header {
-        if header["format"] != 1
-            || header["session_ref"] != key
-            || header["harness"] != source.harness
-            || (kind == Kind::OpenCode && header["host_version"] != source.host_version)
-            || header["native_session"] != native
+        // A header of another frame version may name its members differently; the
+        // caller refuses its format before anything else reads the stream.
+        if header["format"] == FRAME_VERSION
+            && (header["session_ref"] != key
+                || header["harness"] != source.harness
+                || (kind == Kind::OpenCode && header["host_version"] != source.host_version)
+                || header["native_session"] != native)
         {
             return Err(bad(
                 "the stream header does not match its runner_state or native session",
             ));
         }
     }
+    // A cut trimmed past its header frame still decoded under this build's frame layout,
+    // which is all the header's version would tell.
+    let frame = stream.replay.header.as_ref().map_or_else(
+        || FRAME_VERSION.to_string(),
+        |header| header["format"].to_string(),
+    );
     Ok(Loaded {
+        format: super::format(&source.harness, &source.host_version, frame),
         file: Arc::new(std::mem::take(&mut stream.replay.file)),
         stream,
         native,
@@ -825,6 +874,15 @@ fn return_mode(key: &str, closed: &Closed, digest: &Digest) -> Result<Return, Er
         Some(mode) => Ok(mode),
         None => Err(held(key)),
     }
+}
+
+/// A return move reopens the closed copy when the incoming cut ends where it was closed.
+/// A restore from an archive file also names the cut the archive was sealed under, and
+/// reopens only the copy this computer closed under that cut.
+fn reopens(closed: &Closed, req: &CutRequest) -> bool {
+    req.source_cut_id
+        .as_ref()
+        .is_none_or(|source| source.as_str() == closed.cut)
 }
 
 pub(crate) fn admission(conn: &Connection, key: &str) -> rusqlite::Result<Option<(bool, Pending)>> {
@@ -909,21 +967,75 @@ fn check_ref(reference: &Ref) -> Result<Kind, ErrorBody> {
     Ok(kind)
 }
 
-fn version_pair(kind: Kind, found: &str, required: &str) -> bool {
-    found == required
-        && match kind {
-            Kind::OpenCode => true,
-            Kind::Pi => found == PI_MOVE_VERSION,
-            Kind::ClaudeCode => found == CLAUDE_MOVE_VERSION,
-        }
+/// The format this build writes for `kind` when its host runs `version`, or `None` when
+/// moves at that version haven't been proven on a real host. This is the only rule for
+/// what this build reads: it reads exactly what it writes, because a move between
+/// different harness versions is refused until that pair has passed a real test.
+pub(crate) fn write_format(kind: Kind, version: &str) -> Option<String> {
+    let proven = match kind {
+        Kind::OpenCode => true,
+        Kind::Pi => version == PI_MOVE_VERSION,
+        Kind::ClaudeCode => version == CLAUDE_MOVE_VERSION,
+    };
+    proven.then(|| super::format(kind.harness(), version, FRAME_VERSION))
 }
 
-pub(crate) fn check_version(kind: Kind, found: &str, required: &str) -> Result<(), ErrorBody> {
-    if version_pair(kind, found, required) {
+/// What `describe` declares. A ref kind is written in the format of the harness version
+/// this computer launches: OpenCode 2's running server or configured executable, and the
+/// pinned Pi and Claude Code versions moves are proven at. OpenCode 2 is left out where
+/// no OpenCode 2 host is configured. `reads` holds exactly the `writes` formats.
+pub(crate) async fn formats(receiver: Option<&Receiver>) -> Result<Formats, ErrorBody> {
+    let opencode = match receiver {
+        Some(receiver) => receiver.opencode_version().await?,
+        None => None,
+    };
+    let writes: BTreeMap<String, String> = [
+        opencode.map(|version| (Kind::OpenCode, version)),
+        Some((Kind::Pi, PI_MOVE_VERSION.to_owned())),
+        Some((Kind::ClaudeCode, CLAUDE_MOVE_VERSION.to_owned())),
+    ]
+    .into_iter()
+    .flatten()
+    .filter_map(|(kind, version)| Some((kind.ref_kind().to_owned(), write_format(kind, &version)?)))
+    .collect();
+    let reads = writes.values().cloned().collect();
+    Ok(Formats::new(writes, reads))
+}
+
+/// Refuse a cut whose `format` this computer can't read: its reads for `kind` are the
+/// one format it writes with the host version it runs ([`write_format`]).
+pub(crate) fn check_format(kind: Kind, found: &str, running: &str) -> Result<(), ErrorBody> {
+    let reads = write_format(kind, running);
+    if reads.as_deref() == Some(found) {
         return Ok(());
     }
-    Err(ErrorBody::with_typed_detail(Detail::IncompatibleVersion(IncompatibleVersionDetail::new(found, required)),
-        format!("the cut uses {} {found} and this computer runs {required}; that version pair has not been proven", kind.name())))
+    let required = reads.unwrap_or_else(|| {
+        // A host version moves aren't proven at reads nothing; name the format this
+        // build reads once the host runs its proven version.
+        let proven = match kind {
+            Kind::OpenCode => running,
+            Kind::Pi => PI_MOVE_VERSION,
+            Kind::ClaudeCode => CLAUDE_MOVE_VERSION,
+        };
+        super::format(kind.harness(), proven, FRAME_VERSION)
+    });
+    Err(ErrorBody::with_typed_detail(
+        Detail::IncompatibleVersion(IncompatibleVersionDetail::new(found, &required)),
+        format!(
+            "the cut is in format {found}; this computer runs {} {running} and needs {required}. A move between other versions is refused until that pair passes a real test",
+            kind.name()
+        ),
+    ))
+}
+
+/// [`check_format`] for a conversation recorded at harness version `found` in this
+/// build's frame layout.
+pub(crate) fn check_version(kind: Kind, found: &str, running: &str) -> Result<(), ErrorBody> {
+    check_format(
+        kind,
+        &super::format(kind.harness(), found, FRAME_VERSION),
+        running,
+    )
 }
 
 pub(crate) fn claude_move_version(path: &Path, native: &str) -> std::io::Result<Option<String>> {

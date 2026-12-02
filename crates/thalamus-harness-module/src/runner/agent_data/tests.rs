@@ -329,11 +329,19 @@ fn start_stream(
     f: &Fixture,
     door: Arc<dyn agent_streams::door::Transport>,
 ) -> agent_streams::Producer {
+    start_stream_with(f, door, Arc::new(FileHosts("fixture".into())))
+}
+
+fn start_stream_with(
+    f: &Fixture,
+    door: Arc<dyn agent_streams::door::Transport>,
+    hosts: Arc<dyn producer::Hosts>,
+) -> agent_streams::Producer {
     let producer = producer::spawn(producer::Parts {
         store: f.store.clone(),
         door,
         heads: Arc::new(producer::RunnerHeads::new(f.store.clone(), &f.runner)),
-        hosts: Arc::new(FileHosts("fixture".into())),
+        hosts,
         pacing: Pacing::default(),
         restored: false,
         naming: agent_streams::ContainerNaming::SessionRef,
@@ -510,6 +518,199 @@ async fn diverged_uses_only_the_named_cut_and_durable_closed_position() {
         f.runner.agent_data(diverged).await.unwrap(),
         json!({"refs":[{"state":"at_cut"}]})
     );
+}
+
+/// The OpenCode 2 server on the computer that closed a copy: it still holds the closed
+/// native session, so a reopen finds it and nothing is imported into it.
+struct ClosedServer(String);
+
+#[async_trait::async_trait]
+impl crate::agent_data::receive::Server for ClosedServer {
+    async fn version(&self) -> Result<String, ErrorBody> {
+        Ok("2.4.3".into())
+    }
+
+    async fn session_info(&self, native: &str) -> Result<Option<Value>, ErrorBody> {
+        assert_eq!(native, self.0);
+        Ok(Some(json!({"id": native})))
+    }
+
+    async fn import(&self, _: Vec<u8>) -> Result<Value, ErrorBody> {
+        panic!("a reopened copy is never imported again")
+    }
+
+    async fn remove(&self, _: &str) -> Result<(), ErrorBody> {
+        panic!("a reopened copy is never removed")
+    }
+
+    async fn messages(
+        &self,
+        _: &str,
+        _: Option<&str>,
+    ) -> Result<(Vec<Box<serde_json::value::RawValue>>, Option<String>), ErrorBody> {
+        panic!("a reopened copy is never read back")
+    }
+}
+
+struct ClosedHost(Arc<ClosedServer>);
+
+#[async_trait::async_trait]
+impl crate::agent_data::receive::Host for ClosedHost {
+    async fn connect(&self) -> Result<crate::agent_data::receive::Connected, ErrorBody> {
+        Ok(crate::agent_data::receive::Connected::OpenCode(
+            self.0.clone(),
+        ))
+    }
+}
+
+/// The stream's view of that server: the session's info and the version it runs.
+struct ServerHosts;
+
+#[async_trait::async_trait]
+impl producer::Hosts for ServerHosts {
+    async fn session_info(&self, native: &str) -> Result<Option<Vec<u8>>, String> {
+        Ok(Some(json!({"id": native}).to_string().into_bytes()))
+    }
+
+    async fn version(&self, _: &Head) -> Option<String> {
+        Some("2.4.3".into())
+    }
+}
+
+#[tokio::test]
+async fn a_restore_on_the_computer_that_wrote_the_archive_reopens_its_closed_copy() {
+    use crate::agent_data::receive::{test_root, Receiver, TestInventory};
+    use crate::agent_streams::{cursor::Cursors, ContainerNaming};
+    let (f, _, reference) = idle_export().await;
+    let key = reference.r#ref.as_str();
+    let project = f._dir.path().join("project");
+    std::fs::create_dir(&project).unwrap();
+    let project = std::fs::canonicalize(project).unwrap();
+    // The session lives on an OpenCode 2 server, whose runner state names its agent and
+    // host version as every real move's does.
+    let server = f._dir.path().join("opencode-server");
+    let database = crate::opencode2::stored_media::database(server.to_str().unwrap());
+    std::fs::create_dir_all(database.parent().unwrap()).unwrap();
+    rusqlite::Connection::open(&database)
+        .unwrap()
+        .execute_batch(
+            "CREATE TABLE session_message (id TEXT PRIMARY KEY, session_id TEXT NOT NULL,
+               type TEXT NOT NULL, seq INTEGER NOT NULL, time_created INTEGER NOT NULL,
+               time_updated INTEGER NOT NULL, data TEXT NOT NULL);
+             CREATE TABLE session_part (message_id TEXT NOT NULL, session_id TEXT NOT NULL,
+               ordinal INTEGER NOT NULL, type TEXT NOT NULL, call_id TEXT,
+               time_created INTEGER NOT NULL, time_updated INTEGER NOT NULL, data TEXT NOT NULL,
+               PRIMARY KEY(message_id, ordinal));
+             CREATE TABLE blob_ref (session_id TEXT NOT NULL, message_id TEXT NOT NULL,
+               hash TEXT NOT NULL, seq INTEGER NOT NULL, PRIMARY KEY(session_id, message_id, hash));
+             CREATE TABLE blob (hash TEXT PRIMARY KEY, mime TEXT NOT NULL, bytes INTEGER NOT NULL,
+               width INTEGER, height INTEGER, data BLOB NOT NULL, time_created INTEGER NOT NULL);",
+        )
+        .unwrap();
+    let mut record = f.runner.session(key).unwrap().unwrap();
+    record.launch.agent = Some("agent-1".into());
+    record.content = Some(ContentLocator::Opencode2 {
+        session: record.session.clone(),
+        server: server.to_str().unwrap().into(),
+    });
+    record.project_root = project.to_str().unwrap().into();
+    f.runner
+        .store
+        .write(key, |tx| tx.put_session(&record, f.runner.now()))
+        .unwrap();
+    let door = Arc::new(StandInDoor::uploading());
+    let producer = start_stream_with(&f, door.clone(), Arc::new(ServerHosts));
+    wait_for_first_fill(&f, &producer, &reference).await;
+    cut(&f.runner, "prepare", &reference).await.unwrap();
+    let exported = cut(&f.runner, "export", &reference).await.unwrap();
+    let end = exported["items"][0]["endOffset"].as_u64().unwrap();
+    // The archive is sealed under this cut, which `release` closes the local copy with.
+    f.runner
+        .agent_data(
+            Request::decode(
+                "agent_data.release",
+                &json!({"cutId":CUT,"refs":[reference],"archive":"20".repeat(16)}),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    drop(producer);
+    let cursors = Cursors::for_naming(f.store.clone(), ContainerNaming::SessionRef).unwrap();
+    let closed_cursor = cursors
+        .load(key)
+        .unwrap()
+        .expect("the closed copy's cursor");
+    f.runner.set_move_receiver(Receiver::new(
+        f._dir.path(),
+        door.clone(),
+        Arc::new(TestInventory {
+            roots: vec![test_root(&project, "bound")],
+            resolves: "the-project",
+        }),
+        Some(Arc::new(ClosedHost(Arc::new(ClosedServer(
+            record.session.clone(),
+        ))))),
+    ));
+    let restore = "22".repeat(16);
+    door.seal_for_move(&restore, key, end);
+    let step = |op: &str, source: Option<&str>| {
+        let mut params = json!({"cutId":restore,"refs":[reference]});
+        if let Some(source) = source {
+            params["sourceCutId"] = json!(source);
+        }
+        Request::decode(&format!("agent_data.{op}"), &params).unwrap()
+    };
+    assert_eq!(
+        f.runner.agent_data(step("diverged", None)).await.unwrap(),
+        json!({"refs":[{"state":"at_cut"}]})
+    );
+    // Only the copy closed under the archive's own cut is reopened.
+    let other = "23".repeat(16);
+    f.runner
+        .agent_data(step("import", Some(&other)))
+        .await
+        .unwrap_err();
+    assert!(f
+        .store
+        .with_read(|conn| cuts::is_closed(conn, key))
+        .unwrap());
+    let payload_reads = door.cut_payload_reads();
+    let imported = f
+        .runner
+        .agent_data(step("import", Some(CUT)))
+        .await
+        .unwrap();
+    assert_eq!(imported["items"][0]["endOffset"], end);
+    assert_eq!(
+        f.runner
+            .agent_data(step("activate", Some(CUT)))
+            .await
+            .unwrap(),
+        json!({})
+    );
+    assert_eq!(
+        door.cut_payload_reads(),
+        payload_reads,
+        "the restore downloaded the archive instead of reopening the closed copy"
+    );
+    let status = |cut: &str| {
+        f.runner.agent_data(
+            Request::decode(
+                "agent_data.status",
+                &json!({"cutId":cut,"refs":[reference]}),
+            )
+            .unwrap(),
+        )
+    };
+    assert_eq!(status(&restore).await.unwrap(), json!({"step":"activated"}));
+    assert_eq!(status(CUT).await.unwrap(), json!({"step":"released"}));
+    assert!(!f
+        .store
+        .with_read(|conn| cuts::is_closed(conn, key))
+        .unwrap());
+    assert_eq!(cursors.load(key).unwrap().unwrap(), closed_cursor);
+    f.runner.check_move_write(key).unwrap();
 }
 
 #[tokio::test]
@@ -842,11 +1043,121 @@ async fn prepare_preserves_snapshot_refusal_reasons() {
     }
 }
 
-#[test]
-fn describe_declares_archive_release_and_no_externally_shipped_data() {
-    let reply = data::value(data::describe());
+/// An OpenCode 2 host for `describe`: a server that may be running, and an executable
+/// whose probe counts its runs.
+struct OpenCodeVersions {
+    running: std::sync::Mutex<Option<String>>,
+    probe: Result<String, ()>,
+    probes: std::sync::atomic::AtomicUsize,
+}
+
+impl OpenCodeVersions {
+    fn new(probe: Result<&str, ()>) -> Arc<Self> {
+        Arc::new(Self {
+            running: Default::default(),
+            probe: probe.map(str::to_owned),
+            probes: Default::default(),
+        })
+    }
+
+    fn probes(&self) -> usize {
+        self.probes.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+#[async_trait::async_trait]
+impl crate::agent_data::receive::Host for OpenCodeVersions {
+    async fn connect(&self) -> Result<crate::agent_data::receive::Connected, ErrorBody> {
+        Err(data::unavailable("describe never connects"))
+    }
+
+    async fn running_version(&self) -> Result<Option<String>, ErrorBody> {
+        Ok(self.running.lock().unwrap().clone())
+    }
+
+    async fn probe_version(&self) -> Result<String, ErrorBody> {
+        self.probes
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.probe
+            .clone()
+            .map_err(|()| data::unavailable("the probe failed"))
+    }
+}
+
+fn describe_with(f: &Fixture, opencode: Option<Arc<OpenCodeVersions>>) {
+    use crate::agent_data::receive::{Receiver, TestInventory};
+    f.runner.set_move_receiver(Receiver::new(
+        f._dir.path(),
+        Arc::new(StandInDoor::new()),
+        Arc::new(TestInventory {
+            roots: Vec::new(),
+            resolves: "the-project",
+        }),
+        opencode.map(|host| host as Arc<dyn crate::agent_data::receive::Host>),
+    ));
+}
+
+async fn describe(f: &Fixture) -> Result<Value, ErrorBody> {
+    f.runner
+        .agent_data(Request::decode("agent_data.describe", &json!({})).unwrap())
+        .await
+}
+
+#[tokio::test]
+async fn describe_declares_archive_release_and_no_externally_shipped_data() {
+    let f = fixture();
+    let reply = describe(&f).await.unwrap();
     assert_eq!(reply["archive"], true);
     assert_eq!(reply["external"], false);
+}
+
+#[tokio::test]
+async fn describe_names_the_formats_this_build_writes_and_reads_only_those() {
+    let f = fixture();
+    let opencode = OpenCodeVersions::new(Ok("2.4.3"));
+    describe_with(&f, Some(opencode.clone()));
+    let formats = |opencode: &str| {
+        json!({
+            "writes": {
+                "claude-code-session": "claude-code/2.1.332/1",
+                "opencode2-session": opencode,
+                "pi-session": "pi/1.7.0/1",
+            },
+            "reads": ["claude-code/2.1.332/1", opencode, "pi/1.7.0/1"],
+        })
+    };
+    // With no server running, the configured executable is asked once per module start.
+    for _ in 0..2 {
+        let reply = describe(&f).await.unwrap();
+        assert_eq!(reply["formats"], formats("opencode2/2.4.3/1"));
+    }
+    assert_eq!(opencode.probes(), 1);
+    // A running server answers for the version it runs.
+    *opencode.running.lock().unwrap() = Some("2.4.2".into());
+    let reply = describe(&f).await.unwrap();
+    assert_eq!(reply["formats"], formats("opencode2/2.4.2/1"));
+    assert_eq!(opencode.probes(), 1);
+}
+
+#[tokio::test]
+async fn describe_is_unavailable_while_the_opencode_version_is_unknown() {
+    let f = fixture();
+    let opencode = OpenCodeVersions::new(Err(()));
+    describe_with(&f, Some(opencode.clone()));
+    for probes in [1, 2] {
+        let refused = describe(&f).await.unwrap_err();
+        assert_eq!(refused.code, RefusalCode::Unavailable);
+        // A failed probe is not remembered, so Entorhinal's retry asks again.
+        assert_eq!(opencode.probes(), probes);
+    }
+
+    let without = fixture();
+    describe_with(&without, None);
+    let reply = describe(&without).await.unwrap();
+    assert_eq!(
+        reply["formats"]["writes"],
+        json!({"claude-code-session": "claude-code/2.1.332/1", "pi-session": "pi/1.7.0/1"})
+    );
 }
 
 #[tokio::test]
@@ -857,6 +1168,8 @@ async fn a_cut_sealed_at_prepares_values_carries_the_frozen_runner_state() {
     let prepared: PrepareReply =
         serde_json::from_value(cut(&f.runner, "prepare", &reference).await.unwrap()).unwrap();
     let item = &prepared.items[0];
+    // The conversation's recorded harness version and the stream's frame version.
+    assert_eq!(item.format, "opencode2/fixture/1");
     let expected = f.runner.move_snapshot_for_test(&reference.r#ref);
     let at_end = Door::new(door.clone())
         .digest(&reference.r#ref, Some(item.end_offset))

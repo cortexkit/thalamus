@@ -108,6 +108,10 @@ struct Fixture {
 
 impl Fixture {
     async fn new(version: &str, trimmed: bool) -> Self {
+        Self::with_frame(version, trimmed, FRAME_VERSION).await
+    }
+
+    async fn with_frame(version: &str, trimmed: bool, frame: u64) -> Self {
         let local = crate::runner::stand_in::fixture();
         let reference = crate::move_sessions::session_ref(crate::MODULE_ID, "opencode2", NATIVE);
         let mut source_db = Connection::open_in_memory().unwrap();
@@ -139,7 +143,7 @@ impl Fixture {
 
         let door = Arc::new(StandInDoor::uploading());
         let transport = Door::new(door.clone());
-        let header = json!({"format":1, "harness":"opencode2", "session_ref":reference,"native_session":NATIVE,"host_version":version});
+        let header = json!({"format":frame, "harness":"opencode2", "session_ref":reference,"native_session":NATIVE,"host_version":version});
         let info = json!({"id":NATIVE, "location":{"directory":"/sender"}});
         let messages = json!([{"id":"m1","type":"user","text":"hi"},{"id":"m2","type":"assistant","text":"done"}]);
         let frames = [
@@ -216,11 +220,18 @@ impl Fixture {
     }
 
     fn request(&self, op: &str) -> Request {
-        Request::decode(
-            &format!("agent_data.{op}"),
-            &json!({"cutId":CUT,"refs":[{"ref_kind":"opencode2-session","ref":self.reference}]}),
-        )
-        .unwrap()
+        self.request_from(op, None)
+    }
+
+    /// A request as a restore from an archive file sends it, naming the cut the archive
+    /// was sealed under when `source` is given.
+    fn request_from(&self, op: &str, source: Option<&str>) -> Request {
+        let mut params =
+            json!({"cutId":CUT,"refs":[{"ref_kind":"opencode2-session","ref":self.reference}]});
+        if let Some(source) = source {
+            params["sourceCutId"] = json!(source);
+        }
+        Request::decode(&format!("agent_data.{op}"), &params).unwrap()
     }
 
     async fn call(&self, op: &str) -> Result<Value, ErrorBody> {
@@ -251,8 +262,74 @@ fn only_a_proven_version_pair_is_accepted() {
     assert_eq!(refused.code, RefusalCode::IncompatibleVersion);
     assert_eq!(
         refused.detail.unwrap(),
-        serde_json::json!({"found":"2.4.2","required":"2.4.3"})
+        serde_json::json!({"found":"opencode2/2.4.2/1","required":"opencode2/2.4.3/1"})
     );
+}
+
+#[tokio::test]
+async fn a_cut_in_a_format_this_build_does_not_read_is_refused_at_import() {
+    let rig = Fixture::with_frame(VERSION, false, FRAME_VERSION + 1).await;
+    let refused = rig.call("import").await.unwrap_err();
+    assert_eq!(refused.code, RefusalCode::IncompatibleVersion);
+    assert_eq!(
+        refused.detail.unwrap(),
+        json!({"found":"opencode2/2.4.3/2","required":"opencode2/2.4.3/1"})
+    );
+    assert_eq!(rig.call("status").await.unwrap(), json!({"step":"none"}));
+    assert!(!rig.stage_exists());
+    assert_eq!(rig.writes(), (false, false));
+}
+
+#[tokio::test]
+async fn a_restore_on_a_computer_without_a_closed_copy_imports_the_cut() {
+    const ARCHIVE_CUT: &str = "00000000000000000000000000000041";
+    let rig = Fixture::new(VERSION, false).await;
+    let restore = |op| {
+        rig.local
+            .runner
+            .agent_data(rig.request_from(op, Some(ARCHIVE_CUT)))
+    };
+    let imported = restore("import").await.unwrap();
+    assert_eq!(imported["items"][0]["endOffset"], rig.end);
+    assert!(
+        rig.stage_exists(),
+        "a fresh restore stages the downloaded cut"
+    );
+    // The steps stay keyed by the restore's own cutId; naming another archive cut, or
+    // none, is a different request.
+    for other in [Some("00000000000000000000000000000040"), None] {
+        let request = rig.request_from("import", other);
+        let refused = rig.local.runner.agent_data(request).await.unwrap_err();
+        assert_eq!(refused.code, RefusalCode::IdReused, "{other:?}");
+    }
+    assert_eq!(restore("import").await.unwrap(), imported);
+    assert_eq!(restore("activate").await.unwrap(), json!({}));
+    assert_eq!(rig.server.imports.load(Ordering::SeqCst), 1);
+    assert_eq!(rig.writes(), (true, false));
+    assert_eq!(
+        rig.call("status").await.unwrap(),
+        json!({"step":"activated"})
+    );
+}
+
+#[tokio::test]
+async fn a_restore_aborted_after_import_drops_its_staging() {
+    const ARCHIVE_CUT: &str = "00000000000000000000000000000041";
+    let rig = Fixture::new(VERSION, false).await;
+    let restore = |op| {
+        rig.local
+            .runner
+            .agent_data(rig.request_from(op, Some(ARCHIVE_CUT)))
+    };
+    restore("import").await.unwrap();
+    assert_eq!(restore("abort").await.unwrap(), json!({}));
+    assert_eq!(
+        rig.call("abort").await.unwrap_err().code,
+        RefusalCode::IdReused
+    );
+    assert!(!rig.stage_exists());
+    assert_eq!(rig.writes(), (false, false));
+    assert_eq!(rig.call("status").await.unwrap(), json!({"step":"aborted"}));
 }
 
 #[tokio::test]

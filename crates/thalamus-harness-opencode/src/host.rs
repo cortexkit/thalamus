@@ -495,6 +495,14 @@ pub fn parse_version_output(stdout: &str) -> Result<String, HostError> {
     }
 }
 
+/// The accepted version `config.executable` reports, asked with the same `--version` probe
+/// a launch runs before it spawns a server, within [`STARTUP_BUDGET`].
+pub async fn executable_version(config: &HostConfig) -> Result<String, HostError> {
+    probe_version(config, tokio::time::Instant::now() + STARTUP_BUDGET)
+        .await
+        .map(|probed| probed.version)
+}
+
 /// Runs `--version` in a throwaway HOME: even this short command must not read the
 /// operator's configuration, and its answer is checked before anything is written.
 async fn probe_version(

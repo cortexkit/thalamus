@@ -1318,7 +1318,7 @@ impl Task {
 
     fn header(&self, cursor: &Cursor) -> Out {
         let payload = serde_json::to_vec(&serde_json::json!({
-            "format": 1,
+            "format": super::frame::FRAME_VERSION,
             "harness": cursor.harness,
             "session_ref": cursor.session_ref,
             "native_session": cursor.native_session,

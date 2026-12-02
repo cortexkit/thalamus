@@ -2135,6 +2135,12 @@ impl Opencode2Host {
         }
     }
 
+    /// The version the configured executable reports, probed exactly as a launch probes
+    /// it before spawning the server.
+    pub(crate) async fn executable_version(&self) -> Result<String, launcher::HostError> {
+        launcher::executable_version(&self.host_config()).await
+    }
+
     /// Whether a model request's step of `native` needs [`Self::bring_in`] before it
     /// reads the session, given `newest`, the newest message the request renders:
     /// `false` only when that message is already stored and no rewrite of a stored

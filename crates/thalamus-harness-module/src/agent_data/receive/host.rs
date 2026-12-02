@@ -14,6 +14,18 @@ pub(crate) trait Host: Send + Sync {
     fn stream_database(&self) -> Option<PathBuf> {
         None
     }
+
+    /// The version the host program runs now, or `None` when it isn't running.
+    async fn running_version(&self) -> Result<Option<String>, ErrorBody> {
+        self.connect().await?.version().await.map(Some)
+    }
+
+    /// The version the configured executable reports, asked the way a launch asks it.
+    async fn probe_version(&self) -> Result<String, ErrorBody> {
+        Err(unavailable(
+            "this host reports its version only while it runs",
+        ))
+    }
 }
 
 pub(crate) enum Connected {
@@ -130,6 +142,21 @@ impl Host for crate::opencode2::Opencode2Host {
 
     fn stream_database(&self) -> Option<PathBuf> {
         Some(crate::opencode2::stored_media::database(&self.server_key()))
+    }
+
+    async fn running_version(&self) -> Result<Option<String>, ErrorBody> {
+        match self.running_client().await {
+            Some(client) => Server::version(client.as_ref()).await.map(Some),
+            None => Ok(None),
+        }
+    }
+
+    async fn probe_version(&self) -> Result<String, ErrorBody> {
+        self.executable_version().await.map_err(|why| {
+            unavailable(format!(
+                "the configured OpenCode 2 executable did not report its version: {why}"
+            ))
+        })
     }
 }
 

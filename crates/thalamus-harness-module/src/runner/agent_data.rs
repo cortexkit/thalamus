@@ -272,7 +272,10 @@ impl Runner {
     pub(crate) async fn agent_data(&self, request: Request) -> Result<Value, ErrorBody> {
         let cuts = &self.store.cuts;
         match &request {
-            Request::Describe(_) => return Ok(data::value(data::describe())),
+            Request::Describe(_) => {
+                let formats = data::receive::formats(self.move_receiver.get()).await?;
+                return Ok(data::value(data::describe(formats)));
+            }
             Request::Busy(req) => return self.move_busy(&req.refs),
             Request::Status(req) => {
                 return Ok(data::value(StatusReply::new(
@@ -665,6 +668,7 @@ impl Runner {
                         )
                     };
                     let sealed = self.write_move_state(cut, reference, base).await?;
+                    let format = self.recorded_format(reference)?;
                     Ok::<_, ErrorBody>(PreparedItem::new(
                         &reference.ref_kind,
                         &reference.r#ref,
@@ -672,7 +676,7 @@ impl Runner {
                         format!("reserved:{MODULE_ID}"),
                         sealed.end,
                         sealed.digest,
-                        data::STREAM_FORMAT,
+                        format,
                         true,
                     ))
                 }
@@ -680,6 +684,33 @@ impl Runner {
         ))
         .await?;
         Ok(data::value(PrepareReply::new(items, Vec::new())))
+    }
+
+    /// The prepared item's format, from the harness version the runner state just written
+    /// records for the conversation ([`snapshot_for_export`]).
+    fn recorded_format(&self, reference: &Ref) -> Result<String, ErrorBody> {
+        let harness = data::REF_KINDS
+            .iter()
+            .find(|(_, kind)| *kind == reference.ref_kind)
+            .map(|(harness, _)| *harness)
+            .ok_or_else(|| unknown_ref(reference))?;
+        let version: String = self
+            .store
+            .cuts
+            .db
+            .with_read(|conn| {
+                conn.query_row(
+                    "SELECT host_version FROM harness_runner_move_stream WHERE session_ref=?1",
+                    [&reference.r#ref],
+                    |row| row.get(0),
+                )
+            })
+            .map_err(cuts::store_error)?;
+        Ok(data::format(
+            harness,
+            &version,
+            agent_streams::frame::FRAME_VERSION,
+        ))
     }
 
     async fn file_move_version(&self, head: &Head) -> Result<Option<String>, ErrorBody> {
