@@ -373,8 +373,14 @@ pub(super) fn strip_submit_interrupts(
         let fields = scan::object(&body, &message).map_err(walk)?;
         if let Some(content) = scan::member(&fields, "content") {
             let items = scan::array(&body, &content.value).map_err(walk)?;
-            edit_blocks(&body, &items, &|_| vec![(at, Change::Remove)], &mut edits)
-                .map_err(walk)?;
+            edit_blocks(
+                &body,
+                &items,
+                &|_| vec![(at, Change::Remove)],
+                &mut || true,
+                &mut edits,
+            )
+            .map_err(walk)?;
         }
     }
     if edits.is_empty() {
