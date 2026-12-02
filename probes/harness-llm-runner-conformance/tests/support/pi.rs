@@ -136,8 +136,11 @@ fn stage_build(root: &Path, repo: &Path, address: &str, commit: &str) -> Result<
             .into_iter()
             .map(move |(suffix, input)| {
                 let id = format!("script-{n}{suffix}");
+                // Pi's loopback requests carry the session id so the rig can distinguish
+                // a fork's request from its head's without looking at either prompt.
                 json!({"id":id, "name":id, "input":input, "reasoning":false,
-                    "contextWindow":1048576, "maxTokens":32768})
+                    "contextWindow":1048576, "maxTokens":32768,
+                    "compat":{"sendSessionAffinityHeaders":true}})
             })
         })
         .collect();
@@ -166,6 +169,10 @@ fn pi_stages_on_demand_settings_and_no_listed_heads() {
     let provider = &models["providers"][settings["defaultProvider"].as_str().unwrap()];
     assert_eq!(provider["baseUrl"], "http://127.0.0.1:8172/v1");
     assert_eq!(provider["models"][0]["id"], settings["defaultModel"]);
+    assert_eq!(
+        provider["models"][0]["compat"]["sendSessionAffinityHeaders"],
+        true
+    );
     assert_eq!(settings["compaction"]["enabled"], false);
 }
 

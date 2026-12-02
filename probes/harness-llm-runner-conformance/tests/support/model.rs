@@ -113,23 +113,74 @@ pub struct RawRequest {
     pub body: Vec<u8>,
 }
 
-/// The fork a model request was made for. A Claude Code test build tags its fork's
-/// request to the stand-in. OpenCode names the child session `ses_fork<id>` in its
-/// `x-opencode-session-id` header. A head's request has neither fork tag.
-pub fn fork_of(request: &tiny_http::Request) -> Option<String> {
-    if let Some(header) = request
-        .headers()
+/// A fork's id from a model request's headers. A Claude Code test build tags its fork's
+/// request to the stand-in (`x-thalamus-test-fork`). OpenCode sends `ses_fork<id>` in
+/// `x-opencode-session-id`; Pi sends `pi-fork-<id>` in the affinity header enabled on
+/// the loopback models. No match means no fork attribution.
+fn fork_of(headers: &[tiny_http::Header]) -> Option<String> {
+    if let Some(header) = headers
         .iter()
         .find(|header| header.field.equiv("x-thalamus-test-fork"))
     {
         return Some(header.value.as_str().to_owned());
     }
-    request
-        .headers()
+    if let Some(header) = headers
         .iter()
         .find(|header| header.field.equiv("x-opencode-session-id"))
-        .and_then(|header| header.value.as_str().strip_prefix("ses_fork"))
-        .map(|id| format!("fork_{id}"))
+    {
+        return header
+            .value
+            .as_str()
+            .strip_prefix("ses_fork")
+            .map(|id| format!("fork_{id}"));
+    }
+    let mut claims = headers
+        .iter()
+        .filter(|header| header.field.equiv("x-session-affinity"));
+    let id = claims.next()?.value.as_str().strip_prefix("pi-fork-")?;
+    // The runner uses a simple UUID, not a head's session id or a free-form cache key.
+    if claims.next().is_some()
+        || id.len() != 32
+        || !id
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    {
+        return None;
+    }
+    Some(format!("fork_{id}"))
+}
+
+#[test]
+fn fork_capture_only_recognizes_native_fork_sessions() {
+    let header = |name: &str, value: &str| tiny_http::Header::from_bytes(name, value).unwrap();
+    let affinity = |value| header("x-session-affinity", value);
+    let pi = "pi-fork-0123456789abcdef0123456789abcdef";
+    assert_eq!(
+        fork_of(&[affinity(pi)]).as_deref(),
+        Some("fork_0123456789abcdef0123456789abcdef")
+    );
+    assert_eq!(
+        fork_of(&[header("x-opencode-session-id", "ses_forktest")]).as_deref(),
+        Some("fork_test")
+    );
+    for value in [
+        "0123456789abcdef0123456789abcdef",
+        "pi-fork-xyz",
+        "pi-fork-0123456789abcdef0123456789abcdeg",
+    ] {
+        assert_eq!(fork_of(&[affinity(value)]), None, "{value}");
+    }
+    assert_eq!(
+        fork_of(&[
+            affinity(pi),
+            affinity("pi-fork-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        ]),
+        None
+    );
+    assert_eq!(
+        fork_of(&[header("x-opencode-session-id", "ses_head")]),
+        None
+    );
 }
 
 /// The capabilities (`capabilities.provides`) the tools provider declares for itself.
@@ -1055,7 +1106,7 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
         let mut state = shared.0.lock().unwrap();
         state.requests.push(body.clone());
         let model = body["model"].as_str().unwrap_or("").to_owned();
-        let fork_id = fork_of(&request);
+        let fork_id = fork_of(request.headers());
         let index = turn_index(&state, &model, fork_id.is_some(), &body);
         if let Some(index) = index {
             let last = state.answered.entry(model.clone()).or_insert(index);
