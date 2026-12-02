@@ -414,10 +414,6 @@ async fn reads_history_and_ingest_agree_on_each_entrys_id() {
     assert_eq!(rig.runner.stored_mids(&rig.reference()).unwrap(), ids);
 }
 
-/// Every media mode reads a Claude Code session, `session.read` with display facts and raw
-/// `session.history` alike, and names each entry by the id the host gave it. A Claude Code
-/// body names no id, so a `descriptors` read takes each entry's id from the index, as
-/// every other mode does.
 #[tokio::test]
 async fn claude_gateway_media_step_refusal_ends_with_the_named_limit() {
     use crate::claude_code::gateway::GatewaySessions as _;
@@ -440,6 +436,11 @@ async fn claude_gateway_media_step_refusal_ends_with_the_named_limit() {
         .store
         .write(&reference, |tx| tx.put_run(&run.run_id, &run))
         .unwrap();
+    let mut subscription = rig
+        .runner
+        .subscribe(&rig.binding, &json!({}))
+        .await
+        .unwrap();
     assert!(
         rig.host
             .media_step_refused(&reference, "long_edge_above")
@@ -458,8 +459,21 @@ async fn claude_gateway_media_step_refusal_ends_with_the_named_limit() {
         "{ended}"
     );
     assert_eq!(ended["error"]["detail"], json!({"limit":"long_edge_above"}));
+    super::media_limits::samples::check(
+        &rig.runner,
+        &rig.binding,
+        &mut subscription,
+        &run.run_id,
+        ended,
+        &[rig._dir.path(), rig._f._dir.path()],
+    )
+    .await;
 }
 
+/// Every media mode reads a Claude Code session, `session.read` with display facts and raw
+/// `session.history` alike, and names each entry by the id the host gave it. A Claude Code
+/// body names no id, so a `descriptors` read takes each entry's id from the index, as
+/// every other mode does.
 #[tokio::test]
 async fn every_media_mode_reads_each_entry_under_the_id_the_host_gave_it() {
     let rig = Rig::new(SESSION).await;

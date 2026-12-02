@@ -1095,6 +1095,12 @@ async fn pi_media_step_refusal_ends_with_the_named_limit() {
     .await
     .unwrap();
     let run = f.endpoint.runner.seed_held_media_run(&reference(id));
+    let mut subscription = f
+        .endpoint
+        .runner
+        .subscribe(&binding, &json!({}))
+        .await
+        .unwrap();
     let (status, reply) = f.endpoint.exchange(token, shim_v4::PI_STEP_REFUSED, json!({
         "protocol_version":PROTOCOL_VERSION,"session_id":id,"request_id":uuid::Uuid::new_v4(),
         "reason":"media_too_large","detail":"request_bytes",
@@ -1114,6 +1120,15 @@ async fn pi_media_step_refusal_ends_with_the_named_limit() {
         "{ended}"
     );
     assert_eq!(ended["error"]["detail"], json!({"limit":"request_bytes"}));
+    crate::runner::media_limits::samples::check(
+        &f.endpoint.runner,
+        &binding,
+        &mut subscription,
+        &run,
+        ended,
+        &[f._dir.path()],
+    )
+    .await;
 }
 
 #[tokio::test]

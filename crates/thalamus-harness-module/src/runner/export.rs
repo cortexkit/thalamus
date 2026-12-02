@@ -1090,7 +1090,7 @@ fn sample_folder(host: &str) -> Option<(PathBuf, PathBuf)> {
 /// `bytes` with each of the test's `scratch` folders written as `/scratch` and the
 /// repository's own folder as `/repo`.
 #[cfg(test)]
-fn scrub_sample(bytes: Vec<u8>, repo: &Path, scratch: &[&Path]) -> Vec<u8> {
+pub(crate) fn scrub_sample(bytes: Vec<u8>, repo: &Path, scratch: &[&Path]) -> Vec<u8> {
     let mut text = String::from_utf8(bytes).unwrap();
     for folder in scratch {
         text = text.replace(folder.to_str().unwrap(), "/scratch");

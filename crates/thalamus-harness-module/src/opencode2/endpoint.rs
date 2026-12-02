@@ -2021,6 +2021,7 @@ mod tests {
         let binding = owner();
         let reference = binding.session_ref().unwrap();
         let run = f.runner.active_run_id(&reference).unwrap();
+        let mut subscription = f.runner.subscribe(&binding, &json!({})).await.unwrap();
         let (status, reply) = endpoint
             .exchange(
                 endpoint.token(),
@@ -2041,6 +2042,15 @@ mod tests {
             "{ended}"
         );
         assert_eq!(ended["error"]["detail"], json!({"limit":"count"}));
+        crate::runner::media_limits::samples::check(
+            &f.runner,
+            &binding,
+            &mut subscription,
+            &run,
+            ended,
+            &[f._dir.path()],
+        )
+        .await;
     }
 
     #[tokio::test]
