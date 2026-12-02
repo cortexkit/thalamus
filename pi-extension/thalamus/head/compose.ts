@@ -12,9 +12,9 @@ import { createRecorder } from "./record.ts";
 import type { Recorder } from "./record.ts";
 import { createKeptRequests, registerForks } from "./forks.ts";
 import { copyCachePolicy, installRouting, validCachePolicy, validOutputCap, validTurnNotes } from "./routing.ts";
-import { createStep, loadPiHelpers } from "./step.ts";
+import { createStep, loadPiHelpers, renderRestored } from "./step.ts";
 import type { Clean, PiHelpers } from "./step.ts";
-import { registerPlanTools } from "./tools.ts";
+import { parameters, registerPlanTools } from "./tools.ts";
 import { createWindow, registerWindow } from "./window.ts";
 import type { AgentMessage, ExtensionAPI, ExtensionContext } from "../host.ts";
 import type { CachePolicy, TurnNote } from "../wire.ts";
@@ -300,10 +300,43 @@ export function registerManagedHead(pi: ExtensionAPI, {
   };
   const forks = registerForks(pi, {
     connection: (id) => managed.session(id)?.connection,
+    ready: managed.started,
     systemText: tools.systemText,
     turnNotes: (id) => turnNotes.get(id) ?? [],
     planNotes: (id) => planNotes.get(id)?.held() ?? [],
     kept,
+    rebuild: async (ctx, take, surface) => {
+      const { sessionManager: manager, model } = ctx;
+      const helper = helpers.get(manager.getSessionId());
+      if (!helper || model?.provider !== take.model.provider || model.id !== take.model.id || !Array.isArray(surface.tools)) return undefined;
+      // The module checks its stored entries. Pi can have appended another entry
+      // before the module sees it; check the journal's active path as well.
+      const leaf = manager.getLeafId();
+      const branch = manager.getBranch();
+      const at = branch.findIndex((entry) => entry.id === take.at);
+      if (at < 0 || branch.slice(at + 1).some((entry) => entry.type === "message" || entry.type === "custom_message"
+        || entry.type === "branch_summary" || entry.type === "compaction" || entry.type === "context_edit")) return undefined;
+      const last = branch[at]!;
+      const reply = last.type === "message" && last.message.role === "assistant" ? last.message : undefined;
+      const stored = Date.parse(last.timestamp);
+      const unfinished = reply && !(stored <= take.based_at_ms && (reply.stopReason === "stop" || reply.stopReason === "length")
+        && !reply.content.some((block) => block.type === "toolCall")) ? last.id : undefined;
+      const messages = await renderRestored(manager, surface, helper, clean, unfinished);
+      if (manager.getLeafId() !== leaf) return undefined;
+      // Do not touch the live head's notes or the tools it installed after reattaching.
+      const notes = createPlanNotes();
+      notes.answered(surface.plan_notes, manager);
+      notes.missing(messages);
+      const system = {
+        role: "system", content: surface.system_text ?? ctx.getSystemPrompt(),
+        toolsAdded: surface.tools.map((tool) => ({ name: tool.name, description: tool.description ?? "", parameters: parameters(tool) })),
+        timestamp: take.based_at_ms,
+      } as AgentMessage;
+      return {
+        messages: [system, ...messages.filter((message) => message.role !== "system")], model, thinking: pi.getThinkingLevel(),
+        generation: surface.generation, turnNotes: validTurnNotes(surface.turn_notes), planNotes: notes.held(),
+      };
+    },
     convertToLlm: loaded("convertToLlm"),
     onError,
   });

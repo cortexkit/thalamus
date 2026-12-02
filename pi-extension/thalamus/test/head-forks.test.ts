@@ -1,6 +1,9 @@
 // Forks of a head (head/forks.ts): the head's requests kept as they went out, and a
 // fork's question answered from the one as of its preparation.
 import assert from "node:assert/strict";
+import { mkdtemp, rm, stat } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { answerAfter, createKeptRequests, declarations, lowered, registerForks } from "../head/forks.ts";
 import type { HeadConnection } from "../head/connect.ts";
@@ -44,13 +47,14 @@ test("the head's finished answer joins the base only when it is stored by prepar
 
 // A head with one kept request, a module that hands out one question, and a model that
 // answers it; what each was given.
-async function forked({ take, keptAt = 100, systemText, reply, firstReply, relay }: {
+async function forked({ take, keptAt = 100, systemText, reply, firstReply, relay, sessionFile }: {
   take?: Partial<ForkTake>;
   keptAt?: number;
   systemText?: string;
   reply?: Record<string, unknown>;
   firstReply?: Record<string, unknown>;
   relay?: Partial<HeadConnection>;
+  sessionFile?: string;
 } = {}) {
   const pi = fakePi();
   const commands = pi.commands;
@@ -75,6 +79,7 @@ async function forked({ take, keptAt = 100, systemText, reply, firstReply, relay
     now: () => now,
   });
   const manager = new FakeSessionManager([message("u1")], "ses");
+  if (sessionFile) manager.getSessionFile = () => sessionFile;
   const calls: { model: unknown; context: { messages: AgentMessage[] }; options: Record<string, unknown> }[] = [];
   let route: unknown;
   const ctx = {
@@ -112,6 +117,24 @@ test("a fork asks the model once with the kept request and the question, naming 
   assert.equal(answers.length, 1);
   assert.deepEqual((answers[0] as { message: { content: unknown } }).message.content, [{ type: "text", text: "answer" }]);
   assert.ok(!("effort_applied" in answers[0]!), "no effort asked, none reported");
+});
+
+test("a later Pi uses a private saved base and won't replace a lost base after a failed question", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-fork-base-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const sessionFile = join(dir, "session.jsonl");
+  const baseFile = join(dir, ".thalamus-fork_1.json");
+  const first = await forked({ sessionFile, systemText: "original system", reply: { content: [], stopReason: "error" } });
+  assert.equal(first.calls.length, 1);
+  assert.equal((await stat(baseFile)).mode & 0o777, 0o600);
+  const take = { question: "second question", asked_before: true };
+  const restored = await forked({ sessionFile, systemText: "unrelated system", take });
+  assert.equal(restored.calls.length, 1);
+  assert.deepEqual(restored.calls[0]!.context.messages.slice(0, -1), first.calls[0]!.context.messages.slice(0, -1));
+  await rm(baseFile);
+  const lost = await forked({ sessionFile, systemText: "unrelated system", take });
+  assert.equal(lost.calls.length, 0);
+  assert.equal((lost.answers[0] as { refused: { code: string } }).refused.code, "fork_base_unavailable");
 });
 
 test("a Pi fork pairs a failed tool relay with an unknown result and asks the model again", async () => {
@@ -277,7 +300,9 @@ test("a fork asked across a version switch keeps its connection, route and stop"
 // A long-lived head answers many tool-free forks. Each fork's question and answer are
 // kept as the objects that went out only for the forks asked last (KEPT_BRANCHES): a fork
 // asked again after many others is rebuilt from the module's text.
-test("only the last few forks' native branches are kept", async () => {
+test("only the last few forks' native branches are kept", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "pi-fork-branches-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
   const pi = fakePi();
   Object.assign(pi, { getThinkingLevel: () => "high", getSettings: () => ({}) });
   const take = (forkId: string, branch: ForkTake["branch"]): ForkTake => ({
@@ -311,6 +336,7 @@ test("only the last few forks' native branches are kept", async () => {
       },
     },
   };
+  ctx.sessionManager.getSessionFile = () => join(dir, "session.jsonl");
   await pi.emit("context_with_system", { type: "context_with_system", messages: [msg("user", "u1")] }, ctx);
   const ask = async (forkTake: ForkTake) => {
     next = forkTake;

@@ -6,7 +6,7 @@ import type { CodedError } from "../transport.ts";
 import { fileQueue } from "./outbox.ts";
 import type { QueuedReport, ReportKey, ReportQueue } from "./outbox.ts";
 import type {
-  ConfirmAnswer, ConfirmBody, DivergedBody, EventsBody, ForkAnswerBody, ForkTakeAnswer, ForkTakeBody, MarkerAnswer, OpenAnswer, OpenBody, PiToolOrder,
+  ConfirmAnswer, ConfirmBody, DivergedBody, EventsBody, ForkAnswerBody, ForkBaseAnswer, ForkTakeAnswer, ForkTakeBody, MarkerAnswer, OpenAnswer, OpenBody, PiToolOrder,
   ForkReportBody, ForkStepAnswer, ForkStepBody, ForkToolBody, ToolOutcome,
   OpenState, PreUserAnswer, PreUserBody, RenderFailedAnswer, RenderFailedBody, Reply, RoutingAnswer, RoutingBody, StepAnswer, StepBody, StepRefusedBody,
   StepRenderedBody, SurfaceAnswer, SurfaceBody, ToolCallKey, ToolExecuteBody, ToolReply, WatchBody, WindowState,
@@ -292,6 +292,7 @@ export type HeadConnection = {
   cancelTool(payload: ToolCallKey): Promise<ToolReply>;
   routing(payload: RoutingBody, deadline?: number): Promise<RoutingAnswer>;
   forkTake(payload: ForkTakeBody): Promise<ForkTakeAnswer>;
+  forkBase(payload: ForkTakeBody): Promise<ForkBaseAnswer>;
   forkAnswer(payload: ForkAnswerBody): Promise<unknown>;
   forkStep(payload: ForkStepBody): Promise<ForkStepAnswer>;
   forkReport(payload: ForkReportBody): Promise<{ accepted?: boolean }>;
@@ -618,6 +619,7 @@ export function createHeadConnector({
     // and its answer. Neither is sent again after an outage: the module stops waiting for
     // an attempt whose answer doesn't come, and a new attempt is a new question.
     forkTake: (payload) => routePath("/pi/fork/take", payload, deadlineMs, "once"),
+    forkBase: (payload) => routePath("/pi/fork/take", { ...payload, fork_base: true }, deadlineMs, "once"),
     forkAnswer: (payload) => routePath("/pi/fork/answer", payload, deadlineMs, "once"),
     forkStep: (payload) => routePath("/pi/fork/step", payload, deadlineMs, "once"),
     forkReport: (payload) => routePath("/pi/fork/report", payload, deadlineMs, "once"),

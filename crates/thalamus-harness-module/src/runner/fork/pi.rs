@@ -142,6 +142,9 @@ impl ForkHost for PiHeadHost {
             "at": fork.at,
             "model": {"provider": fork.model["providerID"], "id": fork.model["id"]},
             "question": question,
+            "asked_before": !fork.branch.is_empty() || runner.store.read(&fork.session_ref, |tx| {
+                tx.fork_asks::<AskRecord>(&fork.fork_id)
+            }).map_or(true, |asks| asks.iter().any(|(_, ask)| ask.answer.is_some())),
             "branch": runner
                 .fork_branch(fork)
                 .into_iter()
@@ -192,6 +195,9 @@ impl ForkHost for PiHeadHost {
         let session = runner
             .session(&fork.session_ref)?
             .ok_or_else(|| pi_unavailable(fork))?;
+        if session.parked && session.launch.private_host_paths.is_some() {
+            runner.awaken(&fork.session_ref).await?;
+        }
         let rpc = match self.fork_link(&session.key) {
             Some((_, false)) => return Err(unsupported()),
             Some((Some(rpc), true)) => rpc,
@@ -275,9 +281,30 @@ impl ForkHost for PiHeadHost {
         }
     }
 
-    /// Nothing of a Pi fork is kept on the host.
-    async fn end(&self, _runner: &Runner, _fork: &ForkRecord) -> bool {
-        true
+    async fn end(&self, runner: &Runner, fork: &ForkRecord) -> bool {
+        let session = match runner.session(&fork.session_ref) {
+            Ok(session) => session,
+            Err(_) => return false,
+        };
+        let Some(crate::runner::store::harness_content::ContentLocator::Pi { file, .. }) =
+            session.and_then(|head| head.content)
+        else {
+            return true;
+        };
+        let Some(dir) = file.parent() else {
+            return true;
+        };
+        // The extension writes this beside Pi's journal, not into the journal.
+        let base = dir.join(format!(".thalamus-{}.json", fork.fork_id));
+        match std::fs::remove_file(base) {
+            Ok(()) => true,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => true,
+            Err(error) => {
+                tracing::warn!(target: "runner", fork = %fork.fork_id, %error,
+                    "a Pi fork's base file couldn't be removed; cleanup will retry");
+                false
+            }
+        }
     }
 }
 
@@ -474,6 +501,19 @@ impl Runner {
                 attempt = %value["attempt"], "a fork's question was taken after the module stopped waiting for it");
             return refused(NOT_WAITING, "the module no longer waits for this attempt");
         };
+        if value["fork_base"] == true {
+            if flight.step["asked_before"] != false
+                || flight
+                    .tool_run
+                    .get()
+                    .is_some_and(|run| !run.is_live(&flight.fork_id, &flight.run_id))
+            {
+                return json!({"managed": true, "refused": "fork_base_unavailable"});
+            }
+            return self
+                .fork_base(&flight, flight.step["model"]["id"].as_str())
+                .await;
+        }
         if let Some(run) = flight.tool_run.get() {
             if !run.is_live(&flight.fork_id, &flight.run_id) {
                 return refused(NOT_WAITING, "the module no longer waits for this run");

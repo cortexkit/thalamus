@@ -894,6 +894,9 @@ impl Runner {
         }
         let mut surface = self.surface_in_effect(head).await?;
         surface["managed"] = json!(true);
+        if session.harness == crate::pi_head::HARNESS {
+            self.answer_message_exclusions(head, &mut surface)?;
+        }
         match self.plan_in_force(head).await? {
             Some((plan, view_version, render_epoch)) => {
                 surface["plan"] = serde_json::to_value(&plan).map_err(crate::Error::from)?;

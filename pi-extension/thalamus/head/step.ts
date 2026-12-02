@@ -542,6 +542,47 @@ export type StepOptions = {
 // A model request's `context` event, as far as the renderer reads it.
 export type StepEvent = { messages?: AgentMessage[] } | undefined;
 
+function renderOwn(messages: readonly AgentMessage[], manager: EntryReader, rides: StepAnswer["ride_plan"], excluded: ReadonlySet<string>) {
+  const items = rides?.items;
+  const drop = rides?.drop;
+  const strips = drop !== undefined && Object.keys(drop).length > 0;
+  const left = withoutLeftBehindMessages(messages, excluded, manager);
+  if (!carriesRides(items) && !strips && left === undefined) return undefined;
+  const own = left ?? messages;
+  const stripped = strips ? withoutParts(own, drop, manager) : own;
+  return withRides(stripped, items, contextOwners(stripped, items, manager));
+}
+
+function renderFull(manager: EntryReader, plan: HostPlan, excluded: ReadonlySet<string>, helpers: PiHelpers,
+  clean: Clean, epoch: number, part: (name: string) => void, unfinished?: string) {
+  const rows = withoutLeftBehind(activeRows(manager, plan), excluded);
+  part("rows");
+  const rendered = renderWithPlan(rows, plan, { clean, toMessages: helpers.toMessages, epoch });
+  part("plan");
+  // The plan must still find its rows, but a fork leaves out an unfinished final reply.
+  const kept = unfinished === undefined ? rendered : {
+    messages: rendered.messages.filter((_, i) => rendered.sources[i] !== unfinished),
+    owners: rendered.owners.filter((_, i) => rendered.sources[i] !== unfinished),
+  };
+  const messages = withRides(kept.messages, plan.items, kept.owners);
+  part("rides");
+  return { rows, messages, last: rendered.last };
+}
+
+// Render a rebuilt fork base like a full head request, without reporting a step or
+// changing the head's window, notes or held request.
+export async function renderRestored(manager: SessionManager, answer: StepAnswer, helpers: PiHelpers,
+  clean = libraryClean, unfinished?: string): Promise<readonly AgentMessage[]> {
+  const excluded = new Set(answer.excluded_message_ids ?? []);
+  if (!answer.plan) {
+    if (unfinished !== undefined) excluded.add(unfinished);
+    const own = manager.buildSessionProjection().messages;
+    return renderOwn(own, manager, answer.ride_plan, excluded) ?? own;
+  }
+  const epoch = Number.isSafeInteger(answer.render_epoch) ? answer.render_epoch! : UNRECORDED_RENDER_EPOCH;
+  return renderFull(manager, answer.plan, excluded, helpers, await clean(), epoch, () => {}, unfinished).messages;
+}
+
 export function createStep({ connection, helpers, clean = libraryClean, now = Date.now,
   deadlineMs = STEP_DEADLINE_MS, onTurnNotes = () => {}, onCache = () => {}, onLimits = () => {}, planNotes, recorder, session, asks }: StepOptions) {
   // The session's last request rendered from a plan, kept to join the next one from
@@ -675,30 +716,18 @@ export function createStep({ connection, helpers, clean = libraryClean, now = Da
       }
       if (!answer?.plan) {
         joiner.forget();
-        const items = answer?.ride_plan?.items;
         // Signed reasoning written before the session's tools changed, which the provider
         // would now reject, leaves Pi's messages first, on this request and every later one.
-        const drop = answer?.ride_plan?.drop;
-        const strips = drop !== undefined && Object.keys(drop).length > 0;
         // Pi's own messages lose what a restart left behind before anything else.
-        const left = withoutLeftBehindMessages(event?.messages ?? [], excluded, manager);
-        if (!carriesRides(items) && !strips && left === undefined) return undefined;
-        const own = left ?? event?.messages ?? [];
-        const messages = strips ? withoutParts(own, drop, manager) : own;
-        return withRides(messages, items, contextOwners(messages, items, manager));
+        return renderOwn(event?.messages ?? [], manager, answer?.ride_plan, excluded);
       }
       const cleaner = await clean();
       // The parts timed below start here, after the answer's notes were taken.
       mark = performance.now();
-      const rows = withoutLeftBehind(activeRows(manager, answer.plan), excluded);
-      part("rows");
-      const rendered = renderWithPlan(rows, answer.plan, { clean: cleaner, toMessages: helpers.toMessages, epoch });
-      part("plan");
-      const messages = withRides(rendered.messages, answer.plan.items, rendered.owners);
-      part("rides");
+      const { rows, messages, last } = renderFull(manager, answer.plan, excluded, helpers, cleaner, epoch, part);
       joinedReport = joiner.take({
         generation, version: timing.view_version ?? null, epoch, through: lastListed(answer.plan),
-        rows, messages, last: rendered.last, leaf: manager.getLeafId() ?? null,
+        rows, messages, last, leaf: manager.getLeafId() ?? null,
       }, prepared, answer.held);
       return messages;
     } catch (error) {

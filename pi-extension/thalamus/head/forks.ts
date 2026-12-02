@@ -15,12 +15,15 @@
 // thinking level, and names the fork's own session with the head beside it
 // (`cortexkitFork`), so the auth plugin asks for the head's account through the routing
 // accessor (head/routing.ts) and shapes the request like the head's. A base this
-// extension no longer keeps is refused, never replaced by a newer request.
+// fork already used is never replaced by a newer request.
+import { constants } from "node:fs";
+import { open, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import type { ForkRoute } from "./routing.ts";
 import type { HeadConnection } from "./connect.ts";
 import { piResult, TOOL_OUTCOME_UNKNOWN } from "./tools.ts";
 import type { AgentMessage, AssistantMessage, ExtensionAPI, ExtensionContext, PiModel, ToolCallBlock, ToolResultMessage } from "../host.ts";
-import type { ForkRun, ForkTake, ToolOutcome, TurnNote } from "../wire.ts";
+import type { ForkBaseAnswer, ForkRun, ForkTake, ToolOutcome, TurnNote } from "../wire.ts";
 import type { HeldPlanNote } from "./plan-notes.ts";
 
 type ForkEffort = NonNullable<ForkTake["effort"]>;
@@ -71,6 +74,35 @@ export type KeptRequest = {
   planNotes?: HeldPlanNote[];
 };
 
+type ForkBase = Pick<KeptRequest, "messages" | "model" | "thinking" | "generation" | "turnNotes" | "planNotes">;
+
+function baseFile(ctx: ExtensionContext, forkId: string): string | undefined {
+  const file = ctx.sessionManager.getSessionFile?.();
+  // The runner uses the same name when it releases this fork's session.
+  return file && /^[a-zA-Z0-9_-]+$/.test(forkId) ? join(dirname(file), `.thalamus-${forkId}.json`) : undefined;
+}
+
+async function loadBase(file: string): Promise<{ base: ForkBase; bytes: number } | undefined> {
+  let handle;
+  try {
+    handle = await open(file, constants.O_RDONLY | constants.O_NOFOLLOW);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+  try {
+    const text = await handle.readFile("utf8");
+    let saved;
+    try { saved = JSON.parse(text); } catch { throw new Error("unreadable Pi fork base"); }
+    if (saved?.version !== 1 || !Array.isArray(saved.base?.messages) || !Array.isArray(saved.base?.turnNotes)) {
+      throw new Error("unreadable Pi fork base");
+    }
+    return { base: saved.base, bytes: Buffer.byteLength(text) };
+  } finally {
+    await handle.close();
+  }
+}
+
 export function createKeptRequests(limit = KEPT_REQUESTS) {
   const sessions = new Map<string, KeptRequest[]>();
   return {
@@ -89,6 +121,7 @@ export function createKeptRequests(limit = KEPT_REQUESTS) {
       }
       return undefined;
     },
+    keeps(session: string) { return (sessions.get(session)?.length ?? 0) > 0; },
     forget(session: string) { sessions.delete(session); },
   };
 }
@@ -133,6 +166,7 @@ export function answerAfter(entries: Entries, leaf: string | undefined, prepared
 export type ForkDeps = {
   // The connection of an attached head, or nothing.
   connection: (session: string) => HeadConnection | undefined;
+  ready?: (session: string) => Promise<void>;
   // The system text of the session's current run (head/tools.ts).
   systemText: (session: string) => string | undefined;
   // The turn notes the module listed for the session's newest request.
@@ -140,6 +174,7 @@ export type ForkDeps = {
   // The plan notes the session's requests carry now (head/plan-notes.ts).
   planNotes?: (session: string) => HeldPlanNote[];
   kept: KeptRequests;
+  rebuild?: (ctx: ExtensionContext, take: ForkTake, answer: ForkBaseAnswer) => Promise<ForkBase | undefined>;
   // Pi's own conversion of a session's messages to what a provider receives.
   convertToLlm: () => Promise<(messages: AgentMessage[]) => unknown[] | Promise<unknown[]>>;
   onError?: (error: unknown) => void;
@@ -164,7 +199,20 @@ function sharedFlights(): Map<string, Flight> {
 }
 
 export function registerForks(pi: ExtensionAPI, deps: ForkDeps) {
-  const { connection, systemText, turnNotes, planNotes = () => [], kept, convertToLlm, onError = () => {}, now = Date.now } = deps;
+  const { connection, ready, systemText, turnNotes, planNotes = () => [], kept, rebuild, convertToLlm, onError = () => {}, now = Date.now } = deps;
+  const bases = new Map<string, { base: ForkBase; bytes: number }>();
+  let baseBytes = 0;
+  function keepBase(forkId: string, held: { base: ForkBase; bytes: number }) {
+    baseBytes -= bases.get(forkId)?.bytes ?? 0;
+    bases.delete(forkId);
+    bases.set(forkId, held);
+    baseBytes += held.bytes;
+    for (const [oldest, entry] of bases) {
+      if (bases.size <= KEPT_BRANCHES && baseBytes <= KEPT_BRANCH_BYTES) break;
+      bases.delete(oldest);
+      baseBytes -= entry.bytes;
+    }
+  }
   // The fork's questions and answers as they went out, by fork, so the next question
   // repeats them byte for byte, with their size as JSON, the fork asked longest ago
   // first. Rebuilt from the module's text after a restart, or once let go of
@@ -201,6 +249,7 @@ export function registerForks(pi: ExtensionAPI, deps: ForkDeps) {
   }
 
   async function ask(head: string, ctx: ExtensionContext, forkId: string, attempt: number, runId?: string) {
+    await ready?.(head);
     const link = connection(head);
     if (!link) return;
     const take = await link.forkTake({ fork_id: forkId, attempt, ...(runId ? { run_id: runId } : {}) });
@@ -211,13 +260,48 @@ export function registerForks(pi: ExtensionAPI, deps: ForkDeps) {
     if (take.fork_tools && !run) return;
     const answer = (body: { message: unknown; effort_applied?: ForkEffort } | ReturnType<typeof refused>) =>
       link.forkAnswer({ fork_id: forkId, attempt, ...(runId ? { run_id: runId } : {}), ...body });
-    const base = kept.sentBy(head, take.based_at_ms);
-    const model = base?.model;
-    if (!base || !model || model.provider !== take.model.provider || model.id !== take.model.id) {
+    const entries = ctx.sessionManager as unknown as Entries;
+    if (!answerAfter(entries, take.at, take.based_at_ms).ok) {
+      return answer(refused("fork_base_unavailable", "the head's history changed since the fork's preparation"));
+    }
+    const file = baseFile(ctx, forkId);
+    const matchesModel = (base: ForkBase | undefined): base is ForkBase =>
+      base?.model?.provider === take.model.provider && base?.model?.id === take.model.id;
+    let held = bases.get(forkId);
+    try {
+      held ??= file ? await loadBase(file) : undefined;
+      if (!held && !take.asked_before && take.branch.length === 0) {
+        const request = kept.sentBy(head, take.based_at_ms);
+        let taken: ForkBase | undefined;
+        if (request && matchesModel(request)) {
+          const after = answerAfter(entries, request.leaf, take.based_at_ms);
+          if (after.ok) taken = {
+            messages: [...asSent(request), ...(after.answer ? [after.answer] : [])], model: request.model,
+            thinking: request.thinking, generation: request.generation, turnNotes: request.turnNotes, planNotes: request.planNotes,
+          };
+        } else if (!kept.keeps(head) && rebuild) {
+          const surface = await link.forkBase({ fork_id: forkId, attempt, ...(runId ? { run_id: runId } : {}) });
+          if (surface.managed === true && !surface.refused) taken = await rebuild(ctx, take, surface);
+        }
+        if (matchesModel(taken)) {
+          const text = JSON.stringify({ version: 1, base: taken });
+          // A later request must never see a different base. Finish writing before
+          // asking the model, and refuse rather than replace an existing file.
+          if (file) await writeFile(file, text, { mode: 0o600, flag: "wx" });
+          held = { base: taken, bytes: Buffer.byteLength(text) };
+        }
+      }
+    } catch (error) {
+      onError(error);
+    }
+    if (!held || !matchesModel(held.base)) {
       return answer(refused("fork_base_unavailable", "the head's request as of the fork's preparation isn't kept"));
     }
-    const after = answerAfter(ctx.sessionManager as unknown as Entries, base.leaf, take.based_at_ms);
-    if (!after.ok) return answer(refused("fork_base_unavailable", "the head's history changed since the fork's preparation"));
+    if (!answerAfter(entries, take.at, take.based_at_ms).ok) {
+      return answer(refused("fork_base_unavailable", "the head's history changed since the fork's preparation"));
+    }
+    keepBase(forkId, held);
+    const base = held.base;
     const stop = new AbortController();
     flights.get(forkId)?.stop.abort();
     flights.set(forkId, { attempt, stop, session: take.session, route: { head, connection: link, turnNotes: base.turnNotes, ...(base.planNotes?.length ? { planNotes: base.planNotes } : {}), ...(runId ? { runId } : {}) } });
@@ -232,10 +316,10 @@ export function registerForks(pi: ExtensionAPI, deps: ForkDeps) {
       if (flights.get(forkId)?.stop === stop) flights.delete(forkId);
     }
 
-    async function send(base: KeptRequest, link: HeadConnection, take: ForkTake) {
+    async function send(base: ForkBase, link: HeadConnection, take: ForkTake) {
       const question = userMessage(take.framing === undefined ? take.question : `${take.framing}\n\n${take.question}`, now());
       const branch = branchOf(forkId, take, base.model);
-      const prefix = [...await asSent(base), ...(after.ok && after.answer ? [after.answer] : []), ...branch, question];
+      const prefix = [...base.messages, ...branch, question];
       const convert = await convertToLlm();
       const settings = pi.getSettings();
       const effort = lowered(take.effort, base.thinking);
@@ -301,7 +385,7 @@ export function registerForks(pi: ExtensionAPI, deps: ForkDeps) {
   // leading system message holding that text and the current tool declarations, followed
   // by every message that isn't a system message (Pi 1.5.0
   // `_installAgentForcedPromptProjection`). The same is done here.
-  async function asSent(base: KeptRequest): Promise<readonly AgentMessage[]> {
+  function asSent(base: KeptRequest): readonly AgentMessage[] {
     if (base.systemText === undefined) return base.messages;
     const current = declarations(base.messages);
     const head = {
@@ -347,7 +431,7 @@ export function registerForks(pi: ExtensionAPI, deps: ForkDeps) {
       const [forkId, attemptText, runId] = args.trim().split(/\s+/);
       const attempt = Number(attemptText);
       const head = ctx.sessionManager.getSessionId();
-      if (!forkId || !Number.isSafeInteger(attempt) || !connection(head)) return;
+      if (!forkId || !Number.isSafeInteger(attempt)) return;
       // The work runs on its own: Pi's prompt for this command answers at once, and the
       // head's own turn is never held by a fork.
       const task = ask(head, ctx, forkId, attempt, runId).catch(onError);

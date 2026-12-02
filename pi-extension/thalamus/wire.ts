@@ -316,12 +316,16 @@ export type ForkTake = {
   at: string;
   model: { provider: string; id: string };
   question: string;
+  // A prior question reached an answer even if it did not add to the branch.
+  asked_before?: boolean;
   branch: { question: string; answer: string }[];
   max_tokens?: number;
   effort?: "low" | "medium" | "high";
   requires_adaptive?: boolean;
 };
 export type ForkTakeAnswer = ForkTake | { refused: { code: string; message?: string } };
+// POST /pi/fork/take with fork_base: the head's last effective render and tool surface.
+export type ForkBaseAnswer = StepAnswer & SurfaceAnswer & { managed?: boolean };
 // POST /pi/fork/answer: the attempt's model answer, Pi's own `AssistantMessage`, or why
 // none could be asked for.
 export type ForkAnswerBody = ForkTakeBody & (

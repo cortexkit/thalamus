@@ -6,6 +6,151 @@ mod run_limits;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs Pi 1.7.0 in PI_BIN, Node and python3; loopback stand-in model"]
+async fn real_pi_fork_keeps_its_base_bytes_after_idle_stop() {
+    use cortexkit_role_llm_runner::ops;
+
+    let rig = rig_with_capture("012345678".into(), None, true).await;
+    let (hosted, owner) = start_sessions(&rig);
+    let runner = open_tests::runner(&rig.f);
+    let reference = owner.session_ref().unwrap();
+    let sent = open_tests::went_out(
+        &runner,
+        &owner,
+        &json!({"send_id":"head", "prompt":"FORK_HEAD_MESSAGE",
+            "plan":open_tests::head_plan(false, false, false),
+            "model":{"provider":"probe", "model":"probe"}}),
+    )
+    .await;
+    let end = ended(&runner, &owner, &sent["run_id"], 30).await;
+    assert_eq!(end["state"], "completed", "{end}");
+    open_tests::allow_head_forks(&rig.f, &reference, "prefrontal-core");
+    let prepare = || open_tests::call_as(&runner, &owner, ops::SESSION_FORK_PREPARE, json!({}));
+    let taken = prepare().await.unwrap()["fork_id"].clone();
+    let not_asked = prepare().await.unwrap()["fork_id"].clone();
+    let ask = |fork: &Value, id, question| {
+        open_tests::call_as(
+            &runner,
+            &owner,
+            ops::SESSION_FORK_ASK,
+            json!({"fork_id":fork,"ask_id":id,"question":question}),
+        )
+    };
+    let first = ask(&taken, "first", "FIRST_FORK_QUESTION").await.unwrap();
+    assert_eq!(first["finish"], "end_turn", "{first}");
+    let session = runner.session(&reference).unwrap().unwrap();
+    let first_pi = pi_identity(&rig, &session);
+    let path = journal(&session);
+    let base =
+        |fork: &Value| path.with_file_name(format!(".thalamus-{}.json", fork.as_str().unwrap()));
+    let host = open_tests::host(&rig.f);
+    let supervisor = host.session_supervisor().unwrap();
+    let park = || async {
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            supervisor.park_idle(Duration::ZERO).await;
+            if runner.session(&reference).unwrap().unwrap().parked {
+                break;
+            }
+            assert!(Instant::now() < deadline, "Pi did not become parkable");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+    park().await;
+    assert_ne!(
+        read_identity(first_pi.pid).unwrap().as_ref(),
+        Some(&first_pi)
+    );
+    let second = ask(&taken, "second", "SECOND_FORK_QUESTION").await.unwrap();
+    assert_eq!(second["finish"], "end_turn", "{second}");
+    let resumed = runner.session(&reference).unwrap().unwrap();
+    assert_ne!(pi_identity(&rig, &resumed), first_pi);
+    assert_eq!(journal(&resumed), path);
+    assert_eq!(resumed.launch.native_id, session.launch.native_id);
+
+    let fresh = ask(&not_asked, "fresh", "REBUILT_FORK_QUESTION")
+        .await
+        .unwrap();
+    assert_eq!(fresh["finish"], "end_turn", "{fresh}");
+    let captures = open_tests::captures(rig.mock.1);
+    assert_eq!(captures.len(), 4, "{captures:?}");
+    let prefix = |index: usize, first_question| {
+        captures[index]["raw_body"]
+            .as_str()
+            .unwrap()
+            .split_once("\"messages\":")
+            .unwrap()
+            .1
+            .split_once(first_question)
+            .unwrap()
+            .0
+    };
+    let original = prefix(1, "FIRST_FORK_QUESTION");
+    assert!(original.contains("FORK_HEAD_MESSAGE") && original.contains("PROBE_DONE"));
+    assert_eq!(
+        original,
+        prefix(2, "FIRST_FORK_QUESTION"),
+        "resumed fork base bytes"
+    );
+    assert_eq!(
+        original,
+        prefix(3, "REBUILT_FORK_QUESTION"),
+        "rebuilt fork base bytes"
+    );
+    assert!(captures[2]["raw_body"]
+        .as_str()
+        .unwrap()
+        .contains("SECOND_FORK_QUESTION"));
+    assert!(!captures[1]["body"]["tools"].as_array().unwrap().is_empty());
+    for other in &captures[2..] {
+        assert_eq!(captures[1]["body"]["tools"], other["body"]["tools"]);
+    }
+
+    let stale = prepare().await.unwrap()["fork_id"].clone();
+    let sent = open_tests::went_out(
+        &runner,
+        &owner,
+        &json!({"send_id":"later", "prompt":"HEAD_ADVANCED"}),
+    )
+    .await;
+    assert_eq!(
+        ended(&runner, &owner, &sent["run_id"], 30).await["state"],
+        "completed"
+    );
+    park().await;
+    let refused = ask(&stale, "stale", "STALE_FORK_QUESTION")
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "fork_base_unavailable", "{refused:?}");
+    assert!(!base(&stale).exists());
+    assert_eq!(
+        open_tests::captures(rig.mock.1).len(),
+        5,
+        "the stale ask reached no model"
+    );
+
+    assert!(base(&taken).is_file());
+    open_tests::call_as(
+        &runner,
+        &owner,
+        ops::SESSION_FORK_END,
+        json!({"fork_id":taken}),
+    )
+    .await
+    .unwrap();
+    runner.fork_retention().await;
+    assert!(
+        !base(&taken).exists(),
+        "ending the fork erases its private base"
+    );
+    assert!(
+        base(&not_asked).is_file(),
+        "another live fork keeps its base"
+    );
+    hosted.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs Pi 1.7.0 in PI_BIN, Node and python3; loopback stand-in model"]
 async fn real_pi_moves_between_folders_and_renders_the_same_next_request() {
     pi_move_and_return(false).await;
 }

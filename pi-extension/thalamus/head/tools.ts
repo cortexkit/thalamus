@@ -73,7 +73,7 @@ export function piResult(result: unknown): PiToolResult {
 }
 
 // The schema Pi is given for a plan tool.
-function parameters(tool: PlanTool) {
+export function parameters(tool: PlanTool) {
   return tool.input_schema ?? { type: "object", properties: {} };
 }
 
