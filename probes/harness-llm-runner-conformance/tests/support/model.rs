@@ -632,9 +632,15 @@ pub fn chunks(turn: &ScriptedTurn, cut: bool) -> Vec<Value> {
     let reason = if cut {
         "length"
     } else {
-        turn.finish_reason
-            .as_deref()
-            .unwrap_or(if tool_index > 0 { "tool_calls" } else { "stop" })
+        // Pi receives Chat Completions even when the test script names an Anthropic stop reason.
+        match turn.finish_reason.as_deref() {
+            Some("end_turn") => "stop",
+            Some("max_tokens") => "length",
+            Some("tool_use") => "tool_calls",
+            Some(other) => other,
+            None if tool_index > 0 => "tool_calls",
+            None => "stop",
+        }
     };
     let mut end = json!({"id":"conformance","object":"chat.completion.chunk","created":1,"choices":[{"index":0,"delta":{},"finish_reason":reason}]});
     if let Some(usage) = &turn.usage {
@@ -1594,6 +1600,20 @@ fn a_capped_request_gets_a_cut_answer_reporting_at_most_the_cap() {
     // Under or without the cap, the scripted answer goes out whole.
     assert_eq!(capped(&turn, Some(7)), (turn.clone(), false));
     assert_eq!(capped(&turn, None), (turn.clone(), false));
+}
+
+#[test]
+fn chat_completion_chunks_use_chat_finish_reasons() {
+    for (anthropic, chat) in [
+        ("end_turn", "stop"),
+        ("max_tokens", "length"),
+        ("tool_use", "tool_calls"),
+        ("provider_specific", "provider_specific"),
+    ] {
+        let turn = ScriptedTurn::new(Vec::new()).with_finish_reason(anthropic);
+        let end = chunks(&turn, false).pop().unwrap();
+        assert_eq!(end["choices"][0]["finish_reason"], chat);
+    }
 }
 
 /// Every answer Claude Code is sent has an id of its own and names the model the request
