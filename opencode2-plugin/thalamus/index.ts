@@ -43,6 +43,8 @@ import type { Conversion } from "./restore.ts";
 import { installRouting, keptTurnNotes, rememberCache, rememberTurnNotes, toolCallStarted } from "./routing.ts";
 import { installVaultOnce } from "./vault-accessor/index.ts";
 import { withOutputCap } from "./limits.ts";
+import { added, inventory, limitsKey, measure, overLimits, requestBytes, withNotes } from "./media.ts";
+import type { MediaAnswer, MediaLimits, MediaSummary } from "./media.ts";
 import { load } from "./vendor/compaction-view/index.mjs";
 import type {
   ConfirmAnswer,
@@ -189,6 +191,10 @@ function failure(code: string) {
   return Object.assign(new Error(code), { code });
 }
 
+// The module answered a request's media ask with a view it has applied: the request is
+// rendered again in full under it (`context`).
+const MEDIA_RERENDER = "thalamus_media_rerender";
+
 // The module's failure code from an `{accepted: false, reason}` answer, or null for any
 // other answer. A reason that isn't a plain code is named only as a module failure.
 function moduleFailure(answer: unknown): string | null {
@@ -222,6 +228,10 @@ type Timing = {
   // Set for a fork's request, which renders its head's plan: an edit it can't render is
   // never reported to the module, since the view is the head's.
   fork?: true;
+  // Set once the request has asked the module about its media with a ride
+  // (`checkMedia`): a request rendered again under the view that ride brought, and still
+  // over a limit, asks for the module's last resort instead of riding again.
+  media_rode?: true;
 };
 
 // How one answered request to the module went, kept by the answer it returned: the
@@ -1088,7 +1098,10 @@ export function createThalamus({
           await render(ctx, event, timing);
           break;
         } catch (error) {
-          if (round >= 2 || !(await renderFailed(event.sessionID, error, timing))) throw error;
+          // A media ask brought a view the module has applied: the request is rendered
+          // again in full under it, once (`checkMedia`).
+          const rerender = (error as { code?: unknown } | null)?.code === MEDIA_RERENDER;
+          if (!rerender && (round >= 2 || !(await renderFailed(event.sessionID, error, timing)))) throw error;
           Object.assign(event, original);
           stitcher.forget(event.sessionID);
           lastAsked.delete(event.sessionID);
@@ -1342,13 +1355,17 @@ export function createThalamus({
     event.options = withOutputCap(event.options, surface.limits?.max_output_tokens);
     event.tools = planned;
     lap("tools");
+    // The serving model's media limits stand from each full answer to the next.
+    rememberMediaLimits(event.sessionID, surface.media_limits);
+    const head: Head = { system: event.system, tools: event.tools, digest: surface.tools_digest };
+    const media = await checkMedia(event, timing, undefined, head);
+    lap("media");
     if (surface.install === true) await confirm(event.sessionID, surface.generation, true);
     const sent: readonly Message[] = event.messages;
-    const head: Head = { system: event.system, tools: event.tools, digest: surface.tools_digest };
     // Why the request went out in full rather than joined: nothing kept to join to, or
     // the module's answer saying what changed since the kept request.
     timing.joined = { not: recorded ? "recorded" : "not" in prepared ? prepared.not : surface.held?.same === false ? surface.held.why : "unanswered" };
-    timing.keep = () => keepRendered(event.sessionID, handed, sent, head, surface, marker, epoch, routeOf(event));
+    timing.keep = () => keepRendered(event.sessionID, handed, sent, head, surface, marker, epoch, routeOf(event), media);
   }
 
   // The request built from a short answer: the system text, the tools and the messages
@@ -1386,7 +1403,13 @@ export function createThalamus({
     // A note whose message is among those already sent was placed when that one was.
     timing.missing = missing.filter((after) => !prepared.holds(after));
     event.options = withOutputCap(event.options, surface.limits?.max_output_tokens);
-    stitcher.keep(event.sessionID, under, handed, event.messages, prepared.next, head, keptTurnNotes(event.sessionID));
+    // The media measure is the kept request's plus that of the messages appended to it.
+    const limits = mediaLimits.get(event.sessionID);
+    const joined = limits !== undefined && prepared.media?.key === limitsKey(limits)
+      ? added(prepared.media, measure(messages.slice(prepared.sentLength), limits))
+      : undefined;
+    const media = await checkMedia(event, timing, joined, head!);
+    stitcher.keep(event.sessionID, under, handed, event.messages, prepared.next, head, keptTurnNotes(event.sessionID), media);
     timing.joined = { tail: prepared.tail, short: true };
     (timing.parts_us ??= {}).short = Math.round((performance.now() - began) * 1000);
   }
@@ -1434,13 +1457,77 @@ export function createThalamus({
   // The provider and model a request goes to, as the stitcher keys kept requests by it.
   const routeOf = (event: SessionContext) => `${event.model?.providerID ?? ""}/${event.model?.id ?? ""}`;
 
+  // Per session, the serving model's media limits from the module's last full answer
+  // (media.ts), for the sessions answered most lately. A request of a session with none
+  // goes out unchecked; its model provider's refusal is the module's to handle.
+  const mediaLimits = new Map<string, MediaLimits>();
+  const MEDIA_LIMITS_KEPT = 256;
+  const rememberMediaLimits = (session: string, limits: MediaLimits | undefined) => {
+    mediaLimits.delete(session);
+    if (limits === undefined || limits === null || typeof limits !== "object") return;
+    mediaLimits.set(session, limits);
+    if (mediaLimits.size > MEDIA_LIMITS_KEPT) mediaLimits.delete(mediaLimits.keys().next().value!);
+  };
+
+  // Checks a rendered request against its session's media limits (media.ts) and answers
+  // its measure, for the request to be kept with. `joined` is the measure of a request
+  // joined from the kept one, when that is known; a request with none is measured whole.
+  // A request under every limit asks nothing. One over a stated limit first asks the
+  // module once to ride for a new view: a view it applied has the request rendered again
+  // in full (thrown as `MEDIA_RERENDER`). Still over, or over only an item's own limit,
+  // it asks for the module's last resort and sends each item the module names as its
+  // note. A request the last resort can't bring under its limits is refused
+  // `media_too_large`, with the first limit it breaks as the detail.
+  async function checkMedia(event: SessionContext, timing: Timing, joined: MediaSummary | undefined, head: Head): Promise<MediaSummary | undefined> {
+    const limits = mediaLimits.get(event.sessionID);
+    if (limits === undefined) return undefined;
+    const messages = event.messages as readonly Message[];
+    const summary = joined?.key === limitsKey(limits) ? joined : measure(messages, limits);
+    const headBytes = limits.request_bytes === undefined ? 0
+      : (head.bytes ??= (JSON.stringify(head.system)?.length ?? 0) + (JSON.stringify(head.tools)?.length ?? 0));
+    const over = overLimits(limits, summary, headBytes);
+    if (over.length === 0 && !summary.item_over) return summary;
+    const ask = { ask: "media_over_limit", media_over: over, inventory: inventory(messages), request_bytes: requestBytes(summary, headBytes) };
+    const refused = (code: string) => (code === "media_too_large"
+      ? Object.assign(new Error(over[0]?.limit ?? "count"), { code })
+      : failure(code));
+    if (over.length > 0 && !timing.media_rode) {
+      timing.media_rode = true;
+      const answer = await askMedia(event, ask);
+      if (answer.media_outcome === "view") throw failure(MEDIA_RERENDER);
+      if (answer.media_outcome === "refused") throw refused(answer.refused);
+      // `nothing`: the compaction provider brought no view, and the last resort follows.
+    }
+    const answer = await askMedia(event, timing.media_rode ? { ...ask, phase: "fallback" } : ask);
+    if (answer.media_outcome === "refused") throw refused(answer.refused);
+    if (answer.media_outcome !== "replace") throw failure("thalamus_media_unanswered");
+    event.messages = asRequestMessages(withNotes(messages, answer.media_replacements));
+    return measure(event.messages as readonly Message[], limits);
+  }
+
+  // Asks the module about a request's media: a model request's surface call carrying the
+  // ask, answered without a render plan.
+  async function askMedia(event: SessionContext, ask: Record<string, unknown>): Promise<MediaAnswer> {
+    const body: Record<string, unknown> = { session_id: event.sessionID, step: true, at_ms: Date.now(), ...ask };
+    if (typeof event.model?.id === "string" && event.model.id) body.model = event.model.id;
+    if (typeof event.model?.providerID === "string" && event.model.providerID) body.provider = event.model.providerID;
+    const newest = newestId(event.messages);
+    if (newest !== undefined) body.newest = newest;
+    const answer = await call("/oc2/surface", body as SurfaceBody, STEP_MS);
+    const failed = moduleFailure(answer);
+    if (failed !== null) throw failure(failed);
+    const outcome = (answer as { media_outcome?: unknown } | null | undefined)?.media_outcome;
+    if (outcome !== "view" && outcome !== "nothing" && outcome !== "replace" && outcome !== "refused") throw failure("thalamus_media_unanswered");
+    return answer as unknown as MediaAnswer;
+  }
+
   // Keep the request a full render sent, under what it was rendered from, so the
   // session's next request can be joined to it. The plan gave numbers through its newest
   // message; when that is the request's newest stored message, the next free number is
   // known. Never throws: a request it can't keep leaves the session with nothing kept,
   // and the next request is rendered in full.
   function keepRendered(sessionID: string, handed: readonly Message[], sent: readonly Message[],
-    head: Head, surface: Surface, marker: string | null, epoch: number, route: string) {
+    head: Head, surface: Surface, marker: string | null, epoch: number, route: string, media?: MediaSummary) {
     try {
       const plan = surface.plan;
       const under: RenderedUnder = {
@@ -1453,7 +1540,7 @@ export function createThalamus({
       };
       const newest = handed.findLast((message) => typeof message.id === "string" && message.id !== marker)?.id;
       const next = plan && plan.through === newest ? plan.last_tag + 1 : undefined;
-      stitcher.keep(sessionID, under, handed, sent, next, head, keptTurnNotes(sessionID));
+      stitcher.keep(sessionID, under, handed, sent, next, head, keptTurnNotes(sessionID), media);
     } catch {
       stitcher.forget(sessionID);
     }

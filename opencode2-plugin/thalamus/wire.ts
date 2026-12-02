@@ -165,6 +165,9 @@ export type Surface = {
   // The cache policy the request's run renders under, `null` for a provider whose auth
   // plugin the module doesn't hand one to.
   cache?: CachePolicy | null;
+  // The serving model's media limits (media.ts), on every full answer; absent when none
+  // is known. A short answer never carries them: the last full answer's stand.
+  media_limits?: import("./media.ts").MediaLimits;
   // The store the module answers from, and the run the request belongs to: what a report
   // about the request is keyed with if it has to be queued.
   store_epoch?: string;

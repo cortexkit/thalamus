@@ -25,6 +25,7 @@
 // prompt. The last two are the caller's to supply (`Appended`).
 import { numberMessage } from "./number.ts";
 import type { OpenCalls } from "./number.ts";
+import type { MediaSummary } from "./media.ts";
 import { renderNumbered } from "./render.ts";
 import type { Message } from "./render.ts";
 
@@ -61,6 +62,8 @@ type Kept = {
   head: Head | undefined;
   // The session's last requests as they went out, oldest first, this one last.
   earlier: readonly Sent[];
+  // The media measure of `sent` (media.ts), when the request was measured.
+  media: MediaSummary | undefined;
 };
 
 // One request a session sent, kept after the session has sent newer ones: when it went
@@ -86,8 +89,9 @@ export type Sent = {
 };
 
 // A request's system text and tools as they were sent, and the module's digest of the
-// tools when its answer named one (`Surface.tools_digest`).
-export type Head = { system: unknown; tools: unknown; digest?: string };
+// tools when its answer named one (`Surface.tools_digest`). `bytes` is the characters
+// the two take in the request, when they were counted for a media limit (media.ts).
+export type Head = { system: unknown; tools: unknown; digest?: string; bytes?: number };
 
 // The numbers one appended message was given: the message's id (a tool message has
 // none), and the numbers its own parts took, in order. A tool call's number is given in
@@ -141,6 +145,11 @@ export type Prepared = {
   held: Held | undefined;
   // Whether the kept request holds the stored message `id`.
   holds(id: string): boolean;
+  // The media measure of the kept request's messages, when it was measured, and how
+  // many messages the request starts with that the kept request sent: the measure of
+  // a joined request adds only what follows them.
+  media: MediaSummary | undefined;
+  sentLength: number;
   // The request's messages: the ones already sent, then the appended ones rendered.
   render(clean: (text: string) => string, appended: Appended): Message[];
 };
@@ -262,6 +271,8 @@ export function createStitcher(sessionsKept: number = SESSIONS_KEPT, now: () => 
         // note after such a message is still in the kept request, and reporting it lost
         // would drop it from the next request rendered in full.
         holds: (id) => last.sent.some((message) => message.id === id) || last.handed.some((message) => message.id === id),
+        media: last.media,
+        sentLength: last.sent.length,
         render(clean, appended) {
           const rendered = shown.length === 0 ? tail : tail.map((message, index) => renderNumbered(message, shown[index]!, clean, rendersUnder.epoch));
           return [...last.sent, ...appended.finish(rendered, calls)];
@@ -271,13 +282,14 @@ export function createStitcher(sessionsKept: number = SESSIONS_KEPT, now: () => 
     // Keep a request for the session's next one: what was handed over, what went out,
     // and the system text and tools it went out with. `next` is the first number still
     // free after it, when that is known. `beside` is kept with the request untouched.
-    keep(session: string, under: RenderedUnder, handed: readonly Message[], sent: readonly Message[], next: number | undefined, head?: Head, beside?: unknown) {
+    // `media` is the measure of what went out, when it was measured.
+    keep(session: string, under: RenderedUnder, handed: readonly Message[], sent: readonly Message[], next: number | undefined, head?: Head, beside?: unknown, media?: MediaSummary) {
       const calls: OpenCalls | undefined = unanswered(handed).size === 0 ? new Map() : undefined;
       const through = handed.findLast((message) => typeof message.id === "string" && message.id !== under.marker)?.id;
       const earlier = [...(kept.get(session)?.earlier ?? []), { at: now(), under, through, sent, next, calls, head, beside }].slice(-requestsKept);
       // Set last, so the map's order is the order of use.
       kept.delete(session);
-      kept.set(session, { under, handed, sent, next, calls, head, earlier });
+      kept.set(session, { under, handed, sent, next, calls, head, earlier, media });
       while (kept.size > sessionsKept) kept.delete(kept.keys().next().value!);
     },
     // The messages kept as handed over for `session`'s last request.
