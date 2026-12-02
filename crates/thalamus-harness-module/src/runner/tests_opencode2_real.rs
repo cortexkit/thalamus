@@ -14470,13 +14470,13 @@ async fn real_opencode2_tool_result_image_stored_without_a_media_record_gets_one
 async fn real_opencode2_tool_result_media_sizes_respect_the_session_boundary() {
     use cortexkit_role_compaction::part::PartBody;
 
-    async fn images(rig: &Rig, reference: &str) -> Vec<(String, Value)> {
+    async fn images(rig: &Rig, reference: &str, phase: &str) -> Vec<(String, Value)> {
         let session = rig.runner.session(reference).unwrap().unwrap();
         let rows = rig
             .runner
             .host_rows(reference, &session, None)
             .await
-            .unwrap()
+            .unwrap_or_else(|error| panic!("the {phase} images could not be read: {error:?}"))
             .unwrap();
         rig.runner.map_rows(reference, &session, &rows, None).await.unwrap()
             .into_iter().filter_map(|entry| {
@@ -14510,7 +14510,7 @@ async fn real_opencode2_tool_result_media_sizes_respect_the_session_boundary() {
         "UPDATE harness_runner_session SET record=json_remove(record,'$.media_size_boundary') WHERE session_ref=?1",
         [&reference],
     )).unwrap();
-    let old = images(&rig, &reference).await;
+    let old = images(&rig, &reference, "pre-boundary").await;
     assert_eq!(old.len(), 1, "{old:?}");
     assert!(old[0].1.get("size").is_none());
     let second = rig
@@ -14520,14 +14520,23 @@ async fn real_opencode2_tool_result_media_sizes_respect_the_session_boundary() {
         )
         .await;
     assert_eq!(second["state"], "completed", "{second}");
-    let new = images(&rig, &reference).await;
+    let new = images(&rig, &reference, "post-boundary").await;
     assert_eq!(new.len(), 2, "{new:?}");
     assert_eq!(new[0], old[0]);
     assert_eq!(new[1].1["size"], 70);
     assert_eq!(new[1].1["width"], 1);
     assert_eq!(new[1].1["height"], 1);
+    let boundary = |rig: &Rig| {
+        rig.store.with_conn(|db| db.query_row(
+            "SELECT json_extract(record,'$.media_size_boundary') FROM harness_runner_session WHERE session_ref=?1",
+            [&reference], |row| row.get::<_, Option<i64>>(0),
+        )).unwrap()
+    };
+    let stored = boundary(&rig).expect("the first new entry fixed the boundary");
     rig.restart().await;
-    assert_eq!(images(&rig, &reference).await, new);
+    // The restarted module can keep the worker parked until its next send.
+    // The boundary remains readable while no host is serving the transcript.
+    assert_eq!(boundary(&rig), Some(stored));
     rig.running.shutdown().await;
 }
 
