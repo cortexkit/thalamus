@@ -64,7 +64,7 @@ pub(crate) async fn sealed_runner_state(
 ) -> Result<Vec<u8>, ErrorBody> {
     let path = folder.join(format!("{cut}-{reference}"));
     let digest = stage::download(&Door::new(door), cut, reference, &path).await?;
-    Ok(stage::replay(&path, &digest, kind)?.state)
+    stage::replay(&path, &digest, kind)?.state.state_bytes()
 }
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
@@ -270,7 +270,12 @@ impl Receiver {
                         .await
                         .map_err(door_refusal)?;
                     if return_mode(key, closed, &cut)? == Return::Reopen && reopens(closed, req) {
-                        let (proof, source, root) = check_exact(runner, cuts, key, closed).await?;
+                        let Exact {
+                            pi_header,
+                            source,
+                            root,
+                            ..
+                        } = check_exact(runner, cuts, key, closed, None).await?;
                         if source.harness != kind.harness() {
                             return Err(held(key));
                         }
@@ -282,7 +287,7 @@ impl Receiver {
                         let pending = Pending {
                             folder,
                             kind,
-                            pi_header: proof.pi_header.map(journal::PiHeaderLengths::unchanged),
+                            pi_header: pi_header.map(journal::PiHeaderLengths::unchanged),
                             native: closed.native.clone(),
                             agent: source.agent_id,
                             version: source.host_version,
@@ -418,7 +423,12 @@ impl Receiver {
                     ));
                 }
                 if let Some(closed) = pending.closed.as_ref().filter(|_| exact(&pending)) {
-                    let (proof, source, root) = check_exact(runner, cuts, &key, closed).await?;
+                    let Exact {
+                        state,
+                        source,
+                        root,
+                        ..
+                    } = check_exact(runner, cuts, &key, closed, Some(self.root.join(id))).await?;
                     if source.agent_id != pending.agent
                         || root != pending.folder.path
                         || !host.target(&key, &pending)?.present().await?
@@ -427,7 +437,7 @@ impl Receiver {
                     }
                     snapshots.push((
                         key,
-                        proof.snapshot.into_bytes(),
+                        state.expect("activation spools exact return state"),
                         pending,
                         Some(Return::Reopen),
                         None,
@@ -526,7 +536,7 @@ impl Receiver {
         let reply = value(EmptyReply::new());
         let mut rejected = None;
         let written = cuts.db.with_conn_fenced(|tx| {
-            for (key, bytes, pending, mode, seed) in &snapshots {
+            for (key, state, pending, mode, seed) in &snapshots {
                 if !current_target(tx, key, pending)? {
                     rejected = Some(held(key));
                     return Err(rusqlite::Error::InvalidQuery);
@@ -534,18 +544,26 @@ impl Receiver {
                 if let Some(closed) = &pending.closed {
                     cuts::open_closed(tx, key, closed)?;
                 }
+                let bytes = match state.state_bytes() {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        rejected = Some(error);
+                        return Err(rusqlite::Error::InvalidQuery);
+                    }
+                };
                 if let Err(error) = match mode {
-                    Some(Return::Reopen) => runner_snapshot::reopen(tx, bytes),
+                    Some(Return::Reopen) => runner_snapshot::reopen(tx, &bytes),
                     Some(Return::Rebuild) => {
                         // Erasing the closed copy also removes its old cursor and record index.
                         runner.drop_closed_for_rebuild(tx, key)?;
-                        runner_snapshot::apply(tx, bytes)
+                        runner_snapshot::apply(tx, &bytes)
                     }
-                    None => runner_snapshot::apply(tx, bytes),
+                    None => runner_snapshot::apply(tx, &bytes),
                 } {
                     rejected = Some(snapshot_error(error));
                     return Err(rusqlite::Error::InvalidQuery);
                 }
+                drop(bytes);
                 match (mode, seed) {
                     (Some(Return::Reopen), None) => handoff::reuse_exact(tx, key, pending)?,
                     (Some(Return::Rebuild) | None, Some(seed)) => seed.write(tx)?,
@@ -564,6 +582,7 @@ impl Receiver {
                 cuts.gate.thaw(&closed.cut, [key.as_str()]);
             }
         }
+        drop(snapshots);
         self.remove_files(id).await;
         Ok(reply)
     }
@@ -686,12 +705,20 @@ fn exact(pending: &Pending) -> bool {
         .is_some_and(|closed| cuts::compare_closed(closed, &pending.digest) == Some(Return::Reopen))
 }
 
+struct Exact {
+    state: Option<spool::File>,
+    source: runner_snapshot::Source,
+    pi_header: Option<usize>,
+    root: String,
+}
+
 async fn check_exact(
     runner: &crate::runner::Runner,
     cuts: &Cuts,
     key: &str,
     closed: &Closed,
-) -> Result<(cuts::ExportProof, runner_snapshot::Source, String), ErrorBody> {
+    stage: Option<PathBuf>,
+) -> Result<Exact, ErrorBody> {
     let session = runner
         .session(key)
         .map_err(|why| unavailable(why.message))?
@@ -707,9 +734,27 @@ async fn check_exact(
     let cut = closed.cut.clone();
     let digest = closed.digest.clone();
     tokio::task::spawn_blocking(move || {
-        let (proof, source, newest, current) = db.with_read(|conn| {
-            let Some(proof) = cuts::export_proof(conn, &cut, &key)? else { return Ok(Err(held(&key))); };
-            let (source, newest) = match runner_snapshot::inspect_move(conn, proof.snapshot.as_bytes(), &key) {
+        let (state, source, pi_header, stamp) = db.with_read(|conn| {
+            // Read only the decoded snapshot and borrow its bytes directly from SQLite.
+            // SQLite does not support incremental BLOB I/O on this WITHOUT ROWID table.
+            let mut query = conn.prepare(
+                "SELECT CASE WHEN length(CAST(json_extract(reply,'$.snapshot') AS BLOB)) <= ?3
+                        THEN CAST(json_extract(reply,'$.snapshot') AS BLOB) END,
+                        json_extract(reply,'$.digest'), json_extract(reply,'$.native'),
+                         json_extract(reply,'$.pi_header'), json_type(reply,'$.snapshot')
+                 FROM runner_move_reply WHERE cut_id=?1 AND op=?2",
+            )?;
+            let mut rows = query.query(params![cut, format!("internal.export_proof:{key}"), runner_snapshot::MAX_MOVE_STATE as i64])?;
+            let Some(row) = rows.next()? else { return Ok(Err(held(&key))); };
+            if !matches!(row.get_ref(4)?.as_str(), Ok("text")) {
+                return Err(rusqlite::Error::InvalidQuery);
+            }
+            let Ok(bytes) = row.get_ref(0)?.as_blob() else {
+                return Ok(Err(stage::malformed("the closed runner state exceeds 1 GiB")));
+            };
+            let sealed: Digest = cuts::read_json(row, 1)?;
+            let stamp: cuts::NativeStamp = cuts::read_json(row, 2)?;
+            let (source, newest) = match runner_snapshot::inspect_move(conn, bytes, &key) {
                 Ok(evidence) => evidence,
                 Err(error) => return Ok(Err(snapshot_error(error))),
             };
@@ -717,11 +762,26 @@ async fn check_exact(
                 "SELECT mid FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND origin='host' ORDER BY ordinal DESC LIMIT 1",
                 params![key, session.lineage], |row| row.get(0),
             ).optional()?;
-            Ok(Ok((proof, source, newest, current)))
+            if sealed != digest || newest != current {
+                return Ok(Err(held(&key)));
+            }
+            let pi_header = row.get::<_, Option<i64>>(3)?
+                .map(usize::try_from).transpose().map_err(|_| rusqlite::Error::InvalidQuery)?;
+            let state = stage.map(|folder| {
+                use std::io::Write;
+                stage::mkdir(folder.parent().expect("move staging root"))?;
+                stage::mkdir(&folder)?;
+                let mut out = spool::Writer::create(&folder)?;
+                out.write_all(bytes).map_err(stage::io_error)?;
+                out.finish()
+            }).transpose();
+            Ok(state.map(|state| (state, source, pi_header, stamp)))
         }).map_err(cuts::store_error)??;
         let native = cuts::NativeStamp::read(&head).map_err(|_| held(&key))?;
-        if proof.digest != digest || newest != current || proof.native != native { return Err(held(&key)); }
-        Ok((proof, source, head.project_root))
+        if stamp != native {
+            return Err(held(&key));
+        }
+        Ok(Exact { state, source, pi_header, root: head.project_root })
     }).await.map_err(cuts::store_error)?
 }
 
@@ -778,10 +838,12 @@ fn load_from_replay(
     kind: Kind,
     stream: stage::Stream,
 ) -> Result<Loaded, ErrorBody> {
+    let bytes = stream.state.state_bytes()?;
     let (source, newest) = db
-        .with_read(|conn| Ok(runner_snapshot::inspect_move(conn, &stream.state, key)))
+        .with_read(|conn| Ok(runner_snapshot::inspect_move(conn, &bytes, key)))
         .map_err(cuts::store_error)?
         .map_err(snapshot_error)?;
+    drop(bytes);
     let bad = |message| failed("invalid_cut_stream", message);
     if source.harness != kind.harness() {
         return Err(bad(
@@ -960,8 +1022,8 @@ pub(crate) fn pending_lineage(conn: &Connection, key: &str) -> rusqlite::Result<
     conn.query_row(
         "SELECT json_extract(CAST(snapshot AS TEXT), '$.session.lineage'),
                 json_extract(CAST(snapshot AS TEXT), '$.session.lineage_no')
-         FROM harness_runner_pending_import WHERE session_ref=?1",
-        [key],
+         FROM harness_runner_pending_import WHERE session_ref=?1 AND length(snapshot)<=?2",
+        params![key, runner_snapshot::MAX_MOVE_STATE as i64],
         |row| Ok((row.get(0)?, row.get::<_, i64>(1)? as u64)),
     )
 }
@@ -1076,7 +1138,10 @@ pub(crate) fn check_version(kind: Kind, found: &str, running: &str) -> Result<()
 }
 
 pub(crate) fn claude_move_version(path: &Path, native: &str) -> std::io::Result<Option<String>> {
-    journal::latest_claude_version(std::io::BufReader::new(fs::File::open(path)?), native)
+    journal::latest_claude_version(
+        std::io::BufReader::new(crate::private_fs::open_regular(path)?),
+        native,
+    )
 }
 
 pub(crate) async fn diverged(

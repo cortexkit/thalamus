@@ -116,10 +116,6 @@ impl State {
 impl Gate {
     pub(crate) fn load(store: &SqliteStore) -> Result<Self, Error> {
         let frozen = cuts::active_freezes(store)?;
-        // A build that cannot start a move still respects a freeze left in the store.
-        if !super::DECLARED && !cfg!(test) && frozen.is_empty() {
-            return Ok(Self::default());
-        }
         Ok(Self(Some(Arc::new(Mutex::new(State {
             frozen,
             closed: cuts::closed_targets(store)?,

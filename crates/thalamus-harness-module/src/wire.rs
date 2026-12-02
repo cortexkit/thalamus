@@ -62,7 +62,8 @@ pub(crate) fn manifest_with_harnesses(
                 subc_protocol::scope::SCOPE_WORKDIR_CAPABILITY.into(),
                 subc_protocol::scope::BIND_NO_PROJECT_CAPABILITY.into(),
                 cortexkit_role_compaction::COMPACTION_RUNNER_PROVIDES.into(),
-            ].into_iter().chain(agent_data::capability()).collect(),
+                cortexkit_role_agent_data::PROVIDES.into(),
+            ],
             requires: vec![],
             must_never_reach: vec![],
         }))
@@ -90,7 +91,7 @@ pub(crate) fn manifest_with_harnesses(
             observability: vec![],
             identity_scope: vec![IdentityScope::Project, IdentityScope::Session],
             concurrency: Concurrency::ModuleManaged,
-        }).chain(agent_data::role()).collect())
+        }).chain(std::iter::once(agent_data::role())).collect())
         .bindings(Some(Bindings {
             storage: StorageBinding {
                 kind: StorageKind::Sqlite,
@@ -1458,25 +1459,23 @@ async fn run_inner(
                 crate::agent_data::STREAM_NAMING,
             ) {
                 Ok((ready, mut producer)) => {
-                    if crate::agent_data::DECLARED {
-                        runner.set_move_receiver(
-                            crate::agent_data::receive::Receiver::new(
-                                &root,
-                                door.clone(),
-                                door.clone(),
-                                opencode2_host
-                                    .map(|host| host as Arc<dyn crate::agent_data::receive::Host>),
-                            )
-                            .with_file_hosts(
-                                pi.as_ref().and_then(|pi| pi.endpoint.move_host()),
-                                claude_code.as_ref().map(|claude| {
-                                    crate::agent_data::receive::FileHost::ClaudeCode(
-                                        claude.host.clone(),
-                                    )
-                                }),
-                            ),
-                        );
-                    }
+                    runner.set_move_receiver(
+                        crate::agent_data::receive::Receiver::new(
+                            &root,
+                            door.clone(),
+                            door.clone(),
+                            opencode2_host
+                                .map(|host| host as Arc<dyn crate::agent_data::receive::Host>),
+                        )
+                        .with_file_hosts(
+                            pi.as_ref().and_then(|pi| pi.endpoint.move_host()),
+                            claude_code.as_ref().map(|claude| {
+                                crate::agent_data::receive::FileHost::ClaudeCode(
+                                    claude.host.clone(),
+                                )
+                            }),
+                        ),
+                    );
                     producer.discard = Some(crate::agent_streams::discard::Service::start(
                         store,
                         door.clone(),

@@ -99,19 +99,6 @@ impl NativeStamp {
     }
 }
 
-pub(super) fn export_proof(
-    conn: &Connection,
-    cut: &str,
-    key: &str,
-) -> rusqlite::Result<Option<ExportProof>> {
-    conn.query_row(
-        "SELECT reply FROM runner_move_reply WHERE cut_id=?1 AND op=?2",
-        params![cut, format!("internal.export_proof:{key}")],
-        |row| read_json(row, 0),
-    )
-    .optional()
-}
-
 pub(super) fn closed(conn: &Connection, key: &str) -> rusqlite::Result<Option<Closed>> {
     let row: Option<(String, String)> = conn
         .query_row(

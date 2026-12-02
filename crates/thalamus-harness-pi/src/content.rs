@@ -183,8 +183,17 @@ impl Journal {
     /// on that path. Unlike a history read, verification does not retain rows or
     /// build an index for subsequent queries.
     pub fn verify_path(path: &Path, session: &str, wanted: Option<&str>) -> Result<bool, Error> {
+        Self::verify_file(path, File::open(path)?, session, wanted)
+    }
+
+    /// Validate the active path on the descriptor the caller already verified.
+    pub fn verify_file(
+        path: &Path,
+        mut file: File,
+        session: &str,
+        wanted: Option<&str>,
+    ) -> Result<bool, Error> {
         let mut reader = Self::new(path, session);
-        let mut file = File::open(path)?;
         reader.refresh(&mut file)?;
         let mut last_edit = wanted.and_then(|id| reader.index.edits.get(id).copied());
         if let Some(leaf) = reader.index.leaf.as_deref() {

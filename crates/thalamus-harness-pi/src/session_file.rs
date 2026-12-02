@@ -13,7 +13,11 @@ pub const HEADER_SCAN_BYTES: u64 = 1024 * 1024;
 /// string `id`. Anything else (an unreadable file, no such line, another entry first) is
 /// not a session file, as in Pi.
 pub fn read_header(path: &Path) -> Option<serde_json::Value> {
-    let file = fs::File::open(path).ok()?;
+    read_header_from(fs::File::open(path).ok()?)
+}
+
+/// Read the same header on a descriptor the caller has already checked.
+pub fn read_header_from(file: impl Read) -> Option<serde_json::Value> {
     let mut reader = io::BufReader::new(file.take(HEADER_SCAN_BYTES));
     let mut line = Vec::new();
     loop {

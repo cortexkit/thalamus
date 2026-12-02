@@ -17,6 +17,8 @@ use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
 const VERSION: u64 = 1;
+/// Bound the receiver's buffer for one session while its pending import is one SQLite value.
+pub(crate) const MAX_MOVE_STATE: usize = 1024 * 1024 * 1024;
 
 #[derive(Debug)]
 pub enum Error {
@@ -230,6 +232,8 @@ pub fn apply(tx: &Transaction<'_>, bytes: &[u8]) -> Result<(), Error> {
         return Err(refuse("runner_import_already_pending", reference));
     }
     validate::document(tx, &snapshot)?;
+    let reference = snapshot.session_ref.clone();
+    drop(snapshot);
     tx.execute(
         "INSERT INTO harness_runner_pending_import(session_ref,snapshot) VALUES (?1,?2)",
         params![reference, bytes],
@@ -287,17 +291,22 @@ pub(crate) fn clear_portable(tx: &Transaction<'_>, reference: &str) -> Result<()
 /// session record, after writing that record but before ingesting any history. The
 /// caller must roll back admission if this returns an error.
 pub fn take_pending(tx: &Transaction<'_>, session_ref: &str) -> Result<bool, Error> {
-    let Some(bytes): Option<Vec<u8>> = tx
-        .query_row(
-            "SELECT snapshot FROM harness_runner_pending_import WHERE session_ref=?1",
-            [session_ref],
-            |row| row.get(0),
-        )
-        .optional()?
-    else {
-        return Ok(false);
+    let snapshot = {
+        let mut query =
+            tx.prepare("SELECT snapshot FROM harness_runner_pending_import WHERE session_ref=?1")?;
+        let mut found = query.query([session_ref])?;
+        let Some(row) = found.next()? else {
+            return Ok(false);
+        };
+        let bytes = row
+            .get_ref(0)?
+            .as_blob()
+            .map_err(|_| invalid("pending import is not a blob"))?;
+        if bytes.len() > MAX_MOVE_STATE {
+            return Err(invalid("pending import exceeds 1 GiB"));
+        }
+        decode(bytes)?
     };
-    let snapshot = decode(&bytes)?;
     if snapshot.session_ref != session_ref {
         return Err(invalid("pending import belongs to another session"));
     }

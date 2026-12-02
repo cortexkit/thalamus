@@ -11,23 +11,16 @@ use cortexkit_role_agent_data::{
 use serde_json::Value;
 use subc_protocol::Principal;
 
+pub(crate) mod bounded;
 pub(crate) mod cuts;
 pub(crate) mod export;
 mod fences;
 pub(crate) mod freeze;
 pub(crate) mod receive;
 
-/// Enable the internal move route and its session-reference streams together.
-pub(crate) const DECLARED: bool = true;
-
 /// The agent-data service uses a session reference to find its Engram backup when
-/// transferring the session to another computer. Only builds that register the
-/// service use session references as backup names.
-pub(crate) const STREAM_NAMING: ContainerNaming = if DECLARED {
-    ContainerNaming::SessionRef
-} else {
-    ContainerNaming::Legacy
-};
+/// transferring the session to another computer.
+pub(crate) const STREAM_NAMING: ContainerNaming = ContainerNaming::SessionRef;
 
 pub(crate) const REF_KINDS: [(&str, &str); 3] = [
     (crate::opencode2::HARNESS, "opencode2-session"),

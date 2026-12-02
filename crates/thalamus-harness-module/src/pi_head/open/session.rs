@@ -74,8 +74,7 @@ impl Endpoint {
             model: request.model.clone(),
             outbox: value["outbox"] == 1,
             forks: value["forks"] == 1,
-            move_version: (crate::agent_data::DECLARED || cfg!(test))
-                .then(|| request.pi_version.clone()),
+            move_version: Some(request.pi_version.clone()),
         });
         generation.opened(
             Path::new(&request.cwd),

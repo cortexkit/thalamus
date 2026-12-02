@@ -170,6 +170,72 @@ const CASES: [(super::super::Kind, &str, &str); 2] = [
     (super::super::Kind::ClaudeCode, "2.1.332", "2.1.331"),
 ];
 
+#[tokio::test]
+async fn file_move_activates_several_refs_with_exact_pending_state_bytes() {
+    let kind = super::super::Kind::ClaudeCode;
+    let rig = FileCut::new(kind, CLAUDE_MOVE_VERSION, Some(CLAUDE_MOVE_VERSION), false).await;
+    let door = Door::new(rig.door.clone());
+    let (page, _) = door.read_cut(CUT, &rig.reference, 0).await.unwrap();
+    let frames = crate::agent_streams::frame::Decoder::new(0)
+        .feed(&page.bytes)
+        .unwrap();
+    let mut expected = Vec::new();
+    for (name, native) in [
+        ("file-head", NATIVE_FILE),
+        ("file-head-2", "1ec13b40-d448-4ca2-8c4a-0f65f7babd85"),
+        ("file-head-3", "1ec13b40-d448-4ca2-8c4a-0f65f7babd86"),
+    ] {
+        let reference = crate::move_sessions::session_ref(crate::MODULE_ID, kind.harness(), name);
+        let mut end = 0;
+        for frame in &frames {
+            let body = std::str::from_utf8(&frame.payload)
+                .unwrap()
+                .replace(&rig.reference, &reference)
+                .replace("\"file-head\"", &format!("\"{name}\""))
+                .replace(NATIVE_FILE, native);
+            if frame.kind == Kind::RunnerState {
+                expected.push((reference.clone(), body.as_bytes().to_vec()));
+            }
+            if reference != rig.reference {
+                end = door
+                    .admit(&reference, end, &encode(frame.kind, body.as_bytes()))
+                    .await
+                    .unwrap()
+                    .durable_offset;
+            }
+        }
+        if reference != rig.reference {
+            rig.door.seal_for_move(CUT, &reference, end);
+        }
+    }
+    let refs: Vec<_> = expected
+        .iter()
+        .map(|(key, _)| json!({"ref_kind":rig.kind,"ref":key}))
+        .collect();
+    for op in ["import", "activate"] {
+        let request = Request::decode(
+            &format!("agent_data.{op}"),
+            &json!({"cutId":CUT,"refs":refs}),
+        )
+        .unwrap();
+        rig.local.runner.agent_data(request).await.unwrap();
+    }
+    for (key, bytes) in expected {
+        let stored = rig
+            .local
+            .store
+            .with_read(|conn| {
+                conn.query_row(
+                    "SELECT snapshot FROM harness_runner_pending_import WHERE session_ref=?1",
+                    [&key],
+                    |r| r.get::<_, Vec<u8>>(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(stored, bytes);
+    }
+}
+
 #[test]
 fn file_move_changes_only_the_pi_header_cwd_value_and_measures_both_lines() {
     let tail = "{\"type\":\"message\",\"cwd\":\"/old\"}\n";

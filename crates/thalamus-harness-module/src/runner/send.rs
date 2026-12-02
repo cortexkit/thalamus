@@ -1689,13 +1689,9 @@ impl Runner {
         let folder = binding
             .project_root()
             .map(|root| root.to_string_lossy().into_owned());
-        let moving = if crate::agent_data::DECLARED || cfg!(test) {
-            self.store.read(session_ref, |tx| {
-                crate::agent_data::receive::admission(tx.tx, session_ref)
-            })?
-        } else {
-            None
-        };
+        let moving = self.store.read(session_ref, |tx| {
+            crate::agent_data::receive::admission(tx.tx, session_ref)
+        })?;
         let moving_pi = moving
             .as_ref()
             .is_some_and(|(_, pending)| pending.kind == crate::agent_data::receive::Kind::Pi);
@@ -3078,8 +3074,7 @@ impl Runner {
         match &base {
             None => self.store.write(session_ref, |tx| {
                 tx.put_session(&session, now)?;
-                if (crate::agent_data::DECLARED || cfg!(test))
-                    && session.harness == crate::pi_head::HARNESS
+                if session.harness == crate::pi_head::HARNESS
                     && crate::agent_data::receive::admission(tx.tx, session_ref)?.is_some()
                 {
                     crate::agent_data::receive::take_pending(tx.tx, session_ref)?;
@@ -3651,8 +3646,7 @@ impl Runner {
         }
         let sent = plan::identity(&request.plan)?;
         let applied = record.as_ref().and_then(|r| r.plan_identity.clone());
-        let reopened = crate::agent_data::DECLARED
-            && applied.is_some()
+        let reopened = applied.is_some()
             && self.store.read(&session_ref, |tx| {
                 crate::agent_data::receive::reopen_adoption(tx.tx, &session_ref, binding)
             })?;

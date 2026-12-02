@@ -2,13 +2,17 @@ use super::{
     digest_mismatch, failed, host::Connected, spool, stage, unavailable, ErrorBody, Host, Kind,
     Pending,
 };
-use crate::claude_code::{journal::Journal, process};
 #[cfg(any(unix, windows))]
 use crate::pi_hosted::sessions;
+use crate::{
+    agent_data::bounded,
+    claude_code::{journal::verify_move, process},
+    private_fs,
+};
 use serde_json::{value::RawValue, Value};
 use std::{
     fs,
-    io::{self, BufRead, BufReader, Read, Write},
+    io::{self, BufRead, BufReader, Read, Seek, Write},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -47,9 +51,11 @@ impl PiHeaderEdit {
 
 pub(super) fn pi_lengths(file: &spool::File, folder: &str) -> Result<PiHeaderLengths, ErrorBody> {
     let mut line = Vec::new();
-    BufReader::new(file.open().map_err(io_error)?)
-        .read_until(b'\n', &mut line)
-        .map_err(io_error)?;
+    bounded::line(
+        &mut BufReader::new(file.open().map_err(io_error)?),
+        &mut line,
+    )
+    .map_err(line_error)?;
     Ok(pi_header(&line, folder)?.lengths)
 }
 
@@ -60,7 +66,7 @@ pub(super) fn rewrite_pi(
 ) -> Result<Option<spool::File>, ErrorBody> {
     let mut reader = BufReader::new(file.open().map_err(io_error)?);
     let mut header = Vec::new();
-    reader.read_until(b'\n', &mut header).map_err(io_error)?;
+    bounded::line(&mut reader, &mut header).map_err(line_error)?;
     let edit = pi_header(&header, folder)?;
     if expected.is_some_and(|expected| expected != edit.lengths) {
         return Err(digest_mismatch(
@@ -118,6 +124,7 @@ pub(super) fn pi_header(bytes: &[u8], folder: &str) -> Result<PiHeaderEdit, Erro
     let source_bytes = newline + 1;
     let receiver_bytes =
         source_bytes - raw.len() + replacement.as_ref().map_or(raw.len(), String::len);
+    stage::check_size((receiver_bytes - 1) as u64)?;
     Ok(PiHeaderEdit {
         lengths: PiHeaderLengths {
             source_bytes,
@@ -142,8 +149,7 @@ pub(in crate::agent_data) fn latest_claude_version(
     let mut reader = reader;
     let mut line = Vec::new();
     loop {
-        line.clear();
-        if reader.read_until(b'\n', &mut line)? == 0 || !line.ends_with(b"\n") {
+        if bounded::line(&mut reader, &mut line)? == 0 || !line.ends_with(b"\n") {
             break;
         }
         if let Ok(row) = serde_json::from_slice::<Evidence>(&line) {
@@ -282,13 +288,13 @@ pub(super) fn present(path: &Path) -> Result<bool, ErrorBody> {
     // not make an unrelated file the activation target.
     for parent in path.ancestors().skip(1) {
         match fs::symlink_metadata(parent) {
-            Ok(meta) if !meta.is_dir() => return Err(occupied()),
+            Ok(meta) if !private_fs::directory(&meta) => return Err(occupied()),
             Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(io_error(error)),
             _ => {}
         }
     }
     match fs::symlink_metadata(path) {
-        Ok(meta) if meta.is_file() => Ok(true),
+        Ok(meta) if private_fs::regular(&meta) => Ok(true),
         Ok(_) => Err(occupied()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
         Err(error) => Err(io_error(error)),
@@ -304,6 +310,13 @@ fn occupied() -> ErrorBody {
 
 fn io_error(error: impl std::fmt::Display) -> ErrorBody {
     unavailable(format!("receiver session journal: {error}"))
+}
+
+fn line_error(error: io::Error) -> ErrorBody {
+    match error.kind() {
+        io::ErrorKind::InvalidData => stage::malformed(error.to_string()),
+        _ => io_error(error),
+    }
 }
 
 pub(super) fn write(path: &Path, expected: &spool::File, replace: bool) -> Result<(), ErrorBody> {
@@ -343,7 +356,7 @@ pub(super) fn native(kind: Kind, file: &spool::File) -> Result<String, ErrorBody
     let bad = |message| failed("invalid_cut_stream", message);
     let mut line = Vec::new();
     let mut id = None;
-    while reader.read_until(b'\n', &mut line).map_err(io_error)? != 0 {
+    while bounded::line(&mut reader, &mut line).map_err(line_error)? != 0 {
         if let Ok(row) = serde_json::from_slice::<Value>(&line) {
             match kind {
                 Kind::Pi => {
@@ -363,7 +376,6 @@ pub(super) fn native(kind: Kind, file: &spool::File) -> Result<String, ErrorBody
                 Kind::OpenCode => unreachable!("OpenCode does not have a session journal"),
             }
         }
-        line.clear();
     }
     id.filter(|id| !id.is_empty())
         .ok_or_else(|| bad("the cut's journal has no native session id"))
@@ -406,39 +418,26 @@ pub(super) fn verify(
     if !present(path)? {
         return Err(mismatch("the imported journal was not found"));
     }
-    check_bytes(
-        fs::File::open(path).map_err(io_error)?,
-        expected,
-        |_| Ok(()),
-    )?;
+    let mut file = private_fs::open_regular(path).map_err(io_error)?;
+    check_bytes(&mut file, expected, |_| Ok(()))?;
+    file.rewind().map_err(io_error)?;
     let invalid = |why: String| failed("invalid_cut_journal", why);
     let found = match kind {
         Kind::Pi => {
-            let header = thalamus_harness_pi::session_file::read_header(path);
+            let header = thalamus_harness_pi::session_file::read_header_from(&mut file);
             if !header.is_some_and(|header| header["id"] == native) {
                 return Err(mismatch("Pi read a different session id from the journal"));
             }
-            thalamus_harness_pi::content::Journal::verify_path(path, native, newest)
+            file.rewind().map_err(io_error)?;
+            thalamus_harness_pi::content::Journal::verify_file(path, file, native, newest)
                 .map_err(|why| invalid(why.to_string()))?
         }
-        Kind::ClaudeCode => {
-            // Use the same message index the host builds to serve this journal. Its
-            // metadata grows with history, but the verified backup bytes stay on disk.
-            let mut reader = Journal::new(path);
-            reader.refresh().map_err(|why| invalid(why.to_string()))?;
-            if reader.read_through() != expected.len() {
-                return Err(invalid(
-                    "Claude Code's journal ends in an incomplete record".into(),
-                ));
-            }
-            match newest {
-                Some(id) => reader
-                    .bodies(&[id])
-                    .map_err(|why| invalid(why.to_string()))?
-                    .contains_key(id),
-                None => true,
-            }
-        }
+        Kind::ClaudeCode => verify_move(
+            file,
+            expected.path().parent().expect("staging folder"),
+            newest,
+        )
+        .map_err(|why| invalid(why.to_string()))?,
         Kind::OpenCode => unreachable!("OpenCode does not have a session journal"),
     };
     if !found {

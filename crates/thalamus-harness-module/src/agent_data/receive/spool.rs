@@ -1,5 +1,6 @@
 //! Private, disposable native data derived from a verified cut.
 use super::{stage, ErrorBody};
+use crate::agent_data::bounded::{Budget, ITEM_BYTES};
 use crate::agent_streams::{
     cursor::WINDOW,
     frame::{Frame, Kind},
@@ -30,11 +31,38 @@ impl File {
     }
 
     pub(super) fn open(&self) -> io::Result<fs::File> {
-        self.file.reopen()
+        let opened = crate::private_fs::open_regular(self.file.path())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let expected = self.file.as_file().metadata()?;
+            let found = opened.metadata()?;
+            if (expected.dev(), expected.ino()) != (found.dev(), found.ino()) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "spooled file was replaced",
+                ));
+            }
+        }
+        Ok(opened)
     }
 
     pub(super) fn len(&self) -> u64 {
         self.hash.len()
+    }
+
+    pub(super) fn state_bytes(&self) -> Result<Vec<u8>, ErrorBody> {
+        stage::check_state_size(self.len())?;
+        let mut file = self.open().map_err(stage::io_error)?;
+        if file.metadata().map_err(stage::io_error)?.len() != self.len() {
+            return Err(stage::malformed("the spooled runner state changed length"));
+        }
+        let mut bytes = vec![0; self.len() as usize];
+        file.read_exact(&mut bytes).map_err(stage::io_error)?;
+        if hash::digest_hex(&bytes) != self.hash.hex() {
+            return Err(stage::malformed("the spooled runner state changed bytes"));
+        }
+        Ok(bytes)
     }
 }
 
@@ -90,7 +118,7 @@ impl Write for Writer {
 pub(super) struct Records {
     db: Connection,
     payloads: tempfile::NamedTempFile,
-    _dir: tempfile::TempDir,
+    _dir: crate::private_fs::TempDir,
     end: u64,
 }
 
@@ -107,11 +135,14 @@ struct Id {
 
 impl Records {
     pub(super) fn create(folder: &Path) -> Result<Self, ErrorBody> {
-        let dir = tempfile::Builder::new()
-            .permissions(private_permissions(folder)?)
-            .tempdir_in(folder)
-            .map_err(stage::io_error)?;
-        let db = Connection::open(dir.path().join("index.sqlite")).map_err(stage::io_error)?;
+        let dir = crate::private_fs::temp_dir_in(folder).map_err(stage::io_error)?;
+        let path = dir.path().join("index.sqlite");
+        drop(crate::private_fs::create_file(&path).map_err(stage::io_error)?);
+        let db = Connection::open_with_flags(
+            path,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )
+        .map_err(stage::io_error)?;
         // The spool is rebuilt from the sealed cut on retry. It is not a recovery log.
         db.execute_batch(
             "PRAGMA journal_mode=OFF; PRAGMA synchronous=OFF;
@@ -186,6 +217,15 @@ impl Records {
     }
 
     pub(super) fn snapshot(&mut self, input: impl Read, offset: u64) -> Result<Vec<u8>, ErrorBody> {
+        self.snapshot_with_budget(input, offset, &Budget::new(ITEM_BYTES))
+    }
+
+    fn snapshot_with_budget(
+        &mut self,
+        input: impl Read,
+        offset: u64,
+        budget: &Budget,
+    ) -> Result<Vec<u8>, ErrorBody> {
         self.db
             .execute("DELETE FROM record", [])
             .map_err(stage::io_error)?;
@@ -195,18 +235,20 @@ impl Records {
             .map_err(stage::io_error)?;
         self.payloads.rewind().map_err(stage::io_error)?;
         self.end = 0;
-        let mut decoder = serde_json::Deserializer::from_reader(input);
+        let mut decoder = serde_json::Deserializer::from_reader(budget.read(input));
         let invalid =
             |error| stage::malformed(format!("record_snapshot frame at {offset}: {error}"));
         let mut snapshot = Snapshot {
             records: self,
             storage_error: None,
+            budget,
         };
         let result = (&mut snapshot).deserialize(&mut decoder);
         if let Some(error) = snapshot.storage_error {
             return Err(error);
         }
         let info = result.map_err(invalid)?;
+        budget.reset();
         decoder.end().map_err(invalid)?;
         Ok(info.get().as_bytes().to_vec())
     }
@@ -327,15 +369,10 @@ impl Records {
     }
 }
 
-fn private_permissions(path: &Path) -> Result<fs::Permissions, ErrorBody> {
-    fs::metadata(path)
-        .map(|meta| meta.permissions())
-        .map_err(stage::io_error)
-}
-
 struct Snapshot<'a> {
     records: &'a mut Records,
     storage_error: Option<ErrorBody>,
+    budget: &'a Budget,
 }
 
 impl<'de> DeserializeSeed<'de> for &mut Snapshot<'_> {
@@ -356,7 +393,12 @@ impl<'de> Visitor<'de> for &mut Snapshot<'_> {
     fn visit_map<M: MapAccess<'de>>(self, mut map: M) -> Result<Self::Value, M::Error> {
         let mut info = None;
         let mut messages = false;
-        while let Some(key) = map.next_key::<String>()? {
+        loop {
+            self.budget.reset();
+            let Some(key) = map.next_key::<String>()? else {
+                break;
+            };
+            self.budget.reset();
             match key.as_str() {
                 "info" if info.is_none() => info = Some(map.next_value()?),
                 "messages" if !messages => {
@@ -377,9 +419,11 @@ impl<'de> Visitor<'de> for &mut Snapshot<'_> {
     }
 
     fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<Self::Value, S::Error> {
+        self.budget.reset();
         let info = seq
             .next_element()?
             .ok_or_else(|| de::Error::invalid_length(0, &self))?;
+        self.budget.reset();
         seq.next_element_seed(Messages(self))?
             .ok_or_else(|| de::Error::invalid_length(1, &self))?;
         Ok(info)
@@ -404,7 +448,11 @@ impl<'de> Visitor<'de> for Messages<'_, '_> {
     }
 
     fn visit_seq<S: SeqAccess<'de>>(self, mut seq: S) -> Result<(), S::Error> {
-        while let Some(message) = seq.next_element::<Box<RawValue>>()? {
+        loop {
+            self.0.budget.reset();
+            let Some(message) = seq.next_element::<Box<RawValue>>()? else {
+                break;
+            };
             let id = serde_json::from_str::<Id>(message.get())
                 .map_err(de::Error::custom)?
                 .id;
@@ -414,5 +462,48 @@ impl<'de> Visitor<'de> for Messages<'_, '_> {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn move_record_spool_does_not_inherit_public_parent_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let parent = tempfile::tempdir().unwrap();
+    fs::set_permissions(parent.path(), fs::Permissions::from_mode(0o755)).unwrap();
+    let records = Records::create(parent.path()).unwrap();
+    let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode(records._dir.path()), 0o700);
+    assert_eq!(mode(&records._dir.path().join("index.sqlite")), 0o600);
+}
+
+#[cfg(test)]
+#[test]
+fn move_snapshot_bounds_each_raw_message_and_metadata_item_not_the_whole_frame() {
+    use serde_json::json;
+    let parent = tempfile::tempdir().unwrap();
+    let mut records = Records::create(parent.path()).unwrap();
+    let rows = (0..20)
+        .map(|id| json!({"id":id.to_string()}))
+        .collect::<Vec<_>>();
+    let frame = json!({"info":{"id":"session"},"messages":rows}).to_string();
+    let decode = |records: &mut Records, frame: &str| {
+        records.snapshot_with_budget(frame.as_bytes(), 0, &Budget::new(64))
+    };
+    assert!(frame.len() > 64);
+    decode(&mut records, &frame).unwrap();
+    assert_eq!(records.count().unwrap(), 20);
+
+    let long = "x".repeat(128);
+    for frame in [
+        json!({"messages":[], "info":{"id":long}}),
+        json!({"messages":[{"id":"m1","body":long}], "info":{}}),
+        json!({"messages":[], "info":{}, "metadata":long}),
+    ] {
+        let error = decode(&mut records, &frame.to_string()).unwrap_err();
+        assert!(
+            error.message.contains("cut item exceeds 256 MiB"),
+            "{error:?}"
+        );
     }
 }

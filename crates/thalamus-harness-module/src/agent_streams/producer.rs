@@ -886,13 +886,12 @@ impl Task {
     }
 
     fn check_stream_handoff(&self, key: &str) -> Result<(), DoorError> {
-        if (crate::agent_data::DECLARED || cfg!(test))
-            && crate::agent_data::receive::handoff::fenced(
-                &self.export_journal.0,
-                key,
-                self.naming == ContainerNaming::SessionRef,
-            )
-            .map_err(|error| DoorError::new("unavailable", error.to_string()))?
+        if crate::agent_data::receive::handoff::fenced(
+            &self.export_journal.0,
+            key,
+            self.naming == ContainerNaming::SessionRef,
+        )
+        .map_err(|error| DoorError::new("unavailable", error.to_string()))?
         {
             return Err(DoorError::new(
                 "stream_handoff_pending",
@@ -911,19 +910,15 @@ impl Task {
                 return;
             }
         };
-        let moving = if crate::agent_data::DECLARED || cfg!(test) {
-            match crate::agent_data::receive::handoff::fences(
-                &self.export_journal.0,
-                self.naming == ContainerNaming::SessionRef,
-            ) {
-                Ok(keys) => keys,
-                Err(error) => {
-                    tracing::warn!(target: "agent_streams", %error, "couldn't read the moved-stream write fences");
-                    return;
-                }
+        let moving = match crate::agent_data::receive::handoff::fences(
+            &self.export_journal.0,
+            self.naming == ContainerNaming::SessionRef,
+        ) {
+            Ok(keys) => keys,
+            Err(error) => {
+                tracing::warn!(target: "agent_streams", %error, "couldn't read the moved-stream write fences");
+                return;
             }
-        } else {
-            BTreeSet::new()
         };
         for head in heads {
             if self.fenced.contains(&head.session_ref) || moving.contains(&head.session_ref) {
@@ -1569,7 +1564,7 @@ impl Task {
                 }
             }
             Outcome::Stop { code, message } => {
-                if code == "cut_pending_handoff" && (crate::agent_data::DECLARED || cfg!(test)) {
+                if code == "cut_pending_handoff" {
                     let cut =
                         crate::agent_data::receive::handoff::cut_id(&self.export_journal.0, key);
                     tracing::warn!(target: "agent_streams", session = %key, ?cut, %code, %message, "stream stopped while Engram hands off the cut");

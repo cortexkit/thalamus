@@ -20,7 +20,9 @@ its own seed if one does not already exist in `--out`.
 
 The probe makes a real `/compact` with a synthetic summary and captures a tool
 round-trip through the echo MCP server. Scale runs expand the observed
-conversation pattern, preserving the boundary linkage and using fresh UUIDs.
+conversation pattern using fresh UUIDs. They preserve the links from the
+pre-compaction history through the boundary and summary to the new turns that
+follow, without carrying old rows into the post-compaction tail.
 Case counts are stored user/assistant rows, not merged API messages. In the
 captured pattern, eight rows represent six logical messages because two
 assistant messages each span thinking and another content block.

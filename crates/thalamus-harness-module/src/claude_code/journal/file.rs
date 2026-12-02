@@ -6,7 +6,7 @@ use std::path::Path;
 const CHUNK: usize = 64 * 1024;
 // A single message can contain inline media. Leave room for the journal's JSON framing
 // and escaping over the gateway's 64 MiB request limit.
-const LINE_LIMIT: usize = 128 * 1024 * 1024;
+pub(super) const LINE_LIMIT: usize = 128 * 1024 * 1024;
 
 pub(super) fn unreadable(error: io::Error) -> JournalError {
     JournalError::Unreadable(error.to_string())

@@ -118,12 +118,10 @@ impl Runner {
     }
 
     pub(crate) fn note_pi_move_version(&self, reference: &str, native: &str, version: &str) {
-        if data::DECLARED || cfg!(test) {
-            self.pi_move_versions.lock().unwrap().insert(
-                reference.to_owned(),
-                (native.to_owned(), version.to_owned()),
-            );
-        }
+        self.pi_move_versions.lock().unwrap().insert(
+            reference.to_owned(),
+            (native.to_owned(), version.to_owned()),
+        );
     }
 
     #[cfg(any(unix, windows))]
@@ -133,9 +131,6 @@ impl Runner {
         paths: &super::host::PrivateHostPaths,
     ) -> bool {
         use data::receive::{self, Kind};
-        if !(data::DECLARED || cfg!(test)) {
-            return false;
-        }
         let key = &launch.session_ref;
         self.move_receiver.get().is_some_and(|receiver| {
             self.store.snapshot(key, |tx| {
@@ -157,9 +152,6 @@ impl Runner {
         &self,
         data_root: &std::path::Path,
     ) -> Result<Vec<std::path::PathBuf>, crate::Error> {
-        if !(data::DECLARED || cfg!(test)) {
-            return Ok(Vec::new());
-        }
         let keys = self.store.cuts.db.with_read(|conn| {
             conn.prepare(
                 "SELECT move.session_ref, json_extract(move.metadata, '$.pi_paths.session_dir') FROM runner_move_receive move

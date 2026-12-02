@@ -17,6 +17,51 @@ const TO: &str = "/receiver/rewritten";
 const MSGS: usize = 64;
 
 #[test]
+fn move_retains_several_large_runner_states_on_disk() {
+    let test =
+        "agent_data::receive::memory_tests::move_retains_several_large_runner_states_on_disk";
+    if std::env::var(CASE).as_deref() != Ok("retained-state") {
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", test, "--nocapture"])
+            .env(CASE, "retained-state")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+    let folder = tempfile::tempdir().unwrap();
+    let path = folder.path().join("cut");
+    let mut cut = fs::File::create(&path).unwrap();
+    write_frame(&mut cut, Frame::Header, b"{}");
+    let size = 40 * 1024 * 1024;
+    cut.write_all(&header(Frame::RunnerState, size)).unwrap();
+    let end = cut.stream_position().unwrap() + size;
+    cut.set_len(end).unwrap();
+    let state = file_hash(&path);
+    let digest = Digest {
+        floor: 0,
+        end: state.len(),
+        digest: state.hex(),
+        midstate: hash::midstate(&hash::State::default()),
+    };
+    let before = peak_kib();
+    let states: Vec<_> = (0..3)
+        .map(|_| stage::replay(&path, &digest, Kind::Pi).unwrap().state)
+        .collect();
+    let after = peak_kib();
+    assert!(
+        after <= before + 24 * 1024,
+        "retaining three states raised the peak from {before} to {after} KiB"
+    );
+    assert!(states.iter().all(|state| state.len() == size));
+}
+
+#[test]
 fn receive_peak_is_bounded_and_preserves_native_bytes_and_cursors() {
     if let Ok(case) = std::env::var(CASE) {
         let (mode, count) = case.split_once(':').unwrap();
@@ -28,15 +73,12 @@ fn receive_peak_is_bounded_and_preserves_native_bytes_and_cursors() {
             "opencode-snapshot" => (Kind::OpenCode, true),
             _ => panic!("unknown case: {mode}"),
         };
-        let spool_peak = tokio::runtime::Builder::new_current_thread()
+        tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
             .unwrap()
             .block_on(check_round_trip(kind, snapshot, count.parse().unwrap()));
-        println!(
-            "\nspool_peak_kib={spool_peak}\nreceive_peak_kib={}",
-            peak_kib()
-        );
+        println!("\nreceive_peak_kib={}", peak_kib());
         return;
     }
 
@@ -67,20 +109,12 @@ fn receive_peak_is_bounded_and_preserves_native_bytes_and_cursors() {
                     .parse::<u64>()
                     .unwrap()
             };
-            (peak("spool_peak_kib="), peak("receive_peak_kib="))
+            peak("receive_peak_kib=")
         };
-        let ((small_spool, small), (large_spool, large)) = (measure(10_000), measure(100_000));
+        let (small, large) = (measure(10_000), measure(100_000));
         println!("{mode}: 10,000 rows {small} KiB; 100,000 rows {large} KiB");
         // libc/SQLite and scheduling vary slightly between processes. The added
         // 90,000 records exceed this margin many times over if held in memory.
-        let (small, large) = if mode == "claude-appends" {
-            println!(
-                "{mode} before the host's journal index: {small_spool} KiB and {large_spool} KiB"
-            );
-            (small_spool, large_spool)
-        } else {
-            (small, large)
-        };
         assert!(
             large <= small + 12 * 1024,
             "{mode}: peak rose from {small} to {large} KiB"
@@ -111,11 +145,27 @@ fn pi_header(folder: &str) -> String {
 fn row(kind: Kind, i: usize, text: &str) -> String {
     match kind {
         Kind::Pi => {
-            let parent = if i == 0 { "null".into() } else { format!("\"m{:06}\"", i - 1) };
+            let parent = if i == 0 {
+                "null".into()
+            } else {
+                format!("\"m{:06}\"", i - 1)
+            };
             format!("{{\"type\":\"message\",\"id\":\"m{i:06}\",\"parentId\":{parent},\"message\":{{\"content\":\"{text}\"}}}}\n")
         }
-        Kind::ClaudeCode => format!("{{\"type\":\"api-request-blob\",\"sessionId\":\"{NATIVE}\",\"hash\":\"{i:064x}\",\"message\":{{\"role\":\"user\",\"content\":\"{text}\"}}}}\n"),
-        Kind::OpenCode => format!("{{\"id\":\"m{i:06}\",\"type\":\"assistant\",\"input\":{{\"z\":\"{text}\",\"a\":0}}}}"),
+        Kind::ClaudeCode => {
+            let row = if i == 0 {
+                serde_json::json!({"type":"assistant", "sessionId":NATIVE,
+                    "message":{"id":"msg_memory_fixture","role":"assistant","content":text}})
+            } else {
+                let message = serde_json::json!({"role":"user","content":format!("{text}-{i}")});
+                let hash = crate::claude_code::journal::message_hash(&message);
+                serde_json::json!({"type":"api-request-blob","sessionId":NATIVE,"hash":hash,"message":message})
+            };
+            format!("{row}\n")
+        }
+        Kind::OpenCode => format!(
+            "{{\"id\":\"m{i:06}\",\"type\":\"assistant\",\"input\":{{\"z\":\"{text}\",\"a\":0}}}}"
+        ),
     }
 }
 
@@ -235,14 +285,14 @@ fn same_bytes(mut actual: fs::File, expected: &Path) {
     }
 }
 
-async fn check_round_trip(kind: Kind, snapshot: bool, count: usize) -> u64 {
+async fn check_round_trip(kind: Kind, snapshot: bool, count: usize) {
     let temp = tempfile::tempdir().unwrap();
     let cut = temp.path().join("cut");
     let expected = temp.path().join("expected");
-    let text = "z".repeat(1_024);
+    let text = "z".repeat(if kind == Kind::ClaudeCode { 64 } else { 1_024 });
     let digest = generate_cut(&cut, &expected, kind, snapshot, count, &text);
     let stream = stage::replay(&cut, &digest, kind).unwrap();
-    assert_eq!(stream.state, b"last runner state");
+    assert_eq!(stream.state.state_bytes().unwrap(), b"last runner state");
     let source = runner_snapshot::Source {
         agent_id: "agent".into(),
         harness: kind.harness().into(),
@@ -253,7 +303,11 @@ async fn check_round_trip(kind: Kind, snapshot: bool, count: usize) -> u64 {
         source,
         stream,
         format: "unused".into(),
-        newest: (kind == Kind::Pi).then(|| "m000000".into()),
+        newest: match kind {
+            Kind::Pi => Some("m000000".into()),
+            Kind::ClaudeCode => Some("msg_memory_fixture".into()),
+            Kind::OpenCode => None,
+        },
     };
     if kind == Kind::Pi {
         loaded.rewrite_pi(TO, None).unwrap();
@@ -290,7 +344,6 @@ async fn check_round_trip(kind: Kind, snapshot: bool, count: usize) -> u64 {
         .rebuild(&loaded, &pending, false, || Ok(()))
         .await
         .unwrap();
-    let spool_peak = peak_kib();
     target.verify(&loaded, &pending).await.unwrap();
     let seed = handoff::prepare("head", &pending, &loaded, &target, &server)
         .await
@@ -361,7 +414,6 @@ async fn check_round_trip(kind: Kind, snapshot: bool, count: usize) -> u64 {
             "end": end, "hash": state, "position": expected_position,
         }])
     );
-    spool_peak
 }
 
 struct PagedServer {

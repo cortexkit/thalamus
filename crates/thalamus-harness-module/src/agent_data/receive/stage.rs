@@ -1,4 +1,5 @@
 use super::{cuts, digest_mismatch, door_refusal, failed, spool, ErrorBody, Kind as Harness};
+use crate::agent_data::bounded;
 use crate::agent_streams::{
     door::{Digest, Door, Transport, PAYLOAD_CAP},
     frame::{self, Frame, Kind},
@@ -7,7 +8,7 @@ use crate::agent_streams::{
 use serde_json::Value;
 use std::{
     fs,
-    io::{BufReader, Read, Write},
+    io::{BufReader, Read, Seek, Write},
     path::Path,
 };
 
@@ -16,7 +17,7 @@ pub(super) struct Stream {
     pub info: Option<Vec<u8>>,
     pub records: Option<spool::RecordSpool>,
     pub journal: Option<std::sync::Arc<spool::File>>,
-    pub state: Vec<u8>,
+    pub state: spool::File,
     pub hash: hash::State,
 }
 
@@ -126,7 +127,13 @@ fn verified_with_hash(path: &Path, digest: &Digest) -> Result<(fs::File, hash::S
             "staged bytes do not match the recorded cut digest",
         )
     };
-    let mut file = fs::File::open(path).map_err(|_| corrupt())?;
+    let mut file = crate::private_fs::open_regular(path).map_err(|error| {
+        if error.kind() == std::io::ErrorKind::InvalidInput && error.raw_os_error().is_none() {
+            io_error(error)
+        } else {
+            corrupt()
+        }
+    })?;
     let mut state = hasher(digest)?;
     let mut buffer = vec![0; PAYLOAD_CAP];
     let mut remaining = digest.end - digest.floor;
@@ -141,7 +148,6 @@ fn verified_with_hash(path: &Path, digest: &Digest) -> Result<(fs::File, hash::S
     if remaining != 0 || state.hex() != digest.digest {
         return Err(corrupt());
     }
-    use std::io::Seek;
     file.rewind().map_err(io_error)?;
     Ok((file, state))
 }
@@ -165,6 +171,16 @@ pub(super) fn replay_prefix(
     closed: &Digest,
     harness: Harness,
 ) -> Result<Stream, ErrorBody> {
+    replay_prefix_after_hash(path, incoming, closed, harness, || {})
+}
+
+fn replay_prefix_after_hash(
+    path: &Path,
+    incoming: &Digest,
+    closed: &Digest,
+    harness: Harness,
+    after_hash: impl FnOnce(),
+) -> Result<Stream, ErrorBody> {
     let mut prefix = incoming.clone();
     prefix.end = closed.end;
     prefix.digest = closed.digest.clone();
@@ -175,12 +191,9 @@ pub(super) fn replay_prefix(
         )
     })?;
     let mut state = hasher(&prefix)?;
-    let file = || {
-        fs::File::open(path)
-            .map_err(io_error)
-            .map(|file| file.take(len))
-    };
-    let mut reader = file()?;
+    let mut reader = crate::private_fs::open_regular(path)
+        .map_err(io_error)?
+        .take(len);
     let mut buffer = vec![0; PAYLOAD_CAP];
     loop {
         let n = reader.read(&mut buffer).map_err(io_error)?;
@@ -195,8 +208,11 @@ pub(super) fn replay_prefix(
             "the cut does not contain the recorded closed history",
         ));
     }
+    after_hash();
+    let mut file = reader.into_inner();
+    file.rewind().map_err(io_error)?;
     decode(
-        file()?,
+        file.take(len),
         path.parent().expect("staging folder"),
         prefix.floor,
         harness,
@@ -222,6 +238,7 @@ fn decode(
     let mut journal = (!records)
         .then(|| spool::Writer::create(folder))
         .transpose()?;
+    let mut line_len = 0;
     let mut state = None;
     use std::io::BufRead;
     while !file.fill_buf().map_err(io_error)?.is_empty() {
@@ -274,8 +291,9 @@ fn decode(
                 let journal = journal.as_mut().expect("file stream");
                 if kind == Kind::FileSnapshot {
                     journal.reset()?;
+                    line_len = 0;
                 }
-                std::io::copy(&mut payload, journal).map_err(io_error)?;
+                copy_journal(&mut payload, journal, &mut line_len)?;
             }
             Kind::RecordSnapshot => {
                 info = Some(
@@ -285,14 +303,22 @@ fn decode(
                         .snapshot(&mut payload, offset)?,
                 );
             }
+            Kind::RunnerState => {
+                check_state_size(len)?;
+                let mut out = spool::Writer::create(folder)?;
+                std::io::copy(&mut payload, &mut out).map_err(io_error)?;
+                state = Some(out.finish()?);
+            }
             _ => {
-                let mut bytes = Vec::new();
-                payload.read_to_end(&mut bytes).map_err(io_error)?;
-                if payload.limit() != 0 {
-                    return Err(truncated());
-                }
+                check_size(len)?;
+                let mut bytes = vec![0; len as usize];
+                payload
+                    .read_exact(&mut bytes)
+                    .map_err(|error| match error.kind() {
+                        std::io::ErrorKind::UnexpectedEof => truncated(),
+                        _ => io_error(error),
+                    })?;
                 match kind {
-                    Kind::RunnerState => state = Some(bytes),
                     Kind::Header => {
                         header = Some(
                             serde_json::from_slice(&bytes)
@@ -331,6 +357,43 @@ fn decode(
     })
 }
 
+fn copy_journal(
+    input: &mut impl Read,
+    journal: &mut spool::Writer,
+    line_len: &mut usize,
+) -> Result<(), ErrorBody> {
+    let mut chunk = [0; 64 * 1024];
+    loop {
+        let n = input.read(&mut chunk).map_err(io_error)?;
+        if n == 0 {
+            return Ok(());
+        }
+        for part in chunk[..n].split_inclusive(|&byte| byte == b'\n') {
+            let newline = part.last() == Some(&b'\n');
+            *line_len += part.len() - usize::from(newline);
+            check_size(*line_len as u64)?;
+            if newline {
+                *line_len = 0;
+            }
+        }
+        journal.write_all(&chunk[..n]).map_err(io_error)?;
+    }
+}
+
+pub(super) fn check_state_size(len: u64) -> Result<(), ErrorBody> {
+    if len > crate::runner_snapshot::MAX_MOVE_STATE as u64 {
+        return Err(malformed("the runner_state frame exceeds 1 GiB"));
+    }
+    Ok(())
+}
+
+pub(super) fn check_size(len: u64) -> Result<(), ErrorBody> {
+    if len > bounded::ITEM_BYTES as u64 {
+        return Err(malformed(bounded::too_large().to_string()));
+    }
+    Ok(())
+}
+
 pub(super) fn malformed(message: impl Into<String>) -> ErrorBody {
     failed("invalid_cut_stream", message)
 }
@@ -350,20 +413,146 @@ pub(super) fn sync_directory(path: &Path) -> Result<(), ErrorBody> {
 }
 
 pub(super) fn mkdir(path: &Path) -> Result<(), ErrorBody> {
-    let mut builder = fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    match builder.create(path) {
+    match crate::private_fs::create_dir(path) {
         Ok(()) => sync_directory(path.parent().expect("staging parent")),
         Err(error)
             if error.kind() == std::io::ErrorKind::AlreadyExists
-                && fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir()) =>
+                && fs::symlink_metadata(path)
+                    .is_ok_and(|meta| crate::private_fs::directory(&meta)) =>
         {
             Ok(())
         }
         Err(error) => Err(io_error(error)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn cut() -> (Vec<u8>, Digest) {
+        let mut bytes = frame::encode(Kind::Header, b"{}");
+        bytes.extend(frame::encode(Kind::RunnerState, b"verified state"));
+        let digest = Digest {
+            floor: 0,
+            end: bytes.len() as u64,
+            digest: hash::digest_hex(&bytes),
+            midstate: hash::midstate(&hash::State::default()),
+        };
+        (bytes, digest)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn move_closed_prefix_replays_the_descriptor_even_after_a_symlink_swap() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("cut");
+        let replacement = folder.path().join("replacement");
+        let (bytes, digest) = cut();
+        fs::write(&path, &bytes).unwrap();
+        let mut other = bytes.clone();
+        *other.last_mut().unwrap() = b'!';
+        fs::write(&replacement, other).unwrap();
+        let stream = replay_prefix_after_hash(&path, &digest, &digest, Harness::Pi, || {
+            fs::rename(&path, folder.path().join("old")).unwrap();
+            std::os::unix::fs::symlink(&replacement, &path).unwrap();
+        })
+        .unwrap();
+        assert_eq!(stream.state.state_bytes().unwrap(), b"verified state");
+        // Even a symlink with exactly the wanted bytes must not pass a new open.
+        fs::write(&replacement, bytes).unwrap();
+        assert!(verified(&path, &digest).is_err());
+    }
+
+    #[test]
+    fn move_staging_refuses_a_non_regular_file_at_open() {
+        let folder = tempfile::tempdir().unwrap();
+        let (_, digest) = cut();
+        let error = verified(folder.path(), &digest).unwrap_err();
+        assert_eq!(
+            error.code,
+            cortexkit_role_agent_data::errors::RefusalCode::Unavailable
+        );
+        assert!(error.message.contains("not a regular file"), "{error:?}");
+    }
+
+    #[test]
+    fn move_refuses_oversized_state_from_its_declared_length() {
+        let folder = tempfile::tempdir().unwrap();
+        let mut bytes = frame::encode(Kind::Header, b"{}");
+        bytes.extend(frame::header(
+            Kind::RunnerState,
+            crate::runner_snapshot::MAX_MOVE_STATE as u64 + 1,
+        ));
+        let error = decode(
+            bytes.as_slice(),
+            folder.path(),
+            0,
+            Harness::OpenCode,
+            hash::State::default(),
+        )
+        .err()
+        .expect("oversized state must be refused");
+        assert!(
+            error.message.contains("runner_state frame exceeds 1 GiB"),
+            "{error:?}"
+        );
+    }
+
+    #[test]
+    fn move_refuses_oversized_metadata_or_record_from_its_declared_length() {
+        let folder = tempfile::tempdir().unwrap();
+        for kind in [
+            Kind::Header,
+            Kind::SessionInfo,
+            Kind::RecordPut,
+            Kind::RecordRemove,
+        ] {
+            let mut bytes = if kind == Kind::Header {
+                Vec::new()
+            } else {
+                frame::encode(Kind::Header, b"{}")
+            };
+            bytes.extend(frame::header(kind, bounded::ITEM_BYTES as u64 + 1));
+            let error = decode(
+                bytes.as_slice(),
+                folder.path(),
+                0,
+                Harness::OpenCode,
+                hash::State::default(),
+            )
+            .err()
+            .expect("oversized record or metadata must be refused");
+            assert!(
+                error.message.contains("cut item exceeds 256 MiB"),
+                "{error:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn move_refuses_a_single_oversized_journal_row_split_across_frames() {
+        let folder = tempfile::tempdir().unwrap();
+        let first = frame::encode(Kind::Header, b"{}");
+        let a = frame::header(Kind::FileAppend, bounded::ITEM_BYTES as u64);
+        let b = frame::encode(Kind::FileAppend, b"x\n");
+        let stream = first
+            .as_slice()
+            .chain(a.as_slice())
+            .chain(std::io::repeat(b'x').take(bounded::ITEM_BYTES as u64))
+            .chain(b.as_slice());
+        let error = decode(
+            stream,
+            folder.path(),
+            0,
+            Harness::Pi,
+            hash::State::default(),
+        )
+        .err()
+        .expect("oversized journal line must be refused");
+        assert!(
+            error.message.contains("cut item exceeds 256 MiB"),
+            "{error:?}"
+        );
     }
 }

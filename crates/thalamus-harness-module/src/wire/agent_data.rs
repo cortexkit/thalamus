@@ -9,22 +9,17 @@ use subc_protocol::{
 #[cfg(test)]
 mod tests;
 
-pub(super) fn capability() -> Option<String> {
-    data::DECLARED.then(|| role::PROVIDES.into())
-}
-
-pub(super) fn role() -> Option<ProviderRole> {
-    data::DECLARED.then(|| ProviderRole::InternalService {
+pub(super) fn role() -> ProviderRole {
+    ProviderRole::InternalService {
         service_id: role::SERVICE_ID.into(),
         transport: InternalTransport::Bulk,
         agent_facing: false,
         operations: role::REQUIRED_OPS.iter().map(|op| (*op).into()).collect(),
-    })
+    }
 }
 
 pub(super) fn is_route(binding: Option<&RouteBinding>) -> bool {
-    data::DECLARED
-        && matches!(binding, Some((_, RouteTarget::InternalService { module_id, service_id }, ..))
+    matches!(binding, Some((_, RouteTarget::InternalService { module_id, service_id }, ..))
         if module_id == MODULE_ID && service_id == role::SERVICE_ID)
 }
 

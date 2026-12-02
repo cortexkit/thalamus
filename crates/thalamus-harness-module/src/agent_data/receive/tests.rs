@@ -105,6 +105,7 @@ struct Fixture {
     reference: String,
     end: u64,
     project: PathBuf,
+    snapshot: Vec<u8>,
 }
 
 impl Fixture {
@@ -131,7 +132,7 @@ impl Fixture {
             .unwrap();
         source.execute("INSERT INTO harness_runner_lineage(session_ref,lineage,entry_count) VALUES (?1,'line',1)", [&reference]).unwrap();
         source.execute("INSERT INTO harness_runner_window(session_ref,lineage,first_ordinal) VALUES (?1,'line',1)", [&reference]).unwrap();
-        let snapshot = runner_snapshot::snapshot_with_source(
+        let mut snapshot = runner_snapshot::snapshot_with_source(
             &source,
             &reference,
             Some(runner_snapshot::Source {
@@ -141,6 +142,7 @@ impl Fixture {
             }),
         )
         .unwrap();
+        snapshot.extend_from_slice(b"\n \n");
 
         let door = Arc::new(StandInDoor::uploading());
         let transport = Door::new(door.clone());
@@ -181,6 +183,7 @@ impl Fixture {
             reference,
             end,
             project,
+            snapshot,
         };
         rig.configure();
         rig
@@ -307,6 +310,21 @@ async fn a_restore_on_a_computer_without_a_closed_copy_imports_the_cut() {
     assert_eq!(restore("activate").await.unwrap(), json!({}));
     assert_eq!(rig.server.imports.load(Ordering::SeqCst), 1);
     assert_eq!(rig.writes(), (true, false));
+    let persisted = rig
+        .local
+        .store
+        .with_read(|conn| {
+            conn.query_row(
+                "SELECT snapshot FROM harness_runner_pending_import WHERE session_ref=?1",
+                [&rig.reference],
+                |r| r.get::<_, Vec<u8>>(0),
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        persisted, rig.snapshot,
+        "the old reader sees the original BLOB bytes"
+    );
     assert_eq!(
         rig.call("status").await.unwrap(),
         json!({"step":"activated"})

@@ -35,7 +35,9 @@ pub mod held_continuation;
 pub mod host_parts;
 pub mod image_note;
 pub mod marker;
+mod move_verify;
 pub mod restart_continuation;
+pub(crate) use move_verify::verify as verify_move;
 
 use crate::runner::DispatchMark;
 use serde_json::{json, Value};

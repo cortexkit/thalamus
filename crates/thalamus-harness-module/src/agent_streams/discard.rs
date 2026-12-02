@@ -99,7 +99,7 @@ impl Resolution {
         match (result["status"].as_str(), gone["reason"].as_str()) {
             (Some("retired"), Some("deleted")) => Self::Deleted,
             (Some("live"), None) if gone.is_null() => Self::Live,
-            (Some("archived"), _) if crate::agent_data::DECLARED || cfg!(test) => Self::Archived,
+            (Some("archived"), _) => Self::Archived,
             (Some("merged"), Some("merged")) => Self::Merged,
             _ => Self::Unknown,
         }
@@ -271,13 +271,9 @@ impl Service {
         };
         Self {
             task: tokio::spawn(async move {
-                if crate::agent_data::DECLARED || cfg!(test) {
-                    tokio::select! {
-                        _ = worker.run(&wake) => {},
-                        _ = worker.watch_fleet(&wake, &watch_wake) => {},
-                    }
-                } else {
-                    worker.run(&wake).await;
+                tokio::select! {
+                    _ = worker.run(&wake) => {},
+                    _ = worker.watch_fleet(&wake, &watch_wake) => {},
                 }
             }),
             warning,
