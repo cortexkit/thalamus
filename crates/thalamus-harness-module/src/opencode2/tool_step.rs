@@ -1,7 +1,7 @@
 //! OpenCode starts tools before storing their assistant message. Its reply events
 //! supply model order; stored rows can still supply it for a recovered call.
 
-use super::Opencode2Host;
+use super::{Client, Opencode2Host};
 use crate::runner::host::{ModelToolCall, ToolPosition};
 use serde_json::Value;
 use std::{collections::HashMap, sync::Mutex, time::Duration};
@@ -157,35 +157,25 @@ impl Opencode2Host {
                 return Some(position);
             }
         }
-        let client = self.running_client().await?;
-        if let Ok(Some(message)) = client.message(native, mid).await {
-            if let Some(position) = stored_position(mid, call, &message) {
+        if let Some(client) = self.running_client().await {
+            if let Some(position) = read_position(&client, native, mid, call).await {
                 return Some(position);
             }
         }
-        let mut reply = None;
-        let mut previous = None;
-        for event in client.session_log(native, 0).await.ok()?.events {
-            let sequence = event["durable"]["seq"].as_u64();
-            if reply.is_some()
-                && !previous
-                    .zip(sequence)
-                    .is_some_and(|(previous, sequence)| sequence == previous + 1)
-            {
-                // A missing event might have started an earlier tool, which would
-                // change every position after it.
-                return None;
-            }
-            previous = sequence;
-            if event["data"]["assistantMessageID"] == mid {
-                Reply::observe(&mut reply, &event);
-                if let Some(position) = reply.as_ref().and_then(|reply| reply.position(mid, call)) {
-                    return Some(position);
-                }
-            }
-        }
+        tracing::debug!(target: "opencode2", session = native, call_id = call,
+            "the tool call's model position is unknown; dispatching without step metadata");
         None
     }
+}
+
+async fn read_position(
+    client: &Client,
+    native: &str,
+    mid: &str,
+    call: &str,
+) -> Option<ToolPosition> {
+    let message = client.message(native, mid).await.ok()??;
+    stored_position(mid, call, &message)
 }
 
 pub(super) fn stored_position(mid: &str, call: &str, message: &Value) -> Option<ToolPosition> {
@@ -211,6 +201,22 @@ mod tests {
     use super::*;
     use crate::native_tools::step::tests::{arguments, assert_sibling_step, CALLS};
     use serde_json::json;
+
+    #[tokio::test]
+    async fn an_unknown_tool_position_reads_only_the_named_message() {
+        // Keep the mock listening for a second request so an event-log lookup
+        // would be recorded rather than hidden by a closed listener.
+        let server = super::super::prompt_tests::server(vec![(404, Value::Null); 2]).await;
+        assert!(
+            read_position(&server.client, "ses_head", "msg_missing", "call_1")
+                .await
+                .is_none()
+        );
+        assert_eq!(
+            server.asked.lock().unwrap().as_slice(),
+            ["GET /api/session/ses_head/message/msg_missing HTTP/1.1"]
+        );
+    }
 
     #[test]
     fn opencode2_provider_step_includes_only_eligible_siblings() {

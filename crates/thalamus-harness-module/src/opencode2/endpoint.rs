@@ -1959,6 +1959,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_unknown_tool_position_dispatches_without_step_metadata() {
+        let f = request_fixture(json!({})).await;
+        let endpoint = endpoint_for(&f);
+        // The call has a key, but the stand-in host has no assistant message named `msg_missing`.
+        let call = json!({"session_id": f.host.only(), "call_id": "call_1",
+            "call_key": "msg_missing/call_1", "tool": "bash", "args": {"command": "echo hi"}});
+        let (status, answer) = endpoint
+            .exchange(endpoint.token(), TOOLS_EXECUTE, call.clone())
+            .await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        let answer = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let mut answer = answer;
+            while answer["pending"] == true {
+                let (status, next) = endpoint
+                    .exchange(endpoint.token(), TOOLS_WAIT, call.clone())
+                    .await;
+                assert_eq!(status, StatusCode::OK, "{next}");
+                answer = next;
+            }
+            answer
+        })
+        .await
+        .expect("the provider answered the tool call");
+        assert_eq!(answer["result"]["outcome"], "completed", "{answer}");
+        let requests = f.provider.requests.lock().unwrap();
+        let [(_, body)] = requests
+            .iter()
+            .filter(|(provider, body)| provider == "aft" && body["name"] == "bash")
+            .collect::<Vec<_>>()[..]
+        else {
+            panic!("the provider must receive exactly one bash call: {requests:?}");
+        };
+        assert_eq!(body["tool_call_id"], "call_1");
+        assert!(body.get("step").is_none(), "{body}");
+    }
+
+    #[tokio::test]
     async fn routing_unused_releases_the_choice_on_the_plugin_route() {
         let f = request_fixture(json!({})).await;
         let endpoint = endpoint_for(&f);
