@@ -596,6 +596,46 @@ async fn a_run_its_process_exit_ended_ends_once_after_its_rows() {
     assert!(at(&seen, "message_finished", Some("msg_exit"), None) < finished);
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_policy_refused_process_stop_ends_the_run_without_restart() {
+    use crate::claude_code::gateway::HOST_POLICY_REFUSED;
+    let rig = Rig::named("", Some("cc-policy-stop")).await;
+    let reference = rig.reference();
+    assert!(rig.runner.resume_after_restart());
+    rig.host.stdin_waiting_process(&rig.key).await;
+    let uuid = rig.send("test managed policy", "policy-1").await;
+    rig.took(&uuid, &says("user", "test managed policy"), "policy-1");
+    rig.catch_up().await;
+    let send = rig
+        .call("session.send_status", json!({"send_id": "policy-1"}))
+        .await;
+    let run_id = send["run_id"].as_str().expect("the send started a run");
+    let request = json!({"run_id": run_id});
+    let active = rig.call("run.status", request.clone()).await;
+    assert_eq!(active["state"], "active", "{active}");
+
+    // The gateway refused this request and told the host to stop. The child's
+    // subsequent exit must not schedule a retry of the same refused turn.
+    GatewaySessions::held(rig.host.as_ref(), &reference, HOST_POLICY_REFUSED).await;
+    let status = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            rig.runner.observe(&reference).await;
+            let status = rig.call("run.status", request.clone()).await;
+            if status["state"] != "active" {
+                break status;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the policy-refused run did not end");
+    assert_eq!(status["state"], "error", "{status}");
+    assert!(status["awaits"].is_null(), "{status}");
+    let result = rig.call("run.result", request).await;
+    assert_eq!(result["error"]["reason"], HOST_POLICY_REFUSED, "{result}");
+}
+
 /// A run a module shutdown sealed, and one a crash cut, which the next start seals, each
 /// publish their end once, from the seal, and nothing after it. The rows the run's Claude
 /// Code wrote, which the next module takes in, are stored and served on reads as the

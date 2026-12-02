@@ -354,6 +354,12 @@ impl ClaudeCodeHost {
         }) else {
             return;
         };
+        {
+            let mut state = session.state.lock().unwrap_or_else(|p| p.into_inner());
+            if state.generation == live.generation {
+                state.stop_requested = true;
+            }
+        }
         Self::stop_owned(session, live).await;
     }
 
@@ -453,10 +459,10 @@ impl ClaudeCodeHost {
         &self,
         session: &Arc<Session>,
     ) -> Result<(), InterruptError> {
-        let generation = {
+        let turn = {
             let mut state = session.state.lock().unwrap_or_else(|p| p.into_inner());
             if state.alive && state.busy {
-                Some(state.generation)
+                Some((state.generation, state.turns))
             } else {
                 if state.alive
                     && state.prompts.values().any(|prompt| {
@@ -468,8 +474,8 @@ impl ClaudeCodeHost {
                 None
             }
         };
-        let interrupted = if let Some(generation) = generation {
-            self.interrupt_turn(session, generation).await
+        let interrupted = if let Some((generation, turn)) = turn {
+            self.interrupt_turn(session, generation, turn).await
         } else {
             Ok(())
         };
@@ -483,7 +489,16 @@ impl ClaudeCodeHost {
         &self,
         session: &Arc<Session>,
         generation: u64,
+        turn: u64,
     ) -> Result<(), InterruptError> {
+        {
+            let mut state = session.state.lock().unwrap_or_else(|p| p.into_inner());
+            if !state.alive || !state.busy || state.generation != generation || state.turns != turn
+            {
+                return Ok(());
+            }
+            state.interrupt_requested = true;
+        }
         let request = format!("interrupt-{}", uuid::Uuid::new_v4());
         tracing::info!(target: "claude_code", session = %session.reference, %request, "interrupting the running turn");
         match self
@@ -641,6 +656,8 @@ fn install_for(
         state.alive = true;
         state.busy = interrupted_prompt.is_some();
         state.interrupt_pending = false;
+        state.interrupt_requested = false;
+        state.stop_requested = false;
         state.gateway_seen = false;
         state.policy_refusal = None;
         if let Some(prompt) = interrupted_prompt {
@@ -706,8 +723,13 @@ async fn read_events(
         let (current, bypassed) = {
             let state = session.state.lock().unwrap_or_else(|p| p.into_inner());
             let current = state.generation == generation;
+            // A replacement prompt can reset gateway observation before the old turn
+            // reports its stop. A requested abort is not model output.
+            let stopped = state.interrupt_requested
+                && matches!(event, Event::TurnEnded(TurnEnding::Interrupted));
             let bypassed = current
                 && !state.gateway_seen
+                && !stopped
                 && (matches!(event, Event::Message)
                     && serde_json::from_str::<Value>(&line)
                         .is_ok_and(|value| value["type"] == "assistant")
@@ -731,17 +753,20 @@ async fn read_events(
             }
         }
         tracing::debug!(target: "claude_code", session = %session.reference, ?event, "Claude Code event");
-        let mut interrupt = false;
+        let mut interrupt = None;
         session.mark(|state| {
-            if matches!(event, Event::TurnStarted) && state.generation == generation && state.alive
+            if matches!(event, Event::TurnStarted)
+                && state.generation == generation
+                && state.alive
+                && std::mem::take(&mut state.interrupt_pending)
             {
-                interrupt = std::mem::take(&mut state.interrupt_pending);
+                interrupt = Some(state.turns);
             }
             apply(state, generation, event);
         });
-        if interrupt {
+        if let Some(turn) = interrupt {
             if let Some(host) = host.upgrade() {
-                if let Err(error) = host.interrupt_turn(&session, generation).await {
+                if let Err(error) = host.interrupt_turn(&session, generation, turn).await {
                     tracing::debug!(target: "claude_code", session = %session.reference, ?error, "couldn't interrupt the opening turn");
                 }
             }
@@ -815,13 +840,13 @@ async fn wait_for_exit(
         .upgrade()
         .filter(|owner| !owner.closing.load(Ordering::SeqCst))
     {
-        let current = session
-            .state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .generation
-            == generation;
-        if current && !session.closed.load(Ordering::SeqCst) {
+        let unexpected = {
+            let state = session.state.lock().unwrap_or_else(|p| p.into_inner());
+            state.generation == generation && !state.stop_requested
+        };
+        // An intentional stop leaves the host's ending for the runner to observe.
+        // Only a process lost unexpectedly needs its active runs parked for restart.
+        if unexpected && !session.closed.load(Ordering::SeqCst) {
             if let Some(runner) = owner.runner.get().and_then(Weak::upgrade) {
                 if let Err(error) = runner
                     .seal_session_restart(&session.reference, "host_exited")

@@ -119,6 +119,7 @@ impl State {
         self.alive = false;
         self.busy = false;
         self.interrupt_pending = false;
+        self.interrupt_requested = false;
         self.opening.clear();
         self.turns += 1;
         let turn = self.turns;
@@ -207,6 +208,7 @@ pub(super) fn apply(state: &mut State, generation: u64, event: Event) {
                 }
             }
             state.refusal = None;
+            state.interrupt_requested = false;
             state.turns += 1;
             let turn = state.turns;
             state.last_end = Some(TurnEnd {

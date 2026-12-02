@@ -353,6 +353,10 @@ struct State {
     alive: bool,
     /// An interrupt requested after handing a prompt over but before its turn opens.
     interrupt_pending: bool,
+    /// Thalamus requested an interrupt of the current turn.
+    interrupt_requested: bool,
+    /// Thalamus ordered the current process to stop.
+    stop_requested: bool,
     start_unavailable: bool,
     /// How many times a process was started for the session.
     generation: u64,

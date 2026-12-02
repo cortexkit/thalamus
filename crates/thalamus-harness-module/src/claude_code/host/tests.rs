@@ -1051,6 +1051,21 @@ impl ClaudeCodeHost {
         Self::stop_process(&session).await;
     }
 
+    /// Install a child that stays up until stopped, exercising the real exit handler.
+    pub(crate) async fn stdin_waiting_process(&self, key: &str) {
+        use crate::claude_code::process::tests::{script, script_spec, start_script};
+        let session = self.session(key).expect("the session is hosted");
+        let executable = script(
+            &session.folder,
+            "wait-for-stdin-close",
+            "while IFS= read -r line; do :; done",
+        );
+        let started = start_script(&script_spec(&session.folder, executable)).await;
+        let server = crate::claude_code::mcp::Server::new();
+        let registration = registered(&session, &server);
+        install(&session, started, server, registration, self.me.clone());
+    }
+
     pub(crate) async fn broken_pipe_process(&self, key: &str) {
         use crate::claude_code::process::tests::{script, script_spec, start_script};
         let session = self.session(key).expect("the session is hosted");
@@ -2726,6 +2741,65 @@ fn managed_settings_folder_health_names_setting_and_document_and_clears() {
         health.report().2["components"]["host_readiness"]["ready"],
         true
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_requested_interrupt_result_is_not_a_gateway_bypass() {
+    use crate::claude_code::process::tests::{script, script_spec, start_script};
+    let (dir, host) = host();
+    let session = session(&host, dir.path());
+    let executable = script(
+        dir.path(),
+        "claude",
+        r#"IFS= read -r replacement
+IFS= read -r interrupt
+echo '{"type":"result","is_error":true,"terminal_reason":"aborted_streaming"}'
+IFS= read -r line"#,
+    );
+    let started = start_script(&script_spec(dir.path(), executable)).await;
+    let server = crate::claude_code::mcp::Server::new();
+    let registration = registered(&session, &server);
+    let generation = install(
+        &session,
+        started,
+        server,
+        registration,
+        Arc::downgrade(&host),
+    );
+    session.mark(|state| {
+        state.register("running".into(), generation);
+        state.prompts.get_mut("running").unwrap().progress = Progress::Started;
+        state.busy = true;
+        state.gateway_seen = true;
+    });
+    // The replacement is queued before the interrupt; its gateway request has not run.
+    let replacement = starting_delivery(&session.handle(), "replacement");
+    ClaudeCodeHost::select(&session, &replacement, "replacement");
+    assert!(!session.state.lock().unwrap().gateway_seen);
+    host.write(&session, &stream::prompt_line("replacement", "next", &[]))
+        .await
+        .unwrap();
+    host.interrupt_session(&session).await.unwrap();
+    let (ending, refusal) = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(ending) = {
+                let state = session.state.lock().unwrap();
+                state.prompts["running"]
+                    .ending
+                    .clone()
+                    .map(|(_, ending)| (ending, state.policy_refusal.clone()))
+            } {
+                break ending;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the interrupted result was observed");
+    host.shutdown().await;
+    assert_eq!(refusal, None);
+    assert_eq!(ending, TurnEnding::Interrupted);
 }
 
 #[cfg(unix)]
