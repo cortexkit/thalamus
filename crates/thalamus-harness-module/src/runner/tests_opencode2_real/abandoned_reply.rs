@@ -2,6 +2,7 @@
 use super::*;
 use crate::sqlite_integer::read_u64;
 
+mod cut_tool_stream;
 mod omitted_parts;
 
 fn rows(rig: &Rig, native: &str) -> Vec<Value> {

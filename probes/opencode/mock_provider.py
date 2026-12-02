@@ -16,6 +16,8 @@ class Provider(Mock):
             Mock.hold_next = True
         elif self.path == "/release":
             Mock.release.set()
+        elif self.path == "/reset-tool-stream":
+            Mock.reset_tool_stream.set()
         body = json.dumps({"requests": len(Mock.requests), "captures": Mock.requests}).encode()
         self.send_response(200)
         self.send_header("Content-Length", str(len(body)))

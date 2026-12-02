@@ -13,6 +13,7 @@ from pathlib import Path
 import secrets
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -78,6 +79,7 @@ class Mock(BaseHTTPRequestHandler):
     overloaded_once = False
     incomplete_streams = set()
     incomplete_streams_lock = threading.Lock()
+    reset_tool_stream = threading.Event()
 
     def log_message(self, format, *args):
         pass
@@ -421,11 +423,21 @@ class Mock(BaseHTTPRequestHandler):
         # The newest user turn: a plan note, a system message, may follow it.
         last = next((m for m in reversed(messages) if m.get("role") == "user"), {})
         asked = json.dumps(last.get("content"))
+        reset = "RESET_DURING_SECOND_TOOL" in asked and not Mock.reset_tool_stream.is_set()
         named = re.search(r"CALL_TOOL:([A-Za-z0-9_]+)", asked)
         signed = re.search(r"THINK_SIGNED:([A-Za-z0-9_]+)", asked)
         # Each block as (its start, its deltas).
         blocks = []
-        if named and '"tool_result"' not in asked:
+        if reset:
+            blocks = [
+                ({"type": "tool_use", "id": "call_ran", "name": "bash", "input": {}},
+                 [{"type": "input_json_delta", "partial_json": json.dumps({
+                     "command": "printf PROBE_RAN", "description": "Print a probe marker"})}]),
+                ({"type": "tool_use", "id": "call_unrun", "name": "bash", "input": {}},
+                 [{"type": "input_json_delta", "partial_json": '{"command": "printf '}]),
+            ]
+            stop = "tool_use"
+        elif named and '"tool_result"' not in asked:
             blocks.append(({"type": "tool_use", "id": "toolu_probe_%d" % len(Mock.requests), "name": named.group(1),
                             "input": {}},
                            [{"type": "input_json_delta", "partial_json": json.dumps(
@@ -453,18 +465,28 @@ class Mock(BaseHTTPRequestHandler):
             events.append(("content_block_start", {"type": "content_block_start", "index": index, "content_block": block}))
             for delta in deltas:
                 events.append(("content_block_delta", {"type": "content_block_delta", "index": index, "delta": delta}))
-            events.append(("content_block_stop", {"type": "content_block_stop", "index": index}))
-        events += [
-            ("message_delta", {"type": "message_delta", "delta": {"stop_reason": stop, "stop_sequence": None},
-                "usage": {"output_tokens": 1}}),
-            ("message_stop", {"type": "message_stop"}),
-        ]
+            if not reset or index == 0:
+                events.append(("content_block_stop", {"type": "content_block_stop", "index": index}))
+        if not reset:
+            events += [
+                ("message_delta", {"type": "message_delta", "delta": {"stop_reason": stop, "stop_sequence": None},
+                                  "usage": {"output_tokens": 1}}),
+                ("message_stop", {"type": "message_stop"}),
+            ]
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
         payload = "".join("event: %s\ndata: %s\n\n" % (name, json.dumps(data)) for name, data in events)
         try:
             self.wfile.write(payload.encode())
+            if reset:
+                self.wfile.flush()
+                # Wait until the test has seen the first tool finish and the second still streaming.
+                if Mock.reset_tool_stream.wait(timeout=30):
+                    # Close with a TCP reset rather than a clean end to the SSE body.
+                    self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+                    self.close_connection = True
+                    self.connection.close()
         except (BrokenPipeError, ConnectionResetError):
             pass
 
