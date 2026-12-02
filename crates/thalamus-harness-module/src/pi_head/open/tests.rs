@@ -1094,23 +1094,17 @@ async fn pi_media_step_refusal_ends_with_the_named_limit() {
     )
     .await
     .unwrap();
-    let sent = call_as(
-        &f.endpoint.runner,
-        &binding,
-        "session.send",
-        json!({"send_id":"media", "prompt":"look at this"}),
-    )
-    .await
-    .unwrap();
+    let run = f.endpoint.runner.seed_held_media_run(&reference(id));
     let (status, reply) = f.endpoint.exchange(token, shim_v4::PI_STEP_REFUSED, json!({
-        "session_id":id,"request_id":uuid::Uuid::new_v4(),"reason":"media_too_large","detail":"request_bytes",
+        "protocol_version":PROTOCOL_VERSION,"session_id":id,"request_id":uuid::Uuid::new_v4(),
+        "reason":"media_too_large","detail":"request_bytes",
     })).await;
     assert_eq!(status, StatusCode::OK, "{reply}");
     let ended = call_as(
         &f.endpoint.runner,
         &binding,
         "run.status",
-        json!({"run_id":sent["run_id"]}),
+        json!({"run_id":run}),
     )
     .await
     .unwrap();

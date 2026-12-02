@@ -183,6 +183,7 @@ async fn media_setup_is_projected_and_a_held_media_ride_applies_its_view() {
         };
         let newest = rows.last().unwrap()["id"].clone();
         let mut rig = Rig::new(shape, rows).await;
+        index_media_history(&rig);
         let fusiform = Arc::new(Fusiform::default());
         *fusiform.media.lock().unwrap() =
             json!({"limit.images_per_request": 0, "capability.image_formats":["png"]})
@@ -206,6 +207,10 @@ async fn media_setup_is_projected_and_a_held_media_ride_applies_its_view() {
         if shape == Shape::Opencode2 {
             ask["step"] = json!(true);
             ask["newest"] = newest;
+        }
+        if shape == Shape::Pi {
+            ask["protocol_version"] = json!(4);
+            ask["request_id"] = json!("d8254822-c07d-4c28-9a9e-4e246cb01033");
         }
         // Measure the fallback before contacting the provider can schedule background reads.
         rig.runner
@@ -330,6 +335,29 @@ async fn media_setup_is_projected_and_a_held_media_ride_applies_its_view() {
     }
 }
 
+fn index_media_history(rig: &Rig) {
+    // The usual fixture indexes every row as a user message. The media tail
+    // needs actual assistant roles, as the real host intake records them.
+    rig.index();
+    let assistants: Vec<_> = rig
+        .host
+        .rows
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|row| row["type"] == "assistant" || row["message"]["role"] == "assistant")
+        .map(|row| row["id"].as_str().unwrap().to_owned())
+        .collect();
+    let lineage = rig.runner.session(&rig.key).unwrap().unwrap().lineage;
+    rig.runner.store.write(&rig.key, |tx| {
+        for mid in assistants {
+            tx.tx.execute("UPDATE harness_runner_entry SET role='assistant' WHERE session_ref=?1 AND lineage=?2 AND mid=?3",
+                rusqlite::params![rig.key, lineage, mid])?;
+        }
+        Ok(())
+    }).unwrap();
+}
+
 #[derive(Debug)]
 struct SetupWarning {
     level: tracing::Level,
@@ -349,6 +377,7 @@ async fn media_reply_search_does_not_read_past_its_bounded_index_tail() {
         rows.extend(shape.prompt(next, 1_000 + next as u64));
     }
     let rig = Rig::new(shape, rows).await;
+    index_media_history(&rig);
     rig.runner
         .transcript_reads_from_start
         .store(0, Ordering::Relaxed);

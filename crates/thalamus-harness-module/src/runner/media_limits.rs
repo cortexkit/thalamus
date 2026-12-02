@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-use super::{effort_catalog::MediaFacts, Refusal, Runner, SessionRecord};
+use super::{effort_catalog::MediaFacts, Refusal, RunRecord, Runner, SessionRecord};
 use crate::neutral::{self, plan::HostPlan};
 
 pub(crate) const REASON: &str = "media_over_limit";
@@ -570,6 +570,20 @@ fn is_finished_reply(harness: &str, row: &Value) -> bool {
 }
 
 impl Runner {
+    #[cfg(test)]
+    pub(crate) fn seed_held_media_run(&self, reference: &str) -> String {
+        let session = self.session(reference).unwrap().unwrap();
+        let id = format!("run_{}", uuid::Uuid::new_v4().simple());
+        let run: RunRecord = serde_json::from_value(json!({
+            "run_id":id,"lineage":session.lineage,"send_id":"held-media","state":"pending",
+        }))
+        .unwrap();
+        self.store
+            .write(reference, |tx| tx.put_run(&id, &run))
+            .unwrap();
+        id
+    }
+
     pub(crate) fn refuse_media_step(
         &self,
         reference: &str,
