@@ -1,5 +1,6 @@
 //! Which messages of a Claude Code session's requests hold the continuation Claude Code
-//! merged when it resumed a turn a restart cut ([`crate::claude_code::journal::restart_continuation`]).
+//! merged when it resumed a turn a restart interrupted
+//! ([`crate::claude_code::journal::restart_continuation`]).
 //! The gateway takes that continuation out only of a message the host proves merged
 //! ([`super::super::gateway::GatewaySessions::resume_merge`]): the same words in a person's
 //! message stay.
