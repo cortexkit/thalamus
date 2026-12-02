@@ -1064,6 +1064,65 @@ async fn a_closed_endpoint_refuses_every_route_before_its_handler() {
 }
 
 #[tokio::test]
+async fn pi_media_step_refusal_ends_with_the_named_limit() {
+    let f = fixture();
+    let id = "pi-media-refusal";
+    let opened = open(&f, id).await;
+    let token = opened["session_token"].as_str().unwrap();
+    let binding = crate::runner::Binding {
+        identity: subc_protocol::BindIdentity::new("pi", id),
+        principal: Some(subc_protocol::Principal::Reserved {
+            module_id: "prefrontal-core".into(),
+        }),
+        stamp: Some(subc_protocol::scope::ScopeStamp::new(
+            subc_protocol::Principal::Reserved {
+                module_id: "core".into(),
+            },
+            "pi-head-test",
+            1,
+            subc_protocol::scope::ScopeKind::Head,
+        )),
+        role_versions: None,
+    };
+    let plan = head_plan(false, false, false);
+    let identity = crate::runner::plan::identity(plan.as_object().unwrap()).unwrap();
+    call_as(
+        &f.endpoint.runner,
+        &binding,
+        "session.adopt",
+        json!({"send_id":format!("adopt:{identity}"), "plan":plan}),
+    )
+    .await
+    .unwrap();
+    let sent = call_as(
+        &f.endpoint.runner,
+        &binding,
+        "session.send",
+        json!({"send_id":"media", "prompt":"look at this"}),
+    )
+    .await
+    .unwrap();
+    let (status, reply) = f.endpoint.exchange(token, shim_v4::PI_STEP_REFUSED, json!({
+        "session_id":id,"request_id":uuid::Uuid::new_v4(),"reason":"media_too_large","detail":"request_bytes",
+    })).await;
+    assert_eq!(status, StatusCode::OK, "{reply}");
+    let ended = call_as(
+        &f.endpoint.runner,
+        &binding,
+        "run.status",
+        json!({"run_id":sent["run_id"]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(ended["state"], "error", "{ended}");
+    assert_eq!(
+        ended["error"]["provider_code"], "media_limit_exceeded",
+        "{ended}"
+    );
+    assert_eq!(ended["error"]["detail"], json!({"limit":"request_bytes"}));
+}
+
+#[tokio::test]
 async fn two_sessions_have_distinct_session_scoped_credentials() {
     let f = fixture();
     let (one, two) = tokio::join!(open(&f, "pi-one"), open(&f, "pi-two"));

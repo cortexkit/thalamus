@@ -1168,6 +1168,30 @@ impl Runner {
         session: &SessionRecord,
         mids: &[String],
     ) -> Result<HashMap<String, Value>, Why> {
+        self.read_host_messages(session_ref, session, mids, false)
+            .await
+    }
+
+    /// Media locators that can no longer be resolved are omitted rather than
+    /// making every other item in the held request unreadable.
+    pub(in crate::runner) async fn host_messages_if_present(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        mids: &[String],
+    ) -> HashMap<String, Value> {
+        self.read_host_messages(session_ref, session, mids, true)
+            .await
+            .unwrap_or_default()
+    }
+
+    async fn read_host_messages(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        mids: &[String],
+        allow_missing: bool,
+    ) -> Result<HashMap<String, Value>, Why> {
         if mids.is_empty() {
             return Ok(HashMap::new());
         }
@@ -1183,7 +1207,7 @@ impl Runner {
                 .transcript_rows(&session.key, &handle.id, &wanted)
                 .await
                 .map_err(|_| HOST_UNREADABLE)?;
-            if !mids.iter().all(|mid| rows.contains_key(mid)) {
+            if !allow_missing && !mids.iter().all(|mid| rows.contains_key(mid)) {
                 return Err("the host doesn't hold a message the index names");
             }
             return Ok(rows);
@@ -1206,14 +1230,19 @@ impl Runner {
         for (mid, found) in mids.iter().zip(found) {
             match found {
                 Ok(Some(raw)) => {
-                    let row = serde_json::from_str(raw.get())
-                        .map_err(|_| "a message the host served isn't JSON")?;
+                    let row = match serde_json::from_str(raw.get()) {
+                        Ok(row) => row,
+                        Err(_) if allow_missing => continue,
+                        Err(_) => return Err("a message the host served isn't JSON"),
+                    };
                     rows.insert(mid.clone(), row);
                 }
+                Ok(None) if allow_missing => continue,
                 Ok(None) => return Err("the host doesn't hold a message the index names"),
                 Err(thalamus_harness::read_surface::ReadError::Unsupported) => {
-                    return self.stored_messages(session_ref, mids).await;
+                    return self.stored_messages(session_ref, mids, allow_missing).await;
                 }
+                Err(_) if allow_missing => continue,
                 Err(_) => return Err(HOST_UNREADABLE),
             }
         }
@@ -1226,6 +1255,7 @@ impl Runner {
         &self,
         session_ref: &str,
         mids: &[String],
+        allow_missing: bool,
     ) -> Result<HashMap<String, Value>, Why> {
         let reader = self
             .store
@@ -1239,7 +1269,7 @@ impl Runner {
         .await
         .map_err(|_| HARNESS_STORE_STOPPED)?
         .map_err(|_| HARNESS_STORE_UNREADABLE)?;
-        if !mids.iter().all(|mid| found.contains_key(mid)) {
+        if !allow_missing && !mids.iter().all(|mid| found.contains_key(mid)) {
             return Err("the harness's store doesn't hold a message the index names");
         }
         Ok(found)

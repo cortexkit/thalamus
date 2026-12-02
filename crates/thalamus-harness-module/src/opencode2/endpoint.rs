@@ -1309,11 +1309,9 @@ impl Endpoint {
                     // starts has anything to ask for (`Runner::run_start_asks`).
                     surface["run_start"] = json!({"asks": self.runner.run_start_asks(reference)});
                 }
-                if first || resuming {
-                    if let Some(media) = self.runner.request_media_limits(reference).await {
-                        surface["media_limits"] = media;
-                    }
-                }
+                self.runner
+                    .answer_media_limits_if_full(reference, &mut surface)
+                    .await;
                 self.runner
                     .answer_message_exclusions(reference, &mut surface)
                     .map_err(|_| "shim_unavailable")?;
@@ -1448,8 +1446,8 @@ impl Endpoint {
                 {
                     return Err("invalid_request");
                 }
-                // What failed, as the plugin reports it, only to the log: the run ends with
-                // the code alone.
+                // Most detail is diagnostic text. A media refusal names a specific
+                // limit instead, which belongs on the run error.
                 let detail: String = value["detail"]
                     .as_str()
                     .unwrap_or_default()
@@ -1461,7 +1459,15 @@ impl Endpoint {
                 let unasked = value["unasked"] == true;
                 tracing::warn!(target: "opencode2", session = %reference, %reason, %detail, unasked,
                     "the plugin refused a model request; its run ends with the reason");
-                self.runner.refuse_step(reference, reason);
+                if reason == crate::runner::media_limits::TOO_LARGE {
+                    let limit = crate::runner::media_limits::refused_limit(&detail)
+                        .ok_or("invalid_request")?;
+                    self.runner
+                        .refuse_media_step(reference, limit)
+                        .map_err(|_| "shim_unavailable")?;
+                } else {
+                    self.runner.refuse_step(reference, reason);
+                }
                 Ok(json!({}))
             }
             // The plugin couldn't render the session's compaction view: answered at once
@@ -2006,6 +2012,35 @@ mod tests {
         };
         assert_eq!(body["tool_call_id"], "call_1");
         assert!(body.get("step").is_none(), "{body}");
+    }
+
+    #[tokio::test]
+    async fn opencode2_media_step_refusal_ends_with_the_named_limit() {
+        let f = request_fixture(json!({})).await;
+        let endpoint = endpoint_for(&f);
+        let binding = owner();
+        let reference = binding.session_ref().unwrap();
+        let run = f.runner.active_run_id(&reference).unwrap();
+        let (status, reply) = endpoint
+            .exchange(
+                endpoint.token(),
+                STEP_REFUSED,
+                json!({
+                    "session_id":f.host.only(), "reason":"media_too_large", "detail":"count",
+                }),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{reply}");
+        let ended = f
+            .call(&binding, "run.status", json!({"run_id":run}))
+            .await
+            .unwrap();
+        assert_eq!(ended["state"], "error", "{ended}");
+        assert_eq!(
+            ended["error"]["provider_code"], "media_limit_exceeded",
+            "{ended}"
+        );
+        assert_eq!(ended["error"]["detail"], json!({"limit":"count"}));
     }
 
     #[tokio::test]

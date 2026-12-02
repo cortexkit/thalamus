@@ -137,35 +137,55 @@ async fn media_setup_is_projected_and_a_held_media_ride_applies_its_view() {
         const GIF: &str = "R0lGODlhAQABAAAAACH5BAEKAAEALAAAAAABAAEAAAICTAEAOw==";
         let mut rows = shape.turns(0, 2, 1, 1_000);
         let prompt = &mut rows[0];
-        let supplied = [("image/png", PNG), ("image/png", PNG), ("image/gif", GIF)];
-        let ids = match shape {
+        let supplied = [("image/png", PNG), ("image/gif", GIF)];
+        match shape {
             Shape::Opencode2 => {
-                prompt["files"] = json!(supplied.map(
-                    |(mime, data)| json!({"mime":mime,"data":data,"source":{"type":"inline"}})
-                ));
-                ["file:0", "file:1", "file:2"]
+                let repeated = json!({"mime":"image/png", "data":PNG, "name":"same.png",
+                    "mention":{"text":"@same.png"}, "source":{"type":"inline"}});
+                prompt["files"] = json!([
+                    {"mime":"text/plain","data":"dGV4dA=="}, repeated, repeated,
+                    {"mime":"image/gif","data":GIF,"source":{"type":"inline"}}
+                ]);
             }
             Shape::Pi => {
                 prompt["message"]["content"].as_array_mut().unwrap().extend(
                     supplied
                         .map(|(mime, data)| json!({"type":"image","mimeType":mime,"data":data})),
                 );
-                ["1", "2", "3"]
             }
             Shape::ClaudeCode => {
                 let text = prompt["message"]["content"].as_str().unwrap();
                 let mut blocks = vec![json!({"type":"text","text":text})];
                 blocks.extend(supplied.map(|(mime, data)| json!({"type":"image", "source":{"type":"base64","media_type":mime,"data":data}})));
                 prompt["message"]["content"] = json!(blocks);
-                ["1", "2", "3"]
+            }
+        }
+        let mid = prompt["id"].clone();
+        let tool_mid = rows[1]["id"].clone();
+        let call = match shape {
+            Shape::Opencode2 => {
+                rows[1]["content"][2]["state"]["content"].as_array_mut().unwrap().push(
+                    json!({"type":"file","mime":"image/png","uri":"data:image/png;base64,dG9vbC1yZXN1bHQ="}));
+                "call:call_1/1"
+            }
+            Shape::Pi => {
+                rows[2]["message"]["content"]
+                    .as_array_mut()
+                    .unwrap()
+                    .push(json!({"type":"image","mimeType":"image/png","data":"dG9vbC1yZXN1bHQ="}));
+                "call:call_1/1"
+            }
+            Shape::ClaudeCode => {
+                rows[2]["message"]["content"][0]["content"].as_array_mut().unwrap().push(
+                    json!({"type":"image","source":{"type":"base64","media_type":"image/png","data":"dG9vbC1yZXN1bHQ="}}));
+                "call:toolu_1/1"
             }
         };
-        let mid = prompt["id"].clone();
         let newest = rows.last().unwrap()["id"].clone();
         let mut rig = Rig::new(shape, rows).await;
         let fusiform = Arc::new(Fusiform::default());
         *fusiform.media.lock().unwrap() =
-            json!({"limit.images_per_request": 1, "capability.image_formats":["png"]})
+            json!({"limit.images_per_request": 0, "capability.image_formats":["png"]})
                 .as_object()
                 .unwrap()
                 .clone();
@@ -178,12 +198,55 @@ async fn media_setup_is_projected_and_a_held_media_ride_applies_its_view() {
                 .unwrap()
                 .push(cortexkit_role_compaction::COMPACTION_MEDIA_LIMITS_PROVIDES.into());
         }
+        let mut ask = json!({"ask":"media_over_limit","media_over":[{"limit":"count","value":0,"actual":2}],
+            "inventory":[{"mid":mid,"part":"media:0","wire_bytes":130},{"mid":tool_mid,"part":call,"wire_bytes":130}],"request_bytes":1000});
+        if shape != Shape::ClaudeCode {
+            ask["session_id"] = json!(rig.runner.session(&rig.key).unwrap().unwrap().session);
+        }
+        if shape == Shape::Opencode2 {
+            ask["step"] = json!(true);
+            ask["newest"] = newest;
+        }
+        // Measure the fallback before contacting the provider can schedule background reads.
+        rig.runner
+            .transcript_reads_from_start
+            .store(0, Ordering::Relaxed);
+        rig.host.messages.store(0, Ordering::Relaxed);
+        let mut fallback = ask.clone();
+        fallback["phase"] = json!("fallback");
+        let replaced = rig.runner.answer_media_step_wire(&rig.key, &fallback).await;
+        assert_eq!(
+            rig.runner
+                .transcript_reads_from_start
+                .load(Ordering::Relaxed),
+            0
+        );
+        assert_eq!(
+            rig.host.messages.load(Ordering::Relaxed),
+            3 + usize::from(shape != Shape::Opencode2),
+            "{shape:?}"
+        );
+        let notes = replaced["media_replacements"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{shape:?}: {replaced}"));
+        assert_eq!(notes.len(), 2);
+        for (row, part, bytes) in [(&notes[0], "media:0", 70), (&notes[1], call, 11)] {
+            assert_eq!(row["reason"], "request_cap", "{replaced}");
+            assert_eq!(row["part"], part);
+            assert!(
+                row["note"]
+                    .as_str()
+                    .unwrap()
+                    .contains(&format!(" bytes={bytes} ")),
+                "{row}"
+            );
+        }
         let (system, tools) = surface();
         rig.step(&system, &tools).await;
         let setup = rig.mc.calls_to("compaction.setup").pop().unwrap();
         assert_eq!(
             setup["params"]["rules"].get("media"),
-            declared.then(|| json!({"count":{"max":1}})).as_ref()
+            declared.then(|| json!({"count":{"max":0}})).as_ref()
         );
         assert_eq!(
             setup["params"]["detects"]
@@ -192,16 +255,6 @@ async fn media_setup_is_projected_and_a_held_media_ride_applies_its_view() {
                 .contains(&json!("media_over_limit")),
             declared
         );
-
-        let mut ask = json!({"ask":"media_over_limit","media_over":[{"limit":"count","value":1,"actual":2}],
-            "inventory":[{"mid":mid,"part":ids[0],"wire_bytes":130},{"mid":mid,"part":ids[1],"wire_bytes":130}],"request_bytes":1000});
-        if shape != Shape::ClaudeCode {
-            ask["session_id"] = json!(rig.runner.session(&rig.key).unwrap().unwrap().session);
-        }
-        if shape == Shape::Opencode2 {
-            ask["step"] = json!(true);
-            ask["newest"] = newest;
-        }
         let nothing = rig.runner.answer_media_step_wire(&rig.key, &ask).await;
         assert_eq!(nothing, json!({"media_outcome":"nothing"}));
         let rides = rig.mc.calls_to("compaction.ride");
@@ -228,29 +281,38 @@ async fn media_setup_is_projected_and_a_held_media_ride_applies_its_view() {
                 .version,
             1
         );
-        let mut fallback = ask.clone();
-        fallback["phase"] = json!("fallback");
-        let replaced = rig.runner.answer_media_step_wire(&rig.key, &fallback).await;
         assert_eq!(
-            replaced["media_replacements"][0]["reason"], "request_cap",
-            "{replaced}"
+            rig.runner.answer_media_step_wire(&rig.key, &fallback).await,
+            replaced
         );
-        assert_eq!(replaced["media_replacements"][0]["part"], ids[0]);
         let mut item = ask.clone();
         item["media_over"] = json!([]);
-        item["inventory"] = json!([{"mid":mid,"part":ids[2],"wire_bytes":90}]);
+        item["inventory"] = json!([{"mid":mid,"part":"media:1","wire_bytes":90}]);
         let note = rig.runner.answer_media_step_wire(&rig.key, &item).await;
         assert_eq!(note["media_replacements"][0]["reason"], "mime", "{note}");
         assert_eq!(rig.mc.calls_to("compaction.ride").len(), 2);
-        let run_facts = rig.runner.request_media_limits(&rig.key).await.unwrap();
+        let mut full = json!({"managed":true});
+        let mut short = json!({"held":{"same":true}});
+        rig.runner
+            .answer_media_limits_if_full(&rig.key, &mut full)
+            .await;
+        rig.runner
+            .answer_media_limits_if_full(&rig.key, &mut short)
+            .await;
         assert_eq!(
-            run_facts,
-            json!({"count":{"max":1},"image_formats":["png"]})
+            full["media_limits"],
+            json!({"count":{"max":0},"image_formats":["png"]})
         );
+        assert!(short.get("media_limits").is_none());
+        let facts = if shape == Shape::ClaudeCode {
+            full["media_limits"].clone()
+        } else {
+            json!({"full":full,"short":short})
+        };
         fixtures.insert(
             shape.harness().into(),
             json!({
-                "run_facts": {"media_limits": run_facts},
+                "run_facts": facts,
                 "first": {"ask": ask, "view": applied, "nothing": nothing},
                 "fallback": {"ask": fallback, "answer": replaced},
                 "item_only": {"ask": item, "answer": note},
@@ -273,6 +335,46 @@ struct SetupWarning {
     level: tracing::Level,
     target: String,
     fields: std::collections::BTreeMap<String, String>,
+}
+
+#[tokio::test]
+async fn media_reply_search_does_not_read_past_its_bounded_index_tail() {
+    use std::sync::atomic::Ordering;
+
+    let shape = Shape::Opencode2;
+    let mut rows = shape.turns(0, 1, 1, 1_000);
+    rows[0]["files"] = json!([{"mime":"image/png","data":"cG5n","source":{"type":"inline"}}]);
+    let mid = rows[0]["id"].clone();
+    for next in rows.len()..rows.len() + 140 {
+        rows.extend(shape.prompt(next, 1_000 + next as u64));
+    }
+    let rig = Rig::new(shape, rows).await;
+    rig.runner
+        .transcript_reads_from_start
+        .store(0, Ordering::Relaxed);
+    rig.host.messages.store(0, Ordering::Relaxed);
+    let refused = rig
+        .runner
+        .answer_media_step_wire(
+            &rig.key,
+            &json!({
+                "ask":"media_over_limit", "phase":"fallback", "request_bytes":1000,
+                "media_over":[{"limit":"count","value":0,"actual":1}],
+                "inventory":[{"mid":mid,"part":"media:0","wire_bytes":130}],
+            }),
+        )
+        .await;
+    assert_eq!(
+        refused,
+        json!({"media_outcome":"refused","refused":"media_too_large"})
+    );
+    assert_eq!(
+        rig.runner
+            .transcript_reads_from_start
+            .load(Ordering::Relaxed),
+        0
+    );
+    assert_eq!(rig.host.messages.load(Ordering::Relaxed), 1);
 }
 
 #[derive(Clone, Default)]

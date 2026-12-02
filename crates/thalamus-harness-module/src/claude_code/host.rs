@@ -3875,6 +3875,32 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         }
     }
 
+    async fn media_step_refused(&self, session_ref: &str, detail: &str) -> bool {
+        let Some(limit) = crate::runner::media_limits::refused_limit(detail) else {
+            return false;
+        };
+        let Some(runner) = self.runner() else {
+            return false;
+        };
+        match runner.refuse_media_step(session_ref, limit) {
+            Ok(true) => {
+                if let Some(session) = self.by_reference(session_ref) {
+                    if let Err(error) = self.interrupt_session(&session).await {
+                        tracing::warn!(target: "claude_code", session = %session_ref, ?error,
+                            "the turn of a media-refused request couldn't be stopped");
+                    }
+                }
+                true
+            }
+            Ok(false) => false,
+            Err(error) => {
+                tracing::warn!(target: "claude_code", session = %session_ref, message = %error.message,
+                    "the media-refused request's run could not be ended");
+                false
+            }
+        }
+    }
+
     async fn render_failed(
         &self,
         session_ref: &str,

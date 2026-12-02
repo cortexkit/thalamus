@@ -451,11 +451,19 @@ fn validate_refusal(entry: &Value) -> Result<(), &'static str> {
         return Err("invalid_request");
     }
     entry["key"]["run_id"].as_str().ok_or("invalid_request")?;
+    if reason == super::media_limits::TOO_LARGE
+        && entry["detail"]
+            .as_str()
+            .and_then(super::media_limits::refused_limit)
+            .is_none()
+    {
+        return Err("invalid_request");
+    }
     Ok(())
 }
 
 impl store::Tx<'_> {
-    fn refuse_queued_step(&self, entry: &Value, now: u64) -> rusqlite::Result<()> {
+    fn refuse_queued_step(&mut self, entry: &Value, now: u64) -> rusqlite::Result<()> {
         let reason = entry["reason"].as_str().expect("validated refusal reason");
         let named = entry["key"]["run_id"]
             .as_str()
@@ -482,6 +490,14 @@ impl store::Tx<'_> {
                 .map(|run| run.run_id.clone())
         };
         if let Some(run_id) = run {
+            if reason == super::media_limits::TOO_LARGE {
+                let limit = entry["detail"]
+                    .as_str()
+                    .and_then(super::media_limits::refused_limit)
+                    .ok_or(rusqlite::Error::InvalidQuery)?;
+                super::media_limits::end_refused_media_step(self, &run_id, now, limit)?;
+                return Ok(());
+            }
             self.set_step_refusal(
                 Some(&super::StepRefusal {
                     run_id,

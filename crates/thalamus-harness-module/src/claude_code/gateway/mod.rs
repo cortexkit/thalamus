@@ -590,6 +590,12 @@ pub trait GatewaySessions: Send + Sync {
         json!({"media_outcome":"refused", "refused":"shim_unavailable"})
     }
 
+    /// The gateway is refusing the held request before forwarding it. Record
+    /// its first broken media limit as the run's terminal error.
+    async fn media_step_refused(&self, _session_ref: &str, _detail: &str) -> bool {
+        false
+    }
+
     /// The gateway couldn't render the edits view `view_version` makes to part `part` of
     /// entry `mid`. Answers whether the runner now serves that view differently (without
     /// that part's edits, or with no view), so the request is worth rendering again from

@@ -419,6 +419,48 @@ async fn reads_history_and_ingest_agree_on_each_entrys_id() {
 /// body names no id, so a `descriptors` read takes each entry's id from the index, as
 /// every other mode does.
 #[tokio::test]
+async fn claude_gateway_media_step_refusal_ends_with_the_named_limit() {
+    use crate::claude_code::gateway::GatewaySessions as _;
+
+    let rig = Rig::new("").await;
+    let reference = rig.reference();
+    let previous = stand_in::owner().session_ref().unwrap();
+    let record = rig.runner.session(&reference).unwrap().unwrap();
+    let mut run = rig
+        .runner
+        .store
+        .snapshot(&previous, |tx| tx.live_runs::<RunRecord>())
+        .unwrap()
+        .pop()
+        .unwrap();
+    run.run_id = format!("run_{}", uuid::Uuid::new_v4().simple());
+    run.lineage = record.lineage;
+    run.state = "active".into();
+    rig.runner
+        .store
+        .write(&reference, |tx| tx.put_run(&run.run_id, &run))
+        .unwrap();
+    assert!(
+        rig.host
+            .media_step_refused(&reference, "long_edge_above")
+            .await
+    );
+    let ended = dispatch(
+        &rig.runner,
+        &rig.binding,
+        "run.status",
+        json!({"run_id":run.run_id}),
+    )
+    .await;
+    assert_eq!(ended["state"], "error", "{ended}");
+    assert_eq!(
+        ended["error"]["provider_code"], "media_limit_exceeded",
+        "{ended}"
+    );
+    assert_eq!(ended["error"]["detail"], json!({"limit":"long_edge_above"}));
+}
+
+#[tokio::test]
 async fn every_media_mode_reads_each_entry_under_the_id_the_host_gave_it() {
     let rig = Rig::new(SESSION).await;
     rig.catch_up().await;

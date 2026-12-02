@@ -1662,6 +1662,56 @@ impl Tx<'_> {
             params![self.session_ref, lineage, mid], |r| read_u64(r, 0)).optional()
     }
 
+    /// Metadata only, newest first. The cursor and limit bound work even on a
+    /// history with no assistant reply. The caller fetches only assistant bodies.
+    pub(crate) fn media_reply_page(
+        &self,
+        lineage: &str,
+        before: u64,
+        limit: u32,
+    ) -> rusqlite::Result<Vec<(u64, String, bool)>> {
+        self.tx
+            .prepare_cached(
+                "SELECT ordinal,mid,role='assistant' AND origin='host' FROM harness_runner_entry
+             WHERE session_ref=?1 AND lineage=?2 AND ordinal<?3 ORDER BY ordinal DESC LIMIT ?4",
+            )?
+            .query_map(
+                params![
+                    self.session_ref,
+                    lineage,
+                    sql_i64(before.min(i64::MAX as u64))?,
+                    limit
+                ],
+                |row| Ok((read_u64(row, 0)?, row.get(1)?, row.get(2)?)),
+            )?
+            .collect()
+    }
+
+    /// The following native message ids, skipping the runner's own side rows.
+    /// Pi stores one result per call, and Claude Code stores them together.
+    pub(crate) fn media_result_mids(
+        &self,
+        lineage: &str,
+        after: u64,
+        count: usize,
+    ) -> rusqlite::Result<Vec<String>> {
+        self.tx
+            .prepare_cached(
+                "SELECT mid FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2
+             AND ordinal>?3 AND origin='host' ORDER BY ordinal LIMIT ?4",
+            )?
+            .query_map(
+                params![
+                    self.session_ref,
+                    lineage,
+                    sql_i64(after)?,
+                    sql_i64(count as u64)?
+                ],
+                |row| row.get(0),
+            )?
+            .collect()
+    }
+
     /// The ordinals of the entries on `lineage` that the runner wrote itself (origin
     /// `runner`) at or below `through`, lowest first. The host's transcript doesn't hold
     /// them, so a mapping of the host's messages numbers its entries without them. The

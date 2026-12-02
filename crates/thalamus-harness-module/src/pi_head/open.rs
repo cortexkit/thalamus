@@ -994,8 +994,8 @@ impl Endpoint {
                 {
                     return Err("invalid_request");
                 }
-                // What failed, as the extension reports it, only to the log: the run ends
-                // with the code alone.
+                // Most detail is diagnostic text. A media refusal names a specific
+                // limit instead, which belongs on the run error.
                 let detail: String = value["detail"]
                     .as_str()
                     .unwrap_or_default()
@@ -1004,7 +1004,15 @@ impl Endpoint {
                     .collect();
                 tracing::warn!(target: "pi_head", %session, %reason, %detail,
                     "the extension refused a model request; its run ends with the reason");
-                self.runner.refuse_step(reference, reason);
+                if reason == crate::runner::media_limits::TOO_LARGE {
+                    let limit = crate::runner::media_limits::refused_limit(&detail)
+                        .ok_or("invalid_request")?;
+                    self.runner
+                        .refuse_media_step(reference, limit)
+                        .map_err(|_| "shim_unavailable")?;
+                } else {
+                    self.runner.refuse_step(reference, reason);
+                }
                 return Ok(json!({}));
             }
             // The extension couldn't render the session's compaction view: answered at
@@ -1364,6 +1372,9 @@ impl Endpoint {
             .set_up(set_up)
             .act(true);
         answer["asks"] = serde_json::to_value(asks).map_err(|_| "shim_unavailable")?;
+        self.runner
+            .answer_media_limits_if_full(reference, &mut answer)
+            .await;
         Ok(answer)
     }
 
