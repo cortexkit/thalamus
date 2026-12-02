@@ -139,6 +139,7 @@ fn session_named(
         image_notes: None,
         continuations_out: false,
         resume_continuations: AtomicU8::new(0),
+        resume_merges: Default::default(),
     });
     host.sessions
         .lock()
@@ -1510,6 +1511,7 @@ fn hosted_session(host: &ClaudeCodeHost, root: &std::path::Path, id: uuid::Uuid)
         image_notes: None,
         continuations_out: false,
         resume_continuations: AtomicU8::new(0),
+        resume_merges: Default::default(),
     });
     host.sessions
         .lock()
@@ -2741,6 +2743,26 @@ fn managed_settings_folder_health_names_setting_and_document_and_clears() {
         health.report().2["components"]["host_readiness"]["ready"],
         true
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_resume_continuation_is_stripped_only_where_proven() {
+    use crate::claude_code::gateway::GatewaySessions;
+    let (dir, host) = host();
+    let session = session(&host, dir.path());
+    let reference = session.reference.clone();
+    // Nothing expected and nothing in the session file: a person's own words.
+    assert!(!host.resume_merge(&reference, "aa", true).await);
+    session.resume_merges.lock().unwrap().expected = true;
+    // The merge a resumed process makes is only ever its request's last message.
+    assert!(!host.resume_merge(&reference, "bb", false).await);
+    assert!(host.resume_merge(&reference, "cc", true).await);
+    // Taken once. Each message keeps its answer in every later request.
+    assert!(host.resume_merge(&reference, "cc", false).await);
+    assert!(!host.resume_merge(&reference, "dd", true).await);
+    assert!(!host.resume_merge(&reference, "aa", true).await);
+    assert!(!host.resume_merge(&reference, "bb", true).await);
 }
 
 #[cfg(unix)]

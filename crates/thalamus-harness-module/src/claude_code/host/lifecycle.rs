@@ -252,8 +252,16 @@ impl ClaudeCodeHost {
         });
         let started = match self.declare_then_start(session, &owner, &record.session, || {
             // The first request can arrive before stdout is attached or the journal
-            // has the continuation. Set the bit before spawning the child.
+            // has the continuation. Set the bit before spawning the child. The merge
+            // stays expected until a request carries it, even across a later ordinary
+            // launch: a resumed process that ends before its first request leaves the
+            // resume row for the next process to merge.
             if spec.resume && spec.resume_interrupted_turn {
+                session
+                    .resume_merges
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .expected = true;
                 session
                     .resume_continuations
                     .fetch_or(RESUME_CONTINUATION_PROCESS, Ordering::Release);

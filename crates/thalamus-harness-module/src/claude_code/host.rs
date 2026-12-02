@@ -663,6 +663,24 @@ struct Session {
     /// ordinary process clears the first bit but keeps the second, since the merged
     /// continuation stays in every later request of the session.
     resume_continuations: AtomicU8,
+    /// Which messages of the session's requests hold Claude Code's resume continuation
+    /// ([`super::gateway::GatewaySessions::resume_merge`]).
+    resume_merges: std::sync::Mutex<ResumeMerges>,
+}
+
+/// What a session's gateway knows of the messages Claude Code merged a resume continuation
+/// into, each named by Claude Code's content hash. Kept in memory: after a module start the
+/// session file proves the older merges again.
+#[derive(Default)]
+pub(super) struct ResumeMerges {
+    /// Messages proven merged.
+    proven: std::collections::HashSet<String>,
+    /// Messages the session file showed hold the words without a merge: a person's.
+    refuted: std::collections::HashSet<String>,
+    /// Set when a process launched to resume a cut turn starts: the last message of the
+    /// first request holding the words is that resume's merge, which the session file
+    /// can't show yet. Cleared once that message is taken.
+    expected: bool,
 }
 
 /// The model steps of a session's newest run, numbered as the gateway sees the run's
@@ -3116,6 +3134,51 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
             .has_reference(session_ref)
     }
 
+    async fn resume_merge(&self, session_ref: &str, hash: &str, last: bool) -> bool {
+        let Some(session) = self.by_reference(session_ref) else {
+            return false;
+        };
+        {
+            let mut merges = session
+                .resume_merges
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            if merges.proven.contains(hash) {
+                return true;
+            }
+            if merges.refuted.contains(hash) {
+                return false;
+            }
+            if last && std::mem::take(&mut merges.expected) {
+                merges.proven.insert(hash.to_owned());
+                return true;
+            }
+        }
+        // A merge from an earlier resume: the session file proves it. Read once for each
+        // message holding the words, and the answer kept, so a message is sent the same
+        // way in every request. A message the file can't prove holds a person's own words:
+        // the current resume's merge was taken above.
+        let journal = session.journal.clone().lock_owned().await;
+        let proven = match Journal::refreshed(journal).await {
+            Ok(journal) => journal.proves_restart_merge(hash),
+            Err(error) => {
+                tracing::warn!(target: "claude_code", session = %session_ref, %error,
+                    "couldn't read the session file to check a resume continuation; sending it");
+                return false;
+            }
+        };
+        let mut merges = session
+            .resume_merges
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if proven {
+            merges.proven.insert(hash.to_owned());
+        } else {
+            merges.refuted.insert(hash.to_owned());
+        }
+        proven
+    }
+
     fn has_admitted_run(&self, session_ref: &str) -> Result<bool, &'static str> {
         self.runner()
             .ok_or("the session's runner is not attached")?
@@ -4535,6 +4598,7 @@ impl Host for ClaudeCodeHost {
             image_notes: super::journal::image_note::Notes::for_session(&file, rules),
             continuations_out: super::journal::held_continuation::applies(rules),
             resume_continuations: AtomicU8::new(resume_continuations),
+            resume_merges: Default::default(),
         });
         let replaced = {
             let mut sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());

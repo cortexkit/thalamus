@@ -359,6 +359,16 @@ pub trait GatewaySessions: Send + Sync {
     /// Whether the request can belong to an admitted live run, independently of routing.
     fn has_admitted_run(&self, session_ref: &str) -> Result<bool, &'static str>;
 
+    /// Whether a user message of a request of `session_ref`, with Claude Code's content
+    /// hash `hash`, holds the continuation Claude Code merged when it resumed a turn a
+    /// restart cut, rather than the same words a person sent ([`request::resume_candidates`]).
+    /// `last` says it is the request's last message, where the merge lands in the first
+    /// request of a resumed process. Without an answer, nothing is proven and every byte
+    /// goes on.
+    async fn resume_merge(&self, _session_ref: &str, _hash: &str, _last: bool) -> bool {
+        false
+    }
+
     /// Whether the module still hosts the session it names `session_ref`. What the
     /// gateway keeps for a session that is no longer hosted is dropped. Without an
     /// answer, a session counts as hosted.
@@ -1097,7 +1107,12 @@ async fn serve(
         sent
     };
     let sent = if hosted.resume_continuations_out && !notes_out {
-        request::strip_resume_continuations(&sent).map_err(|error| Refusal::invalid(&error))?
+        let merged =
+            request::proven_resume_merges(state.sessions.as_ref(), &hosted.session_ref, &sent)
+                .await
+                .map_err(|error| Refusal::invalid(&error))?;
+        request::strip_resume_continuations(&sent, &merged)
+            .map_err(|error| Refusal::invalid(&error))?
     } else {
         sent
     };

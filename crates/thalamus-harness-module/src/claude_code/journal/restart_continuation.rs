@@ -9,10 +9,13 @@
 //! Two rules here undo it. The session-file reader keeps the original transcript
 //! identity: the merged message is aliased back to the original message's hash, and the
 //! resume row is recorded so readers leave it out ([`Aliases`]). The gateway takes the
-//! merged block out of every model request it forwards for a session Claude Code resumed
-//! ([`plan`], used by `gateway::request::strip_resume_continuations`), so the resumed
-//! request is byte for byte the request the restart cut, and every later request sends
-//! the same bytes for that message.
+//! merged block out of each message of a model request that holds a proven merge ([`plan`],
+//! used by `gateway::request::strip_resume_continuations`), so the resumed request is byte
+//! for byte the request the restart cut, and every later request sends the same bytes for
+//! that message. The words alone prove nothing, since a person can send them too: a merge
+//! is proven by this reader ([`Journal::proves_restart_merge`]), or, before the reader has
+//! seen it, by being the last message of the first request that holds the words after
+//! the module launched a process to resume a cut turn.
 
 use super::image_note::{Block, Change};
 use super::{message_hash, unhex, Hash, Journal};
@@ -142,6 +145,16 @@ impl Journal {
                 aliases.excluded.iter().cloned().collect()
             })
     }
+
+    /// Whether the session file proves that the message Claude Code hashes as `hash` (hex,
+    /// [`message_hash`]) holds a resume continuation Claude Code merged: a resume row came
+    /// right after the original message, and a later request's journal held this message as
+    /// that original with the continuation after it.
+    pub(crate) fn proves_restart_merge(&self, hash: &str) -> bool {
+        self.restart_continuations.as_ref().is_some_and(|aliases| {
+            unhex(hash).is_some_and(|hash| aliases.original_by_merge.contains_key(&hash))
+        })
+    }
 }
 
 #[cfg(test)]
@@ -222,6 +235,9 @@ mod tests {
                 .unwrap();
             assert_eq!(known.mid, mid);
             assert_eq!(known.parts.len(), if meta && enabled { 1 } else { 2 });
+            // Only a merge after a resume row is proven; the original never is.
+            assert_eq!(reader.proves_restart_merge(&merged_id), meta && enabled);
+            assert!(!reader.proves_restart_merge(&original_id));
             (mid, reader.restart_exclusions())
         };
         assert_eq!(

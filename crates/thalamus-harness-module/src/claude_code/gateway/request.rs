@@ -17,8 +17,8 @@
 //! Code's continuation of an answer a run's output cap cut and the interrupt marker its
 //! held request left, merged in front of the next prompt ([`strip_held_continuations`]).
 //! On a session Claude Code resumed after a restart cut its turn, the continuation it
-//! merges into the message before its resume row is taken out too
-//! ([`strip_resume_continuations`]).
+//! merges into the message before its resume row is taken out too, from each message the
+//! host proves holds that merge ([`strip_resume_continuations`]).
 //! Every other byte goes on as Claude Code wrote it.
 
 use super::scan::{self, Edits, Malformed, Span};
@@ -242,13 +242,74 @@ pub(super) fn strip_held_continuations(body: &[u8]) -> Result<Vec<u8>, String> {
     })
 }
 
-/// Take out of `body`, a request about to be sent, the continuation Claude Code merges
-/// into a user message when it resumes a turn a restart cut, by the rule the session-file
-/// reader uses ([`restart_continuation::plan`]): the block goes with its separator, the
-/// line feed its merge added to the text before it goes, and its cache marker moves to
-/// that block. So the resumed request is the request the restart cut, byte for byte.
-pub(super) fn strip_resume_continuations(body: &[u8]) -> Result<Vec<u8>, String> {
-    strip_blocks(body, false, restart_continuation::plan)
+/// A user message of a request that holds a block reading exactly like the continuation
+/// Claude Code merges when it resumes a turn a restart cut ([`restart_continuation::plan`]).
+pub(super) struct ResumeCandidate {
+    /// Its position among the request's messages.
+    pub at: usize,
+    /// Claude Code's content hash of it ([`crate::claude_code::journal::message_hash`]).
+    pub hash: String,
+    /// Whether it is the request's last message.
+    pub last: bool,
+}
+
+/// The user messages of `body` that hold the continuation's words after another block.
+/// The words alone don't prove a merge: a person can send them in a message that holds
+/// another block before them, such as a picture. So these are only candidates, and the
+/// gateway takes the block out of the ones the host proves Claude Code merged
+/// ([`super::GatewaySessions::resume_merge`]).
+pub(super) fn resume_candidates(body: &[u8]) -> Result<Vec<ResumeCandidate>, String> {
+    let mut found = Vec::new();
+    walk_blocks(body, false, restart_continuation::plan, |at, span, last| {
+        found.push((at, span.clone(), last));
+        false
+    })?;
+    found
+        .into_iter()
+        .map(|(at, span, last)| {
+            let message: Value = serde_json::from_slice(&body[span])
+                .map_err(|_| "a message of the request is not JSON".to_owned())?;
+            Ok(ResumeCandidate {
+                at,
+                hash: crate::claude_code::journal::message_hash(&message),
+                last,
+            })
+        })
+        .collect()
+}
+
+/// The positions of the messages of `body` that the host proves hold Claude Code's resume
+/// merge, among the candidates [`resume_candidates`] finds.
+pub(super) async fn proven_resume_merges(
+    sessions: &dyn super::GatewaySessions,
+    session_ref: &str,
+    body: &[u8],
+) -> Result<BTreeSet<usize>, String> {
+    let mut merged = BTreeSet::new();
+    for candidate in resume_candidates(body)? {
+        if sessions
+            .resume_merge(session_ref, &candidate.hash, candidate.last)
+            .await
+        {
+            merged.insert(candidate.at);
+        }
+    }
+    Ok(merged)
+}
+
+/// Take out of `body`, a request about to be sent, the continuation Claude Code merged into
+/// each message at a position in `merged` ([`resume_candidates`]), by the rule the
+/// session-file reader uses ([`restart_continuation::plan`]): the block goes with its
+/// separator, the line feed its merge added to the text before it goes, and its cache
+/// marker moves to that block. So the resumed request is the request the restart cut, byte
+/// for byte. Every other message keeps its bytes.
+pub(super) fn strip_resume_continuations(
+    body: &[u8],
+    merged: &BTreeSet<usize>,
+) -> Result<Vec<u8>, String> {
+    walk_blocks(body, false, restart_continuation::plan, |at, _, _| {
+        merged.contains(&at)
+    })
 }
 
 /// An interrupt marker immediately after a group of tool results in one user message.
@@ -332,6 +393,19 @@ fn strip_blocks(
     nested: bool,
     plan: impl Fn(&[Block<'_>]) -> Vec<(usize, Change)>,
 ) -> Result<Vec<u8>, String> {
+    walk_blocks(body, nested, plan, |_, _, _| true)
+}
+
+/// [`strip_blocks`], changing a user message's own blocks only when `admit` says so. It is
+/// asked only about a message `plan` names a change in: with the message's position among
+/// the request's messages, its bytes' span, and whether it is the last message. A
+/// `tool_result`'s content, planned with `nested`, is always admitted.
+fn walk_blocks(
+    body: &[u8],
+    nested: bool,
+    plan: impl Fn(&[Block<'_>]) -> Vec<(usize, Change)>,
+    mut admit: impl FnMut(usize, &Span, bool) -> bool,
+) -> Result<Vec<u8>, String> {
     let walk = |Malformed(at)| format!("the request body could not be walked at byte {at}");
     let top = scan::object(body, &scan::root(body).map_err(walk)?).map_err(walk)?;
     let mut edits = Edits::default();
@@ -339,7 +413,9 @@ fn strip_blocks(
     else {
         return Ok(body.to_vec());
     };
-    for message in scan::array(body, &messages.value).map_err(walk)? {
+    let messages = scan::array(body, &messages.value).map_err(walk)?;
+    let count = messages.len();
+    for (at, message) in messages.into_iter().enumerate() {
         if !scan::is_object(body, &message) {
             continue;
         }
@@ -353,7 +429,8 @@ fn strip_blocks(
             continue;
         };
         let items = scan::array(body, &content.value).map_err(walk)?;
-        edit_blocks(body, &items, &plan, &mut edits).map_err(walk)?;
+        let mut admitted = || admit(at, &message, at + 1 == count);
+        edit_blocks(body, &items, &plan, &mut admitted, &mut edits).map_err(walk)?;
         if !nested {
             continue;
         }
@@ -371,7 +448,7 @@ fn strip_blocks(
                 continue;
             };
             let blocks = scan::array(body, &content.value).map_err(walk)?;
-            edit_blocks(body, &blocks, &plan, &mut edits).map_err(walk)?;
+            edit_blocks(body, &blocks, &plan, &mut || true, &mut edits).map_err(walk)?;
         }
     }
     if edits.is_empty() {
@@ -380,11 +457,13 @@ fn strip_blocks(
     edits.apply(body).map_err(walk)
 }
 
-/// Add to `edits` the changes `plan` names among `items`, one list of blocks of `body`.
+/// Add to `edits` the changes `plan` names among `items`, one list of blocks of `body`,
+/// when there are some and `admit` agrees.
 fn edit_blocks(
     body: &[u8],
     items: &[Span],
     plan: &impl Fn(&[Block<'_>]) -> Vec<(usize, Change)>,
+    admit: &mut dyn FnMut() -> bool,
     edits: &mut Edits,
 ) -> Result<(), Malformed> {
     // Each block's kind, its members, and the text of a whole text block.
@@ -420,6 +499,9 @@ fn edit_blocks(
         })
         .collect();
     let changes = plan(&blocks);
+    if changes.is_empty() || !admit() {
+        return Ok(());
+    }
     let removed: Vec<usize> = changes
         .iter()
         .filter(|(_, change)| *change == Change::Remove)
@@ -934,7 +1016,7 @@ mod tests {
     // binary sent them (`real_claude_code_resumes_a_cut_turn`).
     #[test]
     fn a_resumed_request_is_the_request_the_restart_cut() {
-        use super::strip_resume_continuations;
+        use super::{resume_candidates, strip_resume_continuations};
         let head = r#"{"model":"m","messages":[{"role":"user","content":[{"type":"text","text":"go"}]},{"role":"assistant","content":[{"type":"text","text":"ok"}]},"#;
         let cut = format!(
             r#"{head}{{"role":"user","content":[{{"type":"text","text":"resume this Claude step","cache_control":{{"type":"ephemeral"}}}}]}}]}}"#
@@ -942,11 +1024,23 @@ mod tests {
         let resumed = format!(
             r#"{head}{{"role":"user","content":[{{"type":"text","text":"resume this Claude step\n"}},{{"type":"text","text":"Continue from where you left off.","cache_control":{{"type":"ephemeral"}}}}]}}]}}"#
         );
-        let out = strip_resume_continuations(resumed.as_bytes()).unwrap();
-        assert_eq!(String::from_utf8(out).unwrap(), cut);
-        // A request without the merge is sent as written.
+        let found = resume_candidates(resumed.as_bytes()).unwrap();
         assert_eq!(
-            strip_resume_continuations(cut.as_bytes()).unwrap(),
+            found.iter().map(|c| (c.at, c.last)).collect::<Vec<_>>(),
+            [(2, true)]
+        );
+        let merged = BTreeSet::from([2]);
+        let out = strip_resume_continuations(resumed.as_bytes(), &merged).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), cut);
+        // A candidate the host doesn't prove merged keeps every byte.
+        assert_eq!(
+            strip_resume_continuations(resumed.as_bytes(), &BTreeSet::new()).unwrap(),
+            resumed.as_bytes()
+        );
+        // A request without the merge has no candidate and is sent as written.
+        assert!(resume_candidates(cut.as_bytes()).unwrap().is_empty());
+        assert_eq!(
+            strip_resume_continuations(cut.as_bytes(), &merged).unwrap(),
             cut.as_bytes()
         );
         // After tool results only the block goes, and its marker moves to the last result.
@@ -956,7 +1050,36 @@ mod tests {
         let expected = format!(
             r#"{head}{{"role":"user","content":[{{"type":"tool_result","tool_use_id":"t","content":"r","cache_control":{{"type":"ephemeral"}}}}]}}]}}"#
         );
-        let out = strip_resume_continuations(results.as_bytes()).unwrap();
+        let out = strip_resume_continuations(results.as_bytes(), &merged).unwrap();
+        assert_eq!(String::from_utf8(out).unwrap(), expected);
+    }
+
+    // A person's message can carry the continuation's words after another block. Only the
+    // message the host proves merged loses them; the hash names the message as Claude Code
+    // sent it, cache markers aside.
+    #[test]
+    fn only_a_proven_merge_loses_the_continuation() {
+        use super::{resume_candidates, strip_resume_continuations};
+        use crate::claude_code::journal::message_hash;
+        let person = r#"{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AA=="}},{"type":"text","text":"Continue from where you left off."}]}"#;
+        let merge = r#"{"role":"user","content":[{"type":"text","text":"step\n"},{"type":"text","text":"Continue from where you left off."}]}"#;
+        let body =
+            format!(r#"{{"messages":[{person},{{"role":"assistant","content":"a"}},{merge}]}}"#);
+        let found = resume_candidates(body.as_bytes()).unwrap();
+        let summary: Vec<_> = found.iter().map(|c| (c.at, c.last)).collect();
+        assert_eq!(summary, [(0, false), (2, true)]);
+        assert_eq!(
+            found[0].hash,
+            message_hash(&serde_json::from_str(person).unwrap())
+        );
+        assert_eq!(
+            found[1].hash,
+            message_hash(&serde_json::from_str(merge).unwrap())
+        );
+        let out = strip_resume_continuations(body.as_bytes(), &BTreeSet::from([2])).unwrap();
+        let expected = format!(
+            r#"{{"messages":[{person},{{"role":"assistant","content":"a"}},{{"role":"user","content":[{{"type":"text","text":"step"}}]}}]}}"#
+        );
         assert_eq!(String::from_utf8(out).unwrap(), expected);
     }
 }

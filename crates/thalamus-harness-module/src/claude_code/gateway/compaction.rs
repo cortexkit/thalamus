@@ -416,7 +416,8 @@ async fn restored(
         body = request::strip_held_continuations(&body)?;
     }
     if hosted.resume_continuations_out {
-        body = request::strip_resume_continuations(&body)?;
+        let merged = request::proven_resume_merges(sessions, session, &body).await?;
+        body = request::strip_resume_continuations(&body, &merged)?;
     }
     if let Some(notes) = &hosted.image_notes {
         body = request::strip_image_notes(&body, notes)?;
