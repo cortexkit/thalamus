@@ -460,6 +460,7 @@ const PI_ABORTED_ENTRY: &str = "1fc8db57";
 
 async fn pi_with_a_stored_promoted_send(
     aborted_content: Option<Value>,
+    original_ended: bool,
 ) -> (Fixture, Binding, Value, String) {
     use crate::runner::host::Host;
     use crate::runner::store::harness_content::ContentLocator;
@@ -556,15 +557,16 @@ async fn pi_with_a_stored_promoted_send(
         file,
         session: "s1".into(),
     });
-    // The scenario begins after the old turn ended. The stand-in's replies are
-    // OpenCode-shaped, so don't ask it to manufacture Pi's turn-ending evidence.
+    // Choose whether observation has already recorded the predecessor's end.
     f.runner
         .store
         .write(&reference, |tx| {
             let mut old = tx.run_state::<RunRecord>(&stored.run_id)?.unwrap();
             old.cancel_requested = true;
-            old.state = "cancelled".into();
-            old.ended_at = Some(1_000_000);
+            if original_ended {
+                old.state = "cancelled".into();
+                old.ended_at = Some(1_000_000);
+            }
             tx.put_run_state(&old.run_id, &old)?;
             tx.put_session(&session, 1_000_000)
         })
@@ -581,6 +583,95 @@ async fn observe_pi_receipt(f: &Fixture, reference: &str) {
         errors.get(reference).is_none(),
         "Pi receipt observation failed: {errors:?}"
     );
+}
+
+fn stored_pi_promotion(f: &Fixture, reference: &str) -> SendRecord {
+    let key = json!(["prefrontal-core", "promoted"]).to_string();
+    f.runner
+        .store
+        .read(reference, |tx| tx.send(&key))
+        .unwrap()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn pi_reserves_the_successor_in_the_observation_that_ends_the_original_run() {
+    let (f, binding, original, mid) = pi_with_a_stored_promoted_send(Some(json!([])), false).await;
+    let reference = binding.session_ref().unwrap();
+    observe_pi_receipt(&f, &reference).await;
+
+    let old: RunRecord = f
+        .runner
+        .store
+        .read(&reference, |tx| tx.run_state(original.as_str().unwrap()))
+        .unwrap()
+        .unwrap();
+    assert!(old.terminal());
+    let (successor, resume) = f
+        .runner
+        .pending_pi_promotion(&reference)
+        .unwrap()
+        .expect("the run-ending observation must reserve the Pi successor");
+    let stored = stored_pi_promotion(&f, &reference);
+    assert_eq!(stored.run_id, successor);
+    assert_ne!(stored.run_id, old.run_id);
+    assert!(stored.delivered.is_none());
+    assert!(stored.reconcile_deadline_ms.is_none());
+    assert_eq!(resume.mid, mid);
+    assert_eq!(user_rows_saying(&f, PI_PROMOTED_WORDS), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn pi_defers_without_an_idle_host_and_schedules_a_bounded_follow_up() {
+    use crate::runner::DELIVERY_RECONCILE_WAIT_MS;
+    use futures_util::FutureExt;
+    use std::time::Duration;
+
+    let (f, binding, original, _) = pi_with_a_stored_promoted_send(Some(json!([])), false).await;
+    let reference = binding.session_ref().unwrap();
+    // The run's ending is known, but the state read has not caught up. No fresh
+    // Pi event will arrive in this fixture to schedule the next visit.
+    let native = f.host.only();
+    f.host
+        .sessions
+        .lock()
+        .unwrap()
+        .get_mut(&native)
+        .unwrap()
+        .busy = true;
+    *f.host.failed_turn.lock().unwrap() = Some(json!({"type":"aborted"}));
+    f.runner.wake.notified().now_or_never();
+    f.runner.store.written.take();
+    let deadline = f.clock.load(Ordering::SeqCst) + DELIVERY_RECONCILE_WAIT_MS;
+    observe_pi_receipt(&f, &reference).await;
+    let deferred = stored_pi_promotion(&f, &reference);
+    assert_eq!(deferred.run_id, original.as_str().unwrap());
+    assert!(deferred.delivered.is_none());
+    assert_eq!(deferred.reconcile_deadline_ms, Some(deadline));
+    assert!(
+        f.runner.wake.notified().now_or_never().is_some(),
+        "deferral must wake the sweep"
+    );
+
+    let observed = f.host.observations.load(Ordering::SeqCst);
+    f.runner.sweep().await;
+    assert!(f.host.observations.load(Ordering::SeqCst) > observed);
+
+    tokio::time::advance(Duration::from_millis(DELIVERY_RECONCILE_WAIT_MS - 1)).await;
+    f.clock.store(deadline - 1, Ordering::SeqCst);
+    f.runner.sweep().await;
+    let deferred = stored_pi_promotion(&f, &reference);
+    assert_eq!(deferred.reconcile_deadline_ms, Some(deadline));
+    assert!(deferred.delivered.is_none());
+
+    tokio::time::advance(Duration::from_millis(1)).await;
+    f.clock.store(deadline, Ordering::SeqCst);
+    f.runner.sweep().await;
+    let expired = stored_pi_promotion(&f, &reference);
+    assert_eq!(expired.delivered.unwrap().r#as, "unknown");
+    assert!(expired.reconcile_deadline_ms.is_none());
+    assert_eq!(expired.run_id, original.as_str().unwrap());
+    assert_eq!(user_rows_saying(&f, PI_PROMOTED_WORDS), 1);
 }
 
 #[tokio::test]
@@ -605,18 +696,12 @@ async fn pi_resumes_the_stored_promotion(aborted_content: Option<Value>) {
     use std::io::Write;
 
     let aborted = aborted_content.is_some();
-    let (f, binding, original, mid) = pi_with_a_stored_promoted_send(aborted_content).await;
+    let (f, binding, original, mid) = pi_with_a_stored_promoted_send(aborted_content, true).await;
     let reference = binding.session_ref().unwrap();
     for _ in 0..3 {
         observe_pi_receipt(&f, &reference).await;
     }
-    let key = json!(["prefrontal-core", "promoted"]).to_string();
-    let stored: SendRecord = f
-        .runner
-        .store
-        .read(&reference, |tx| tx.send(&key))
-        .unwrap()
-        .unwrap();
+    let stored = stored_pi_promotion(&f, &reference);
     assert_ne!(
         stored.run_id,
         original.as_str().unwrap(),
@@ -696,7 +781,7 @@ async fn pi_does_not_resume_a_promoted_send_after_an_aborted_tool_call() {
 }
 
 async fn pi_keeps_the_promotion_in_the_original_turn(content: Value, delivered_as: &str) {
-    let (f, binding, original, _) = pi_with_a_stored_promoted_send(Some(content)).await;
+    let (f, binding, original, _) = pi_with_a_stored_promoted_send(Some(content), true).await;
     let reference = binding.session_ref().unwrap();
     for _ in 0..2 {
         observe_pi_receipt(&f, &reference).await;

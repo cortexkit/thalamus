@@ -204,6 +204,23 @@ fn runs_changed(session_ref: &str) -> Error {
     Box::new(super::io_phase::Stale)
 }
 
+fn is_pi_promoted_steer(session: &SessionRecord, send: &SendRecord) -> bool {
+    session.harness == crate::pi_head::HARNESS
+        && send.delivery == "steer"
+        && send.ordered.as_ref().is_some_and(|order| order.promoted)
+}
+
+fn defer_pi_promotion(session_ref: &str, send: &mut SendRecord, now: u64, reason: &str) -> bool {
+    if send.reconcile_deadline_ms.is_some() {
+        return false;
+    }
+    let deadline = now.saturating_add(DELIVERY_RECONCILE_WAIT_MS);
+    send.reconcile_deadline_ms = Some(deadline);
+    tracing::debug!(target: "runner", session = session_ref, send = %send.send_id, run = %send.run_id,
+        reason, deadline, "deferring a Pi promotion reservation");
+    true
+}
+
 fn pending_pi_promotions(session: &SessionRecord, sends: &[SendRecord]) -> Vec<(String, String)> {
     if session.harness != crate::pi_head::HARNESS
         || !tracing::enabled!(target: "runner", tracing::Level::DEBUG)
@@ -561,6 +578,13 @@ impl Runner {
     /// Revisit outstanding work as soon as the host can serve its stored messages.
     /// Queue a wake-up even if the watcher has not started yet, as during startup.
     pub(crate) fn host_ready(&self) {
+        self.wake.notify_one();
+    }
+
+    /// An idle Pi may have no further events. Give its pending promotion a sweep visit
+    /// even if the observation that found it made no write.
+    fn schedule_pi_promotion_follow_up(&self, session_ref: &str) {
+        self.store.written.mark(session_ref);
         self.wake.notify_one();
     }
 
@@ -1528,6 +1552,10 @@ impl Runner {
             .store
             .read(session_ref, |tx| tx.live_sends_on(&session.lineage))?;
         let pi_promotions = pending_pi_promotions(&session, &sends);
+        let has_pi_promotion = session.harness == crate::pi_head::HARNESS
+            && sends
+                .iter()
+                .any(|send| is_pi_promoted_steer(&session, send));
         if session.harness == crate::pi_head::HARNESS
             && sends.iter().any(|send| {
                 send.ordered
@@ -1784,7 +1812,7 @@ impl Runner {
             .filter(|_| refusal_live && limit_stop.is_none())
             .map(|refusal| (refusal.run_id.clone(), refusal.run_error(&session)));
         let mut refusal_reported = false;
-        let mut ended_before_promoted_step = None;
+        let mut pi_reservation = None;
         // Receipt reconciliation reads only the message named by an uncertain handoff.
         // A failed point read is not evidence that the handoff did not land.
         let mut point_read = false;
@@ -1983,6 +2011,9 @@ impl Runner {
                 })?;
                 let Some(written) = written else {
                     log_discarded_pi_promotions(session_ref, "choose_delivery", &pi_promotions);
+                    if has_pi_promotion {
+                        self.schedule_pi_promotion_follow_up(session_ref);
+                    }
                     return Err(runs_changed(session_ref));
                 };
                 stored_runs = written;
@@ -2783,14 +2814,15 @@ impl Runner {
                     "a prompt its gone host never took stays queued for the next host");
                 continue;
             }
-            if send.reconcile_deadline_ms.take().is_some() {
+            let landed_pi_promotion = is_pi_promoted_steer(&session, send)
+                && matches!(receipt.state, ReceiptState::Landed { .. });
+            if (!landed_pi_promotion
+                || send.delivered.as_ref().is_some_and(|d| d.r#as == "unknown"))
+                && send.reconcile_deadline_ms.take().is_some()
+            {
                 changed_sends.push(index);
             }
-            if session.harness == crate::pi_head::HARNESS
-                && send.delivery == "steer"
-                && send.ordered.as_ref().is_some_and(|order| order.promoted)
-                && !matches!(receipt.state, ReceiptState::Landed { .. })
-            {
+            if is_pi_promoted_steer(&session, send) && !landed_pi_promotion {
                 tracing::debug!(target: "runner", session = session_ref, send = %send.send_id, run = %send.run_id,
                     run_state = ?runs.iter().find(|run| run.run_id == send.run_id).map(|run| run.state.as_str()),
                     host_state = ?state, native_receipt = ?receipt.state, decision = "native_receipt_not_landed",
@@ -2813,6 +2845,19 @@ impl Runner {
                 use crate::pi_head::SteerReply;
                 if let Some(order) = send.ordered.as_ref().filter(|order| order.promoted) {
                     if ordered_steer {
+                        if send
+                            .reconcile_deadline_ms
+                            .is_some_and(|deadline| now >= deadline)
+                        {
+                            tracing::debug!(target: "runner", session = session_ref, send = %send.send_id,
+                                run = %send.run_id, host_state = ?state, decision = "reservation_deadline_elapsed",
+                                "evaluated a Pi promotion reservation");
+                            send.reconcile_deadline_ms = None;
+                            send.delivered = Some(Delivered::new("unknown"));
+                            changed_sends.push(index);
+                            events.push(json!({"event":"delivered", "send_id":send.send_id, "as":"unknown"}));
+                            continue;
+                        }
                         let mid = receipt
                             .host_metadata
                             .as_ref()
@@ -2824,12 +2869,15 @@ impl Runner {
                                 crate::pi_head::promoted_steer_reply(session.content.as_ref(), mid),
                             )
                             .await
-                            .inspect_err(|_| {
+                            .inspect_err(|error| {
                                 log_discarded_pi_promotions(
                                     session_ref,
                                     "read_promotion_journal",
                                     &pi_promotions,
-                                )
+                                );
+                                if super::io_phase::stale(error) {
+                                    self.schedule_pi_promotion_follow_up(session_ref);
+                                }
                             })?
                         } else {
                             None
@@ -2849,33 +2897,14 @@ impl Runner {
                                 && session.ended_reason.is_none()
                                 && matches!(reply, Some(SteerReply::NoAnswer))
                             {
-                                if runs
-                                    .iter()
-                                    .any(|run| run.run_id == send.run_id && !run.terminal())
-                                {
-                                    log_decision("finish_original_run");
-                                    // Finish the old turn before assigning its prompt to
-                                    // the successor. Leave other queued sends untouched.
-                                    ended_before_promoted_step = Some(send.run_id.clone());
-                                    break;
-                                }
-                                log_decision("reserve_successor");
-                                if !self.reserve_pi_promotion_resume(
-                                    session_ref,
-                                    &session,
-                                    send,
-                                    mid.expect("journal evidence names a message"),
-                                    &stored_runs,
-                                )? {
-                                    log_discarded_pi_promotions(
-                                        session_ref,
-                                        "reserve_successor",
-                                        &pi_promotions,
-                                    );
-                                    return Err(runs_changed(session_ref));
-                                }
-                                log_decision("successor_reserved");
-                                return Ok(host::HostState::Busy);
+                                log_decision("reserve_with_original_run_end");
+                                // Keep this proof while the pass finishes the old run.
+                                // Leave later queued sends untouched until it commits.
+                                pi_reservation = Some((
+                                    index,
+                                    mid.expect("journal evidence names a message").to_owned(),
+                                ));
+                                break;
                             }
                             log_decision(if state == host::HostState::Ended {
                                 "unknown_host_ended"
@@ -2886,12 +2915,16 @@ impl Runner {
                             } else {
                                 "unknown_reply_without_text"
                             });
+                            send.reconcile_deadline_ms = None;
                             send.delivered = Some(Delivered::new("unknown"));
                             changed_sends.push(index);
                             events.push(json!({"event":"delivered", "send_id":send.send_id, "as":"unknown"}));
                             continue;
                         }
                         log_decision("delivered_reply_has_text");
+                        if send.reconcile_deadline_ms.take().is_some() {
+                            changed_sends.push(index);
+                        }
                     } else if order.pi_resume.is_some() {
                         tracing::debug!(target: "runner", session = session_ref, send = %send.send_id, run = %send.run_id,
                             decision = "reserved_turn_ended_before_request", "evaluated a Pi promotion reservation");
@@ -3314,9 +3347,9 @@ impl Runner {
                 host_endings.insert(run.run_id.clone(), ending);
             }
         }
-        if let Some(run) = ended_before_promoted_step {
+        if let Some((index, _)) = &pi_reservation {
             host_endings
-                .entry(run)
+                .entry(sends[*index].run_id.clone())
                 .or_insert(host::TurnEnding::Interrupted);
         }
         // Runs this pass ends because the host stopped them at their start for want of the
@@ -3737,6 +3770,7 @@ impl Runner {
             changed_runs.insert(run.run_id.clone());
             events.push(json!({"event":"run_status", "run_id":run.run_id, "state":run.state}));
         }
+        let mut deferred_pi_promotion = false;
         for (index, send) in sends.iter_mut().enumerate() {
             if send.delivery != "steer"
                 || send.ordered.is_none()
@@ -3752,13 +3786,27 @@ impl Runner {
                 .record(&DeliveryId(send.delivery_id.clone()))?
                 .is_some_and(|receipt| matches!(receipt.state, ReceiptState::Landed { .. }));
             if landed {
-                if session.harness == crate::pi_head::HARNESS
-                    && send.ordered.as_ref().is_some_and(|order| order.promoted)
-                {
-                    tracing::debug!(target: "runner", session = session_ref, send = %send.send_id, run = %send.run_id,
-                        run_state = ?runs.iter().find(|run| run.run_id == send.run_id).map(|run| run.state.as_str()),
-                        host_state = ?state, decision = "unknown_run_ended_in_this_pass",
-                        "evaluated a Pi promotion reservation");
+                if is_pi_promoted_steer(&session, send) {
+                    // The dedicated check owns the receipt, even when the run ended
+                    // after the first send loop. It can commit its reservation below.
+                    if pi_reservation
+                        .as_ref()
+                        .is_none_or(|(reserved, _)| *reserved != index)
+                        && defer_pi_promotion(
+                            session_ref,
+                            send,
+                            now,
+                            if state == host::HostState::Idle {
+                                "need_journal_proof_for_late_landing"
+                            } else {
+                                "need_idle_host_state"
+                            },
+                        )
+                    {
+                        changed_sends.push(index);
+                        deferred_pi_promotion = true;
+                    }
+                    continue;
                 }
                 send.delivered = Some(Delivered::new("unknown"));
                 changed_sends.push(index);
@@ -3855,6 +3903,7 @@ impl Runner {
         let changed = !changed_sends.is_empty()
             || !changed_runs.is_empty()
             || !events.is_empty()
+            || pi_reservation.is_some()
             || refusal_stale
             || observation_record_changed(&original, &session, relaunched);
         #[cfg(test)]
@@ -3900,6 +3949,7 @@ impl Runner {
             .pending
             .as_ref()
             .map(|pending| pending.generation);
+        let mut reserved_pi_promotion = false;
         if changed {
             let mut declared_before = Some(billing::declared_part(&original));
             // Held while the write below retires deliveries in the ledger, which keeps its
@@ -3998,6 +4048,28 @@ impl Runner {
                 for event in events {
                     tx.event(event);
                 }
+                if let Some((index, mid)) = &pi_reservation {
+                    let send = &sends[*index];
+                    // Write the successor after the original run's end, but in the
+                    // same transaction. No observer can settle the send in between.
+                    let host_available = !session.parked && session.ended_reason.is_none();
+                    reserved_pi_promotion = host_available
+                        && Self::reserve_pi_promotion_in(tx, session_ref, &session, send, mid)?;
+                    if !reserved_pi_promotion {
+                        if let Some(mut pending) = tx.send::<SendRecord>(&send.send_id)?.filter(|pending| {
+                            pending.state == SendState::Accepted
+                                && pending.delivery_id == send.delivery_id && pending.run_id == send.run_id
+                                && pending.delivered.as_ref().is_none_or(|d| d.r#as == "pending")
+                                && is_pi_promoted_steer(&session, pending)
+                        }) {
+                            let missing = if host_available { "need_original_run_end" } else { "need_current_pi_host" };
+                            if defer_pi_promotion(session_ref, &mut pending, now, missing) {
+                                tx.put_send(&pending.send_id, &pending)?;
+                                deferred_pi_promotion = true;
+                            }
+                        }
+                    }
+                }
                 Ok(true)
             })?;
             #[cfg(test)]
@@ -4005,7 +4077,17 @@ impl Runner {
             drop(ledger);
             if !written {
                 log_discarded_pi_promotions(session_ref, "commit_observation", &pi_promotions);
+                if has_pi_promotion {
+                    self.schedule_pi_promotion_follow_up(session_ref);
+                }
                 return Err(runs_changed(session_ref));
+            }
+            if reserved_pi_promotion {
+                self.store.window_changed(session_ref);
+                tracing::debug!(target: "runner", session = session_ref, "reserved a Pi promotion in the run-ending observation");
+            }
+            if reserved_pi_promotion || deferred_pi_promotion {
+                self.schedule_pi_promotion_follow_up(session_ref);
             }
             if holder_managed {
                 for send in changed_sends.iter().map(|index| &sends[*index]) {
@@ -4032,7 +4114,11 @@ impl Runner {
             }
         }
         let stop_host = idle_abandoned && !session.head;
-        if state == host::HostState::Idle && !runs.iter().any(|run| run.state == "active") {
+        if state == host::HostState::Idle
+            && !reserved_pi_promotion
+            && !deferred_pi_promotion
+            && !runs.iter().any(|run| run.state == "active")
+        {
             self.session_io(
                 session_ref,
                 guard,
@@ -4071,7 +4157,11 @@ impl Runner {
         if host_not_ready {
             self.host_waiting(session_ref, Some("loader_unavailable"))?;
         }
-        Ok(state)
+        Ok(if reserved_pi_promotion {
+            host::HostState::Busy
+        } else {
+            state
+        })
     }
 
     /// One tick of the watcher: refresh the sessions with work outstanding, and expire or
@@ -4846,6 +4936,9 @@ impl Runner {
         let Some(written) = written else {
             let promotions = pending_pi_promotions(session, sends);
             log_discarded_pi_promotions(session_ref, "start_untaken_steers", &promotions);
+            if sends.iter().any(|send| is_pi_promoted_steer(session, send)) {
+                self.schedule_pi_promotion_follow_up(session_ref);
+            }
             return Err(runs_changed(session_ref));
         };
         *stored_runs = written;

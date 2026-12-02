@@ -84,69 +84,57 @@ impl Runner {
         })
     }
 
-    /// Reserve the next turn before asking Pi to start it. The original delivery stays
-    /// landed: only ownership of that same journal entry moves to the new run.
-    pub(super) fn reserve_pi_promotion_resume(
-        &self,
+    /// Reserve a successor in a transaction that already holds the original run's end.
+    /// The delivery stays landed; only ownership of its journal entry moves.
+    pub(super) fn reserve_pi_promotion_in(
+        tx: &mut store::Tx<'_>,
         reference: &str,
         session: &SessionRecord,
         send: &SendRecord,
         mid: &str,
-        expected_runs: &[(String, String)],
-    ) -> Result<bool, Error> {
-        let written = self.store.write(reference, |tx| {
-            if tx.live_run_rows()?.as_slice() != expected_runs {
-                tracing::debug!(target: "runner", session = reference, send = %send.send_id, run = %send.run_id,
-                    reason = "live_runs_changed", "discarded a Pi promotion reservation");
-                return Ok(false);
-            }
-            let Some(mut stored) = tx.send::<SendRecord>(&send.send_id)?.filter(|stored| {
-                stored.state == SendState::Accepted
-                    && stored.delivery_id == send.delivery_id
-                    && stored.run_id == send.run_id
-                    && stored.delivery == "steer"
-                    && stored
-                        .delivered
-                        .as_ref()
-                        .is_none_or(|d| d.r#as == delivered_as::PENDING)
-            }) else {
-                tracing::debug!(target: "runner", session = reference, send = %send.send_id, run = %send.run_id,
+    ) -> rusqlite::Result<bool> {
+        let Some(mut stored) = tx.send::<SendRecord>(&send.send_id)?.filter(|stored| {
+            stored.state == SendState::Accepted
+                && stored.delivery_id == send.delivery_id
+                && stored.run_id == send.run_id
+                && stored.delivery == "steer"
+                && stored
+                    .delivered
+                    .as_ref()
+                    .is_none_or(|d| d.r#as == delivered_as::PENDING)
+        }) else {
+            tracing::debug!(target: "runner", session = reference, send = %send.send_id, run = %send.run_id,
                     reason = "send_no_longer_pending_on_run", "discarded a Pi promotion reservation");
-                return Ok(false);
-            };
-            let left = stored.run_id.clone();
-            let previous = tx.run_state::<RunRecord>(&left)?;
-            if !previous.as_ref().is_some_and(|run| run.terminal()) {
-                tracing::debug!(target: "runner", session = reference, send = %send.send_id, run = %left,
+            return Ok(false);
+        };
+        let left = stored.run_id.clone();
+        let previous = tx.run_state::<RunRecord>(&left)?;
+        if !previous.as_ref().is_some_and(|run| run.terminal()) {
+            tracing::debug!(target: "runner", session = reference, send = %send.send_id, run = %left,
                     run_state = ?previous.as_ref().map(|run| run.state.as_str()), reason = "original_run_not_terminal",
                     "discarded a Pi promotion reservation");
-                return Ok(false);
-            }
-            tx.leave_run(&left, &stored.send_id)?;
-            super::send::start_untaken_steer(&mut stored, reference);
-            stored.prompt = None;
-            let order = stored
-                .ordered
-                .as_mut()
-                .expect("a promoted send has a delivery list");
-            order.pi_resume = Some(PiResume {
-                mid: mid.to_owned(),
-                trigger: format!("promoted-{}", crate::opencode2::message_id()),
-            });
-            let run = super::events::pending_ordered_run(session, &stored);
-            let delivered =
-                serde_json::to_string(&order::EntryDelivery::new(order::Mode::IdleStart))
-                    .expect("delivery JSON");
-            tx.put_run_state(&run.run_id, &run)?;
-            tx.attribute_receipt(&session.lineage, mid, &run.run_id, Some(&delivered))?;
-            tx.put_send(&stored.send_id, &stored)?;
-            tx.event(json!({"event": "send_requeued", "send_id": stored.send_id, "run_id": left}));
-            Ok(true)
-        })?;
-        if written {
-            self.store.window_changed(reference);
+            return Ok(false);
         }
-        Ok(written)
+        tx.leave_run(&left, &stored.send_id)?;
+        super::send::start_untaken_steer(&mut stored, reference);
+        stored.prompt = None;
+        stored.reconcile_deadline_ms = None;
+        let order = stored
+            .ordered
+            .as_mut()
+            .expect("a promoted send has a delivery list");
+        order.pi_resume = Some(PiResume {
+            mid: mid.to_owned(),
+            trigger: format!("promoted-{}", crate::opencode2::message_id()),
+        });
+        let run = super::events::pending_ordered_run(session, &stored);
+        let delivered = serde_json::to_string(&order::EntryDelivery::new(order::Mode::IdleStart))
+            .expect("delivery JSON");
+        tx.put_run_state(&run.run_id, &run)?;
+        tx.attribute_receipt(&session.lineage, mid, &run.run_id, Some(&delivered))?;
+        tx.put_send(&stored.send_id, &stored)?;
+        tx.event(json!({"event": "send_requeued", "send_id": stored.send_id, "run_id": left}));
+        Ok(true)
     }
 
     /// End a reserved turn when Pi is gone or its journal no longer proves the prompt
