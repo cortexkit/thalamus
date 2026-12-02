@@ -188,6 +188,9 @@ export type StepAnswer = {
   plan_notes?: unknown;
   // The run's limits, as at the run's start (`SurfaceAnswer.limits`).
   limits?: RunLimits;
+  // The serving model's media limits (head/media.ts), on every full answer; absent when
+  // none is known. A short answer never carries them: the last full answer's stand.
+  media_limits?: import("./head/media.ts").MediaLimits;
   // The cache policy of the request's run, or null for the auth plugin's own settings.
   cache?: CachePolicy | null;
   // The store the module answers from, and the run the request belongs to: what a report
@@ -247,6 +250,8 @@ export type SurfaceAnswer = {
   // The run's limits (llm-runner `max_output_tokens`, `max_steps`): its output cap, or
   // null for none. The auth plugin reads the cap from the routing handle.
   limits?: RunLimits;
+  // The serving model's media limits (head/media.ts); absent when none is known.
+  media_limits?: import("./head/media.ts").MediaLimits;
 };
 // A run's limits as the module answers them.
 export type RunLimits = { max_output_tokens?: number | null; final_step?: boolean };

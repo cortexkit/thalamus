@@ -12,9 +12,11 @@ import type { Recorder } from "./record.ts";
 import { createJoiner, lastListed } from "./stitch.ts";
 import type { Joined, Prepared } from "./stitch.ts";
 import type { Asks } from "./asks.ts";
+import { added, inventory, limitsKey, measure, overLimits, requestBytes, withNotes } from "./media.ts";
+import type { MediaAnswer, MediaLimits, MediaSummary } from "./media.ts";
 import type { AgentMessage, ContentBlock, EntryOf, SessionEntry, SessionManager, TextBlock, ToolResultMessage } from "../host.ts";
 import type { PlanNotes } from "./plan-notes.ts";
-import type { HostPlan, PlanItem, Ride, StepAnswer, StepHeld, TurnNote } from "../wire.ts";
+import type { HostPlan, PlanItem, Ride, StepAnswer, StepBody, StepHeld, TurnNote } from "../wire.ts";
 
 // The view library's `clean_reply`, which removes from a reply the numbers the model
 // wrote into it itself.
@@ -32,7 +34,11 @@ export type PiHelpers = { toMessages: ToMessages; convertToLlm?: (messages: Agen
 export type Timing = { wait_ms?: number; view_version?: number | null; parts_us?: Record<string, number>;
   asked?: { must?: string; bytes: number; unasked_at_ms?: number; generation?: number };
   // The anchors of the plan notes this request couldn't carry (head/plan-notes.ts).
-  plan_notes_missing?: string[] };
+  plan_notes_missing?: string[];
+  // Set once the request has asked the module about its images with a ride
+  // (`checkMedia`): a request rendered again under the view that ride brought, and still
+  // over a limit, asks for the module's last resort instead of riding again.
+  media_rode?: true };
 // The parts of a session manager the renderer reads.
 export type EntryReader = Pick<SessionManager, "getLeafId" | "getEntry">;
 
@@ -534,6 +540,9 @@ export type StepOptions = {
   onCache?: (policy: unknown) => void;
   // The run's limits from each answer, for the routing handle's `max_output_tokens()`.
   onLimits?: (limits: unknown) => void;
+  // The session's media limits (head/media.ts): `set` takes each full answer's, and
+  // `get` answers the ones in effect, which a run's surface can set too.
+  media?: { get(): MediaLimits | undefined; set(limits: unknown): void };
   planNotes?: PlanNotes;
   recorder?: Recorder;
   session?: string;
@@ -584,7 +593,7 @@ export async function renderRestored(manager: SessionManager, answer: StepAnswer
 }
 
 export function createStep({ connection, helpers, clean = libraryClean, now = Date.now,
-  deadlineMs = STEP_DEADLINE_MS, onTurnNotes = () => {}, onCache = () => {}, onLimits = () => {}, planNotes, recorder, session, asks }: StepOptions) {
+  deadlineMs = STEP_DEADLINE_MS, onTurnNotes = () => {}, onCache = () => {}, onLimits = () => {}, media, planNotes, recorder, session, asks }: StepOptions) {
   // The session's last request rendered from a plan, kept to join the next one from
   // (head/stitch.ts), and how the request now going out was built, for its report. A
   // session's requests come one at a time, so one of each is enough.
@@ -700,6 +709,9 @@ export function createStep({ connection, helpers, clean = libraryClean, now = Da
       const unmapped = planNotes?.answered(answer?.plan_notes, manager) ?? [];
       if (unmapped.length > 0) timing.plan_notes_missing = unmapped;
       const generation = Number.isSafeInteger(answer?.generation) ? answer!.generation! : null;
+      // The serving model's media limits stand from each full answer to the next; a short
+      // answer leaves them.
+      if (answer?.plan || answer?.held?.same !== true || "not" in prepared) media?.set(answer?.media_limits);
       if (!answer?.plan && answer?.held?.same === true && !("not" in prepared)) {
         // The module never answers short over appended entries it lists, since the joined
         // request would carry them; the extension left out only the ones listed before.
@@ -771,16 +783,87 @@ export function createStep({ connection, helpers, clean = libraryClean, now = Da
     if (lost.length > 0) timing.plan_notes_missing = [...(timing.plan_notes_missing ?? []), ...lost];
     return messages;
   }
+  // The measure of the request the session sent last (head/media.ts), with the messages
+  // it was taken of: a request that starts with those same messages adds only the measure
+  // of what follows them.
+  let keptMedia: { messages: readonly AgentMessage[]; summary: MediaSummary } | undefined;
+  // A request's messages, rendered, checked against the session's media limits. A request
+  // under every limit goes out as it is and asks nothing. One over a stated limit first
+  // asks the module once to ride for a new view: a view it applied has the request
+  // rendered again in full. Still over, or over only an image's own limit, it asks for
+  // the module's last resort and sends each image the module names as its note. A
+  // request the last resort can't bring under its limits is refused `media_too_large`,
+  // with the first limit it breaks as the detail.
+  async function checked(event: StepEvent, manager: EntryReader, timing: Timing, model: string | undefined,
+    gathered?: { answer?: unknown }): Promise<AgentMessage[] | undefined> {
+    for (;;) {
+      const messages = await step(event, manager, timing, model, gathered);
+      const limits = media?.get();
+      if (!limits) {
+        keptMedia = undefined;
+        return messages;
+      }
+      const list = messages ?? event?.messages ?? [];
+      const kept = keptMedia;
+      const length = kept?.messages.length ?? 0;
+      const joined = kept !== undefined && length > 0 && kept.summary.key === limitsKey(limits) && list.length >= length
+        && list[0] === kept.messages[0] && list[length - 1] === kept.messages[length - 1]
+        ? added(kept.summary, measure(list.slice(length), limits))
+        : undefined;
+      const summary = joined ?? measure(list, limits);
+      const over = overLimits(limits, summary);
+      if (over.length === 0 && !summary.item_over) {
+        keptMedia = { messages: list, summary };
+        return messages;
+      }
+      keptMedia = undefined;
+      const ask = { ask: "media_over_limit", media_over: over, inventory: inventory(list, manager), request_bytes: requestBytes(summary) };
+      if (over.length > 0 && !timing.media_rode) {
+        timing.media_rode = true;
+        const answer = await askMedia(ask, model, over);
+        if (answer.media_outcome === "view") {
+          // The view is applied: the request is rendered again in full under it.
+          joiner.forget();
+          continue;
+        }
+        // `nothing`: the compaction provider brought no view, and the last resort follows.
+      }
+      const answer = await askMedia(timing.media_rode ? { ...ask, phase: "fallback" } : ask, model, over);
+      if (answer.media_outcome !== "replace") return refuse("thalamus_media_unanswered");
+      const noted = withNotes(list, manager, answer.media_replacements);
+      // The session's kept request goes out with the notes from now on, so the next
+      // request joined from it carries them unchanged.
+      joiner.replaced(list, noted);
+      keptMedia = { messages: noted, summary: measure(noted, limits) };
+      return noted;
+    }
+  }
+  // Asks the module about a request's images: the step route, answered without a render
+  // plan. A refusal ends the request here, reported to the module with its reason.
+  async function askMedia(ask: Record<string, unknown>, model: string | undefined, over: readonly { limit: string }[]): Promise<MediaAnswer> {
+    const body: Record<string, unknown> = { at_ms: now(), ...ask };
+    if (typeof model === "string" && model) body.model = model;
+    const answer = await connection.step(body as StepBody, deadlineMs) as unknown as MediaAnswer | { refused?: unknown };
+    if ("media_outcome" in answer && answer.media_outcome === "refused") {
+      return answer.refused === "media_too_large" ? refuse("media_too_large", over[0]?.limit ?? "count") : refuse(answer.refused);
+    }
+    if (!("media_outcome" in answer)) return refuse(typeof answer.refused === "string" ? answer.refused : "thalamus_media_unanswered");
+    return answer;
+  }
+  async function refuse(reason: string, detail: string = reason): Promise<never> {
+    await connection.stepRefused({ reason, detail }).catch(() => {});
+    throw Object.assign(new Error(detail), { code: reason });
+  }
   return {
     render(event: StepEvent, manager: EntryReader, timing: Timing = {}, model: string | undefined = undefined) {
       const dir = recorder && session !== undefined ? recorder.wanted(session) : undefined;
-      if (dir === undefined) return step(event, manager, timing, model).then((messages) => carried(messages, event, timing));
+      if (dir === undefined) return checked(event, manager, timing, model).then((messages) => carried(messages, event, timing));
       // The request's messages become text before the render, which never changes them
       // but may answer the very same objects.
       const input = JSON.stringify(event?.messages ?? null);
       const { reader, seen } = watched(manager);
       const gathered: { answer?: unknown } = {};
-      return step(event, reader, timing, model, gathered).then((messages) => {
+      return checked(event, reader, timing, model, gathered).then((messages) => {
         recorder!.write(dir, {
           session: session!, at_ms: now(), ...(typeof model === "string" && model ? { model } : {}),
           input, output: messages === undefined ? null : JSON.stringify(messages),

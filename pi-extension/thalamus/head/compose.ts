@@ -11,6 +11,7 @@ import type { PlanNotes } from "./plan-notes.ts";
 import { createRecorder } from "./record.ts";
 import type { Recorder } from "./record.ts";
 import { createKeptRequests, modelRoute, registerForks } from "./forks.ts";
+import type { MediaLimits } from "./media.ts";
 import { copyCachePolicy, installRouting, validCachePolicy, validOutputCap, validTurnNotes } from "./routing.ts";
 import { createStep, loadPiHelpers, renderRestored } from "./step.ts";
 import type { Clean, PiHelpers } from "./step.ts";
@@ -106,6 +107,13 @@ export function registerManagedHead(pi: ExtensionAPI, {
     const cap = validOutputCap(limits);
     if (cap === null) outputCaps.delete(id);
     else outputCaps.set(id, cap);
+  };
+  // Each session's media limits (head/media.ts), from the module's answer at the run's
+  // start and to each request it answered in full. An answer naming none clears them.
+  const mediaLimits = new Map<string, MediaLimits>();
+  const keepMedia = (id: string, limits: unknown) => {
+    if (limits !== null && typeof limits === "object" && !Array.isArray(limits)) mediaLimits.set(id, limits as MediaLimits);
+    else mediaLimits.delete(id);
   };
   // What the module said ahead about which of each session's model requests must ask it
   // (head/asks.ts): the step reports with it, the plan tools' answers and each run's
@@ -215,6 +223,7 @@ export function registerManagedHead(pi: ExtensionAPI, {
         },
         onCache: (policy) => keepCache(sessionID, policy),
         onLimits: (limits) => keepLimits(sessionID, limits),
+        media: { get: () => mediaLimits.get(sessionID), set: (limits) => keepMedia(sessionID, limits) },
         planNotes: notes,
         asks, session: sessionID,
         ...(clean ? { clean } : {}), ...(records ? { recorder: records } : {}) }),
@@ -289,7 +298,7 @@ export function registerManagedHead(pi: ExtensionAPI, {
   // A managed session compacts only through its provider's view.
   pi.on("session_before_compact", (_event, ctx) => (managed.session(ctx.sessionManager.getSessionId()) ? refuseOwnCompaction() : undefined));
   // The plan's tools install for a session once it is fully attached (`attached` above).
-  const tools = registerPlanTools(pi, { session: (id) => managed.session(id), onError, asks, onRunCache: keepCache, onRunLimits: keepLimits });
+  const tools = registerPlanTools(pi, { session: (id) => managed.session(id), onError, asks, onRunCache: keepCache, onRunLimits: keepLimits, onRunMedia: keepMedia });
   setUp = { tools: tools.attached, window: windowHooks.attached };
   // Registered after the plan tools, whose request check runs first (head/forks.ts).
   const kept = createKeptRequests();

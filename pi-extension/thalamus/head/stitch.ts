@@ -136,6 +136,9 @@ export type RowsAfter = (at: string) => { rows: Row[]; leaf: string } | { not: s
 // - `join(prepared, tail, clean, answer)` builds the request from what is held and keeps
 //   it, for an answer without a plan, or with no `tail` for a request that didn't ask.
 // - `forget()` drops what is kept, after a request that was not rendered from a plan.
+// - `replaced(sent, noted)` keeps `noted` in place of the kept messages when they are
+//   still `sent`: a request whose images went out as notes (head/media.ts) is joined
+//   from the notes, not from the images.
 export function createJoiner(toMessages: ToMessages, withRides: WithRides) {
   let kept: Kept | undefined;
   return {
@@ -190,5 +193,8 @@ export function createJoiner(toMessages: ToMessages, withRides: WithRides) {
       return { messages: joined.messages, appended: joined.appended };
     },
     forget() { kept = undefined; },
+    replaced(sent: readonly AgentMessage[], noted: readonly AgentMessage[]) {
+      if (kept && kept.messages === sent) kept = { ...kept, messages: noted };
+    },
   };
 }
