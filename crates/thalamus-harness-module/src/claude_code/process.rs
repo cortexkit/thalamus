@@ -271,7 +271,8 @@ impl Spec {
         env.insert("ANTHROPIC_API_KEY".to_owned(), self.launch_secret.clone());
         if self.resume && self.resume_interrupted_turn {
             env.insert("CLAUDE_CODE_RESUME_INTERRUPTED_TURN".into(), "1".into());
-            // The runner expires its pause independently of the transcript's age.
+            // Thalamus limits how long a cut run waits for restart. Claude Code
+            // must not impose a second limit based on the age of the transcript.
             env.insert(
                 "CLAUDE_CODE_RESUME_INTERRUPTED_TURN_MAX_AGE_MS".into(),
                 "0".into(),

@@ -3911,9 +3911,8 @@ impl Host for Opencode2Host {
         self.ready_handover(key, request).await
     }
 
-    /// Accept, choose and record the message id, hand over, then post. The id is
-    /// recorded before posting, so a reply lost in transit leaves a receipt whose message
-    /// the session's history settles.
+    /// Post a queue entry to resume the cut step, using the same trigger id on retries
+    /// so an entry OpenCode already stored is not posted again.
     async fn restart_turn(
         &self,
         key: &str,
@@ -3944,6 +3943,9 @@ impl Host for Opencode2Host {
             .is_ok())
     }
 
+    /// Accept, choose and record the message id, hand over, then post. The id is
+    /// recorded before posting, so the session's history can settle the receipt if the
+    /// response is lost.
     async fn deliver(&self, key: &str, request: DeliveryRequest) -> Result<Receipt, DeliverError> {
         let _activity = self.activity();
         let session = self

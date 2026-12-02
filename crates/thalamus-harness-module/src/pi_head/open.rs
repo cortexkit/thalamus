@@ -261,8 +261,8 @@ impl Endpoint {
 
     /// Refuse every later request, at a stop, before the runner seals its runs. A head
     /// then can't attach, start a run, take a pushed delivery, render a model request or
-    /// dispatch a tool call, nor end a run some other way, while its runs are sealed
-    /// `interrupted`/`runner_shutdown`; it is stopped once the seal is done. A request
+    /// dispatch a tool call while the runner records which runs were cut. The host
+    /// stops after the runner has had a chance to write those records. A request
     /// already inside the endpoint finishes as it would have.
     pub fn close(&self) {
         self.host.close_steer_replays();

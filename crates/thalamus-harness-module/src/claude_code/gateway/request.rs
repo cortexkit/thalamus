@@ -1013,7 +1013,7 @@ mod tests {
 
     // The request Claude Code 2.1.332 sent after a restart cut its turn and it resumed with
     // `CLAUDE_CODE_RESUME_INTERRUPTED_TURN=1`, and the request the restart cut, as the real
-    // binary sent them (`real_claude_code_resumes_a_cut_turn`).
+    // binary sent them (`real_claude_code_resumes_a_cut_step_under_the_same_run`).
     #[test]
     fn a_resumed_request_is_the_request_the_restart_cut() {
         use super::{resume_candidates, strip_resume_continuations};

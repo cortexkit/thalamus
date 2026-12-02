@@ -488,8 +488,8 @@ there is one, and otherwise places the note according to the provider's message-
   have lowercased names and carry the known upstream origin. If the plugin served another
   account, the attempt names the reported account and credential (when supplied), but
   carries no headers or origin; a limit or refused-key report for another account is
-  dropped. A rate limit becomes `account_limit_exhausted`: every 429 the Claude
-  Code gateway sees, and an auth plugin's `exhausted` report. A run that ends on a
+  dropped. A proved usage limit becomes `account_limit_exhausted`: a qualifying 429
+  from the Claude Code gateway, or a matching auth plugin's `exhausted` report. A run that ends on a
   transient provider failure that is no rate limit (an overloaded provider, a 5xx, or a
   stream cut after the response started) becomes `transient_backoff` on the run's most
   recent admission unless the last request is known to have received no HTTP answer from
@@ -503,10 +503,11 @@ there is one, and otherwise places the note according to the provider's message-
   The relay reads only structured error fields, never the message, for every sign-in
   method. A run that ends on a rate limit (an HTTP 429, or OpenCode 2's rate-limit type)
   sends nothing more when routing already heard of it as `account_limit_exhausted` on
-  that admission. When it didn't, as when an auth plugin reports no limit for a plain
-  rate limit (its `exhausted` report counts only when it names a 5-hour or 7-day
-  window), the run's end sends `transient_backoff` on that admission instead, timed the
-  same way, and the module logs which session, run and provider it was for. A run that ends because the provider refused its credential (class
+  that admission. Otherwise, the run's end sends `transient_backoff` and logs the session,
+  run and provider. For a plain Claude Code 429, the backoff starts when the gateway
+  received the response headers; for a limit reported only at run end, it starts at the
+  recorded end. An auth plugin's `exhausted` report counts only when it names a 5-hour
+  or 7-day window. A run that ends because the provider refused its credential (class
   `auth_required` with an HTTP 401 or 403, or OpenCode 2's `provider.auth` type) becomes
   `credential_refused` on that same admission, only when routing's `account_for` answer
   named the admitted credential's method as `apikey` (pooled keys included), so routing
@@ -537,7 +538,10 @@ there is one, and otherwise places the note according to the provider's message-
   | Routing couldn't be reached, didn't answer in time or answered something unreadable, and the module sent nothing | `account_selection_refused` | `transient` | absent | absent |
   | The same, on a run that held no account yet, while the module held the request to ask again (see "When routing doesn't answer" below) | `account_selection_refused` | `transient` | `account_selection_unavailable` | absent |
   | Routing answered `auth_required` (the only usable account needs a new sign-in) and the module sent nothing | `auth_required` | `auth_required` | `auth_required` | absent |
-  | The account the run was admitted on reached its usage limit: an auth plugin's `exhausted` report routing accepted for that admission, or the Claude Code gateway's own 429 | `account_limit_exhausted` | `transient` | absent | the reset time the report or the gateway carried |
+  | The account the run was admitted on reached its usage limit: an accepted auth-plugin `exhausted` report for that admission, or a Claude Code gateway 429 with evidence of a usage limit | `account_limit_exhausted` | `transient` | absent | the reset time the report or the gateway carried |
+
+  An ordinary Claude Code gateway 429 is not reported as account exhaustion. If the run
+  ends on that attempt, the runner reports a timed backoff for its routed account.
 
   Routing's `retry_after_s` (or `retry_after_secs`) becomes `retry_after_secs`, when to
   ask again; without one, a hold's `until_ms` becomes `retry_after_secs` too, the whole
@@ -652,6 +656,7 @@ The accessor relays these to the module's
 `/oc2/routing` or `/pi/routing` endpoint as
 `{op: "account_for", provider, model, warm_credential?, candidates?, hold_wait_max_s?, refusals?, waits_for_capacity?, waits_for_selection?, mode?}`
 (OpenCode 2 also includes `session_id`; Pi uses its attached session scope).
+The accessor forwards `waits_for_selection: true` only with `refusals: true`.
 Both accessors also send `deadline_ms`, the plugin's own deadline for the ask (at most
 2 s). The module's routing budget is 300 ms shorter, down to zero, to leave time to
 return an answer before the plugin gives up on the ask.
@@ -736,24 +741,27 @@ silence gets the account wait above, and the Claude Code gateway answers an unre
 vault with a 503 Claude Code retries.
 
 Per-run reuse stays off until hosts receive an anthropic-auth update that switches logins only
-by asking `continue` or removing the old login from `candidates`. Earlier versions
+by asking `continue` or removing the old login from `candidates`. Earlier anthropic-auth versions
 stop reporting to routing if they get back the login they just retried. Until then,
 requests still go to routing, except when the run started with a routing
 decision and the plugin asks for the same provider and model without a candidate view.
 
-When per-run reuse is enabled, the module keeps routing's chosen account and admission
-id in memory for the run, requested provider and model. It answers later requests
+When per-run reuse is enabled, the module keeps routing's chosen account in memory for
+the run, requested provider and model. It also keeps the admission id, which identifies
+routing's authorization to use that account on the run. It answers later requests
 from that choice, including ordinary retries and requests made while routing is
 restarting. The Claude Code gateway follows the same rule. After a module restart, the
-first question goes to routing; a restored admission can't answer it. A non-choice
+first question goes to routing: the stored admission is used to report the run's eventual
+end, not to answer a new account request. A non-choice
 (including a hold, refusal, capacity pause, or unavailable answer) ends reuse until
 routing chooses an account again. If the plugin supplies candidates, the held
 credential must still be among them.
 
 Only `mode: "continue"` is passed to the runner. It bypasses per-run reuse when enabled.
 Questions sent to routing stay plain; the runner doesn't send routing continuation requests.
-A confirmed `exhausted` report for the held credential also ends reuse, even if an
-older host accessor strips the marker. A new chosen answer becomes the held choice.
+An `exhausted` report of a spent usage window also ends reuse when the report matches
+the held credential, even if an older host accessor strips the `continue` marker.
+A new chosen answer becomes the held choice.
 
 A non-empty string `warm_credential` is relayed as it is; other values
 are silently omitted by the accessor. The module accepts only a non-empty string
@@ -834,8 +842,10 @@ and keeps the clock their reports move.
   moves `last_prompt_tokens`. That clock is not copied onto `step.finished.v1`. A step's
   hint carries cache facts only when the billing report matched to its row, by the time the
   hint is built, gives them (`cache` on the report's end part: `ttl_ms` or `implicit`, and
-  `warming` and `chain` when sent). A malformed `chain` is left out on its own, keeping the
-  other cache facts. Absent on the hint means unknown.
+  `warming` and `chain` when sent). `chain` reports whether the cache continued from
+  the preceding request, with a reason when it did not. A malformed `chain` (for example,
+  a non-boolean `continued`) is omitted without dropping the other cache facts. Absent
+  on the hint means unknown.
 - **Cache expiry for compaction.** For a session whose model's provider is listed, the
   compaction Setup lists `cache_expired` among the ride causes the runner detects (the
   compaction contract's rule RD5), and a step rides with `cache_expired` exactly when the

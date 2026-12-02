@@ -2943,9 +2943,8 @@ impl Host for PiHeadHost {
             .map_err(delivery_error)
     }
 
-    /// A delivery that starts a run names the model the run was started under, and Pi
-    /// is switched to it first ([`Self::run_model`]); a steer joins the running turn
-    /// on its model. Only then is the message given to Pi ([`Self::hand`]).
+    /// Ask the extension to resume the cut turn on the attached Pi. The extension
+    /// checks the trigger with the runner before starting the turn.
     async fn restart_turn(
         &self,
         key: &str,
@@ -2962,6 +2961,8 @@ impl Host for PiHeadHost {
             .is_ok())
     }
 
+    /// Select the run's model before handing a new prompt to Pi ([`Self::run_model`],
+    /// [`Self::hand`]). A steer uses the model of the running turn it joins.
     async fn deliver(&self, key: &str, request: DeliveryRequest) -> Result<Receipt, DeliverError> {
         let (reference, _) = self
             .bound(key, &request.session)

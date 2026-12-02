@@ -660,8 +660,8 @@ struct Session {
     /// set before a process launched to resume a cut turn starts, and one set once the
     /// runner store records the session's continuation rows as left out of its history.
     /// Read by the gateway without opening the journal or the runner store. Starting an
-    /// ordinary process clears the first bit but keeps the second, since the merged
-    /// continuation stays in every later request of the session.
+    /// ordinary process clears the first bit but keeps the second: Claude Code still
+    /// includes the continuation text it merged into an earlier user message.
     resume_continuations: AtomicU8,
     /// Which messages of the session's requests hold Claude Code's resume continuation
     /// ([`super::gateway::GatewaySessions::resume_merge`]).
@@ -4654,11 +4654,8 @@ impl Host for ClaudeCodeHost {
             .map_err(|_| DeliverError::TransportUnavailable)
     }
 
-    /// Start the process if none runs, accept the delivery, record it as handed over,
-    /// then write it to stdin. A transient launch failure stays accepted for a later
-    /// launch; policy and permanent prerequisite failures end with their own errors.
-    /// A prompt whose process exits before taking it
-    /// ends with that process ([`State::exited`]), so its run ends then.
+    /// Ask Claude Code to resume its interrupted turn from the session file. Keep the
+    /// original prompt's UUID for bookkeeping; do not write the prompt to stdin again.
     async fn restart_turn(
         &self,
         key: &str,
@@ -4683,6 +4680,11 @@ impl Host for ClaudeCodeHost {
         }
     }
 
+    /// Start the process if none runs, accept the delivery, record it as handed over,
+    /// then write it to stdin. A transient launch failure stays accepted for a later
+    /// launch; policy and permanent prerequisite failures end with their own errors.
+    /// A prompt whose process exits before taking it ends with that process
+    /// ([`State::exited`]).
     async fn deliver(&self, key: &str, request: DeliveryRequest) -> Result<Receipt, DeliverError> {
         let session = self
             .matching(key, &request.session)

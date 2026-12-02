@@ -53,8 +53,9 @@ impl Supervisor {
         let (held, unreadable) = supervise::session_records(&dir);
         let (heads, unreadable_heads) = supervise::held_pi_records(&dir);
         if unreadable.is_empty() && unreadable_heads.is_empty() {
-            // A crash after billing declaration but before the first send commits leaves
-            // an activated journal without an admitted launch. Its declaration is still live.
+            // A crash after billing declaration but before the first send commits can
+            // leave the imported journal on disk without a runner session record. Keep
+            // its billing declaration until the import can finish.
             let pending = match runner.pending_pi_move_folders(self.data()) {
                 Ok(folders) => folders,
                 Err(error) => {

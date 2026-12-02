@@ -26,7 +26,7 @@ function validToken(token: unknown) {
 
 export function isTokenDescriptor(stat: Pick<Stats, "mode" | "isFIFO" | "isSocket" | "isFile">,
   platform: NodeJS.Platform = process.platform) {
-  // Windows libuv sets the pipe's mode to the C runtime's _S_IFIFO (0o010000),
+  // On Windows a pipe's mode is the C runtime's _S_IFIFO (0o010000),
   // even though Node's Stats.isFIFO() always returns false on that platform.
   return stat.isFIFO() || stat.isSocket() || stat.isFile() ||
     (platform === "win32" && (stat.mode & constants.S_IFMT) === 0o010000);

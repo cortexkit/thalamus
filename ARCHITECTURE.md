@@ -26,7 +26,7 @@ the user settings and installed by the corresponding section of the deployment
 | Harness | Hosts | Settings and deployment section |
 |---|---|---|
 | `opencode2` | OpenCode 2 sessions on the shared heads server by default, with a separate workers server when enabled. Each session stays on its recorded server. | `opencode2` |
-| `pi` | One headless Pi process per session, on Unix and Windows. With `pi.hosted_heads` configured, the module starts both listed heads and sessions from a send. | `pi` |
+| `pi` | One headless Pi process per session, on Unix and Windows. With `pi.hosted_heads` configured, the module starts listed heads at startup and can start other sessions on demand when `session.send` admits them. | `pi` |
 | `claude-code` | Claude Code sessions on Linux, macOS and Windows (below). | `claude_code` |
 
 The module has one daemon identity and data folder
@@ -433,9 +433,10 @@ the [data model](docs/data-model.md) and [deploy and roll back](docs/deploy-and-
   nothing new for five minutes) ends one: a held host that goes quiet on a run keeps it
   open and is named on health. A prompt handed to a held host before a module restart is
   the exception (llm-runner §14.4 R5): the evidence about it is gathered only until the
-  first complete read of the host after reattach (the runner's own rows, the host's
-  stored message, and what the host holds to run later: OpenCode 2's inbox, or a steer Pi
-  keeps queued or this module replays to it), and at most 120 s after reattach. A read that
+  first complete read after reattach, and at most 120 s after reattach. The runner checks
+  its own rows, the host's stored messages, and prompts held to run later. That includes
+  OpenCode 2's inbox and Pi's steers (prompts sent to a running turn) that Pi still has
+  queued or the module is replaying to Pi. A read that
   neither shows the prompt nor proves the host never took it settles the send
   `outcome_unknown` then: it is never handed again, its pending run ends `interrupted`
   (`outcome_unknown`), and the sends queued behind it go ahead. A landing the host shows

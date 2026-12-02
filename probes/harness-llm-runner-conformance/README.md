@@ -381,8 +381,8 @@ This probe uses conformance kit 0.19.2, pinned in `Cargo.toml`. Run that kit aga
 the named host before quoting a result.
 
 The probe leaves `ZeroDrainStop` undeclared on all three hosts. A zero-budget
-`supervisor.restart` also gives the module no time to write its shutdown seal
-before it is killed, and a daemon shutdown uses its own fixed route-drain budget.
+`supervisor.restart` gives the module no time to record that in-flight steps were cut
+before it is killed. A daemon shutdown uses its own fixed route-drain budget.
 The ordinary planned-stop case, `restart_resumes_drained_call`, still applies.
 
 The workspace's own checks:

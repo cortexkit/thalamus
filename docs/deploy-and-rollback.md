@@ -60,7 +60,10 @@ question and neither answers the other's:
 
 A build that passes the first can still be unable to serve the hosts that are running,
 and a build that can serve them can still migrate the store past the rollback copy.
-Neither check alone makes a placement, or a rollback, safe.
+Neither check alone makes a placement, or a rollback, safe. A rollback build that
+predates [cut-step recovery](harness-llm-runner.md#runs-cut-by-a-restart) also
+does not understand restart waits or the list of native entries excluded from
+history. Passing both checks does not preserve that recovery state.
 
 ### 2.1 The store's migration chains
 
