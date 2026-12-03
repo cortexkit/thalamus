@@ -1510,7 +1510,7 @@ impl ClaudeCodeHost {
             Ok(step) => Ok(step.map(|step| (step.plan, step.render_epoch, step.view_version))),
             Err(refusal) => {
                 tracing::warn!(target: "claude_code", session = %session_ref, code = %refusal.code,
-                    message = %refusal.message, "a model step was refused");
+                    refusal_message = %refusal.message, "a model step was refused");
                 Err(refusal.code)
             }
         }
@@ -1539,7 +1539,7 @@ impl ClaudeCodeHost {
             .await
             .unwrap_or_else(|refusal| {
                 tracing::warn!(target: "claude_code", session = %session_ref, view_version,
-                    code = %refusal.code, message = %refusal.message,
+                    code = %refusal.code, refusal_message = %refusal.message,
                     "a view edit the gateway couldn't render couldn't be reported");
                 false
             })
@@ -2871,7 +2871,7 @@ async fn store_when_written(host: Weak<ClaudeCodeHost>, session: Weak<Session>, 
         if since.is_some_and(|since| since.elapsed() >= JOURNAL_WAIT) {
             steps.awaited.remove(&message);
             drop(steps);
-            tracing::warn!(target: "claude_code", session = %session.reference, %message,
+            tracing::warn!(target: "claude_code", session = %session.reference, message_id = %message,
                 "Claude Code didn't write an answer whose calls ran within {JOURNAL_WAIT:?} of its response's end; neither it nor its calls are published until it is stored");
             return;
         }
@@ -3805,7 +3805,7 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
             }
             Ok(false) => false,
             Err(error) => {
-                tracing::warn!(target: "claude_code", session = %session_ref, message = %error.message,
+                tracing::warn!(target: "claude_code", session = %session_ref, error_message = %error.message,
                     "the media-refused request's run could not be ended");
                 false
             }

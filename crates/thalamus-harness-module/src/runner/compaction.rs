@@ -1442,7 +1442,7 @@ impl Runner {
                     Ok(()) => false,
                     Err(refusal) => {
                         tracing::warn!(target: "runner", session = %session_ref, code = %refusal.code,
-                            message = %refusal.message, retry_in_ms = wait.as_millis() as u64,
+                            refusal_message = %refusal.message, retry_in_ms = wait.as_millis() as u64,
                             "compaction notice not sent; trying again");
                         true
                     }
@@ -1971,7 +1971,7 @@ impl Runner {
             .await
             .map_err(|refusal| {
                 tracing::warn!(target: "compaction", session = session_ref, version,
-                    code = %refusal.code, message = %refusal.message,
+                    code = %refusal.code, refusal_message = %refusal.message,
                     "a host's report that it couldn't render a compaction view wasn't applied; the step is refused");
                 "shim_unavailable"
             })?;
@@ -2675,7 +2675,7 @@ impl Runner {
                 .await
             {
                 tracing::warn!(target: "runner", session = %session_ref, code = %refusal.code,
-                    message = %refusal.message,
+                    refusal_message = %refusal.message,
                     "no ride followed a model provider's length refusal; the session's next request rides on it");
             }
         });

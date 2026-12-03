@@ -2866,7 +2866,7 @@ impl Runner {
                     )
                     .await?;
                 if let Some(error) = refused {
-                    tracing::warn!(target: "runner", session = %session.session, run = %run.run_id, %message, error = %error, "the host refused a run's prompt without storing it; the run ends with its error");
+                    tracing::warn!(target: "runner", session = %session.session, run = %run.run_id, message_id = %message, error = %error, "the host refused a run's prompt without storing it; the run ends with its error");
                     refused_runs.insert(run.run_id.clone(), super::read::host_error(&error));
                 }
             }

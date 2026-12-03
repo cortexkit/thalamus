@@ -1465,7 +1465,7 @@ impl Endpoint {
             }
             Err(refusal) => {
                 tracing::warn!(target: "pi_head", session = %reference, code = %refusal.code,
-                    message = %refusal.message, "a model step was refused");
+                    refusal_message = %refusal.message, "a model step was refused");
                 Ok(Err(json!({"refused": refusal.code})))
             }
         }
@@ -1574,7 +1574,7 @@ impl Endpoint {
                 // The extension reports only the code; the detail (for a plan refusal,
                 // which provider failed and why) is logged here.
                 tracing::warn!(target: "pi_head", session = %request.session_id, code = %error.code,
-                    message = %error.message, detail = ?error.detail,
+                    refusal_message = %error.message, detail = ?error.detail,
                     "a Pi head's attach was refused");
                 return Ok(json!({"accepted":false,"reason":error.code,"detail":error.detail}));
             }

@@ -764,7 +764,7 @@ impl Runner {
                 .chars()
                 .take(300)
                 .collect();
-            tracing::info!(target: "runner", fork = %flight.fork_id, %code, %message,
+            tracing::info!(target: "runner", fork = %flight.fork_id, %code, refusal_message = %message,
                 "the extension couldn't make a fork's model request");
             let refuse = || flight.refuse(Refusal::new(code, &message, None));
             if let Some(run) = flight.tool_run.get() {

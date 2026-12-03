@@ -178,7 +178,7 @@ impl NoticeSender for RunnerNotices {
                 }
                 Err(refusal) => {
                     tracing::warn!(target: "head_tools", session = %self.reference, provider = module_id,
-                        send_id = %notice.send_id, code = %refusal.code, message = %refusal.message,
+                        send_id = %notice.send_id, code = %refusal.code, refusal_message = %refusal.message,
                         "a provider's notice was refused");
                     return false;
                 }

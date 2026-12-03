@@ -631,7 +631,7 @@ impl Driver {
                         Failure::Parked { .. } | Failure::Read(_) | Failure::Busy(_) => None,
                     };
                     tracing::error!(target: "opencode2", session = %native, reference = %reference,
-                        message = at.unwrap_or("none"), %failure,
+                        message_id = at.unwrap_or("none"), %failure,
                         "the session's messages can't be taken in; its running turn ends, and the driver keeps retrying");
                 }
                 if let Some(runner) = runner {
@@ -1560,7 +1560,7 @@ pub(crate) async fn store_rows(
         };
         runner.batch_read_at(reference, batch, read_at).await?;
         for mid in abandoned_in_batch {
-            tracing::warn!(target: "opencode2", session = %reference, message = %mid,
+            tracing::warn!(target: "opencode2", session = %reference, message_id = %mid,
                 launched_at_ms, "stored an unfinished reply as abandoned: it predates the current server launch and its streaming server is gone");
         }
         messages = rest;
@@ -2722,6 +2722,34 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[tokio::test]
+    async fn stuck_transcript_log_keeps_its_explanation_and_message_id() {
+        use tracing_subscriber::prelude::*;
+
+        let driver = catch_up_driver("opencode2-stuck-transcript-log");
+        let logs = tempfile::TempDir::new().unwrap();
+        let mut config = cortexkit_log::Config::in_dir(crate::MODULE_ID, logs.path());
+        config.spec = Some("error".into());
+        let (layer, handle) = cortexkit_log::layer(config).unwrap();
+        let subscriber = tracing_subscriber::registry().with(layer);
+        let failure = Err(handing_failure(
+            "invalid_message".into(),
+            Some("msg_unread".into()),
+        ));
+        tracing::subscriber::with_default(subscriber, || {
+            for _ in 0..schedule::STUCK_AFTER {
+                driver.note("ses_a", &failure);
+            }
+        });
+
+        let line = std::fs::read_to_string(handle.path()).unwrap();
+        assert!(
+            line.contains("the session's messages can't be taken in; its running turn ends, and the driver keeps retrying"),
+            "{line}"
+        );
+        assert!(line.contains("message_id=msg_unread"), "{line}");
     }
 
     /// A failed `idle` row is the failure of the turn it is the last word of, as OpenCode

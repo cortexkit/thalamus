@@ -324,7 +324,7 @@ impl Runner {
             Ok(false) => self.retry_output_refs(session_ref),
             Err(refusal) => {
                 tracing::warn!(target: "thalamus-harness.runner", session = %session_ref,
-                    code = %refusal.code, message = %refusal.message,
+                    code = %refusal.code, refusal_message = %refusal.message,
                     "output references were not recorded; they are tried again later");
                 self.retry_output_refs(session_ref);
             }
@@ -393,7 +393,7 @@ impl Runner {
                     Ok(done) => done,
                     Err(refusal) => {
                         tracing::warn!(target: "thalamus-harness.runner", session = %session_ref,
-                            code = %refusal.code, message = %refusal.message,
+                            code = %refusal.code, refusal_message = %refusal.message,
                             "output references were not recorded; they are tried again later");
                         false
                     }
@@ -485,7 +485,7 @@ impl Runner {
                 Ok(sets) => resolved.push((mid, sets)),
                 Err(refusal) => {
                     tracing::warn!(target: "thalamus-harness.runner", session = %session_ref,
-                        message_id = %mid, code = %refusal.code, message = %refusal.message,
+                        message_id = %mid, code = %refusal.code, refusal_message = %refusal.message,
                         "a reply's output references were not resolved; they are tried again later");
                     failed = true;
                     if !found && work.writing.is_some() {

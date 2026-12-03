@@ -947,7 +947,7 @@ impl Runner {
             Ok(surface) => surface,
             Err(refusal) => {
                 tracing::info!(target: "runner", fork = %flight.fork_id, code = %refusal.code,
-                    message = %refusal.message, "a fork's base could not be rebuilt from its head's stored messages");
+                    refusal_message = %refusal.message, "a fork's base could not be rebuilt from its head's stored messages");
                 json!({"managed": true, "refused": refusal.code})
             }
         }

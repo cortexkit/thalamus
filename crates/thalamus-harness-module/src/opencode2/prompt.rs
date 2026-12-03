@@ -53,7 +53,7 @@ impl Opencode2Host {
                 }
                 Ok(false) => {}
                 Err(proof_error) => {
-                    tracing::warn!(target: "opencode2", session, message, %proof_error,
+                    tracing::warn!(target: "opencode2", session, message_id = message, %proof_error,
                         "an answered prompt error could not be proven unforwarded");
                 }
             }

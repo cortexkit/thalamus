@@ -505,7 +505,7 @@ impl Endpoint {
             }
             Err(refusal) => {
                 tracing::warn!(target: "opencode2", %session, code = %refusal.code,
-                    message = %refusal.message, "a model step was refused");
+                    refusal_message = %refusal.message, "a model step was refused");
                 Ok(Err(json!({"managed": true, "refused": refusal.code})))
             }
         }
@@ -1826,7 +1826,7 @@ impl Endpoint {
                 // now is what it would build the request from without the marker, and the
                 // runner reads the rewrite at its next pass.
                 if decoded != rows[at] {
-                    tracing::warn!(target: "opencode2", session = %native, message = %rows[at]["id"],
+                    tracing::warn!(target: "opencode2", session = %native, message_id = %rows[at]["id"],
                         "a row below the compaction marker differs from the runner's copy");
                 }
                 texts[at] = Some(text);

@@ -395,7 +395,7 @@ fn log_failure(method: &str, params: &Value, elapsed: Duration, error: &DoorErro
         elapsed_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
         code = %error.code,
         detail = error.detail.as_ref().map(|detail| truncated(&detail.to_string())),
-        message = %error.message,
+        error_message = %error.message,
         "session-door call failed"
     );
 }

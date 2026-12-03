@@ -93,7 +93,7 @@ pub(super) async fn withdraw_unstored(
     // such as a person's attached terminal, would have run the prompt and stored it.
     let absent = !stored().await?;
     if absent && parked {
-        tracing::info!(target: "opencode2", %session, %message, "withdrew a handed prompt the server never ran");
+        tracing::info!(target: "opencode2", %session, message_id = %message, "withdrew a handed prompt the server never ran");
     }
     Ok(absent)
 }

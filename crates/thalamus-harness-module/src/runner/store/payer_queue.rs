@@ -530,7 +530,7 @@ impl Tx<'_> {
                     } else if id == group {
                         let selected = &members[report].report;
                         if agreeing > 1 {
-                            tracing::warn!(target: "payer", session = %self.session_ref, message = %mid,
+                            tracing::warn!(target: "payer", session = %self.session_ref, message_id = %mid,
                                 attempt_id = %selected.attempt_id, agreeing,
                                 matched_response_id = response_id.is_some_and(|id| selected.provider_response_id.as_deref() == Some(id)),
                                 "multiple billing reports agree with the stored row; selected one send");
@@ -547,7 +547,7 @@ impl Tx<'_> {
                 };
                 let last = members.len() - 1;
                 payer.count_mismatch();
-                tracing::warn!(target: "payer", session = %self.session_ref, message = %mid,
+                tracing::warn!(target: "payer", session = %self.session_ref, message_id = %mid,
                     attempt_id = %members[last].report.attempt_id,
                     report = ?members[last].report.total(), row = ?row,
                     "no queued billing report agrees with the stored row; the oldest goes out unmatched");

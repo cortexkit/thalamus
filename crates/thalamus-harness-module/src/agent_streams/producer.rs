@@ -1552,7 +1552,7 @@ impl Task {
                 stream.retry_at = Some(Instant::now() + stream.backoff);
                 // The shared live door reports unavailable once per outage, not per stream.
                 if error.code != "unavailable" {
-                    tracing::info!(target: "agent_streams", session = %key, code = %error.code, message = %error.message,
+                    tracing::info!(target: "agent_streams", session = %key, code = %error.code, error_message = %error.message,
                         backoff_ms = stream.backoff.as_millis() as u64, "stream paused; retrying later");
                 }
                 if self.filling.as_deref() == Some(key) && !stream.backoff.is_zero() {
@@ -1567,11 +1567,11 @@ impl Task {
                 if code == "cut_pending_handoff" {
                     let cut =
                         crate::agent_data::receive::handoff::cut_id(&self.export_journal.0, key);
-                    tracing::warn!(target: "agent_streams", session = %key, ?cut, %code, %message, "stream stopped while Engram hands off the cut");
+                    tracing::warn!(target: "agent_streams", session = %key, ?cut, %code, error_message = %message, "stream stopped while Engram hands off the cut");
                 } else if super::refusals::ownership_stop(&code) {
                     tracing::debug!(target: "agent_streams", session = %key, %code, "stream handed off");
                 } else {
-                    tracing::error!(target: "agent_streams", session = %key, %code, %message, "stream stopped");
+                    tracing::error!(target: "agent_streams", session = %key, %code, error_message = %message, "stream stopped");
                 }
                 for waiter in self.move_covers.remove(key).unwrap_or_default() {
                     let _ = waiter.send(Err(DoorError::new(&code, message.clone())));

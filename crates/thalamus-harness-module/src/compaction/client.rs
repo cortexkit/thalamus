@@ -114,7 +114,7 @@ impl SubcTransport {
         // unavailable and may be retried; the reason is kept in the log.
         if let subc_client_rs::CallError::Module(body) = &error {
             if body.code == "invalid_params" {
-                tracing::warn!(target: "compaction", reason = "provider_refused", provider = %self.provider, code = %body.code, message = %body.message, "compaction provider refused the request");
+                tracing::warn!(target: "compaction", reason = "provider_refused", provider = %self.provider, code = %body.code, refusal_message = %body.message, "compaction provider refused the request");
                 return Error::Refused {
                     code: body.code.clone(),
                     message: body.message.clone(),

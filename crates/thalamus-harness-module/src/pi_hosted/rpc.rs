@@ -821,9 +821,9 @@ impl PiRpc {
             (Some("extension_ui_request"), Some("notify")) => {
                 let message = record.text.as_deref().unwrap_or_default();
                 if record.notify_type.as_deref() == Some("info") {
-                    tracing::info!(target: "pi_hosted", head = %self.name, %message, "hosted Pi head notice");
+                    tracing::info!(target: "pi_hosted", head = %self.name, notice_text = %message, "hosted Pi head notice");
                 } else {
-                    tracing::warn!(target: "pi_hosted", head = %self.name, %message, kind = ?record.notify_type.as_deref(), "hosted Pi head notice");
+                    tracing::warn!(target: "pi_hosted", head = %self.name, notice_text = %message, kind = ?record.notify_type.as_deref(), "hosted Pi head notice");
                 }
             }
             (

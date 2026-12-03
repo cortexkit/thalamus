@@ -141,7 +141,7 @@ impl Driver {
             }
         }
         tracing::warn!(target: "opencode2", session = %native, reference = %reference,
-            message = %newest.mid, finished, after = newest.after.len(),
+            message_id = %newest.mid, finished, after = newest.after.len(),
             "a reply stored before it was final changed on the server; took it in again with the messages after it");
         self.know_reply(native, now);
         // A reply OpenCode has now finished is settled as any finished reply stored by a

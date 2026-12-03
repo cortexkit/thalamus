@@ -815,7 +815,7 @@ impl Runner {
         match answer {
             Ok(answer) => json!(answer),
             Err(refusal) => {
-                tracing::warn!(target: "compaction", session = reference, code = %refusal.code, message = %refusal.message,
+                tracing::warn!(target: "compaction", session = reference, code = %refusal.code, refusal_message = %refusal.message,
                     "held media request could not be answered");
                 json!(Answer::Refused {
                     refused: "shim_unavailable"
