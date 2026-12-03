@@ -6,7 +6,8 @@
 //! 1. takes it only from this machine, and only with the launch secret of the session it
 //!    names in `x-claude-code-session-id`, a session the module hosts;
 //! 2. serves only the session's main-thread model requests, refusing Claude Code's side
-//!    requests before they reach the model (`request.rs`);
+//!    requests before they reach the model (`request.rs`), and answers repeats after a
+//!    recognized provider 400 from the live run's held refusal (`refused.rs`);
 //! 3. shows the model the plan's tool names instead of Claude Code's MCP names, changing
 //!    only those bytes (`request.rs`), renders the plan's system text, plan notes and the
 //!    sends delivered with tool results into it from the runner's records (`render.rs`),
@@ -72,6 +73,8 @@ pub use forward::{AuthScheme, GatewayAuth, GatewayUpstream, Upstream};
 pub(crate) use pass_through::ANSWERED;
 #[cfg(feature = "test-support")]
 pub use pass_through::LAUNCH_KEY_HEADER;
+pub use refused::AdmittedRun;
+pub(crate) use refused::RunRefusals;
 pub(crate) use render::thinking_mode;
 pub use render::{
     answers_to_tell, first_entry, fresh_result, turn_prompt, FreshResult, Note, Rendering,
@@ -357,8 +360,9 @@ pub trait GatewaySessions: Send + Sync {
     /// module hosts no such session (its requests are then refused).
     fn session(&self, claude_session_id: &str) -> Option<HostedSession>;
 
-    /// Whether the request can belong to an admitted live run, independently of routing.
-    fn has_admitted_run(&self, session_ref: &str) -> Result<bool, &'static str>;
+    /// The admitted live run's replay slot, independently of routing. The host replaces
+    /// the slot when a different run is admitted, and drops it when the run ends.
+    fn admitted_run(&self, session_ref: &str) -> Result<Option<AdmittedRun>, &'static str>;
 
     /// Whether a user message of a request of `session_ref`, with Claude Code's content
     /// hash `hash`, holds the continuation Claude Code merged when it resumed a turn a
@@ -902,10 +906,10 @@ fn micros(duration: std::time::Duration) -> u64 {
     u64::try_from(duration.as_micros()).unwrap_or(u64::MAX)
 }
 
-fn require_run(sessions: &dyn GatewaySessions, session_ref: &str) -> Result<(), Refusal> {
-    match sessions.has_admitted_run(session_ref) {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(Refusal::no_live_run()),
+fn require_run(sessions: &dyn GatewaySessions, session_ref: &str) -> Result<AdmittedRun, Refusal> {
+    match sessions.admitted_run(session_ref) {
+        Ok(Some(run)) => Ok(run),
+        Ok(None) => Err(Refusal::no_live_run()),
         Err(reason) => Err(Refusal::plan_unavailable(&format!(
             "live_run_unavailable: {reason}"
         ))),
@@ -929,7 +933,13 @@ async fn serve(
     };
     spent.parse = Spent::lap(&mut mark);
     request::main_thread(parts, &value, false).map_err(Refusal::not_served)?;
-    require_run(&*state.sessions, &hosted.session_ref)?;
+    let run = require_run(&*state.sessions, &hosted.session_ref)?;
+    // Claude Code's repairs can change its optional betas and stop offering deferred
+    // tools. This is still the main loop, and it must get the original refusal before
+    // the gateway checks its tools or runs any more admission work.
+    if let Some(response) = run.replay() {
+        return Ok(response);
+    }
     if state
         .sessions
         .finish_structured(&hosted.session_ref, &value)
@@ -1321,7 +1331,10 @@ async fn serve(
     let mut renewed = false;
     let (response, now) = loop {
         // Rendering, admission and leasing may have waited while the run ended.
-        require_run(&*state.sessions, &hosted.session_ref)?;
+        let current = require_run(&*state.sessions, &hosted.session_ref)?;
+        if let Some(response) = run.same_as(&current).then(|| run.replay()).flatten() {
+            return Ok(response);
+        }
         let headers =
             forward::upstream_headers(&parts.headers, &chosen.lease.token, &chosen.lease.upstream)?;
         if sending.is_none() {
@@ -1400,9 +1413,11 @@ async fn serve(
         || (crate::runner::media_limits::ENABLED
             && crate::neutral::media_refusal::observes_status(status.as_u16()))
     {
-        let (response, too_long, media) = refused::limit_refusal(response).await?;
-        (response, None, too_long, media)
+        let refusal = refused::limit_refusal(response).await?;
+        run.answered(status, refusal.replay);
+        (refusal.response, None, refusal.length, refusal.media)
     } else {
+        run.answered(status, None);
         let (response, provider_code) =
             vault_upstream::auth_response(response, &chosen.lease).await;
         (response, provider_code, None, None)

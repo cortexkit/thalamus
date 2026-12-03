@@ -1297,6 +1297,56 @@ fn refusal(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_provider_400_keeps_only_the_needed_sends() {
+    let rig = Rig::start("real-claude-code-400-repairs").await;
+    let routed = rig.route_through_gateway().await;
+    let binding = rig.binding("cc-400-repairs");
+    let message = "prompt is too long: 213456 tokens > 200000 maximum";
+    let length_body =
+        json!({"type":"error", "error":{"type":"invalid_request_error", "message":message}})
+            .to_string()
+            .into_bytes();
+    routed.answer((0..10).map(|_| {
+        let mut length = refusal(400, "invalid_request_error", &[]);
+        length.body = length_body.clone();
+        length
+    }));
+    let too_long = rig
+        .turn(
+            &binding,
+            json!({"send_id":"too-long", "prompt":"First prompt.",
+        "model":model(), "plan":plan()}),
+        )
+        .await;
+    super::length_refusal_support::assert_context_overflow(&too_long, message, "prompt_too_long");
+    assert_eq!(routed.upstream.received.lock().unwrap().len(), 1);
+
+    // Keep refusing until the CLI gives up: a later successful response would hide
+    // how many repairs it actually tries.
+    routed.upstream.replies.lock().unwrap().clear();
+    routed.answer((0..10).map(|_| refusal(400, "invalid_request_error", &[])));
+    let unknown = rig
+        .turn(
+            &rig.binding("cc-unknown-400"),
+            json!({"send_id":"unknown", "prompt":"Second prompt.", "model":model(), "plan":plan()}),
+        )
+        .await;
+    assert_eq!(unknown["state"], "error", "{unknown}");
+    assert_eq!(
+        unknown["error"]["provider_code"], "provider_error",
+        "{unknown}"
+    );
+    assert_eq!(unknown["error"]["status"], 400, "{unknown}");
+    let sends = routed.upstream.received.lock().unwrap().len() - 1;
+    assert!(
+        (1..=3).contains(&sends),
+        "unknown 400 sent {sends} provider requests, expected at most 3"
+    );
+    rig.host.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_reports_host_retry_wait() {
     let rig = Rig::start("cc-host-retry-wait").await;
     let routed = rig.route_through_gateway().await;

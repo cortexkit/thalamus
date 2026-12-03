@@ -1094,7 +1094,8 @@ doesn't hold within 2 s, or a marker in a shape other than Claude Code 2.1.318's
 answered with HTTP 400 `invalid_request_error` and `x-should-retry: false`. Claude Code
 2.1.332 can resend the request anyway. If every attempt is refused, nothing reaches the
 model and the run ends `error` with `compaction_unavailable`. A Claude Code session whose
-plan names no compaction provider sends its requests as before.
+plan names no compaction provider skips that render. A refusal from the model provider
+itself follows the [provider HTTP 400 rules](#claude-code-notes), not this gateway check.
 
 A `session.entries` read that needs messages from before the session's window (the
 messages after its cut) reads just those messages from the host, and numbers their parts
@@ -1366,6 +1367,17 @@ does something of its own. The conformance kit runs against Claude Code 2.1.332 
 `KIT_HOST=claude-code` (see the [conformance probe](../probes/harness-llm-runner-conformance/README.md#claude-code)).
 The observations below that explicitly name 2.1.318 were made on that earlier release.
 
+- **Provider HTTP 400s.** If the provider answers a main-thread request with a length
+  refusal, or with a media refusal when media limits are enabled, only the first
+  attempt goes to the provider. The gateway answers repeats on that run's main thread
+  with the provider's status and body and writes no additional billing records. Forks,
+  new runs and requests after a successful provider answer do not reuse that refusal.
+  A length refusal still ends the run `error` with `context_overflow` and asks the
+  plan's compaction provider for a smaller view if there is one. For an unrecognized
+  400, Claude Code can still try its two feature repairs, for up to three provider
+  requests. The host disables the extra passes for deferred tool loading and for
+  replaying prior thinking (`ENABLE_TOOL_SEARCH=false` and
+  `CLAUDE_CODE_DISABLE_REPLAYED_THINKING_PROBE=1`).
 - **A plan with no system text.** Claude Code is launched with an empty system prompt,
   and its requests then carry only its own two fixed lines, the billing header and its SDK
   line. The gateway sends such a request as it is; one carrying any other system text is

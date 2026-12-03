@@ -1,5 +1,5 @@
 use super::*;
-use crate::claude_code::gateway::{HostedSession, RenderPlan};
+use crate::claude_code::gateway::{AdmittedRun, HostedSession, RenderPlan};
 use crate::routing::Admission;
 use serde_json::json;
 
@@ -12,8 +12,8 @@ impl GatewaySessions for Hosting {
         None
     }
 
-    fn has_admitted_run(&self, _: &str) -> Result<bool, &'static str> {
-        Ok(true)
+    fn admitted_run(&self, _: &str) -> Result<Option<AdmittedRun>, &'static str> {
+        Ok(Some(AdmittedRun::default()))
     }
 
     fn hosts(&self, session_ref: &str) -> bool {

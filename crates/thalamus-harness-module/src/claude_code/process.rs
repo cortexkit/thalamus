@@ -270,6 +270,13 @@ impl Spec {
         let mut env = environment(&self.folder);
         env.insert("ANTHROPIC_BASE_URL".to_owned(), self.gateway.clone());
         env.insert("ANTHROPIC_API_KEY".to_owned(), self.launch_secret.clone());
+        // The MCP server already lists the plan's tools. A provider refusal is not
+        // helped by trying again without deferred tools or without earlier thinking.
+        env.insert("ENABLE_TOOL_SEARCH".into(), "false".into());
+        env.insert(
+            "CLAUDE_CODE_DISABLE_REPLAYED_THINKING_PROBE".into(),
+            "1".into(),
+        );
         if self.resume && self.resume_interrupted_turn {
             env.insert("CLAUDE_CODE_RESUME_INTERRUPTED_TURN".into(), "1".into());
             // Thalamus limits how long a cut run waits for restart. Claude Code
@@ -846,6 +853,8 @@ pub(crate) mod tests {
         #[cfg(unix)]
         assert!(Path::new(&env["XDG_CONFIG_HOME"]).starts_with("/data/claude-code/sessions/s/home"));
         assert_eq!(env["ANTHROPIC_BASE_URL"], "http://127.0.0.1:4100");
+        assert_eq!(env["ENABLE_TOOL_SEARCH"], "false");
+        assert_eq!(env["CLAUDE_CODE_DISABLE_REPLAYED_THINKING_PROBE"], "1");
         // Claude Code never compacts by itself, and `/compact` stays a command for the
         // host's markers: `DISABLE_COMPACT` would turn the marker line into model text.
         assert_eq!(env["DISABLE_AUTO_COMPACT"], "1");

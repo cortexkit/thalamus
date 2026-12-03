@@ -109,6 +109,64 @@ async fn a_fork_does_not_base_on_an_older_request_while_headers_are_pending() {
 }
 
 #[tokio::test]
+async fn a_fork_can_go_upstream_during_a_run_with_a_replayed_400() {
+    let rig = rig().await;
+    let main = main_requests();
+    rig.provider
+        .replies
+        .lock()
+        .unwrap()
+        .push_back(plain_reply("Head answer."));
+    assert_eq!(
+        rig.send_captured(&main[0], |_| {}).await.status,
+        StatusCode::OK
+    );
+    let lane = rig.gateway.forks();
+    let base = eventually(|| {
+        lane.base(SESSION_REF, now_ms())
+            .filter(|base| base.answer_joins())
+    })
+    .await;
+
+    rig.sessions.run.fetch_add(1, Ordering::SeqCst);
+    let refusal = br#"{"error":{"message":"prompt is too long: 213456 tokens > 200000 maximum"}}"#;
+    rig.provider
+        .replies
+        .lock()
+        .unwrap()
+        .extend([provider_400(refusal), plain_reply("Fork answer.")]);
+    assert_eq!(
+        rig.send_captured(&main[1], |_| {}).await.body.as_slice(),
+        refusal
+    );
+
+    let stop = tokio::sync::watch::Sender::new(false);
+    let sent = lane
+        .ask(
+            &base,
+            ForkAsk {
+                #[cfg(feature = "test-support")]
+                test_fork_id: None,
+                effort: None,
+                branch: &[],
+                question: "Can the fork still ask?",
+                max_tokens: None,
+                account: None,
+                limit: Duration::from_secs(10),
+                stop: &stop,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(sent.status, Some(200));
+    assert_eq!(sent.text, "Fork answer.");
+    let replayed = rig.send_captured(&main[1], |_| {}).await;
+    assert_eq!(replayed.status, StatusCode::BAD_REQUEST);
+    assert_eq!(replayed.body.as_slice(), refusal);
+    assert_eq!(rig.received(), 3);
+}
+
+#[tokio::test]
 async fn a_forks_request_extends_the_heads_and_its_tool_call_ends_the_answer() {
     let rig = rig().await;
     let main = main_requests();

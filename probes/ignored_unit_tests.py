@@ -875,6 +875,7 @@ LOCAL_HOST_BINARY = {
     # routing for the account it chose.
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_runs_first_request_goes_out_on_the_account_routing_chose",
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_turns_ending_on_a_provider_refusal_carry_its_class",
+    "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_provider_400_keeps_only_the_needed_sends",
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_reports_host_retry_wait",
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_gateway_backs_off_an_upstream_502_but_not_a_refused_connect",
     # The same gateway rig with routing refusing the account, or unreachable: the gateway

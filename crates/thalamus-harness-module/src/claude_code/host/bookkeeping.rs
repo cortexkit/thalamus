@@ -215,6 +215,7 @@ pub(super) fn apply(state: &mut State, generation: u64, event: Event) {
                 }
             }
             state.refusal = None;
+            state.provider_400.clear();
             state.interrupt_requested = false;
             state.turns += 1;
             let turn = state.turns;

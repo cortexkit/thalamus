@@ -241,6 +241,12 @@ A Pi head runs the same runner with a different host:
   request to that account's upstream: Anthropic itself for a subscription, or the
   company gateway serving Anthropic that the account names (see
   [Claude Code gateway upstreams](docs/claude-code-gateway-upstreams.md)).
+  A provider HTTP 400 the gateway recognizes as a length refusal (or as a media
+  refusal when media limits are enabled) goes upstream only once per run. Further
+  main-thread attempts in that run get the same status and body from the gateway,
+  without another billing record. Forks and new runs are not answered from that refusal.
+  Claude Code can still make its two feature repairs for an unrecognized 400. The host
+  disables Claude Code's extra passes that retry without deferred tools or earlier thinking.
 - **Tools.** The plan's tools are served by an MCP (Model Context Protocol) server in the
   module, through the same tool lane as the other hosts. Claude Code's built-in tools
   are off (`--tools ""`). The MCP server also serves `submit_result` for a

@@ -111,6 +111,8 @@ fn model_view(original: &str) -> String {
 #[derive(Default)]
 struct Sessions {
     idle: std::sync::atomic::AtomicBool,
+    run: AtomicU64,
+    run_refusals: Mutex<HashMap<String, RunRefusals>>,
     /// Whether the session's file holds no compaction boundary; by default it holds one,
     /// so a first message shaped like a marker must be the exact marker.
     no_boundary: std::sync::atomic::AtomicBool,
@@ -218,8 +220,16 @@ impl GatewaySessions for Sessions {
         self.hosted.lock().unwrap().get(claude_session_id).cloned()
     }
 
-    fn has_admitted_run(&self, _: &str) -> Result<bool, &'static str> {
-        Ok(!self.idle.load(Ordering::SeqCst))
+    fn admitted_run(&self, session_ref: &str) -> Result<Option<AdmittedRun>, &'static str> {
+        let run = (!self.idle.load(Ordering::SeqCst))
+            .then(|| self.run.load(Ordering::SeqCst).to_string());
+        Ok(self
+            .run_refusals
+            .lock()
+            .unwrap()
+            .entry(session_ref.to_owned())
+            .or_default()
+            .for_run(run))
     }
 
     fn offers_tools(&self, _session_ref: &str) -> bool {
@@ -1200,8 +1210,8 @@ async fn the_account_kept_for_a_session_goes_with_the_session() {
         fn session(&self, _claude_session_id: &str) -> Option<HostedSession> {
             None
         }
-        fn has_admitted_run(&self, _: &str) -> Result<bool, &'static str> {
-            Ok(true)
+        fn admitted_run(&self, _: &str) -> Result<Option<AdmittedRun>, &'static str> {
+            Ok(Some(AdmittedRun::default()))
         }
         fn hosts(&self, session_ref: &str) -> bool {
             self.0.lock().unwrap().contains(session_ref)
@@ -1386,8 +1396,8 @@ impl GatewaySessions for Relayed {
         (claude_session_id == SESSION).then(|| self.hosted.clone())
     }
 
-    fn has_admitted_run(&self, _: &str) -> Result<bool, &'static str> {
-        Ok(true)
+    fn admitted_run(&self, _: &str) -> Result<Option<AdmittedRun>, &'static str> {
+        Ok(Some(AdmittedRun::default()))
     }
 
     async fn account_for(
@@ -1621,15 +1631,124 @@ async fn a_length_refusal_passes_through_and_the_session_hears_the_providers_wor
 async fn another_400_is_not_taken_for_a_length_refusal() {
     let rig = rig().await;
     let body = br#"{"type":"error","error":{"type":"invalid_request_error","message":"messages.1.content: tool_use ids must be unique"}}"#;
-    rig.provider.replies.lock().unwrap().push_back(Reply {
-        status: 400,
-        headers: vec![("content-type", "application/json".to_owned())],
-        body: body.to_vec(),
-    });
-    let answer = rig.send_captured(&main_requests()[0], |_| {}).await;
-    assert_eq!(answer.status, StatusCode::BAD_REQUEST);
-    assert_eq!(answer.body, body.to_vec());
+    rig.provider
+        .replies
+        .lock()
+        .unwrap()
+        .extend((0..3).map(|_| provider_400(body)));
+    for answer in repaired_requests(&rig).await {
+        assert_eq!(answer.status, StatusCode::BAD_REQUEST);
+        assert_eq!(answer.body.as_slice(), body);
+    }
+    assert_eq!(rig.received(), 3);
     assert!(rig.sessions.too_long.lock().unwrap().is_empty());
+}
+
+fn provider_400(body: &[u8]) -> Reply {
+    Reply {
+        status: 400,
+        headers: vec![
+            ("content-type", "application/json".to_owned()),
+            ("x-should-retry", "false".to_owned()),
+        ],
+        body: body.to_vec(),
+    }
+}
+
+/// Send the request and its two repairs: remove an optional beta, then the thinking
+/// display option. Both repairs still carry `claude-code-20250219` in `anthropic-beta`.
+async fn repaired_requests(rig: &Rig) -> [Answer; 3] {
+    let mut request = main_requests().remove(0);
+    let mut body: Value = serde_json::from_str(&request.body).unwrap();
+    body["thinking"] = json!({"type":"adaptive", "display":"summarized"});
+    request.body = body.to_string();
+    let first = rig
+        .send_captured(&request, |headers| {
+            headers
+                .iter_mut()
+                .find(|(key, _)| key == "anthropic-beta")
+                .unwrap()
+                .1
+                .push_str(",optional-feature-2099-01-01");
+        })
+        .await;
+    let without_beta = rig.send_captured(&request, |_| {}).await;
+    body["thinking"].as_object_mut().unwrap().remove("display");
+    request.body = body.to_string();
+    let without_display = rig.send_captured(&request, |_| {}).await;
+    [first, without_beta, without_display]
+}
+
+#[tokio::test]
+async fn a_length_400_goes_upstream_once_and_does_not_follow_a_cancelled_run() {
+    let rig = rig().await;
+    let body = br#"{ "error": {"message":"prompt is too long: 213456 tokens > 200000 maximum"} }"#;
+    rig.provider
+        .replies
+        .lock()
+        .unwrap()
+        .push_back(provider_400(body));
+    for answer in repaired_requests(&rig).await {
+        assert_eq!(answer.status, StatusCode::BAD_REQUEST);
+        assert_eq!(answer.body.as_slice(), body);
+        assert_eq!(answer.headers["content-type"], "application/json");
+    }
+    let mut without_deferred = main_requests().remove(0);
+    let mut written: Value = serde_json::from_str(&without_deferred.body).unwrap();
+    written.as_object_mut().unwrap().remove("tools");
+    without_deferred.body = written.to_string();
+    let without_deferred = rig.send_captured(&without_deferred, |_| {}).await;
+    assert_eq!(without_deferred.status, StatusCode::BAD_REQUEST);
+    assert_eq!(without_deferred.body.as_slice(), body);
+    assert_eq!(rig.received(), 1);
+    assert_eq!(rig.sessions.answered.lock().unwrap().len(), 1);
+    eventually(|| (rig.sessions.billing_reports().len() == 1).then_some(())).await;
+    assert_eq!(rig.sessions.too_long.lock().unwrap().len(), 1);
+
+    // Cancel and replace the run without an intervening request that could clear the refusal.
+    rig.sessions.idle.store(true, Ordering::SeqCst);
+    rig.sessions.run.fetch_add(1, Ordering::SeqCst);
+    rig.sessions.idle.store(false, Ordering::SeqCst);
+    let next = rig.send_captured(&main_requests()[0], |_| {}).await;
+    assert_eq!(next.status, StatusCode::OK);
+    assert_eq!(rig.received(), 2);
+}
+
+#[tokio::test]
+async fn a_successful_answer_clears_the_held_400_of_its_run() {
+    let rig = rig().await;
+    let main = main_requests();
+    let body = br#"{"error":{"message":"prompt is too long: 213456 tokens > 200000 maximum"}}"#;
+    rig.provider
+        .replies
+        .lock()
+        .unwrap()
+        .extend([default_reply(), provider_400(body)]);
+    let release = Arc::new(tokio::sync::Notify::new());
+    *rig.provider.headers_held.lock().unwrap() = Some(release.clone());
+    let pending = rig.send_captured(&main[0], |_| {});
+    tokio::pin!(pending);
+    tokio::select! {
+        _ = &mut pending => panic!("the provider did not hold the successful response"),
+        _ = eventually(|| (rig.received() == 1).then_some(())) => {}
+    }
+    assert_eq!(
+        rig.send_captured(&main[1], |_| {}).await.body.as_slice(),
+        body
+    );
+    assert_eq!(
+        rig.send_captured(&main[1], |_| {}).await.body.as_slice(),
+        body
+    );
+    assert_eq!(rig.received(), 2);
+    release.notify_one();
+    assert_eq!(pending.await.status, StatusCode::OK);
+
+    assert_eq!(
+        rig.send_captured(&main[2], |_| {}).await.status,
+        StatusCode::OK
+    );
+    assert_eq!(rig.received(), 3);
 }
 
 #[cfg(not(feature = "test-support"))]
@@ -1650,6 +1769,29 @@ async fn media_limits_off_passes_a_413_through_without_buffering_it() {
     let answer = rig.send_captured(&main_requests()[0], |_| {}).await;
     assert_eq!(answer.status.as_u16(), 413);
     assert_eq!(answer.body, body);
+}
+
+#[tokio::test]
+async fn media_400_repairs_only_reach_the_provider_when_media_limits_are_off() {
+    let rig = rig().await;
+    let body =
+        include_bytes!("../../../test-vectors/provider-media-refusals-v1/anthropic-count-400.json");
+    rig.provider
+        .replies
+        .lock()
+        .unwrap()
+        .extend((0..3).map(|_| provider_400(body)));
+    for answer in repaired_requests(&rig).await {
+        assert_eq!(answer.status, StatusCode::BAD_REQUEST);
+        assert_eq!(answer.body.as_slice(), body);
+    }
+    let expected = if crate::runner::media_limits::ENABLED {
+        1
+    } else {
+        3
+    };
+    assert_eq!(rig.received(), expected);
+    assert!(rig.sessions.too_long.lock().unwrap().is_empty());
 }
 
 /// The account the gateway chose itself, in the absence of a router, was never

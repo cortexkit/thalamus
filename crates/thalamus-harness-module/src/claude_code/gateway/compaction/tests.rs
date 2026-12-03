@@ -1,5 +1,5 @@
 use super::*;
-use crate::claude_code::gateway::{render::render, LaunchSecret};
+use crate::claude_code::gateway::{render::render, AdmittedRun, LaunchSecret};
 use crate::claude_code::journal::Journal;
 use crate::neutral::plan::{host_plan, HostPlan};
 use async_trait::async_trait;
@@ -54,8 +54,8 @@ impl GatewaySessions for Host {
         None
     }
 
-    fn has_admitted_run(&self, _: &str) -> Result<bool, &'static str> {
-        Ok(true)
+    fn admitted_run(&self, _: &str) -> Result<Option<AdmittedRun>, &'static str> {
+        Ok(Some(AdmittedRun::default()))
     }
 
     async fn account_for(

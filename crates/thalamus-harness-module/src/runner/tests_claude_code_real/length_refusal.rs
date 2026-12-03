@@ -146,6 +146,14 @@ async fn real_claude_code_length_refusal_rides_and_the_next_send_renders_its_vie
         "prompt is too long: 213456 tokens > 200000 maximum",
         "prompt_too_long",
     );
+    assert_eq!(
+        model_standin.captures()["captures"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1,
+        "only the first refused request should reach the provider"
+    );
     let ride =
         evidence::ride_after_refusal(&mc, || evidence::ride_view_kept(&rig.runner, &reference))
             .await;

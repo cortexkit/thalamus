@@ -20,7 +20,7 @@
 //! module's MCP server; both are wired in by the module ([`ClaudeCodeHost::set_gateway`],
 //! [`ClaudeCodeHost::set_tools`]), and the host answers the gateway which launch each
 //! session's requests come from ([`super::gateway::GatewaySessions`]).
-use super::gateway::{KnownMessage, WrittenMarker};
+use super::gateway::{AdmittedRun, KnownMessage, RunRefusals, WrittenMarker};
 use super::journal::{Journal, JournalError};
 use super::process::{self, Spec};
 use super::stream::{self, Event, Progress};
@@ -381,6 +381,8 @@ struct State {
     /// same status takes the wait from here. A later answer replaces it, and a turn's end
     /// clears it.
     refusal: Option<(u16, Option<f64>)>,
+    /// The replayable provider 400 of the current run's main thread, if any.
+    provider_400: RunRefusals,
     /// Whether the latest 502 came from the gateway after an upstream connect failure.
     upstream_unreachable: bool,
     /// The provider's own text of its last refusal of one of the session's requests as too
@@ -2578,7 +2580,10 @@ impl ClaudeCodeHost {
         // A prompt that starts a run starts its step count; a steer's turn is the same run.
         if request.class != DeliveryClass::Steer {
             *session.steps.lock().unwrap_or_else(|p| p.into_inner()) = RunSteps::default();
-            session.mark(|state| state.gateway_seen = false);
+            session.mark(|state| {
+                state.gateway_seen = false;
+                state.provider_400.clear();
+            });
         }
         let selection = {
             let mut current = session.selection.lock().unwrap_or_else(|p| p.into_inner());
@@ -3053,12 +3058,17 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         self.proves_resume_merge(session_ref, hash, last).await
     }
 
-    fn has_admitted_run(&self, session_ref: &str) -> Result<bool, &'static str> {
-        self.runner()
+    fn admitted_run(&self, session_ref: &str) -> Result<Option<AdmittedRun>, &'static str> {
+        let run = self
+            .runner()
             .ok_or("the session's runner is not attached")?
             .admitted_run(session_ref)
-            .map(|run| run.is_some())
-            .map_err(|_| "the session's admitted run could not be read")
+            .map_err(|_| "the session's admitted run could not be read")?;
+        let Some(session) = self.by_reference(session_ref) else {
+            return Ok(run.map(|_| AdmittedRun::default()));
+        };
+        let mut state = session.state.lock().unwrap_or_else(|p| p.into_inner());
+        Ok(state.provider_400.for_run(run.map(|run| run.run_id)))
     }
 
     async fn account_for(
