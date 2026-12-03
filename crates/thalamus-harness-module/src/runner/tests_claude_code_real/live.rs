@@ -467,8 +467,8 @@ impl Watch {
 /// happens: the run's start with its id; each answer's reasoning and text as the model
 /// writes them, under the provider message id the stored answer carries and the content
 /// block each part is stored as, before the answer is stored; the answer that made the
-/// call stored with the call's start (its key and the schema pin the gate dispatched it
-/// under) inside it; the call's end, with its key, pin and outcome, before the message
+/// call stored and the call's start carrying the key and schema pin it dispatched under;
+/// the call's end, with its key, pin and outcome, before the message
 /// holding its result; and the run's end last. Nothing is told twice, and the words that
 /// streamed are the stored answer's.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -563,11 +563,19 @@ async fn real_claude_code_a_subscriber_follows_a_tool_turn_as_it_happens() {
             .unwrap_or_else(|| panic!("{mid} isn't stored: {read:?}"));
         assert_eq!(watch.words("text_delta", mid), stored_text, "{mid}");
     }
+    let reply_start = watch.at("message_started", Some("msg_live_call"));
+    let tool_start = watch.at("tool_started", Some("msg_live_call"));
+    let tool_end = watch.at("tool_finished", Some("msg_live_call"));
+    // The journal can finish the assistant row before the tool dispatch is recorded.
+    // In that case the subscriber gets tool_started later, with the dispatch facts.
+    assert!(
+        reply_start < tool_start && tool_start < tool_end,
+        "{seen:#?}"
+    );
     let order = [
-        watch.at("message_started", Some("msg_live_call")),
-        watch.at("tool_started", Some("msg_live_call")),
+        reply_start,
         watch.at("message_finished", Some("msg_live_call")),
-        watch.at("tool_finished", Some("msg_live_call")),
+        tool_end,
         watch.at("message_started", Some(&result_mid)),
         watch.at("message_finished", Some(&result_mid)),
         watch.at("text_delta", Some("msg_live_final")),
@@ -585,19 +593,19 @@ async fn real_claude_code_a_subscriber_follows_a_tool_turn_as_it_happens() {
         .unwrap()
         .map(|record| record.schema_pin)
         .expect("the gate recorded the call");
-    for at in [order[1], order[3]] {
+    for at in [tool_start, tool_end] {
         let event = &seen[at];
         assert_eq!(event["tool_call_id"], "toolu_live", "{event}");
         assert_eq!(event["call_key"], "msg_live_call/toolu_live", "{event}");
         assert_eq!(event["schema_pin"], pin, "{event}");
     }
-    assert_eq!(seen[order[1]]["name"], "echo", "{}", seen[order[1]]);
-    assert_eq!(seen[order[3]]["outcome"], "ok", "{}", seen[order[3]]);
+    assert_eq!(seen[tool_start]["name"], "echo", "{}", seen[tool_start]);
+    assert_eq!(seen[tool_end]["outcome"], "ok", "{}", seen[tool_end]);
     watch.each_once_and_ended_last(&run);
 }
 
-/// A run whose Claude Code process dies mid-turn ends `interrupted` once the rows that
-/// process wrote are stored, after the exit's settle window: its end is published exactly
+/// If Claude Code dies with a tool call in flight, the run cannot resume. It ends
+/// `interrupted` once the rows the process wrote are stored: its end is published exactly
 /// once, and last.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
@@ -614,23 +622,22 @@ async fn real_claude_code_a_process_exit_ends_its_run_once_after_its_rows() {
         .await;
     assert_eq!(ready["state"], "completed", "{ready}");
     let mut watch = Watch::live(&rig, &binding).await;
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *rig.provider.tool_gate.lock().unwrap() = Some(gate.clone());
     let run = rig
         .start_run(
             &binding,
-            json!({"prompt": "[[script:cc-hold]] start long", "send_id": "exit-1", "model": model()}),
+            json!({"prompt": "[[script:cc-echo]] start long", "send_id": "exit-1", "model": model()}),
         )
         .await;
     rig.wait_for_request("start long").await;
     rig.wait_started(&binding, "exit-1").await;
-    let killed = std::time::Instant::now();
+    rig.wait_for_echoes(1).await;
     rig.host.kill_process(&binding.session_ref().unwrap());
     let status = super::super::tests::settle(&rig.runner, &binding, &run, 120).await;
-    rig.release("release-hold");
+    gate.add_permits(1);
     assert_eq!(status["state"], "interrupted", "{status}");
-    assert!(
-        killed.elapsed() >= std::time::Duration::from_secs(4),
-        "the run ended inside the exit's settle window"
-    );
+    assert_eq!(status["reason"], "host_exited", "{status}");
     watch.until_ended(&rig, &run).await;
     // The prompt was stored before the run's end.
     let read = entries(

@@ -1456,10 +1456,9 @@ async fn real_claude_code_a_granted_interrupt_cancels_the_running_turn_for_its_m
     assert_ne!(next, running);
 }
 
-/// The conformance kit's `interrupt_reason_shutdown_durable` on Claude Code: a run whose
-/// first model step is held when the module stops in an orderly way is sealed
-/// `interrupted` with reason `runner_shutdown`; after the module starts again its result,
-/// its status and the head's last run all say so.
+/// An orderly module shutdown records that the held model step did not finish. The
+/// result, status and head show a restart wait; the new module resumes the step under
+/// the original run id.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_a_run_a_module_shutdown_cut_records_why() {
@@ -1478,32 +1477,40 @@ async fn real_claude_code_a_run_a_module_shutdown_cut_records_why() {
         .call(&binding, "run.result", json!({"run_id": run}))
         .await;
     assert_eq!(result["state"], "active", "{result}");
-    // The module stops as it does in production (`wire::shutdown_with_hosts`): no more
-    // observation passes, the runner seals its runs, then the hosts stop. Sealing commits
-    // each run's ending before it parks the session, and parking a Claude Code that waits
-    // on a model answer waits out the process's stop grace, which can outlast the seal's
-    // budget; the module stops its hosts either way, so the outcome is read after the
-    // restart.
+    // Stop taking in host rows before sealing, as the module does on shutdown. Keep the
+    // model reply held until the new module has taken over.
     rig.watcher.abort();
     let _ = rig.runner.shutdown().await;
-    rig.restart().await;
-    rig.release("release-hold");
     let result = rig
         .call(&binding, "run.result", json!({"run_id": run}))
         .await;
-    assert_eq!(result["state"], "interrupted", "{result}");
-    assert_eq!(result["reason"], "runner_shutdown", "{result}");
+    assert_eq!(result["run_id"], run, "{result}");
+    assert_eq!(result["state"], "paused", "{result}");
+    assert_eq!(result["reason"], "restart", "{result}");
     let status = rig
         .call(&binding, "run.status", json!({"run_id": run}))
         .await;
     assert_eq!(status["state"], result["state"], "{status}");
     assert_eq!(status["reason"], result["reason"], "{status}");
+    assert_eq!(status["awaits"]["party"], "runner", "{status}");
+    assert_eq!(status["awaits"]["reason"], "restart", "{status}");
     let head = rig.call(&binding, "session.head", json!({})).await;
     assert_eq!(head["last_run_state"]["run_id"], run, "{head}");
-    assert_eq!(
-        head["last_run_state"]["reason"], "runner_shutdown",
-        "{head}"
-    );
+    assert_eq!(head["last_run_state"]["state"], "paused", "{head}");
+    assert_eq!(head["last_run_state"]["reason"], "restart", "{head}");
+
+    rig.restart().await;
+    rig.release("release-hold");
+    let status = settle(&rig.runner, &binding, &run, 120).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let result = rig
+        .call(&binding, "run.result", json!({"run_id": run}))
+        .await;
+    assert_eq!(result["run_id"], run, "{result}");
+    assert_eq!(result["state"], status["state"], "{result}");
+    let head = rig.call(&binding, "session.head", json!({})).await;
+    assert_eq!(head["last_run_state"]["run_id"], run, "{head}");
+    assert_eq!(head["last_run_state"]["state"], "completed", "{head}");
 }
 
 /// The `retract` group on Claude Code. A send waiting in the runner for the running turn

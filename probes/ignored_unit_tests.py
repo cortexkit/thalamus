@@ -895,10 +895,10 @@ LOCAL_HOST_BINARY = {
     # counts no spend again.
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_pre_deploy_history_moves_to_provider_ids_in_one_write",
     # A long mutating plan tool call is recorded under its key before its provider sees
-    # it, and run.cancel and an interrupting send stop it in the module's lane; a module
-    # restart sends a lost pure call again exactly once.
+    # it, and run.cancel and an interrupting send stop the call while it runs. A module
+    # restart leaves an in-flight call's outcome unknown, even if the tool is pure.
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_cancel_and_an_interrupt_stop_a_long_mutating_call",
-    "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_restart_sends_a_lost_pure_call_again_once",
+    "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_restart_leaves_an_in_flight_pure_call_unknown",
     # Two responses making one tool_use id: 2.1.318 runs the call once and asks for it once.
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_runs_a_tool_use_id_two_responses_made_once",
     # A prompt or steer starting with `/` reaches the model and every read exactly as sent,

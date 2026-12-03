@@ -507,17 +507,23 @@ async fn queued_addition(stop_process: bool) {
     assert!(queued["delivered"].is_null(), "{queued}");
     assert!(carrying(&rig, "next run needs the added tool").is_empty());
 
+    let first_requests = carrying(&rig, "hold the first request").len();
     if stop_process {
         rig.host.kill_process(&reference);
+        // Keep the model held until a replacement process has asked again. Releasing
+        // immediately could let the first process finish before it sees the kill.
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            while carrying(&rig, "hold the first request").len() == first_requests {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("the replacement did not re-request the cut step");
+        assert!(carrying(&rig, "next run needs the added tool").is_empty());
     }
     rig.release("release-hold");
     let status = settle(&rig.runner, &binding, &first, 120).await;
-    let expected = if stop_process {
-        "interrupted"
-    } else {
-        "completed"
-    };
-    assert_eq!(status["state"], expected, "{status}");
+    assert_eq!(status["state"], "completed", "{status}");
     let status = rig
         .turn(
             &binding,

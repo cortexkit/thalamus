@@ -1128,8 +1128,8 @@ async fn real_hosted_pi_head_stop_cancels_the_turn_and_runs_an_untaken_steer() {
 
 /// A module restart in the middle of a turn: the hosted Pi stops with the module, the
 /// restarted module starts it again, and at attach reads Pi's state with `get_state`
-/// (idle), so the turn the restart cut off ends instead of waiting on a Pi whose state
-/// is unknown, and the next send completes.
+/// (idle). The watcher then resumes the unfinished step under the original run id,
+/// and the next send completes as usual.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
 async fn real_hosted_pi_head_restarted_mid_turn_reads_pis_state_back() {
@@ -1141,7 +1141,7 @@ async fn real_hosted_pi_head_restarted_mid_turn_reads_pis_state_back() {
     let turn = open_tests::went_out(
         &runner,
         &core,
-        &json!({"send_id": "cut-off", "prompt": "CUT_OFF STALL_TURN"}),
+        &json!({"send_id": "cut-off", "prompt": "CUT_OFF HOLD_TURN"}),
     )
     .await;
     rig.requested("CUT_OFF").await;
@@ -1151,6 +1151,7 @@ async fn real_hosted_pi_head_restarted_mid_turn_reads_pis_state_back() {
     hosted.shutdown().await;
     rig.f.endpoint.close();
     assert!(read_identity(first).unwrap().is_none());
+    open_tests::release_held_reply(rig.mock.1);
 
     // The restarted module: new memory on the same store, a new holder-facing endpoint, and
     // the recovery a module runs as it starts.
@@ -1181,8 +1182,14 @@ async fn real_hosted_pi_head_restarted_mid_turn_reads_pis_state_back() {
         );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    let watcher = runner.spawn_watcher();
+    until("the restarted Pi to ask again", 30, &rig.stderr, || {
+        rig.models_asked_for("CUT_OFF").len() == 2
+    })
+    .await;
+    open_tests::release_held_reply(rig.mock.1);
     let status = ended(&runner, &core, &turn["run_id"], 30).await;
-    assert_eq!(status["state"], "interrupted", "{status}");
+    assert_eq!(status["state"], "completed", "{status}");
     let next = open_tests::went_out(
         &runner,
         &core,
@@ -1192,6 +1199,7 @@ async fn real_hosted_pi_head_restarted_mid_turn_reads_pis_state_back() {
     let status = open_tests::run_end(&runner, &core, &next["run_id"]).await;
     assert_eq!(status["state"], "completed", "{status}");
     hosted.shutdown().await;
+    watcher.abort();
 }
 
 /// The holder record of the rig's head.
@@ -1695,26 +1703,15 @@ async fn real_hosted_pi_head_attaches_after_an_outage_at_its_start_and_offers_th
     hosted.shutdown().await;
 }
 
-/// A call the provider holds survives a module crash and restart on real Pi. The
-/// extension's `execute` records the held call under the key it derives from Pi's
-/// session entry (`<assistant entry id>/<call id>`); the module stops serving the head,
-/// as a crash does, and starts again over the same store (Pi stops with it, since hosts
-/// don't outlive the module yet, so the turn ends and the extension doesn't ask again);
-/// the provider's late result comes after the restart, and the restarted module records
-/// it from the waiter it starts for the call. An `execute` of the call after the
-/// restart, as an extension that reconnects sends it, is answered that result, and the
-/// provider was asked to run the call once.
-///
-/// The module restarts in-process: the first start's tasks can still run in the test
-/// process, so either start may record the late result. Each write names the start that
-/// sent the call and how many times it was sent, and only the first to land is kept. That
-/// the new start takes the result up alone is shown by
-/// `head_tools::tests::a_held_call_survives_a_module_restart`, whose first run's runtime
-/// is dropped.
+/// A stopped Pi cannot read the result of a tool call still held by its provider. The
+/// run ends interrupted, but the provider's late result still reaches the restarted
+/// session as a notice. Asking again under the original tool call key gets its recorded
+/// unknown outcome without running the tool twice.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
 async fn real_hosted_pi_head_held_tool_call_survives_a_module_restart() {
     use crate::runner::store::tool_call_records::CallState;
+    use cortexkit_role_llm_runner::delivery_order::PlanSender;
     crate::head_tools::set_wait_slice_for_test(Duration::from_millis(500));
     let rig = rig().await;
     let provider = open_tests::provider(&rig.f);
@@ -1730,9 +1727,11 @@ async fn real_hosted_pi_head_held_tool_call_survives_a_module_restart() {
     let hosted = rig.start().await;
     let runner = open_tests::runner(&rig.f);
     let core = rig.core();
-    rig.adopt(&runner, false).await;
+    let mut plan = open_tests::head_plan(false, false, false);
+    plan["senders"] = json!([PlanSender::new("aft").with_idle_start()]);
+    rig.adopt_plan(&runner, plan).await;
     let reference = rig.reference();
-    open_tests::went_out(
+    let turn = open_tests::went_out(
         &runner,
         &core,
         &json!({"send_id": "held-restart", "prompt": "TOOL_TURN held across a restart"}),
@@ -1778,12 +1777,28 @@ async fn real_hosted_pi_head_held_tool_call_survives_a_module_restart() {
         .map(|(_, _, scope)| scope.clone())
         .expect("a route to aft was opened");
 
-    // A crash: the module is gone before Pi stops, so nothing the extension sends as its
-    // tool is aborted reaches a module.
+    // Close the endpoint before Pi stops so the interrupted extension cannot write a
+    // tool result. Record the cut with the host stopped before starting the new tools;
+    // their startup scan can then see that the session is owed the late result.
     rig.f.endpoint.close();
     hosted.shutdown().await;
+    runner
+        .seal_session_restart(&reference, "host_exited")
+        .await
+        .unwrap();
+    let status = ended(&runner, &core, &turn["run_id"], 30).await;
+    assert_eq!(status["state"], "interrupted", "{status}");
+    assert_eq!(
+        status["indeterminate_tool_calls"],
+        json!([call_id]),
+        "{status}"
+    );
+    let debts = runner.waiting_notices().unwrap();
+    assert_eq!(debts.len(), 1, "{debts:?}");
+    assert_eq!(debts[0].call_key, call_key);
     let restarted = open_tests::restarted(&rig.f);
     let (runner, host) = open_tests::parts(&restarted);
+    let watcher = runner.spawn_watcher();
     tokio::spawn(runner.background_recovery());
     let hosted = start_with(rig.settings_for(host.clone(), &restarted));
     until(
@@ -1826,30 +1841,23 @@ async fn real_hosted_pi_head_held_tool_call_survives_a_module_restart() {
         .lock()
         .unwrap()
         .push(serde_json::to_value(entry).unwrap());
-    // Taken up at start, with no request in flight.
-    let deadline = Instant::now() + Duration::from_secs(60);
-    let record = loop {
-        let record = runner
-            .tool_call_record(&reference, &call_key)
-            .unwrap()
-            .expect("the call's record outlived the restart");
-        if record.state == CallState::Done {
-            break record;
-        }
-        assert!(
-            Instant::now() < deadline,
-            "the restarted module never took the late result: {record:?}"
-        );
-        tokio::time::sleep(Duration::from_millis(100)).await;
-    };
+    until(
+        "the late result to become a notice",
+        60,
+        &rig.stderr,
+        || acks() > acked_before && runner.waiting_notices().unwrap().is_empty(),
+    )
+    .await;
+    rig.requested("CONSENTED_AFTER_RESTART").await;
+    let record = runner
+        .tool_call_record(&reference, &call_key)
+        .unwrap()
+        .expect("the call's record outlived the restart");
+    assert_eq!(record.state, CallState::Done, "{record:?}");
     assert_eq!(
-        record.outcome.as_ref().unwrap()["result"]["content"][0]["text"],
-        "CONSENTED_AFTER_RESTART",
+        record.outcome.as_ref().unwrap()["outcome"],
+        "outcome_unknown",
         "{record:?}"
-    );
-    assert!(
-        acks() > acked_before,
-        "the feed's page was never acknowledged"
     );
     assert!(
         host.ledger()
@@ -1858,7 +1866,7 @@ async fn real_hosted_pi_head_held_tool_call_survives_a_module_restart() {
             .late_entries("aft", &call_key)
             .unwrap()
             .is_empty(),
-        "the late result is still stored after the call took it"
+        "the late result is still stored after the notice took it"
     );
     // The extension asks again after reconnecting, with the same call.
     let answer = open_tests::head_request(
@@ -1870,9 +1878,9 @@ async fn real_hosted_pi_head_held_tool_call_survives_a_module_restart() {
     )
     .await
     .unwrap();
-    assert_eq!(answer["result"]["outcome"], "completed", "{answer}");
     assert_eq!(
-        answer["result"]["result"]["content"][0]["text"], "CONSENTED_AFTER_RESTART",
+        answer["result"],
+        *record.outcome.as_ref().unwrap(),
         "{answer}"
     );
     let calls = bash_requests()
@@ -1881,6 +1889,7 @@ async fn real_hosted_pi_head_held_tool_call_survives_a_module_restart() {
         .count();
     assert_eq!(calls, 1, "the provider was asked to run the call again");
     hosted.shutdown().await;
+    watcher.abort();
 }
 
 /// A send naming another model than the session's selection has Pi switch to it over

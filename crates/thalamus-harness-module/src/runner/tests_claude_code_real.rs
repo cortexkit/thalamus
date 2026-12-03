@@ -1270,8 +1270,7 @@ fn text_reply(text: &str) -> crate::claude_code::gateway::tests::Reply {
     }
 }
 
-/// A refusal with `status` and Anthropic's error `kind`, which Claude Code is told not to
-/// retry, so the turn ends on it.
+/// A refusal with `status`, Anthropic's error `kind` and `x-should-retry: false`.
 fn refusal(
     status: u16,
     kind: &str,
@@ -3240,13 +3239,13 @@ async fn real_claude_code_cancel_and_an_interrupt_stop_a_long_mutating_call() {
     assert_ne!(keys[0], keys[1]);
 }
 
-/// The module restarts while a plan tool call of a tool its provider declares `pure`
-/// runs. The call's answer is lost with the module run that sent it, so the next start
-/// takes the call up and sends it again exactly once, under a key of its own, and records
-/// the outcome under the call's key. A further restart sends nothing more.
+/// If the module restarts with a tool call in flight, it cannot resume the run, even
+/// when the provider declares the tool `pure` (safe to call again).
+/// The original call stays under its own key with an unknown outcome and neither the
+/// first nor a later restart dispatches it again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
-async fn real_claude_code_restart_sends_a_lost_pure_call_again_once() {
+async fn real_claude_code_restart_leaves_an_in_flight_pure_call_unknown() {
     use crate::runner::store::tool_call_records::CallState;
     let mut rig = Rig::start("real-claude-code-lost-pure").await;
     *rig.provider.execution_modes.lock().unwrap() = vec![(
@@ -3258,12 +3257,13 @@ async fn real_claude_code_restart_sends_a_lost_pure_call_again_once() {
     *rig.provider.tool_gate.lock().unwrap() = Some(gate.clone());
     let binding = rig.binding("cc-lost-pure");
     let reference = binding.session_ref().unwrap();
-    rig.start_run(
-        &binding,
-        json!({"prompt": "[[script:cc-echo]] read with echo", "send_id": "cc-1",
-            "model": model(), "plan": plan()}),
-    )
-    .await;
+    let run = rig
+        .start_run(
+            &binding,
+            json!({"prompt": "[[script:cc-echo]] read with echo", "send_id": "cc-1",
+                "model": model(), "plan": plan()}),
+        )
+        .await;
     let key = rig.wait_for_echoes(1).await[0].clone();
     let record = rig
         .runner
@@ -3271,21 +3271,29 @@ async fn real_claude_code_restart_sends_a_lost_pure_call_again_once() {
         .unwrap()
         .unwrap();
     assert_eq!(record.execution_mode.as_deref(), Some("pure"));
+    assert_eq!(record.state, CallState::Dispatched, "{record:?}");
+    let tool_call_id = record.tool_call_id;
     rig.restart().await;
-    // Sent again by the new start, with no request of Claude Code's asking.
-    let keys = rig.wait_for_echoes(2).await;
-    assert_eq!(keys, [key.clone(), format!("{key}#rerun-1")]);
-    gate.add_permits(10);
-    let record = rig.wait_for_record(&reference, &key, CallState::Done).await;
-    assert_eq!(record.dispatches, 2);
+    let status = settle(&rig.runner, &binding, &run, 120).await;
+    assert_eq!(status["state"], "interrupted", "{status}");
     assert_eq!(
-        record.outcome.as_ref().unwrap()["outcome"],
-        "completed",
-        "{record:?}"
+        status["indeterminate_tool_calls"],
+        json!([tool_call_id]),
+        "{status}"
     );
+    let record = rig
+        .wait_for_record(&reference, &key, CallState::Unknown)
+        .await;
+    assert_eq!(record.dispatches, 1);
+    assert_eq!(record.provider_key, key);
+    assert!(record.outcome.is_none(), "{record:?}");
+    gate.add_permits(10);
     rig.restart().await;
-    tokio::time::sleep(std::time::Duration::from_secs(8)).await;
-    assert_eq!(rig.echo_keys().len(), 2, "{:?}", rig.echo_keys());
+    let result = rig
+        .call(&binding, "run.result", json!({"run_id": run}))
+        .await;
+    assert_eq!(result["state"], "interrupted", "{result}");
+    assert_eq!(rig.echo_keys(), [key]);
 }
 
 /// A model answer, response `message`, that calls `echo` as tool call `tool_use` and
