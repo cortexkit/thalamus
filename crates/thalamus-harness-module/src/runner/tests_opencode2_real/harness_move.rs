@@ -414,6 +414,7 @@ async fn real_harness_move_opencode_to_claude_and_abort() {
         body["messages"].as_array().unwrap().len()
     );
     install_waiting_view(&views, native, &list);
+    after_pages_below_cut(&runner, &destination, &list).await;
     let accepted = call(
         &runner,
         &destination,
@@ -688,6 +689,7 @@ async fn reverse_round_trip(
     write_reverse_evidence(&samples);
 
     install_waiting_view(views, native, &list);
+    after_pages_below_cut(runner, &destination, &list).await;
     let accepted = call(
         runner,
         &destination,
@@ -841,6 +843,121 @@ async fn paged(runner: &Runner, destination: &Binding, list: &Value, tag: u64) {
     assert_eq!(
         newest["digest"], list["newest"]["digest"],
         "the move-in cursor must match Setup and notices"
+    );
+}
+
+async fn after_pages_below_cut(runner: &Runner, destination: &Binding, list: &Value) {
+    // The search indexer catches up on a moved session by paging `session.entries`
+    // with `by: after` from the start. Below the waiting view's cut that read is
+    // answered from the moved history, above it from the waiting view's window, which
+    // holds the newest moved entry the view leaves visible, so the pages must join
+    // into the move list's destination entries in order, with nothing missing or
+    // repeated. The waiting view cuts through the entry before the newest, so
+    // ordinals 1 through that cut are the below-cut history and the newest follows
+    // as the window's entry.
+    let newest_ordinal = list["newest"]["ordinal"].as_u64().unwrap();
+    assert!(
+        newest_ordinal >= 2,
+        "the moved history needs a below-cut entry and a window entry: {list}"
+    );
+    let through = newest_ordinal - 1;
+    let mut expected_below: Vec<(u64, String)> = list["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|row| {
+            let ordinal = row["entry"].as_u64()?;
+            (ordinal <= through).then(|| (ordinal, row["mid"].as_str().unwrap().to_owned()))
+        })
+        .collect();
+    expected_below.sort_by_key(|(ordinal, _)| *ordinal);
+    assert_eq!(
+        expected_below.len() as u64,
+        through,
+        "the move list leaves out a below-cut entry: {list}"
+    );
+    for (index, (ordinal, _)) in expected_below.iter().enumerate() {
+        assert_eq!(
+            *ordinal,
+            index as u64 + 1,
+            "the move list's below-cut ordinals skip: {list}"
+        );
+    }
+    let mut provider = destination.clone();
+    provider.role_versions = Some(BTreeMap::from([("compaction-runner".into(), "v1".into())]));
+    provider.principal = Some(subc_protocol::Principal::Reserved {
+        module_id: "magic-context".into(),
+    });
+    let mut after: Option<u64> = None;
+    let mut collected: Vec<(u64, String)> = Vec::new();
+    loop {
+        let select = match after {
+            None => json!({"by":"after","limit":2}),
+            Some(cursor) => json!({"by":"after","after_ordinal":cursor,"limit":2}),
+        };
+        let page = call(
+            runner,
+            &provider,
+            "session.entries",
+            json!({"select":select,"detail":"full"}),
+        )
+        .await
+        .unwrap();
+        let entries = page["entries"]
+            .as_array()
+            .unwrap_or_else(|| panic!("the after read has no entries: {page}"));
+        if entries.is_empty() {
+            break;
+        }
+        for entry in entries {
+            let ordinal = entry["ordinal"]
+                .as_u64()
+                .unwrap_or_else(|| panic!("an entry has no ordinal: {page}"));
+            let mid = entry["mid"]
+                .as_str()
+                .unwrap_or_else(|| panic!("an entry has no mid: {page}"))
+                .to_owned();
+            if let Some((last, _)) = collected.last() {
+                assert!(
+                    ordinal > *last,
+                    "the after pages came back out of order or repeated: {page}"
+                );
+            }
+            collected.push((ordinal, mid));
+        }
+        let last = entries.last().unwrap()["ordinal"].as_u64().unwrap();
+        assert_ne!(
+            Some(last),
+            after,
+            "the after read did not advance past its cursor: {page}"
+        );
+        after = Some(last);
+    }
+    assert!(
+        !collected.is_empty(),
+        "the after read from the start served no entries"
+    );
+    for (index, (ordinal, _)) in collected.iter().enumerate() {
+        assert_eq!(
+            *ordinal,
+            index as u64 + 1,
+            "an entry is missing or duplicated: {collected:?}"
+        );
+    }
+    assert_eq!(
+        collected.len() as u64,
+        newest_ordinal,
+        "the after read missed the window's entries: {collected:?}"
+    );
+    assert_eq!(
+        &collected[..through as usize],
+        &expected_below[..],
+        "the entries below the cut differ from the move list"
+    );
+    assert_eq!(
+        collected.last().unwrap().1,
+        list["newest"]["mid"].as_str().unwrap(),
+        "the window's newest differs from the move list"
     );
 }
 
