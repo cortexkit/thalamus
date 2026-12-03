@@ -1,0 +1,35 @@
+{
+  "account_id": "7c4e2a91-3b5d-4f60-8e17-a2c9d04b6f35",
+  "attempt_id": "f482a3ba-8839-4efe-bd83-f2c7251096a3",
+  "cache": {
+    "ttl_ms": 300000
+  },
+  "charge_basis": "subscription_included",
+  "credential_id": "[\"local\",\"46dd79b495221d3045e03520789772e1bbfba1a88da14722388f12661e4edfe0\",\"64a67bee-81f6-3ca8-27ec-899f1f37d807\",1]",
+  "fallback": {
+    "by": "client",
+    "category": "cyber",
+    "cause": "round",
+    "host_request_id": "90043fe7-bb61-4011-b814-98b7f939e79c",
+    "requested_model": "claude-opus-5-5",
+    "role": "answer",
+    "round": {
+      "steps": 10,
+      "steps_left": 8
+    }
+  },
+  "kind": "billing",
+  "model": "claude-opus-4-8",
+  "outcome": "completed",
+  "provider": "anthropic",
+  "provider_request_id": "req_bill_round",
+  "provider_response_id": "msg_58668f49-d15e-45e9-92eb-994a26fb4b68",
+  "request_kind": "primary",
+  "status": 200,
+  "usage": {
+    "cache_read": 5,
+    "cache_write": 222,
+    "input": 11,
+    "output": 29
+  }
+}

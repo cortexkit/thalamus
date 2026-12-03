@@ -215,8 +215,11 @@ deletion rule below.
   gateway reports each request it forwarded, with Anthropic's `request-id` as
   `step_ref`. OpenCode 2's and Pi's auth plugins send a `billing` report through the
   routing accessor; `primary` reports wait in `runner_payer_queue` for their stored row
-  (OpenCode 2 by usage, Pi by the provider's response id), and every other kind goes
-  out at once with its own `usage_json`.
+  (OpenCode 2 by usage, Pi by the provider's response id), and every other
+  kind goes out at once with its own `usage_json`. If a request had several physical
+  sends, the one whose reply is stored takes the transcript row; other sends keep
+  their own usage. OpenCode's transcript model is the requested model; the matched
+  payer row keeps the serving model from the billing report.
   OpenCode 2 and Pi `main` rows carry SQL NULL in `usage_json` unless the billing
   report supplies both cache-write lifetime counts. With both present, the value is
   exactly `{"cache_write_5m_tokens": N, "cache_write_1h_tokens": M}`: two non-negative

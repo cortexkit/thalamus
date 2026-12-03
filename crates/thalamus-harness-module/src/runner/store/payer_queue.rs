@@ -295,13 +295,18 @@ impl Tx<'_> {
             .collect()
     }
 
-    /// Send `group`'s rows to the outbox, its report at `last` ending as `end`, and take
+    /// Send `group`'s rows to the outbox, its report at `selected` ending as `end`, and take
     /// the group out of the queue.
-    fn payer_resolve(&self, group: &[Queued], last: usize, end: End<'_>) -> rusqlite::Result<()> {
+    fn payer_resolve(
+        &self,
+        group: &[Queued],
+        selected: usize,
+        end: End<'_>,
+    ) -> rusqlite::Result<()> {
         let Some(first) = group.first() else {
             return Ok(());
         };
-        self.payer_out(&matching::group_rows(group, last, end))?;
+        self.payer_out(&matching::group_rows(group, selected, end))?;
         self.tx.execute(
             "DELETE FROM harness_runner_payer_report WHERE session_ref=?1 AND request_group=?2",
             params![self.session_ref, first.group],
@@ -376,18 +381,33 @@ impl Tx<'_> {
 
     fn opencode2_step(&self, payer: &Payer, mid: &str, row: &Value) -> rusqlite::Result<StepCache> {
         let groups = matching::groups(self.payer_queued()?);
+        let response_id = row["provider_response_id"]
+            .as_str()
+            .filter(|id| !id.is_empty());
         let row = RowCounts::opencode2(row);
-        match matching::on_row(&groups, &row) {
+        match matching::on_row(&groups, &row, response_id) {
             Decision::Nothing => Ok(StepCache::NoReport),
-            Decision::Matched { group, leftovers } => {
+            Decision::Matched {
+                group,
+                report,
+                agreeing,
+                leftovers,
+            } => {
                 let mut cache = StepCache::NoReport;
                 for members in &groups {
                     let id = members[0].group;
                     if leftovers.contains(&id) {
                         self.payer_resolve(members, members.len() - 1, End::Leftover)?;
                     } else if id == group {
-                        cache = StepCache::matched(&members[members.len() - 1].report);
-                        self.payer_resolve(members, members.len() - 1, End::Matched(mid))?;
+                        let selected = &members[report].report;
+                        if agreeing > 1 {
+                            tracing::warn!(target: "payer", session = %self.session_ref, message = %mid,
+                                attempt_id = %selected.attempt_id, agreeing,
+                                matched_response_id = response_id.is_some_and(|id| selected.provider_response_id.as_deref() == Some(id)),
+                                "multiple billing reports agree with the stored row; selected one send");
+                        }
+                        cache = StepCache::matched(selected);
+                        self.payer_resolve(members, report, End::Matched(mid))?;
                     }
                 }
                 Ok(cache)

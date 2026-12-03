@@ -512,24 +512,127 @@ fn a_row_takes_the_oldest_group_that_agrees_on_every_count_it_gives() {
     ]);
     assert_eq!(groups[0][0].report.attempt_id, "a", "oldest group first");
     assert_eq!(
-        matching::on_row(&groups, &counts(5, 6)),
+        matching::on_row(&groups, &counts(5, 6), None),
         Decision::Matched {
             group: 1,
+            report: 0,
+            agreeing: 1,
             leftovers: vec![]
         }
     );
     assert_eq!(
-        matching::on_row(&groups, &counts(7, 8)),
+        matching::on_row(&groups, &counts(7, 8), None),
         Decision::Matched {
             group: 2,
+            report: 0,
+            agreeing: 1,
             leftovers: vec![1]
         },
         "a group older than the row's is a leftover"
     );
     assert_eq!(
-        matching::on_row(&groups, &counts(5, 9)),
+        matching::on_row(&groups, &counts(5, 9), None),
         Decision::Mismatch { group: 1 },
         "no agreeing group: the oldest goes out unmatched"
+    );
+}
+
+#[test]
+fn opencode_a_failed_refusal_retry_does_not_own_the_refused_reply() {
+    let refused = read(
+        serde_json::from_str(include_str!(
+            "../../tests/fixtures/payer-refusal-2.18/oc2/refused-no-retry/01-refused-attempt.json"
+        ))
+        .unwrap(),
+    );
+    let failed = read(
+        serde_json::from_str(include_str!(
+            "../../tests/fixtures/payer-refusal-2.18/oc2/refused-no-retry/02-failed-retry.json"
+        ))
+        .unwrap(),
+    );
+    let groups = matching::groups(vec![queued(1, 1, refused), queued(1, 2, failed)]);
+    let row = RowCounts::opencode2(&json!({"model": {"id": "claude-opus-5-5"}, "tokens": {
+        "input": 11, "output": 17, "cache": {"read": 5, "write": 222}, "reasoning": 0
+    }}));
+    assert_eq!(
+        matching::on_row(&groups, &row, None),
+        Decision::Matched {
+            group: 1,
+            report: 0,
+            agreeing: 1,
+            leftovers: vec![],
+        },
+        "the refused source report, not the failed retry, supplies the stored reply"
+    );
+    let rows = matching::group_rows(&groups[0], 0, End::Matched("msg_refused_reply"));
+    assert_eq!(rows[0].request_kind, kinds::MAIN);
+    assert_eq!(rows[0].model, "claude-opus-5-5");
+    assert_eq!(rows[0].step_ref.as_deref(), Some("msg_refused_reply"));
+    assert_eq!(rows[0].usage_json, None);
+    assert_eq!(rows[1].request_kind, kinds::FAILED_BEFORE_ROW);
+    assert_eq!(rows[1].model, "claude-opus-4-8");
+    assert_eq!(rows[1].step_ref, None);
+    assert_eq!(rows[1].usage_json.as_deref(), Some(report::NO_COUNTS));
+}
+
+#[test]
+fn opencode_joins_the_credited_serving_model_even_when_the_row_names_the_requested_model() {
+    let refused = read(
+        serde_json::from_str(include_str!(
+            "../../tests/fixtures/payer-refusal-2.18/oc2/credited-retry/01-refused-attempt.json"
+        ))
+        .unwrap(),
+    );
+    let credited = read(
+        serde_json::from_str(include_str!(
+            "../../tests/fixtures/payer-refusal-2.18/oc2/credited-retry/02-credited-retry.json"
+        ))
+        .unwrap(),
+    );
+    let groups = matching::groups(vec![queued(1, 1, refused), queued(1, 2, credited)]);
+    let row = RowCounts::opencode2(&json!({"model": {"id": "claude-opus-5-5"}, "tokens": {
+        "input": 9, "output": 29, "cache": {"read": 277, "write": 0}, "reasoning": 0
+    }}));
+    assert_eq!(
+        matching::on_row(&groups, &row, None),
+        Decision::Matched {
+            group: 1,
+            report: 1,
+            agreeing: 1,
+            leftovers: vec![]
+        }
+    );
+    let rows = matching::group_rows(&groups[0], 1, End::Matched("msg_credited_reply"));
+    assert_eq!(rows[0].request_kind, kinds::RESEND_FIRST_ATTEMPT);
+    assert_eq!(rows[0].model, "claude-opus-5-5");
+    assert_eq!(rows[1].request_kind, kinds::MAIN);
+    assert_eq!(rows[1].model, "claude-opus-4-8");
+    assert_eq!(rows[1].step_ref.as_deref(), Some("msg_credited_reply"));
+}
+
+#[test]
+fn opencode_ties_use_the_response_id_before_the_latest_attempt() {
+    let mut first = with_usage("first", json!({"input": 5, "output": 6}));
+    first.provider_response_id = Some("msg_first".into());
+    let mut last = with_usage("last", json!({"input": 5, "output": 6}));
+    last.provider_response_id = Some("msg_last".into());
+    last.attempt = 2;
+    let groups = matching::groups(vec![queued(1, 1, first), queued(1, 2, last)]);
+    let expected = |report| Decision::Matched {
+        group: 1,
+        report,
+        agreeing: 2,
+        leftovers: vec![],
+    };
+    assert_eq!(
+        matching::on_row(&groups, &counts(5, 6), Some("msg_first")),
+        expected(0)
+    );
+    assert_eq!(matching::on_row(&groups, &counts(5, 6), None), expected(1));
+    assert_eq!(
+        matching::on_row(&groups, &counts(5, 7), Some("msg_first")),
+        Decision::Mismatch { group: 1 }
     );
 }
 
@@ -537,9 +640,11 @@ fn a_row_takes_the_oldest_group_that_agrees_on_every_count_it_gives() {
 fn a_zero_count_row_matches_only_a_lone_group() {
     let one = matching::groups(vec![queued(1, 1, with_usage("a", json!({"input": 5})))]);
     assert_eq!(
-        matching::on_row(&one, &RowCounts::default()),
+        matching::on_row(&one, &RowCounts::default(), None),
         Decision::Matched {
             group: 1,
+            report: 0,
+            agreeing: 0,
             leftovers: vec![]
         }
     );
@@ -548,10 +653,13 @@ fn a_zero_count_row_matches_only_a_lone_group() {
         queued(2, 2, with_usage("b", json!({"input": 6}))),
     ]);
     assert_eq!(
-        matching::on_row(&two, &RowCounts::default()),
+        matching::on_row(&two, &RowCounts::default(), None),
         Decision::Nothing
     );
-    assert_eq!(matching::on_row(&[], &counts(1, 1)), Decision::Nothing);
+    assert_eq!(
+        matching::on_row(&[], &counts(1, 1), None),
+        Decision::Nothing
+    );
 }
 
 #[test]

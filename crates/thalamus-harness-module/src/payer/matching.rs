@@ -4,11 +4,14 @@
 //! The module keeps, per session, a queue of the reports still waiting for their row (in
 //! the runner store, `runner::store::payer_queue`). A report joins a request group by its
 //! `attempt`: attempt 1 starts a new request, a higher one is a retry of the newest
-//! request. A group's final report is its last-received one, which is the attempt whose
-//! reply OpenCode stored; the earlier ones are `resend_first_attempt` rows.
+//! request. The send whose reply the host stored is `main`; the other sends have no
+//! transcript row and keep their own usage.
 //!
 //! - **OpenCode 2** stores no provider id on its rows, so a stored assistant row takes the
-//!   oldest group whose final report agrees with its normalized counts. Older
+//!   oldest group with a report that agrees with its normalized counts. OpenCode stores
+//!   the requested model, not necessarily the serving model. The reply can be an earlier
+//!   send: a failed retry can leave the original refusal visible. When multiple sends
+//!   agree, prefer the matching response id if known, otherwise the latest attempt. Older
 //!   groups are leftovers: requests that never got a row (an abort, a cut stream), or a
 //!   report that came after its row. Without leftovers going out, one of them would shift
 //!   every later match in the session by one. When no group agrees, the oldest group's
@@ -19,7 +22,8 @@
 //!   OpenCode 2.2.3 (`core/src/session/usage.ts`) stores non-cached input and separates
 //!   output from reasoning, clamping output at zero. Compare total input including
 //!   cache reads and writes; check reported cache counts and reasoning individually.
-//!   Output is checked only when the report states whether it includes reasoning:
+//!   Output is checked when the row has no separate reasoning count or the report
+//!   states whether it includes reasoning:
 //!   included output is the row's output plus reasoning, or at most its reasoning when
 //!   the row's output was clamped. Excluded output compares directly. Anthropic's
 //!   iteration counts are already summed in the reported usage and the stored row.
@@ -100,6 +104,7 @@ pub(crate) fn agrees(report: &Report, row: &RowCounts) -> bool {
     let stored_input =
         u128::from(row.input) + u128::from(row.cache_read) + u128::from(row.cache_write);
     let output_agrees = match (total.output, total.reasoning_included_in_output) {
+        (Some(output), None) if row.reasoning == 0 => output == row.output,
         (Some(output), Some(true)) if row.output == 0 && row.reasoning > 0 => {
             output <= row.reasoning
         }
@@ -134,16 +139,25 @@ pub(crate) fn groups(mut queued: Vec<Queued>) -> Vec<Vec<Queued>> {
 pub(crate) enum Decision {
     /// The queue holds nothing the row can take.
     Nothing,
-    /// Group `group` is the row's: its final report becomes the matched `main` row. The
-    /// older groups in `leftovers` go out as leftovers.
-    Matched { group: i64, leftovers: Vec<i64> },
+    /// Report `report` in `group` is the matched `main` row. The older groups in
+    /// `leftovers` go out as leftovers.
+    Matched {
+        group: i64,
+        report: usize,
+        agreeing: usize,
+        leftovers: Vec<i64>,
+    },
     /// No group agrees: the oldest, `group`, goes out unmatched.
     Mismatch { group: i64 },
 }
 
 /// The decision for an OpenCode 2 row holding `row`, against the session's `groups`
 /// ([`groups`]).
-pub(crate) fn on_row(groups: &[Vec<Queued>], row: &RowCounts) -> Decision {
+pub(crate) fn on_row(
+    groups: &[Vec<Queued>],
+    row: &RowCounts,
+    response_id: Option<&str>,
+) -> Decision {
     let Some(oldest) = groups.first() else {
         return Decision::Nothing;
     };
@@ -153,17 +167,38 @@ pub(crate) fn on_row(groups: &[Vec<Queued>], row: &RowCounts) -> Decision {
         return match groups {
             [only] => Decision::Matched {
                 group: only[0].group,
+                report: only.len() - 1,
+                agreeing: 0,
                 leftovers: Vec::new(),
             },
             _ => Decision::Nothing,
         };
     }
-    let found = groups
-        .iter()
-        .position(|group| group.last().is_some_and(|last| agrees(&last.report, row)));
+    let found = groups.iter().enumerate().find_map(|(at, group)| {
+        let mut agreeing = 0;
+        let (report, _) = group
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| {
+                let agrees = agrees(&item.report, row);
+                agreeing += usize::from(agrees);
+                agrees
+            })
+            .max_by_key(|(_, item)| {
+                (
+                    response_id
+                        .is_some_and(|id| item.report.provider_response_id.as_deref() == Some(id)),
+                    item.report.attempt,
+                    item.arrival,
+                )
+            })?;
+        Some((at, report, agreeing))
+    });
     match found {
-        Some(at) => Decision::Matched {
+        Some((at, report, agreeing)) => Decision::Matched {
             group: groups[at][0].group,
+            report,
+            agreeing,
             leftovers: groups[..at].iter().map(|group| group[0].group).collect(),
         },
         None => Decision::Mismatch {
@@ -183,15 +218,15 @@ pub(crate) enum End<'a> {
     Leftover,
 }
 
-/// The payer rows of `group` (in arrival order), its report at `last` ending as `end`.
-/// Every other report of the group is an earlier attempt of the same request.
-pub(crate) fn group_rows(group: &[Queued], last: usize, end: End<'_>) -> Vec<Row> {
+/// The payer rows of `group` (in arrival order), its report at `selected` ending as `end`.
+/// Every other report is a send of the same request with no transcript row of its own.
+pub(crate) fn group_rows(group: &[Queued], selected: usize, end: End<'_>) -> Vec<Row> {
     group
         .iter()
         .enumerate()
         .map(|(at, item)| {
             let (report, harness, session) = (&item.report, &item.harness, &item.session);
-            if at != last {
+            if at != selected {
                 return Row::row_less(report, harness, session, kinds::RESEND_FIRST_ATTEMPT);
             }
             match end {

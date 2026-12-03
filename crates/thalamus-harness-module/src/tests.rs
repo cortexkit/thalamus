@@ -8,6 +8,7 @@ use thalamus_harness::ledger::*;
 #[path = "../tests/support/loader_versions.rs"]
 pub(crate) mod loader_versions;
 pub(crate) mod model_failure;
+pub(crate) mod payer_refusal;
 pub(crate) mod read_tool;
 pub(crate) mod say_live;
 #[path = "../tests/support/scratch.rs"]

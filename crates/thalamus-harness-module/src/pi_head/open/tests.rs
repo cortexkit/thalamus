@@ -157,6 +157,7 @@ const TEST_SESSION_FILE: &str = "C:/must-not-be-opened/pi.jsonl";
 
 mod loader;
 mod not_delivered;
+mod payer_refusal_fallback;
 pub(crate) fn fixture() -> Fixture {
     fixture_with(|handle| Arc::new(handle))
 }
@@ -1656,6 +1657,17 @@ async fn start_real_pi_capturing(
     model: (&str, &str),
     raw: bool,
 ) -> RealPi {
+    start_real_pi_configured(f, extra, cwd, model, raw, |_| {}).await
+}
+
+async fn start_real_pi_configured(
+    f: &Fixture,
+    extra: &[std::ffi::OsString],
+    cwd: Option<&Path>,
+    model: (&str, &str),
+    raw: bool,
+    configure: impl FnOnce(&mut Value),
+) -> RealPi {
     let pi = std::env::var("PI_BIN").expect("PI_BIN names the pi binary");
     // The module's warnings, such as a refused Pi request, print with the test output.
     let _ = tracing_subscriber::fmt()
@@ -1694,29 +1706,26 @@ async fn start_real_pi_capturing(
     #[cfg(windows)]
     broca_owner_only::create_dir(&root.path().join("sessions")).unwrap();
     let agent = root.path().join("agent");
-    std::fs::write(
-        agent.join("models.json"),
-        json!({"providers": {"probe": {
-            "baseUrl": format!("http://127.0.0.1:{port}/v1"), "api": "openai-completions",
-            "apiKey": "probe-key",
-            "models": [{"id": "probe", "name": "probe", "contextWindow": 32768, "maxTokens": 1024,
-                "input": ["text", "image"], "reasoning": false},
-                // A second model, so a test can start a run on another route.
-                {"id": "probe-b", "name": "probe-b", "contextWindow": 32768, "maxTokens": 1024,
-                "input": ["text"], "reasoning": false},
-                // A model that thinks, so a test can change the thinking level a head
-                // runs at on the same route.
-                {"id": "probe-think", "name": "probe-think", "contextWindow": 32768,
-                "maxTokens": 1024, "input": ["text"], "reasoning": true}],
-        }, "claude": {
-            "baseUrl": format!("http://127.0.0.1:{port}"), "api": "anthropic-messages",
-            "apiKey": "probe-key",
-            "models": [{"id": "claude-opus-5-5", "name": "Opus 5.5", "contextWindow": 32768,
-                "maxTokens": 1024, "input": ["text"], "reasoning": true}],
-        }}})
-        .to_string(),
-    )
-    .unwrap();
+    let mut models = json!({"providers": {"probe": {
+        "baseUrl": format!("http://127.0.0.1:{port}/v1"), "api": "openai-completions",
+        "apiKey": "probe-key",
+        "models": [{"id": "probe", "name": "probe", "contextWindow": 32768, "maxTokens": 1024,
+            "input": ["text", "image"], "reasoning": false},
+            // A second model, so a test can start a run on another route.
+            {"id": "probe-b", "name": "probe-b", "contextWindow": 32768, "maxTokens": 1024,
+            "input": ["text"], "reasoning": false},
+            // A model that thinks, so a test can change the thinking level a head
+            // runs at on the same route.
+            {"id": "probe-think", "name": "probe-think", "contextWindow": 32768,
+            "maxTokens": 1024, "input": ["text"], "reasoning": true}],
+    }, "claude": {
+        "baseUrl": format!("http://127.0.0.1:{port}"), "api": "anthropic-messages",
+        "apiKey": "probe-key",
+        "models": [{"id": "claude-opus-5-5", "name": "Opus 5.5", "contextWindow": 32768,
+            "maxTokens": 1024, "input": ["text"], "reasoning": true}],
+    }}});
+    configure(&mut models);
+    std::fs::write(agent.join("models.json"), models.to_string()).unwrap();
     std::fs::write(
         agent.join("settings.json"),
         json!({"defaultProvider": model.0, "defaultModel": model.1, "cacheWarming": "off",
