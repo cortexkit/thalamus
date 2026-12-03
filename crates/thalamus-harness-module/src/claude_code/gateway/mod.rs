@@ -1080,16 +1080,18 @@ async fn serve(
                     None => (request.body.as_slice(), rendering),
                 };
                 spent.view = Spent::lap(&mut mark);
-                media = top
-                    .media_limits
-                    .as_deref()
-                    .and_then(media::Limits::from_value)
-                    .map(|limits| {
-                        (
-                            limits,
-                            compacted.as_ref().map(|compacted| compacted.mids.clone()),
-                        )
-                    });
+                if crate::runner::media_limits::ENABLED {
+                    media = top
+                        .media_limits
+                        .as_deref()
+                        .and_then(media::Limits::from_value)
+                        .map(|limits| {
+                            (
+                                limits,
+                                compacted.as_ref().map(|compacted| compacted.mids.clone()),
+                            )
+                        });
+                }
                 causes = Some((
                     top.system.clone(),
                     Value::Array(top.tools.clone()),
@@ -1392,9 +1394,11 @@ async fn serve(
         response.headers(),
     );
     // A 400's body is read for the provider's words on a length refusal; a 401 or 403 from
-    // a company gateway for its code. Every other response streams through unread.
+    // a company gateway for its code. With media limits enabled, a 413's body can
+    // also identify a media refusal. Other responses stream through unread.
     let (response, provider_code, too_long, media) = if status == StatusCode::BAD_REQUEST
-        || crate::neutral::media_refusal::observes_status(status.as_u16())
+        || (crate::runner::media_limits::ENABLED
+            && crate::neutral::media_refusal::observes_status(status.as_u16()))
     {
         let (response, too_long, media) = refused::limit_refusal(response).await?;
         (response, None, too_long, media)
@@ -1414,11 +1418,13 @@ async fn serve(
             .sessions
             .provider_refused_as_too_long(&hosted.session_ref, message);
     }
-    state.sessions.provider_media_answered(
-        &hosted.session_ref,
-        status.as_u16(),
-        media.map(|media| (media.message, media.over)),
-    );
+    if crate::runner::media_limits::ENABLED {
+        state.sessions.provider_media_answered(
+            &hosted.session_ref,
+            status.as_u16(),
+            media.map(|media| (media.message, media.over)),
+        );
+    }
     state.sessions.provider_answered(
         &hosted.session_ref,
         status.as_u16(),

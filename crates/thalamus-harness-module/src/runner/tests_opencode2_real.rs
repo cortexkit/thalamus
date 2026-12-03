@@ -14808,20 +14808,25 @@ async fn real_opencode2_tool_result_media_sizes_respect_the_session_boundary() {
     let new = images(&rig, &reference, "post-boundary").await;
     assert_eq!(new.len(), 2, "{new:?}");
     assert_eq!(new[0], old[0]);
-    assert_eq!(new[1].1["size"], 70);
-    assert_eq!(new[1].1["width"], 1);
-    assert_eq!(new[1].1["height"], 1);
+    if cfg!(feature = "test-support") {
+        assert_eq!(new[1].1["size"], 70);
+        assert_eq!(new[1].1["width"], 1);
+        assert_eq!(new[1].1["height"], 1);
+    } else {
+        assert_eq!(new[1].1, old[0].1);
+    }
     let boundary = |rig: &Rig| {
         rig.store.with_conn(|db| db.query_row(
             "SELECT json_extract(record,'$.media_size_boundary') FROM harness_runner_session WHERE session_ref=?1",
             [&reference], |row| row.get::<_, Option<i64>>(0),
         )).unwrap()
     };
-    let stored = boundary(&rig).expect("the first new entry fixed the boundary");
+    let stored = boundary(&rig);
+    assert_eq!(stored.is_some(), cfg!(feature = "test-support"));
     rig.restart().await;
     // The restarted module can keep the worker parked until its next send.
     // The boundary remains readable while no host is serving the transcript.
-    assert_eq!(boundary(&rig), Some(stored));
+    assert_eq!(boundary(&rig), stored);
     rig.running.shutdown().await;
 }
 

@@ -6,6 +6,22 @@ use tokio::sync::oneshot;
 
 type Pause = (oneshot::Sender<()>, oneshot::Receiver<()>);
 
+fn expected_prefixes() -> Value {
+    if cfg!(feature = "test-support") {
+        json!([
+            FACT,
+            PRESERVED_REASONING,
+            IMAGE_COUNT,
+            IMAGE_EDGE,
+            REQUEST_BYTES,
+            IMAGE_BYTES,
+            IMAGE_FORMATS
+        ])
+    } else {
+        json!([FACT, PRESERVED_REASONING])
+    }
+}
+
 #[derive(Default)]
 pub(crate) struct Fusiform {
     pub fact: Mutex<Option<bool>>,
@@ -36,18 +52,7 @@ impl Transport for Fusiform {
         let version = self.version.load(Ordering::SeqCst);
         let response = match body["name"].as_str() {
             Some("catalog.get") => {
-                assert_eq!(
-                    args["fact_prefixes"],
-                    json!([
-                        FACT,
-                        PRESERVED_REASONING,
-                        IMAGE_COUNT,
-                        IMAGE_EDGE,
-                        REQUEST_BYTES,
-                        IMAGE_BYTES,
-                        IMAGE_FORMATS
-                    ])
-                );
+                assert_eq!(args["fact_prefixes"], expected_prefixes());
                 let key = format!(
                     "{}/{}",
                     args["provider_id"].as_str().unwrap(),
@@ -76,6 +81,7 @@ impl Transport for Fusiform {
     }
 }
 
+#[cfg(feature = "test-support")]
 #[tokio::test]
 async fn media_catalog_facts_freeze_for_the_route_and_absence_is_unknown() {
     let harness = stand_in::fixture();
@@ -483,7 +489,7 @@ async fn effort_change_catalog_failure_is_frozen_as_false() {
     assert_eq!(
         fusiform.calls.lock().unwrap().as_slice(),
         [json!({"name":"catalog.get", "arguments":{
-        "provider_id":"anthropic", "model_id":"claude-opus-5-5", "fact_prefixes":[FACT, PRESERVED_REASONING, IMAGE_COUNT, IMAGE_EDGE, REQUEST_BYTES, IMAGE_BYTES, IMAGE_FORMATS]}})]
+         "provider_id":"anthropic", "model_id":"claude-opus-5-5", "fact_prefixes":expected_prefixes()}})]
     );
 }
 

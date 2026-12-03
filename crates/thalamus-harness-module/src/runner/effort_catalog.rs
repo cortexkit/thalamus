@@ -247,7 +247,11 @@ impl Catalog {
                 "catalog.get",
                 json!({
                     "provider_id": provider, "model_id": model,
-                    "fact_prefixes": [FACT, PRESERVED_REASONING, IMAGE_COUNT, IMAGE_EDGE, REQUEST_BYTES, IMAGE_BYTES, IMAGE_FORMATS],
+                    "fact_prefixes": if super::media_limits::ENABLED {
+                        &[FACT, PRESERVED_REASONING, IMAGE_COUNT, IMAGE_EDGE, REQUEST_BYTES, IMAGE_BYTES, IMAGE_FORMATS][..]
+                    } else {
+                        &[FACT, PRESERVED_REASONING][..]
+                    },
                 }),
             )
             .await
@@ -266,7 +270,11 @@ impl Catalog {
         let facts = ModelFacts {
             effort_change_cache: fact(FACT) == Some(true),
             preserved_reasoning: fact(PRESERVED_REASONING),
-            media: MediaFacts::from_catalog(facts),
+            media: if super::media_limits::ENABLED {
+                MediaFacts::from_catalog(facts)
+            } else {
+                MediaFacts::default()
+            },
         };
         let mut state = self.state.lock().unwrap();
         // A poll or event can invalidate an in-flight read. Never give a run a true
@@ -341,6 +349,9 @@ impl Runner {
         provider: &str,
         model: &str,
     ) -> Option<Box<ServingFacts>> {
+        if !super::media_limits::ENABLED {
+            return None;
+        }
         let facts = self
             .effort_catalog
             .get()?

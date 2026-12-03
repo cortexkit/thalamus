@@ -3572,7 +3572,9 @@ impl Runner {
                 .find_map(|error| super::compaction::length_refusal_of(Some(error)));
             // The Claude gateway already asks for a smaller view when it reads
             // the upstream refusal body.
-            let media = if session.harness == crate::claude_code::HARNESS {
+            let media = if !super::media_limits::ENABLED
+                || session.harness == crate::claude_code::HARNESS
+            {
                 None
             } else {
                 ended_errors.find_map(crate::neutral::media_refusal::of_run)

@@ -1063,6 +1063,7 @@ async fn a_closed_endpoint_refuses_every_route_before_its_handler() {
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
 
+#[cfg(feature = "test-support")]
 #[tokio::test]
 async fn pi_media_step_refusal_ends_with_the_named_limit() {
     let f = fixture();

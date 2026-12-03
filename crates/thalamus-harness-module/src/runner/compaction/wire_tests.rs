@@ -121,6 +121,103 @@ async fn pi_setup_declares_the_serving_models_catalog_rule() {
     }
 }
 
+#[cfg(not(feature = "test-support"))]
+#[tokio::test]
+async fn media_limits_off_preserves_legacy_compaction_and_hook_bytes() {
+    use crate::runner::effort_catalog::{tests::Fusiform, Catalog};
+    use cortexkit_role_compaction::part::{FileMedia, Part, PartBody};
+    use std::sync::{atomic::Ordering, Arc};
+
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+    let shape = Shape::Opencode2;
+    let mut rows = shape.turns(0, 2, 1, 1_000);
+    rows[0]["files"] = json!([{"mime":"image/png", "data":PNG, "source":{"type":"inline"}}]);
+    let mid = rows[0]["id"].clone();
+    let mut rig = Rig::new(shape, rows).await;
+    rig.index();
+    let fusiform = Arc::new(Fusiform::default());
+    fusiform
+        .media
+        .lock()
+        .unwrap()
+        .insert("limit.images_per_request".into(), json!(0));
+    rig.runner.set_effort_catalog(Catalog::new(fusiform));
+    rig.mc.unrecorded.store(false, Ordering::Relaxed);
+    rig.mc
+        .provides
+        .lock()
+        .unwrap()
+        .push(cortexkit_role_compaction::COMPACTION_MEDIA_LIMITS_PROVIDES.into());
+
+    let mut surface_reply = json!({"managed":true});
+    rig.runner
+        .answer_media_limits_if_full(&rig.key, &mut surface_reply)
+        .await;
+    assert_eq!(surface_reply.to_string(), r#"{"managed":true}"#);
+    assert!(rig.runner.request_media_limits(&rig.key).await.is_none());
+    let mut ask = json!({"ask":"media_over_limit", "request_bytes":1000,
+        "media_over":[{"limit":"count", "value":0, "actual":1}],
+        "inventory":[{"mid":mid, "part":"media:0", "wire_bytes":130}]});
+    rig.host.messages.store(0, Ordering::Relaxed);
+    for phase in ["first", "fallback"] {
+        ask["phase"] = json!(phase);
+        let answer = rig.runner.answer_media_step_wire(&rig.key, &ask).await;
+        assert_eq!(answer.to_string(), r#"{"refused":"invalid_request"}"#);
+    }
+    assert_eq!(rig.host.messages.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        rig.runner
+            .transcript_reads_from_start
+            .load(Ordering::Relaxed),
+        0
+    );
+    assert!(rig.mc.calls_to("compaction.ride").is_empty());
+
+    let (system, tools) = surface();
+    rig.step(&system, &tools).await;
+    let setup = rig.mc.calls_to("compaction.setup").pop().unwrap();
+    assert!(setup["params"]["rules"].get("media").is_none());
+    assert_eq!(
+        setup["params"]["detects"],
+        json!([
+            "model_change",
+            "effort_change",
+            "surface_change",
+            "over_limit"
+        ])
+    );
+    let record = rig
+        .runner
+        .store
+        .read(&rig.key, |tx| tx.session::<Value>())
+        .unwrap()
+        .unwrap();
+    assert!(record.get("serving_facts").is_none());
+    assert!(record.get("media_size_boundary").is_none());
+    let session = rig.runner.session(&rig.key).unwrap().unwrap();
+    let (_, entries, _) = rig
+        .runner
+        .compaction_transcript(&rig.key, &session)
+        .await
+        .unwrap();
+    let part = entries[0]
+        .parts
+        .iter()
+        .find(|part| matches!(part.body, PartBody::File(_)))
+        .unwrap();
+    // The legacy OpenCode descriptor for a user file includes the decoded size,
+    // but no dimensions.
+    let legacy = Part::new(
+        "file:0",
+        PartBody::File(FileMedia::inline("image/png", Some(70))),
+    );
+    assert_eq!(
+        serde_json::to_vec(part).unwrap(),
+        serde_json::to_vec(&legacy).unwrap()
+    );
+}
+
+#[cfg(feature = "test-support")]
 #[tokio::test]
 async fn media_setup_is_projected_and_a_held_media_ride_applies_its_view() {
     use crate::runner::effort_catalog::{tests::Fusiform, Catalog};
@@ -335,6 +432,7 @@ async fn media_setup_is_projected_and_a_held_media_ride_applies_its_view() {
     }
 }
 
+#[cfg(feature = "test-support")]
 fn index_media_history(rig: &Rig) {
     // The usual fixture indexes every row as a user message. The media tail
     // needs actual assistant roles, as the real host intake records them.
@@ -365,6 +463,7 @@ struct SetupWarning {
     fields: std::collections::BTreeMap<String, String>,
 }
 
+#[cfg(feature = "test-support")]
 #[tokio::test]
 async fn media_reply_search_does_not_read_past_its_bounded_index_tail() {
     use std::sync::atomic::Ordering;

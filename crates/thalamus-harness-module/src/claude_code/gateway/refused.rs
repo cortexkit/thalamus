@@ -33,7 +33,11 @@ pub(super) async fn limit_refusal(
         .map_err(|_| super::Refusal::upstream("the provider's refusal was not read in time"))?
         .map_err(|_| super::Refusal::upstream("the provider's refusal could not be read"))?
         .to_bytes();
-    let media = media_refusal::parse(parts.status.as_u16(), &bytes);
+    let media = if crate::runner::media_limits::ENABLED {
+        media_refusal::parse(parts.status.as_u16(), &bytes)
+    } else {
+        None
+    };
     let message = if media.is_none() && parts.status == hyper::StatusCode::BAD_REQUEST {
         serde_json::from_slice::<serde_json::Value>(&bytes)
             .ok()

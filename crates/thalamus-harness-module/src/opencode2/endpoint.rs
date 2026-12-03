@@ -980,6 +980,11 @@ impl Endpoint {
     ) -> Result<Value, &'static str> {
         match path {
             SURFACE => {
+                if !crate::runner::media_limits::ENABLED
+                    && value["ask"] == crate::runner::media_limits::REASON
+                {
+                    return Err("invalid_request");
+                }
                 let step = value["step"] == true;
                 // Each phase of a model request's answer is timed and logged once, however
                 // the answer returns, so a slow step shows which phase it waited on.
@@ -1009,7 +1014,7 @@ impl Endpoint {
                     }
                     phases.mark("bring_in");
                 }
-                if value.get("ask").is_some() {
+                if crate::runner::media_limits::ENABLED && value.get("ask").is_some() {
                     if !step {
                         return Ok(
                             json!({"media_outcome":"refused", "refused":"invalid_media_ask"}),
@@ -2074,6 +2079,7 @@ mod tests {
         assert!(body.get("step").is_none(), "{body}");
     }
 
+    #[cfg(feature = "test-support")]
     #[tokio::test]
     async fn opencode2_media_step_refusal_ends_with_the_named_limit() {
         let f = request_fixture(json!({})).await;

@@ -1134,6 +1134,11 @@ impl Endpoint {
         session: &str,
         value: &Value,
     ) -> Result<Value, &'static str> {
+        if !crate::runner::media_limits::ENABLED
+            && value["ask"] == crate::runner::media_limits::REASON
+        {
+            return Err("invalid_request");
+        }
         // Each phase of the answer is timed and logged once, however it returns, under
         // Pi's own session id as the render line is.
         let mut phases = crate::logging::StepPhases::new(session, true);
@@ -1157,7 +1162,7 @@ impl Endpoint {
             Err(reason) => return Ok(json!({"refused": reason})),
         }
         phases.mark("bring_in");
-        if value.get("ask").is_some() {
+        if crate::runner::media_limits::ENABLED && value.get("ask").is_some() {
             return Ok(self.runner.answer_media_step_wire(reference, value).await);
         }
         let limits = self

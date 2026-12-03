@@ -1632,6 +1632,26 @@ async fn another_400_is_not_taken_for_a_length_refusal() {
     assert!(rig.sessions.too_long.lock().unwrap().is_empty());
 }
 
+#[cfg(not(feature = "test-support"))]
+#[tokio::test]
+async fn media_limits_off_passes_a_413_through_without_buffering_it() {
+    let rig = rig().await;
+    let mut body = include_bytes!(
+        "../../../test-vectors/provider-media-refusals-v1/anthropic-request-bytes-413.json"
+    )
+    .to_vec();
+    // A body larger than the refusal reader accepts must still get through.
+    body.resize(1024 * 1024 + 1, b' ');
+    rig.provider.replies.lock().unwrap().push_back(Reply {
+        status: 413,
+        headers: vec![("content-type", "application/json".to_owned())],
+        body: body.clone(),
+    });
+    let answer = rig.send_captured(&main_requests()[0], |_| {}).await;
+    assert_eq!(answer.status.as_u16(), 413);
+    assert_eq!(answer.body, body);
+}
+
 /// The account the gateway chose itself, in the absence of a router, was never
 /// routing's choice, so nothing about it is reported: not its rate limit, not its quota.
 #[tokio::test]
@@ -2080,10 +2100,41 @@ async fn a_request_under_its_media_limits_asks_nothing() {
     assert!(rig.sessions.media_asks.lock().unwrap().is_empty());
 }
 
+#[cfg(not(feature = "test-support"))]
+#[tokio::test]
+async fn media_limits_off_forwards_the_same_bytes_without_a_media_ask() {
+    let captured = &main_requests()[3];
+    let baseline = rig().await;
+    compacting(&baseline.sessions, captured);
+    let with_limits = rig().await;
+    compacting(&with_limits.sessions, captured);
+    media_limits(&with_limits.sessions, json!({"request_bytes": 10}));
+
+    let original = baseline.send_captured(captured, |_| {}).await;
+    let answer = with_limits.send_captured(captured, |_| {}).await;
+    assert_eq!(answer.status, StatusCode::OK);
+    assert_eq!(answer.status, original.status);
+    assert_eq!(answer.body, original.body);
+    assert_eq!(baseline.received(), 1);
+    assert_eq!(with_limits.received(), 1);
+    assert_eq!(
+        with_limits.provider.received.lock().unwrap()[0].body,
+        baseline.provider.received.lock().unwrap()[0].body
+    );
+    assert!(with_limits.sessions.media_asks.lock().unwrap().is_empty());
+    assert!(with_limits
+        .sessions
+        .media_refusals
+        .lock()
+        .unwrap()
+        .is_empty());
+}
+
 /// A request over a stated limit rides once: the view the runner applied has it rendered
 /// again, on the account already chosen for it. Still over, it asks for the runner's last
 /// resort; one the last resort can't help is refused, never forwarded, and its run ends
 /// with the limit it breaks.
+#[cfg(feature = "test-support")]
 #[tokio::test]
 async fn a_request_over_its_media_limits_rides_once_then_is_refused_with_its_limit() {
     let rig = rig().await;

@@ -34,7 +34,6 @@ const MEMBERS: &[Member] = &[
     Member::new::<String>(&["incarnation"], false),
     Member::new::<u64>(&["history_version"], false),
     Member::new::<u64>(&["pi_seal_boundary"], false),
-    Member::new::<u64>(&["media_size_boundary"], false),
     Member::new::<u64>(&["render_seq"], false),
     Member::new::<u64>(&["last_activity"], true),
     Member::new::<Option<u64>>(&["retention"], false),
@@ -46,6 +45,14 @@ const MEMBERS: &[Member] = &[
     Member::new::<Option<plan_notes::NotedSurface>>(&["change", "noted"], false),
     Member::new::<Vec<usize>>(&["change", "replayed_notes"], false),
 ];
+
+const MEDIA_SIZE_BOUNDARY: Member = Member::new::<u64>(&["media_size_boundary"], false);
+
+fn members() -> impl Iterator<Item = &'static Member> {
+    MEMBERS
+        .iter()
+        .chain(crate::runner::media_limits::ENABLED.then_some(&MEDIA_SIZE_BOUNDARY))
+}
 
 fn set(record: &mut Map<String, Value>, path: &[&str], value: Option<&Value>) {
     match (path, value) {
@@ -77,7 +84,7 @@ fn set(record: &mut Map<String, Value>, path: &[&str], value: Option<&Value>) {
 
 pub(super) fn portable(record: &Value) -> Map<String, Value> {
     let mut copy = Map::new();
-    for &Member { path, .. } in MEMBERS {
+    for &Member { path, .. } in members() {
         set(&mut copy, path, field(record, path));
     }
     copy
@@ -88,7 +95,7 @@ pub(super) fn check_members(record: &Value) -> Result<(), Error> {
         path,
         required,
         decodes,
-    } in MEMBERS
+    } in members()
     {
         if let [object, _] = path {
             if record.get(object).is_some_and(|value| !value.is_object()) {
@@ -171,7 +178,7 @@ pub(super) fn merge(tx: &Transaction<'_>, snapshot: &Snapshot) -> Result<(), Err
            AND NOT EXISTS(SELECT 1 FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2)",
         params![reference, original],
     )?;
-    for &Member { path, .. } in MEMBERS {
+    for &Member { path, .. } in members() {
         set(&mut admitted, path, field(&portable, path));
     }
     tx.execute(

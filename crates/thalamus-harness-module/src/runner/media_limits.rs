@@ -16,7 +16,14 @@ use crate::neutral::{self, plan::HostPlan};
 pub(crate) const REASON: &str = "media_over_limit";
 pub(crate) const TOO_LARGE: &str = cortexkit_role_llm_runner::errors::MEDIA_TOO_LARGE;
 
+/// Keep media limits off in shipped builds until their request and storage paths
+/// are ready. Test-support builds still exercise the full feature.
+pub(crate) const ENABLED: bool = cfg!(feature = "test-support");
+
 pub(crate) fn refused_limit(detail: &str) -> Option<MediaLimit> {
+    if !ENABLED {
+        return None;
+    }
     match detail {
         "count" => Some(MediaLimit::Count),
         "long_edge_above" => Some(MediaLimit::LongEdgeAbove),
@@ -570,7 +577,7 @@ fn is_finished_reply(harness: &str, row: &Value) -> bool {
 }
 
 impl Runner {
-    #[cfg(test)]
+    #[cfg(all(test, feature = "test-support"))]
     pub(crate) fn seed_held_media_run(&self, reference: &str) -> String {
         let session = self.session(reference).unwrap().unwrap();
         let id = format!("run_{}", uuid::Uuid::new_v4().simple());
@@ -738,6 +745,9 @@ impl Runner {
     /// The serving route's frozen facts, including the limits that only the
     /// hook (not the compaction provider) needs. Unknown fields stay absent.
     pub(crate) async fn request_media_limits(&self, reference: &str) -> Option<Value> {
+        if !ENABLED {
+            return None;
+        }
         let session = self.session(reference).ok().flatten()?;
         let facts = self.request_media_facts(reference, &session).await.ok()?;
         let Value::Object(mut object) = serde_json::to_value(facts).ok()? else {
@@ -792,6 +802,9 @@ impl Runner {
     }
 
     pub(crate) async fn answer_media_step_wire(&self, reference: &str, value: &Value) -> Value {
+        if !ENABLED {
+            return json!({"refused": "invalid_request"});
+        }
         let answer = match Ask::parse(value) {
             Ok(ask) => {
                 self.answer_media_step(reference, ask, value["at_ms"].as_u64())
@@ -812,7 +825,7 @@ impl Runner {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "test-support"))]
 pub(crate) mod samples;
 
 #[cfg(test)]

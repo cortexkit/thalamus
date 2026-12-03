@@ -1348,7 +1348,8 @@ impl Tx<'_> {
             .first()
             .is_some_and(|entry| entry.codec.profile() == crate::compaction::PI_SERIALIZER_PROFILE)
             && self.pi_seal_boundary()?.is_none();
-        let mut needs_media_boundary = self.media_size_boundary()?.is_none();
+        let mut needs_media_boundary =
+            crate::runner::media_limits::ENABLED && self.media_size_boundary()?.is_none();
         let cleans = self.cleans_replies()?;
         // Summaries that do not describe exactly the entries before this append (rows
         // stored before summaries existed, or a reset catalog) are rebuilt first.
