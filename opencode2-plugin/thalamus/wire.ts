@@ -170,6 +170,9 @@ export type Surface = {
   // The serving model's media limits (media.ts), on every full answer; absent when none
   // is known. A short answer never carries them: the last full answer's stand.
   media_limits?: import("./media.ts").MediaLimits;
+  // The images an earlier last resort replaced with notes, which a full render sends as
+  // those notes again (media.ts `withNotes`); absent when there are none.
+  media_notes?: { mid: string; part: string; note: string }[];
   // The store the module answers from, and the run the request belongs to: what a report
   // about the request is keyed with if it has to be queued.
   store_epoch?: string;

@@ -248,6 +248,8 @@ pub(crate) const TABLES: &[(&str, Treatment, SnapshotTreatment)] =
         ("harness_runner_cleanup", SessionRef, Busy("cleanup_pending")),
         ("harness_runner_user_command", SessionRef, Local),
         ("harness_runner_media", SessionRef, Keep),
+        // Portable snapshots carry the ordinal in their session member.
+        ("harness_runner_media_boundary", SessionRef, Local),
         ("harness_runner_upload", SessionRef, Local),
         ("harness_runner_upload_chunk", SessionRef, Local),
         ("harness_runner_upload_send", SessionRef, Local),
@@ -645,8 +647,8 @@ fn part_digests(value: &Value, found: &mut BTreeSet<String>) {
 
 /// The session record moved under `to`: its `launch.session_ref` is the new reference,
 /// an owner the old runner recorded for itself is this module, and the calls it held are
-/// recorded as imported from `runner_from` up to `through`. Every other member is as it
-/// was.
+/// recorded as imported from `runner_from` up to `through`. Media replacements belong
+/// to the sending session's renders and are not moved.
 pub(crate) fn moved_record(
     raw: &str,
     from: &str,
@@ -663,6 +665,9 @@ pub(crate) fn moved_record(
         ));
     }
     record["launch"]["session_ref"] = Value::String(to.into());
+    if let Some(record) = record.as_object_mut() {
+        record.remove("media_notes");
+    }
     let principal = &mut record["owner"]["principal"];
     if principal["kind"] == "reserved" && principal["module_id"] == runner_from {
         principal["module_id"] = Value::String(crate::MODULE_ID.into());

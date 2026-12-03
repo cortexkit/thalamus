@@ -193,6 +193,8 @@ function jpegEdge(bytes: Buffer): number | undefined {
     if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) { at += 2; continue; }
     const length = bytes.readUInt16BE(at + 2);
     if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+      // A frame header whose declared length runs past the decoded bytes is not read.
+      if (length < 7 || at + 2 + length > bytes.length) return undefined;
       return Math.max(bytes.readUInt16BE(at + 5), bytes.readUInt16BE(at + 7));
     }
     at += 2 + length;
@@ -276,9 +278,12 @@ export function inventory(messages: readonly Message[]): InventoryItem[] {
 
 // `messages` with each item the module named going out as its note instead: the
 // message holding it, the part and the result are copied, and everything else is shared.
-// Throws when a named item isn't in the request, which a module answering for another
-// request would cause.
-export function withNotes(messages: readonly Message[], rows: readonly { mid: string; part: string; note: string }[]): Message[] {
+// A last-resort answer names only items the request holds, so an unplaced note throws
+// (a module answering for another request would cause it). The notes a full answer
+// carries (`media_notes`, kept from earlier last resorts) cover whatever this request
+// still shows of them, so they pass `partial`, and a note for an item it doesn't hold is
+// skipped.
+export function withNotes(messages: readonly Message[], rows: readonly { mid: string; part: string; note: string }[], partial = false): Message[] {
   const notes = new Map(rows.map((row) => [`${row.mid}\u0000${row.part}`, row.note]));
   const out = [...messages];
   let placed = 0;
@@ -299,7 +304,7 @@ export function withNotes(messages: readonly Message[], rows: readonly { mid: st
     out[item.message] = { ...message, content } as Message;
     placed++;
   }
-  if (placed !== notes.size) throw Object.assign(new Error("media_note_unplaced: the module named an item this request doesn't hold"), { code: "media_note_unplaced" });
+  if (!partial && placed !== notes.size) throw Object.assign(new Error("media_note_unplaced: the module named an item this request doesn't hold"), { code: "media_note_unplaced" });
   return out;
 }
 

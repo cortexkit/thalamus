@@ -493,6 +493,23 @@ impl ClaudeCodeHost {
         interrupted
     }
 
+    /// Abort a held model request only while its admission still belongs to this
+    /// process turn. A later turn clears the slot before it admits a request.
+    pub(super) async fn interrupt_media_run(
+        &self,
+        session: &Arc<Session>,
+        run_id: &str,
+    ) -> Result<(), InterruptError> {
+        let (generation, turn) = {
+            let state = session.state.lock().unwrap_or_else(|p| p.into_inner());
+            if !state.alive || !state.busy || !state.provider_400.is_for(run_id) {
+                return Ok(());
+            }
+            (state.generation, state.turns)
+        };
+        self.interrupt_turn(session, generation, turn).await
+    }
+
     async fn interrupt_turn(
         &self,
         session: &Arc<Session>,

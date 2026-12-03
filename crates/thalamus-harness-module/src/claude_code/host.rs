@@ -3065,7 +3065,7 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
             .admitted_run(session_ref)
             .map_err(|_| "the session's admitted run could not be read")?;
         let Some(session) = self.by_reference(session_ref) else {
-            return Ok(run.map(|_| AdmittedRun::default()));
+            return Ok(run.map(|run| AdmittedRun::named(run.run_id)));
         };
         let mut state = session.state.lock().unwrap_or_else(|p| p.into_inner());
         Ok(state.provider_400.for_run(run.map(|run| run.run_id)))
@@ -3796,17 +3796,34 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         }
     }
 
-    async fn media_step_refused(&self, session_ref: &str, detail: &str) -> bool {
-        let Some(limit) = crate::runner::media_limits::refused_limit(detail) else {
+    async fn media_notes(&self, session_ref: &str) -> Vec<crate::runner::media_limits::MediaNote> {
+        match self.runner() {
+            Some(runner) => runner.media_notes(session_ref).await,
+            None => Vec::new(),
+        }
+    }
+
+    async fn media_step_refused(
+        &self,
+        session_ref: &str,
+        run_id: &str,
+        detail: Option<&str>,
+    ) -> bool {
+        let Ok(limit) = crate::runner::media_limits::refused_limit(detail) else {
             return false;
         };
         let Some(runner) = self.runner() else {
             return false;
         };
-        match runner.refuse_media_step(session_ref, limit) {
+        match runner.refuse_media_step(session_ref, run_id, limit) {
             Ok(true) => {
+                // A different request may have been admitted while the old one
+                // was held; do not interrupt that request's turn.
+                if !matches!(runner.admitted_run(session_ref), Ok(None)) {
+                    return true;
+                }
                 if let Some(session) = self.by_reference(session_ref) {
-                    if let Err(error) = self.interrupt_session(&session).await {
+                    if let Err(error) = self.interrupt_media_run(&session, run_id).await {
                         tracing::warn!(target: "claude_code", session = %session_ref, ?error,
                             "the turn of a media-refused request couldn't be stopped");
                     }

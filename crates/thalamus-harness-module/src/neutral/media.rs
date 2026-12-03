@@ -1,8 +1,25 @@
 //! Media facts from stored payloads, without decoding image pixels.
 
 use cortexkit_role_compaction::part::FileMedia;
+use serde_json::Value;
 
 use crate::runner::descriptor::{base64_bytes, data_url, image_dimensions};
+
+/// A Messages API message's media blocks in their stored order, with their
+/// original content indices. Enumerate these results to obtain `media:N`
+/// locators. URL and inline carriers both occupy a position.
+pub(crate) fn anthropic_media_blocks(message: &Value) -> impl Iterator<Item = (usize, &Value)> {
+    message["content"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter(|(_, block)| anthropic_media_block(block))
+}
+
+pub(crate) fn anthropic_media_block(block: &Value) -> bool {
+    matches!(block["type"].as_str(), Some("image" | "document"))
+}
 
 /// Backfill only data the host stores. Remote URLs and provider file IDs don't
 /// give the runner either a byte count or a header to inspect.

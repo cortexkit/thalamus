@@ -68,6 +68,7 @@ pub(crate) use fork::{ForkAsk, ForkBase, ForkLane, ForkSent};
 #[cfg(test)]
 pub(crate) use kept::ReplyUsage;
 mod vault_upstream;
+pub use crate::runner::media_limits::MediaNote;
 pub use forward::{AuthScheme, GatewayAuth, GatewayUpstream, Upstream};
 #[cfg(all(test, feature = "test-support"))]
 pub(crate) use pass_through::ANSWERED;
@@ -594,11 +595,19 @@ pub trait GatewaySessions: Send + Sync {
         json!({"media_outcome":"refused", "refused":"shim_unavailable"})
     }
 
-    /// The gateway refused a request its media can't be brought under the model's
-    /// `limit` for (a limit name, such as `count`): the run ends `error` with
-    /// `provider_code: media_limit_exceeded` and that limit as its detail, and its turn
-    /// stops. Answers whether a run was ended.
-    async fn media_step_refused(&self, _session_ref: &str, _detail: &str) -> bool {
+    /// Validated fallback notes for the session's current render.
+    async fn media_notes(&self, _session_ref: &str) -> Vec<MediaNote> {
+        Vec::new()
+    }
+
+    /// A media check stopped this request before forwarding. End only the run
+    /// the request was admitted under; attach the failed limit when representable.
+    async fn media_step_refused(
+        &self,
+        _session_ref: &str,
+        _run_id: &str,
+        _limit: Option<&str>,
+    ) -> bool {
         false
     }
 
@@ -657,6 +666,7 @@ impl Gateway {
             sender: Arc::new(forward::Sender::new(config.upstream)?),
             kept: Arc::default(),
             sequence: AtomicU64::new(0),
+            notes: KeptNotes::default(),
             #[cfg(feature = "test-support")]
             pass_through: false,
         })
@@ -702,6 +712,8 @@ struct State {
     kept: Arc<kept::Kept>,
     /// Numbers routing reports, which routing tells apart by it.
     sequence: AtomicU64,
+    /// The notes the runner keeps for each session's media, as last read.
+    notes: KeptNotes,
     /// Whether requests go out with Claude Code's own credential instead of one from the
     /// vault (`pass_through.rs`).
     #[cfg(feature = "test-support")]
@@ -934,6 +946,7 @@ async fn serve(
     spent.parse = Spent::lap(&mut mark);
     request::main_thread(parts, &value, false).map_err(Refusal::not_served)?;
     let run = require_run(&*state.sessions, &hosted.session_ref)?;
+    let media_run_id = run.media_request_run_id();
     // Claude Code's repairs can change its optional betas and stop offering deferred
     // tools. This is still the main loop, and it must get the original refusal before
     // the gateway checks its tools or runs any more admission work.
@@ -1024,7 +1037,7 @@ async fn serve(
         };
         // The media limits the request is checked against, and, for a request rendered from
         // its compaction view, the entry each of its messages renders.
-        let mut media: Option<(media::Limits, Option<Vec<Option<String>>>)> = None;
+        let mut media: Option<(media::Limits, Option<Rendered>)> = None;
         let sent = match plan {
             RenderPlan::AsWritten => request.body.clone(),
             RenderPlan::Render(mut rendering) => {
@@ -1098,7 +1111,11 @@ async fn serve(
                         .map(|limits| {
                             (
                                 limits,
-                                compacted.as_ref().map(|compacted| compacted.mids.clone()),
+                                compacted.as_ref().map(|compacted| Rendered {
+                                    mids: compacted.mids.clone(),
+                                    origins: compacted.origins.clone(),
+                                    view: compacted.view_version,
+                                }),
                             )
                         });
                 }
@@ -1233,7 +1250,7 @@ async fn serve(
         };
         outbound::check(&sent).map_err(|error| Refusal::invalid(&error))?;
         spent.check = Spent::lap(&mut mark);
-        let Some((limits, mids)) = media else {
+        let Some((limits, rendered)) = media else {
             break sent;
         };
         match check_media(
@@ -1242,8 +1259,9 @@ async fn serve(
             &body[..],
             sent,
             &limits,
-            mids,
+            rendered,
             &mut media_rode,
+            media_run_id,
         )
         .await?
         {
@@ -1636,27 +1654,120 @@ enum Checked {
     Rerender,
 }
 
+/// The entries and stored places of a rendered request's messages: for a request rendered
+/// from its compaction view, the entry each message renders (`mids`) and where its media
+/// come from in the stored message (`origins`), under applied view `view`.
+pub(super) struct Rendered {
+    mids: Vec<Option<String>>,
+    origins: Vec<media::MediaOrigin>,
+    view: Option<u64>,
+}
+
+/// The notes the runner keeps for a session's media (`media_notes`), as the gateway last
+/// read them, by session reference, with the applied view they were read under. They are
+/// read again when the view changes, and after a last resort records new ones.
+#[derive(Default)]
+struct KeptNotes(std::sync::Mutex<std::collections::HashMap<String, NotesAt>>);
+
+/// A session's notes and the applied view they were read under.
+type NotesAt = (Option<u64>, Arc<Vec<Value>>);
+
+/// At most this many sessions' notes are kept; past it the kept notes are dropped and read
+/// again as each session needs them.
+const KEPT_NOTES: usize = 256;
+
+impl KeptNotes {
+    async fn of(
+        &self,
+        sessions: &dyn GatewaySessions,
+        session_ref: &str,
+        view: Option<u64>,
+    ) -> Arc<Vec<Value>> {
+        let kept = self
+            .0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(session_ref)
+            .filter(|(at, _)| *at == view)
+            .map(|(_, notes)| notes.clone());
+        if let Some(notes) = kept {
+            return notes;
+        }
+        let notes: Vec<Value> = sessions
+            .media_notes(session_ref)
+            .await
+            .into_iter()
+            .filter_map(|note| serde_json::to_value(note).ok())
+            .collect();
+        let notes = Arc::new(notes);
+        let mut kept = self.0.lock().unwrap_or_else(|p| p.into_inner());
+        if kept.len() >= KEPT_NOTES {
+            kept.clear();
+        }
+        kept.insert(session_ref.to_owned(), (view, notes.clone()));
+        notes
+    }
+
+    fn forget(&self, session_ref: &str) {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(session_ref);
+    }
+}
+
 /// Checks `sent`, a request ready to forward, against its session's media limits
-/// ([`media`]). A request under every limit goes out as it is and asks nothing. One over
-/// a stated limit first asks the runner once to ride for a new view (`rode` says it has);
-/// a view the runner applied has the request rendered again. Still over, or over only an
+/// ([`media`]). The images an earlier last resort replaced go out as their notes first, as
+/// they did then. A request under every limit goes out as it is and asks nothing. One over
+/// a stated limit first asks the runner once for a new compaction view that leaves out
+/// older media (`rode` records whether it has); a view the runner applied has the request
+/// rendered again. Still over, or over only an
 /// item's own limit, it asks for the runner's last resort and sends each item the runner
-/// names as its note. A request the last resort can't bring under its limits is refused
-/// `media_too_large`, and its run ends with the first limit it breaks.
+/// names as its note, measured again as it goes out. A request the last resort can't bring
+/// under its limits is refused `media_too_large`, and its run ends, naming the request-wide
+/// limit it breaks when there is one.
 ///
-/// `mids` names the entry of each of the request's messages when it was rendered from its
-/// compaction view; otherwise its messages are Claude Code's own, named from `written`,
-/// the body as Claude Code sent it, only when an ask needs them.
+/// `rendered` names the entry and stored place of each of the request's messages when it
+/// was rendered from its compaction view; otherwise its messages are Claude Code's own,
+/// named from `written`, the body as Claude Code sent it, only when needed.
+#[allow(clippy::too_many_arguments)]
 async fn check_media(
     state: &State,
     hosted: &HostedSession,
     written: &[u8],
     sent: Vec<u8>,
     limits: &media::Limits,
-    mids: Option<Vec<Option<String>>>,
+    rendered: Option<Rendered>,
     rode: &mut bool,
+    run_id: Option<&str>,
 ) -> Result<Checked, Refusal> {
-    let found = media::find(&sent, limits).map_err(|why| Refusal::invalid(&why))?;
+    let (mut mids, origins, view) = match rendered {
+        Some(Rendered {
+            mids,
+            origins,
+            view,
+        }) => (Some(mids), Some(origins), view),
+        None => (None, None, None),
+    };
+    let kept = state
+        .notes
+        .of(state.sessions.as_ref(), &hosted.session_ref, view)
+        .await;
+    let sent = if kept.is_empty() {
+        sent
+    } else {
+        let found =
+            media::find(&sent, limits, origins.as_deref()).map_err(|why| Refusal::invalid(&why))?;
+        if mids.is_none() {
+            mids = Some(written_mids(state, hosted, written, &sent).await);
+        }
+        let named = mids.as_deref().unwrap_or_default();
+        found
+            .with_notes(&sent, named, &kept, true)
+            .map_err(|why| Refusal::invalid(&why))?
+    };
+    let found =
+        media::find(&sent, limits, origins.as_deref()).map_err(|why| Refusal::invalid(&why))?;
     let over = found.over(limits, sent.len() as u64);
     if over.is_empty() && !found.item_over() {
         return Ok(Checked::Send(sent));
@@ -1665,15 +1776,11 @@ async fn check_media(
         Some(mids) => mids,
         None => written_mids(state, hosted, written, &sent).await,
     };
-    let limit = over
-        .first()
-        .and_then(|over| over["limit"].as_str())
-        .unwrap_or("count")
-        .to_owned();
+    let limit = over.first().and_then(|over| over["limit"].as_str());
     let mut ask = json!({
         "ask": "media_over_limit",
         "media_over": over,
-        "inventory": found.inventory(&mids),
+        "inventory": found.inventory(&sent, &mids),
         "request_bytes": sent.len(),
         "at_ms": step_now_ms(),
     });
@@ -1689,7 +1796,9 @@ async fn check_media(
             Some("view") => return Ok(Checked::Rerender),
             // The compaction provider brought no view, and the last resort follows.
             Some("nothing") => {}
-            Some("refused") => return Err(media_refused(state, hosted, &answer, &limit).await),
+            Some("refused") => {
+                return Err(media_refused(state, hosted, run_id, &answer, limit).await)
+            }
             _ => return Err(unanswered()),
         }
     }
@@ -1705,12 +1814,23 @@ async fn check_media(
             let rows = answer["media_replacements"]
                 .as_array()
                 .ok_or_else(unanswered)?;
-            found
-                .with_notes(&sent, &mids, rows)
-                .map(Checked::Send)
-                .map_err(|why| Refusal::invalid(&why))
+            // The runner keeps the notes it chose: the next request reads them again.
+            state.notes.forget(&hosted.session_ref);
+            let noted = found
+                .with_notes(&sent, &mids, rows, false)
+                .map_err(|why| Refusal::invalid(&why))?;
+            // The notes must bring the request under every limit, measured as it goes
+            // out; a request still over one is refused, never sent.
+            let after = media::find(&noted, limits, None).map_err(|why| Refusal::invalid(&why))?;
+            let still = after.over(limits, noted.len() as u64);
+            if !still.is_empty() || after.item_over() {
+                let still = still.first().and_then(|over| over["limit"].as_str());
+                let refused = json!({"refused": "media_too_large"});
+                return Err(media_refused(state, hosted, run_id, &refused, still).await);
+            }
+            Ok(Checked::Send(noted))
         }
-        Some("refused") => Err(media_refused(state, hosted, &answer, &limit).await),
+        Some("refused") => Err(media_refused(state, hosted, run_id, &answer, limit).await),
         _ => Err(unanswered()),
     }
 }
@@ -1753,28 +1873,34 @@ async fn written_mids(
     }
 }
 
-/// The refusal for a request whose media ask the runner refused: `media_too_large` ends
-/// the run with `limit`, and Claude Code doesn't send the request again; any other code
-/// (the runner couldn't answer) is a refusal Claude Code tries again after its backoff.
+/// A pre-forward media stop never sends the rejected request. Claude Code can
+/// resend after receiving the HTTP error, but this refusal is recorded only
+/// against the run that admitted the rejected request.
 async fn media_refused(
     state: &State,
     hosted: &HostedSession,
+    run_id: Option<&str>,
     answer: &Value,
-    limit: &str,
+    limit: Option<&str>,
 ) -> Refusal {
     if answer["refused"] != "media_too_large" {
         return Refusal::plan_unavailable("the runner couldn't answer the request's media ask");
     }
-    tracing::warn!(target: "claude_code", session = %hosted.session_ref, limit,
+    tracing::warn!(target: "claude_code", session = %hosted.session_ref, ?limit,
         "a model step was refused: its media can't be brought under the model's limits");
-    state
-        .sessions
-        .media_step_refused(&hosted.session_ref, limit)
-        .await;
+    if let Some(run_id) = run_id {
+        state
+            .sessions
+            .media_step_refused(&hosted.session_ref, run_id, limit)
+            .await;
+    }
+    let failed = limit.map_or("a media limit".to_owned(), |limit| {
+        format!("the model's {limit} limit")
+    });
     Refusal::new(
         StatusCode::BAD_REQUEST,
         "invalid_request_error",
-        &format!("the model step was refused (media_too_large): the request breaks the model's {limit} limit"),
+        &format!("the model step was refused (media_too_large): the request breaks {failed}"),
         false,
     )
 }

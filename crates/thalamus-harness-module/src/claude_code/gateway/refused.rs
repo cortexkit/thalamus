@@ -23,7 +23,7 @@ impl RunRefusals {
         match id {
             None => self.clear(),
             Some(id) if self.0.as_ref().is_none_or(|(current, _)| *current != id) => {
-                self.0 = Some((id, AdmittedRun::default()));
+                self.0 = Some((id.clone(), AdmittedRun::named(id)));
             }
             Some(_) => {}
         }
@@ -33,13 +33,27 @@ impl RunRefusals {
     pub(crate) fn clear(&mut self) {
         self.0 = None;
     }
+
+    pub(crate) fn is_for(&self, run_id: &str) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|(current, _)| current == run_id)
+    }
 }
 
 /// A replay slot shared by requests admitted to the same live run.
 #[derive(Clone, Debug, Default)]
-pub struct AdmittedRun(Arc<Mutex<Option<Provider400>>>);
+pub struct AdmittedRun(Arc<Mutex<Option<Provider400>>>, Option<Arc<str>>);
 
 impl AdmittedRun {
+    pub(crate) fn named(run_id: String) -> Self {
+        Self(Arc::default(), Some(run_id.into()))
+    }
+
+    pub(super) fn media_request_run_id(&self) -> Option<&str> {
+        self.1.as_deref()
+    }
+
     pub(super) fn same_as(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }

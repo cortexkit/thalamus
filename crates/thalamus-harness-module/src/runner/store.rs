@@ -792,14 +792,21 @@ impl Tx<'_> {
             crate::runner::store::retention_fence::activate(self.tx, self.session_ref)?;
         }
         let old = self.session::<Value>()?.unwrap_or(Value::Null);
-        // The history index owns this boundary, just as it owns Pi's seal
-        // boundary. A typed session rewrite must not move either of them.
-        if super::media_limits::ENABLED {
-            if old.is_null() {
-                next["media_size_boundary"] = Value::from(0);
-            } else if let Some(boundary) = old.get("media_size_boundary") {
-                next["media_size_boundary"] = boundary.clone();
+        if super::media_limits::ENABLED
+            && next["ended_reason"].is_null()
+            && next["expired_at"].is_null()
+        {
+            if let Some(notes) = old.get("media_notes") {
+                next["media_notes"] = notes.clone();
             }
+        }
+        if super::media_limits::ENABLED
+            && (!next["ended_reason"].is_null() || !next["expired_at"].is_null())
+        {
+            self.tx.execute(
+                "DELETE FROM harness_runner_media_boundary WHERE session_ref=?1",
+                [self.session_ref],
+            )?;
         }
         // The index owns this boundary. A typed rewrite may be older than the first
         // indexed message; only a newly admitted Pi session starts at zero.
@@ -906,6 +913,9 @@ impl Tx<'_> {
              END, updated_at=excluded.updated_at",
             &[&encode(&next)?, &(now as i64)],
         )?;
+        if super::media_limits::ENABLED && old.is_null() {
+            self.set_media_size_boundary(0)?;
+        }
         let native = native_sessions::Association::of(&next);
         if native != native_sessions::Association::of(&old) {
             *self.native_session.borrow_mut() = Some(native);

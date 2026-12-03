@@ -430,6 +430,16 @@ impl Rig {
         self.runner = runner;
     }
 
+    #[cfg(feature = "test-support")]
+    pub fn copy_store(&self, path: &std::path::Path) {
+        // A standalone rollback writer needs its own store lease, not the live rig's.
+        let source = self._fixture._dir.path().join("store.db");
+        rusqlite::Connection::open(source)
+            .unwrap()
+            .execute("VACUUM INTO ?1", [path.to_str().unwrap()])
+            .unwrap();
+    }
+
     /// Set up the session before handing over its window. Should the step ask the
     /// provider for a view for any cause, answer with an edit-less view. Clear the
     /// scripted answer afterwards, so later steps measure only the window explicitly

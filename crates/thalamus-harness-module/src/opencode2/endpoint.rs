@@ -1329,7 +1329,7 @@ impl Endpoint {
                     // to queue one: the run the request belongs to and the store it was
                     // answered from.
                     surface["store_epoch"] = json!(self.runner.store_epoch_token());
-                    if let Some(run_id) = self.runner.active_run_id(reference) {
+                    if let Some(run_id) = self.runner.media_request_run_id(reference) {
                         surface["report"] = json!({"run_id": run_id});
                     }
                     // The request goes out under the plan generation this surface carries
@@ -1370,6 +1370,9 @@ impl Endpoint {
                 }
                 self.runner
                     .answer_media_limits_if_full(reference, &mut surface)
+                    .await;
+                self.runner
+                    .answer_media_notes_if_full(reference, &mut surface)
                     .await;
                 self.runner
                     .answer_message_exclusions(reference, &mut surface)
@@ -1535,11 +1538,7 @@ impl Endpoint {
                 tracing::warn!(target: "opencode2", session = %reference, %reason, %detail, unasked,
                     "the plugin refused a model request; its run ends with the reason");
                 if reason == crate::runner::media_limits::TOO_LARGE {
-                    let limit = crate::runner::media_limits::refused_limit(&detail)
-                        .ok_or("invalid_request")?;
-                    self.runner
-                        .refuse_media_step(reference, limit)
-                        .map_err(|_| "shim_unavailable")?;
+                    self.runner.refuse_media_step_wire(reference, &value)?;
                 } else {
                     self.runner.refuse_step(reference, reason);
                 }
@@ -2103,7 +2102,7 @@ mod tests {
                 endpoint.token(),
                 STEP_REFUSED,
                 json!({
-                    "session_id":f.host.only(), "reason":"media_too_large", "detail":"count",
+                    "session_id":f.host.only(), "reason":"media_too_large", "run_id":run, "detail":"count",
                 }),
             )
             .await;

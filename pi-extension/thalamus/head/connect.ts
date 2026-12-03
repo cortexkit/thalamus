@@ -628,14 +628,21 @@ export function createHeadConnector({
     // request's render plan, or a refusal, or nothing for a session that doesn't compact.
     // The module may wait on its provider first, so the caller passes the deadline.
     step(payload, deadline) {
+      // A media ask (head/media.ts) is a second exchange about the request the last step
+      // answered: it leaves that step's run key in place, so a refusal that follows still
+      // names the run whose request it refuses.
+      if ((payload as { ask?: unknown }).ask !== undefined) return routePath("/pi/step", payload, deadline);
       stepAnswered = false;
       return routePath("/pi/step", payload, deadline).then((answer: StepAnswer) => {
         noteStep(answer);
         return answer;
       });
     },
-    // A model request the extension refused; the run ends with the reason.
-    stepRefused: (payload) => queue ? report("refused", payload) : routePath("/pi/step/refused", payload),
+    // A model request the extension refused; the run ends with the reason. Without a
+    // report queue it goes at once, naming the run whose step was answered last, when one
+    // was.
+    stepRefused: (payload) => queue ? report("refused", payload)
+      : routePath("/pi/step/refused", stepAnswered && run.id ? { ...payload, run_id: run.id } : payload),
     // Asked while a model request waits, once: a module that can't answer leaves the
     // request refused as it would have been.
     renderFailed: (payload) => routePath("/pi/step/render_failed", payload, deadlineMs, "once"),

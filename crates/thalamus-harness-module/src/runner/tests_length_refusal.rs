@@ -170,6 +170,32 @@ async fn recorded_provider_media_refusal_ends_the_run_and_rides_only_media() {
     assert!(kept(&f, &key).is_none());
 }
 
+#[cfg(feature = "test-support")]
+#[tokio::test(start_paused = true)]
+async fn provider_media_refusal_keeps_private_upstream_text_out_of_run_status() {
+    let (f, _, key) = session().await;
+    let run = f.runner.active_run_id(&key).unwrap();
+    step(&f, &key, 100).await;
+    let marker = "PRIVATE-ATTACHMENT-URL-FROM-PROVIDER";
+    let body = json!({"error":{"code":"max_images_per_request","message":marker}});
+    refuse(
+        &f,
+        &key,
+        "provider rejected the request",
+        Some(&body.to_string()),
+    )
+    .await;
+    let status = run_status(&f, &run).await;
+    assert_eq!(status["state"], "error");
+    assert_eq!(status["error"]["provider_code"], "media_limit_exceeded");
+    assert_eq!(status["error"]["detail"], json!({"limit":"count"}));
+    assert!(status["error"]["message"]
+        .as_str()
+        .unwrap()
+        .contains("too many images"));
+    assert!(!status.to_string().contains(marker));
+}
+
 /// A provider's length refusal ends the run `error` / `context_overflow` with the
 /// provider's message as it is, and the session's compaction provider is asked once, at
 /// once, for a smaller view: `over_limit` with the provider's count, and with no count

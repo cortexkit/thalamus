@@ -23,6 +23,7 @@
 use super::scan::{self, Edits, Malformed, Member, Span};
 use serde::Deserialize;
 use serde_json::{json, Value};
+use sha2::Digest;
 
 fn walk(Malformed(at): Malformed) -> String {
     format!("the request body could not be walked at byte {at}")
@@ -73,14 +74,29 @@ impl Limits {
     }
 }
 
+/// Where the media of one rendered message come from in the stored message it renders,
+/// for a request rendered from its compaction view, whose edits can leave a stored block
+/// or result item out: `own` gives, for each of the message's own media blocks in order,
+/// its position among the stored message's media blocks (`media:<k>`), and `results`, by
+/// call id, the stored position of each of that result's non-text items in order
+/// (`call:<id>/<k>`). `None` marks an item whose stored place can't be proved. A message
+/// the plan inserts has none.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct MediaOrigin {
+    pub own: Vec<Option<usize>>,
+    pub results: std::collections::HashMap<String, Vec<Option<usize>>>,
+}
+
 /// One media item of the request: the bytes of its block in the body, the message it
 /// is in, the message holding its call when it is in a tool result, and its name in
-/// that message.
+/// that message's stored form, `None` when the request can't prove it. `data` is its
+/// base64 payload.
 struct Item {
     span: Span,
+    data: Span,
     message: usize,
     holder: Option<usize>,
-    part: String,
+    part: Option<String>,
     wire: u64,
 }
 
@@ -149,7 +165,16 @@ fn normalized(mime: &str) -> String {
 }
 
 /// Every media item of `body`'s messages and of their tool results, in request order.
-pub(super) fn find(body: &[u8], limits: &Limits) -> Result<Found, String> {
+/// Each is named by where it sits in its message's stored form: through `origins`, one
+/// per message, for a request rendered from its compaction view; otherwise the request's
+/// messages are Claude Code's own, as stored, and each is named by where it sits in the
+/// request. A message's media blocks are counted URL and inline alike, as the runner
+/// counts the stored ones; a result's item by its position in the result.
+pub(super) fn find(
+    body: &[u8],
+    limits: &Limits,
+    origins: Option<&[MediaOrigin]>,
+) -> Result<Found, String> {
     let top = scan::object(body, &scan::root(body).map_err(walk)?).map_err(walk)?;
     let messages = scan::member(&top, "messages")
         .filter(|messages| scan::is_array(body, &messages.value))
@@ -198,6 +223,9 @@ pub(super) fn find(body: &[u8], limits: &Limits) -> Result<Found, String> {
         else {
             continue;
         };
+        // `None` when the request was rendered but this message has no origin: a message
+        // the plan inserted, whose media no stored message holds.
+        let origin = origins.map(|origins| origins.get(index));
         let mut own = 0;
         for block in scan::array(body, &content.value).map_err(walk)? {
             if !scan::is_object(body, &block) {
@@ -222,41 +250,74 @@ pub(super) fn find(body: &[u8], limits: &Limits) -> Result<Found, String> {
                 else {
                     continue;
                 };
+                let stored = call.as_ref().and_then(|call| {
+                    origin.map(|origin| origin.and_then(|origin| origin.results.get(call)))
+                });
+                let mut nontext = 0;
                 for (at, item) in scan::array(body, &inner.value)
                     .map_err(walk)?
                     .into_iter()
                     .enumerate()
                 {
+                    // Counted as the renderer counts a stored result's items: everything
+                    // but a text item.
+                    let ordinal = nontext;
                     if !scan::is_object(body, &item) {
+                        nontext += 1;
                         continue;
                     }
                     let item_fields = scan::object(body, &item).map_err(walk)?;
+                    let text = scan::member(&item_fields, "type")
+                        .and_then(|kind| scan::string(body, &kind.value))
+                        .as_deref()
+                        == Some("text");
+                    if !text {
+                        nontext += 1;
+                    }
                     let Some((image, mime, data)) = payload(body, &item_fields) else {
                         continue;
                     };
                     let Some(call) = call.as_ref() else { continue };
+                    let position = match stored {
+                        None => Some(at),
+                        Some(stored) => {
+                            stored.and_then(|stored| stored.get(ordinal).copied().flatten())
+                        }
+                    };
                     let entry = Item {
                         wire: data.len() as u64,
+                        data: data.clone(),
                         span: item,
                         message: index,
                         holder: holders.get(call).copied(),
-                        part: format!("call:{call}/{at}"),
+                        part: position.map(|position| format!("call:{call}/{position}")),
                     };
                     add(&mut found, image, &mime, data, entry);
                 }
                 continue;
             }
+            if !matches!(kind.as_deref(), Some("image" | "document")) {
+                continue;
+            }
+            let ordinal = own;
+            own += 1;
             let Some((image, mime, data)) = payload(body, &fields) else {
                 continue;
             };
+            let position = match origin {
+                None => Some(ordinal),
+                Some(origin) => {
+                    origin.and_then(|origin| origin.own.get(ordinal).copied().flatten())
+                }
+            };
             let entry = Item {
                 wire: data.len() as u64,
+                data: data.clone(),
                 span: block,
                 message: index,
                 holder: None,
-                part: format!("media:{own}"),
+                part: position.map(|position| format!("media:{position}")),
             };
-            own += 1;
             add(&mut found, image, &mime, data, entry);
         }
     }
@@ -308,29 +369,42 @@ impl Found {
         self.item_over
     }
 
-    /// The items for the runner's ask, each named by the entry it belongs to: its own
-    /// message's, or for a result's item the message holding the call. `mids` names the
-    /// entry of each of the request's messages, `None` where the gateway can't tell; an
-    /// item whose entry can't be told is left out, since the runner couldn't find it
-    /// either.
-    pub(super) fn inventory(&self, mids: &[Option<String>]) -> Vec<Value> {
+    /// The items for the runner's ask, each named by the entry it belongs to (its own
+    /// message's, or for a result's item the message holding the call) and by where it
+    /// sits in that entry's stored form, with the SHA-256 of its decoded bytes so the
+    /// runner can check it finds the same item. `mids` names the entry of each of the
+    /// request's messages, `None` where the gateway can't tell; an item whose entry or
+    /// stored place can't be told is left out, since the runner couldn't find it either.
+    pub(super) fn inventory(&self, body: &[u8], mids: &[Option<String>]) -> Vec<Value> {
         self.items
             .iter()
             .filter_map(|item| {
                 let mid = mids.get(item.holder.unwrap_or(item.message))?.as_ref()?;
-                Some(json!({"mid": mid, "part": item.part, "wire_bytes": item.wire}))
+                let part = item.part.as_ref()?;
+                let mut entry = json!({"mid": mid, "part": part, "wire_bytes": item.wire});
+                let decoded = std::str::from_utf8(&body[item.data.clone()])
+                    .ok()
+                    .and_then(crate::neutral::media::decode);
+                if let Some(decoded) = decoded {
+                    entry["digest"] = json!(format!("{:x}", sha2::Sha256::digest(&decoded)));
+                }
+                Some(entry)
             })
             .collect()
     }
 
     /// `body` with each item the runner named in `rows` (`{mid, part, note}`) sent as its
-    /// note instead, every other byte as it was. `Err` when a named item isn't in the
-    /// request, which a runner answering for another request would cause.
+    /// note instead, every other byte as it was. A last-resort answer names only items the
+    /// request holds, so a named item it doesn't hold is an `Err` (a runner answering for
+    /// another request would cause it). The notes the runner keeps from earlier last
+    /// resorts cover whatever this request still shows of them, so they pass `partial`,
+    /// and a note for an item it doesn't hold is skipped.
     pub(super) fn with_notes(
         &self,
         body: &[u8],
         mids: &[Option<String>],
         rows: &[Value],
+        partial: bool,
     ) -> Result<Vec<u8>, String> {
         let mut edits = Edits::default();
         let mut placed = 0;
@@ -345,13 +419,16 @@ impl Found {
                 );
             };
             let item = self.items.iter().find(|item| {
-                item.part == part
+                item.part.as_deref() == Some(part)
                     && mids
                         .get(item.holder.unwrap_or(item.message))
                         .and_then(Option::as_deref)
                         == Some(mid)
             });
             let Some(item) = item else {
+                if partial {
+                    continue;
+                }
                 return Err(format!("the runner named media item {part} of entry {mid}, which this request doesn't hold"));
             };
             let mut text = br#"{"type":"text","text":"#.to_vec();

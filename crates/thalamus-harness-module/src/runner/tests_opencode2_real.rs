@@ -14789,12 +14789,16 @@ async fn real_opencode2_tool_result_media_sizes_respect_the_session_boundary() {
         )
         .await;
     assert_eq!(first["state"], "completed", "{first}");
-    // Reproduce the record an older build wrote before any compaction reader
+    // Reproduce the store an older build wrote before any compaction reader
     // saw the historical entry. The next newly indexed message fixes its boundary.
-    rig.store.with_conn(|db| db.execute(
-        "UPDATE harness_runner_session SET record=json_remove(record,'$.media_size_boundary') WHERE session_ref=?1",
-        [&reference],
-    )).unwrap();
+    rig.store
+        .with_conn(|db| {
+            db.execute(
+                "DELETE FROM harness_runner_media_boundary WHERE session_ref=?1",
+                [&reference],
+            )
+        })
+        .unwrap();
     let old = images(&rig, &reference, "pre-boundary").await;
     assert_eq!(old.len(), 1, "{old:?}");
     assert!(old[0].1.get("size").is_none());
@@ -14816,10 +14820,14 @@ async fn real_opencode2_tool_result_media_sizes_respect_the_session_boundary() {
         assert_eq!(new[1].1, old[0].1);
     }
     let boundary = |rig: &Rig| {
-        rig.store.with_conn(|db| db.query_row(
-            "SELECT json_extract(record,'$.media_size_boundary') FROM harness_runner_session WHERE session_ref=?1",
+        rig.store
+            .with_conn(|db| {
+                db.query_row(
+            "SELECT (SELECT ordinal FROM harness_runner_media_boundary WHERE session_ref=?1)",
             [&reference], |row| row.get::<_, Option<i64>>(0),
-        )).unwrap()
+        )
+            })
+            .unwrap()
     };
     let stored = boundary(&rig);
     assert_eq!(stored.is_some(), cfg!(feature = "test-support"));

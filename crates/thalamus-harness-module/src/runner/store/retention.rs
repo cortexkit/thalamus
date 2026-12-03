@@ -163,6 +163,7 @@ const CONTENT_TABLES: &[&str] = &[
     "harness_runner_upload_chunk",
     "harness_runner_upload_digest",
     "harness_runner_media",
+    "harness_runner_media_boundary",
     "harness_runner_usage_step",
     "harness_runner_session_usage",
     "harness_runner_model_digest",

@@ -678,11 +678,24 @@ mod recovery_body_tests {
 
 impl Tx<'_> {
     pub(crate) fn media_size_boundary(&self) -> rusqlite::Result<Option<u64>> {
-        self.tx.query_row(
-            "SELECT json_extract(record,'$.media_size_boundary') FROM harness_runner_session WHERE session_ref=?1",
-            [self.session_ref],
-            |row| read_optional_u64(row, 0),
-        ).optional().map(Option::flatten)
+        self.tx
+            .query_row(
+                "SELECT ordinal FROM harness_runner_media_boundary WHERE session_ref=?1",
+                [self.session_ref],
+                |row| read_u64(row, 0),
+            )
+            .optional()
+    }
+
+    pub(super) fn set_media_size_boundary(&self, ordinal: u64) -> rusqlite::Result<()> {
+        self.tx.execute(
+            "INSERT OR IGNORE INTO harness_runner_media_boundary(session_ref,ordinal)
+             SELECT ?1,?2 FROM harness_runner_session WHERE session_ref=?1
+                 AND json_extract(record,'$.ended_reason') IS NULL
+                 AND json_extract(record,'$.expired_at') IS NULL",
+            params![self.session_ref, sql_i64(ordinal)?],
+        )?;
+        Ok(())
     }
 
     /// Like the Pi seal boundary, use the stored index, not the position in the
@@ -1459,11 +1472,7 @@ impl Tx<'_> {
                 needs_pi_boundary = false;
             }
             if needs_media_boundary && self.message_assignment(input.mid)?.is_none() {
-                self.tx.execute(
-                    "UPDATE harness_runner_session SET record=json_set(record,'$.media_size_boundary',?2)
-                     WHERE session_ref=?1 AND json_type(record,'$.media_size_boundary') IS NULL",
-                    params![self.session_ref, sql_i64(ordinal)?],
-                )?;
+                self.set_media_size_boundary(ordinal)?;
                 needs_media_boundary = false;
             }
             self.tx.execute("INSERT INTO harness_runner_message_index(session_ref,mid,ordinal,written_at) VALUES (?1,?2,?3,?4) ON CONFLICT(session_ref,mid) DO UPDATE SET ordinal=excluded.ordinal,written_at=excluded.written_at WHERE ordinal<>excluded.ordinal", params![self.session_ref,input.mid,sql_i64(ordinal)?,sql_i64(input.written_at)?])?;
@@ -1751,6 +1760,15 @@ impl Tx<'_> {
         ordinal: u64,
     ) -> rusqlite::Result<Option<usize>> {
         self.tx.query_row("SELECT raw_bytes FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3", params![self.session_ref,lineage,sql_i64(ordinal)?], |r| read_usize(r, 0)).optional()
+    }
+
+    pub(crate) fn media_entry_size(
+        &self,
+        lineage: &str,
+        mid: &str,
+    ) -> rusqlite::Result<Option<usize>> {
+        self.tx.query_row("SELECT raw_bytes FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND mid=?3 AND origin='host'",
+            params![self.session_ref, lineage, mid], |row| read_usize(row, 0)).optional()
     }
 
     pub(crate) fn entry_by_mid(&self, lineage: &str, mid: &str) -> rusqlite::Result<Option<Entry>> {
