@@ -1374,11 +1374,12 @@ impl Endpoint {
                 self.runner
                     .answer_message_exclusions(reference, &mut surface)
                     .map_err(|_| "shim_unavailable")?;
-                if let Some(newest) = value["newest"].as_str().filter(|_| {
+                if let Some(triggers) = value["restart_triggers"].as_array().filter(|_| {
                     resuming && surface["managed"] == true && surface.get("refused").is_none()
                 }) {
+                    let triggers: Vec<_> = triggers.iter().filter_map(Value::as_str).collect();
                     self.runner
-                        .confirm_opencode_restart_step(reference, newest)
+                        .confirm_opencode_restart_step(reference, &triggers)
                         .await
                         .map_err(|_| "shim_unavailable")?;
                 }

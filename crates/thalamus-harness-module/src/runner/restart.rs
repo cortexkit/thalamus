@@ -280,7 +280,8 @@ impl Runner {
     /// point it resumes from (`through`). A new message the host stored after the cut
     /// (the model's first new reply) moves that point on, and later steps join as usual.
     /// The resume trigger and the reply the restart abandoned never move it: both are left
-    /// out of every request, so they mark no progress.
+    /// out of every request, so they mark no progress. A steer can be taken in before the
+    /// replacement step asks, so a recorded steer does not end the wait for that request.
     pub(crate) fn restart_needs_full_step(&self, reference: &str) -> Result<bool, Error> {
         if !self.resume_after_restart() {
             return Ok(false);
@@ -288,7 +289,7 @@ impl Runner {
         self.store.snapshot(reference, |tx| {
             for run in tx.live_runs::<RunRecord>()? {
                 if let Some(restart) = run.restart.as_ref().filter(|r| r.trigger.is_some()) {
-                    if restart.through == cut_through(tx, &run)? {
+                    if restart.awaiting_step || restart.through == cut_through(tx, &run)? {
                         return Ok(true);
                     }
                 }
@@ -320,13 +321,17 @@ impl Runner {
     pub(crate) async fn confirm_opencode_restart_step(
         &self,
         reference: &str,
-        newest: &str,
+        triggers: &[&str],
     ) -> Result<(), Error> {
         let _guard = self.lock(reference).await;
         let confirmed = self.store.write(reference, |tx| {
             for mut run in tx.live_runs::<RunRecord>()? {
                 if let Some(restart) = run.restart.as_mut().filter(|restart| {
-                    restart.awaiting_step && restart.trigger.as_deref() == Some(newest)
+                    restart.awaiting_step
+                        && restart
+                            .trigger
+                            .as_deref()
+                            .is_some_and(|trigger| triggers.contains(&trigger))
                 }) {
                     restart.resumed();
                     tx.put_run_state(&run.run_id, &run)?;
@@ -773,7 +778,7 @@ mod tests {
         };
         assert!(fenced("unseen-cut-reply"));
         f.runner
-            .confirm_opencode_restart_step(&reference, "other-prompt")
+            .confirm_opencode_restart_step(&reference, &["other-prompt", "newer-steer"])
             .await
             .unwrap();
         assert!(fenced("unseen-cut-reply"));
@@ -783,7 +788,7 @@ mod tests {
             .await
             .unwrap();
         f.runner
-            .confirm_opencode_restart_step(&reference, &trigger)
+            .confirm_opencode_restart_step(&reference, &[&trigger, "newer-steer"])
             .await
             .unwrap();
         assert!(!f.runner.waits_for_restart(&reference).unwrap());

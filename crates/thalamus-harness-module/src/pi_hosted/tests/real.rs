@@ -2929,7 +2929,7 @@ async fn real_hosted_pi_head_legacy_queue_promoted_send_joins_the_turn() {
 #[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
 async fn real_hosted_pi_head_resumes_a_stored_promotion_as_the_next_turn() {
     const TURN: &str = "TOOL_TURN before the promotion is cut";
-    const PROMOTED: &str = "PROMOTED_FROM_STORED_HISTORY";
+    const PROMOTED: &str = "HOLD_FIRST_REPLY PROMOTED_FROM_STORED_HISTORY";
     let rig = rig().await;
     let provider = open_tests::provider(&rig.f);
     provider.tool_replies.lock().unwrap().insert(
@@ -2985,6 +2985,10 @@ async fn real_hosted_pi_head_resumes_a_stored_promotion_as_the_next_turn() {
         .unwrap(),
         json!({"outcome":"promoted"})
     );
+    // Let Pi take the steer from its queue, then stop it before the mock sends any
+    // answer. Cancelling while the tool is still held can leave the steer queued.
+    gate.add_permits(1);
+    rig.requested(PROMOTED).await;
     assert_eq!(
         open_tests::call_as(
             &runner,
@@ -2996,12 +3000,11 @@ async fn real_hosted_pi_head_resumes_a_stored_promotion_as_the_next_turn() {
         .unwrap(),
         "ack"
     );
-    gate.add_permits(1);
-
     let successor = turn_end::delivered_turn(&rig, &runner, &core, "promoted").await;
     assert_ne!(successor["run_id"], first["run_id"]);
     rig.requested(PROMOTED).await;
     let result = open_tests::run_end(&runner, &core, &successor["run_id"]).await;
+    open_tests::release_held_reply(rig.mock.1);
     assert_eq!(result["state"], "completed", "{result}");
     let requests: Vec<_> = open_tests::captures(rig.mock.1)
         .into_iter()

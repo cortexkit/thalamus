@@ -1015,13 +1015,14 @@ export function createThalamus({
   // it has nothing to bring in from OpenCode before answering.
   async function surfaceOf(sessionID: string, step = false, model: SessionContext["model"] | undefined = undefined,
     newest: string | undefined = undefined, timing: Timing | undefined = undefined, held: Held | undefined = undefined,
-    afterTool = false, freshResults: boolean | undefined = undefined, run_id?: string) {
+    afterTool = false, freshResults: boolean | undefined = undefined, run_id?: string, restartTriggers?: string[]) {
     // A request's `at_ms` is when it is rendered, by OpenCode's clock: its reply is
     // stamped later, which is how the module knows the view it was produced under.
     const body: SurfaceBody = step ? { session_id: sessionID, step: true, at_ms: Date.now() } : { session_id: sessionID };
     if (step && typeof model?.id === "string" && model.id) body.model = model.id;
     if (step && typeof model?.providerID === "string" && model.providerID) body.provider = model.providerID;
     if (step && newest !== undefined) body.newest = newest;
+    if (step && restartTriggers?.length) body.restart_triggers = restartTriggers;
     if (step && held !== undefined) body.held = held;
     if (step && afterTool) body.after_tool = true;
     if (step && held !== undefined && freshResults !== undefined) body.fresh_results = freshResults;
@@ -1193,9 +1194,7 @@ export function createThalamus({
       return;
     }
     const asked = now();
-    // The module posts a hidden prompt to restart a cut step. Report that prompt's
-    // id when OpenCode includes it last, even though the plugin doesn't render it.
-    const newest = newestId(given);
+    const newest = newestId(event.messages);
     const route = routeOf(event);
     // What this request appends to the session's last one, and the numbers counting gives
     // it, worked out from the request alone before the module is asked.
@@ -1222,8 +1221,14 @@ export function createThalamus({
     }
     // A request that follows a tool result says so: it is never its run's first, even when
     // the run's first one went out without asking.
+    // The runner verifies the exact id it posted. Look in the native messages: a steer
+    // can be newer than the hidden prompt that restarted the step.
+    const restartPrompt = "[Thalamus resumes the interrupted turn]";
+    const restartTriggers = given?.flatMap(({ id, role, content }) => role === "user" && id
+      && (typeof content === "string" ? content === restartPrompt
+        : content.some((part) => part.type === "text" && part.text === restartPrompt)) ? [id] : []) ?? [];
     const surface = await surfaceOf(event.sessionID, true, event.model, newest, timing, recorded || "not" in prepared ? undefined : prepared.held,
-      followsToolResult(appended), joinable ? appended.some((message) => message.role === "tool") : undefined);
+      followsToolResult(appended), joinable ? appended.some((message) => message.role === "tool") : undefined, undefined, restartTriggers);
     timing.wait_ms = now() - asked;
     // An answer can change the list of messages a restart left behind: the first answer a
     // plugin started anew gets lists them all. The request is then built without the

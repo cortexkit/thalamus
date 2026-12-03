@@ -91,6 +91,7 @@ class Mock(BaseHTTPRequestHandler):
     arrived = threading.Event()
     hold_next = False
     overloaded_once = False
+    held_first_reply = False
     # Set by `POST /release`: a reply holding its remaining pieces goes on.
     turn_released = threading.Event()
 
@@ -132,6 +133,13 @@ class Mock(BaseHTTPRequestHandler):
         users = [m for m in messages if m.get("role") == "user"]
         newest_user = _text_of(users[-1]) if users else ""
         has_tool_result = bool(messages) and messages[-1].get("role") == "tool"
+        if "HOLD_FIRST_REPLY" in newest_user:
+            with Mock.lock:
+                first = not Mock.held_first_reply
+                Mock.held_first_reply = True
+            if first:
+                # The request is captured, but no model answer has reached Pi yet.
+                Mock.turn_released.wait(timeout=30)
         if "RETRY_ONCE_TURN" in newest_user:
             with Mock.lock:
                 first = not Mock.overloaded_once

@@ -637,6 +637,14 @@ async fn pi_promotion_and_later_native_turn_in_one_batch_have_separate_runs() {
 
     let (f, binding, original, mid) = pi_with_a_stored_promoted_send(Some(json!([])), true).await;
     let reference = binding.session_ref().unwrap();
+    let mut session = f.runner.session(&reference).unwrap().unwrap();
+    session.head = true;
+    f.runner
+        .store
+        .write(&reference, |tx| {
+            tx.put_session(&session, f.clock.load(Ordering::SeqCst))
+        })
+        .unwrap();
     let (resume_observation, stale) = {
         // Keep one pass's view of the send on the old run while another reserves its successor.
         let (asked, entered) = oneshot::channel();

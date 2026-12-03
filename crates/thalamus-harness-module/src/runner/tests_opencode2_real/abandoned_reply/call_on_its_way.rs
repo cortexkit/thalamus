@@ -196,7 +196,7 @@ async fn real_opencode2_a_call_let_in_after_its_step_was_cut_never_runs() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_call_let_in_before_the_resumed_step_never_runs() {
-    use crate::runner::restart::{RestartOfferGate, RESTART_OFFER_GATES};
+    use crate::runner::{RestartOfferGate, RESTART_OFFER_GATES};
     let rig = Rig::start("real-opencode2-call-before-resumed-step").await;
     let binding = rig.binding("ses_callbeforeresume");
     let reference = binding.session_ref().unwrap();

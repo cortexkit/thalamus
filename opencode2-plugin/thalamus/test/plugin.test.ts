@@ -511,7 +511,7 @@ test("a request leaves out the messages a restart left behind, while the module 
   ctx.rows = [
     { id: "msg_u", type: "user", text: "go" },
     { id: "msg_a", type: "assistant", content: [{ type: "text", text: "half" }, { type: "tool", id: "call_1", name: "board", state: { status: "error", input: {}, content: [] } }] },
-    { id: "msg_r", type: "user", text: "resume" },
+    { id: "msg_r", type: "user", text: "[Thalamus resumes the interrupted turn]" },
   ];
   let listed = ["msg_a", "msg_r"];
   const endpoint = module({ "/oc2/surface": () => ({ ...plan, excluded_message_ids: listed }) });
@@ -520,16 +520,20 @@ test("a request leaves out the messages a restart left behind, while the module 
     { id: "msg_u", role: "user", content: [{ type: "text", text: "go" }] },
     { id: "msg_a", role: "assistant", content: [{ type: "text", text: "half" }, { type: "tool-call", id: "call_1", name: "board", input: {} }] },
     { role: "tool", content: [{ type: "tool-result", id: "call_1", name: "board", result: { type: "text", value: "cut" } }] },
-    { id: "msg_r", role: "user", content: [{ type: "text", text: "resume" }] },
+    { id: "msg_r", role: "user", content: [{ type: "text", text: "[Thalamus resumes the interrupted turn]" }] },
   ];
   const resumed = request({ sessionID: "ses_1", tools: { board: {} }, messages: messages() });
   await thalamus.context(ctx, resumed);
   assert.deepEqual(resumed.messages.map((message) => message.id ?? message.role), ["msg_u"]);
   // Known before the next request asks, the list is applied before anything else.
-  const next = request({ sessionID: "ses_1", tools: { board: {} }, messages: messages() });
+  ctx.rows.push({ id: "msg_steer", type: "user", text: "steer" });
+  const next = request({ sessionID: "ses_1", tools: { board: {} }, messages: [...messages(),
+    { id: "msg_steer", role: "user", content: [{ type: "text", text: "steer" }] }] });
   await thalamus.context(ctx, next);
-  assert.deepEqual(next.messages.map((message) => message.id ?? message.role), ["msg_u"]);
-  assert.equal(endpoint.calls.filter((call) => call.path === "/oc2/surface").at(-1)?.body.newest, "msg_r");
+  assert.deepEqual(next.messages.map((message) => message.id ?? message.role), ["msg_u", "msg_steer"]);
+  const step = endpoint.calls.filter((call) => call.path === "/oc2/surface").at(-1)?.body;
+  assert.equal(step?.newest, "msg_steer");
+  assert.deepEqual(step?.restart_triggers, ["msg_r"]);
   // Once the module lists none, the session's requests carry every message again.
   listed = [];
   const later = request({ sessionID: "ses_1", tools: { board: {} }, messages: messages() });

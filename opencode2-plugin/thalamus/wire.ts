@@ -106,6 +106,8 @@ export type PlanNote = { after: string; texts: string[] };
 // text would follow a result the model was already sent without it.
 export type SurfaceBody = {
   session_id: string; step?: true; at_ms?: number; model?: string; provider?: string; newest?: string;
+  // IDs of hidden restart prompts carried by the unfiltered native request.
+  restart_triggers?: string[];
   held?: import("./stitch.ts").Held; after_tool?: true; fresh_results?: boolean;
   // Asked for a fork's child session before the fork's first request, by a plugin that
   // keeps no request of the fork's head: the answer is the head's surface and the plan
