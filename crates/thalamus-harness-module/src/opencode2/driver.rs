@@ -1512,32 +1512,40 @@ pub(crate) async fn store_rows(
                 continue;
             }
         }
-        if row["type"] == "assistant" && !row["time"]["completed"].is_number() {
+        if row["type"] == "assistant" {
             let id = row["id"].as_str();
-            if abandoned_before.is_some_and(|newest| id != Some(newest)) {
-                messages.push(message(row)?);
-                continue;
-            }
-            if launched_at_ms.is_some_and(|launched| {
+            let unfinished = !row["time"]["completed"].is_number();
+            let previous_server = launched_at_ms.is_some_and(|launched| {
                 row["time"]["created"]
                     .as_u64()
                     .is_some_and(|created| created < launched)
-            }) {
+            });
+            if unfinished && abandoned_before.is_some_and(|newest| id != Some(newest)) {
+                messages.push(message(row)?);
+                continue;
+            }
+            // A polite stop can finish writing the cut reply as aborted. Like an
+            // unfinished reply from the previous server, it is not the resumed step.
+            if previous_server && (unfinished || row["error"]["type"] == "aborted") {
                 if let Some(id) = id {
                     if runner.waits_for_restart(reference)? {
                         runner.exclude_host_message(reference, id).await?;
                         continue;
                     }
-                    abandoned.insert(id.to_owned());
-                    abandoned_order.push(id.to_owned());
+                    if unfinished {
+                        abandoned.insert(id.to_owned());
+                        abandoned_order.push(id.to_owned());
+                    }
                 }
-                messages.push(message(row)?);
-                continue;
             }
-            stopped_at = id.map(str::to_owned);
-            break;
-        }
-        if row["type"] == "assistant" {
+            if unfinished {
+                if previous_server {
+                    messages.push(message(row)?);
+                    continue;
+                }
+                stopped_at = id.map(str::to_owned);
+                break;
+            }
             replies.push(row.clone());
         }
         messages.push(message(row)?);

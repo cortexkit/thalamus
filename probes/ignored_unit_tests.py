@@ -727,9 +727,9 @@ LOCAL_HOST_BINARY = {
     # after the next start, on the server its holder kept, and answers what its turn
     # came to rather than `model_error`.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_forks_question_in_flight_carries_on_across_a_restart",
-    # A terminal stop whose seal ran out of time still stops the server, and the next
-    # start ends the run it missed `runner_shutdown` from the holder's `stopped` record.
-    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_run_the_stops_seal_missed_ends_runner_shutdown_at_the_next_start",
+    # A terminal stop whose seal ran out of time still stops the server. At the next
+    # start, the runner uses the holder's `stopped` record to seal and resume the missed run.
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_run_the_stops_seal_missed_resumes_at_the_next_start",
     # A drain `restart` that keeps the hosts, then the daemon's kill of the containment:
     # the next start ends the run `host_gone_at_start`.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_restart_drain_then_a_containment_kill_ends_the_run_host_gone_at_start",

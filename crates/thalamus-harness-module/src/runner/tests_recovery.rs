@@ -431,6 +431,131 @@ async fn a_held_hosts_end_pauses_only_its_taken_runs() {
     finish_after_restart(&mut f, &key, &sent["run_id"]).await;
 }
 
+#[tokio::test]
+async fn a_missed_stop_seal_resumes_whether_the_cut_reply_was_already_aborted_or_not() {
+    for aborted_before_read in [true, false] {
+        missed_seal_with_reply(aborted_before_read, "aborted").await;
+    }
+}
+
+#[tokio::test]
+async fn a_missed_stop_seal_does_not_discard_a_provider_error_reply() {
+    missed_seal_with_reply(true, "api").await;
+}
+
+async fn missed_seal_with_reply(aborted_before_read: bool, error_type: &str) {
+    use super::held_ends::{reason_of, HeldHost};
+    use crate::{holder::record::ExitReason, opencode2::driver::store_rows};
+
+    let mut f = fixture();
+    let reference = owner().session_ref().unwrap();
+    f.runner
+        .hold_run_starts
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let sent = f
+        .call(&owner(), "session.send", send("cut step", "cut"))
+        .await
+        .unwrap();
+    f.handover_finished(&reference).await;
+    f.observe(&reference).await;
+    let run_id = sent["run_id"].as_str().unwrap();
+    assert_eq!(
+        f.runner
+            .store
+            .snapshot(&reference, |tx| tx.run::<RunRecord>(run_id))
+            .unwrap()
+            .unwrap()
+            .state,
+        "pending"
+    );
+
+    let prompt = f.host.session(|s| s.rows[0]["id"].clone());
+    let cut = json!({"id":"msg_cut", "type":"assistant", "parentID":prompt,
+        "time":{"created":10}, "content":[]});
+    let mut failed = cut.clone();
+    failed["time"]["completed"] = json!(11);
+    failed["finish"] = json!("error");
+    failed["error"] = json!({"type":error_type, "message":"request ended"});
+    let native = f.host.only();
+    f.host.stop_turn(&native);
+    if aborted_before_read {
+        f.host.push(failed.clone());
+    }
+
+    // The old instance did not seal the run. The new one has the holder's stop
+    // record and the landed receipt, but only the replacement can read the reply.
+    f.restart();
+    let ended = f
+        .runner
+        .end_held_runs(&HeldHost::Opencode2, reason_of(Some(ExitReason::Stopped)))
+        .await
+        .unwrap();
+    assert!(ended.is_empty(), "{ended:?}");
+    assert!(f.runner.waits_for_restart(&reference).unwrap());
+
+    let lineage = f.runner.session(&reference).unwrap().unwrap().lineage;
+    let land = |_: &str, _: &str| Ok(());
+    let read = |row| {
+        Box::pin(store_rows(
+            &f.runner,
+            &reference,
+            &lineage,
+            vec![row],
+            f.runner.dispatch_mark(),
+            &land,
+            None,
+            false,
+            Some(20),
+        ))
+    };
+    if !aborted_before_read {
+        // Force the replacement's first read to see the unfinished reply; the
+        // next read sees the same id after the abort was written.
+        read(cut).await.unwrap();
+        f.host.push(failed);
+    }
+    read(f.host.session(|s| s.rows.last().unwrap().clone()))
+        .await
+        .unwrap();
+
+    let mut guard = Some(f.runner.lock(&reference).await);
+    assert!(!f
+        .runner
+        .try_restart_turn(&reference, &mut guard)
+        .await
+        .unwrap());
+    drop(guard);
+    // Observe the gap after the wait clears but before a replacement reply is visible.
+    f.host.stop_turn(&native);
+    f.runner.observe(&reference).await;
+    let status = f
+        .call(&owner(), "run.status", json!({"run_id": run_id}))
+        .await
+        .unwrap();
+    if error_type != "aborted" {
+        assert!(f.runner.message_stored(&reference, "msg_cut").unwrap());
+        assert_eq!(status["state"], "error", "{status}");
+        return;
+    }
+    assert_eq!(status["state"], "active", "{status}");
+    assert!(!f.runner.message_stored(&reference, "msg_cut").unwrap());
+    assert!(f
+        .runner
+        .excluded_host_message(&reference, "msg_cut")
+        .unwrap());
+    f.host.answer(&native, "answer after the cut");
+    read(f.host.session(|s| s.rows.last().unwrap().clone()))
+        .await
+        .unwrap();
+    f.runner.observe(&reference).await;
+    let result = f
+        .call(&owner(), "run.result", json!({"run_id": run_id}))
+        .await
+        .unwrap();
+    assert_eq!(result["state"], "completed", "{result}");
+    assert_eq!(result["final_message"]["text"], "answer after the cut");
+}
+
 /// Each end a holder records maps to the one run reason it means.
 #[test]
 fn each_recorded_holder_end_maps_to_its_run_reason() {

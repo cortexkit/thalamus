@@ -12898,7 +12898,7 @@ async fn real_opencode2_a_restart_drain_then_a_containment_kill_ends_the_run_hos
 /// and it completes (ARCHITECTURE.md, Lifecycle, Stop).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
-async fn real_opencode2_a_run_the_stops_seal_missed_ends_runner_shutdown_at_the_next_start() {
+async fn real_opencode2_a_run_the_stops_seal_missed_resumes_at_the_next_start() {
     use std::time::Duration;
     let rig = Rig::start("real-opencode2-seal-overrun").await;
     rig.running
