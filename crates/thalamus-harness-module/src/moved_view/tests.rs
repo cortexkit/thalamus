@@ -229,3 +229,36 @@ fn a_name_no_file_can_have_has_no_waiting_view() {
     assert!(waiting(dir.path(), "worker:example").unwrap().is_none());
     assert_eq!(remove(dir.path(), "worker:example"), Ok(()));
 }
+
+/// Magic Context's new move-in reply carries `source_state_kept` beside `view` and
+/// `tag_checkpoint` (later replies may also carry `warnings`, `fallback_ranges`,
+/// `consolidated_blocks`, `late_source_rows` and `source_advanced`). The published
+/// `test-vectors/mc-move-in-reply-v1/retry-reply.json` still decodes byte for byte
+/// through the one reader every move-in reply goes through (`check`, used both by
+/// `install-moved-view` and by the runner's harness-move install path), and the view
+/// it yields passes the same checks as today: its checksum holds and it has a cut.
+#[test]
+fn a_published_move_in_reply_with_source_state_kept_decodes_and_checks() {
+    let bytes: &[u8] = include_bytes!("../../test-vectors/mc-move-in-reply-v1/retry-reply.json");
+    let found = check(bytes).expect("the published move-in reply decodes");
+    assert_eq!(found.tag_checkpoint, 42);
+    assert_eq!(found.view.version, 1);
+    assert!(found.view.verify(), "the published view's checksum holds");
+    assert!(
+        crate::neutral::views::cut_through(&found.view).is_some(),
+        "the published view has a cut, so it covers the moved history"
+    );
+    // The same bytes travel through the moved-views folder untouched: the command
+    // stores what it read, and the runner reads it back with the same check.
+    let dir = tempfile::tempdir().unwrap();
+    let folder = folder(dir.path());
+    put(&folder, "ses_published", bytes).unwrap();
+    assert_eq!(
+        std::fs::read(folder.join("ses_published.json")).unwrap(),
+        bytes,
+        "the stored reply keeps the published bytes"
+    );
+    let reread = waiting(&folder, "ses_published").unwrap().unwrap();
+    assert_eq!(reread.tag_checkpoint, found.tag_checkpoint);
+    assert_eq!(reread.view, found.view);
+}
