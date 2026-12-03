@@ -10,9 +10,9 @@ use serde_json::{json, Value};
 /// at a tool result's content index.
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 pub struct MediaNote {
-    pub mid: String,
-    pub part: String,
-    pub note: String,
+    pub(crate) mid: String,
+    pub(crate) part: String,
+    pub(crate) note: String,
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]

@@ -313,14 +313,16 @@ async fn queued_media_refusal_ends_the_pending_run_but_never_its_successor() {
 
     let f = fixture();
     let binding = owner();
-    f.call(&binding, "session.send", send("hello", "admit"))
-        .await
-        .unwrap();
     let reference = binding.session_ref().unwrap();
+    *f.host.park_next_delivery.lock().unwrap() = true;
+    let first = f
+        .call(&binding, "session.send", send("hello", "first"))
+        .await
+        .unwrap()["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     f.handover_finished(&reference).await;
-    f.host.answer(&f.host.only(), "answer");
-    f.observe(&reference).await;
-    assert!(!f.runner.has_live_run(&reference));
 
     let read = |run: &str| {
         f.runner
@@ -344,7 +346,6 @@ async fn queued_media_refusal_ends_the_pending_run_but_never_its_successor() {
             "reason":"media_too_large", "detail":"count",
         })
     };
-    let first = f.runner.seed_held_media_run(&reference);
     assert_eq!(
         f.runner.media_request_run_id(&reference).as_deref(),
         Some(first.as_str())
@@ -363,7 +364,16 @@ async fn queued_media_refusal_ends_the_pending_run_but_never_its_successor() {
     assert_eq!(ended.state, "error");
     assert_eq!(ended.error.unwrap()["detail"], json!({"limit":"count"}));
 
-    let second = f.runner.seed_held_media_run(&reference);
+    *f.host.park_next_delivery.lock().unwrap() = true;
+    let second = f
+        .call(&binding, "session.send", send("again", "successor"))
+        .await
+        .unwrap()["run_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    f.handover_finished(&reference).await;
+    assert_ne!(first, second);
     assert_eq!(
         drain(refusal(&first, 2)).await,
         json!({"acks":[{"acked":true}]})
