@@ -44,28 +44,28 @@ fn generated_schema_matches_the_committed_schema_and_subc_accepts_it() {
 }
 
 #[test]
-fn settings_documentation_covers_each_named_property_in_schema_order() {
-    fn property_paths(schema: &Value, parent: &str, paths: &mut Vec<String>) {
-        if let Some(properties) = schema["properties"].as_object() {
-            for (name, property) in properties {
-                let path = if parent.is_empty() {
-                    name.clone()
-                } else {
-                    format!("{parent}.{name}")
-                };
-                paths.push(path.clone());
-                property_paths(property, &path, paths);
-            }
-        }
-    }
+fn module_page_has_one_heading_per_setting() {
+    let page = include_str!("../../../../docs/module/thalamus-harness.md");
+    let coverage = subc_config::settings_coverage(&schema(), page).unwrap();
+    assert!(
+        coverage.section_found,
+        "the module page has no Settings section"
+    );
+    assert!(
+        coverage.missing.is_empty() && coverage.unknown.is_empty() && coverage.duplicate.is_empty(),
+        "module settings headings do not match the schema: {coverage:?}"
+    );
 
-    let mut expected = Vec::new();
-    property_paths(&schema(), "", &mut expected);
-    let headings: Vec<String> = include_str!("../../../../docs/settings.md")
-        .lines()
-        .filter_map(|line| line.strip_prefix("## ").map(str::to_owned))
-        .collect();
-    assert_eq!(headings, expected);
+    // The coverage checker allows groups without headings. Treat the groups as
+    // leaves in a second pass so the page must introduce each group as well.
+    let groups = json!({"properties": {"payer": {}, "opencode2": {}, "pi": {}, "claude_code": {}}});
+    let missing_groups = subc_config::settings_coverage(&groups, page)
+        .unwrap()
+        .missing;
+    assert!(
+        missing_groups.is_empty(),
+        "missing settings group headings: {missing_groups:?}"
+    );
 }
 
 fn check_annotations(node: &Value, vocabulary: &jsonschema::Validator) {

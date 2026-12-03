@@ -2334,9 +2334,9 @@ dependencies = [
 
 [[package]]
 name = "subc-config"
-version = "0.1.12"
+version = "0.1.14"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "98ffa2a100c56e5fd8e9cb5feb47f9e0f9c2ad05e3a50f56721cd4ec0985010e"
+checksum = "300932f2c1615e6cf4f92bec3fea47522a83c4f211a4c2be29fb716a31ee84d6"
 dependencies = [
  "regex",
  "ryu",
