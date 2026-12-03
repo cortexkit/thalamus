@@ -280,7 +280,8 @@ impl<'a, W: Write> Transcript<'a, W> {
             return Ok(None);
         };
         // Message ids are unique across the server's sessions. Namespace a
-        // content id by its source, not the new native id, so previews agree.
+        // content id by its source, not the new native id, so a dry run gives the
+        // same ids as the real move.
         let mut hash = Sha256::new();
         hash.update(self.source_ref);
         hash.update(b"\0");
