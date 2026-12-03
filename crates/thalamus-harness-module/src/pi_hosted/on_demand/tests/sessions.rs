@@ -1,5 +1,5 @@
 use super::*;
-use crate::bridge::shim_v4::{PI_OUTBOX, PI_TOOLS_EXECUTE, WATCH};
+use crate::bridge::shim_v4::{PI_OUTBOX, PI_RESTART, PI_STEP, PI_TOOLS_EXECUTE, WATCH};
 use crate::pi_head::open::tests as open_tests;
 use crate::runner::{Binding, Refusal, SEND_RECORDED_BARRIER};
 
@@ -74,12 +74,81 @@ fn write_journal_prompt(generation: &Generation, finished: bool) {
     }
     if finished {
         // Pi appends the reply. Rewriting the prompt would change the bytes the runner already indexed.
-        let reply = json!({"type":"message", "id":"reply", "parentId":"user", "timestamp":timestamp,
-            "message":{"role":"assistant", "content":[{"type":"text", "text":"done"}], "timestamp":at,
-                "stopReason":"stop", "provider":"mock", "model":"stand-in"}});
-        let mut journal = std::fs::OpenOptions::new().append(true).open(file).unwrap();
-        writeln!(journal, "{reply}").unwrap();
+        append_journal_reply(generation, "user", at);
     }
+}
+
+fn append_journal_entry(generation: &Generation, entry: &Value) {
+    use std::io::Write;
+
+    let mut journal = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&generation.request.paths.session_file)
+        .unwrap();
+    writeln!(journal, "{entry}").unwrap();
+}
+
+fn append_journal_reply(generation: &Generation, parent: &str, at: u64) {
+    let timestamp = crate::runner::store::entry_codec::pi::timestamp(at);
+    append_journal_entry(
+        generation,
+        &json!({"type":"message", "id":"reply", "parentId":parent, "timestamp":timestamp,
+        "message":{"role":"assistant", "content":[{"type":"text", "text":"done"}], "timestamp":at,
+            "stopReason":"stop", "provider":"mock", "model":"stand-in"}}),
+    );
+}
+
+/// Acknowledging the RPC command does not mean Pi has started the replacement step.
+/// The extension authorizes the command, writes the hidden marker, and names its
+/// trigger when it asks for the step. Only then can Pi store the assistant reply.
+async fn finish_resumed_prompt(
+    generation: &Generation,
+    endpoint: &Endpoint,
+    runner: &Runner,
+    reference: &str,
+    credential: &Value,
+    trigger: &str,
+) {
+    const MARKER: &str = "87654321";
+
+    let request = |path: &'static str, mut body: Value| {
+        body["session_id"] = json!("native-id");
+        body["session_token"] = credential.clone();
+        body["protocol_version"] = json!(PROTOCOL_VERSION);
+        body["request_id"] = json!(uuid::Uuid::new_v4());
+        endpoint.exchange_held(generation.id(), path, body)
+    };
+    if runner.awaits_outbox(reference) {
+        let (status, answer) = request(PI_OUTBOX, json!({"entries":[]})).await;
+        assert_eq!(status.as_u16(), 200, "{answer}");
+    }
+    let (status, answer) = request(PI_RESTART, json!({"trigger":trigger})).await;
+    assert_eq!(status.as_u16(), 200, "{answer}");
+    assert_eq!(answer["accepted"], true, "{answer}");
+    let at = crate::now().0;
+    append_journal_entry(
+        generation,
+        &json!({
+            "type":"custom_message", "id":MARKER, "parentId":"user",
+            "timestamp":crate::runner::store::entry_codec::pi::timestamp(at),
+            "customType":"thalamus_resume", "content":"", "display":false,
+            "details":{"trigger":trigger},
+        }),
+    );
+    assert!(runner.waits_for_restart(reference).unwrap());
+
+    let (status, answer) = request(
+        PI_STEP,
+        json!({"at_ms":at, "model":"stand-in", "restart_trigger":trigger}),
+    )
+    .await;
+    assert_eq!(status.as_u16(), 200, "{answer}");
+    assert_ne!(answer["accepted"], false, "{answer}");
+    assert!(answer["refused"].is_null(), "{answer}");
+    assert!(!runner.waits_for_restart(reference).unwrap());
+    append_journal_reply(generation, MARKER, crate::now().0);
+    endpoint.take_in(reference, false).await.unwrap();
+    runner.host_reported(reference).await;
 }
 
 struct SessionRig {
@@ -336,6 +405,20 @@ impl SessionRig {
             .unwrap_or_default()
     }
 
+    async fn resume_trigger(&self, generation: &Generation, pid: u32) -> String {
+        until(|| {
+            self.rpc(generation, pid).lines().find_map(|line| {
+                let command: Value = serde_json::from_str(line).ok()?;
+                command["message"]
+                    .as_str()?
+                    .strip_prefix("/thalamus-resume ")
+                    .filter(|trigger| !trigger.is_empty())
+                    .map(str::to_owned)
+            })
+        })
+        .await
+    }
+
     async fn close(&self) {
         self.halt.send_replace(Halt::Stop);
         tokio::time::timeout(WAIT, self.supervisor.settled())
@@ -519,12 +602,7 @@ async fn pi_session_unexpected_exit_parks_but_an_old_notice_cannot_park_its_repl
             .0,
         503
     );
-    until(|| {
-        rig.rpc(&next, pid)
-            .contains("/thalamus-resume ")
-            .then_some(())
-    })
-    .await;
+    let trigger = rig.resume_trigger(&next, pid).await;
     rig.runner
         .park_exited_generation(
             &rig.reference,
@@ -539,7 +617,15 @@ async fn pi_session_unexpected_exit_parks_but_an_old_notice_cannot_park_its_repl
     assert!(!record.parked);
     assert_eq!(record.host.unwrap().host.id.0, next.id());
     assert!(alive(pid));
-    rig.journal_prompt(&next, true).await;
+    finish_resumed_prompt(
+        &next,
+        &rig.fixture.endpoint,
+        &rig.runner,
+        &rig.reference,
+        &opened["session_token"],
+        &trigger,
+    )
+    .await;
     let end = open_tests::run_end(&rig.runner, &rig.binding, &run).await;
     assert_eq!(end["state"], "completed", "{end}");
     watcher.abort();

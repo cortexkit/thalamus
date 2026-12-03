@@ -487,15 +487,16 @@ async fn pi_session_restart_without_survival_resumes_the_run_on_the_same_file() 
         "tool_order":{"generation":opened["surface_generation"],"names":[]},
     })).await;
     assert_eq!(status.as_u16(), 503, "{watch}");
-    until(|| {
-        rig.rpc(&second, pid)
-            .contains("/thalamus-resume ")
-            .then_some(())
-    })
+    let trigger = rig.resume_trigger(&second, pid).await;
+    finish_resumed_prompt(
+        &second,
+        &next.endpoint,
+        &next.runner,
+        &rig.reference,
+        &opened["session_token"],
+        &trigger,
+    )
     .await;
-    write_journal_prompt(&second, true);
-    next.endpoint.take_in(&rig.reference, false).await.unwrap();
-    next.runner.host_reported(&rig.reference).await;
     let end = open_tests::run_end(&next.runner, &rig.binding, &run).await;
     assert_eq!(end["state"], "completed", "{end}");
     watcher.abort();
