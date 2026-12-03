@@ -391,6 +391,7 @@ export function registerManagedHead(pi: ExtensionAPI, {
     planNotes.delete(id);
     caches.delete(id);
     outputCaps.delete(id);
+    mediaLimits.delete(id);
     asks.forget(id);
     kept.forget(id);
   });

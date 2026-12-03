@@ -48,9 +48,12 @@ export type MediaSummary = {
   other_bytes: number;
   edge: number;
   // Some item breaks a limit of its own: an image too large or in a format the model
-  // doesn't take. Only the module can say what goes out instead.
+  // doesn't take. Only the module can say what goes out instead. `item_limit` names the
+  // first such limit.
   item_over: boolean;
+  item_limit?: ItemLimit;
 };
+export type ItemLimit = "image_bytes" | "image_long_edge_px" | "image_formats";
 
 // One media item of a request, as the module's ask lists it: `mid` the stored message
 // it belongs to, `part` where in that message (`media:<k>`, the k-th media block of the
@@ -193,6 +196,8 @@ function jpegEdge(bytes: Buffer): number | undefined {
     if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) { at += 2; continue; }
     const length = bytes.readUInt16BE(at + 2);
     if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+      // A frame header whose declared length runs past the decoded bytes is not read.
+      if (length < 7 || at + 2 + length > bytes.length) return undefined;
       return Math.max(bytes.readUInt16BE(at + 5), bytes.readUInt16BE(at + 7));
     }
     at += 2 + length;
@@ -205,14 +210,14 @@ const normalized = (mime: string) => {
   return name === "jpg" ? "jpeg" : name;
 };
 
-// Whether an image breaks a limit of its own: a format the model doesn't take, more
+// The limit an image breaks on its own, if any: a format the model doesn't take, more
 // bytes than one image may have, or a longer side than any image may have.
-function itemOver(limits: MediaLimits, item: { data: string; mime: string }, edge: () => number | undefined): boolean {
-  if (!item.mime.startsWith("image/")) return false;
-  if (limits.image_formats && !limits.image_formats.some((format) => normalized(format) === normalized(item.mime))) return true;
-  if (limits.image_bytes !== undefined && rawBytes(item.data) > limits.image_bytes) return true;
+function itemOver(limits: MediaLimits, item: { data: string; mime: string }, edge: () => number | undefined): ItemLimit | undefined {
+  if (!item.mime.startsWith("image/")) return undefined;
+  if (limits.image_formats && !limits.image_formats.some((format) => normalized(format) === normalized(item.mime))) return "image_formats";
+  if (limits.image_bytes !== undefined && rawBytes(item.data) > limits.image_bytes) return "image_bytes";
   const longest = limits.image_long_edge_px === undefined ? undefined : edge();
-  return longest !== undefined && longest > limits.image_long_edge_px!;
+  return longest !== undefined && longest > limits.image_long_edge_px! ? "image_long_edge_px" : undefined;
 }
 
 // The measure of `messages` under `limits`.
@@ -228,7 +233,11 @@ export function measure(messages: readonly Message[], limits: MediaLimits): Medi
     let edge: number | undefined;
     const measured = () => (edge ??= image && edges ? imageEdge(item.data) : undefined);
     if (image && edges) summary.edge = Math.max(summary.edge, measured() ?? 0);
-    if (itemOver(limits, item, measured)) summary.item_over = true;
+    const over = itemOver(limits, item, measured);
+    if (over !== undefined) {
+      summary.item_over = true;
+      summary.item_limit ??= over;
+    }
   }
   return summary;
 }
@@ -243,6 +252,7 @@ export function added(kept: MediaSummary, appended: MediaSummary): MediaSummary 
     other_bytes: kept.other_bytes + appended.other_bytes,
     edge: Math.max(kept.edge, appended.edge),
     item_over: kept.item_over || appended.item_over,
+    ...(kept.item_limit ?? appended.item_limit ? { item_limit: kept.item_limit ?? appended.item_limit } : {}),
   };
 }
 

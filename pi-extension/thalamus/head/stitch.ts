@@ -45,6 +45,9 @@ export type FullRender = {
   through: string | null;
   rows: readonly Row[];
   messages: readonly AgentMessage[];
+  // Where each message came from (head/media.ts `Provenance`), parallel to `messages`.
+  sources: readonly (string | undefined)[];
+  owners: readonly (string | undefined)[];
   last: number;
   // The entry Pi's path ended at when the request was read (its leaf), whatever its
   // type. It can be an entry the request shows nothing of, such as an edit that hid an
@@ -100,7 +103,7 @@ function resultForSentCall(fresh: readonly Row[]): boolean {
 // module), the new entries are rendered as entries newer than a plan are: numbered by
 // counting on from the kept request's last number, each number shown, nothing riding.
 function joinedFrom(prepared: Prepared, tail: readonly PlanItem[] | undefined, clean: (text: string) => string,
-  toMessages: ToMessages, withRides: WithRides): { messages: AgentMessage[]; last: number; appended: number } {
+  toMessages: ToMessages, withRides: WithRides): { messages: AgentMessage[]; sources: (string | undefined)[]; owners: (string | undefined)[]; last: number; appended: number } {
   const { kept, fresh, held } = prepared;
   // The items for entries a request that didn't ask already sent (`unlisted`) are in the
   // kept messages as they went out; only the entries after them are rendered here. A
@@ -117,7 +120,12 @@ function joinedFrom(prepared: Prepared, tail: readonly PlanItem[] | undefined, c
     : { items: [], through: null, last_tag: kept.last };
   const rendered = renderWithPlan(fresh, plan, { clean, toMessages, epoch: kept.epoch });
   const appended = items ? withRides(rendered.messages, items, rendered.owners) : rendered.messages;
-  return { messages: [...kept.messages, ...appended], last: rendered.last, appended: appended.length };
+  return {
+    messages: [...kept.messages, ...appended],
+    sources: [...kept.sources, ...rendered.sources],
+    owners: [...kept.owners, ...rendered.owners],
+    last: rendered.last, appended: appended.length,
+  };
 }
 
 // Places the messages the module delivered with tool results (head/step.ts `withRides`).
@@ -169,7 +177,7 @@ export function createJoiner(toMessages: ToMessages, withRides: WithRides) {
       answer: { same: true; tail: PlanItem[] } | { same: false; why: string } | undefined): Joined {
       const end = full.rows.at(-1)?.id;
       kept = end === undefined ? undefined
-        : { generation: full.generation, version: full.version, epoch: full.epoch, through: full.through, messages: full.messages, last: full.last, end, at: full.leaf ?? end, unlisted: [] };
+        : { generation: full.generation, version: full.version, epoch: full.epoch, through: full.through, messages: full.messages, sources: full.sources, owners: full.owners, last: full.last, end, at: full.leaf ?? end, unlisted: [] };
       if (!prepared) return { not: "nothing_kept" };
       if ("not" in prepared) return { not: prepared.not };
       if (!answer) return { not: "not_answered" };
@@ -178,7 +186,7 @@ export function createJoiner(toMessages: ToMessages, withRides: WithRides) {
       return { not: answer.same ? "answered_in_full" : answer.why };
     },
     join(prepared: Prepared, tail: readonly PlanItem[] | undefined, clean: (text: string) => string,
-      answer: { generation: number | null; version: number | null; epoch: number }): { messages: AgentMessage[]; appended: number } {
+      answer: { generation: number | null; version: number | null; epoch: number }): { messages: AgentMessage[]; sources: (string | undefined)[]; owners: (string | undefined)[]; appended: number } {
       const joined = joinedFrom(prepared, tail, clean, toMessages, withRides);
       // An answer's plan items list the entries after `through`; a request that didn't
       // ask lists none, and its entries' numbers are kept to be named next time.
@@ -186,11 +194,11 @@ export function createJoiner(toMessages: ToMessages, withRides: WithRides) {
       kept = {
         generation: answer.generation, version: answer.version, epoch: answer.epoch,
         through: listed ?? prepared.kept.through,
-        messages: joined.messages, last: joined.last, end: prepared.fresh.at(-1)?.id ?? prepared.kept.end,
+        messages: joined.messages, sources: joined.sources, owners: joined.owners, last: joined.last, end: prepared.fresh.at(-1)?.id ?? prepared.kept.end,
         at: prepared.leaf,
         unlisted: listed ? [] : prepared.held.tail,
       };
-      return { messages: joined.messages, appended: joined.appended };
+      return { messages: joined.messages, sources: joined.sources, owners: joined.owners, appended: joined.appended };
     },
     forget() { kept = undefined; },
     replaced(sent: readonly AgentMessage[], noted: readonly AgentMessage[]) {

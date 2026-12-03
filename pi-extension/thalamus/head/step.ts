@@ -12,8 +12,8 @@ import type { Recorder } from "./record.ts";
 import { createJoiner, lastListed } from "./stitch.ts";
 import type { Joined, Prepared } from "./stitch.ts";
 import type { Asks } from "./asks.ts";
-import { added, inventory, limitsKey, measure, overLimits, requestBytes, withNotes } from "./media.ts";
-import type { MediaAnswer, MediaLimits, MediaSummary } from "./media.ts";
+import { added, inventory, limitsKey, measure, overLimits, placedByPath, placedByRender, requestBytes, withNotes } from "./media.ts";
+import type { MediaAnswer, MediaLimits, MediaSummary, Provenance } from "./media.ts";
 import type { AgentMessage, ContentBlock, EntryOf, SessionEntry, SessionManager, TextBlock, ToolResultMessage } from "../host.ts";
 import type { PlanNotes } from "./plan-notes.ts";
 import type { HostPlan, PlanItem, Ride, StepAnswer, StepBody, TurnNote } from "../wire.ts";
@@ -587,11 +587,12 @@ function renderFull(manager: EntryReader, plan: HostPlan, excluded: ReadonlySet<
   // The plan must still find its rows, but a fork leaves out an unfinished final reply.
   const kept = unfinished === undefined ? rendered : {
     messages: rendered.messages.filter((_, i) => rendered.sources[i] !== unfinished),
+    sources: rendered.sources.filter((source) => source !== unfinished),
     owners: rendered.owners.filter((_, i) => rendered.sources[i] !== unfinished),
   };
   const messages = withRides(kept.messages, plan.items, kept.owners);
   part("rides");
-  return { rows, messages, last: rendered.last };
+  return { rows, messages, sources: kept.sources, owners: kept.owners, last: rendered.last };
 }
 
 // Render a rebuilt fork base like a full head request, without reporting a step or
@@ -615,6 +616,10 @@ export function createStep({ connection, helpers, clean = libraryClean, now = Da
   // session's requests come one at a time, so one of each is enough.
   const joiner = createJoiner(helpers.toMessages, withRides);
   let joinedReport: Joined | undefined;
+  // The request the last step rendered from a plan, with where each message came from
+  // (head/media.ts `Provenance`), for its media check; unset when Pi's own messages went
+  // out.
+  let rendered: ({ messages: readonly AgentMessage[] } & Provenance) | undefined;
   // The entries a restart left behind, as the module's latest answer listed them
   // (`StepAnswer.excluded_message_ids`). Requests that go out without asking leave them
   // out too; an extension started anew learns them again from its first answer.
@@ -688,6 +693,7 @@ export function createStep({ connection, helpers, clean = libraryClean, now = Da
         timing.asked = { bytes: decided.bytes, unasked_at_ms: now(), ...(kept.generation !== null ? { generation: kept.generation } : {}) };
         asks!.sent(session!, decided, undefined, route);
         joinedReport = { short: true, tail: joined.appended };
+        rendered = joined;
         return joined.messages;
       }
       // Checked before anything else waits: while the module is away the request waits
@@ -748,6 +754,7 @@ export function createStep({ connection, helpers, clean = libraryClean, now = Da
         const joined = joiner.join(prepared, answer.held.tail, cleaner, { generation, version: timing.view_version ?? null, epoch });
         part("plan");
         joinedReport = { short: true, tail: joined.appended };
+        rendered = joined;
         return joined.messages;
       }
       if (!answer?.plan) {
@@ -760,11 +767,12 @@ export function createStep({ connection, helpers, clean = libraryClean, now = Da
       const cleaner = await clean();
       // The parts timed below start here, after the answer's notes were taken.
       mark = performance.now();
-      const { rows, messages, last } = renderFull(manager, answer.plan, excluded, helpers, cleaner, epoch, part);
+      const { rows, messages, sources, owners, last } = renderFull(manager, answer.plan, excluded, helpers, cleaner, epoch, part);
       joinedReport = joiner.take({
         generation, version: timing.view_version ?? null, epoch, through: lastListed(answer.plan),
-        rows, messages, last, leaf: manager.getLeafId() ?? null,
+        rows, messages, sources, owners, last, leaf: manager.getLeafId() ?? null,
       }, prepared, answer.held);
+      rendered = { messages, sources, owners };
       return messages;
     } catch (error) {
       // A view edit the request can't render is reported. When the module then serves the
@@ -841,10 +849,15 @@ export function createStep({ connection, helpers, clean = libraryClean, now = Da
         return messages;
       }
       keptMedia = undefined;
-      const ask = { ask: "media_over_limit", media_over: over, inventory: inventory(list, manager), request_bytes: requestBytes(summary) };
+      // Where the request's images belong: from the render that built it, or, for Pi's own
+      // messages, from Pi's path (head/media.ts).
+      const placed = rendered !== undefined && rendered.messages === list
+        ? placedByRender(list, rendered, manager) : placedByPath(list, manager);
+      const failed = over[0]?.limit ?? summary.item_limit;
+      const ask = { ask: "media_over_limit", media_over: over, inventory: inventory(list, placed), request_bytes: requestBytes(summary) };
       if (over.length > 0 && !timing.media_rode) {
         timing.media_rode = true;
-        const answer = await askMedia(ask, model, over);
+        const answer = await askMedia(ask, model, failed);
         if (answer.media_outcome === "view") {
           // The view is applied: the request is rendered again in full under it.
           joiner.forget();
@@ -852,24 +865,31 @@ export function createStep({ connection, helpers, clean = libraryClean, now = Da
         }
         // `nothing`: the compaction provider brought no view, and the last resort follows.
       }
-      const answer = await askMedia(timing.media_rode ? { ...ask, phase: "fallback" } : ask, model, over);
+      const answer = await askMedia(timing.media_rode ? { ...ask, phase: "fallback" } : ask, model, failed);
       if (answer.media_outcome !== "replace") return refuse("thalamus_media_unanswered");
-      const noted = withNotes(list, manager, answer.media_replacements);
+      const noted = withNotes(list, placed, answer.media_replacements);
+      // The notes must bring the request under every limit, measured as it goes out; a
+      // request still over one is refused with the limit it still breaks, never sent.
+      const after = measure(noted, limits);
+      const still = overLimits(limits, after);
+      if (still.length > 0 || after.item_over) return refuse("media_too_large", still[0]?.limit ?? after.item_limit);
       // The session's kept request goes out with the notes from now on, so the next
       // request joined from it carries them unchanged.
       joiner.replaced(list, noted);
-      keptMedia = { messages: noted, summary: measure(noted, limits) };
+      if (rendered?.messages === list) rendered = { ...rendered, messages: noted };
+      keptMedia = { messages: noted, summary: after };
       return noted;
     }
   }
   // Asks the module about a request's images: the step route, answered without a render
-  // plan. A refusal ends the request here, reported to the module with its reason.
-  async function askMedia(ask: Record<string, unknown>, model: string | undefined, over: readonly { limit: string }[]): Promise<MediaAnswer> {
+  // plan. A refusal ends the request here, reported to the module with its reason and the
+  // limit the request breaks (`failed`), when the request knows it.
+  async function askMedia(ask: Record<string, unknown>, model: string | undefined, failed: string | undefined): Promise<MediaAnswer> {
     const body: Record<string, unknown> = { at_ms: now(), ...ask };
     if (typeof model === "string" && model) body.model = model;
     const answer = await connection.step(body as StepBody, deadlineMs) as unknown as MediaAnswer | { refused?: unknown };
     if ("media_outcome" in answer && answer.media_outcome === "refused") {
-      return answer.refused === "media_too_large" ? refuse("media_too_large", over[0]?.limit ?? "count") : refuse(answer.refused);
+      return answer.refused === "media_too_large" ? refuse("media_too_large", failed) : refuse(answer.refused);
     }
     if (!("media_outcome" in answer)) return refuse(typeof answer.refused === "string" ? answer.refused : "thalamus_media_unanswered");
     return answer;

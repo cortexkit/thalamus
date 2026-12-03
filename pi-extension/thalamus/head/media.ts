@@ -43,8 +43,10 @@ export type MediaOver = { limit: "count" | "long_edge_above" | "request_bytes"; 
 
 // A request's measure under one set of limits (`key`). `edge` is the longest side of
 // any image whose header could be read, measured only when a limit needs it;
-// `item_over` says some image breaks a limit of its own.
-export type MediaSummary = { key: string; images: number; media_bytes: number; other_bytes: number; edge: number; item_over: boolean };
+// `item_over` says some image breaks a limit of its own, and `item_limit` names the first
+// such limit.
+export type ItemLimit = "image_bytes" | "image_long_edge_px" | "image_formats";
+export type MediaSummary = { key: string; images: number; media_bytes: number; other_bytes: number; edge: number; item_over: boolean; item_limit?: ItemLimit };
 
 // One image of a request, as the module's ask lists it: the entry it belongs to, where in
 // that entry (`media:<k>`, the k-th image of the entry's own message, or
@@ -146,6 +148,8 @@ function jpegEdge(bytes: Buffer): number | undefined {
     if (marker === 0xd8 || marker === 0x01 || (marker >= 0xd0 && marker <= 0xd7)) { at += 2; continue; }
     const length = bytes.readUInt16BE(at + 2);
     if (marker >= 0xc0 && marker <= 0xcf && marker !== 0xc4 && marker !== 0xc8 && marker !== 0xcc) {
+      // A frame header whose declared length runs past the decoded bytes is not read.
+      if (length < 7 || at + 2 + length > bytes.length) return undefined;
       return Math.max(bytes.readUInt16BE(at + 5), bytes.readUInt16BE(at + 7));
     }
     at += 2 + length;
@@ -158,13 +162,13 @@ const normalized = (mime: string) => {
   return name === "jpg" ? "jpeg" : name;
 };
 
-// Whether an image breaks a limit of its own: a format the model doesn't take, more
+// The limit an image breaks on its own, if any: a format the model doesn't take, more
 // bytes than one image may have, or a longer side than any image may have.
-function itemOver(limits: MediaLimits, item: { data: string; mime: string }, edge: () => number | undefined): boolean {
-  if (limits.image_formats && !limits.image_formats.some((format) => normalized(format) === normalized(item.mime))) return true;
-  if (limits.image_bytes !== undefined && rawBytes(item.data) > limits.image_bytes) return true;
+function itemOver(limits: MediaLimits, item: { data: string; mime: string }, edge: () => number | undefined): ItemLimit | undefined {
+  if (limits.image_formats && !limits.image_formats.some((format) => normalized(format) === normalized(item.mime))) return "image_formats";
+  if (limits.image_bytes !== undefined && rawBytes(item.data) > limits.image_bytes) return "image_bytes";
   const longest = limits.image_long_edge_px === undefined ? undefined : edge();
-  return longest !== undefined && longest > limits.image_long_edge_px!;
+  return longest !== undefined && longest > limits.image_long_edge_px! ? "image_long_edge_px" : undefined;
 }
 
 // The measure of `messages` under `limits`.
@@ -178,7 +182,11 @@ export function measure(messages: readonly AgentMessage[], limits: MediaLimits):
     let edge: number | undefined;
     const measured = () => (edge ??= edges ? imageEdge(item.data) : undefined);
     if (edges) summary.edge = Math.max(summary.edge, measured() ?? 0);
-    if (itemOver(limits, item, measured)) summary.item_over = true;
+    const over = itemOver(limits, item, measured);
+    if (over !== undefined) {
+      summary.item_over = true;
+      summary.item_limit ??= over;
+    }
   }
   return summary;
 }
@@ -192,6 +200,7 @@ export function added(kept: MediaSummary, appended: MediaSummary): MediaSummary 
     other_bytes: kept.other_bytes + appended.other_bytes,
     edge: Math.max(kept.edge, appended.edge),
     item_over: kept.item_over || appended.item_over,
+    ...(kept.item_limit ?? appended.item_limit ? { item_limit: kept.item_limit ?? appended.item_limit } : {}),
   };
 }
 
@@ -213,12 +222,68 @@ export function overLimits(limits: MediaLimits, summary: MediaSummary): MediaOve
   return over;
 }
 
-// The images of Pi's active path, newest first for each image's bytes, with the entry
-// each belongs to and where in it: a context handler gets copies of Pi's messages, so an
-// image is tied to its entry by its bytes. A tool result's image belongs to the entry
-// holding its call: the newest entry before the result whose message holds a call with
-// its id.
-function pathImages(manager: EntryReader): Map<string, { mid: string; part: string }[]> {
+// Where each message of a rendered request came from, in request order: the entry it was
+// rendered from (`sources`) and, for a tool result, the entry holding its call (`owners`).
+// head/plan.ts `renderWithPlan` gives both, and the joiner keeps them for a joined request.
+export type Provenance = { sources: readonly (string | undefined)[]; owners: readonly (string | undefined)[] };
+
+// Where each image of a request belongs, in `located` order: the entry the module names it
+// by and the part within that entry (`media:<k>`, the k-th image of the entry's own message,
+// or `call:<id>/<k>`, the k-th item of that call's result), or undefined where the request
+// can't show it.
+export type Placed = readonly ({ mid: string; part: string } | undefined)[];
+
+// The images of one stored entry's message, by their bytes, each with its part names in
+// the order the message holds them.
+function storedImages(manager: EntryReader, id: string): Map<string, string[]> {
+  const out = new Map<string, string[]>();
+  const entry = manager.getEntry(id);
+  const message = entry?.type === "message" ? entry.message as AgentMessage : undefined;
+  if (!message) return out;
+  const call = (message as { role?: unknown }).role === "toolResult" ? (message as { toolCallId?: unknown }).toolCallId : undefined;
+  let k = 0;
+  blocks(message).forEach((block, index) => {
+    if (!isImage(block)) return;
+    const part = typeof call === "string" ? `call:${call}/${index}` : `media:${k++}`;
+    const list = out.get(block.data) ?? [];
+    out.set(block.data, list);
+    list.push(part);
+  });
+  return out;
+}
+
+// Where a rendered request's images belong, from the render's own provenance: each image is
+// found in the stored entry its message was rendered from, by its bytes, occurrence for
+// occurrence, and a tool result's image is named under the entry holding its call. Only the
+// entries the request shows are read, one lookup each, so the cost follows the request,
+// never the session's whole history.
+export function placedByRender(messages: readonly AgentMessage[], provenance: Provenance, manager: EntryReader): Placed {
+  const stored = new Map<string, Map<string, string[]>>();
+  const taken = new Map<string, number>();
+  return located(messages).map((item) => {
+    const source = provenance.sources[item.message];
+    const mid = item.call === undefined ? source : provenance.owners[item.message];
+    if (source === undefined || mid === undefined) return undefined;
+    let images = stored.get(source);
+    if (!images) {
+      images = storedImages(manager, source);
+      stored.set(source, images);
+    }
+    const key = `${source}\u0000${item.data}`;
+    const at = taken.get(key) ?? 0;
+    taken.set(key, at + 1);
+    const part = images.get(item.data)?.[at];
+    return part === undefined ? undefined : { mid, part };
+  });
+}
+
+// Where the images of Pi's own messages belong. A context handler gets copies of Pi's
+// messages with no entry ids, so each image is tied to an entry on Pi's active path by its
+// bytes, newest first, occurrence for occurrence. Pi's own messages are sent only for a
+// session without a compaction plan, whose request is its whole path, so this walk follows
+// the request. A tool result's image belongs to the entry holding its call: the newest
+// entry before the result whose message holds a call with its id.
+export function placedByPath(messages: readonly AgentMessage[], manager: EntryReader): Placed {
   const path: { id: string; entry: ReturnType<typeof servedEntry> }[] = [];
   const edits = new Map<string, EntryOf<"context_edit">>();
   const visited = new Set<string>();
@@ -233,12 +298,13 @@ function pathImages(manager: EntryReader): Map<string, { mid: string; part: stri
     id = entry.parentId;
   }
   path.reverse();
+  // Each image's places on the path, oldest first.
   const holders = new Map<string, string>();
   const found = new Map<string, { mid: string; part: string }[]>();
   const add = (data: string, mid: string, part: string) => {
     const list = found.get(data) ?? [];
     found.set(data, list);
-    list.unshift({ mid, part });
+    list.push({ mid, part });
   };
   for (const { id: entryId, entry } of path) {
     if (entry.type !== "message") continue;
@@ -257,48 +323,49 @@ function pathImages(manager: EntryReader): Map<string, { mid: string; part: stri
       if (isImage(block)) add(block.data, entryId, `media:${k++}`);
     }
   }
-  return found;
-}
-
-// The request's images for the module's ask, in request order. Each is tied to its entry
-// by its bytes, newest first, so an image Pi carries twice is matched occurrence for
-// occurrence. An image no entry on the path holds is left out: the module couldn't find
-// it either.
-export function inventory(messages: readonly AgentMessage[], manager: EntryReader): InventoryItem[] {
-  const found = pathImages(manager);
+  // The request's images, newest first, take the newest unused place holding their bytes.
   const items = located(messages);
-  const out: (InventoryItem | undefined)[] = [];
+  const taken = new Map<string, number>();
+  const out: ({ mid: string; part: string } | undefined)[] = [];
   for (let index = items.length - 1; index >= 0; index--) {
     const item = items[index]!;
-    const where = found.get(item.data)?.shift();
-    out[index] = where && where.part.startsWith(item.call === undefined ? "media:" : `call:${item.call}/`)
-      ? { mid: where.mid, part: where.part, wire_bytes: item.data.length }
-      : undefined;
+    const places = found.get(item.data) ?? [];
+    const used = taken.get(item.data) ?? 0;
+    taken.set(item.data, used + 1);
+    const where = places[places.length - 1 - used];
+    out[index] = where && where.part.startsWith(item.call === undefined ? "media:" : `call:${item.call}/`) ? where : undefined;
   }
-  return out.filter((item): item is InventoryItem => item !== undefined);
+  return out;
+}
+
+// The request's images for the module's ask, in request order. An image the request can't
+// place (`placed`) is left out: the module couldn't find it either.
+export function inventory(messages: readonly AgentMessage[], placed: Placed): InventoryItem[] {
+  return located(messages).flatMap((item, index) => {
+    const where = placed[index];
+    return where ? [{ mid: where.mid, part: where.part, wire_bytes: item.data.length }] : [];
+  });
 }
 
 // `messages` with each image the module named going out as its note instead: the
 // message holding it is copied, and everything else is shared. Images are tied to their
-// entries as `inventory` ties them.
-export function withNotes(messages: readonly AgentMessage[], manager: EntryReader,
+// entries as `inventory` ties them (`placed`). A note this request holds no image for is
+// refused: the module named an image the request doesn't carry.
+export function withNotes(messages: readonly AgentMessage[], placed: Placed,
   rows: readonly { mid: string; part: string; note: string }[]): AgentMessage[] {
   const notes = new Map(rows.map((row) => [`${row.mid}\u0000${row.part}`, row.note]));
-  const found = pathImages(manager);
-  const items = located(messages);
   const out = [...messages];
-  let placed = 0;
-  for (let index = items.length - 1; index >= 0; index--) {
-    const item = items[index]!;
-    const where = found.get(item.data)?.shift();
+  let count = 0;
+  located(messages).forEach((item, index) => {
+    const where = placed[index];
     const note = where === undefined ? undefined : notes.get(`${where.mid}\u0000${where.part}`);
-    if (note === undefined) continue;
+    if (note === undefined) return;
     const message = out[item.message]!;
     const content = [...blocks(message)];
     content[item.block] = { type: "text", text: note };
     out[item.message] = { ...message, content } as AgentMessage;
-    placed++;
-  }
-  if (placed !== notes.size) throw Object.assign(new Error("media_note_unplaced: the module named an image this request doesn't hold"), { code: "media_note_unplaced" });
+    count++;
+  });
+  if (count !== notes.size) throw Object.assign(new Error("media_note_unplaced: the module named an image this request doesn't hold"), { code: "media_note_unplaced" });
   return out;
 }

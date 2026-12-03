@@ -600,13 +600,17 @@ export function createClient(link: Link, fetchImpl: typeof fetch = fetch, {
     if (path === "/oc2/step/refused") return report(session, "refused", fields!);
     if (path === "/oc2/step/rendered") return report(session, "rendered", fields!);
     const step = path === "/oc2/surface" && fields!.step === true;
+    // A media ask (media.ts) is a second exchange about the request the last step
+    // answered: it leaves that step's run key in place, so a refusal that follows still
+    // names the run whose request it refuses.
+    const mediaAsk = fields!.ask !== undefined;
     // Until a step of the run is answered, a refusal names no run: the module takes it as
     // the run in progress when it was made. That holds from a prompt's admission on, since
     // the run it starts may send its first request without asking.
-    if (path === "/oc2/surface") namedOf(session).answered = false;
+    if (path === "/oc2/surface" && !mediaAsk) namedOf(session).answered = false;
     // Every request says the plugin keeps a report queue.
     const answer = await send(path, JSON.stringify({ ...withRequestId(body) as object, outbox: 1 }), ms, retryOf(path, body), session);
-    if (step) {
+    if (step && !mediaAsk) {
       const seen = namedOf(session);
       if (typeof answer?.store_epoch === "string") seen.epoch = answer.store_epoch;
       const run = answer?.report?.run_id;
@@ -1511,8 +1515,10 @@ export function createThalamus({
     const over = overLimits(limits, summary, headBytes);
     if (over.length === 0 && !summary.item_over) return summary;
     const ask = { ask: "media_over_limit", media_over: over, inventory: inventory(messages), request_bytes: requestBytes(summary, headBytes) };
-    const refused = (code: string) => (code === "media_too_large"
-      ? Object.assign(new Error(over[0]?.limit ?? "count"), { code })
+    // A refusal names the limit the request breaks: a request-wide one first, else the
+    // first limit an item breaks on its own. It is never filled in with another limit.
+    const refused = (code: string, failed = over[0]?.limit ?? summary.item_limit) => (code === "media_too_large"
+      ? Object.assign(new Error(failed ?? code), { code })
       : failure(code));
     if (over.length > 0 && !timing.media_rode) {
       timing.media_rode = true;
@@ -1524,8 +1530,14 @@ export function createThalamus({
     const answer = await askMedia(event, timing.media_rode ? { ...ask, phase: "fallback" } : ask);
     if (answer.media_outcome === "refused") throw refused(answer.refused);
     if (answer.media_outcome !== "replace") throw failure("thalamus_media_unanswered");
-    event.messages = asRequestMessages(withNotes(messages, answer.media_replacements));
-    return measure(event.messages as readonly Message[], limits);
+    const noted = withNotes(messages, answer.media_replacements);
+    // The notes must bring the request under every limit, measured as it goes out; a
+    // request still over one is refused with the limit it still breaks, never sent.
+    const after = measure(noted, limits);
+    const still = overLimits(limits, after, headBytes);
+    if (still.length > 0 || after.item_over) throw refused("media_too_large", still[0]?.limit ?? after.item_limit);
+    event.messages = asRequestMessages(noted);
+    return after;
   }
 
   // Asks the module about a request's media: a model request's surface call carrying the

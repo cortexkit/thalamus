@@ -35,14 +35,18 @@ function webp(width: number, height: number) {
   bytes.writeUIntLE(height - 1, 27, 3);
   return bytes.toString("base64");
 }
-// A JPEG whose frame header follows an application block, as a camera's does.
-function jpeg(width: number, height: number) {
+// A JPEG whose frame header follows an application block, as a camera's does. The frame
+// header is complete: precision, sides, and three components. `truncated` cuts it short
+// of the length it declares, as a damaged file would.
+function jpeg(width: number, height: number, truncated = false) {
   const app = Buffer.alloc(200);
+  const frame = Buffer.from([0xff, 0xc0, 0x00, 0x11, 0x08, height >> 8, height & 0xff, width >> 8, width & 0xff,
+    0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01]);
   const bytes = Buffer.concat([
     Buffer.from([0xff, 0xd8, 0xff, 0xe1]),
     Buffer.from([0x00, app.length + 2]),
     app,
-    Buffer.from([0xff, 0xc0, 0x00, 0x11, 0x08, height >> 8, height & 0xff, width >> 8, width & 0xff]),
+    truncated ? frame.subarray(0, 9) : frame,
   ]);
   return bytes.toString("base64");
 }
@@ -54,6 +58,9 @@ test("an image's longest side is read from its PNG, GIF, WebP or JPEG header", (
   assert.equal(imageEdge(gif(640, 480)), 640);
   assert.equal(imageEdge(webp(1000, 2001)), 2001);
   assert.equal(imageEdge(jpeg(4000, 3000)), 4000);
+  // A frame header cut short of its declared length is not read, as the module's reader
+  // doesn't read it either.
+  assert.equal(imageEdge(jpeg(4000, 3000, true)), undefined);
   assert.equal(imageEdge(Buffer.from("not an image").toString("base64")), undefined);
 });
 
@@ -189,6 +196,30 @@ test("a request the module's last resort can't bring under its limits is refused
     if (path === "/oc2/step/refused") return {};
     if (body.ask === undefined) return { ...plan, media_limits: { count: { max: 2 } } };
     return body.phase === undefined ? { media_outcome: "nothing" } : { media_outcome: "refused", refused: "media_too_large" };
+  });
+  await assert.rejects(createThalamus({ call: endpoint.call }).context(fake(ctx()), request(conversation())), { code: "media_too_large" });
+  assert.deepEqual(endpoint.calls.filter((c) => c.path === "/oc2/step/refused").map((c) => c.body),
+    [{ session_id: "ses_1", reason: "media_too_large", detail: "count" }]);
+});
+
+test("an item that breaks only its own limit is refused with that limit, never count", async () => {
+  const endpoint = module((path, body) => {
+    if (path === "/oc2/step/refused") return {};
+    if (body.ask === undefined) return { ...plan, media_limits: { image_formats: ["jpeg"] } };
+    return { media_outcome: "refused", refused: "media_too_large" };
+  });
+  await assert.rejects(createThalamus({ call: endpoint.call }).context(fake(ctx()), request(conversation())), { code: "media_too_large" });
+  assert.deepEqual(endpoint.calls.filter((c) => c.path === "/oc2/step/refused").map((c) => c.body),
+    [{ session_id: "ses_1", reason: "media_too_large", detail: "image_formats" }]);
+});
+
+test("notes that leave the request over a limit are refused, not sent", async () => {
+  // The module names one image, but the request still holds more than the count allows.
+  const endpoint = module((path, body) => {
+    if (path === "/oc2/step/refused") return {};
+    if (body.ask === undefined) return { ...plan, media_limits: { count: { max: 1 } } };
+    if (body.phase === undefined) return { media_outcome: "nothing" };
+    return { media_outcome: "replace", media_replacements: [{ mid: "user_1", part: "media:0", reason: "request_cap", note: "[an earlier image]" }] };
   });
   await assert.rejects(createThalamus({ call: endpoint.call }).context(fake(ctx()), request(conversation())), { code: "media_too_large" });
   assert.deepEqual(endpoint.calls.filter((c) => c.path === "/oc2/step/refused").map((c) => c.body),
