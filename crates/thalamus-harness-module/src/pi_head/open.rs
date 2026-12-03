@@ -1401,6 +1401,9 @@ impl Endpoint {
         self.runner
             .answer_media_limits_if_full(reference, &mut answer)
             .await;
+        self.runner
+            .answer_media_notes_if_full(reference, &mut answer)
+            .await;
         Ok(answer)
     }
 

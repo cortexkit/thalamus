@@ -792,6 +792,14 @@ impl Tx<'_> {
             crate::runner::store::retention_fence::activate(self.tx, self.session_ref)?;
         }
         let old = self.session::<Value>()?.unwrap_or(Value::Null);
+        if super::media_limits::ENABLED
+            && next["ended_reason"].is_null()
+            && next["expired_at"].is_null()
+        {
+            if let Some(notes) = old.get("media_notes") {
+                next["media_notes"] = notes.clone();
+            }
+        }
         // The history index owns this boundary, just as it owns Pi's seal
         // boundary. A typed session rewrite must not move either of them.
         if super::media_limits::ENABLED {

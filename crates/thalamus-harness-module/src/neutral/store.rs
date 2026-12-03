@@ -551,6 +551,9 @@ impl CompactionStore {
                     params![session_ref, views, empty_outbox, empty_setup],
                 )?;
             }
+            if let Some(view) = views.and_then(|views| views.applied.as_ref()) {
+                crate::runner::media_limits::prune_media_notes(tx, session_ref, view)?;
+            }
             if let Some((outbox, setup, requests)) = &state {
                 tx.execute(
                     "INSERT INTO runner_compaction_progress(session_ref,outbox,setup,requests) VALUES(?1,?2,?3,?4) \

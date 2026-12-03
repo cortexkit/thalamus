@@ -465,6 +465,99 @@ struct SetupWarning {
 
 #[cfg(feature = "test-support")]
 #[tokio::test]
+async fn media_notes_survive_restart_and_only_cover_unchanged_visible_parts() {
+    use cortexkit_role_compaction::view::{Edit, EditOp, View};
+
+    let shape = Shape::Opencode2;
+    let mut rows = shape.turns(0, 2, 1, 1_000);
+    let mid = rows[0]["id"].as_str().unwrap().to_owned();
+    rows[0]["files"] = json!([
+        {"mime":"image/png","data":"b25l","source":{"type":"inline"}},
+        {"mime":"image/png","data":"dHdv","source":{"type":"inline"}},
+    ]);
+    let mut rig = Rig::new(shape, rows).await;
+    index_media_history(&rig);
+    let answer = rig
+        .runner
+        .answer_media_step_wire(
+            &rig.key,
+            &json!({
+                "ask":"media_over_limit", "phase":"fallback", "request_bytes":1000,
+                "media_over":[{"limit":"count","value":0,"actual":2}],
+                "inventory":[{"mid":mid,"part":"media:0","wire_bytes":130},
+                             {"mid":mid,"part":"media:1","wire_bytes":130}],
+            }),
+        )
+        .await;
+    assert_eq!(answer["media_outcome"], "replace", "{answer}");
+    let note = |at: usize, part: &str| {
+        json!({
+            "mid":mid,"part":part,"note":answer["media_replacements"][at]["note"],
+        })
+    };
+    let expected = json!([note(0, "media:0"), note(1, "media:1")]);
+    rig.restart();
+    let session = rig.runner.session(&rig.key).unwrap().unwrap();
+    rig.runner
+        .store
+        .write(&rig.key, |tx| tx.put_session(&session, 2_000))
+        .unwrap();
+    for (field, should_serve) in [("plan", true), ("ride_plan", true), ("held", false)] {
+        let mut reply = json!({});
+        reply[field] = json!({"same":!should_serve});
+        rig.runner
+            .answer_media_notes_if_full(&rig.key, &mut reply)
+            .await;
+        assert_eq!(reply.get("media_notes"), should_serve.then_some(&expected));
+    }
+    rig.host.rows.lock().unwrap()[0]["files"][0]["data"] = json!("cHJpdmF0ZS1jaGFuZ2U=");
+    assert_eq!(
+        json!(rig.runner.media_notes(&rig.key).await),
+        json!([note(1, "media:1")])
+    );
+    rig.host.rows.lock().unwrap()[0]["files"][0]["data"] = json!("b25l");
+
+    let mut stored = rig.stored();
+    std::sync::Arc::make_mut(&mut stored.views).applied = Some(View::seal(
+        1,
+        vec![Edit::new(
+            1,
+            EditOp::Drop {
+                mid: mid.clone(),
+                part: Some("file:1".into()),
+            },
+        )],
+    ));
+    rig.compaction()
+        .sessions
+        .store_for_test()
+        .put(&rig.key, &stored)
+        .unwrap();
+    assert_eq!(
+        json!(rig.runner.media_notes(&rig.key).await),
+        json!([note(0, "media:0")])
+    );
+    std::sync::Arc::make_mut(&mut stored.views).applied = Some(View::seal(
+        2,
+        vec![Edit::new(2, EditOp::Cut { through: mid })],
+    ));
+    rig.compaction()
+        .sessions
+        .store_for_test()
+        .put(&rig.key, &stored)
+        .unwrap();
+    assert!(rig.runner.media_notes(&rig.key).await.is_empty());
+    let record = rig
+        .runner
+        .store
+        .read(&rig.key, |tx| tx.session::<Value>())
+        .unwrap()
+        .unwrap();
+    assert!(record.get("media_notes").is_none());
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
 async fn media_reply_search_does_not_read_past_its_bounded_index_tail() {
     use std::sync::atomic::Ordering;
 

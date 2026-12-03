@@ -1372,6 +1372,9 @@ impl Endpoint {
                     .answer_media_limits_if_full(reference, &mut surface)
                     .await;
                 self.runner
+                    .answer_media_notes_if_full(reference, &mut surface)
+                    .await;
+                self.runner
                     .answer_message_exclusions(reference, &mut surface)
                     .map_err(|_| "shim_unavailable")?;
                 if let Some(triggers) = value["restart_triggers"].as_array().filter(|_| {

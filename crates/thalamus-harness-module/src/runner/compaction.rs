@@ -2859,6 +2859,7 @@ impl Runner {
                 plan,
                 render_epoch,
                 view_version: version,
+                media_notes: Vec::new(),
             }));
         }
         Ok(None)

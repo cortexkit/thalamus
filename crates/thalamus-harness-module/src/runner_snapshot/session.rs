@@ -181,6 +181,7 @@ pub(super) fn merge(tx: &Transaction<'_>, snapshot: &Snapshot) -> Result<(), Err
     for &Member { path, .. } in members() {
         set(&mut admitted, path, field(&portable, path));
     }
+    admitted.remove("media_notes");
     tx.execute(
         "UPDATE harness_runner_session SET record=?2 WHERE session_ref=?1",
         params![reference, Value::Object(admitted).to_string()],
