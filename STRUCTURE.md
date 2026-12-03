@@ -122,8 +122,9 @@ stand-in model. Each needs its pinned version:
 
 - **OpenCode 2.4.3:** `probes/opencode-linux/fetch.sh <folder>` fetches the default
   Linux build and checks its digests; set `THALAMUS_OPENCODE2_BIN=<folder>/opencode`.
-  Pass `2.4.2` explicitly for rollback; `2.4.1` is still accepted, and probes that
-  name `2.3.2` need that version explicitly.
+  Pass `2.4.4` explicitly to test the newest supported version, or `2.4.2` for
+  rollback; `2.4.1` is still accepted, and probes that name `2.3.2` need that
+  version explicitly.
 - **Pi 1.7.0:** `npm ci` in `pi-extension/thalamus`, then
   `PI_BIN=$PWD/pi-extension/thalamus/node_modules/.bin/pi`. Hosted heads still
   accept Pi 1.6.1 and 1.6.0 for rollback.

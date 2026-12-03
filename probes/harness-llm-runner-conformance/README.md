@@ -33,8 +33,8 @@ the tool providers `conformance-tools` (`conformance_echo`) and `conformance-com
 through `cortexkit_test_support::ckdev_binary`.
 
 The module's configuration names the OpenCode binary (`THALAMUS_OPENCODE2_BIN`,
-whose `--version` must be `opencode v2.4.3`, `opencode v2.4.2`, `opencode v2.4.1`, or
-`opencode v2.3.2`) and the repository's
+whose `--version` must be `opencode v2.4.4`, `opencode v2.4.3`, `opencode v2.4.2`,
+`opencode v2.4.1`, or `opencode v2.3.2`) and the repository's
 `opencode2-plugin/thalamus`. The server's providers point at a loopback model in the
 test process that answers the kit's scripts over both the OpenAI-compatible and the
 Anthropic Messages protocols, so no provider account or network is used. Routes are
@@ -349,8 +349,8 @@ KIT_CASES=attachments_restart_gone,crash_at_Terminal \
 The kit has no case-selection API, so the script extracts the kit crate the lockfile
 pins, checks its checksum and filters only the loop over its cases; case bodies and
 assertions are unchanged. It fetches OpenCode 2.4.3 by default, or Claude Code 2.1.332 with
-`KIT_HOST=claude-code`. For OpenCode, `KIT_OPENCODE_VERSION` can select 2.3.2, 2.4.1
-or 2.4.2 instead.
+`KIT_HOST=claude-code`. For OpenCode, `KIT_OPENCODE_VERSION` can select 2.3.2, 2.4.1,
+2.4.2, or 2.4.4 instead.
 The daemon source defaults to a checkout of subconscious beside
 this one (override with `KIT_SUBCONSCIOUS_SOURCE`). `KIT_KEEP_LOGS=1` keeps the cases'
 logs and each Claude Code session's launch prompt and session files under the evidence folder.

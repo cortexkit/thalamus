@@ -68,6 +68,7 @@ class Selection(unittest.TestCase):
             write("pi-extension/thalamus/package.json", '{"devDependencies":{"@earendil-works/pi-coding-agent":"1.7.0"}}')
             pi = write("bin/pi", "#!/bin/sh\necho 1.7.0\n", 0o755)
             opencode = write("bin/opencode", "#!/bin/sh\necho 'opencode v2.4.3'\n", 0o755)
+            opencode_244 = write("bin/opencode-2.4.4", "#!/bin/sh\necho 'opencode v2.4.4'\n", 0o755)
             claude = write("bin/claude", "#!/bin/sh\necho '2.1.332 (Claude Code)'\n", 0o755)
             for name, executable in [("opencode", opencode), ("claude-code", claude)]:
                 write(f"probes/{name}-linux/fetch.sh", f'mkdir -p "$1"; cp "{executable}" "$1/"\n')
@@ -83,21 +84,23 @@ esac
 ''', 0o755)
             write("bin/rustc", "#!/bin/sh\necho 'test stub'\n", 0o755)
 
+            opencode_exclusions = [
+                "long_session_cost::", "opencode2_turn_cost_at_1k_and_150k_messages",
+                "opencode2_turn_cost_by_turns_taken", "opencode2_unasked_step_cost_by_window_size",
+                "opencode2_server_cost_by_concurrent_capped_sessions",
+            ]
             for host, binary, exclusions in [
-                ("opencode2", opencode, [
-                    "long_session_cost::", "opencode2_turn_cost_at_1k_and_150k_messages",
-                    "opencode2_turn_cost_by_turns_taken", "opencode2_unasked_step_cost_by_window_size",
-                    "opencode2_server_cost_by_concurrent_capped_sessions",
-                ]),
+                ("opencode2", opencode, opencode_exclusions),
+                ("opencode2", opencode_244, opencode_exclusions),
                 ("claude-code", claude, ["real_claude_code_renders_a_view_mid_tool_loop_on_a_live_model"]),
             ]:
-                with self.subTest(host=host):
-                    calls = root / f"{host}-calls"
+                with self.subTest(host=host, binary=binary.name):
+                    calls = root / f"{binary.name}-calls"
                     target = root / "build"
                     environment = dict(os.environ, PATH=f"{root}/bin:{os.environ['PATH']}", KIT_HOST=host,
                                        KIT_CASES="", PI_BIN=str(pi), CARGO_TARGET_DIR=str(target),
                                        CARGO_CALLS=str(calls), THALAMUS_TEST_HOLDER_IMAGE="",
-                                       LINUX_KIT_EVIDENCE=str(root / f"{host}-evidence"))
+                                       LINUX_KIT_EVIDENCE=str(root / f"{binary.name}-evidence"))
                     environment.pop("TMPDIR", None)
                     result = subprocess.run(
                         ["bash", "-c", 'export KIT_RESOURCE_WATCHDOG_PID=$PPID; exec bash "$@"',

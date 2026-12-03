@@ -168,7 +168,7 @@ async fn opencode_move_and_return(rebuild: bool) {
     let described = cut.describe(&receiver.runner).await;
     assert_eq!(
         described["formats"]["writes"]["opencode2-session"],
-        "opencode2/2.4.3/1"
+        format!("opencode2/{under_test}/1")
     );
     cut.receive_step(&receiver.runner, "import").await;
     let client = destination_host.running_client().await.unwrap();
@@ -294,7 +294,7 @@ async fn opencode_move_and_return(rebuild: bool) {
             &reference,
             Some(crate::runner_snapshot::Source {
                 harness: "opencode2".into(),
-                host_version: "2.4.3".into(),
+                host_version: under_test,
                 agent_id: "agent-1".into(),
             }),
         );
