@@ -393,7 +393,7 @@ impl Runner {
                 .with_read(|tx| state::has_staging(tx, id))
                 .map_err(unavailable)
         }) {
-            tracing::warn!(message = %refusal.message, "could not remove stale harness move staging at startup");
+            tracing::warn!(reason = %refusal.message, "could not remove stale harness move staging at startup");
         }
         let _ = self.harness_move_root.set(root);
     }
@@ -1086,7 +1086,7 @@ impl Runner {
         } else if let Err(refusal) = staged_cleanup {
             // Staging is private to this intent. A failed unlink cannot have exposed
             // history or let a future move write over it under another intent's id.
-            tracing::warn!(message = %refusal.message, "could not discard unpublished harness move staging");
+            tracing::warn!(reason = %refusal.message, "could not discard unpublished harness move staging");
         }
         loop {
             let removed = self.store.write(&intent.destination, |tx| tx.tx.execute(
