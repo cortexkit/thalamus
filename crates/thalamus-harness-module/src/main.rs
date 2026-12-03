@@ -19,6 +19,8 @@ const HELP: &str = "ck-thalamus-harness --subc <connection-file> | --version | -
     ck-thalamus-harness launch-digests --data <module data folder>\n\
     ck-thalamus-harness stage-compatibility --holders <holder folder> --data <candidate configuration folder>\n\
     ck-thalamus-harness restore-agents --connection <connection-file> [--session <session-ref>]... [--dry-run]\n\
+    ck-thalamus-harness harness-move translate --subc <connection-file> --session-ref <ref> --to claude-code|opencode2 --model <[provider/]id> [--through-mid <mid>] [--dry-run]\n\
+    ck-thalamus-harness harness-move abort --subc <connection-file> --session-ref <ref>\n\
     ck-thalamus-harness reclaim-lines --data <module data folder> [--dry-run]";
 
 fn main() -> Result<(), Error> {
@@ -64,6 +66,9 @@ fn main() -> Result<(), Error> {
         ),
         Command::RestoreAgents(args) => {
             std::process::exit(thalamus_harness_module::agent_streams::command::run(args))
+        }
+        Command::HarnessMove(args) => {
+            std::process::exit(thalamus_harness_module::harness_move_command::run(args))
         }
         Command::ReclaimLines(args) => {
             std::process::exit(thalamus_harness_module::reclaim_lines::run(args))

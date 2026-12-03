@@ -3,7 +3,7 @@
 `ck-thalamus-harness` runs as one daemon module, `thalamus-harness`, which hosts
 OpenCode 2 sessions, Pi heads and Claude Code sessions. The subconscious daemon starts
 the module with `--subc <connection-file>`. Operators run the other commands below
-directly. Some work offline; `restore-agents` contacts the running module.
+directly. Some work offline; `restore-agents` and `harness-move` contact the running module.
 
 Requests reach a module through the daemon as `{"method": "<op>", "params": {...}}`. A
 successful reply is `{"result": ...}`; a refusal is an error frame whose body is
@@ -30,12 +30,17 @@ successful reply is `{"result": ...}`; a refusal is an error frame whose body is
 | `ck-thalamus-harness launch-digests --data <module data folder>` | Print the configured held hosts' launch and plugin digests as JSON without launching or writing anything. |
 | `ck-thalamus-harness stage-compatibility --holders <holder folder> --data <candidate configuration folder>` | Report whether this build can keep the hosts during placement, without contacting or starting them. See [live host compatibility](deploy-and-rollback.md#22-the-live-hosts-compatibility). |
 | `ck-thalamus-harness restore-agents --connection <connection-file> [--session <session-ref>]... [--dry-run]` | Ask the running module to rebuild missing harness data from agent streams as an unscoped operator (§4). |
+| `ck-thalamus-harness harness-move translate --subc <connection-file> --session-ref <ref> --to <harness> --model <[provider/]id> [--through-mid <mid>] [--dry-run]` | Translate an idle head on the running module (§4). `<harness>` is `claude-code` or `opencode2`; an unqualified model id uses `anthropic`. For a real move, pass the newest source message id recorded at `/ctx-wrapup` as `--through-mid`; a preview may omit it. |
+| `ck-thalamus-harness harness-move abort --subc <connection-file> --session-ref <ref>` | Ask the running module to remove the pending translation and lift the source freeze (§4). |
 | `ck-thalamus-harness reclaim-lines --data <module data folder> [--dry-run]` | Delete the dead history lines of every live session in the stopped module's store, then compact the file (§3.4). |
 
 Exactly one command is accepted. The whole argument list is parsed first, so an
 unknown argument is refused before the launch nonce, the connection file or the daemon
 is touched. Proven by `unknown_flag_is_refused_before_any_io` and
 `version_and_migration_chains_are_offline` in `crates/thalamus-harness-module/tests/cli.rs`.
+
+`harness-move` writes the reply JSON to stdout and exits 0 for success or 1 for a
+refusal. It writes usage and transport errors to stderr and exits 2.
 
 The module has one mode. It runs a host only if it is both enabled in the user
 settings and installed by the deployment file (§2.1).

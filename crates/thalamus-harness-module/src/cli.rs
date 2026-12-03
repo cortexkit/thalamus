@@ -29,6 +29,7 @@ pub enum Command {
     StageCompatibility(Vec<OsString>),
     /// `restore-agents` and the arguments after it, which its own parser reads.
     RestoreAgents(Vec<OsString>),
+    HarnessMove(Vec<OsString>),
     /// `reclaim-lines` and the arguments after it, which its own parser reads.
     ReclaimLines(Vec<OsString>),
 }
@@ -94,6 +95,13 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, Error>
     {
         args.next();
         return Ok(Command::RestoreAgents(args.collect()));
+    }
+    if args
+        .peek()
+        .is_some_and(|arg| arg == crate::harness_move_command::SUBCOMMAND)
+    {
+        args.next();
+        return Ok(Command::HarnessMove(args.collect()));
     }
     if args
         .peek()

@@ -1,0 +1,256 @@
+//! Operator client for the running module's harness-move management operations.
+
+use std::ffi::OsString;
+use std::io::{self, Write};
+use std::path::PathBuf;
+use std::time::Duration;
+
+use serde_json::{json, Value};
+use subc_client_rs::{CallError, CallOptions, ConsumerOptions, SubcConsumer};
+use subc_protocol::{BindIdentity, RouteTarget};
+
+use crate::runner::harness_move::{ABORT, TRANSLATE};
+
+pub const SUBCOMMAND: &str = "harness-move";
+
+const USAGE: &str = "ck-thalamus-harness harness-move translate --subc <connection-file> --session-ref <ref> --to claude-code|opencode2 --model <[provider/]id> [--through-mid <mid>] [--dry-run]\n\
+    ck-thalamus-harness harness-move abort --subc <connection-file> --session-ref <ref>";
+
+// Translations, like restores, may read a long history before answering.
+const CALL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
+
+#[derive(Debug, PartialEq)]
+struct Args {
+    connection: PathBuf,
+    body: Value,
+}
+
+fn parse(args: Vec<OsString>) -> Result<Args, String> {
+    let mut args = args.into_iter();
+    let translate = match args.next().as_deref().and_then(|action| action.to_str()) {
+        Some("translate") => true,
+        Some("abort") => false,
+        _ => return Err(format!("expected translate or abort\n{USAGE}")),
+    };
+    let (mut connection, mut session_ref, mut to, mut model, mut through_mid) =
+        (None, None, None, None, None);
+    let mut dry_run = false;
+    while let Some(arg) = args.next() {
+        let flag = arg.to_string_lossy();
+        let mut value = || {
+            args.next()
+                .filter(|value| !value.is_empty() && !value.to_string_lossy().starts_with('-'))
+                .ok_or_else(|| format!("{flag} needs a value"))
+        };
+        let mut text = || {
+            value()?
+                .into_string()
+                .map_err(|_| format!("{flag} needs a UTF-8 value"))
+        };
+        match flag.as_ref() {
+            "--subc" if connection.is_none() => connection = Some(PathBuf::from(value()?)),
+            "--session-ref" if session_ref.is_none() => session_ref = Some(text()?),
+            "--to" if translate && to.is_none() => to = Some(text()?),
+            "--model" if translate && model.is_none() => model = Some(text()?),
+            "--through-mid" if translate && through_mid.is_none() => through_mid = Some(text()?),
+            "--dry-run" if translate && !dry_run => dry_run = true,
+            _ => return Err(format!("unexpected or duplicate argument: {flag}")),
+        }
+    }
+    let connection = connection.ok_or("--subc <connection-file> is required")?;
+    let session_ref = session_ref.ok_or("--session-ref <ref> is required")?;
+    let body = if translate {
+        let to = to.ok_or("--to claude-code|opencode2 is required")?;
+        if !matches!(to.as_str(), "claude-code" | "opencode2") {
+            return Err("--to must be claude-code or opencode2".into());
+        }
+        let model = model.ok_or("--model <[provider/]id> is required")?;
+        let (provider, id) = model.split_once('/').unwrap_or(("anthropic", &model));
+        if provider.is_empty() || id.is_empty() {
+            return Err("--model must name a model id and, if qualified, a provider".into());
+        }
+        let mut params = json!({
+            "session_ref": session_ref,
+            "to": to,
+            "model": {"provider": provider, "model": id},
+        });
+        if let Some(mid) = through_mid {
+            params["through_mid"] = json!(mid);
+        } else if !dry_run {
+            return Err("--through-mid <mid> from wrap-up is required for a real move".into());
+        }
+        if dry_run {
+            params["dry_run"] = json!(true);
+        }
+        json!({"method": TRANSLATE, "params": params})
+    } else {
+        json!({"method": ABORT, "params": {"session_ref": session_ref}})
+    };
+    Ok(Args { connection, body })
+}
+
+async fn request(args: Args) -> Result<Result<Vec<u8>, CallError>, String> {
+    let consumer = SubcConsumer::connect(&args.connection, ConsumerOptions::default())
+        .await
+        .map_err(|error| format!("daemon connect: {error}"))?;
+    let body = serde_json::to_vec(&args.body).expect("a request encodes");
+    Ok(consumer
+        .call(
+            RouteTarget::ManagementSurface {
+                module_id: crate::MODULE_ID.into(),
+            },
+            BindIdentity::new(SUBCOMMAND, ""),
+            body,
+            CallOptions {
+                timeout: CALL_TIMEOUT,
+                ..CallOptions::default()
+            },
+        )
+        .await)
+}
+
+fn print_reply(reply: Result<Vec<u8>, CallError>, mut out: impl Write) -> Result<i32, String> {
+    let (body, status) = match reply {
+        Ok(body) => (body, 0),
+        // The client decodes error frames. Keep the entire error body, not its Display text.
+        Err(CallError::Module(body)) => (
+            serde_json::to_vec(&body).map_err(|error| error.to_string())?,
+            1,
+        ),
+        Err(error) => return Err(error.to_string()),
+    };
+    out.write_all(&body).map_err(|error| error.to_string())?;
+    if !body.ends_with(b"\n") {
+        out.write_all(b"\n").map_err(|error| error.to_string())?;
+    }
+    Ok(status)
+}
+
+/// Print the module's JSON reply to stdout. Exit 1 for a refusal or 2 for a local error.
+pub fn run(args: Vec<OsString>) -> i32 {
+    let result = parse(args).and_then(|args| {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|error| error.to_string())?;
+        print_reply(runtime.block_on(request(args))?, io::stdout().lock())
+    });
+    match result {
+        Ok(status) => status,
+        Err(error) => {
+            eprintln!("{SUBCOMMAND}: {error}");
+            2
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(line: &str) -> Vec<OsString> {
+        line.split_whitespace().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn real_requests_match_the_forward_and_reverse_wire_samples() {
+        for (reference, harness, model_flag, provider, model, mid) in [
+            (
+                "8a1f1a2e8c8df279254f201b224c6c45",
+                "claude-code",
+                "claude-haiku-5-5",
+                "anthropic",
+                "claude-haiku-5-5",
+                "msg_19e7044881a000urce0000000026",
+            ),
+            (
+                "3aa609f3ac1432148c52a5c695c991b4",
+                "opencode2",
+                "probe/probe",
+                "probe",
+                "probe",
+                "msg_standin_0001",
+            ),
+        ] {
+            let translate = parse(args(&format!(
+                "translate --subc test.json --session-ref {reference} --to {harness} \
+                 --model {model_flag} --through-mid {mid}"
+            )))
+            .unwrap();
+            assert_eq!(translate.connection, PathBuf::from("test.json"));
+            assert_eq!(
+                translate.body,
+                json!({"method": "harness_move.translate", "params": {
+                    "session_ref": reference, "to": harness, "through_mid": mid,
+                    "model": {"provider": provider, "model": model},
+                }})
+            );
+            let abort = parse(args(&format!(
+                "abort --session-ref {reference} --subc test.json"
+            )))
+            .unwrap();
+            assert_eq!(
+                abort.body,
+                json!({"method": "harness_move.abort", "params": {"session_ref": reference}})
+            );
+        }
+    }
+
+    #[test]
+    fn only_dry_run_can_omit_the_wrapup_mid() {
+        let translate =
+            "translate --subc test.json --session-ref ref --to opencode2 --model anthropic/opus";
+        assert!(parse(args(translate))
+            .unwrap_err()
+            .contains("--through-mid"));
+        assert_eq!(
+            parse(args(&format!("{translate} --dry-run"))).unwrap().body,
+            json!({"method": "harness_move.translate", "params": {
+                "session_ref": "ref", "to": "opencode2", "dry_run": true,
+                "model": {"provider": "anthropic", "model": "opus"},
+            }})
+        );
+        assert_eq!(
+            parse(args(&format!("{translate} --dry-run --through-mid m1")))
+                .unwrap()
+                .body["params"]["through_mid"],
+            "m1"
+        );
+    }
+
+    #[test]
+    fn rejects_missing_unknown_duplicate_and_inapplicable_arguments() {
+        for invalid in [
+            "",
+            "status --subc test.json",
+            "abort --session-ref ref",
+            "abort --subc test.json",
+            "abort --subc test.json --session-ref ref --dry-run",
+            "abort --subc test.json --session-ref ref --session-ref other",
+            "abort --subc --session-ref ref",
+            "translate --subc test.json --session-ref ref --to opencode2 --dry-run",
+            "translate --subc test.json --session-ref ref --to pi --model opus --dry-run",
+            "translate --subc test.json --session-ref ref --to opencode2 --model /opus --dry-run",
+        ] {
+            assert!(parse(args(invalid)).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn writes_raw_success_and_preserves_every_refusal_field() {
+        let success = b"{\n  \"result\": {\"aborted\":true}\n}\n";
+        let mut out = Vec::new();
+        assert_eq!(print_reply(Ok(success.to_vec()), &mut out).unwrap(), 0);
+        assert_eq!(out, success);
+
+        let refusal = json!({
+            "code": "harness_move_newer_message",
+            "message": "the fenced source's newest message is m0004",
+            "detail": {"newest_mid": "m0004"},
+        });
+        let error = CallError::Module(serde_json::from_value(refusal.clone()).unwrap());
+        out.clear();
+        assert_eq!(print_reply(Err(error), &mut out).unwrap(), 1);
+        assert_eq!(serde_json::from_slice::<Value>(&out).unwrap(), refusal);
+    }
+}

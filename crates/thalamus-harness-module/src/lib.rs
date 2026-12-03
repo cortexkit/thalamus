@@ -55,6 +55,7 @@ pub use settings::user_path;
 pub(crate) mod drain;
 pub mod engram_catalog;
 pub(crate) mod fact_events;
+pub mod harness_move_command;
 pub(crate) mod head_tools;
 pub mod health;
 pub mod high_water;
