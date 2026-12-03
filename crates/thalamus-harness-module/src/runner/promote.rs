@@ -67,7 +67,7 @@ impl Runner {
         ) {
             return Ok(false);
         }
-        Ok(self.store.snapshot(reference, |tx| {
+        self.store.snapshot(reference, |tx| {
             let Some(run) = tx
                 .run_state::<RunRecord>(&run_id)?
                 .filter(|run| run.state == "pending")
@@ -82,7 +82,7 @@ impl Runner {
                 send.reconcile_deadline_ms
                     .is_none_or(|deadline| self.now() < deadline)
             }))
-        })?)
+        })
     }
 
     pub(crate) fn pending_pi_promotion(
