@@ -24,6 +24,7 @@ const HELP: &str = "ck-thalamus-harness --subc <connection-file> | --version | -
     ck-thalamus-harness reclaim-lines --data <module data folder> [--dry-run]";
 
 fn main() -> Result<(), Error> {
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
     let started = std::time::Instant::now();
     if let Some(code) = thalamus_harness_module::supervisor_entry() {
         std::process::exit(code);

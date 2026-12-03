@@ -95,6 +95,7 @@ sha2 = { workspace = true, features = ["compress"] }
 hmac = "0.12"
 subtle = "2.6"
 hyper-rustls = { workspace = true }
+rustls = { workspace = true }
 # The vault supplies subscriptions and explicitly routed gateway credentials. The
 # shared Anthropic policy supplies OAuth headers and distinguishes quota from throttle.
 cortexkit-anthropic-policy = { workspace = true }

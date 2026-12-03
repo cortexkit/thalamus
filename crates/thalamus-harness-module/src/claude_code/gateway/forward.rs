@@ -9,6 +9,7 @@ use hyper::{
     header::{HeaderName, HeaderValue},
     HeaderMap, Request, Response, Uri,
 };
+use hyper_rustls::ConfigBuilderExt;
 use hyper_util::{
     client::legacy::{connect::HttpConnector, Client},
     rt::TokioExecutor,
@@ -214,14 +215,36 @@ pub(super) struct Sender {
 
 type TlsClient = Client<hyper_rustls::HttpsConnector<HttpConnector>, Full<Bytes>>;
 
+fn upstream_tls_config() -> std::io::Result<rustls::ClientConfig> {
+    let builder = rustls::ClientConfig::builder_with_provider(
+        rustls::crypto::aws_lc_rs::default_provider().into(),
+    )
+    .with_safe_default_protocol_versions()
+    .map_err(std::io::Error::other)?;
+    Ok(builder.with_native_roots()?.with_no_client_auth())
+}
+
 fn tls_client() -> std::io::Result<TlsClient> {
     Ok(Client::builder(TokioExecutor::new()).build(
         hyper_rustls::HttpsConnectorBuilder::new()
-            .with_native_roots()?
+            .with_tls_config(upstream_tls_config()?)
             .https_only()
             .enable_http1()
             .build(),
     ))
+}
+
+#[test]
+fn upstream_prefers_hybrid_tls_with_x25519_fallback() {
+    let config = upstream_tls_config().unwrap();
+    let groups: Vec<_> = config
+        .crypto_provider()
+        .kx_groups
+        .iter()
+        .map(|group| group.name())
+        .collect();
+    assert_eq!(groups.first(), Some(&rustls::NamedGroup::X25519MLKEM768));
+    assert!(groups.contains(&rustls::NamedGroup::X25519));
 }
 
 impl Sender {
