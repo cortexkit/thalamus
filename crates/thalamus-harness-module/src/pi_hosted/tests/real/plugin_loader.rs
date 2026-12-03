@@ -10,6 +10,13 @@ struct RealLoader {
 impl RealLoader {
     async fn new(forks: bool) -> (Self, Hosted) {
         let rig = rig().await;
+        if forks {
+            use std::os::unix::fs::PermissionsExt;
+            // The extension saves fork requests beside the journal and requires an
+            // owner-only journal folder.
+            let folder = rig.session_file.parent().unwrap();
+            std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+        }
         let versions = Versions::new("pi-extension");
         let health = std::sync::Arc::new(crate::health::Health::default());
         let this = Self {
