@@ -6,7 +6,7 @@ import type { TestContext } from "node:test";
 import { join } from "node:path";
 import { SUPPORTED_VERSIONS } from "../head/bootstrap.ts";
 import type { HeadConnection } from "../head/connect.ts";
-import { activeRows, createStep, loadPiHelpers, servedEntry } from "../head/step.ts";
+import { activeRows, createStep, loadPiHelpers, resumeTrigger, servedEntry } from "../head/step.ts";
 import type { EntryReader, StepOptions } from "../head/step.ts";
 import { createMarker, MARKER_DETAIL } from "../head/marker.ts";
 import { renderWithPlan } from "../head/plan.ts";
@@ -680,4 +680,17 @@ test("a step holds its answer's plan notes by their anchor's timestamp and repor
   await step.render({ messages: [{ role: "user", content: "summary", timestamp: 9 }] }, manager(entries), later);
   assert.deepEqual(later.plan_notes_missing, ["u1"]);
   assert.deepEqual(notes.held(), []);
+});
+
+// The resume trigger is read from the request's tail only: the newest resume message after
+// the last assistant reply, with steers after it allowed, and none once a reply follows it.
+test("the resume trigger is found after the last reply and never behind it", () => {
+  const resume = (trigger: string) => ({ role: "custom", customType: "thalamus_resume", details: { trigger } });
+  const user = { role: "user", content: "steer" };
+  const reply = { role: "assistant", content: [] };
+  const messages = (...list: unknown[]) => list as Parameters<typeof resumeTrigger>[0];
+  assert.equal(resumeTrigger(messages(reply, resume("t1"), user)), "t1");
+  assert.equal(resumeTrigger(messages(resume("old"), reply, user)), undefined);
+  assert.equal(resumeTrigger(messages(reply, resume("t1"), resume("t2"))), "t2");
+  assert.equal(resumeTrigger(undefined), undefined);
 });

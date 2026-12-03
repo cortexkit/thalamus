@@ -291,6 +291,24 @@ export function newestId(messages: readonly Message[] | undefined): string | und
   return undefined;
 }
 
+// The text of the hidden prompt the runner posts to restart a cut step (opencode2.rs).
+const RESTART_PROMPT = "[Thalamus resumes the interrupted turn]";
+
+// The ids of the hidden restart prompts a model request carries, oldest first. The runner
+// posts one as the newest user message when it resumes a cut run, and steers may follow it,
+// so only the user messages after the request's last other message are read: a request's
+// work follows its tail, never its whole window.
+export function restartTriggersOf(messages: readonly Message[] | undefined): string[] {
+  const found: string[] = [];
+  for (let at = (messages?.length ?? 0) - 1; at >= 0 && messages![at]!.role === "user"; at--) {
+    const { id, content } = messages![at]!;
+    const restarts = typeof content === "string" ? content === RESTART_PROMPT
+      : content.some((part) => part.type === "text" && part.text === RESTART_PROMPT);
+    if (id && restarts) found.push(id);
+  }
+  return found.reverse();
+}
+
 // OpenCode 2 runs a plugin's setup once per project folder, but the token pipe can be
 // read only once, so every copy of the plugin in the process shares one read.
 const LINK = Symbol.for("thalamus.opencode2.link");
@@ -1219,14 +1237,11 @@ export function createThalamus({
       asks.sent(event.sessionID, decided, undefined, route);
       return renderShort(ctx, event, handed, kept, { tail: [] }, held, newest, timing, answeredRides.get(event.sessionID));
     }
+    // The hidden prompts that restarted a cut step (`restartTriggersOf`), sent so the
+    // runner can verify the exact id it posted.
+    const restartTriggers = restartTriggersOf(given);
     // A request that follows a tool result says so: it is never its run's first, even when
     // the run's first one went out without asking.
-    // The runner verifies the exact id it posted. Look in the native messages: a steer
-    // can be newer than the hidden prompt that restarted the step.
-    const restartPrompt = "[Thalamus resumes the interrupted turn]";
-    const restartTriggers = given?.flatMap(({ id, role, content }) => role === "user" && id
-      && (typeof content === "string" ? content === restartPrompt
-        : content.some((part) => part.type === "text" && part.text === restartPrompt)) ? [id] : []) ?? [];
     const surface = await surfaceOf(event.sessionID, true, event.model, newest, timing, recorded || "not" in prepared ? undefined : prepared.held,
       followsToolResult(appended), joinable ? appended.some((message) => message.role === "tool") : undefined, undefined, restartTriggers);
     timing.wait_ms = now() - asked;

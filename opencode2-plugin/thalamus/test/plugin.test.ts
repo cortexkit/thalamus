@@ -8,7 +8,7 @@ import type {
   ToolCallEvent,
   ToolResultPart,
 } from "../host.ts";
-import { DELIVERY_KEY, createClient, createThalamus, registryKey, setupWith, toolResult } from "../index.ts";
+import { DELIVERY_KEY, createClient, createThalamus, registryKey, restartTriggersOf, setupWith, toolResult } from "../index.ts";
 import type { RoutingAccessor } from "../routing.ts";
 import { installRouting } from "../routing.ts";
 import type { ModuleCall } from "../wire.ts";
@@ -1226,4 +1226,16 @@ test("a tool aborted while waiting behind submit_result is never posted", async 
   const outcome = await waiting;
   assert.deepEqual(endpoint.calls.filter(({ path }) => path === "/oc2/tools/execute").map(({ body }) => body.tool), ["submit_result"], "posted a tool aborted before dispatch");
   assert.equal(outcome, "cancelled");
+});
+
+// Restart prompts are read from the trailing user messages only: steers may follow the
+// prompt, but a prompt behind an assistant reply belongs to a step already taken.
+test("restart prompts are read from the request's trailing user messages", () => {
+  const prompt = "[Thalamus resumes the interrupted turn]";
+  const msg = (id: string, role: string, content: unknown) => ({ id, role, content });
+  const list = (...m: unknown[]) => m as Parameters<typeof restartTriggersOf>[0];
+  assert.deepEqual(restartTriggersOf(list(msg("a", "assistant", []), msg("r", "user", prompt), msg("s", "user", "steer"))), ["r"]);
+  assert.deepEqual(restartTriggersOf(list(msg("r", "user", [{ type: "text", text: prompt }]))), ["r"]);
+  assert.deepEqual(restartTriggersOf(list(msg("r", "user", prompt), msg("a", "assistant", []))), []);
+  assert.deepEqual(restartTriggersOf(undefined), []);
 });

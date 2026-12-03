@@ -236,6 +236,22 @@ const WALK_AFTER_KEPT = 2_000;
 // it.
 export const RESUME_TYPE = "thalamus_resume";
 
+// The trigger named by the newest hidden resume message a request carries. The extension
+// appends that message after the cut step's reply and results, and steers may follow it,
+// so only the messages after the request's last assistant reply are read: a step's work
+// follows its tail, never its whole window.
+export function resumeTrigger(messages: readonly AgentMessage[] | undefined): string | undefined {
+  for (let at = (messages?.length ?? 0) - 1; at >= 0; at--) {
+    const message = messages![at] as { role?: unknown; customType?: unknown; details?: { trigger?: unknown } };
+    if (message?.role === "assistant") return undefined;
+    if (message?.role === "custom" && message.customType === RESUME_TYPE) {
+      const trigger = message.details?.trigger;
+      return typeof trigger === "string" ? trigger : undefined;
+    }
+  }
+  return undefined;
+}
+
 // `rows` without what a restart left behind: every resume trigger, and the entries
 // `excluded` names (the module's list: the reply a stopped Pi was writing), each with the
 // tool results Pi stored right after it. So the request that resumes a run is the request
@@ -656,8 +672,7 @@ export function createStep({ connection, helpers, clean = libraryClean, now = Da
       if (decided) timing.asked = decided.must === undefined ? { bytes: decided.bytes } : { must: decided.must, bytes: decided.bytes };
       // The hidden resume message identifies the replacement step before rendering
       // removes it. An old request built before the resume cannot carry this trigger.
-      const resume = event?.messages?.findLast((message) => message.role === "custom" && message.customType === RESUME_TYPE);
-      const trigger = (resume as { details?: { trigger?: unknown } } | undefined)?.details?.trigger;
+      const trigger = resumeTrigger(event?.messages);
       const restart = typeof trigger === "string" && !trigger.startsWith("promoted-") && trigger !== answeredRestart
         ? trigger : undefined;
       // Nothing to ask, and the module said to act on that: the request is the one the
