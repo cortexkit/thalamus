@@ -1093,17 +1093,30 @@ fn term_host(rig: &Rig, grace: Duration, ignores_term: bool) -> LaunchSpec {
 
 #[test]
 fn a_term_grace_host_exits_normally_before_its_grace_without_a_forced_ladder() {
-    let rig = Rig::new("holder-term-clean");
+    let mut rig = Rig::new("holder-term-clean");
     let grace = Duration::from_secs(5);
-    rig.launch(&term_host(&rig, grace, false)).unwrap();
+    let spec = term_host(&rig, grace, false);
+    rig.standin_spec(
+        json!({"pause_at": "holder:attachment_closing", "marker_dir": rig.markers}),
+        &spec,
+    );
     let record = wait_for_host(&rig);
     wait_until(Duration::from_secs(10), "the host's TERM handler", || {
         rig.root.join("term-ready").exists()
     });
     runtime().block_on(async {
-        let mut attached = client::hello(&rig.credentials(), "instance-a", 1)
-            .await
-            .unwrap();
+        let credentials = rig.credentials();
+        let previous = client::hello(&credentials, "instance-a", 1).await.unwrap();
+        drop(previous);
+        // Keep a worker blocked closing the old attachment, even after the new attachment
+        // hears the host's exit. The holder must leave without waiting for that worker.
+        let closing = rig.markers.join("paused-holder-attachment_closing");
+        wait_until(
+            Duration::from_secs(10),
+            "the old attachment closing",
+            || closing.exists(),
+        );
+        let mut attached = client::hello(&credentials, "instance-b", 2).await.unwrap();
         let started = Instant::now();
         attached.stop("shutdown").await.unwrap();
         let notice = tokio::time::timeout(grace + stop_bound(), attached.next())

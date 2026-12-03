@@ -387,9 +387,15 @@ fn run_inner() -> io::Result<i32> {
             return Err(error);
         }
     };
-    runtime.block_on(serve(
+    let result = runtime.block_on(serve(
         spec, writer, secret, listener, launched, plugin, proxy,
-    ))
+    ));
+    // The keeper and output have already had their own waits in serve. Dropping the
+    // runtime normally would still join its workers indefinitely, including a worker
+    // blocked while cleaning up an attachment. Give the workers a short chance to
+    // finish, then let the holder process exit even if one hasn't returned.
+    runtime.shutdown_timeout(Duration::from_millis(100));
+    result
 }
 
 /// A pipe holding `token`, for the host to inherit: its read end, numbered 3 or above and
