@@ -7,6 +7,22 @@ pub struct PathBatch {
 }
 
 impl Journal {
+    /// Prove a short prefix ending at intake's indexed cursor, excluding `after`
+    /// itself. The cursor is part of the proof; newer pages are not visited.
+    pub fn intake_bounded_prefix(
+        &mut self,
+        after: &str,
+        through: &str,
+        rows: usize,
+        bytes: u64,
+    ) -> Result<Option<Vec<Value>>, Error> {
+        Ok(self
+            .intake(|journal, file| {
+                journal.bounded_prefix(file, after, Some(through), rows, bytes, 0)
+            })?
+            .flatten())
+    }
+
     /// Fix the complete end of this intake scan. Appends belong to the next scan, so
     /// both reconciliation and replay see the same active path and last edits.
     pub fn start_intake(&mut self) -> Result<(), Error> {

@@ -531,8 +531,8 @@ impl Runner {
             // A user row nobody took a turn with (a host's own switch note) belongs to the
             // run it happened in, as other rows do.
             let owner = if let Some(owner) = promotion_owners.get(m.mid.as_str()) {
-                // Pi's control entry is omitted from the transcript. Only journal
-                // entries after the matched trigger carry this separate owner hint.
+                // Pi's control entry is omitted from the transcript. Intake names
+                // the entries of the turn that the matched trigger started.
                 current = Some(owner.clone());
                 current.clone()
             } else if entry.role == Some("user") && entry.turn {

@@ -3926,6 +3926,10 @@ impl Host for Opencode2Host {
         self.ready_handover(key, request).await
     }
 
+    fn restart_waits_for_step(&self) -> bool {
+        true
+    }
+
     /// Post a queue entry to resume the cut step, using the same trigger id on retries
     /// so an entry OpenCode already stored is not posted again.
     async fn restart_turn(

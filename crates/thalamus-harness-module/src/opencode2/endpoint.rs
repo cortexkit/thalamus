@@ -186,7 +186,29 @@ pub(crate) struct ExecuteGate {
 
 /// Tells [`ExecuteGate::answered`] however the held `execute` ends.
 #[cfg(test)]
-struct AnsweredOnDrop(Arc<tokio::sync::Notify>);
+pub(crate) struct AnsweredOnDrop(Arc<tokio::sync::Notify>);
+
+#[cfg(test)]
+pub(crate) async fn pause_unrecorded_execute(
+    reference: &str,
+) -> Result<Option<AnsweredOnDrop>, &'static str> {
+    let gate = EXECUTE_GATES.lock().unwrap().get(reference).cloned();
+    let Some(mut gate) = gate else {
+        return Ok(None);
+    };
+    let answered = AnsweredOnDrop(gate.answered);
+    gate.arrived.notify_one();
+    if gate
+        .release
+        .wait_for(Option::is_some)
+        .await
+        .is_ok_and(|fate| *fate == Some(true))
+    {
+        Ok(Some(answered))
+    } else {
+        Err("shim_unavailable")
+    }
+}
 
 #[cfg(test)]
 impl Drop for AnsweredOnDrop {
@@ -1352,6 +1374,14 @@ impl Endpoint {
                 self.runner
                     .answer_message_exclusions(reference, &mut surface)
                     .map_err(|_| "shim_unavailable")?;
+                if let Some(newest) = value["newest"].as_str().filter(|_| {
+                    resuming && surface["managed"] == true && surface.get("refused").is_none()
+                }) {
+                    self.runner
+                        .confirm_opencode_restart_step(reference, newest)
+                        .await
+                        .map_err(|_| "shim_unavailable")?;
+                }
                 Ok(surface)
             }
             OUTBOX => self.outbox(reference, session, &value).await,
@@ -1384,28 +1414,7 @@ impl Endpoint {
                 #[cfg(test)]
                 let _answered = if path == TOOLS_EXECUTE && !self.tools.recorded(reference, &value)
                 {
-                    let gate = EXECUTE_GATES
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .get(reference)
-                        .cloned();
-                    match gate {
-                        Some(gate) => {
-                            let answered = AnsweredOnDrop(gate.answered.clone());
-                            gate.arrived.notify_one();
-                            let mut release = gate.release.clone();
-                            let go = release
-                                .wait_for(Option::is_some)
-                                .await
-                                .map(|fate| *fate == Some(true))
-                                .unwrap_or(false);
-                            if !go {
-                                return Err("shim_unavailable");
-                            }
-                            Some(answered)
-                        }
-                        None => None,
-                    }
+                    pause_unrecorded_execute(reference).await?
                 } else {
                     None
                 };

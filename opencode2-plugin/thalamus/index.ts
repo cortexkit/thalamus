@@ -1193,7 +1193,9 @@ export function createThalamus({
       return;
     }
     const asked = now();
-    const newest = newestId(event.messages);
+    // The module posts a hidden prompt to restart a cut step. Report that prompt's
+    // id when OpenCode includes it last, even though the plugin doesn't render it.
+    const newest = newestId(given);
     const route = routeOf(event);
     // What this request appends to the session's last one, and the numbers counting gives
     // it, worked out from the request alone before the module is asked.

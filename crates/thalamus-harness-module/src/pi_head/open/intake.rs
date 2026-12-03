@@ -15,7 +15,7 @@
 //! ([`crate::runner::host_journal`]). An edit of the newest reply so costs one entry.
 use super::*;
 use crate::bridge::shim_v4::{Batch, Message, Step};
-use crate::runner::host_journal::{LineCutDone, PiReplay, Standing};
+use crate::runner::host_journal::{LineCutDone, PiPromotionEntries, PiReplay, Standing};
 use crate::runner::store::harness_content::ContentLocator;
 use cortexkit_role_llm_runner::serializer_profile::{pi_served_body, PiEdit};
 use std::collections::{BTreeMap, BTreeSet};
@@ -37,6 +37,8 @@ const FORK_LOOK: usize = 64;
 /// One session's journal and the reader's place in it.
 pub(super) struct Reader {
     journal: Arc<Mutex<Journal>>,
+    #[cfg(all(test, debug_assertions))]
+    cost_path: PathBuf,
     turn: Arc<Mutex<JournalTurn>>,
     replay: Mutex<PiReplay>,
     /// The newest journal entry taken in, of any kind. `None` until the first read after
@@ -80,6 +82,36 @@ impl JournalTurn {
             }
             _ => {}
         }
+    }
+}
+
+#[derive(Default)]
+enum PromotionPlace {
+    #[default]
+    BeforePrompt,
+    BeforeTrigger,
+    InTurn,
+    PastTurn,
+}
+
+impl PromotionPlace {
+    fn take(&mut self, mid: &str, expected_trigger: &str, entry: &Value) -> bool {
+        if id_of(entry) == Some(mid) {
+            *self = Self::BeforeTrigger;
+        } else if let Some(trigger) = crate::pi_head::promotion_trigger(entry) {
+            *self = if matches!(self, Self::BeforeTrigger) && trigger == expected_trigger {
+                Self::InTurn
+            } else {
+                Self::PastTurn
+            };
+        } else if entry["type"] == "message"
+            && entry["message"]["role"] == "user"
+            && matches!(self, Self::BeforeTrigger | Self::InTurn)
+        {
+            // A later person message must go through the ordinary turn-owner rules.
+            *self = Self::PastTurn;
+        }
+        matches!(self, Self::InTurn) && counted(entry)
     }
 }
 
@@ -367,6 +399,8 @@ impl Endpoint {
         let turn = Arc::new(Mutex::new(JournalTurn::default()));
         let reader = Arc::new(tokio::sync::Mutex::new(Reader {
             journal: Arc::new(Mutex::new(Journal::new(&file, &session))),
+            #[cfg(all(test, debug_assertions))]
+            cost_path: file.clone(),
             turn: turn.clone(),
             replay: Mutex::default(),
             cursor: None,
@@ -566,46 +600,65 @@ impl Endpoint {
             .runner
             .waits_for_restart(reference)
             .map_err(|_| "shim_unavailable")?;
-        let promotion = if let Some((run_id, resume)) = self
+        let promotion = self
             .runner
             .live_pi_promotion(reference)
-            .map_err(|_| "shim_unavailable")?
-        {
-            // Look from the stored prompt even when intake's cursor has passed the
-            // trigger, or a reconnect has rebuilt the reader from an indexed entry.
-            let mid = resume.mid.clone();
-            read(&reader.journal, move |journal| {
-                journal.path_after(Some(&mid))
+            .map_err(|_| "shim_unavailable")?;
+        let mut place = PromotionPlace::default();
+        // The cursor may already be past the trigger. Prove only the short prefix
+        // through it, then follow the pages intake was already going to visit.
+        if let (Some((_, resume)), Some(cursor)) = (&promotion, &after) {
+            let (mid, cursor) = (resume.mid.clone(), cursor.clone());
+            #[cfg(all(test, debug_assertions))]
+            let path = reader.cost_path.clone();
+            if let Some(rows) = read(&reader.journal, move |journal| {
+                #[cfg(all(test, debug_assertions))]
+                let before = journal.read_cost();
+                let proof = journal.intake_bounded_prefix(
+                    &mid,
+                    &cursor,
+                    PROMOTION_LOOK_ROWS,
+                    PROMOTION_LOOK_BYTES,
+                );
+                #[cfg(all(test, debug_assertions))]
+                {
+                    let (bytes, indexed) = journal.read_cost();
+                    let rows = proof
+                        .as_ref()
+                        .ok()
+                        .and_then(Option::as_ref)
+                        .map_or(0, Vec::len);
+                    promotion_cost::record(
+                        &path,
+                        bytes - before.0,
+                        indexed.saturating_sub(before.1) + rows,
+                        true,
+                    );
+                }
+                proof
             })
             .await?
-            .and_then(|rows| {
-                let mut rows = rows.into_iter();
-                rows.find(|row| {
-                    crate::pi_head::promotion_trigger(&row.entry) == Some(resume.trigger.as_str())
-                })?;
-                Some(crate::runner::host_journal::PiPromotionEntries {
-                    run_id,
-                    resume,
-                    mids: rows
-                        .filter(|row| counted(&row.entry))
-                        .filter_map(|row| id_of(&row.entry).map(str::to_owned))
-                        .collect(),
-                })
-            })
-        } else {
-            None
-        };
+            {
+                place = PromotionPlace::BeforeTrigger;
+                for row in &rows {
+                    place.take(&resume.mid, &resume.trigger, row);
+                }
+            }
+        }
         loop {
             if !batch.entries.is_empty() {
                 after = Some(last_id(&batch)?);
             }
             let mut entries = Vec::new();
             let mut absent = BTreeSet::new();
-            for found in batch
-                .entries
-                .into_iter()
-                .filter(|found| counted(&found.entry))
-            {
+            let mut promotion_mids = BTreeSet::new();
+            for found in batch.entries {
+                let promoted = promotion.as_ref().is_some_and(|(_, resume)| {
+                    place.take(&resume.mid, &resume.trigger, &found.entry)
+                });
+                if !counted(&found.entry) {
+                    continue;
+                }
                 let id = id_of(&found.entry).ok_or("invalid_message")?;
                 if restart_enabled
                     && self
@@ -632,8 +685,22 @@ impl Endpoint {
                     if !previously_stored.contains(id) {
                         absent.insert(id.to_owned());
                     }
+                    if promoted {
+                        promotion_mids.insert(id.to_owned());
+                    }
                     entries.push(found);
                 }
+            }
+            let page_promotion = promotion.as_ref().and_then(|(run_id, resume)| {
+                (!promotion_mids.is_empty()).then(|| PiPromotionEntries {
+                    run_id: run_id.clone(),
+                    resume: resume.clone(),
+                    mids: promotion_mids,
+                })
+            });
+            #[cfg(all(test, debug_assertions))]
+            if let Some(page) = &page_promotion {
+                promotion_cost::record(&reader.cost_path, 0, page.mids.len(), true);
             }
             stored |= self
                 .store_entries(
@@ -648,7 +715,7 @@ impl Endpoint {
                     &reader.turn,
                     &mut turn,
                     &reader.replay,
-                    promotion.as_ref(),
+                    page_promotion.as_ref(),
                 )
                 .await?;
             if !batch.more {

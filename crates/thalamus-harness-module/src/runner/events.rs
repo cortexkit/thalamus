@@ -1176,54 +1176,10 @@ impl Runner {
             if let Some((run_id, resume)) = self.pending_pi_promotion(session_ref)? {
                 // This prompt is already in Pi's history, ahead of any queued send.
                 // Give its turn the next request before handing Pi any more words.
-                if state == host::HostState::Ended {
-                    tracing::debug!(target: "runner", session = session_ref, run = %run_id, mid = %resume.mid,
-                        reason = "host_ended", "abandoning a reserved Pi promotion");
-                    self.abandon_pi_promotion(session_ref, &run_id)?;
-                    return Ok(state);
-                }
-                if state == host::HostState::Idle {
-                    if let Some(send) = sends.iter().find(|send| send.run_id == run_id) {
-                        if let Some(_flight) = self.claim_delivery_offer(&send.delivery_id) {
-                            let allowed = self
-                                .session_io(
-                                    session_ref,
-                                    guard,
-                                    self.pi_promotion_trigger_pending(session_ref, &resume.trigger),
-                                )
-                                .await??;
-                            if !allowed {
-                                tracing::debug!(target: "runner", session = session_ref, send = %send.send_id,
-                                    run = %run_id, mid = %resume.mid, reason = "journal_no_longer_authorizes_trigger",
-                                    "abandoning a reserved Pi promotion");
-                                self.abandon_pi_promotion(session_ref, &run_id)?;
-                                return Ok(state);
-                            }
-                            let adapter = self.host_for(&session)?;
-                            tracing::debug!(target: "runner", session = session_ref, send = %send.send_id,
-                                run = %run_id, mid = %resume.mid, trigger = %resume.trigger,
-                                "calling Pi's resume command for a reserved promotion");
-                            let answer = self
-                                .session_io_host(
-                                    session_ref,
-                                    guard,
-                                    adapter.restart_turn(
-                                        &session.key,
-                                        &host.id,
-                                        &resume.trigger,
-                                        Some(&send.delivery_id),
-                                    ),
-                                )
-                                .await?;
-                            tracing::debug!(target: "runner", session = session_ref, send = %send.send_id,
-                                run = %run_id, trigger = %resume.trigger, result = ?answer,
-                                "Pi promotion resume command returned");
-                            if answer.is_err() {
-                                self.abandon_pi_promotion(session_ref, &run_id)?;
-                                return Ok(state);
-                            }
-                        }
-                    }
+                if let Some(send) = sends.iter().find(|send| send.run_id == run_id) {
+                    return self
+                        .observe_pi_promotion(session_ref, &session, send, &resume, state, guard)
+                        .await;
                 }
                 return Ok(host::HostState::Busy);
             }
@@ -3696,7 +3652,7 @@ impl Runner {
                     // same transaction. No observer can settle the send in between.
                     let host_available = !session.parked && session.ended_reason.is_none();
                     reserved_pi_promotion = host_available
-                        && Self::reserve_pi_promotion_in(tx, session_ref, &session, send, mid)?;
+                        && Self::reserve_pi_promotion_in(tx, session_ref, &session, send, mid, now)?;
                     if !reserved_pi_promotion {
                         if let Some(mut pending) = tx.send::<SendRecord>(&send.send_id)?.filter(|pending| {
                             pending.state == SendState::Accepted

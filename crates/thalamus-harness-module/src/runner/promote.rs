@@ -18,11 +18,14 @@
 //! They answer `delivered`,
 //! rather than risking a second copy of words that may already be at the host.
 use super::*;
+use crate::pi_head::{promotion_evidence, PromotionEvidence};
 use cortexkit_role_llm_runner::{
     delivery_order::{self as order, Mode},
     promote::{self as contract, PromoteReason, PromoteReply},
     send::{delivered_as, Delivery},
 };
+
+const PROMOTION_UNCONFIRMED: &str = "promotion_unconfirmed";
 
 /// A stored Pi user entry that will start a new turn without sending its words again.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,7 +52,7 @@ impl Runner {
         if !trigger.starts_with("promoted-") {
             return Ok(false);
         }
-        let Some((_, resume)) = self
+        let Some((run_id, resume)) = self
             .pending_pi_promotion(reference)?
             .filter(|(_, resume)| resume.trigger == trigger)
         else {
@@ -58,10 +61,28 @@ impl Runner {
         let Some(session) = self.session(reference).map_err(|error| error.message)? else {
             return Ok(false);
         };
-        Ok(matches!(
-            crate::pi_head::promoted_steer_reply(session.content.as_ref(), &resume.mid).await,
-            Some(crate::pi_head::SteerReply::NoAnswer)
-        ))
+        if !matches!(
+            promotion_evidence(session.content.as_ref(), &resume.mid, trigger).await,
+            PromotionEvidence::Ready
+        ) {
+            return Ok(false);
+        }
+        Ok(self.store.snapshot(reference, |tx| {
+            let Some(run) = tx
+                .run_state::<RunRecord>(&run_id)?
+                .filter(|run| run.state == "pending")
+            else {
+                return Ok(false);
+            };
+            if tx.pi_resume_of(&run)?.as_ref() != Some(&resume) {
+                return Ok(false);
+            }
+            let send = tx.send::<SendRecord>(&run.send_id)?;
+            Ok(send.is_some_and(|send| {
+                send.reconcile_deadline_ms
+                    .is_none_or(|deadline| self.now() < deadline)
+            }))
+        })?)
     }
 
     pub(crate) fn pending_pi_promotion(
@@ -105,6 +126,7 @@ impl Runner {
         session: &SessionRecord,
         send: &SendRecord,
         mid: &str,
+        now: u64,
     ) -> rusqlite::Result<bool> {
         let Some(mut stored) = tx.send::<SendRecord>(&send.send_id)?.filter(|stored| {
             stored.state == SendState::Accepted
@@ -131,7 +153,11 @@ impl Runner {
         tx.leave_run(&left, &stored.send_id)?;
         super::send::start_untaken_steer(&mut stored, reference);
         stored.prompt = None;
-        stored.reconcile_deadline_ms = None;
+        // The original delivery receipt stays landed, but the successor must prove
+        // it started a request before the queue can go on.
+        stored
+            .reconcile_deadline_ms
+            .get_or_insert(now.saturating_add(DELIVERY_RECONCILE_WAIT_MS));
         let order = stored
             .ordered
             .as_mut()
@@ -150,9 +176,91 @@ impl Runner {
         Ok(true)
     }
 
-    /// End a reserved turn when Pi is gone or its journal no longer proves the prompt
-    /// can safely be used to start a new turn.
-    pub(super) fn abandon_pi_promotion(&self, reference: &str, run_id: &str) -> Result<(), Error> {
+    /// Reconcile before calling Pi, and again if Pi refuses. A trigger alone prevents
+    /// another offer but doesn't tell us that a step was accepted.
+    pub(super) async fn observe_pi_promotion(
+        &self,
+        reference: &str,
+        session: &SessionRecord,
+        send: &SendRecord,
+        resume: &PiResume,
+        state: host::HostState,
+        guard: &mut Option<super::session_lock::SessionGuard>,
+    ) -> Result<host::HostState, Error> {
+        use host::HostState::{Busy, Ended, Idle};
+        let Some(_flight) = self.claim_delivery_offer(&send.delivery_id) else {
+            return Ok(Busy);
+        };
+        // Reservations carried over from an older image may not have a deadline.
+        let deadline = match send.reconcile_deadline_ms {
+            Some(deadline) => deadline,
+            None => {
+                let deadline = self.now().saturating_add(DELIVERY_RECONCILE_WAIT_MS);
+                let mut send = send.clone();
+                send.reconcile_deadline_ms = Some(deadline);
+                self.store
+                    .write(reference, |tx| tx.put_send(&send.send_id, &send))?;
+                deadline
+            }
+        };
+        let expired = self.now() >= deadline;
+        if !expired && !matches!(state, Idle | Ended) {
+            return Ok(Busy);
+        }
+        let proof = || promotion_evidence(session.content.as_ref(), &resume.mid, &resume.trigger);
+        let evidence = self.session_io(reference, guard, proof()).await?;
+        if matches!(evidence, PromotionEvidence::Answered) {
+            self.confirm_pi_promotion_in(reference, session, &send.run_id, resume)?;
+            return Ok(state);
+        }
+        if self.now() >= deadline
+            || state == Ended
+            || matches!(evidence, PromotionEvidence::Unproved)
+        {
+            self.abandon_pi_promotion(reference, &send.run_id, state)?;
+            return Ok(state);
+        }
+        if matches!(evidence, PromotionEvidence::Triggered) {
+            return Ok(Busy);
+        }
+        let Some(host) = session.host.as_ref() else {
+            return Ok(Busy);
+        };
+        let answer = self
+            .session_io_host(
+                reference,
+                guard,
+                self.host_for(session)?.restart_turn(
+                    &session.key,
+                    &host.id,
+                    &resume.trigger,
+                    Some(&send.delivery_id),
+                ),
+            )
+            .await?;
+        tracing::debug!(target: "runner", session = reference, send = %send.send_id,
+            run = %send.run_id, trigger = %resume.trigger, result = ?answer,
+            "Pi promotion resume command returned");
+        if answer.is_err() {
+            if matches!(
+                self.session_io(reference, guard, proof()).await?,
+                PromotionEvidence::Answered
+            ) {
+                self.confirm_pi_promotion_in(reference, session, &send.run_id, resume)?;
+            } else {
+                self.abandon_pi_promotion(reference, &send.run_id, state)?;
+            }
+            return Ok(state);
+        }
+        Ok(Busy)
+    }
+
+    fn abandon_pi_promotion(
+        &self,
+        reference: &str,
+        run_id: &str,
+        state: host::HostState,
+    ) -> Result<(), Error> {
         let now = self.now();
         self.store.write(reference, |tx| {
             let Some(mut run) = tx
@@ -176,12 +284,14 @@ impl Runner {
                 return Ok(());
             }
             send.delivered = Some(Delivered::new(delivered_as::UNKNOWN));
+            send.reconcile_deadline_ms = None;
             run.state = "interrupted".into();
+            run.reason = Some(if state == host::HostState::Ended { HOST_EXITED } else { PROMOTION_UNCONFIRMED }.into());
             run.ended_at = Some(now);
             tx.put_run_state(run_id, &run)?;
             tx.put_send(&send.send_id, &send)?;
             tx.event(json!({"event":"delivered", "send_id":send.send_id, "as":"unknown"}));
-            tx.event(json!({"event":"run_ended", "run_id":run_id, "state":run.state}));
+            tx.event(json!({"event":"run_ended", "run_id":run_id, "state":run.state, "reason":run.reason}));
             Ok(())
         })
     }
@@ -196,20 +306,27 @@ impl Runner {
         let Some(session) = self.session(reference).map_err(|error| error.message)? else {
             return Ok(());
         };
-        if !crate::pi_head::promotion_started(
-            session.content.as_ref(),
-            &resume.mid,
-            &resume.trigger,
-        )
-        .await
-        {
+        if !matches!(
+            promotion_evidence(session.content.as_ref(), &resume.mid, &resume.trigger).await,
+            PromotionEvidence::Triggered | PromotionEvidence::Answered
+        ) {
             return Ok(());
         }
         let _guard = self.lock(reference).await;
+        self.confirm_pi_promotion_in(reference, &session, &run_id, &resume)
+    }
+
+    fn confirm_pi_promotion_in(
+        &self,
+        reference: &str,
+        session: &SessionRecord,
+        run_id: &str,
+        resume: &PiResume,
+    ) -> Result<(), Error> {
         let now = self.now();
         self.store.write(reference, |tx| {
             let Some(mut run) = tx
-                .run_state::<RunRecord>(&run_id)?
+                .run_state::<RunRecord>(run_id)?
                 .filter(|run| run.state == "pending")
             else {
                 return Ok(());
@@ -224,19 +341,20 @@ impl Runner {
                 .ordered
                 .as_ref()
                 .and_then(|order| order.pi_resume.as_ref())
-                != Some(&resume)
+                != Some(resume)
             {
                 return Ok(());
             }
             run.state = "active".into();
-            run.start_message = Some(resume.mid);
+            run.start_message = Some(resume.mid.clone());
             run.started_at = Some(now);
-            run.rich_ui = super::rich_ui::for_start(&session);
+            run.rich_ui = super::rich_ui::for_start(session);
             run.cache = super::cache_policy::of_frozen(&session.frozen);
-            send.delivered = Some(Delivered::new(delivered_as::TURN).with_ref(&run_id));
-            tx.put_run_state(&run_id, &run)?;
+            send.delivered = Some(Delivered::new(delivered_as::TURN).with_ref(run_id));
+            send.reconcile_deadline_ms = None;
+            tx.put_run_state(run_id, &run)?;
             tx.put_send(&send.send_id, &send)?;
-            tx.event(super::rich_ui::run_started(&run_id, run.rich_ui.as_ref()));
+            tx.event(super::rich_ui::run_started(run_id, run.rich_ui.as_ref()));
             tx.event(
                 json!({"event":"delivered", "send_id":send.send_id, "as":"turn", "ref":run_id}),
             );

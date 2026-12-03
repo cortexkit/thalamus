@@ -872,6 +872,14 @@ impl Endpoint {
                 return Ok(json!({"accepted": true}));
             }
             shim_v4::PI_TOOLS_EXECUTE | shim_v4::PI_TOOLS_WAIT | shim_v4::PI_TOOLS_CANCEL => {
+                #[cfg(test)]
+                let _answered = if path == shim_v4::PI_TOOLS_EXECUTE
+                    && !self.tools.recorded(reference, &value)
+                {
+                    crate::opencode2::endpoint::pause_unrecorded_execute(reference).await?
+                } else {
+                    None
+                };
                 // Pi stored the reply that holds this call before it ran the call, with
                 // the reply's usage. A request that goes out without asking reads nothing,
                 // so the journal is read here, beside the call: the compaction provider

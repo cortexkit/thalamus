@@ -993,6 +993,10 @@ pub trait Host: Send + Sync {
     ) -> Result<bool, &'static str> {
         Err("restart_unsupported")
     }
+    /// Keep tool admission fenced until the endpoint answers the replacement step.
+    fn restart_waits_for_step(&self) -> bool {
+        false
+    }
     /// Runner hand-over, with a transient readiness refusal distinct from an adapter
     /// failure. The refusal is in memory only; it never becomes a receipt variant.
     async fn hand_over(

@@ -751,7 +751,7 @@ impl Runner {
                 Found::Mapped(rows, entries, base) => (rows, entries, Some(base), None),
             };
         if self
-            .settle_opencode_omissions(session_ref, session, &rows, &mut entries, window.as_ref())
+            .settle_omitted_parts(session_ref, session, &rows, &mut entries, window.as_ref())
             .await?
         {
             sizes = None;

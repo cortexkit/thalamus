@@ -17,6 +17,7 @@ struct OnItsWay {
     reference: String,
     /// The reply the cut step was writing, which holds the call.
     mid: String,
+    call_key: String,
     /// Lets the held `execute` go on (`Some(true)`) or drops it (`Some(false)`).
     release: tokio::sync::watch::Sender<Option<bool>>,
     /// Told once the held `execute` was answered.
@@ -71,9 +72,9 @@ async fn killed_with_the_call_on_its_way(
     EXECUTE_GATES.lock().unwrap().remove(&reference);
     let native = native_of(rig, binding);
     let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
-    let mid = loop {
+    let reply = loop {
         if let Some(reply) = rows(rig, &native).into_iter().find(runs_a_call) {
-            break reply["id"].as_str().unwrap().to_owned();
+            break reply;
         }
         assert!(
             tokio::time::Instant::now() < deadline,
@@ -82,6 +83,15 @@ async fn killed_with_the_call_on_its_way(
         );
         tokio::time::sleep(Duration::from_millis(50)).await;
     };
+    let mid = reply["id"].as_str().unwrap().to_owned();
+    let call_id = reply["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["type"] == "tool" && item["state"]["status"] == "running")
+        .and_then(|item| item["id"].as_str())
+        .unwrap();
+    let call_key = format!("{mid}/{call_id}");
     assert!(
         rig.runner
             .open_tool_calls_of(&reference)
@@ -100,6 +110,7 @@ async fn killed_with_the_call_on_its_way(
         run,
         reference,
         mid,
+        call_key,
         release,
         answered,
     }
@@ -174,6 +185,58 @@ async fn real_opencode2_a_call_let_in_after_its_step_was_cut_never_runs() {
         "the cut step's call was recorded as sent"
     );
     rig.runner.restart_shutdown.store(false, Ordering::Release);
+    let status = settle(&rig.runner, &binding, &cut.run, 90).await;
+    assert_resumed(&rig, &binding, &cut.run, &status, PROMPT);
+    assert_ran_once_after_the_cut(&rig, &cut);
+    rig.running.shutdown().await;
+}
+
+/// A durable resume trigger is not yet a new model step. Release the previous server's
+/// execute in between, while the runner still hasn't seen the reply that names it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_call_let_in_before_the_resumed_step_never_runs() {
+    use crate::runner::restart::{RestartOfferGate, RESTART_OFFER_GATES};
+    let rig = Rig::start("real-opencode2-call-before-resumed-step").await;
+    let binding = rig.binding("ses_callbeforeresume");
+    let reference = binding.session_ref().unwrap();
+    let (release, fate) = tokio::sync::watch::channel(false);
+    let gate = Arc::new(RestartOfferGate {
+        arrived: tokio::sync::Notify::new(),
+        release: fate,
+    });
+    RESTART_OFFER_GATES
+        .lock()
+        .unwrap()
+        .insert(reference.clone(), gate.clone());
+    let cut = killed_with_the_call_on_its_way(&rig, &binding).await;
+    tokio::time::timeout(Duration::from_secs(60), gate.arrived.notified())
+        .await
+        .expect("the restart offer never reached the host boundary");
+    assert!(rig.runner.waits_for_restart(&reference).unwrap());
+    assert!(!rig.runner.message_stored(&reference, &cut.mid).unwrap());
+    assert!(
+        !rig.runner
+            .excluded_host_message(&reference, &cut.mid)
+            .unwrap(),
+        "the runner already knew the cut reply's id"
+    );
+
+    cut.release.send_replace(Some(true));
+    tokio::time::timeout(Duration::from_secs(60), cut.answered.notified())
+        .await
+        .expect("the held execute was never answered");
+    assert!(bash_keys(&rig).is_empty(), "the cut step's call ran");
+    assert!(
+        rig.runner
+            .tool_call_record(&reference, &cut.call_key)
+            .unwrap()
+            .is_none(),
+        "the cut step's call was recorded"
+    );
+
+    RESTART_OFFER_GATES.lock().unwrap().remove(&reference);
+    release.send_replace(true);
     let status = settle(&rig.runner, &binding, &cut.run, 90).await;
     assert_resumed(&rig, &binding, &cut.run, &status, PROMPT);
     assert_ran_once_after_the_cut(&rig, &cut);

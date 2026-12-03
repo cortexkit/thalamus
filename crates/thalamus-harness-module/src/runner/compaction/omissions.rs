@@ -5,10 +5,10 @@ use std::collections::HashSet;
 
 impl Runner {
     /// Decide against the numbered active window, not an arbitrary subset of
-    /// messages fetched by id. A later host row can prove finality even if it
-    /// doesn't map to an entry, such as an idle marker. OpenCode 2 and Pi sessions
-    /// both have messages a restart left behind; only OpenCode 2 has cut replies.
-    pub(super) async fn settle_opencode_omissions(
+    /// messages fetched by id. OpenCode 2 omits unrun tool parts of cut replies;
+    /// OpenCode 2 and Pi also omit whole messages excluded after a restart. A later
+    /// host row can prove finality even if it doesn't map to an entry.
+    pub(super) async fn settle_omitted_parts(
         &self,
         session_ref: &str,
         session: &SessionRecord,

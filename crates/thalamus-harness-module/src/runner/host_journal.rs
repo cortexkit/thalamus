@@ -27,7 +27,7 @@ impl PiReplay {
     }
 }
 
-/// Entries on Pi's active journal path after a particular promotion trigger.
+/// Entries in one intake page that belong to the turn started by this Pi promotion.
 pub(crate) struct PiPromotionEntries {
     pub run_id: String,
     pub resume: super::promote::PiResume,

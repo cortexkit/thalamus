@@ -619,13 +619,16 @@ async fn pi_reserves_the_successor_in_the_observation_that_ends_the_original_run
     assert_eq!(stored.run_id, successor);
     assert_ne!(stored.run_id, old.run_id);
     assert!(stored.delivered.is_none());
-    assert!(stored.reconcile_deadline_ms.is_none());
+    assert_eq!(
+        stored.reconcile_deadline_ms,
+        Some(f.clock.load(Ordering::SeqCst) + crate::runner::DELIVERY_RECONCILE_WAIT_MS)
+    );
     assert_eq!(resume.mid, mid);
     assert_eq!(user_rows_saying(&f, PI_PROMOTED_WORDS), 1);
 }
 
 #[tokio::test]
-async fn pi_counts_the_reply_after_a_promotion_trigger_for_the_successor() {
+async fn pi_promotion_and_later_native_turn_in_one_batch_have_separate_runs() {
     use crate::pi_head::open::{Endpoint, HealthLiveness};
     use crate::pi_head::PiHeadHost;
     use crate::runner::plan::UnavailableHeadPlan;
@@ -672,7 +675,6 @@ async fn pi_counts_the_reply_after_a_promotion_trigger_for_the_successor() {
         json!({"type":"custom_message", "id":"wake", "parentId":PI_ABORTED_ENTRY,
         "customType":"thalamus_resume", "details":{"trigger":resume.trigger}}),
     );
-    endpoint.take_in(&reference, false).await.unwrap();
     f.runner
         .confirm_pi_promotion_step(&reference)
         .await
@@ -685,6 +687,19 @@ async fn pi_counts_the_reply_after_a_promotion_trigger_for_the_successor() {
             "content":[{"type":"text", "text":"cf-after-boundary-2"}],
             "provider":"test", "model":"pi-model", "timestamp":3,
             "usage":{"input":10,"output":5,"cacheRead":0,"cacheWrite":0,"totalTokens":15}}}));
+    append(
+        json!({"type":"message", "id":"native-user", "parentId":"final",
+        "timestamp":"2026-10-31T10:00:02.000Z",
+        "message":{"role":"user", "content":[{"type":"text", "text":"A native turn"}]}}),
+    );
+    append(
+        json!({"type":"message", "id":"native-answer", "parentId":"native-user",
+        "timestamp":"2026-10-31T10:00:03.000Z",
+        "message":{"role":"assistant", "stopReason":"stop",
+            "content":[{"type":"text", "text":"Native answer"}],
+            "provider":"test", "model":"pi-model", "timestamp":4,
+            "usage":{"input":20,"output":5,"cacheRead":0,"cacheWrite":0,"totalTokens":25}}}),
+    );
     f.host.stop_turn(&f.host.only());
     endpoint.take_in(&reference, false).await.unwrap();
 
@@ -719,11 +734,302 @@ async fn pi_counts_the_reply_after_a_promotion_trigger_for_the_successor() {
     );
     assert_eq!(binding.0, successor);
     assert_eq!(run.state, "completed");
+    let native = f.runner.person_run_of(&reference, "native-user");
+    assert_ne!(native, successor);
+    for mid in ["native-user", "native-answer"] {
+        let owner = f
+            .runner
+            .store
+            .read(&reference, |tx| {
+                let lineage = tx
+                    .session::<crate::runner::SessionRecord>()?
+                    .unwrap()
+                    .lineage;
+                Ok(tx.entry_index_by_mid(&lineage, mid)?.unwrap().run_id)
+            })
+            .unwrap();
+        assert_eq!(
+            owner.as_deref(),
+            Some(native.as_str()),
+            "wrong run for {mid}"
+        );
+    }
+    let events = f.runner.event_log(&reference);
+    for run in [&successor, &native] {
+        let ended: Vec<_> = events
+            .iter()
+            .filter(|event| event["event"] == "run_ended" && event["run_id"] == *run)
+            .collect();
+        assert_eq!(ended.len(), 1, "endings for {run}: {ended:?}");
+        assert_eq!(ended[0]["state"], "completed");
+    }
     assert!(stored_pi_promotion(&f, &reference)
         .ordered
         .unwrap()
         .pi_resume
         .is_none());
+}
+
+#[tokio::test]
+async fn pi_promotion_waits_for_unbound_rpc_only_until_the_durable_deadline() {
+    let (f, binding, _, _) = pi_with_a_stored_promoted_send(None, true).await;
+    let reference = binding.session_ref().unwrap();
+    *f.host.restart_answer.lock().unwrap() = Some(Ok(false));
+    let deadline = f.clock.load(Ordering::SeqCst) + crate::runner::DELIVERY_RECONCILE_WAIT_MS;
+    observe_pi_receipt(&f, &reference).await;
+    let (successor, _) = f.runner.pending_pi_promotion(&reference).unwrap().unwrap();
+    f.clock.store(deadline - 1, Ordering::SeqCst);
+    for _ in 0..2 {
+        observe_pi_receipt(&f, &reference).await;
+    }
+    assert_eq!(f.host.restart_offers.load(Ordering::SeqCst), 2);
+    assert_eq!(user_rows_saying(&f, "Still behind it"), 0);
+
+    f.clock.store(deadline, Ordering::SeqCst);
+    for _ in 0..3 {
+        observe_pi_receipt(&f, &reference).await;
+    }
+    f.handover_finished(&reference).await;
+    let run: RunRecord = f
+        .runner
+        .store
+        .read(&reference, |tx| tx.run_state(&successor))
+        .unwrap()
+        .unwrap();
+    assert_eq!(run.reason.as_deref(), Some("promotion_unconfirmed"));
+    assert_eq!(run.state, "interrupted");
+    let stored = stored_pi_promotion(&f, &reference);
+    assert_eq!(stored.delivered.unwrap().r#as, "unknown");
+    assert!(stored.reconcile_deadline_ms.is_none());
+    assert_eq!(f.host.restart_offers.load(Ordering::SeqCst), 2);
+    assert_eq!(user_rows_saying(&f, PI_PROMOTED_WORDS), 1);
+    assert_eq!(user_rows_saying(&f, "Still behind it"), 1);
+}
+
+fn append_pi_promotion_row(f: &Fixture, row: Value) {
+    use std::io::Write;
+    let mut journal = std::fs::OpenOptions::new()
+        .append(true)
+        .open(f._dir.path().join("pi.jsonl"))
+        .unwrap();
+    writeln!(journal, "{row}").unwrap();
+}
+
+#[tokio::test]
+async fn pi_promotion_reconciles_a_lost_ack_from_the_journal_without_reoffering() {
+    let (f, binding, _, mid) = pi_with_a_stored_promoted_send(None, true).await;
+    let reference = binding.session_ref().unwrap();
+    *f.host.restart_answer.lock().unwrap() = Some(Ok(false));
+    observe_pi_receipt(&f, &reference).await;
+    let (successor, resume) = f.runner.pending_pi_promotion(&reference).unwrap().unwrap();
+    observe_pi_receipt(&f, &reference).await;
+    assert_eq!(f.host.restart_offers.load(Ordering::SeqCst), 1);
+    append_pi_promotion_row(
+        &f,
+        json!({"type":"custom_message", "id":"wake", "parentId":mid,
+        "customType":"thalamus_resume", "details":{"trigger":resume.trigger}}),
+    );
+    observe_pi_receipt(&f, &reference).await;
+    assert_eq!(
+        f.host.restart_offers.load(Ordering::SeqCst),
+        1,
+        "don't repeat a trigger already in Pi's journal"
+    );
+    assert!(
+        f.runner.pending_pi_promotion(&reference).unwrap().is_some(),
+        "a trigger is not a successful step"
+    );
+    append_pi_promotion_row(
+        &f,
+        json!({"type":"message", "id":"answered", "parentId":"wake",
+        "message":{"role":"assistant", "stopReason":"stop", "content":[{"type":"text", "text":"It ran"}]}}),
+    );
+    f.clock
+        .fetch_add(crate::runner::DELIVERY_RECONCILE_WAIT_MS, Ordering::SeqCst);
+    observe_pi_receipt(&f, &reference).await;
+    let stored = stored_pi_promotion(&f, &reference);
+    assert_eq!(stored.run_id, successor);
+    assert_eq!(stored.delivered.unwrap().r#as, "turn");
+    assert!(stored.reconcile_deadline_ms.is_none());
+    assert_eq!(f.host.restart_offers.load(Ordering::SeqCst), 1);
+    assert_eq!(user_rows_saying(&f, PI_PROMOTED_WORDS), 1);
+}
+
+#[tokio::test]
+async fn pi_promotion_with_only_a_trigger_ends_at_the_deadline() {
+    let (f, binding, _, mid) = pi_with_a_stored_promoted_send(None, true).await;
+    let reference = binding.session_ref().unwrap();
+    *f.host.restart_answer.lock().unwrap() = Some(Ok(false));
+    observe_pi_receipt(&f, &reference).await;
+    let (successor, resume) = f.runner.pending_pi_promotion(&reference).unwrap().unwrap();
+    observe_pi_receipt(&f, &reference).await;
+    append_pi_promotion_row(
+        &f,
+        json!({"type":"custom_message", "id":"wake", "parentId":mid,
+        "customType":"thalamus_resume", "details":{"trigger":resume.trigger}}),
+    );
+    f.clock
+        .fetch_add(crate::runner::DELIVERY_RECONCILE_WAIT_MS, Ordering::SeqCst);
+    observe_pi_receipt(&f, &reference).await;
+    let run: RunRecord = f
+        .runner
+        .store
+        .read(&reference, |tx| tx.run_state(&successor))
+        .unwrap()
+        .unwrap();
+    assert_eq!(run.reason.as_deref(), Some("promotion_unconfirmed"));
+    assert_eq!(run.state, "interrupted");
+    assert_eq!(f.host.restart_offers.load(Ordering::SeqCst), 1);
+    assert_eq!(user_rows_saying(&f, PI_PROMOTED_WORDS), 1);
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn pi_promotion_observation_does_not_read_to_the_root_after_a_branch_change() {
+    use crate::pi_head::promotion_cost;
+    use std::io::Write;
+
+    let (f, binding, _, mid) = pi_with_a_stored_promoted_send(None, true).await;
+    let path = f._dir.path().join("pi.jsonl");
+    let original = thalamus_harness_pi::content::Journal::new(&path, "s1")
+        .path()
+        .unwrap();
+    let mut parent = original[0].entry["id"].as_str().unwrap().to_owned();
+    assert_ne!(parent, mid);
+    {
+        let mut file = std::io::BufWriter::new(
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap(),
+        );
+        let body = "x".repeat(8192);
+        for i in 0..1100 {
+            let id = format!("branch-{i}");
+            writeln!(
+                file,
+                "{}",
+                json!({"type":"session_info", "id":id, "parentId":parent, "name":body})
+            )
+            .unwrap();
+            parent = id;
+        }
+        file.flush().unwrap();
+    }
+    promotion_cost::start(&path);
+    let status = f
+        .call(
+            &binding,
+            "session.send_status",
+            json!({"send_id":"promoted"}),
+        )
+        .await
+        .unwrap();
+    let (read, _) = promotion_cost::finish(&path);
+    let journal_bytes = path.metadata().unwrap().len();
+    eprintln!("promotion send_status: {read:?}, journal bytes: {journal_bytes}");
+    assert!(read.visits > 0);
+    assert!(
+        read.bytes < journal_bytes / 2 && read.peak_rows <= 210,
+        "read a whole journal: {read:?}"
+    );
+    assert_eq!(status["delivered"]["as"], "unknown");
+}
+
+#[cfg(debug_assertions)]
+#[tokio::test]
+async fn pi_promotion_intake_keeps_one_page_of_hints_even_with_a_long_step() {
+    use crate::pi_head::{
+        open::{Endpoint, HealthLiveness},
+        promotion_cost, PiHeadHost,
+    };
+    use crate::runner::plan::UnavailableHeadPlan;
+    use std::{io::Write, sync::Arc};
+
+    let (f, binding, _, mid) = pi_with_a_stored_promoted_send(None, true).await;
+    let reference = binding.session_ref().unwrap();
+    observe_pi_receipt(&f, &reference).await;
+    let (successor, resume) = f.runner.pending_pi_promotion(&reference).unwrap().unwrap();
+    append_pi_promotion_row(
+        &f,
+        json!({"type":"custom_message", "id":"wake", "parentId":mid,
+        "customType":"thalamus_resume", "details":{"trigger":resume.trigger}}),
+    );
+    f.runner
+        .confirm_pi_promotion_step(&reference)
+        .await
+        .unwrap();
+    let native = f.host.only();
+    f.host
+        .sessions
+        .lock()
+        .unwrap()
+        .get_mut(&native)
+        .unwrap()
+        .busy = true;
+    let endpoint = Endpoint::new(
+        f.runner.clone(),
+        Arc::new(PiHeadHost::new(f.ledger.clone()).unwrap()),
+        Arc::new(UnavailableHeadPlan),
+        Arc::new(HealthLiveness(Arc::default())),
+    );
+    endpoint.take_in(&reference, false).await.unwrap();
+    let path = f._dir.path().join("pi.jsonl");
+    let mut parent = "wake".to_owned();
+    {
+        let mut file = std::io::BufWriter::new(
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .unwrap(),
+        );
+        let content = "x".repeat(4096);
+        for i in 0..610 {
+            let id = format!("promoted-loop-{i}");
+            writeln!(
+                file,
+                "{}",
+                json!({"type":"custom_message", "id":id, "parentId":parent,
+                "timestamp":"2026-10-31T10:00:02.000Z", "customType":"fixture", "content":content})
+            )
+            .unwrap();
+            parent = id;
+        }
+        file.flush().unwrap();
+    }
+    append_pi_promotion_row(
+        &f,
+        json!({"type":"message", "id":"final", "parentId":parent,
+        "timestamp":"2026-10-31T10:00:03.000Z", "message":{"role":"assistant", "stopReason":"stop",
+            "content":[{"type":"text", "text":"Promoted reply"}],
+            "provider":"test", "model":"pi-model", "timestamp":4,
+            "usage":{"input":20,"output":5,"cacheRead":0,"cacheWrite":0,"totalTokens":25}}}),
+    );
+    promotion_cost::start(&path);
+    endpoint.take_in(&reference, false).await.unwrap();
+    let (_, intake) = promotion_cost::finish(&path);
+    let journal_bytes = path.metadata().unwrap().len();
+    eprintln!("promotion intake lookback and hints: {intake:?}, journal bytes: {journal_bytes}");
+    assert!(
+        intake.visits >= 4,
+        "intake did not visit multiple pages: {intake:?}"
+    );
+    assert!(
+        intake.bytes < journal_bytes / 2 && intake.peak_rows <= 200,
+        "kept more than one page: {intake:?}"
+    );
+    let owner = f
+        .runner
+        .store
+        .read(&reference, |tx| {
+            let lineage = tx
+                .session::<crate::runner::SessionRecord>()?
+                .unwrap()
+                .lineage;
+            Ok(tx.entry_index_by_mid(&lineage, "final")?.unwrap().run_id)
+        })
+        .unwrap();
+    assert_eq!(owner.as_deref(), Some(successor.as_str()));
 }
 
 #[tokio::test(start_paused = true)]

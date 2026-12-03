@@ -11,6 +11,17 @@ pub(super) const REASON: &str = "restart";
 pub(super) const LOOP: &str = "restart_loop";
 const EXPIRED: &str = "restart_expired";
 
+#[cfg(test)]
+pub(crate) struct RestartOfferGate {
+    pub(crate) arrived: tokio::sync::Notify,
+    pub(crate) release: tokio::sync::watch::Receiver<bool>,
+}
+
+#[cfg(test)]
+pub(crate) static RESTART_OFFER_GATES: std::sync::Mutex<
+    std::collections::BTreeMap<String, std::sync::Arc<RestartOfferGate>>,
+> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
 /// Identifies the cut step by the last kept native entry, not by the abandoned
 /// reply or the next trigger. Those IDs change every time this step is retried.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -21,6 +32,10 @@ pub(super) struct Restart {
     since_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     trigger: Option<String>,
+    /// OpenCode has a resume trigger, but the replacement request has not asked
+    /// for its plan yet. A trigger in the store or in the host is not a model step.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    awaiting_step: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(super) indeterminate_tool_calls: Vec<String>,
 }
@@ -35,6 +50,7 @@ impl Restart {
             cuts,
             since_ms: Some(now),
             trigger: None,
+            awaiting_step: false,
             indeterminate_tool_calls: Vec::new(),
         }
     }
@@ -50,6 +66,7 @@ impl Restart {
 
     pub(super) fn resumed(&mut self) {
         self.since_ms = None;
+        self.awaiting_step = false;
     }
 
     pub(super) fn awaits(&self) -> Option<RunAwaits> {
@@ -297,6 +314,34 @@ impl Runner {
         })
     }
 
+    /// End the wait only for a successfully planned OpenCode step carrying the
+    /// exact restart trigger. The endpoint brings in the old reply exclusions
+    /// before it plans this step.
+    pub(crate) async fn confirm_opencode_restart_step(
+        &self,
+        reference: &str,
+        newest: &str,
+    ) -> Result<(), Error> {
+        let _guard = self.lock(reference).await;
+        let confirmed = self.store.write(reference, |tx| {
+            for mut run in tx.live_runs::<RunRecord>()? {
+                if let Some(restart) = run.restart.as_mut().filter(|restart| {
+                    restart.awaiting_step && restart.trigger.as_deref() == Some(newest)
+                }) {
+                    restart.resumed();
+                    tx.put_run_state(&run.run_id, &run)?;
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })?;
+        if confirmed {
+            self.publish_wait_status(reference, None);
+            self.wake.notify_one();
+        }
+        Ok(())
+    }
+
     /// Called by the watcher before it observes idle state or offers queued sends.
     /// The trigger is recorded before releasing the session lock to call the host.
     pub(super) async fn try_restart_turn(
@@ -331,31 +376,41 @@ impl Runner {
                 return Ok(false);
             }
         };
-        let Some((run_id, trigger, original_delivery)) = self.store.write(reference, |tx| {
-            let Some(mut run) = tx
-                .live_runs::<RunRecord>()?
-                .into_iter()
-                .find(|run| run.restart.as_ref().is_some_and(|r| r.since_ms.is_some()))
-            else {
-                return Ok(None);
-            };
-            let restart = run.restart.as_mut().expect("filtered");
-            let trigger = restart
-                .trigger
-                .get_or_insert_with(crate::opencode2::message_id)
-                .clone();
-            tx.put_run_state(&run.run_id, &run)?;
-            if session.harness == crate::opencode2::HARNESS {
-                let mut stored = tx
-                    .session::<SessionRecord>()?
-                    .ok_or(rusqlite::Error::InvalidQuery)?;
-                if stored.excluded_message_ids.insert(trigger.clone()) {
-                    tx.put_session(&stored, self.now())?;
+        let Some((run_id, trigger, original_delivery, awaiting_step)) =
+            self.store.write(reference, |tx| {
+                let Some(mut run) = tx
+                    .live_runs::<RunRecord>()?
+                    .into_iter()
+                    .find(|run| run.restart.as_ref().is_some_and(|r| r.since_ms.is_some()))
+                else {
+                    return Ok(None);
+                };
+                let restart = run.restart.as_mut().expect("filtered");
+                if restart.trigger.is_none() && host.restart_waits_for_step() {
+                    restart.awaiting_step = true;
                 }
-            }
-            let send: Option<SendRecord> = tx.send(&run.send_id)?;
-            Ok(Some((run.run_id, trigger, send.map(|s| s.delivery_id))))
-        })?
+                let trigger = restart
+                    .trigger
+                    .get_or_insert_with(crate::opencode2::message_id)
+                    .clone();
+                let awaiting_step = restart.awaiting_step;
+                tx.put_run_state(&run.run_id, &run)?;
+                if session.harness == crate::opencode2::HARNESS {
+                    let mut stored = tx
+                        .session::<SessionRecord>()?
+                        .ok_or(rusqlite::Error::InvalidQuery)?;
+                    if stored.excluded_message_ids.insert(trigger.clone()) {
+                        tx.put_session(&stored, self.now())?;
+                    }
+                }
+                let send: Option<SendRecord> = tx.send(&run.send_id)?;
+                Ok(Some((
+                    run.run_id,
+                    trigger,
+                    send.map(|s| s.delivery_id),
+                    awaiting_step,
+                )))
+            })?
         else {
             return Ok(false);
         };
@@ -363,6 +418,14 @@ impl Runner {
             return Ok(true);
         }
         drop(guard.take());
+        #[cfg(test)]
+        {
+            let gate = RESTART_OFFER_GATES.lock().unwrap().get(reference).cloned();
+            if let Some(gate) = gate {
+                gate.arrived.notify_one();
+                let _ = gate.release.clone().wait_for(|go| *go).await;
+            }
+        }
         let answer = host
             .restart_turn(
                 &session.key,
@@ -374,6 +437,7 @@ impl Runner {
         *guard = Some(self.lock(reference).await);
         match answer {
             Ok(false) => return Ok(true),
+            Ok(true) if awaiting_step => return self.waits_for_restart(reference),
             Ok(true) => {
                 self.store.write(reference, |tx| {
                     let Some(mut run): Option<RunRecord> = tx.run_state(&run_id)? else {
@@ -499,17 +563,14 @@ fn cut_through(tx: &store::Tx<'_>, run: &RunRecord) -> rusqlite::Result<Option<S
 }
 
 /// Whether a tool call of host message `step` (its key's prefix, when it has one) must not
-/// be sent because a restart cut the step it belongs to. That holds while a run of the
-/// session waits on its restart and its host hasn't yet been asked to take the cut step
-/// again: no call of the session can belong to anything but the cut step then. It holds
-/// too for a call of a message the restart left out, such as the reply the cut step was
-/// writing. The seal let the run resume because no call of the cut step had reached its
-/// provider; sending one now would run it, and the resumed step would ask for it again.
+/// be sent because a restart cut the step it belongs to. Before a resume is offered, every
+/// new call can only be from the cut step. OpenCode keeps that fence until a model-step
+/// request names the restart trigger and is answered. Calls from excluded messages stay refused.
 pub(super) fn fences_new_call(tx: &store::Tx<'_>, step: Option<&str>) -> rusqlite::Result<bool> {
     let waiting = tx.live_runs::<RunRecord>()?.iter().any(|run| {
-        run.restart
-            .as_ref()
-            .is_some_and(|restart| restart.since_ms.is_some() && restart.trigger.is_none())
+        run.restart.as_ref().is_some_and(|restart| {
+            restart.since_ms.is_some() && (restart.trigger.is_none() || restart.awaiting_step)
+        })
     });
     if waiting {
         return Ok(true);
@@ -677,6 +738,57 @@ mod tests {
             .tool_call_record(&reference, "msg_cut/call_1")
             .unwrap()
             .is_none());
+    }
+
+    #[tokio::test]
+    async fn a_restart_offer_keeps_tool_custody_closed_until_its_exact_step_is_planned() {
+        let f = fixture();
+        f.host.restart_waits_for_step.store(true, Ordering::SeqCst);
+        let (_, reference, _) = started(&f).await;
+        f.host.stop_turn(&f.host.only());
+        f.runner
+            .seal_session_restart(&reference, "host_exited")
+            .await
+            .unwrap();
+        let mut guard = Some(f.runner.lock(&reference).await);
+        assert!(f
+            .runner
+            .try_restart_turn(&reference, &mut guard)
+            .await
+            .unwrap());
+        drop(guard);
+        let trigger = f
+            .runner
+            .store
+            .read(&reference, |tx| {
+                let run = tx.live_runs::<RunRecord>()?.pop().unwrap();
+                Ok(run.restart.unwrap().trigger.unwrap())
+            })
+            .unwrap();
+        let fenced = |step| {
+            f.runner
+                .store
+                .snapshot(&reference, |tx| fences_new_call(tx, Some(step)))
+                .unwrap()
+        };
+        assert!(fenced("unseen-cut-reply"));
+        f.runner
+            .confirm_opencode_restart_step(&reference, "other-prompt")
+            .await
+            .unwrap();
+        assert!(fenced("unseen-cut-reply"));
+        assert!(f.runner.waits_for_restart(&reference).unwrap());
+        f.runner
+            .exclude_host_message(&reference, "cut-reply")
+            .await
+            .unwrap();
+        f.runner
+            .confirm_opencode_restart_step(&reference, &trigger)
+            .await
+            .unwrap();
+        assert!(!f.runner.waits_for_restart(&reference).unwrap());
+        assert!(fenced("cut-reply"));
+        assert!(!fenced("resumed-reply"));
     }
 
     #[tokio::test]

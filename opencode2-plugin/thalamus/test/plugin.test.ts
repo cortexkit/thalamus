@@ -514,7 +514,8 @@ test("a request leaves out the messages a restart left behind, while the module 
     { id: "msg_r", type: "user", text: "resume" },
   ];
   let listed = ["msg_a", "msg_r"];
-  const thalamus = createThalamus({ call: module({ "/oc2/surface": () => ({ ...plan, excluded_message_ids: listed }) }).call });
+  const endpoint = module({ "/oc2/surface": () => ({ ...plan, excluded_message_ids: listed }) });
+  const thalamus = createThalamus({ call: endpoint.call });
   const messages = () => [
     { id: "msg_u", role: "user", content: [{ type: "text", text: "go" }] },
     { id: "msg_a", role: "assistant", content: [{ type: "text", text: "half" }, { type: "tool-call", id: "call_1", name: "board", input: {} }] },
@@ -528,6 +529,7 @@ test("a request leaves out the messages a restart left behind, while the module 
   const next = request({ sessionID: "ses_1", tools: { board: {} }, messages: messages() });
   await thalamus.context(ctx, next);
   assert.deepEqual(next.messages.map((message) => message.id ?? message.role), ["msg_u"]);
+  assert.equal(endpoint.calls.filter((call) => call.path === "/oc2/surface").at(-1)?.body.newest, "msg_r");
   // Once the module lists none, the session's requests carry every message again.
   listed = [];
   const later = request({ sessionID: "ses_1", tools: { board: {} }, messages: messages() });

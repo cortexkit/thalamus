@@ -72,6 +72,8 @@ mod reattach_evidence;
 mod record_patch;
 mod recovery;
 mod restart;
+#[cfg(test)]
+pub(crate) use restart::{RestartOfferGate, RESTART_OFFER_GATES};
 mod tool_discovery;
 /// Whether restart recovery parks a session whose relaunch got `reply` instead of
 /// retrying it, for host tests that check a refusal is final.

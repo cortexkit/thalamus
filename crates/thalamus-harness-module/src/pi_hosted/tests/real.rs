@@ -18,6 +18,8 @@ mod on_demand;
 mod on_demand_restart;
 mod plan_view;
 mod read_tool;
+#[cfg(unix)]
+mod restart_execute;
 mod say_live;
 mod seal;
 mod send_answers_early;
@@ -2939,7 +2941,13 @@ async fn real_hosted_pi_head_resumes_a_stored_promotion_as_the_next_turn() {
     let hosted = rig.start().await;
     let runner = open_tests::runner(&rig.f);
     let core = rig.core();
+    let reference = core.session_ref().unwrap();
     rig.adopt(&runner, false).await;
+    // Drop the reply to the real extension command, not the command itself.
+    crate::pi_head::LOST_PROMOTION_ACK
+        .lock()
+        .unwrap()
+        .insert(reference.clone());
     let watcher = runner.spawn_watcher();
     let first =
         open_tests::went_out(&runner, &core, &json!({"send_id":"first", "prompt":TURN})).await;
@@ -3020,13 +3028,27 @@ async fn real_hosted_pi_head_resumes_a_stored_promotion_as_the_next_turn() {
     );
     let journal = std::fs::read_to_string(&rig.session_file).unwrap();
     assert_eq!(journal.matches(PROMOTED).count(), 1, "{journal}");
-    assert!(
+    assert_eq!(
         journal
             .lines()
             .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-            .any(|entry| crate::pi_head::promotion_trigger(&entry).is_some()),
+            .filter(|entry| crate::pi_head::promotion_trigger(entry).is_some())
+            .count(),
+        1,
         "the turn should start over the stored entry, not by resending it: {journal}"
     );
+    until(
+        "the promotion RPC acknowledgment to be dropped",
+        20,
+        &rig.stderr,
+        || {
+            !crate::pi_head::LOST_PROMOTION_ACK
+                .lock()
+                .unwrap()
+                .contains(&reference)
+        },
+    )
+    .await;
     watcher.abort();
     hosted.shutdown().await;
 }

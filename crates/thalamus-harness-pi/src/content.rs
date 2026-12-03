@@ -164,7 +164,7 @@ pub struct Journal {
     cache_start: u64,
     cache: Vec<u8>,
     /// Bytes read from the file, for the cost test.
-    #[cfg(test)]
+    #[cfg(any(test, debug_assertions))]
     bytes_read: u64,
     /// Lines already parsed for a windowed read ([`Self::path_after`]), by offset. A line
     /// never changes while the file keeps its identity, so the next read parses only
@@ -271,12 +271,20 @@ impl Journal {
             index: Index::default(),
             cache_start: 0,
             cache: Vec::new(),
-            #[cfg(test)]
+            #[cfg(any(test, debug_assertions))]
             bytes_read: 0,
             parsed: HashMap::new(),
             served: HashMap::new(),
             served_heap: 0,
         }
+    }
+
+    #[cfg(any(test, debug_assertions))]
+    pub fn read_cost(&self) -> (u64, usize) {
+        (
+            self.bytes_read,
+            self.index.order.len() + self.index.off_path.len() + self.parsed.len(),
+        )
     }
 
     /// The named entries on the active path, each with the active path's last edit of
@@ -316,6 +324,83 @@ impl Journal {
             }
             Ok(result) => result,
         }
+    }
+
+    /// Prove `after` on the active path and read its raw suffix within both budgets.
+    /// `None` means the anchor is absent or the suffix cannot be proved within the
+    /// budgets. A cold proof never indexes a prefix before the bounded tail.
+    pub fn bounded_tail_after(
+        &mut self,
+        after: &str,
+        rows: usize,
+        bytes: u64,
+    ) -> Result<Option<Vec<Value>>, Error> {
+        let mut file = File::open(&self.path)?;
+        let length = file.metadata()?.len();
+        self.index = Index::default();
+        self.parsed.clear();
+        self.forget_served();
+        self.load(&mut file, 0, HEADER_BYTES.min(length))?;
+        let Some(header_end) = self.cache.iter().position(|byte| *byte == b'\n') else {
+            return Ok(None);
+        };
+        self.check_header(&self.cache[..header_end])?;
+        let floor = length.saturating_sub(bytes);
+        self.start_from_tail(&mut file, length, floor)?;
+        self.bounded_prefix(&mut file, after, None, rows, bytes, floor)
+    }
+
+    fn bounded_prefix(
+        &mut self,
+        file: &mut File,
+        after: &str,
+        through: Option<&str>,
+        rows: usize,
+        bytes: u64,
+        floor: u64,
+    ) -> Result<Option<Vec<Value>>, Error> {
+        let order_end = match through {
+            None => self.index.end,
+            Some(id) => {
+                let Some(&offset) = self.index.on_path.get(id) else {
+                    return Ok(None);
+                };
+                let Some((_, end)) = self.line_from_budget(
+                    file,
+                    offset,
+                    usize::try_from(bytes).unwrap_or(usize::MAX),
+                )?
+                else {
+                    return Ok(None);
+                };
+                end
+            }
+        };
+        let floor = floor.max(order_end.saturating_sub(bytes));
+        let was_indexed = self.index.order.len() + self.index.off_path.len();
+        self.walk_from(file, floor, &|index| {
+            index.placed(after) || index.order.len() + index.off_path.len() - was_indexed > rows
+        })?;
+        let Some(&start) = self.index.on_path.get(after).filter(|at| **at >= floor) else {
+            return Ok(None);
+        };
+        let first = self.index.order.partition_point(|(at, _)| *at <= start);
+        let end = self.index.order.partition_point(|(at, _)| *at < order_end);
+        if start >= order_end || end - first > rows {
+            return Ok(None);
+        }
+        let mut entries = Vec::with_capacity(end - first);
+        for i in first..end {
+            let (at, id) = self.index.order[i].clone();
+            let entry = self.read_entry(file, at)?;
+            if entry["id"].as_str() != Some(&*id) {
+                return Err(Error::Invalid(
+                    "journal changed while it was being read".into(),
+                ));
+            }
+            entries.push(entry);
+        }
+        Ok(Some(entries))
     }
 
     /// The ids of the newest entries on the active path, newest first: at least `limit`
@@ -554,12 +639,21 @@ impl Journal {
     /// ([`Index::off_path`]), so a walk for an entry off the path ends at that entry's
     /// line.
     fn walk(&mut self, file: &mut File, done: &dyn Fn(&Index) -> bool) -> Result<(), Error> {
+        self.walk_from(file, 0, done)
+    }
+
+    fn walk_from(
+        &mut self,
+        file: &mut File,
+        floor: u64,
+        done: &dyn Fn(&Index) -> bool,
+    ) -> Result<(), Error> {
         while !done(&self.index) {
             let Some((mut end, want)) = self.index.frontier.clone() else {
                 return Ok(());
             };
             let mut found = false;
-            while let Some((offset, line)) = self.line_before(file, end)? {
+            while let Some((offset, line)) = self.line_before_floor(file, end, floor)? {
                 end = offset;
                 let Some(fields) = parse(&line)? else {
                     continue;
@@ -585,6 +679,9 @@ impl Journal {
                 break;
             }
             if !found {
+                if floor != 0 {
+                    return Ok(());
+                }
                 return Err(Error::Invalid(format!(
                     "entry {want} named as a parent is not in the journal"
                 )));
@@ -642,22 +739,8 @@ impl Journal {
     fn refresh(&mut self, file: &mut File) -> Result<(), Error> {
         let metadata = file.metadata()?;
         let length = metadata.len();
-        // A session's header is a short line: read a little for it rather than a block,
-        // since every read checks it.
-        self.load(file, 0, HEADER_BYTES.min(length))?;
-        let header = self
-            .line_from(file, 0)?
-            .map(|(line, _)| line)
-            .unwrap_or_default();
-        let header_value: Value = serde_json::from_slice(&header)
-            .map_err(|_| Error::Invalid("no session header".into()))?;
-        if header_value["type"] != "session" || header_value["id"].as_str() != Some(&self.session) {
-            return Err(Error::Invalid(
-                "the file isn't this session's journal".into(),
-            ));
-        }
         let identity = Identity {
-            header,
+            header: self.read_header(file, length)?,
             created: metadata.created().ok(),
         };
         if self.index.identity.as_ref() != Some(&identity) || length < self.index.end {
@@ -704,11 +787,36 @@ impl Journal {
         Ok(())
     }
 
+    fn read_header(&mut self, file: &mut File, length: u64) -> Result<Vec<u8>, Error> {
+        self.load(file, 0, HEADER_BYTES.min(length))?;
+        let header = self
+            .line_from(file, 0)?
+            .map(|(line, _)| line)
+            .unwrap_or_default();
+        self.check_header(&header)?;
+        Ok(header)
+    }
+
+    fn check_header(&self, header: &[u8]) -> Result<(), Error> {
+        let header_value: Value = serde_json::from_slice(header)
+            .map_err(|_| Error::Invalid("no session header".into()))?;
+        if header_value["type"] != "session" || header_value["id"].as_str() != Some(&self.session) {
+            return Err(Error::Invalid(
+                "the file isn't this session's journal".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Start a fresh index at the last complete entry, the leaf.
     fn start_from_end(&mut self, file: &mut File, length: u64) -> Result<(), Error> {
-        let mut end = self.complete_end(file, length)?;
+        self.start_from_tail(file, length, 0)
+    }
+
+    fn start_from_tail(&mut self, file: &mut File, length: u64, floor: u64) -> Result<(), Error> {
+        let mut end = self.complete_end_floor(file, length, floor)?;
         self.index.end = end;
-        while let Some((offset, line)) = self.line_before(file, end)? {
+        while let Some((offset, line)) = self.line_before_floor(file, end, floor)? {
             end = offset;
             let Some(fields) = parse(&line)? else {
                 continue;
@@ -746,6 +854,15 @@ impl Journal {
     /// The line starting at `offset` without its newline, and the offset after it; `None`
     /// when no complete line starts there (a torn append is never read).
     fn line_from(&mut self, file: &mut File, offset: u64) -> Result<Option<(Vec<u8>, u64)>, Error> {
+        self.line_from_budget(file, offset, usize::MAX)
+    }
+
+    fn line_from_budget(
+        &mut self,
+        file: &mut File,
+        offset: u64,
+        budget: usize,
+    ) -> Result<Option<(Vec<u8>, u64)>, Error> {
         let mut line = Vec::new();
         let mut at = offset;
         loop {
@@ -756,7 +873,11 @@ impl Journal {
             }
             let bytes = &block[skip..];
             let newline = bytes.iter().position(|b| *b == b'\n');
-            if line.len() + newline.unwrap_or(bytes.len()) > MAX_LINE_BYTES {
+            let size = line.len() + newline.unwrap_or(bytes.len());
+            if size > budget {
+                return Ok(None);
+            }
+            if size > MAX_LINE_BYTES {
                 return Err(Error::Invalid("an entry is larger than 64 MiB".into()));
             }
             if let Some(newline) = newline {
@@ -769,12 +890,22 @@ impl Journal {
         }
     }
 
-    /// The end of the last complete line at or before `length`.
-    fn complete_end(&mut self, file: &mut File, length: u64) -> Result<u64, Error> {
+    /// The end of the last complete line at or before `length`, or zero if none
+    /// is found within the requested range.
+    fn complete_end_floor(
+        &mut self,
+        file: &mut File,
+        length: u64,
+        floor: u64,
+    ) -> Result<u64, Error> {
         let mut end = length;
-        while end > 0 {
+        while end > floor {
             let (block_start, block) = self.block_before(file, end)?;
-            if let Some(at) = block.iter().rposition(|b| *b == b'\n') {
+            if let Some(at) = block
+                .iter()
+                .rposition(|b| *b == b'\n')
+                .filter(|at| block_start + *at as u64 >= floor)
+            {
                 return Ok(block_start + at as u64 + 1);
             }
             end = block_start;
@@ -785,7 +916,16 @@ impl Journal {
     /// The complete line ending just before `end` (which follows a newline), and its
     /// start offset.
     fn line_before(&mut self, file: &mut File, end: u64) -> Result<Option<(u64, Vec<u8>)>, Error> {
-        if end == 0 {
+        self.line_before_floor(file, end, 0)
+    }
+
+    fn line_before_floor(
+        &mut self,
+        file: &mut File,
+        end: u64,
+        floor: u64,
+    ) -> Result<Option<(u64, Vec<u8>)>, Error> {
+        if end <= floor {
             return Ok(None);
         }
         // `end - 1` is the newline closing the line; find the newline before it.
@@ -804,12 +944,18 @@ impl Journal {
             if self.cache_start == 0 {
                 break 0;
             }
+            if self.cache_start < floor {
+                return Ok(None);
+            }
             if content_end - self.cache_start > MAX_LINE_BYTES as u64 {
                 return Err(Error::Invalid("an entry is larger than 64 MiB".into()));
             }
             searched = self.cache_start;
             self.extend_back(file, end)?;
         };
+        if line_start < floor {
+            return Ok(None);
+        }
         let from = (line_start - self.cache_start) as usize;
         let to = (content_end - self.cache_start) as usize;
         Ok(Some((line_start, self.cache[from..to].to_vec())))
@@ -828,7 +974,7 @@ impl Journal {
         file.seek(SeekFrom::Start(from))?;
         file.read_exact(&mut block)
             .map_err(|_| Error::Invalid("journal changed while it was being read".into()))?;
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         {
             self.bytes_read += block.len() as u64;
         }
@@ -872,7 +1018,7 @@ impl Journal {
         }
         self.cache.truncate(filled);
         self.cache_start = from;
-        #[cfg(test)]
+        #[cfg(any(test, debug_assertions))]
         {
             self.bytes_read += filled as u64;
         }

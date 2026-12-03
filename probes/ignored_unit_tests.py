@@ -115,7 +115,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::parked_at_stop::real_opencode2_a_prompt_parked_at_a_server_stop_runs_once_in_order",
     "thalamus-harness-module runner::tests_opencode2_real::parked_at_stop::real_opencode2_the_watcher_retries_an_ending_on_the_attached_replacement",
     "thalamus-harness-module runner::tests_opencode2_real::parked_at_stop::real_opencode2_an_instance_dying_before_the_old_runs_end_leaves_them_to_the_next",
-    "thalamus-harness-module runner::tests_opencode2_real::parked_at_stop::real_opencode2_a_steer_parked_at_a_server_stop_starts_its_own_run",
+    "thalamus-harness-module runner::tests_opencode2_real::parked_at_stop::real_opencode2_a_steer_parked_at_a_server_stop_joins_the_resumed_run",
     "thalamus-harness-module runner::tests_opencode2_real::parked_at_stop::real_opencode2_a_restart_keeping_the_server_leaves_a_parked_steer_to_it",
     "thalamus-harness-module runner::tests_opencode2_real::promote::real_opencode2_legacy_queue_promoted_send_joins_the_turn",
     "thalamus-harness-module runner::tests_opencode2_real::host_unavailable::real_opencode2_host_unavailable_retires_before_a_delayed_admission_and_never_posts",
@@ -260,6 +260,7 @@ LOCAL_HOST_BINARY = {
     # the store again and adopts the held Pi; Pi killed ends a run host_exited, its holder
     # killed ends one holder_lost.
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_turn_survives_a_restart_and_runs_end_by_holder_evidence",
+    "thalamus-harness-module pi_hosted::tests::real::restart_execute::real_hosted_pi_a_cut_execute_does_not_run_before_the_resumed_step",
     "thalamus-harness-module pi_hosted::tests::real::on_demand_restart::real_pi_session_turn_survives_module_restart",
     "thalamus-harness-module pi_hosted::tests::real::on_demand_restart::real_pi_session_roots_and_payer_rows_survive_reattach",
     "thalamus-harness-module pi_hosted::tests::real::on_demand::real_pi_session_starts_from_a_worker_plan",
@@ -492,6 +493,7 @@ LOCAL_HOST_BINARY = {
     # takes its cut step again, and a late execute of the cut step is refused.
     "thalamus-harness-module runner::tests_opencode2_real::abandoned_reply::call_on_its_way::real_opencode2_a_call_on_its_way_in_at_a_kill_never_runs",
     "thalamus-harness-module runner::tests_opencode2_real::abandoned_reply::call_on_its_way::real_opencode2_a_call_let_in_after_its_step_was_cut_never_runs",
+    "thalamus-harness-module runner::tests_opencode2_real::abandoned_reply::call_on_its_way::real_opencode2_a_call_let_in_before_the_resumed_step_never_runs",
     # An undelivered mutating tool gets its withdrawal result on the same server after a restart.
     "thalamus-harness-module runner::tests_opencode2_real::dispatched_at_restart::real_opencode2_an_undelivered_dispatch_is_answered_after_restart",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_records_run_endings",

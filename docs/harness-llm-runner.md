@@ -647,6 +647,8 @@ validation.
 On every host, a run that ends `interrupted` because the host interrupted its own turn
 while its process kept running carries the reason `host_interrupted`. `host_exited` means
 the host process exited.
+`promotion_unconfirmed` means Pi already stored the promoted message, but the runner
+couldn't confirm that the successor turn started a model step.
 
 ## Auth-plugin account questions
 

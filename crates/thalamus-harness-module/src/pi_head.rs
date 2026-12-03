@@ -64,6 +64,30 @@ pub(crate) enum SteerReply {
     WithText,
 }
 
+const PROMOTION_LOOK_ROWS: usize = 200;
+const PROMOTION_LOOK_BYTES: u64 = 4 << 20;
+
+#[cfg(test)]
+pub(crate) static LOST_PROMOTION_ACK: Mutex<std::collections::BTreeSet<String>> =
+    Mutex::new(std::collections::BTreeSet::new());
+
+pub(crate) enum PromotionEvidence {
+    Ready,
+    Triggered,
+    Answered,
+    Unproved,
+}
+
+fn aborted_without_answer(message: &Value) -> bool {
+    message["stopReason"] == "aborted"
+        && message["content"].as_array().is_some_and(|parts| {
+            parts.iter().all(|part| {
+                part["type"] == "thinking"
+                    || (part["type"] == "text" && part["text"].as_str() == Some(""))
+            })
+        })
+}
+
 /// A stored steer alone cannot prove that Pi sent a request carrying it. Read the raw
 /// entries so text or a tool call still rules out starting it again if a view hides it.
 /// Pi can write an aborted row without answering; neither empty content nor thinking
@@ -75,15 +99,15 @@ pub(crate) async fn promoted_steer_reply(
     let mut reply = SteerReply::NoAnswer;
     let mut newer_user = false;
     for row in promotion_tail(content, mid).await? {
-        let message = &row.entry["message"];
+        let message = &row["message"];
         let parts = message["content"].as_array();
-        tracing::debug!(target: "pi_head", after = %mid, entry = ?row.entry["id"].as_str(),
-            kind = ?row.entry["type"].as_str(), role = ?message["role"].as_str(),
+        tracing::debug!(target: "pi_head", after = %mid, entry = ?row["id"].as_str(),
+            kind = ?row["type"].as_str(), role = ?message["role"].as_str(),
             stop_reason = ?message["stopReason"].as_str(), blocks = ?parts.map(Vec::len),
             has_text = parts.is_some_and(|parts| parts.iter().any(|part| part["type"] == "text" && part["text"].as_str().is_some_and(|text| !text.is_empty()))),
             has_tool_call = parts.is_some_and(|parts| parts.iter().any(|part| part["type"] == "toolCall")),
             "read an entry after a promoted Pi message");
-        if row.entry["type"] != "message" {
+        if row["type"] != "message" {
             continue;
         }
         match message["role"].as_str()? {
@@ -94,20 +118,15 @@ pub(crate) async fn promoted_steer_reply(
             }
             _ => continue,
         }
-        if let Some(parts) = parts {
-            if parts.iter().any(|part| {
+        if parts.is_some_and(|parts| {
+            parts.iter().any(|part| {
                 part["type"] == "text" && part["text"].as_str().is_some_and(|text| !text.is_empty())
-            }) {
-                return Some(SteerReply::WithText);
-            }
-            if message["stopReason"] == "aborted"
-                && parts.iter().all(|part| {
-                    part["type"] == "thinking"
-                        || (part["type"] == "text" && part["text"].as_str() == Some(""))
-                })
-            {
-                continue;
-            }
+            })
+        }) {
+            return Some(SteerReply::WithText);
+        }
+        if aborted_without_answer(message) {
+            continue;
         }
         reply = SteerReply::WithoutText;
     }
@@ -126,26 +145,56 @@ pub(crate) fn promotion_trigger(entry: &Value) -> Option<&str> {
         .filter(|trigger| trigger.starts_with("promoted-"))
 }
 
-pub(crate) async fn promotion_started(
+pub(crate) async fn promotion_evidence(
     content: Option<&crate::runner::store::harness_content::ContentLocator>,
     mid: &str,
     trigger: &str,
-) -> bool {
-    promotion_tail(content, mid).await.is_some_and(|rows| {
-        rows.iter()
-            .rev()
-            .find(|row| {
-                promotion_trigger(&row.entry).is_some()
-                    || row.entry["type"] == "message" && row.entry["message"]["role"] == "user"
-            })
-            .is_some_and(|row| promotion_trigger(&row.entry) == Some(trigger))
-    })
+) -> PromotionEvidence {
+    use PromotionEvidence::*;
+    let Some(rows) = promotion_tail(content, mid).await else {
+        return Unproved;
+    };
+    let mut triggered = false;
+    for row in &rows {
+        if let Some(found) = promotion_trigger(row) {
+            if found != trigger {
+                return Unproved;
+            }
+            triggered = true;
+        }
+        if row["type"] != "message" {
+            continue;
+        }
+        let message = &row["message"];
+        match message["role"].as_str() {
+            Some("user") | None => return Unproved,
+            Some("assistant") => {
+                if triggered
+                    && matches!(
+                        message["stopReason"].as_str(),
+                        Some("stop" | "length" | "toolUse")
+                    )
+                {
+                    return Answered;
+                }
+                if !triggered && !aborted_without_answer(message) {
+                    return Unproved;
+                }
+            }
+            _ => {}
+        }
+    }
+    if triggered {
+        Triggered
+    } else {
+        Ready
+    }
 }
 
 async fn promotion_tail(
     content: Option<&crate::runner::store::harness_content::ContentLocator>,
     mid: &str,
-) -> Option<Vec<thalamus_harness_pi::content::Found>> {
+) -> Option<Vec<Value>> {
     use crate::runner::store::harness_content::ContentLocator;
     let Some(ContentLocator::Pi { file, session }) = content else {
         tracing::debug!(target: "pi_head", after = %mid, reason = "no_pi_locator", "Pi promotion journal tail unavailable");
@@ -154,10 +203,17 @@ async fn promotion_tail(
     let (file, session, mid) = (file.clone(), session.clone(), mid.to_owned());
     tokio::task::spawn_blocking(move || {
         let mut journal = thalamus_harness_pi::content::Journal::new(&file, &session);
-        match journal.path_after(Some(&mid)) {
+        let proof = journal.bounded_tail_after(&mid, PROMOTION_LOOK_ROWS, PROMOTION_LOOK_BYTES);
+        #[cfg(all(test, debug_assertions))]
+        {
+            let (bytes, indexed) = journal.read_cost();
+            let rows = proof.as_ref().ok().and_then(Option::as_ref).map_or(0, Vec::len);
+            promotion_cost::record(&file, bytes, indexed + rows, false);
+        }
+        match proof {
             Ok(Some(rows)) => Some(rows),
             Ok(None) => {
-                tracing::debug!(target: "pi_head", native_session = %session, after = %mid, reason = "entry_not_on_path", "Pi promotion journal tail unavailable");
+                tracing::debug!(target: "pi_head", native_session = %session, after = %mid, reason = "entry_not_proved_within_budget", "Pi promotion journal tail unavailable");
                 None
             }
             Err(_) => {
@@ -168,6 +224,44 @@ async fn promotion_tail(
     })
     .await
     .ok()?
+}
+
+#[cfg(all(test, debug_assertions))]
+pub(crate) mod promotion_cost {
+    use std::{
+        collections::BTreeMap,
+        path::{Path, PathBuf},
+        sync::Mutex,
+    };
+
+    #[derive(Debug, Default)]
+    pub(crate) struct Cost {
+        pub bytes: u64,
+        pub peak_rows: usize,
+        pub visits: usize,
+    }
+
+    static MEASUREMENTS: Mutex<BTreeMap<PathBuf, (Cost, Cost)>> = Mutex::new(BTreeMap::new());
+
+    pub(crate) fn start(file: &Path) {
+        MEASUREMENTS
+            .lock()
+            .unwrap()
+            .insert(file.to_owned(), Default::default());
+    }
+
+    pub(crate) fn record(file: &Path, bytes: u64, rows: usize, intake: bool) {
+        if let Some((observed, ingested)) = MEASUREMENTS.lock().unwrap().get_mut(file) {
+            let cost = if intake { ingested } else { observed };
+            cost.bytes += bytes;
+            cost.peak_rows = cost.peak_rows.max(rows);
+            cost.visits += 1;
+        }
+    }
+
+    pub(crate) fn finish(file: &Path) -> (Cost, Cost) {
+        MEASUREMENTS.lock().unwrap().remove(file).unwrap()
+    }
 }
 
 /// The encoding recorded with a delivery Pi never got because Pi refused the model its
@@ -3078,13 +3172,27 @@ impl Host for PiHeadHost {
         trigger: &str,
         _original_delivery: Option<&str>,
     ) -> Result<bool, &'static str> {
-        let Some((_, Some(rpc))) = self.bound(key, session) else {
+        let Some((_reference, Some(rpc))) = self.bound(key, session) else {
             return Ok(false);
         };
-        Ok(rpc
-            .command(&format!("/thalamus-resume {trigger}"))
-            .await
-            .is_ok())
+        let answer = rpc.command(&format!("/thalamus-resume {trigger}")).await;
+        #[cfg(test)]
+        if answer.is_ok()
+            && trigger.starts_with("promoted-")
+            && LOST_PROMOTION_ACK.lock().unwrap().remove(&_reference)
+        {
+            return Ok(false);
+        }
+        match answer {
+            Ok(()) => Ok(true),
+            Err(crate::pi_hosted::rpc::RpcError::Refused { .. })
+                if trigger.starts_with("promoted-") =>
+            {
+                Err("promotion_refused")
+            }
+            // A lost response doesn't say whether the command started a turn.
+            Err(_) => Ok(false),
+        }
     }
 
     /// Select the run's model before handing a new prompt to Pi ([`Self::run_model`],

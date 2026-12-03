@@ -308,7 +308,7 @@ async fn real_opencode2_an_instance_dying_before_the_old_runs_end_leaves_them_to
 /// handed over again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
-async fn real_opencode2_a_steer_parked_at_a_server_stop_starts_its_own_run() {
+async fn real_opencode2_a_steer_parked_at_a_server_stop_joins_the_resumed_run() {
     let mut rig = Rig::start("real-opencode2-parked-steer").await;
     let binding = rig.binding("ses_parked_steer");
     let first = rig

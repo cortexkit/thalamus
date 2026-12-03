@@ -133,6 +133,9 @@ pub(crate) struct StandInHost {
     /// How many times the runner asked this host what it holds: a report of its changes
     /// (`catch_up`) or its state.
     pub observations: std::sync::atomic::AtomicUsize,
+    pub restart_answer: Mutex<Option<Result<bool, &'static str>>>,
+    pub restart_offers: std::sync::atomic::AtomicUsize,
+    pub restart_waits_for_step: std::sync::atomic::AtomicBool,
     pub limits: Mutex<Option<(u64, Option<u64>)>>,
     pub next: Mutex<u64>,
     /// While set, the host renders each model step from the session's compaction plan
@@ -254,6 +257,9 @@ impl StandInHost {
             point_reads: std::sync::atomic::AtomicUsize::new(0),
             delivered_steers: std::sync::atomic::AtomicBool::new(false),
             observations: std::sync::atomic::AtomicUsize::new(0),
+            restart_answer: Mutex::default(),
+            restart_offers: std::sync::atomic::AtomicUsize::new(0),
+            restart_waits_for_step: std::sync::atomic::AtomicBool::new(false),
             limits: Mutex::new(Some((200_000, Some(32_000)))),
             next: Mutex::new(0),
             compaction: std::sync::atomic::AtomicBool::new(false),
@@ -688,6 +694,10 @@ impl host::Host for StandInHost {
             commit: Default::default(),
         })
     }
+    fn restart_waits_for_step(&self) -> bool {
+        self.restart_waits_for_step.load(Ordering::SeqCst)
+    }
+
     async fn restart_turn(
         &self,
         key: &str,
@@ -697,6 +707,10 @@ impl host::Host for StandInHost {
     ) -> Result<bool, &'static str> {
         if self.keys.lock().unwrap().get(key) != Some(&session.0) {
             return Err("session_gone");
+        }
+        self.restart_offers.fetch_add(1, Ordering::SeqCst);
+        if let Some(answer) = *self.restart_answer.lock().unwrap() {
+            return answer;
         }
         let mut sessions = self.sessions.lock().unwrap();
         let session = sessions.get_mut(&session.0).ok_or("session_gone")?;
