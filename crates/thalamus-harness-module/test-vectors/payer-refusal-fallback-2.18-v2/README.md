@@ -3,12 +3,19 @@
 Each JSON file pairs all `payer_record` columns with the transcript a real host
 stored while a test reporter replayed the Anthropic Auth fixture reports in order.
 The reporters do not run the auth plug-in or send live traffic. The loopback
-Anthropic stream returns only the reply visible to the host: the target answer
-and round reply, the surfaced source refusal, or an ordinary source answer. The
-requested host model stays `claude-opus-5-5`; the payer row's `model` is the
-reported serving model. In both hosts' credited retry and round, the transcript
-still names the source and the joined payer row names `claude-opus-4-8`. The
-400 attempt has unknown usage, not zero usage. The JSON copies decode the host's
+Anthropic stream returns only the reply visible to the host. The host transcript
+and payer rows both use the provider ID `anthropic`, as they do on live hosts.
+
+- **Source model:** The model the host asked for (`claude-opus-5-5`).
+- **Target model:** The fallback model the plug-in retried on after a refusal (`claude-opus-4-8`).
+- **Credited retry:** A retry that carried the credit token issued with the refusal.
+- **Round step:** A later request served on the fallback model in the same refusal round.
+
+For both hosts, in the credited retry and the later round step, the transcript
+still names the source model, while the joined payer row's `model` names the
+target model that served the request. The attempt that got HTTP 400 has unknown
+usage, not zero usage. Payer rows are listed by store sequence (`seq`), which
+need not follow the order of the attempts. The JSON copies decode the host's
 nested `data` JSON but leave the payer's SQL `usage_json` as text or null.
 
 | File | Case and host | Contents and recording test |

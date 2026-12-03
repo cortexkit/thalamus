@@ -11,11 +11,11 @@
       "provider": "anthropic",
       "provider_request_id": "req_bill_ordinary_client",
       "provider_response_id": "msg_eeee8550-3110-49e1-af0a-7d88d56a9492",
-      "recorded_at_ms": 1796261280231,
+      "recorded_at_ms": 1796267344936,
       "request_kind": "main",
       "seq": 1,
       "session": "ses_e777f5954c12401f869180c024e96f1c",
-      "step_ref": "msg_23983f9a1001hGT3XqF4c3QAPu",
+      "step_ref": "msg_239e083dd0014WB9904cjEHP3t",
       "usage_json": null
     }
   ],
@@ -30,14 +30,14 @@
         },
         "text": "Replay payer step 1.",
         "time": {
-          "created": 1796261280150
+          "created": 1796267344851
         }
       },
-      "id": "msg_23983f974001UD4C3amJhfMx2a",
+      "id": "msg_239e083b6001VVLICgFVECgtuf",
       "seq": 4,
       "session_id": "ses_e777f5954c12401f869180c024e96f1c",
-      "time_created": 1796261280150,
-      "time_updated": 1796261280150,
+      "time_created": 1796267344851,
+      "time_updated": 1796267344852,
       "type": "user"
     },
     {
@@ -49,19 +49,19 @@
             "type": "text"
           }
         ],
-        "cost": 0,
+        "cost": 0.001735,
         "finish": "stop",
         "model": {
           "id": "claude-opus-5-5",
-          "providerID": "claude",
+          "providerID": "anthropic",
           "variant": "default"
         },
         "rawFinish": "end_turn",
         "time": {
-          "completed": 1796261280217,
-          "created": 1796261280199,
-          "firstToken": 1796261280209,
-          "streamed": 1796261280216
+          "completed": 1796267344914,
+          "created": 1796267344893,
+          "firstToken": 1796267344907,
+          "streamed": 1796267344912
         },
         "tokens": {
           "cache": {
@@ -73,25 +73,25 @@
           "reasoning": 0
         }
       },
-      "id": "msg_23983f9a1001hGT3XqF4c3QAPu",
+      "id": "msg_239e083dd0014WB9904cjEHP3t",
       "seq": 5,
       "session_id": "ses_e777f5954c12401f869180c024e96f1c",
-      "time_created": 1796261280199,
-      "time_updated": 1796261280218,
+      "time_created": 1796267344893,
+      "time_updated": 1796267344914,
       "type": "assistant"
     },
     {
       "data": {
         "outcome": "succeeded",
         "time": {
-          "created": 1796261280221
+          "created": 1796267344916
         }
       },
-      "id": "msg_23983f9dd0011TFW4NGaa067oQ",
+      "id": "msg_239e08414001FKV3nFNAotTPpi",
       "seq": 11,
       "session_id": "ses_e777f5954c12401f869180c024e96f1c",
-      "time_created": 1796261280221,
-      "time_updated": 1796261280221,
+      "time_created": 1796267344916,
+      "time_updated": 1796267344917,
       "type": "idle"
     }
   ],

@@ -139,11 +139,22 @@ impl Replay {
             self.turns.len(),
             "stored replies: {replies:?}"
         );
-        let mut rows = rows.iter();
+        // A report without a transcript row can be persisted before a matched report.
+        let mut by_attempt = std::collections::HashMap::new();
+        for row in rows {
+            let attempt_id = row["attempt_id"].as_str().unwrap();
+            assert!(
+                by_attempt.insert(attempt_id, row).is_none(),
+                "duplicate payer attempt {attempt_id}"
+            );
+        }
         for (turn, (step_ref, usage)) in self.turns.iter().zip(replies) {
             let reply = turn["reply"].as_u64().unwrap() as usize;
             for (index, report) in turn["reports"].as_array().unwrap().iter().enumerate() {
-                let row = rows.next().unwrap();
+                let attempt_id = report["attempt_id"].as_str().unwrap();
+                let row = by_attempt
+                    .remove(attempt_id)
+                    .unwrap_or_else(|| panic!("missing payer attempt {attempt_id}"));
                 for key in [
                     "attempt_id",
                     "model",
@@ -165,8 +176,10 @@ impl Replay {
                     );
                 } else {
                     assert!(row["step_ref"].is_null(), "{row}");
-                    let usage: Value =
-                        serde_json::from_str(row["usage_json"].as_str().unwrap()).unwrap();
+                    let usage = row["usage_json"].as_str().unwrap_or_else(|| {
+                        panic!("a row without a transcript join needs usage: {row}")
+                    });
+                    let usage: Value = serde_json::from_str(usage).unwrap();
                     if report["usage"].is_null() {
                         assert_eq!(row["request_kind"], "failed_before_row", "{row}");
                         assert_eq!(usage, json!({"usage": {}}));
@@ -185,12 +198,15 @@ impl Replay {
                 }
             }
         }
-        assert!(rows.next().is_none());
+        assert!(
+            by_attempt.is_empty(),
+            "unexpected payer rows: {by_attempt:?}"
+        );
     }
 }
 
 fn pinned() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("test-vectors/payer-refusal-fallback-2.18-v1")
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("test-vectors/payer-refusal-fallback-2.18-v2")
 }
 
 pub(crate) fn record(host: &str, case: &str, capture: &Value, scratch: &[&Path]) {
@@ -224,6 +240,36 @@ pub(crate) fn record(host: &str, case: &str, capture: &Value, scratch: &[&Path])
 #[test]
 fn the_payer_refusal_samples_match_their_committed_byte_digests() {
     assert_pinned_bytes();
+}
+
+#[test]
+fn the_payer_refusal_samples_use_the_production_provider_id() {
+    for (host, transcript) in [("oc2", "session_message"), ("pi", "journal")] {
+        for case in CASES {
+            let file = pinned().join(host).join(format!("{case}.json"));
+            let capture: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+            let mut assistants = 0;
+            for row in capture[transcript].as_array().unwrap() {
+                let provider = match (host, row["type"].as_str()) {
+                    ("oc2", Some("assistant")) => {
+                        assistants += 1;
+                        &row["data"]["model"]["providerID"]
+                    }
+                    ("pi", Some("message")) if row["message"]["role"] == "assistant" => {
+                        assistants += 1;
+                        &row["message"]["provider"]
+                    }
+                    ("pi", Some("model_change")) => &row["provider"],
+                    _ => continue,
+                };
+                assert_eq!(*provider, "anthropic", "{host}/{case}: transcript");
+            }
+            assert_ne!(assistants, 0, "{host}/{case}: missing assistant replies");
+            for row in capture["payer_record"].as_array().unwrap() {
+                assert_eq!(row["provider"], "anthropic", "{host}/{case}: payer row");
+            }
+        }
+    }
 }
 
 fn assert_pinned_bytes() {

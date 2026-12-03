@@ -21,11 +21,13 @@ async fn replay_case(case: &str) {
         &f,
         &["--extension".into(), reporter.into()],
         None,
-        ("claude", "claude-opus-5-5"),
+        ("anthropic", "claude-opus-5-5"),
         false,
         |models| {
-            models["providers"]["claude"]["baseUrl"] =
-                json!(format!("http://127.0.0.1:{}", replay.port));
+            let configured = models["providers"].as_object_mut().unwrap();
+            let mut anthropic = configured.remove("claude").unwrap();
+            anthropic["baseUrl"] = json!(format!("http://127.0.0.1:{}", replay.port));
+            configured.insert("anthropic".into(), anthropic);
         },
     )
     .await;

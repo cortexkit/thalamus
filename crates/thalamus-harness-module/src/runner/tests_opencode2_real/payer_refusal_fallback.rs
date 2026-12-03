@@ -30,9 +30,17 @@ async fn replay_case(case: &str) {
         true,
         None,
         (None, None),
-        |_, providers| {
-            providers["provider"]["claude"]["options"]["baseURL"] =
-                json!(format!("http://127.0.0.1:{port}/v1"));
+        |root, providers| {
+            std::fs::write(
+                plugin.join("payer-queue-path"),
+                root.join("store.db").to_str().unwrap(),
+            )
+            .unwrap();
+            let configured = providers["provider"].as_object_mut().unwrap();
+            let mut anthropic = configured.remove("claude").unwrap();
+            anthropic["options"]["baseURL"] = json!(format!("http://127.0.0.1:{port}/v1"));
+            configured.insert("anthropic".into(), anthropic);
+            providers["enabled_providers"] = json!(["probe", "anthropic"]);
         },
     )
     .await;
@@ -45,7 +53,7 @@ async fn replay_case(case: &str) {
                 &binding,
                 json!({
                     "prompt": Replay::prompt(n), "send_id": format!("payer-{n}"),
-                    "model": {"provider": "claude", "model": "claude-opus-5-5"},
+                    "model": {"provider": "anthropic", "model": "claude-opus-5-5"},
                     "plan": plan(&["prefrontal-core"]),
                 }),
             )
