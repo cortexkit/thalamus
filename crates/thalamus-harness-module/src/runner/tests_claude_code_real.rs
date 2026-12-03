@@ -3264,6 +3264,7 @@ async fn real_claude_code_restart_leaves_an_in_flight_pure_call_unknown() {
                 "model": model(), "plan": plan()}),
         )
         .await;
+    rig.wait_started(&binding, "cc-1").await;
     let key = rig.wait_for_echoes(1).await[0].clone();
     let record = rig
         .runner

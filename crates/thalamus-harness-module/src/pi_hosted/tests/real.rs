@@ -1724,11 +1724,12 @@ async fn real_hosted_pi_head_held_tool_call_survives_a_module_restart() {
         ("aft".into(), "bash".into()),
         json!({"held": {"reason": "waiting for consent"}}),
     );
+    let mut plan = open_tests::head_plan(false, false, false);
+    plan["senders"] = json!([PlanSender::new("aft").with_idle_start()]);
+    open_tests::set_attach_plan(&rig.f, plan.clone());
     let hosted = rig.start().await;
     let runner = open_tests::runner(&rig.f);
     let core = rig.core();
-    let mut plan = open_tests::head_plan(false, false, false);
-    plan["senders"] = json!([PlanSender::new("aft").with_idle_start()]);
     rig.adopt_plan(&runner, plan).await;
     let reference = rig.reference();
     let turn = open_tests::went_out(

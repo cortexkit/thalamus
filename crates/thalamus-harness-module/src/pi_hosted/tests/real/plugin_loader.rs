@@ -186,28 +186,27 @@ async fn real_hosted_pi_real_loader_fork_after_switch() {
     loader.report(&b);
     let runner = open_tests::runner(&loader.rig.f);
     let core = loader.rig.core();
-    let prepare = || {
+    let prepared = open_tests::call_as(
+        &runner,
+        &core,
+        cortexkit_role_llm_runner::ops::SESSION_FORK_PREPARE,
+        json!({}),
+    )
+    .await
+    .unwrap();
+    let params = json!({"fork_id":prepared["fork_id"], "ask_id":"after-switch",
+        "question":"PI_REAL_LOADER_FORK_QUESTION"});
+    let answer = tokio::time::timeout(
+        Duration::from_secs(60),
         open_tests::call_as(
             &runner,
             &core,
-            cortexkit_role_llm_runner::ops::SESSION_FORK_PREPARE,
-            json!({}),
-        )
-    };
-    let ask = |fork_id: Value| {
-        tokio::time::timeout(
-            Duration::from_secs(60),
-            open_tests::call_as(
-                &runner,
-                &core,
-                cortexkit_role_llm_runner::ops::SESSION_FORK_ASK,
-                json!({"fork_id":fork_id, "ask_id":"after-switch",
-                    "question":"PI_REAL_LOADER_FORK_QUESTION"}),
-            ),
-        )
-    };
-    let prepared = prepare().await.unwrap();
-    let answer = ask(prepared["fork_id"].clone()).await.unwrap();
+            cortexkit_role_llm_runner::ops::SESSION_FORK_ASK,
+            params.clone(),
+        ),
+    )
+    .await
+    .unwrap();
     let answer = match answer {
         Ok(answer) => {
             eprintln!("Pi fork after real loader switch: answered immediately");
@@ -215,13 +214,22 @@ async fn real_hosted_pi_real_loader_fork_after_switch() {
         }
         Err(refusal) => {
             assert_eq!(refusal.code, "fork_base_unavailable", "{refusal:?}");
-            eprintln!("Pi fork after real loader switch: prepare again after the next head run");
+            eprintln!(
+                "Pi fork after real loader switch: fork_base_unavailable until next head run"
+            );
             loader.turn("refresh-fork-base").await;
-            // A fork stays anchored to the request at preparation. The new head run
-            // supplies the base for a new fork, not a replacement for the first one.
-            let fresh = prepare().await.unwrap();
-            assert_ne!(fresh["fork_id"], prepared["fork_id"]);
-            ask(fresh["fork_id"].clone()).await.unwrap().unwrap()
+            tokio::time::timeout(
+                Duration::from_secs(60),
+                open_tests::call_as(
+                    &runner,
+                    &core,
+                    cortexkit_role_llm_runner::ops::SESSION_FORK_ASK,
+                    params,
+                ),
+            )
+            .await
+            .unwrap()
+            .unwrap()
         }
     };
     assert_eq!(answer["finish"], "end_turn", "{answer}");
