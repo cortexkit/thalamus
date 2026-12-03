@@ -1,5 +1,11 @@
 # Payer rows for Anthropic Auth 2.18 refusal fallback
 
+This is the shape of Anthropic Auth's next release, which adds a `fallback` member to
+the billing reports of a refusal fallback: the host request ID, the send's role, who
+fell back and why, the requested model, and on answers the cause and credit, and on
+round steps the round. The released 2.18.0 sends none of it; what it produces is in
+`payer-refusal-fallback-2.18.0-v1`.
+
 Each real-host JSON file pairs all `payer_record` columns with the transcript a real host
 stored while a test reporter replayed the Anthropic Auth fixture reports in order.
 The reporters do not run the auth plug-in or send live traffic. The loopback
@@ -42,7 +48,8 @@ with a fixed test clock. The refused send keeps its usage as a
 
 To re-record, stage OpenCode 2.4.3 and Pi 1.7.0 as in the repository's real-host
 test guide, and set `THALAMUS_TEST_HOLDER_IMAGE` to the holder with `test-support`.
-Set `THALAMUS_PAYER_REFUSAL_SAMPLES` to an output directory other than this one.
+Set `THALAMUS_PAYER_REFUSAL_SAMPLES` to an output directory other than this one; the
+captures are written to a folder named like this one inside it.
 The recorders check the published checksums before writing fresh captures:
 
 ```sh

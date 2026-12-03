@@ -1,16 +1,26 @@
 use super::*;
-use crate::tests::payer_refusal::{self, Replay};
+use crate::tests::payer_refusal::{self, Replay, Shape};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN and python3; loopback Anthropic stream"]
 async fn real_opencode2_records_payer_refusal_fallback() {
     for case in payer_refusal::CASES {
-        replay_case(case).await;
+        replay_case(payer_refusal::NEXT_RELEASE, case).await;
     }
 }
 
-async fn replay_case(case: &str) {
-    let replay = Replay::start("oc2", case);
+/// The same cases in the shape the released Anthropic Auth 2.18.0 reports them, with no
+/// `fallback` member.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN and python3; loopback Anthropic stream"]
+async fn real_opencode2_records_payer_refusal_fallback_2_18_0() {
+    for case in payer_refusal::CASES {
+        replay_case(payer_refusal::RELEASED_2_18_0, case).await;
+    }
+}
+
+async fn replay_case(shape: Shape, case: &str) {
+    let replay = Replay::start(shape, "oc2", case);
     let plugin = replay.folder.path();
     replay.reporter("oc2");
     std::fs::write(
@@ -107,6 +117,7 @@ async fn replay_case(case: &str) {
     rig.running.shutdown().await;
     replay.verify(&rows, &replies);
     payer_refusal::record(
+        shape,
         "oc2",
         case,
         &json!({"payer_record": rows,

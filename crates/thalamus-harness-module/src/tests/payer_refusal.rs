@@ -8,6 +8,55 @@ use sha2::{Digest, Sha256};
 pub(crate) const CASES: [&str; 3] = ["refused-no-retry", "credited-retry", "plain-steps"];
 pub(crate) const INTERLEAVED_CASE: &str = "credited-retry-interleaved";
 
+/// One shape of Anthropic Auth's billing reports: the report fixtures the recorders replay
+/// and the published sample set they record.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Shape {
+    /// The folder under `tests/fixtures/` holding the reports to replay, per host and case.
+    inputs: &'static str,
+    /// The published folder under `test-vectors/`.
+    samples: &'static str,
+    /// Published files besides the README and the real-host captures of [`CASES`].
+    extra: &'static [&'static str],
+}
+
+/// The shape of Anthropic Auth's release after 2.18.0, whose refusal fallback reports
+/// carry a `fallback` member.
+pub(crate) const NEXT_RELEASE: Shape = Shape {
+    inputs: "payer-refusal-2.18",
+    samples: "payer-refusal-fallback-2.18-v2",
+    extra: &["oc2/credited-retry-interleaved.json"],
+};
+
+/// The shape the released Anthropic Auth 2.18.0 sends: the same reports without
+/// `fallback`, so a refused send and its retry are told apart only by `attempt` and
+/// `model`.
+pub(crate) const RELEASED_2_18_0: Shape = Shape {
+    inputs: "payer-refusal-2.18.0",
+    samples: "payer-refusal-fallback-2.18.0-v1",
+    extra: &[],
+};
+
+const SHAPES: [Shape; 2] = [NEXT_RELEASE, RELEASED_2_18_0];
+
+impl Shape {
+    /// The folder holding the reports one host replays in one case.
+    pub(crate) fn inputs(&self, host: &str, case: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(self.inputs)
+            .join(host)
+            .join(case)
+    }
+
+    /// The published sample folder.
+    pub(crate) fn pinned(&self) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("test-vectors")
+            .join(self.samples)
+    }
+}
+
 pub(crate) struct Replay {
     _provider: Provider,
     pub(crate) folder: tempfile::TempDir,
@@ -25,11 +74,8 @@ impl Drop for Provider {
 }
 
 impl Replay {
-    pub(crate) fn start(host: &str, case: &str) -> Self {
-        let inputs = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("tests/fixtures/payer-refusal-2.18")
-            .join(host)
-            .join(case);
+    pub(crate) fn start(shape: Shape, host: &str, case: &str) -> Self {
+        let inputs = shape.inputs(host, case);
         let turn = |files: &[&str], reply: usize, refusal: bool| {
             let reports: Vec<Value> = files
                 .iter()
@@ -208,23 +254,23 @@ pub(crate) fn read_payer_rows(payer: &crate::payer::Payer, native: &str) -> Vec<
         .collect()
 }
 
-pub(crate) fn pinned() -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR")).join("test-vectors/payer-refusal-fallback-2.18-v2")
-}
-
-pub(crate) fn record(host: &str, case: &str, capture: &Value, scratch: &[&Path]) {
+/// Write `capture` under `THALAMUS_PAYER_REFUSAL_SAMPLES`, in a folder named like the
+/// shape's published one, so one run can record every shape. Does nothing when the
+/// variable is unset.
+pub(crate) fn record(shape: Shape, host: &str, case: &str, capture: &Value, scratch: &[&Path]) {
     let Some(output) = std::env::var_os("THALAMUS_PAYER_REFUSAL_SAMPLES") else {
         return;
     };
-    let output = PathBuf::from(output);
+    let output = PathBuf::from(output).join(shape.samples);
     std::fs::create_dir_all(&output).unwrap();
+    let pinned = shape.pinned();
     assert_ne!(
         output.canonicalize().unwrap(),
-        pinned().canonicalize().unwrap_or_else(|_| pinned()),
+        pinned.canonicalize().unwrap_or_else(|_| pinned.clone()),
         "record to a separate directory; published samples must not be overwritten"
     );
-    if pinned().join("SHA256SUMS").is_file() {
-        assert_pinned_bytes();
+    if pinned.join("SHA256SUMS").is_file() {
+        assert_pinned_bytes(shape);
     }
     let repo = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
@@ -242,14 +288,19 @@ pub(crate) fn record(host: &str, case: &str, capture: &Value, scratch: &[&Path])
 
 #[test]
 fn the_payer_refusal_samples_match_their_committed_byte_digests() {
-    assert_pinned_bytes();
+    for shape in SHAPES {
+        assert_pinned_bytes(shape);
+    }
 }
 
 #[test]
 fn the_payer_refusal_samples_use_the_production_provider_id() {
-    for (host, transcript) in [("oc2", "session_message"), ("pi", "journal")] {
+    for (shape, (host, transcript)) in SHAPES
+        .into_iter()
+        .flat_map(|shape| [("oc2", "session_message"), ("pi", "journal")].map(|host| (shape, host)))
+    {
         for case in CASES {
-            let file = pinned().join(host).join(format!("{case}.json"));
+            let file = shape.pinned().join(host).join(format!("{case}.json"));
             let capture: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
             let mut assistants = 0;
             for row in capture[transcript].as_array().unwrap() {
@@ -275,12 +326,10 @@ fn the_payer_refusal_samples_use_the_production_provider_id() {
     }
 }
 
-fn assert_pinned_bytes() {
-    let dir = pinned();
-    let mut files = vec![
-        "README.md".to_owned(),
-        format!("oc2/{INTERLEAVED_CASE}.json"),
-    ];
+fn assert_pinned_bytes(shape: Shape) {
+    let dir = shape.pinned();
+    let mut files = vec!["README.md".to_owned()];
+    files.extend(shape.extra.iter().map(|file| (*file).to_owned()));
     for host in ["oc2", "pi"] {
         for case in CASES {
             files.push(format!("{host}/{case}.json"));
@@ -297,6 +346,8 @@ fn assert_pinned_bytes() {
         .collect();
     assert_eq!(
         std::fs::read_to_string(dir.join("SHA256SUMS")).unwrap(),
-        expected
+        expected,
+        "{}",
+        shape.samples
     );
 }

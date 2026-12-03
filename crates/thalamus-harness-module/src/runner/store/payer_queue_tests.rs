@@ -613,10 +613,21 @@ fn credited_refusal_reports(host: &str) -> [Value; 3] {
 }
 
 fn credited_refusal_transcript(host: &str) -> (String, Vec<(String, Value)>) {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("test-vectors/payer-refusal-fallback-2.18-v2")
-        .join(host)
-        .join("credited-retry.json");
+    refusal_transcript(
+        crate::tests::payer_refusal::NEXT_RELEASE,
+        host,
+        "credited-retry",
+    )
+}
+
+/// The host session id and the assistant replies, with the keys their rows are stored
+/// under, of one real-host capture published for `shape`.
+fn refusal_transcript(
+    shape: crate::tests::payer_refusal::Shape,
+    host: &str,
+    case: &str,
+) -> (String, Vec<(String, Value)>) {
+    let path = shape.pinned().join(host).join(format!("{case}.json"));
     let capture: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
     let native = capture["payer_record"][0]["session"]
         .as_str()
@@ -691,14 +702,15 @@ fn assert_credited_refusal_replay(host: &str, harness: &str, order: [usize; 3], 
     assert_eq!(rig.payer.mismatches(), 0);
 
     if interleaved && host == "oc2" {
-        use crate::tests::payer_refusal::{self, INTERLEAVED_CASE};
+        use crate::tests::payer_refusal::{self, INTERLEAVED_CASE, NEXT_RELEASE};
 
         assert_eq!(rig.store.payer_drain(&rig.payer).unwrap(), 3);
         let capture = json!({"payer_record": payer_refusal::read_payer_rows(&rig.payer, &native)});
         if std::env::var_os("THALAMUS_PAYER_REFUSAL_SAMPLES").is_some() {
-            payer_refusal::record(host, INTERLEAVED_CASE, &capture, &[]);
+            payer_refusal::record(NEXT_RELEASE, host, INTERLEAVED_CASE, &capture, &[]);
         } else {
-            let file = payer_refusal::pinned()
+            let file = NEXT_RELEASE
+                .pinned()
                 .join(host)
                 .join(format!("{INTERLEAVED_CASE}.json"));
             let pinned: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
@@ -729,6 +741,80 @@ fn opencode_credited_refusal_keeps_usage_when_the_retry_joined_first() {
 #[test]
 fn pi_credited_refusal_keeps_usage_when_the_retry_joined_first() {
     assert_credited_refusal_replay("pi", "pi", [1, 0, 2], true);
+}
+
+/// Anthropic Auth 2.18.0 reports a refused send before it sends the retry, and a retry
+/// that fails before any response reports at once, so the two reports can reach the
+/// module in either order. 2.18.0's reports carry no `fallback` member: the retry
+/// (attempt 2) arriving first starts a request group of its own, and the refused send
+/// (attempt 1) starts another. The host stores the refusal as its reply.
+///
+/// What is recorded: the refused send is the `main` row of the stored refusal, whose
+/// transcript row holds its counts, and the failed retry is a `failed_before_row` with
+/// unknown usage, as it reported none. On OpenCode the retry goes out as a leftover when
+/// the refusal's row takes the newer group; on Pi it waits for the flush.
+#[test]
+fn a_2_18_0_failed_retry_reported_before_its_refusal_keeps_the_refusals_usage() {
+    use crate::tests::payer_refusal::RELEASED_2_18_0;
+
+    for (host, harness) in [("oc2", "opencode2"), ("pi", "pi")] {
+        let dir = RELEASED_2_18_0.inputs(host, "refused-no-retry");
+        let [refused, failed]: [Value; 2] = ["01-refused-attempt.json", "02-failed-retry.json"]
+            .map(|file| serde_json::from_slice(&std::fs::read(dir.join(file)).unwrap()).unwrap());
+        assert!(refused.get("fallback").is_none() && failed.get("fallback").is_none());
+        assert_eq!(
+            (refused["attempt"].clone(), failed["attempt"].clone()),
+            (json!(1), json!(2))
+        );
+        let (native, replies) = refusal_transcript(RELEASED_2_18_0, host, "refused-no-retry");
+        let [(key, reply)] = replies.try_into().unwrap();
+        let rig = rig();
+        let session = "failed-retry-first";
+        rig.session(session, harness, &native);
+        rig.report(session, failed.clone());
+        rig.report(session, refused.clone());
+        rig.stored(session, &key, reply);
+        rig.store.write(session, |tx| tx.payer_flush(None)).unwrap();
+
+        let rows = rig.outbox();
+        let refused_row = (
+            refused["attempt_id"].as_str().unwrap(),
+            "main",
+            Some(key.as_str()),
+        );
+        let failed_row = (
+            failed["attempt_id"].as_str().unwrap(),
+            "failed_before_row",
+            None,
+        );
+        let expected = if host == "pi" {
+            [refused_row, failed_row]
+        } else {
+            [failed_row, refused_row]
+        };
+        assert_eq!(kinds_of(&rows), owned(&expected), "{host}");
+        for row in &rows {
+            assert_eq!(row.provider, "anthropic", "{host}");
+            if row.attempt_id == refused["attempt_id"] {
+                assert_eq!(
+                    (row.model.as_str(), row.outcome.as_deref()),
+                    ("claude-opus-5-5", Some("completed")),
+                    "{host}"
+                );
+                // The transcript row the refusal became supplies its counts.
+                assert_eq!(row.usage_json, None, "{host}");
+            } else {
+                assert_eq!(
+                    (row.model.as_str(), row.outcome.as_deref()),
+                    ("claude-opus-4-8", Some("failed")),
+                    "{host}"
+                );
+                assert_eq!(row.usage_json.as_deref(), Some(r#"{"usage":{}}"#), "{host}");
+            }
+        }
+        assert!(rig.queued(session).is_empty(), "{host}");
+        assert_eq!(rig.payer.mismatches(), 0, "{host}");
+    }
 }
 
 #[test]

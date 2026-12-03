@@ -218,6 +218,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module pi_head::open::tests::real_pi_head_a_waiting_plan_change_reaches_the_model_as_a_plan_note",
     "thalamus-harness-module pi_head::open::tests::real_pi_head_billing_report_matches_its_row_by_response_id",
     "thalamus-harness-module pi_head::open::tests::payer_refusal_fallback::real_pi_records_payer_refusal_fallback",
+    "thalamus-harness-module pi_head::open::tests::payer_refusal_fallback::real_pi_records_payer_refusal_fallback_2_18_0",
     # The same Pi: a plan tool call Pi would run on a coerced copy of its arguments (a
     # null for a required string) never reaches the provider and the model reads why; a
     # valid call reaches it exactly as the model wrote it.
@@ -599,6 +600,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_cache_policy_reaches_the_auth_plugin_and_its_touches_move_the_clock",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_billing_reports_match_their_stored_rows_in_the_payer_store",
     "thalamus-harness-module runner::tests_opencode2_real::payer_refusal_fallback::real_opencode2_records_payer_refusal_fallback",
+    "thalamus-harness-module runner::tests_opencode2_real::payer_refusal_fallback::real_opencode2_records_payer_refusal_fallback_2_18_0",
     # A stand-in auth plugin asking routing for each request's account: a refused request
     # it sends anyway completes, or keeps the host's error when it fails; a limit it reports
     # for the run's admission ends the run as an account wait.
