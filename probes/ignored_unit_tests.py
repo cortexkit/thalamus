@@ -481,9 +481,17 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_tool_change_strips_earlier_signed_reasoning",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_tool_change_strips_earlier_signed_reasoning_under_a_view",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_records_the_pages_apps_read",
-    # A tool call held by its provider when the module stops is answered from its durable
-    # record after the module comes back, and reaches the provider exactly once.
+    # A tool call held by its provider when the module crashes and its server stops with it
+    # ends the run interrupted; the late result reaches the session once as the call's
+    # notice, and the call reaches the provider exactly once.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_held_tool_call_survives_a_module_restart",
+    # Across a restart that keeps the server, a held call takes its late result as its own
+    # result and the turn goes on.
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_held_tool_call_survives_a_restart_keeping_its_server",
+    # A call on its way into the module when its server is killed never runs: the run
+    # takes its cut step again, and a late execute of the cut step is refused.
+    "thalamus-harness-module runner::tests_opencode2_real::abandoned_reply::call_on_its_way::real_opencode2_a_call_on_its_way_in_at_a_kill_never_runs",
+    "thalamus-harness-module runner::tests_opencode2_real::abandoned_reply::call_on_its_way::real_opencode2_a_call_let_in_after_its_step_was_cut_never_runs",
     # An undelivered mutating tool gets its withdrawal result on the same server after a restart.
     "thalamus-harness-module runner::tests_opencode2_real::dispatched_at_restart::real_opencode2_an_undelivered_dispatch_is_answered_after_restart",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_records_run_endings",

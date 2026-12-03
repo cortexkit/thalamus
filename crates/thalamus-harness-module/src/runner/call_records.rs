@@ -4,6 +4,17 @@ use super::*;
 use store::entry_codec::{CallState as HostCallState, EntryCodec};
 use store::tool_call_records::ToolCallRecord;
 
+/// What became of a new call's record ([`Runner::record_new_tool_call`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NewCall {
+    /// Recorded here: the call is to be sent.
+    Recorded,
+    /// Its key was recorded first by another request, whose record answers it.
+    AlreadyRecorded,
+    /// A restart cut the step the call belongs to: it is never sent.
+    CutByRestart,
+}
+
 /// A finished host message was stored now: the calls whose results it holds no longer
 /// need their outcomes kept ([`store::Tx::tombstone_tool_calls`]). OpenCode 2 keeps a
 /// call's result in the assistant message's tool part, under the call's key; Pi keeps it
@@ -121,7 +132,9 @@ impl Runner {
     }
 
     /// Record a call about to be sent, unless its key is already recorded; answers
-    /// whether it was recorded here ([`store::Tx::record_tool_call`]).
+    /// whether it was recorded here ([`store::Tx::record_tool_call`]). For tests that seed
+    /// records; the module records a new call with [`Runner::record_new_tool_call`].
+    #[cfg(test)]
     pub(crate) fn record_tool_call(
         &self,
         session_ref: &str,
@@ -129,6 +142,31 @@ impl Runner {
     ) -> Result<bool, Error> {
         self.store.write(session_ref, |tx| {
             tx.record_tool_call(record, crate::now().0)
+        })
+    }
+
+    /// Record a new call about to be sent, unless its key is already recorded
+    /// ([`store::Tx::record_tool_call`]) or a restart cut the step it belongs to
+    /// ([`super::restart::fences_new_call`]). `step` is
+    /// the host message the call's key names, when it names one. The check and the record
+    /// are one write, so a seal of the run lands either before the check, which then
+    /// refuses the call, or after the record, which the seal then finds in flight.
+    pub(crate) fn record_new_tool_call(
+        &self,
+        session_ref: &str,
+        record: &ToolCallRecord,
+        step: Option<&str>,
+    ) -> Result<NewCall, Error> {
+        let resume = self.resume_after_restart();
+        self.store.write(session_ref, |tx| {
+            if resume && super::restart::fences_new_call(tx, step)? {
+                return Ok(NewCall::CutByRestart);
+            }
+            Ok(if tx.record_tool_call(record, crate::now().0)? {
+                NewCall::Recorded
+            } else {
+                NewCall::AlreadyRecorded
+            })
         })
     }
 

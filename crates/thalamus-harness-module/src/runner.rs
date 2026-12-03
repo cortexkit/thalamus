@@ -23,6 +23,7 @@ mod admission;
 mod agent_data;
 pub(crate) mod call_identity;
 mod call_records;
+pub(crate) use call_records::NewCall;
 #[cfg(feature = "runner-crash-hooks")]
 pub(crate) mod crash_hook;
 mod cut_steps;

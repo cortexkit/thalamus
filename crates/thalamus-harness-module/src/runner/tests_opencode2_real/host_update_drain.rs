@@ -107,8 +107,10 @@ async fn drain(bound: bool, missing_relay: bool) {
     }
     let long_result = settle(&rig.runner, &running, &long, 90).await;
     if bound {
-        assert_eq!(long_result["state"], "interrupted", "{long_result}");
-        assert_eq!(long_result["reason"], "plugin_replaced", "{long_result}");
+        // Replacing the server at the drain's bound cuts the turn with no tool call in
+        // flight, so the run keeps its run id and the new server takes its cut step again
+        // (ARCHITECTURE.md, Lifecycle, Stop).
+        assert_resumed(&rig, &running, &long, &long_result, "long-draining-turn");
         model_control(&rig, "release");
     } else {
         assert_eq!(long_result["state"], "completed", "{long_result}");

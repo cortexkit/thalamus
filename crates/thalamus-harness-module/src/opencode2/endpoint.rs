@@ -162,6 +162,38 @@ pub(crate) static OUTBOX_GATED: std::sync::LazyLock<
 pub(crate) static STEP_PASSES: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<String, u64>>,
 > = std::sync::LazyLock::new(Default::default);
+
+/// For tests, by session reference: hold each `execute` of a call the module has no record
+/// of yet before the module looks at it, so a test can stop the server while the call is
+/// on its way into the module, then let it go on or drop it.
+#[cfg(test)]
+pub(crate) static EXECUTE_GATES: std::sync::LazyLock<
+    std::sync::Mutex<std::collections::HashMap<String, ExecuteGate>>,
+> = std::sync::LazyLock::new(Default::default);
+
+/// One session's hold on its calls' `execute` ([`EXECUTE_GATES`]).
+#[cfg(test)]
+#[derive(Clone)]
+pub(crate) struct ExecuteGate {
+    /// Told when an `execute` is held.
+    pub arrived: Arc<tokio::sync::Notify>,
+    /// What becomes of each held `execute`: `Some(true)` goes on, `Some(false)` is
+    /// answered as if the module couldn't be reached, which leaves no record.
+    pub release: tokio::sync::watch::Receiver<Option<bool>>,
+    /// Told when a held `execute` has been answered.
+    pub answered: Arc<tokio::sync::Notify>,
+}
+
+/// Tells [`ExecuteGate::answered`] however the held `execute` ends.
+#[cfg(test)]
+struct AnsweredOnDrop(Arc<tokio::sync::Notify>);
+
+#[cfg(test)]
+impl Drop for AnsweredOnDrop {
+    fn drop(&mut self) {
+        self.0.notify_one();
+    }
+}
 /// The error our plugin's gate gives a call to a tool the plan doesn't offer, so the tool
 /// never runs (`gate` in opencode2-plugin/thalamus/index.ts).
 pub const TOOL_NOT_SELECTED: &str = "tool_not_selected";
@@ -1344,6 +1376,34 @@ impl Endpoint {
                 // step, and calls after it get the submit refusal, not the limit refusal.
                 // A tool already sent is still answered from its record.
                 let mut structured = None;
+                #[cfg(test)]
+                let _answered = if path == TOOLS_EXECUTE && !self.tools.recorded(reference, &value)
+                {
+                    let gate = EXECUTE_GATES
+                        .lock()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .get(reference)
+                        .cloned();
+                    match gate {
+                        Some(gate) => {
+                            let answered = AnsweredOnDrop(gate.answered.clone());
+                            gate.arrived.notify_one();
+                            let mut release = gate.release.clone();
+                            let go = release
+                                .wait_for(Option::is_some)
+                                .await
+                                .map(|fate| *fate == Some(true))
+                                .unwrap_or(false);
+                            if !go {
+                                return Err("shim_unavailable");
+                            }
+                            Some(answered)
+                        }
+                        None => None,
+                    }
+                } else {
+                    None
+                };
                 if path == TOOLS_EXECUTE && !self.tools.recorded(reference, &value) {
                     self.restore_request_guards(reference)?;
                     // Only a run in its last allowed step refuses calls. A run remembered

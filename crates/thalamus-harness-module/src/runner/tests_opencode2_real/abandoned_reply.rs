@@ -2,6 +2,7 @@
 use super::*;
 use crate::sqlite_integer::read_u64;
 
+mod call_on_its_way;
 mod cut_tool_stream;
 mod omitted_parts;
 
@@ -162,26 +163,23 @@ async fn real_opencode2_takes_a_killed_servers_abandoned_reply_before_the_next_p
         "not an abandoned streaming reply: {abandoned}"
     );
 
+    // No tool call was in flight, so the run keeps its run id and the new server takes the
+    // cut step again from the stored history, leaving the half-written reply out
+    // (ARCHITECTURE.md, Lifecycle, Stop): the module never indexes that reply.
+    let status = settle(&rig.runner, &binding, &run, 60).await;
+    assert_resumed(
+        &rig,
+        &binding,
+        &run,
+        &status,
+        "SLOW_STREAM before the server dies.",
+    );
     rig.running.driver().bring_in(&native).await.unwrap();
     assert!(
-        rig.runner.message_stored(&reference, &mid).unwrap(),
-        "the killed server's abandoned reply was not indexed before the next prompt"
-    );
-    let lineage = rig.runner.session(&reference).unwrap().unwrap().lineage;
-    let entry = rig
-        .runner
-        .store
-        .snapshot(&reference, |tx| tx.entry_by_mid(&lineage, &mid))
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        serde_json::from_str::<Value>(&entry.raw).unwrap(),
-        abandoned,
-        "the partial reply was not stored as it was"
+        !rig.runner.message_stored(&reference, &mid).unwrap(),
+        "the killed server's abandoned reply was indexed"
     );
     assert_unsettled(&rig, &reference, &mid);
-    let status = settle(&rig.runner, &binding, &run, 60).await;
-    assert_eq!(status["state"], "interrupted", "{status}");
     let before = rig.captures().len();
     let status = rig
         .turn(
@@ -219,39 +217,14 @@ async fn real_opencode2_takes_a_killed_servers_abandoned_reply_before_the_next_p
                     .unwrap()),
         "the later streamed answer was not indexed: {later:?}"
     );
-    // OpenCode 2.3.0 marks the abandoned reply finished when the next turn starts, and the
-    // module takes it in again as the server now holds it. From then on it stays as it is:
-    // in its place, under the digest of the body the server serves.
-    let mut settled: Option<String> = None;
+    // The abandoned reply stays out of the index whatever the server later makes of it:
+    // the run that wrote it took its step again without it.
     for _ in 0..3 {
         rig.running.driver().bring_in(&native).await.unwrap();
-        let lineage = rig.runner.session(&reference).unwrap().unwrap().lineage;
-        let stored = rig
-            .runner
-            .store
-            .snapshot(&reference, |tx| tx.entry_by_mid(&lineage, &mid))
-            .expect("the abandoned reply can't be read back")
-            .unwrap();
-        assert_eq!(
-            stored.ordinal, entry.ordinal,
-            "the abandoned reply was stored again"
+        assert!(
+            !rig.runner.message_stored(&reference, &mid).unwrap(),
+            "the abandoned reply was indexed after the later turn"
         );
-        let now = rows(&rig, &native)
-            .into_iter()
-            .find(|row| row["id"] == mid)
-            .unwrap();
-        assert_eq!(
-            serde_json::from_str::<Value>(&stored.raw).unwrap(),
-            now,
-            "the abandoned reply is not served as the server holds it"
-        );
-        if let Some(digest) = &settled {
-            assert_eq!(
-                &stored.entry_digest, digest,
-                "the abandoned reply was taken in again with nothing changed"
-            );
-        }
-        settled = Some(stored.entry_digest);
     }
     let count = rig
         .store
@@ -263,7 +236,7 @@ async fn real_opencode2_takes_a_killed_servers_abandoned_reply_before_the_next_p
             )
         })
         .unwrap();
-    assert_eq!(count, 1, "the abandoned reply must be stored once");
+    assert_eq!(count, 0, "the abandoned reply must never be stored");
     rig.running.shutdown().await;
 }
 
@@ -288,8 +261,12 @@ fn runs_a_call(row: &Value) -> bool {
 
 /// Start a turn whose `bash` call the tool provider holds, kill the server while the call
 /// runs, and let the module take the session in from the new server: the reply is stored
-/// unfinished, its call still running, as the killed server left it.
+/// unfinished, its call still running, as the killed server left it. The kill waits until
+/// the module holds the call too: OpenCode shows the call running before its `execute`
+/// reaches the module, and a server killed in that gap cut a step with no call in flight,
+/// which resumes instead (`real_opencode2_a_call_on_its_way_in_at_a_kill_never_runs`).
 async fn cut_mid_call(rig: &Rig, binding: &super::super::Binding) -> CutCall {
+    use crate::runner::store::tool_call_records::CallState;
     let reference = binding.session_ref().unwrap();
     // Only a tool answering in `tool-result/v1` can hold a call.
     rig.provider
@@ -317,7 +294,17 @@ async fn cut_mid_call(rig: &Rig, binding: &super::super::Binding) -> CutCall {
     let native = native_of(rig, binding);
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
     let mid = loop {
-        if let Some(reply) = rows(rig, &native).into_iter().find(runs_a_call) {
+        let held = rig
+            .runner
+            .open_tool_calls_of(&reference)
+            .unwrap()
+            .iter()
+            .any(|record| record.state == CallState::Held);
+        if let Some(reply) = rows(rig, &native)
+            .into_iter()
+            .find(runs_a_call)
+            .filter(|_| held)
+        {
             break reply["id"].as_str().unwrap().to_owned();
         }
         assert!(
@@ -481,7 +468,7 @@ async fn real_opencode2_a_start_repairs_a_cut_reply_pinned_to_its_earlier_body()
         .store(true, std::sync::atomic::Ordering::Relaxed);
     // OpenCode interrupts the cut reply's call before the model answers. Stall that
     // answer so no newer reply can replace the cut one as the newest stored reply.
-    started(
+    let stuck = started(
         &rig,
         &binding,
         json!({"prompt": "STALL_TURN after the server replacement.", "send_id": "stuck"}),
@@ -501,6 +488,28 @@ async fn real_opencode2_a_start_repairs_a_cut_reply_pinned_to_its_earlier_body()
     // Every read of the reply is now refused: the state a build without the check leaves
     // a session in.
     read_back(&rig, &cut).expect_err("the pinned reply was read");
+    // The stalled turn's step either reached the model before the reply was pinned, or
+    // was refused for the unreadable transcript, which ends its run in error. Which one
+    // is left to OpenCode's timing; wait until it is one or the other.
+    let stall = "STALL_TURN after the server replacement.";
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    let stalled = loop {
+        if rig
+            .captures()
+            .iter()
+            .any(|capture| capture["body"].to_string().contains(stall))
+        {
+            break true;
+        }
+        if stored_run(&rig, &binding, &stuck).terminal() {
+            break false;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the stalled turn neither reached the model nor ended"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    };
     assert_eq!(
         rig.runner
             .newest_reply(&cut.reference)
@@ -530,6 +539,19 @@ async fn real_opencode2_a_start_repairs_a_cut_reply_pinned_to_its_earlier_body()
         tokio::time::sleep(std::time::Duration::from_millis(25)).await;
     }
     rig.running.driver().keep_stream_down(false);
+    let status = settle(&rig.runner, &binding, &stuck, 90).await;
+    if stalled {
+        // The restart ended the server mid-stall with no tool call in flight, so the
+        // stalled run keeps its run id and takes its step again (ARCHITECTURE.md,
+        // Lifecycle, Stop), stalling once more before the next turn can run.
+        assert_resumed(&rig, &binding, &stuck, &status, stall);
+    } else {
+        assert_eq!(status["state"], "error", "{status}");
+        assert_eq!(
+            status["error"]["provider_code"], "compaction_unavailable",
+            "{status}"
+        );
+    }
     let status = rig
         .turn(
             &binding,

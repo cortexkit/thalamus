@@ -153,6 +153,14 @@ fn record_steps(root: &std::path::Path, label: &str) {
     std::fs::write(state.join("thalamus-step-records.json"), switch.to_string()).unwrap();
 }
 
+/// Whether this run records its steps (`THALAMUS_STEP_RECORDS_DIR` is set). The plugin
+/// renders a recorded request in full, so it can join nothing to the session's last one
+/// and always asks: a request that would go out without asking asks with `must`
+/// `nothing_to_join` instead.
+fn steps_recorded() -> bool {
+    std::env::var_os("THALAMUS_STEP_RECORDS_DIR").is_some()
+}
+
 /// The stand-in model: an OpenAI-compatible server on loopback that answers each turn
 /// (`TOOL_TURN` asks for one `bash` call first) and records every request it receives.
 fn stand_in_model(repo: &std::path::Path, capture_raw: bool) -> (Kill, u16) {
@@ -4967,7 +4975,9 @@ async fn real_opencode2_tool_result_send_rides_the_next_tool_result() {
     }
     // The send lands when the call is answered, so nothing waits. The request carrying
     // the result goes out without asking: the plugin holds the session's last request,
-    // and the reminder came with the call's answer, so nothing is left to ask for.
+    // and the reminder came with the call's answer, so nothing is left to ask for. While
+    // steps are recorded, the plugin asks for that request anyway, only because it can't
+    // join a recorded request to the last one.
     let native = native_of(&rig, &binding);
     let asked = || -> Vec<Value> {
         recording
@@ -4986,7 +4996,12 @@ async fn real_opencode2_tool_result_send_rides_the_next_tool_result() {
         );
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
-    assert_eq!(asked()[1], Value::Null, "{:?}", asked());
+    let unasked = if steps_recorded() {
+        json!("nothing_to_join")
+    } else {
+        Value::Null
+    };
+    assert_eq!(asked()[1], unasked, "{:?}", asked());
     // The send reads back delivered, and the session holds it as an entry of its own,
     // delivered with the call it rode.
     let again = rig.call(&provider, "session.send", reminder).await;
@@ -6345,21 +6360,16 @@ async fn held_call_completes(rig_name: &str, session: &str, hold_secs: u64) {
     rig.running.shutdown().await;
 }
 
-/// A call the provider holds survives a module crash and restart. The plugin's `execute`
-/// records the held call under OpenCode 2's own key (`<message id>/<call id>`); the
-/// module stops serving the plugin, as a crash does, and starts again over the same store
-/// (the server stops with it, the run is sealed and the plugin doesn't ask again, since
-/// hosts don't outlive the module yet); the provider's late result comes after the restart,
-/// and the restarted module records it from the waiter it starts for the call. An
-/// `execute` of the call after the restart, as a plugin that reconnects sends it, is
-/// answered that result, and the provider was asked to run the call once.
+/// A call the provider holds when the module crashes and its server stops with it. The
+/// plugin's `execute` records the held call under OpenCode 2's own key
+/// (`<message id>/<call id>`); the module stops serving the plugin, as a crash does, and
+/// starts again over the same store. The server stopped with a tool call in flight, so the
+/// run ends `interrupted`, the call is answered an interim unknown, and the provider's late
+/// result, which comes after the restart, reaches the session once as the call's notice at
+/// its next turn. The provider was asked to run the call once.
 ///
 /// The rig restarts in-process: the first start's tasks can still run in the test
-/// process, so either start may record the late result. Each write names the start that
-/// sent the call and how many times it was sent, and only the first to land is kept. That
-/// the new start takes the result up alone is shown by
-/// `head_tools::tests::a_held_call_survives_a_module_restart`, whose first run's runtime
-/// is dropped.
+/// process.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_held_tool_call_survives_a_module_restart() {
@@ -6378,12 +6388,18 @@ async fn real_opencode2_held_tool_call_survives_a_module_restart() {
     let session = "ses_heldrestart01";
     let binding = rig.binding(session);
     let reference = binding.session_ref().unwrap();
+    // The provider's notices reach the session only under a sender grant of its own.
+    let mut held_plan = plan(&["aft", "prefrontal-core"]);
+    match held_plan["senders"].as_array_mut() {
+        Some(senders) => senders.push(json!({"module": "aft"})),
+        None => held_plan["senders"] = json!([{"module": "aft"}]),
+    }
     let started = rig
         .call(
             &binding,
             "session.send",
             json!({"prompt": "TOOL_TURN held across a restart.", "send_id": "held-restart-1",
-                "model": model(), "plan": plan(&["aft", "prefrontal-core"])}),
+                "model": model(), "plan": held_plan}),
         )
         .await;
     assert!(!started["run_id"].is_null(), "{started}");
@@ -6437,21 +6453,43 @@ async fn real_opencode2_held_tool_call_survives_a_module_restart() {
     rig.running.stop_serving();
     rig.restart().await;
 
-    // The plugin's request for the call failed as the old server stopped, and OpenCode
-    // stored the call as failed in its reply. The new start takes that reply in before
-    // the provider settles the call: a read brings the host's changes in first, as every
-    // operation on the session does. A host-stored result ends a call's record once the
-    // call is done (`call_records::results_stored`), so with the two the other way round
-    // the record went from done to a tombstone before this test could see it done. Which
-    // came first was left to timing in this in-process restart, where the first start's
-    // runner keeps running beside the new one.
-    rig.call(&binding, "session.read", json!({"from_ordinal": 1}))
-        .await;
-    let reply = call_key.split('/').next().unwrap().to_owned();
+    // The stop ended the server while the provider held the call, so the run was cut with a
+    // tool call in flight: it ends `interrupted` with the stop's reason instead of resuming
+    // (ARCHITECTURE.md, Lifecycle, Stop). Its call is answered an interim unknown, which
+    // keeps the transcript valid, and the result the provider reports late is owed to the
+    // session as a notice keyed by the call (llm-runner `call_yield`), never as a rewrite
+    // of a result the model may already have seen.
+    let run = started["run_id"].clone();
+    let status = settle(&rig.runner, &binding, &run, 60).await;
+    assert_eq!(status["state"], "interrupted", "{status}");
+    assert_eq!(status["reason"], "runner_shutdown", "{status}");
+    let owed = |rig: &Rig| {
+        rig.runner
+            .waiting_notices()
+            .unwrap()
+            .into_iter()
+            .any(|waiting| waiting.session_ref == reference && waiting.call_key == call_key)
+    };
     assert!(
-        rig.runner.stored_mids(&reference).unwrap().contains(&reply),
-        "the read didn't take the call's reply in"
+        owed(&rig),
+        "the call's late result isn't owed to the session"
     );
+    // The interim unknown is the call's answer until the host's own stored result for the
+    // call is taken in, which leaves only a tombstone of the record.
+    let record = rig
+        .runner
+        .tool_call_record(&reference, &call_key)
+        .unwrap()
+        .expect("the call's record outlived the restart");
+    match record.state {
+        CallState::Done => assert_eq!(
+            record.outcome.as_ref().unwrap()["outcome"],
+            "unknown",
+            "{record:?}"
+        ),
+        CallState::Tombstone => {}
+        _ => panic!("the cut call wasn't answered: {record:?}"),
+    }
     // The provider settles the call after the restart, for the scope it was sent under.
     let owner = match &scope.owner {
         subc_protocol::Principal::Reserved { module_id } => format!("reserved:{module_id}"),
@@ -6484,28 +6522,17 @@ async fn real_opencode2_held_tool_call_survives_a_module_restart() {
         .lock()
         .unwrap()
         .push(serde_json::to_value(entry).unwrap());
-    // Taken up at start, with no request in flight.
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    let record = loop {
-        let record = rig
-            .runner
-            .tool_call_record(&reference, &call_key)
-            .unwrap()
-            .expect("the call's record outlived the restart");
-        if record.state == CallState::Done {
-            break record;
-        }
+    // Taken up with no request in flight: the notice is stored and no longer owed. Owed
+    // notices are looked at again every minute (`head_tools::LET_GO_EVERY`) when the
+    // module's start didn't take them up, so this can take that long.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(150);
+    while owed(&rig) {
         assert!(
             std::time::Instant::now() < deadline,
-            "the restarted module never took the late result: {record:?}"
+            "the late result never became the call's notice"
         );
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-    };
-    assert_eq!(
-        record.outcome.as_ref().unwrap()["result"]["content"][0]["text"],
-        "CONSENTED_AFTER_RESTART",
-        "{record:?}"
-    );
+    }
     assert!(
         acks(&rig.provider) > acked_before,
         "the feed's page was never acknowledged"
@@ -6517,27 +6544,39 @@ async fn real_opencode2_held_tool_call_survives_a_module_restart() {
             .late_entries("aft", &call_key)
             .unwrap()
             .is_empty(),
-        "the late result is still stored after the call took it"
+        "the late result is still stored after its notice was"
     );
-    // The plugin asks again after reconnecting, with the same call.
-    let key = rig.runner.session(&reference).unwrap().unwrap().key;
-    let again = json!({"session_id": session, "call_id": sent["tool_call_id"],
-        "call_key": call_key, "tool": "bash", "args": sent["arguments"]});
-    let answer = rig
-        .running
-        .plugin_request(
-            &key,
-            &reference,
-            session,
-            crate::opencode2::endpoint::TOOLS_EXECUTE,
-            again,
+    // The session's next turn carries the notice once.
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt": "After the restart.", "send_id": "held-restart-2"}),
         )
-        .await
-        .unwrap();
-    assert_eq!(answer["result"]["outcome"], "completed", "{answer}");
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let sends: Vec<Value> = rig.runner.store.read(&reference, |tx| tx.sends()).unwrap();
+    let notice_id = json!(["aft", format!("call_yield:{call_key}")]).to_string();
     assert_eq!(
-        answer["result"]["result"]["content"][0]["text"], "CONSENTED_AFTER_RESTART",
-        "{answer}"
+        sends
+            .iter()
+            .filter(|send| send["send_id"] == notice_id.as_str())
+            .count(),
+        1,
+        "the late result wasn't sent once as the call's notice: {sends:?}"
+    );
+    let next = rig
+        .captures()
+        .into_iter()
+        .rev()
+        .find(|request| request["body"].to_string().contains("After the restart."))
+        .expect("the next turn's request");
+    assert_eq!(
+        next["body"]
+            .to_string()
+            .matches("CONSENTED_AFTER_RESTART")
+            .count(),
+        1,
+        "{next}"
     );
     let calls: Vec<_> = bash_requests(&rig.provider)
         .into_iter()
@@ -6545,6 +6584,161 @@ async fn real_opencode2_held_tool_call_survives_a_module_restart() {
         .collect();
     assert_eq!(
         calls.len(),
+        1,
+        "the provider was asked to run the call again"
+    );
+    rig.running.shutdown().await;
+}
+
+/// A call the provider holds across a restart that keeps the server: the server runs on
+/// under its holder, so the turn isn't cut (ARCHITECTURE.md, Lifecycle, Stop). The call
+/// stays held, the late result the provider reports after the restart lands as the call's
+/// own result, no notice is owed for it, and the turn goes on with that result. The
+/// provider was asked to run the call once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN and a holder image; loopback stand-in model"]
+async fn real_opencode2_held_tool_call_survives_a_restart_keeping_its_server() {
+    use crate::runner::store::tool_call_records::CallState;
+    crate::head_tools::set_wait_slice_for_test(std::time::Duration::from_millis(500));
+    let mut rig = Rig::start("real-opencode2-held-kept").await;
+    rig.provider
+        .result_formats
+        .lock()
+        .unwrap()
+        .insert(("aft".into(), "bash".into()), "tool-result/v1".into());
+    rig.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"held": {"reason": "waiting for consent"}}),
+    );
+    let binding = rig.binding("ses_heldkept01");
+    let reference = binding.session_ref().unwrap();
+    let started = rig
+        .call(
+            &binding,
+            "session.send",
+            json!({"prompt": "TOOL_TURN held across a kept server.", "send_id": "held-kept-1",
+                "model": model(), "plan": plan(&["aft", "prefrontal-core"])}),
+        )
+        .await;
+    let run = started["run_id"].clone();
+    assert!(!run.is_null(), "{started}");
+    let bash_requests = |provider: &FakeProvider| -> Vec<Value> {
+        provider
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(module, body)| module == "aft" && body["name"] == "bash")
+            .map(|(_, body)| body.clone())
+            .collect()
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    let call_key = loop {
+        let sent = bash_requests(&rig.provider).first().cloned();
+        if let Some(key) = sent.and_then(|sent| sent["call_key"].as_str().map(str::to_owned)) {
+            if rig
+                .runner
+                .tool_call_record(&reference, &key)
+                .unwrap()
+                .is_some_and(|record| record.state == CallState::Held)
+            {
+                break key;
+            }
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the call was never held"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    };
+    let scope = rig
+        .provider
+        .opened
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|(module, _, _)| module == "aft")
+        .map(|(_, _, scope)| scope.clone())
+        .expect("a route to aft was opened");
+    let pid = rig.running.server_pid().await.expect("a running server");
+
+    rig.running.stop_serving();
+    rig.restart_keeping_hosts(None).await.unwrap();
+    assert_eq!(
+        rig.running.server_pid().await,
+        Some(pid),
+        "a second server started"
+    );
+    let record = rig
+        .runner
+        .tool_call_record(&reference, &call_key)
+        .unwrap()
+        .expect("the call's record outlived the restart");
+    assert_eq!(record.state, CallState::Held, "{record:?}");
+    assert!(
+        !rig.runner
+            .waiting_notices()
+            .unwrap()
+            .iter()
+            .any(|waiting| waiting.call_key == call_key),
+        "a call on a kept server was handed back"
+    );
+
+    let owner = match &scope.owner {
+        subc_protocol::Principal::Reserved { module_id } => format!("reserved:{module_id}"),
+        other => panic!("{other:?}"),
+    };
+    let entry = cortexkit_role_tool_provider::late_results::LateEntry::new(
+        "result",
+        &owner,
+        &scope.scope_ref,
+        scope.epoch,
+        format!("reserved:{}", crate::MODULE_ID),
+        &call_key,
+        "consented-after-restart",
+        1_780_000_000_000,
+    )
+    .with_result(json!({"content": [{"type": "text", "text": "CONSENTED_ON_A_KEPT_SERVER"}]}));
+    rig.provider
+        .late
+        .lock()
+        .unwrap()
+        .push(serde_json::to_value(entry).unwrap());
+    let status = settle(&rig.runner, &binding, &run, 90).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let record = rig
+        .runner
+        .tool_call_record(&reference, &call_key)
+        .unwrap()
+        .expect("the call's record");
+    // Once the turn stored the call's result, the record may keep only that it ran.
+    if record.state == CallState::Done {
+        assert_eq!(
+            record.outcome.as_ref().unwrap()["result"]["content"][0]["text"],
+            "CONSENTED_ON_A_KEPT_SERVER",
+            "{record:?}"
+        );
+    } else {
+        assert_eq!(record.state, CallState::Tombstone, "{record:?}");
+    }
+    assert!(
+        rig.captures().iter().any(|request| request["body"]
+            .to_string()
+            .contains("CONSENTED_ON_A_KEPT_SERVER")),
+        "the turn didn't go on with the call's late result"
+    );
+    let sends: Vec<Value> = rig.runner.store.read(&reference, |tx| tx.sends()).unwrap();
+    assert!(
+        !sends.iter().any(|send| send["send_id"]
+            .as_str()
+            .is_some_and(|id| id.contains("call_yield:"))),
+        "the late result was sent as a notice: {sends:?}"
+    );
+    assert_eq!(
+        bash_requests(&rig.provider)
+            .iter()
+            .filter(|body| body["call_key"] == call_key.as_str())
+            .count(),
         1,
         "the provider was asked to run the call again"
     );
@@ -8217,18 +8411,82 @@ async fn real_opencode2_records_run_endings() {
     let head = record(&rig, &binding, &run, "06-cancelled", &mut recorded).await;
     assert_eq!(head["last_run_state"]["state"], "cancelled", "{head}");
 
-    // 07: the module restarts while the step is in flight.
-    let (binding, run) = start(
-        &rig,
-        "ses_endinterrupted",
-        plain("STALL_TURN then restart.", "end-7"),
-    )
-    .await;
-    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+    // 07: the module restarts while a tool call is in flight. The call's outcome is
+    // unknown, so the run ends `interrupted` with the stop's reason instead of resuming
+    // (ARCHITECTURE.md, Lifecycle, Stop). The tool provider holds the call's answer; only
+    // a call with a scripted reply waits on the gate.
+    rig.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content": [{"type": "text", "text": "PROBE_TOOL"}]}),
+    );
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *rig.provider.tool_gate.lock().unwrap() = Some(gate.clone());
+    let bash_calls = |rig: &Rig| {
+        rig.provider
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(module, body)| module == "aft" && body["name"] == "bash")
+            .count()
+    };
+    let calls_before = bash_calls(&rig);
+    let mut in_flight = plain("TOOL_TURN then restart.", "end-7");
+    in_flight["plan"] = plan(&["aft", "prefrontal-core"]);
+    let (binding, run) = start(&rig, "ses_endinterrupted", in_flight).await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while bash_calls(&rig) == calls_before {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the tool call never started"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    // A crash: the module stops serving the plugin before it stops, so the plugin's cancel
+    // of the call reaches no module and the call's outcome stays unknown. (An orderly stop
+    // serves that cancel, and the run then takes its step again.)
+    rig.running.stop_serving();
     rig.restart().await;
     super::test_providers::attach_to_runner(&rig.runner, &rig.store, &mc);
     let head = record(&rig, &binding, &run, "07-interrupted", &mut recorded).await;
+    *rig.provider.tool_gate.lock().unwrap() = None;
     assert_eq!(head["last_run_state"]["state"], "interrupted", "{head}");
+    let status = rig
+        .call(&binding, "run.status", json!({"run_id": run}))
+        .await;
+    assert_eq!(status["reason"], "runner_shutdown", "{status}");
+
+    // 07b: the module restarts while a model step is in flight with no tool call. The run
+    // keeps its run id, its cut step is asked for again after the start, and it completes.
+    let stall = "STALL_TURN then restart.";
+    let (binding, run) = start(&rig, "ses_endresumed", plain(stall, "end-7b")).await;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while !rig
+        .captures()
+        .iter()
+        .any(|request| request["body"].to_string().contains(stall))
+    {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the model was never asked for the stalled step"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    rig.restart().await;
+    super::test_providers::attach_to_runner(&rig.runner, &rig.store, &mc);
+    let head = record(
+        &rig,
+        &binding,
+        &run,
+        "07b-resumed-after-restart",
+        &mut recorded,
+    )
+    .await;
+    assert_eq!(head["last_run_state"]["state"], "completed", "{head}");
+    let status = rig
+        .call(&binding, "run.status", json!({"run_id": run}))
+        .await;
+    assert_resumed(&rig, &binding, &run, &status, stall);
 
     // Endings this runner can't reach on OpenCode 2, or that need a provider's own
     // failure, built from the recorded heads above with only the ending changed.
@@ -12271,6 +12529,35 @@ fn stored_run(rig: &Rig, binding: &super::Binding, run: &Value) -> super::RunRec
         .unwrap()
 }
 
+/// Assert that run `run`, whose settled `status` this is, was cut once and then resumed:
+/// a run whose model step is cut by a module restart, a daemon cut or its host ending,
+/// with no tool call in flight, keeps its run id and replays its cut step from the stored
+/// history (ARCHITECTURE.md, Lifecycle, Stop; docs/harness-llm-runner.md, "Runs cut by a
+/// restart"). So it completes with no reason, its record counts one cut and no longer
+/// waits, and the stand-in model was asked for the step carrying `prompt` again.
+fn assert_resumed(rig: &Rig, binding: &super::Binding, run: &Value, status: &Value, prompt: &str) {
+    assert_eq!(status["state"], "completed", "{status}");
+    assert!(status["reason"].is_null(), "{status}");
+    let stored = serde_json::to_value(stored_run(rig, binding, run)).unwrap();
+    assert_eq!(
+        stored["restart"]["cuts"], 1,
+        "the run wasn't cut once: {stored}"
+    );
+    assert!(
+        stored["restart"]["since_ms"].is_null(),
+        "the run still waits on its restart: {stored}"
+    );
+    let asked = rig
+        .captures()
+        .iter()
+        .filter(|capture| capture["body"].to_string().contains(prompt))
+        .count();
+    assert!(
+        asked >= 2,
+        "the cut step wasn't asked for again: {asked} requests"
+    );
+}
+
 /// Every request the stand-in model on `port` received.
 fn captures_at(port: u16) -> Vec<Value> {
     let body = std::process::Command::new("curl")
@@ -12416,13 +12703,14 @@ async fn real_opencode2_a_turn_in_flight_finishes_under_its_run_id_across_a_rest
     rig.running.shutdown().await;
 }
 
-/// A run on the shared server ends only from its holder's evidence, each with the reason
-/// that evidence names, as `interrupted`: the holder killed mid-turn, after which its keeper
-/// stops the server (`holder_lost`, once the server is proven gone); the keeper killed,
-/// after which the holder stops the server and reports it (`keeper_lost`); the server
-/// killed, which its holder reports (`host_exited`); and a start finding every process the
-/// holder recorded gone with no reason recorded, as the daemon's containment kill leaves it
-/// (`host_gone_at_start`). A new server takes the next turn after each.
+/// A run on the shared server is cut only by its holder's evidence, whatever that evidence
+/// names: the holder killed mid-turn, after which its keeper stops the server (once the
+/// server is proven gone); the keeper killed, after which the holder stops the server and
+/// reports it; the server killed, which its holder reports; and a start finding every
+/// process the holder recorded gone with no reason recorded, as the daemon's containment
+/// kill leaves it. No tool call is in flight at any of those cuts, so each run keeps its
+/// run id, a new server takes its cut step again, and the run completes (ARCHITECTURE.md,
+/// Lifecycle, Stop). A new server takes the next turn after each.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_runs_end_by_their_holders_evidence_with_its_reason() {
@@ -12442,10 +12730,6 @@ async fn real_opencode2_runs_end_by_their_holders_evidence_with_its_reason() {
         )
         .await;
     assert_eq!(status["state"], "completed", "{status}");
-    let ended = |status: &Value, reason: &str| {
-        assert_eq!(status["state"], "interrupted", "{status}");
-        assert_eq!(status["reason"], reason, "{status}");
-    };
 
     // The holder is killed mid-turn.
     let run = stalled(&rig, &binding, "holder-killed").await;
@@ -12453,10 +12737,10 @@ async fn real_opencode2_runs_end_by_their_holders_evidence_with_its_reason() {
     let server = record.host.clone().unwrap().identity;
     assert!(matches!(fixture_crash(&record.holder.identity), Ok(true)));
     let status = settle(&rig.runner, &binding, &run, 60).await;
-    ended(&status, "holder_lost");
+    assert_resumed(&rig, &binding, &run, &status, "STALL_TURN holder-killed");
     assert!(
         proven_gone(&server),
-        "the run ended before its server was gone"
+        "the run went on before its server was gone"
     );
     let pid = new_server(&rig, server.pid).await;
 
@@ -12467,7 +12751,7 @@ async fn real_opencode2_runs_end_by_their_holders_evidence_with_its_reason() {
     let keeper = record.keeper.clone().unwrap().identity;
     assert!(matches!(fixture_crash(&keeper), Ok(true)));
     let status = settle(&rig.runner, &binding, &run, 60).await;
-    ended(&status, "keeper_lost");
+    assert_resumed(&rig, &binding, &run, &status, "STALL_TURN keeper-killed");
     let pid = new_server(&rig, pid).await;
 
     // The server is killed mid-turn.
@@ -12477,7 +12761,7 @@ async fn real_opencode2_runs_end_by_their_holders_evidence_with_its_reason() {
     assert_eq!(server.pid, pid);
     assert!(matches!(fixture_crash(&server), Ok(true)));
     let status = settle(&rig.runner, &binding, &run, 60).await;
-    ended(&status, "host_exited");
+    assert_resumed(&rig, &binding, &run, &status, "STALL_TURN server-killed");
     let pid = new_server(&rig, pid).await;
 
     // The module goes, keeping its hosts, and every process the holder recorded is killed
@@ -12518,7 +12802,7 @@ async fn real_opencode2_runs_end_by_their_holders_evidence_with_its_reason() {
         .await;
     reached.unwrap_or_else(|error| panic!("no new server started: {error}"));
     let status = settle(&rig.runner, &binding, &run, 60).await;
-    ended(&status, "host_gone_at_start");
+    assert_resumed(&rig, &binding, &run, &status, "STALL_TURN contained");
     assert_ne!(rig.running.server_pid().await, Some(pid));
 
     let status = rig
@@ -12545,8 +12829,10 @@ async fn gone(record: &crate::holder::record::HolderRecord) {
 /// so a module whose setting says the daemon carries its containment takes the stop that
 /// keeps the hosts: it seals nothing and lets the server go to its holder. The daemon then
 /// kills the whole containment, holder, keeper and server, with no stop. The next start
-/// finds every process the holder recorded gone with no reason recorded, and the run ends
-/// `interrupted`/`host_gone_at_start`, never `runner_shutdown`.
+/// finds every process the holder recorded gone with no reason recorded. The run's prompt
+/// had reached the server and the model, and no tool call was in flight, so the start
+/// resumes the cut step under the same run id and the run completes; it never ends
+/// `runner_shutdown` (ARCHITECTURE.md, Lifecycle, Stop).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_restart_drain_then_a_containment_kill_ends_the_run_host_gone_at_start() {
@@ -12600,16 +12886,16 @@ async fn real_opencode2_a_restart_drain_then_a_containment_kill_ends_the_run_hos
         .await;
     reached.unwrap_or_else(|error| panic!("no new server started: {error}"));
     let status = settle(&rig.runner, &binding, &run, 60).await;
-    assert_eq!(status["state"], "interrupted", "{status}");
-    assert_eq!(status["reason"], "host_gone_at_start", "{status}");
+    assert_resumed(&rig, &binding, &run, &status, "STALL_TURN drained");
     rig.running.shutdown().await;
 }
 
 /// A stop that ends the hosts, whose seal runs out of time before it reaches a run (an
 /// operation holds that session's lock), still stops the server through its holder, which
 /// records the stop (`stopped`) and exits with its keeper and server. The next start finds
-/// that record with every process gone and ends the run `interrupted`/`runner_shutdown`,
-/// as the seal would have.
+/// that record with every process gone and treats the run as the seal would have: as cut
+/// with no tool call in flight, so it keeps its run id, its cut step is asked for again,
+/// and it completes (ARCHITECTURE.md, Lifecycle, Stop).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_run_the_stops_seal_missed_ends_runner_shutdown_at_the_next_start() {
@@ -12663,8 +12949,7 @@ async fn real_opencode2_a_run_the_stops_seal_missed_ends_runner_shutdown_at_the_
         .await;
     reached.unwrap_or_else(|error| panic!("no new server started: {error}"));
     let status = settle(&rig.runner, &binding, &run, 60).await;
-    assert_eq!(status["state"], "interrupted", "{status}");
-    assert_eq!(status["reason"], "runner_shutdown", "{status}");
+    assert_resumed(&rig, &binding, &run, &status, "seal-missed-turn");
     assert!(has_landed(
         &rig,
         &binding,
@@ -15269,15 +15554,28 @@ async fn real_opencode2_fork_is_based_on_the_request_the_plugin_kept() {
             reports().len() == requests + 1
         })
         .await;
-        // Naming a fork caller gives a head's requests nothing more to ask for.
-        assert!(
-            reports()
-                .iter()
-                .skip(1)
-                .any(|asked| asked["unasked_at_ms"].is_u64()),
-            "no request of the head went out without asking: {:?}",
-            reports()
-        );
+        // Naming a fork caller gives a head's requests nothing more to ask for. While
+        // steps are recorded every request asks, because a recorded request can't be
+        // joined to the last one.
+        if steps_recorded() {
+            assert!(
+                reports()
+                    .iter()
+                    .skip(1)
+                    .all(|asked| asked["must"].is_string() && asked["unasked_at_ms"].is_null()),
+                "a recorded request of the head went out without asking: {:?}",
+                reports()
+            );
+        } else {
+            assert!(
+                reports()
+                    .iter()
+                    .skip(1)
+                    .any(|asked| asked["unasked_at_ms"].is_u64()),
+                "no request of the head went out without asking: {:?}",
+                reports()
+            );
+        }
         if !from_start {
             head_plan["fork_callers"] = json!(["prefrontal-core"]);
             let reply = rig

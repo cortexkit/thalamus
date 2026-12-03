@@ -93,13 +93,20 @@ async fn opencode_move_and_return(rebuild: bool) {
     assert_ne!(from.project_root().unwrap(), folder);
     let source_host = source.running.host().clone();
     let destination_host = receiver.running.host().clone();
+    // Both servers run the executable under test, so each must report the version that
+    // executable prints; the fixture runs against whichever OpenCode version is staged.
+    let under_test = source_host.executable_version().await.unwrap();
+    assert_eq!(
+        destination_host.executable_version().await.unwrap(),
+        under_test
+    );
     for host in [&source_host, &destination_host] {
         let client = host.running_client().await.unwrap();
         assert_eq!(
             crate::agent_streams::server::client_version(&client)
                 .await
                 .unwrap(),
-            "2.4.3"
+            under_test
         );
     }
     let surface = plan(&["aft", "prefrontal-core"]);

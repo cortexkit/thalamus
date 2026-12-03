@@ -138,12 +138,20 @@ async fn real_opencode2_a_marker_after_a_killed_servers_reply_answers_its_rows()
         .unwrap()
         .success());
     new_server(&rig, pid).await;
+    // No tool call was in flight, so the run keeps its run id and the new server takes
+    // the cut step again (ARCHITECTURE.md, Lifecycle, Stop).
     let status = settle(&rig.runner, &binding, &run, 60).await;
-    assert_eq!(status["state"], "interrupted", "{status}");
+    assert_resumed(
+        &rig,
+        &binding,
+        &run,
+        &status,
+        "SLOW_STREAM before the server dies.",
+    );
 
-    // The new server holds the killed server's reply unfinished. The runner asks for the
-    // marker again once it stores that reply, and the idle session lets OpenCode write it
-    // at once: after the cut-off reply, before any turn could finish it.
+    // The new server holds the killed server's reply. The resumed step ran on it and the
+    // runner asked for the marker again once the session was idle, so OpenCode wrote the
+    // marker after the cut-off reply.
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
     let marker = loop {
         rig.running.driver().bring_in(&native).await.unwrap();
@@ -165,11 +173,6 @@ async fn real_opencode2_a_marker_after_a_killed_servers_reply_answers_its_rows()
     assert!(
         at(&cut) < at(&marker),
         "the marker is not after the cut-off reply"
-    );
-    assert!(
-        !now[at(&cut)]["time"]["completed"].is_number(),
-        "the cut-off reply was finished before its marker: {}",
-        now[at(&cut)]
     );
 
     // The next turn's request starts from the marker, and must run.

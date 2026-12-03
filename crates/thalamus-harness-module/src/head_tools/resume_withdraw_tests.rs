@@ -271,3 +271,36 @@ async fn inherited_dispatch_does_not_collect_a_late_result_before_custody_is_kno
     hosted.late_result(&record.call_key, "LATE RESULT");
     assert_inherited_dispatch_stays_fenced(&hosted, &record).await;
 }
+
+/// A host that asks again for an inherited unanswered call outlived the restart (a run the
+/// restart cut has no host left to ask), so the call is taken up at that ask as startup
+/// took it up before restart resume: one that changes things is withdrawn from its
+/// provider and answered that it did not run, and it never runs.
+#[tokio::test(start_paused = true)]
+async fn a_host_asking_again_for_an_inherited_dispatch_has_it_withdrawn() {
+    let hosted = hosted().await;
+    let call = bash("call_asked_again", json!({"command":"touch notes"}));
+    let record = seed(&hosted, &call, &scope(&hosted));
+    hosted
+        .provider
+        .withdraw_replies
+        .lock()
+        .unwrap()
+        .insert("aft".into(), [Ok(json!({"answer":"withdrawn"}))].into());
+    let tools = hosted.restarted();
+    // Nothing is taken up before the host asks.
+    tokio::time::sleep(Duration::from_secs(8)).await;
+    assert!(withdraws(&hosted).is_empty());
+    let answer = wait(&hosted, &tools, &call).await;
+    assert_eq!(answer["result"]["code"], "call_not_run", "{answer}");
+    assert_eq!(
+        withdraws(&hosted),
+        vec![json!({"name":"tool.withdraw", "arguments": {
+            "call_key":record.provider_key, "carrier":format!("reserved:{}", crate::MODULE_ID)
+        }})]
+    );
+    assert_eq!(hosted.runs("bash"), 0);
+    let saved = hosted.record(&record.call_key).unwrap();
+    assert_eq!(saved.state, CallState::Done);
+    assert_eq!(saved.outcome.as_ref(), Some(&answer["result"]));
+}

@@ -215,6 +215,15 @@ fn sent_before_restore() -> Value {
     json!({"result": {"outcome": "outcome_unknown", "code": "store_restored", "message": LOST}})
 }
 
+/// The answer of a new call of a step a restart cut: it is never sent, so it never ran.
+fn cut_by_restart() -> Value {
+    json!({"result": Outcome::ProviderError {
+        code: "call_not_run".into(),
+        message: "A restart cut the step that asked for this call before it was sent, so it did not run and is safe to repeat.".into(),
+        detail: Value::Null,
+    }})
+}
+
 /// What a call's record answers, or `None` while the call is still out.
 fn answer_of(record: &ToolCallRecord) -> Option<Value> {
     match record.state {
@@ -634,11 +643,16 @@ impl HeadTools {
             dispatches: 1,
             withdrawal: None,
         };
-        match self.runner.record_tool_call(reference, &record) {
-            Ok(true) => {}
-            Ok(false) => {
+        match self.runner.record_new_tool_call(reference, &record, step) {
+            Ok(crate::runner::NewCall::Recorded) => {}
+            Ok(crate::runner::NewCall::AlreadyRecorded) => {
                 self.unclaim_keyed(&map_key, settled, &answer, None);
                 return Ok(None);
+            }
+            Ok(crate::runner::NewCall::CutByRestart) => {
+                let reply = cut_by_restart();
+                self.unclaim_keyed(&map_key, settled, &answer, Some(reply.clone()));
+                return Ok(Some(reply));
             }
             Err(_) => {
                 let reply = json!({"accepted": false, "reason": "shim_unavailable"});
@@ -723,6 +737,19 @@ impl HeadTools {
             } else {
                 json!({"pending": true})
             });
+        }
+        // An earlier run of the module sent the call, and startup left it alone while it
+        // couldn't tell whether the host outlived the restart: a run the restart cut has
+        // its unanswered calls settled by the cut's seal instead (`Runner::seal_restart_cut`).
+        // A host asking for the call again did outlive it, so the call is taken up now as
+        // startup took it up before restart resume: a read-only call is resent below, any
+        // other is withdrawn from its provider here.
+        if self.runner.resume_after_restart()
+            && record.state == CallState::Dispatched
+            && !pure(record)
+        {
+            let answer = self.take_up_inherited(reference.to_owned(), record.clone(), false)?;
+            return self.answer_of_wait(&map_key, answer, until).await;
         }
         // An earlier run of the module sent the call, and its provider's direct answer
         // went with that run. One its provider never said it holds is lost: a read-only
@@ -1692,40 +1719,56 @@ impl HeadTools {
                 continue;
             }
             if record.state == CallState::Dispatched || pending {
-                let map_key = (reference.clone(), record.call_key.clone());
-                let Ok((settled, answer, cancelled)) =
-                    self.claim(&map_key, Fingerprint::of_record(&record))
-                else {
-                    continue;
-                };
-                self.forget_uncollected(map_key.clone(), answer.clone());
-                let tools = self.clone();
-                tokio::spawn(async move {
-                    if !pending && pure(&record) {
-                        let taken_up = tools
-                            .resend_or_lose(
-                                None,
-                                &reference,
-                                &record,
-                                settled,
-                                cancelled,
-                                Recovery::Restart,
-                            )
-                            .await;
-                        if taken_up != Some(true) {
-                            tools.release(&map_key, &answer);
-                        }
-                    } else {
-                        tools
-                            .resume_unanswered(reference, record, settled, Recovery::Restart)
-                            .await;
-                    }
-                });
+                self.take_up_inherited(reference, record, pending);
             } else {
                 self.attach(&reference, &record);
             }
         }
         self.resume_notices(&host);
+    }
+
+    /// Take up `record`, an unanswered call an earlier run of the module sent (or whose
+    /// withdrawal it left `pending`): resend it if it is read-only, otherwise ask its
+    /// provider to withdraw it, and settle its record with the outcome. Answers the
+    /// channel the outcome comes on, or `None` when this instance already waits on the
+    /// call or the key couldn't be claimed.
+    fn take_up_inherited(
+        self: &Arc<Self>,
+        reference: String,
+        record: ToolCallRecord,
+        pending: bool,
+    ) -> Option<watch::Receiver<Option<Value>>> {
+        let map_key = (reference.clone(), record.call_key.clone());
+        let Ok((settled, answer, cancelled)) =
+            self.claim(&map_key, Fingerprint::of_record(&record))
+        else {
+            return None;
+        };
+        self.forget_uncollected(map_key.clone(), answer.clone());
+        let tools = self.clone();
+        let waiting = answer.clone();
+        tokio::spawn(async move {
+            if !pending && pure(&record) {
+                let taken_up = tools
+                    .resend_or_lose(
+                        None,
+                        &reference,
+                        &record,
+                        settled,
+                        cancelled,
+                        Recovery::Restart,
+                    )
+                    .await;
+                if taken_up != Some(true) {
+                    tools.release(&map_key, &answer);
+                }
+            } else {
+                tools
+                    .resume_unanswered(reference, record, settled, Recovery::Restart)
+                    .await;
+            }
+        });
+        Some(waiting)
     }
 
     /// Wait again for the late result of every call an earlier run of the module handed

@@ -498,6 +498,35 @@ fn cut_through(tx: &store::Tx<'_>, run: &RunRecord) -> rusqlite::Result<Option<S
     }
 }
 
+/// Whether a tool call of host message `step` (its key's prefix, when it has one) must not
+/// be sent because a restart cut the step it belongs to. That holds while a run of the
+/// session waits on its restart and its host hasn't yet been asked to take the cut step
+/// again: no call of the session can belong to anything but the cut step then. It holds
+/// too for a call of a message the restart left out, such as the reply the cut step was
+/// writing. The seal let the run resume because no call of the cut step had reached its
+/// provider; sending one now would run it, and the resumed step would ask for it again.
+pub(super) fn fences_new_call(tx: &store::Tx<'_>, step: Option<&str>) -> rusqlite::Result<bool> {
+    let waiting = tx.live_runs::<RunRecord>()?.iter().any(|run| {
+        run.restart
+            .as_ref()
+            .is_some_and(|restart| restart.since_ms.is_some() && restart.trigger.is_none())
+    });
+    if waiting {
+        return Ok(true);
+    }
+    let Some(step) = step else {
+        return Ok(false);
+    };
+    // Read only the one member, as `Runner::excluded_host_messages` does.
+    Ok(tx
+        .session_projection::<(
+            Option<std::collections::BTreeSet<String>>,
+            serde::de::IgnoredAny,
+        )>(&["$.excluded_message_ids", "$.lineage"])?
+        .and_then(|(excluded, _)| excluded)
+        .is_some_and(|excluded| excluded.contains(step)))
+}
+
 fn indeterminate_calls(
     tx: &store::Tx<'_>,
     run: &RunRecord,
@@ -593,6 +622,61 @@ mod tests {
             .unwrap();
         assert_eq!(status["state"], "interrupted", "{status}");
         assert_eq!(status["reason"], "restart_expired");
+    }
+
+    /// A new tool call for a session whose run a restart cut, written while the run waits
+    /// to take its step again, is never recorded, so it is never sent: the seal let the
+    /// run resume because no call of the cut step had reached its provider. A call of a
+    /// run no restart cut is recorded as usual.
+    #[tokio::test]
+    async fn a_new_call_of_a_cut_run_is_refused_in_the_write_that_would_record_it() {
+        let call = |key: &str| store::tool_call_records::ToolCallRecord {
+            tool_route: None,
+            call_key: key.into(),
+            tool_call_id: "call_1".into(),
+            incarnation: "this-instance".into(),
+            provider: "aft".into(),
+            tool: "bash".into(),
+            schema_pin: "pin".into(),
+            args_digest: "digest".into(),
+            args: None,
+            execution_mode: Some("mutating".into()),
+            scope: "{}".into(),
+            deadline_at: u64::MAX / 2,
+            state: store::tool_call_records::CallState::Dispatched,
+            outcome: None,
+            provider_key: key.into(),
+            dispatches: 1,
+            withdrawal: None,
+        };
+        let uncut = fixture();
+        let (_, reference, _) = started(&uncut).await;
+        assert_eq!(
+            uncut
+                .runner
+                .record_new_tool_call(&reference, &call("msg_on/call_1"), Some("msg_on"))
+                .unwrap(),
+            crate::runner::NewCall::Recorded
+        );
+
+        let f = fixture();
+        let (_, reference, _) = started(&f).await;
+        f.runner
+            .seal_session_restart(&reference, "host_exited")
+            .await
+            .unwrap();
+        assert!(f.runner.waits_for_restart(&reference).unwrap());
+        assert_eq!(
+            f.runner
+                .record_new_tool_call(&reference, &call("msg_cut/call_1"), Some("msg_cut"))
+                .unwrap(),
+            crate::runner::NewCall::CutByRestart
+        );
+        assert!(f
+            .runner
+            .tool_call_record(&reference, "msg_cut/call_1")
+            .unwrap()
+            .is_none());
     }
 
     #[tokio::test]

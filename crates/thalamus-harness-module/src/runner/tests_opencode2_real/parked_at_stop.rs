@@ -2,8 +2,8 @@
 //! session's inbox, which the next server opens too. The next module instance reaches the
 //! new server before it ends the old server's runs, withdraws each such prompt there, and
 //! hands it over again itself: it runs once, in order, as its own send's run. A steer parked
-//! for a turn the stop ended starts a run of its own. A prompt the old server stored is
-//! left alone, and a restart that keeps the server changes nothing.
+//! for a turn the stop cut goes into that turn's run when the run resumes. A prompt the old
+//! server stored is left alone, and a restart that keeps the server changes nothing.
 use super::*;
 use crate::runner::{host::AdmissionPause, send::ACCEPTED_OBSERVATION_PAUSES};
 
@@ -301,9 +301,11 @@ async fn real_opencode2_an_instance_dying_before_the_old_runs_end_leaves_them_to
     pause.go.notify_one();
 }
 
-/// A steer parked for a turn the server's stop ended starts a run of its own and runs once.
+/// A steer parked for a turn the server's stop cut runs once, in that turn's run: the run
+/// was cut with no tool call in flight, so it keeps its run id and takes its cut step again
+/// after the relaunch (ARCHITECTURE.md, Lifecycle, Stop), and the steer goes in at a step.
 /// The turn's own prompt, which the server had stored, is left alone: it isn't withdrawn or
-/// handed over again, and its run ends with the server.
+/// handed over again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_steer_parked_at_a_server_stop_starts_its_own_run() {
@@ -355,14 +357,20 @@ async fn real_opencode2_a_steer_parked_at_a_server_stop_starts_its_own_run() {
     assert_eq!(after["state"], "completed", "{after}");
 
     let stalled_run = ended(&rig, &binding, &stalled["run_id"]).await;
-    assert_eq!(stalled_run["state"], "interrupted", "{stalled_run}");
+    assert_resumed(
+        &rig,
+        &binding,
+        &stalled["run_id"],
+        &stalled_run,
+        "STALL_TURN Long turn.",
+    );
     let steer_send = rig
         .call(&binding, "session.send_status", json!({"send_id": "steer"}))
         .await;
-    assert_eq!(steer_send["delivered"]["as"], "turn", "{steer_send}");
-    assert_ne!(steer_send["run_id"], stalled["run_id"], "{steer_send}");
-    let steer_run = ended(&rig, &binding, &steer_send["run_id"]).await;
-    assert_eq!(steer_run["state"], "completed", "{steer_run}");
+    // The stalled run kept its run id across the stop and took its cut step again, so the
+    // steer parked for it went into that run at a step, not into a run of its own.
+    assert_eq!(steer_send["delivered"]["as"], "step", "{steer_send}");
+    assert_eq!(steer_send["run_id"], stalled["run_id"], "{steer_send}");
     let stalled_send = rig
         .call(
             &binding,
@@ -379,18 +387,28 @@ async fn real_opencode2_a_steer_parked_at_a_server_stop_starts_its_own_run() {
         steer_asked[0] < after_asked[0],
         "{steer_asked:?} {after_asked:?}"
     );
-    assert_eq!(
-        asked(&rig, from, "STALL_TURN Long turn.").len(),
-        1,
-        "the stored prompt was handed over again"
-    );
+    // The resumed step asks for the stored prompt again from the stored history; the server
+    // must still hold that prompt once, not a copy handed over again.
+    let stored_prompts = server_api(
+        &rig,
+        "GET",
+        &format!("/api/session/{native}/message?order=asc&limit=200"),
+        None,
+    )["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|row| row["type"] == "user" && row.to_string().contains("STALL_TURN Long turn."))
+        .count();
+    assert_eq!(stored_prompts, 1, "the stored prompt was handed over again");
     // The steer never went in with a tool result: no request carried a tool message.
     assert!(rig
         .captures()
         .iter()
         .skip(from)
         .all(|request| !request.to_string().contains("\"role\":\"tool\"")));
-    assert_eq!(runs(&rig, &binding), 4, "a run no send owns appeared");
+    // The first turn, the stalled run (with the steer) and the turn after the relaunch.
+    assert_eq!(runs(&rig, &binding), 3, "a run no send owns appeared");
     rig.running.shutdown().await;
 }
 
