@@ -99,6 +99,7 @@ async fn decide(compaction: &Compaction, rows: &[Value]) -> (Vec<Entry>, (bool, 
         .decide_omissions(
             SESSION,
             &[("reply", &rows[1])].into(),
+            &std::collections::HashSet::new(),
             &mut entries,
             None,
             None,

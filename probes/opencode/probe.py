@@ -171,6 +171,14 @@ class Mock(BaseHTTPRequestHandler):
             with Mock.incomplete_streams_lock:
                 incomplete = key not in Mock.incomplete_streams
                 Mock.incomplete_streams.add(key)
+        # Cut a tool call's stream once per session and prompt: a step the module resends
+        # after the host was replaced is then answered, so the run can finish.
+        cut_tool_stream = False
+        if "CUT_DURING_TOOL_STREAM" in asked:
+            key = ("tool-stream", headers.get("x-opencode-session-id", headers.get("x-session-id")), asked)
+            with Mock.incomplete_streams_lock:
+                cut_tool_stream = key not in Mock.incomplete_streams
+                Mock.incomplete_streams.add(key)
         if "RETRY_ONCE_TURN" in asked:
             with Mock.incomplete_streams_lock:
                 first = not Mock.overloaded_once
@@ -343,7 +351,7 @@ class Mock(BaseHTTPRequestHandler):
         self.send_response(200)
         if body.get("stream"):
             self.send_header("Content-Type", "text/event-stream")
-            if "CUT_DURING_TOOL_STREAM" in asked:
+            if cut_tool_stream:
                 self.end_headers()
                 # The host stores the tool-input start but cannot execute it until the
                 # model finishes the call. The test kills the host in that interval.

@@ -192,7 +192,7 @@ pub fn entry(
         .and_then(|stamp| async_nats::datetime::parse_rfc3339(stamp).ok())
         .and_then(|stamp| u64::try_from(stamp.unix_timestamp_nanos().div_euclid(1_000_000)).ok())
         .ok_or_else(|| unreadable("row has no readable timestamp"))?;
-    let parts = if host_role == "toolResult" {
+    let mut parts = if host_role == "toolResult" {
         Vec::new()
     } else {
         let blocks = journal::parts(row).map_err(|_| unreadable("row content is malformed"))?;
@@ -201,6 +201,13 @@ pub fn entry(
             .filter_map(|(key, block)| part(role.clone(), mid, key, block, results, known))
             .collect()
     };
+    // Parts the extension leaves out of every request: those of a reply a restart left
+    // behind (`Known::omitted`).
+    if let Some(omitted) = known.omitted.get(mid) {
+        for part in &mut parts {
+            part.omitted = omitted.contains(&part.id);
+        }
+    }
     let notice = match role {
         Role::User => known.notices.get(mid).cloned(),
         _ => None,
@@ -242,7 +249,7 @@ pub fn inputs<'a>(
     results: &Results<'a>,
 ) -> InputsRef<'a> {
     InputsRef {
-        omitted: None,
+        omitted: known.omitted.get(mid),
         host_parts: None,
         host_frames: None,
         sent: false,

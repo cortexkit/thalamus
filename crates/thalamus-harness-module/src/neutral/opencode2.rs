@@ -116,6 +116,14 @@ pub fn entry(
         "assistant" => (Role::Assistant, assistant_parts(row, known)),
         _ => return Err(unreadable("message type this runner doesn't know")),
     };
+    // Parts the host leaves out of its requests: unrun calls of a cut reply, and every
+    // part of a message a restart left behind (`Known::omitted`).
+    let mut parts = parts;
+    if let Some(omitted) = known.omitted.get(id) {
+        for part in &mut parts {
+            part.omitted = omitted.contains(&part.id);
+        }
+    }
     let written_at = row["time"]["created"]
         .as_u64()
         .ok_or_else(|| unreadable("message has no creation time"))?;
@@ -299,13 +307,7 @@ fn assistant_parts(row: &Value, known: &Known) -> Vec<Part> {
             _ => continue,
         };
         let id = index.to_string();
-        let omitted = known
-            .omitted
-            .get(row["id"].as_str().unwrap_or_default())
-            .is_some_and(|parts| parts.contains(&id));
-        let mut part = Part::new(id, body).with_seal(seal(&item["native"]));
-        part.omitted = omitted;
-        out.push(part);
+        out.push(Part::new(id, body).with_seal(seal(&item["native"])));
     }
     out
 }

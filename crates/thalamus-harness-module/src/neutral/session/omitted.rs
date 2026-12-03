@@ -121,12 +121,14 @@ impl Compaction {
             .map_err(|error| error.to_string())
     }
 
-    /// Decide for rows known to be final, with the window already numbered.
+    /// Decide for rows known to be final, with the window already numbered. Every part of
+    /// a row in `left_behind` is omitted: the host's requests leave out the whole message.
     /// A decision and any resulting notice obligation commit together.
     pub(crate) async fn decide_omissions(
         &self,
         session_ref: &str,
         candidates: &HashMap<&str, &Value>,
+        left_behind: &HashSet<&str>,
         entries: &mut [Entry],
         base: Option<&WindowBase>,
         lineage: Option<&str>,
@@ -154,7 +156,10 @@ impl Compaction {
         let mut renumber_from = None;
         for (position, entry) in entries.iter_mut().enumerate() {
             let row = candidates.get(entry.mid.as_str());
-            let omitted = row.filter(|_| declared).map(|row| replay_omissions(row));
+            let left = declared && left_behind.contains(entry.mid.as_str());
+            let omitted = row
+                .filter(|_| declared && !left)
+                .map(|row| replay_omissions(row));
             let old = stored.get(&entry.mid);
             for part in &mut entry.parts {
                 let number = part.tag.unwrap_or(previous.saturating_add(1));
@@ -166,6 +171,7 @@ impl Compaction {
                     _ => {
                         let index = part.id.parse::<usize>().ok();
                         if declared
+                            && !left
                             && old == Some(Decision::Running)
                             && matches!(&part.body, PartBody::Tool(tool) if tool.status == ToolStatus::Running)
                         {
@@ -174,13 +180,14 @@ impl Compaction {
                             continue;
                         }
                         let mut may_omit = number > highest
-                            && index.is_some_and(|index| {
-                                omitted
-                                    .as_ref()
-                                    .is_some_and(|parts| parts.get(index) == Some(&true))
-                                    && (old != Some(Decision::Running)
-                                        || !ran(&row["content"][index]))
-                            });
+                            && (left
+                                || index.is_some_and(|index| {
+                                    omitted
+                                        .as_ref()
+                                        .is_some_and(|parts| parts.get(index) == Some(&true))
+                                        && (old != Some(Decision::Running)
+                                            || !ran(&row["content"][index]))
+                                }));
                         if may_omit && highest > 0 {
                             // A history rewrite can place the same part at another
                             // position. Its earlier number still protects its identity.

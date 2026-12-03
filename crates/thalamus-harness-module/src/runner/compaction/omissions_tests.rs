@@ -126,3 +126,111 @@ async fn a_failed_newest_reply_is_handed_over_with_its_unrun_call_omitted() {
     assert_eq!(unrun["omitted"], true, "{page}");
     assert!(unrun.get("tag").is_none(), "{page}");
 }
+
+/// A rig whose provider declares omitted parts, set up with one prompt (number 1).
+async fn declared() -> (Rig, String, String) {
+    let mut rig = Rig::new(Shape::Opencode2, Shape::Opencode2.prompt(0, 1_000)).await;
+    rig.mc.unrecorded.store(false, Ordering::Relaxed);
+    rig.mc
+        .provides
+        .lock()
+        .unwrap()
+        .push(COMPACTION_OMITTED_PARTS_PROVIDES.into());
+    let (system, tools) = surface();
+    rig.set_up(&system, &tools).await;
+    assert!(rig.compaction().sessions.has_omitted_declaration(&rig.key));
+    (rig, system, tools)
+}
+
+#[tokio::test]
+async fn messages_a_restart_left_behind_take_no_numbers() {
+    let (mut rig, system, tools) = declared().await;
+    rig.runner.set_resume_after_restart(true);
+    // The reply the server's replacement cut off, with text that a cut reply would
+    // otherwise keep; the module's resume marker; then the resumed step's reply.
+    let cut = json!({"id": mid(1), "type": "assistant", "time": {"created": 2_000},
+    "content": [
+        {"type": "text", "text": "Checking the example."},
+        {"type": "tool", "id": "call_unrun", "name": "bash", "time": {"created": 2_001},
+            "state": {"status": "error", "input": {},
+                "error": {"type": "aborted", "message": "Tool execution interrupted"}}},
+    ]});
+    let marker = json!({"id": mid(2), "type": "user", "time": {"created": 3_000},
+        "text": "[Thalamus resumes the interrupted turn]"});
+    rig.push(cut);
+    rig.push(marker);
+    rig.push(Shape::Opencode2.step(3, 4_000).remove(0));
+    rig.rewrite(|session| {
+        session.excluded_message_ids.insert(mid(1));
+        session.excluded_message_ids.insert(mid(2));
+    });
+    rig.step(&system, &tools).await;
+    rig.runner.compaction_notify(&rig.key).await.unwrap();
+
+    for left in [mid(1), mid(2)] {
+        let entry = first_noticed(&rig, &left);
+        let parts = entry["parts"].as_array().unwrap();
+        assert!(!parts.is_empty(), "{entry}");
+        assert!(
+            parts
+                .iter()
+                .all(|part| part["omitted"] == true && part.get("tag").is_none()),
+            "{entry}"
+        );
+    }
+    // The resumed reply's first part takes the number after the prompt's.
+    let resumed = first_noticed(&rig, &mid(3));
+    assert_eq!(tags(&resumed).first(), Some(&2), "{resumed}");
+}
+
+#[tokio::test]
+async fn a_pi_reply_a_restart_left_behind_takes_no_numbers() {
+    let mut rig = Rig::new(Shape::Pi, Shape::Pi.prompt(0, 1_000)).await;
+    rig.runner.set_resume_after_restart(true);
+    rig.mc.unrecorded.store(false, Ordering::Relaxed);
+    rig.mc
+        .provides
+        .lock()
+        .unwrap()
+        .push(COMPACTION_OMITTED_PARTS_PROVIDES.into());
+    let (system, tools) = surface();
+    rig.set_up(&system, &tools).await;
+    assert!(rig.compaction().sessions.has_omitted_declaration(&rig.key));
+    // The reply the restart cut off, which Pi stores as aborted; the extension's resume
+    // marker, a custom message with no content; then the resumed step.
+    rig.push(super::rig::pi_row(
+        1,
+        2_000,
+        json!({"role": "assistant", "stopReason": "aborted", "timestamp": 2_000,
+            "content": [{"type": "text", "text": "Checking the example."}],
+            "usage": {"input": 10, "output": 3, "cacheRead": 0, "cacheWrite": 0}}),
+    ));
+    rig.push(
+        json!({"type": "custom_message", "id": mid(2), "parentId": mid(1),
+        "timestamp": "2026-11-05T00:00:03.000Z", "customType": "thalamus_resume",
+        "content": "", "display": false}),
+    );
+    rig.push(Shape::Pi.step(3, 4_000).remove(0));
+    rig.rewrite(|session| {
+        session.excluded_message_ids.insert(mid(1));
+        session.excluded_message_ids.insert(mid(2));
+    });
+    rig.step(&system, &tools).await;
+    rig.runner.compaction_notify(&rig.key).await.unwrap();
+    let notices = rig.mc.calls_to("compaction.notice");
+    let entries: Vec<Value> = notices
+        .iter()
+        .filter_map(|notice| notice["params"]["entries"].as_array().cloned())
+        .flatten()
+        .collect();
+    let numbered: Vec<_> = entries
+        .iter()
+        .filter(|entry| entry["mid"] == mid(1) || entry["mid"] == mid(2))
+        .filter(|entry| !tags(entry).is_empty())
+        .collect();
+    assert!(numbered.is_empty(), "{numbered:?}");
+    let aborted = first_noticed(&rig, &mid(1));
+    assert_eq!(aborted["parts"][0]["omitted"], true, "{aborted}");
+    let resumed = first_noticed(&rig, &mid(3));
+    assert_eq!(tags(&resumed).first(), Some(&2), "{resumed}");
+}

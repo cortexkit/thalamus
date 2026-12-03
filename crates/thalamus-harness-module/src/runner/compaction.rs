@@ -137,6 +137,14 @@ fn unavailable(message: impl Into<String>) -> Refusal {
     Refusal::new(super::steps::COMPACTION_UNAVAILABLE, &message.into(), None)
 }
 
+/// Whether the module marks parts omitted (compaction contract W4.12) for sessions of
+/// `harness`: OpenCode 2, whose request builder leaves out a cut reply's unrun calls, and
+/// either host whose Thalamus plugin or extension leaves out the messages a restart left
+/// behind.
+pub(super) fn marks_omitted_parts(harness: &str) -> bool {
+    harness == crate::opencode2::HARNESS || harness == crate::pi_head::HARNESS
+}
+
 /// The view version and location of a host's report that it couldn't render a view
 /// (`/oc2/step/render_failed`, `/pi/step/render_failed`): `view_version`, and an optional
 /// `edit` of `{mid, part?, field?}` (compaction contract W6.5 `render_failed`). Each id is
@@ -1335,8 +1343,10 @@ impl Runner {
                 .generated_under(session_ref, &replies)
                 .await
                 .map_err(unavailable)?;
-            if session.harness == crate::opencode2::HARNESS {
-                let mids: Vec<_> = replies.iter().map(|(mid, _)| mid.as_str()).collect();
+            if marks_omitted_parts(&session.harness) {
+                // Any row can hold omitted parts: a message a restart left behind may be
+                // the module's own resume marker, a user row.
+                let mids: Vec<_> = rows.iter().filter_map(|row| row["id"].as_str()).collect();
                 known.omitted = compaction
                     .sessions
                     .recorded_omissions(session_ref, &mids)
@@ -1540,7 +1550,7 @@ impl Runner {
         let compaction = self
             .compaction()
             .expect("checked by implements_compaction_for");
-        let _omission_setup = if setup && session.harness == crate::opencode2::HARNESS {
+        let _omission_setup = if setup && marks_omitted_parts(&session.harness) {
             compaction
                 .sessions
                 .stage_omitted_setup(session_ref, route.as_ref(), self.now(), true)
@@ -2111,7 +2121,7 @@ impl Runner {
         // A write from here on is one Setup can't name: the step reads the transcript
         // just after this.
         compaction.sessions.step_begins(session_ref);
-        let omission_setup_at = (session.harness == crate::opencode2::HARNESS).then(|| self.now());
+        let omission_setup_at = marks_omitted_parts(&session.harness).then(|| self.now());
         let _omission_setup = if let Some(now) = omission_setup_at {
             compaction
                 .sessions

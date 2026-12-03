@@ -8,6 +8,14 @@ use tracing_subscriber::prelude::*;
 const SESSION: &str = "ses_omittedparts";
 const RESUME: &str = "Continue with the example.";
 
+/// The number of an entry's first numbered part.
+fn first_tag(entry: &Value) -> Option<u64> {
+    entry["parts"]
+        .as_array()?
+        .iter()
+        .find_map(|part| part["tag"].as_u64())
+}
+
 fn part(entry: &Value) -> Option<&Value> {
     entry["parts"]
         .as_array()?
@@ -130,16 +138,43 @@ async fn real_opencode2_recounts_after_an_unrun_tool() {
         .find(|entry| entry["mid"] == mid)
         .unwrap_or_else(|| panic!("cut reply wasn't read: {before}"));
     let pending = part(reply).expect("the replacement did not expose the unfinished call");
-    assert_eq!(pending["status"], "running", "{before}");
-    assert!(
-        pending["tag"].is_number() && pending["omitted"].is_null(),
-        "{before}"
-    );
-    let next = pending["tag"].as_u64().unwrap();
+    // The number the first part after the cut reply must take: the reply's unrun call
+    // never keeps one, whether it is first read as running (and numbered, until it
+    // settles) or as part of a reply the restart left behind (omitted at once).
+    let entries = before["entries"].as_array().unwrap();
+    let cut_at = entries
+        .iter()
+        .position(|entry| entry["mid"] == mid)
+        .unwrap();
+    let next = entries[..cut_at]
+        .iter()
+        .flat_map(|entry| entry["parts"].as_array().into_iter().flatten())
+        .filter_map(|part| part["tag"].as_u64())
+        .max()
+        .unwrap()
+        + 1;
+    let numbered_running = pending["omitted"].is_null();
+    if numbered_running {
+        assert_eq!(pending["status"], "running", "{before}");
+        assert_eq!(pending["tag"], next, "{before}");
+    } else {
+        assert_eq!(pending["omitted"], true, "{before}");
+        assert!(pending["tag"].is_null(), "{before}");
+    }
     let from_ordinal = reply["ordinal"].clone();
     rig.running.driver().bring_in(&native).await.unwrap();
+    // The module keeps the cut run and resends its step to the replacement host, which
+    // the stand-in now answers: the run completes under its own id.
     let status = settle(&rig.runner, &binding, &run, 60).await;
-    assert_ne!(status["state"], "completed", "{status}");
+    assert_eq!(status["state"], "completed", "{status}");
+    let endings: Vec<_> = rig
+        .runner
+        .event_log(&reference)
+        .into_iter()
+        .filter(|event| event["event"] == "run_ended")
+        .collect();
+    assert_eq!(endings.len(), 1, "{endings:?}");
+    assert_eq!(endings[0]["run_id"], run, "{endings:?}");
 
     let captured = rig.captures().len();
     let status = rig
@@ -148,10 +183,6 @@ async fn real_opencode2_recounts_after_an_unrun_tool() {
     assert_eq!(status["state"], "completed", "{status}");
     let requests = rig.captures();
     let messages = requests[captured]["body"]["messages"].to_string();
-    assert!(
-        messages.contains(&format!("\u{a7}{next}\u{a7} {RESUME}")),
-        "{messages}"
-    );
     assert!(!messages.contains("call_unrun"), "{messages}");
 
     let notice = tokio::time::timeout(Duration::from_secs(15), async {
@@ -162,14 +193,15 @@ async fn real_opencode2_recounts_after_an_unrun_tool() {
                     entries.iter().any(|entry| {
                         entry["mid"] == mid
                             && part(entry).is_some_and(|part| part["omitted"] == true)
-                    }) && entries
-                        .iter()
-                        .any(|entry| entry["parts"].to_string().contains(RESUME))
-                }) && params["events"].as_array().is_some_and(|events| {
-                    events.contains(
-                        &json!({"event":"transcript_changed","from_ordinal":from_ordinal}),
-                    )
-                })
+                    })
+                }) && (!numbered_running
+                    || params["events"].as_array().is_some_and(|events| {
+                        // A call handed over numbered loses its number as a transcript
+                        // change (contract W4.12 O5).
+                        events.contains(
+                            &json!({"event":"transcript_changed","from_ordinal":from_ordinal}),
+                        )
+                    }))
             }) {
                 break notice;
             }
@@ -192,14 +224,60 @@ async fn real_opencode2_recounts_after_an_unrun_tool() {
         "{omitted}"
     );
     assert_eq!(earlier_numbers(), original);
-    let resume_mid = after["entries"]
-        .as_array()
-        .unwrap()
+    // The first numbered part after the cut reply, in the resumed step's reply, takes
+    // `next`. Every part between them, the resume marker's included, is omitted: the
+    // plugin leaves the messages a restart left behind out of every request.
+    let entries = after["entries"].as_array().unwrap();
+    let cut_at = entries
         .iter()
-        .find(|entry| entry["parts"][0]["text"] == RESUME && entry["parts"][0]["tag"] == next)
-        .expect("the resumed prompt took the freed number")["mid"]
-        .as_str()
+        .position(|entry| entry["mid"] == mid)
         .unwrap();
+    let freed_at = entries[cut_at + 1..]
+        .iter()
+        .position(|entry| first_tag(entry).is_some())
+        .unwrap_or_else(|| panic!("nothing numbered follows the cut reply: {after}"))
+        + cut_at
+        + 1;
+    for left in &entries[cut_at..freed_at] {
+        assert!(
+            left["parts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|part| part["omitted"] == true && part["tag"].is_null()),
+            "{after}"
+        );
+    }
+    let marker = rows(&rig, &native)
+        .into_iter()
+        .find(|row| {
+            row["type"] == "user" && row["text"] == "[Thalamus resumes the interrupted turn]"
+        })
+        .unwrap_or_else(|| panic!("no resume marker: {:?}", rows(&rig, &native)));
+    assert!(
+        entries[cut_at + 1..freed_at]
+            .iter()
+            .any(|entry| entry["mid"] == marker["id"]),
+        "the resume marker isn't between the cut reply and the resumed step: {after}"
+    );
+    let freed = &entries[freed_at];
+    assert_eq!(first_tag(freed), Some(next), "{after}");
+    assert_eq!(freed["role"], "assistant", "{after}");
+    assert!(
+        messages.contains(&format!("\u{a7}{next}\u{a7} PROBE_DONE")),
+        "{messages}"
+    );
+    let freed_mid = freed["mid"].as_str().unwrap();
+    let resumed = entries
+        .iter()
+        .find(|entry| entry["parts"][0]["text"] == RESUME)
+        .unwrap_or_else(|| panic!("the resume prompt wasn't read: {after}"));
+    let resume_tag = first_tag(resumed).unwrap();
+    assert!(resume_tag > next, "{after}");
+    assert!(
+        messages.contains(&format!("\u{a7}{resume_tag}\u{a7} {RESUME}")),
+        "{messages}"
+    );
 
     rig.restart().await;
     let captured = rig.captures().len();
@@ -212,7 +290,7 @@ async fn real_opencode2_recounts_after_an_unrun_tool() {
     assert_eq!(status["state"], "completed", "{status}");
     let messages = rig.captures()[captured]["body"]["messages"].to_string();
     assert!(
-        messages.contains(&format!("\u{a7}{next}\u{a7} {RESUME}")),
+        messages.contains(&format!("\u{a7}{resume_tag}\u{a7} {RESUME}")),
         "{messages}"
     );
     assert!(!messages.contains("call_unrun"), "{messages}");
@@ -234,7 +312,7 @@ async fn real_opencode2_recounts_after_an_unrun_tool() {
             json!({"tag":next,"call_key":call_key}),
         )
         .await;
-    assert_eq!(read["entry"]["mid"], resume_mid, "{read}");
+    assert_eq!(read["entry"]["mid"], freed_mid, "{read}");
 
     let view = View::seal(
         1,
@@ -253,7 +331,7 @@ async fn real_opencode2_recounts_after_an_unrun_tool() {
             Edit::new(
                 1,
                 EditOp::Cut {
-                    through: resume_mid.into(),
+                    through: freed_mid.into(),
                 },
             ),
         ],
@@ -277,8 +355,8 @@ async fn real_opencode2_recounts_after_an_unrun_tool() {
         )
         .await;
     assert_eq!(precut["head"]["applied_view"]["version"], 1, "{precut}");
-    assert_eq!(precut["entries"][0]["mid"], resume_mid, "{precut}");
-    assert_eq!(precut["entries"][0]["parts"][0]["tag"], next, "{precut}");
+    assert_eq!(precut["entries"][0]["mid"], freed_mid, "{precut}");
+    assert_eq!(first_tag(&precut["entries"][0]), Some(next), "{precut}");
     let read_again = rig
         .call(
             &binding,
