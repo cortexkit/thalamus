@@ -223,8 +223,10 @@ impl Cuts {
                     Ok((previous, cut(conn, id)?, harness_move))
                 })
                 .map_err(store_error)?;
-        // A harness switch uses the same store-write fence as a computer-to-computer
-        // move, but only harness_move may finish or abort its cut.
+        // A harness switch (moving a head's conversation to another harness on this
+        // computer) freezes the session through the same store write that freezes a
+        // computer-to-computer move, so no send or run lands on it meanwhile. Only
+        // harness_move may finish or abort that cut.
         if harness_move {
             return Err(ErrorBody::new(
                 RefusalCode::IdReused,
