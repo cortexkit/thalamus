@@ -137,7 +137,8 @@ fn unavailable(message: impl Into<String>) -> Refusal {
     Refusal::new(super::steps::COMPACTION_UNAVAILABLE, &message.into(), None)
 }
 
-/// Whether the module marks parts omitted (compaction contract W4.12) for sessions of
+/// Whether the module marks parts omitted (the omitted-parts rule of the compaction
+/// contract, `cortexkit-role-compaction` W4.12) for sessions of
 /// `harness`: OpenCode 2, whose request builder leaves out a cut reply's unrun calls, and
 /// either host whose Thalamus plugin or extension leaves out the messages a restart left
 /// behind.

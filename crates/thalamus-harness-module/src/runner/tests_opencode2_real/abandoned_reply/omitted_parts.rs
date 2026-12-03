@@ -197,7 +197,7 @@ async fn real_opencode2_recounts_after_an_unrun_tool() {
                 }) && (!numbered_running
                     || params["events"].as_array().is_some_and(|events| {
                         // A call handed over numbered loses its number as a transcript
-                        // change (contract W4.12 O5).
+                        // change, as the compaction contract's omitted-parts rule says.
                         events.contains(
                             &json!({"event":"transcript_changed","from_ordinal":from_ordinal}),
                         )

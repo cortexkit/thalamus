@@ -488,8 +488,9 @@ can rebuild missing harness data from agent streams. Other callers are refused
 `caller_forbidden`; a restorer that is not running or cannot complete the request
 returns `unavailable`.
 
-`harness_move.translate` (mutate) admits the same unscoped operator. After wrapping
-up the source and holding its agent, send
+`harness_move.translate` (mutate) admits the same unscoped operator. Once the agent
+has run `/ctx-wrapup` (so the compaction provider's summaries reach its newest message)
+and Prefrontal holds the agent (`runner_head.switch_harness` `prepare`), send
 `{session_ref, to: "claude-code", through_mid, model: {provider, model}}`. Give the
 same Anthropic model to the controller's switch preparation and Claude Code host start.
 `session_ref` is the OpenCode 2 head's hosted reference and `through_mid` is the newest

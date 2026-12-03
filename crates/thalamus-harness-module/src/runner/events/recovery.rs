@@ -347,7 +347,6 @@ impl Runner {
         Ok(())
     }
 
-    /// Reconcile outstanding receipts and open runs from indexed window witnesses.
     /// Whether the lineage's newest reply asked for tool results the host hasn't sent yet
     /// ([`super::tool_result::due`]). The reply is read from the harness with no store
     /// connection held, and kept for the next read of it. `Ok(None)` when the harness
