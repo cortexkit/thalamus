@@ -1,4 +1,4 @@
-use super::{unavailable, Intent, Refusal};
+use super::{unavailable, Direction, Intent, Refusal};
 use crate::agent_data::receive::stage::{mkdir, sync_directory};
 use sha2::{Digest, Sha256};
 use std::{
@@ -8,7 +8,7 @@ use std::{
 };
 
 pub(super) struct Files {
-    pub file: PathBuf,
+    pub file: Option<PathBuf>,
     pub list: PathBuf,
     pub staged_file: PathBuf,
     pub staged_list: PathBuf,
@@ -16,6 +16,15 @@ pub(super) struct Files {
 
 impl Files {
     pub fn new(root: &Path, intent: &Intent) -> Self {
+        if intent.direction() == Direction::ToOpenCode {
+            let session = root.join("harness-moves").join(intent.native());
+            return Self {
+                file: None,
+                list: session.join("move-list.json"),
+                staged_file: session.join(".harness-move-import"),
+                staged_list: session.join(".harness-move-list"),
+            };
+        }
         let session = root
             .join("claude-code/sessions")
             .join(intent.id.to_string());
@@ -26,24 +35,28 @@ impl Files {
         );
         Self {
             list: file.with_extension("move-list.json"),
-            file,
+            file: Some(file),
             staged_file: session.join(".harness-move-journal"),
             staged_list: session.join(".harness-move-list"),
         }
     }
 
     pub fn prepare(&self) -> Result<(), Refusal> {
-        parents(&self.file)
+        parents(&self.list)
     }
 
     pub fn publish(&self, journal: &str, list: &str) -> Result<(), Refusal> {
-        publish(&self.staged_file, &self.file, journal)?;
+        if let Some(file) = &self.file {
+            publish(&self.staged_file, file, journal)?;
+        }
         publish(&self.staged_list, &self.list, list)
     }
 
     pub fn discard(&self, digests: Option<(&str, &str)>) -> Result<(), Refusal> {
         if let Some((journal, list)) = digests {
-            remove_owned(&self.file, journal)?;
+            if let Some(file) = &self.file {
+                remove_owned(file, journal)?;
+            }
             remove_owned(&self.list, list)?;
         }
         self.clear_staging()

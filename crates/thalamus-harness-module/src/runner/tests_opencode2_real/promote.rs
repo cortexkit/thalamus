@@ -39,6 +39,11 @@ async fn real_opencode2_legacy_queue_promoted_send_joins_the_turn() {
 
 async fn promoted_send_joins_the_turn(delivery: Value) {
     let rig = Rig::start("real-opencode2-promote").await;
+    landed_person_round(&rig, delivery).await;
+    rig.running.shutdown().await;
+}
+
+pub(super) async fn landed_person_round(rig: &Rig, delivery: Value) -> (Value, Value) {
     rig.provider.tool_replies.lock().unwrap().insert(
         ("aft".into(), "bash".into()),
         json!({"content": [{"type": "text", "text": "PROBE_TOOL"}]}),
@@ -168,5 +173,25 @@ async fn promoted_send_joins_the_turn(delivery: Value) {
             "session.send_status.landed": receipt, "session.promote.delivered": delivered,
         })
     );
-    rig.running.shutdown().await;
+    let rows = rows["messages"].as_array().unwrap();
+    let at = rows
+        .iter()
+        .position(|row| row["message"]["text"] == PROMOTED)
+        .unwrap();
+    let tool = rows[..at]
+        .iter()
+        .rev()
+        .find(|row| {
+            row["message"]["content"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|part| {
+                    part["type"] == "tool"
+                        && part["state"]["status"] == "completed"
+                        && part["state"]["content"].to_string().contains("PROBE_TOOL")
+                })
+        })
+        .unwrap_or_else(|| panic!("the stored tool result is missing: {rows:?}"));
+    (tool["message"].clone(), rows[at]["message"].clone())
 }

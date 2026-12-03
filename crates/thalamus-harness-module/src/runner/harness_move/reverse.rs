@@ -1,0 +1,491 @@
+//! Write a bounded stream of Claude Code entries as an OpenCode 2 session import.
+
+use super::{
+    mapping::{Role, Source},
+    move_in::Model,
+    transcript::{disambiguate, Finished, MoveList, Position},
+    unavailable, Direction, Files, Intent, Numbers, Ready, Refusal, SessionRecord,
+};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::{collections::HashMap, io, io::Write};
+use uuid::Uuid;
+
+type Client = thalamus_harness_opencode::v2::Client;
+
+fn occupied() -> Refusal {
+    Refusal::new(
+        "harness_move_destination_not_fresh",
+        "the OpenCode 2 destination id already belongs to another session",
+        None,
+    )
+}
+
+pub(super) async fn import(
+    host: &crate::opencode2::Opencode2Host,
+    files: &Files,
+    intent: &Intent,
+    ready: &Ready,
+) -> Result<(), Refusal> {
+    let client = host.client().await.map_err(unavailable)?;
+    let native = intent.native();
+    if let Some(info) = client.session(&native).await.map_err(unavailable)? {
+        // The import HTTP call may have succeeded before the pending runner
+        // snapshot was committed. Do not retry it over an existing session.
+        return if owns(&client, intent, ready, &info).await? {
+            Ok(())
+        } else {
+            Err(occupied())
+        };
+    }
+    if super::files::digest(&files.staged_file)? != ready.journal {
+        return Err(unavailable("the staged OpenCode 2 import changed"));
+    }
+    let file = std::fs::File::open(&files.staged_file).map_err(unavailable)?;
+    let len = file.metadata().map_err(unavailable)?.len();
+    let info = client
+        .session_import_file(file, len)
+        .await
+        .map_err(unavailable)?;
+    if !owns(&client, intent, ready, &info).await? {
+        return Err(unavailable(
+            "OpenCode 2 did not publish the translated session",
+        ));
+    }
+    Ok(())
+}
+
+pub(super) async fn abort(
+    host: &crate::opencode2::Opencode2Host,
+    intent: &Intent,
+    ready: &Ready,
+) -> Result<(), Refusal> {
+    let client = host.client().await.map_err(unavailable)?;
+    let native = intent.native();
+    if let Some(info) = client.session(&native).await.map_err(unavailable)? {
+        if owns(&client, intent, ready, &info).await? {
+            client.remove(&native).await.map_err(unavailable)?;
+        }
+    }
+    Ok(())
+}
+
+async fn owns(
+    client: &Client,
+    intent: &Intent,
+    ready: &Ready,
+    info: &Value,
+) -> Result<bool, Refusal> {
+    let native = intent.native();
+    if info["id"] != native || info["location"]["directory"] != intent.folder {
+        return Ok(false);
+    }
+    let id = marker_id(&native);
+    let Some(row) = client.message(&native, &id).await.map_err(unavailable)? else {
+        return Ok(false);
+    };
+    let checkpoint = &row["metadata"]["cortexkit_checkpoint"];
+    Ok(row["id"] == id
+        && row["type"] == "compaction"
+        && row["status"] == "completed"
+        && checkpoint["session"] == native
+        && checkpoint["through"] == ready.cut
+        && checkpoint["checkpoint"] == ready.tag_floor)
+}
+
+pub(super) struct Transcript<'a, W> {
+    out: W,
+    source_ref: &'a str,
+    native: String,
+    folder: &'a str,
+    model: Value,
+    source_model: Value,
+    cut: Option<Position>,
+    list: MoveList,
+    repeats: HashMap<String, usize>,
+    pending: Option<Pending>,
+    following: Vec<(Source, bool)>,
+    wrote_row: bool,
+}
+
+struct Pending {
+    source: Source,
+    role: Role,
+    has_tools: bool,
+    row: Value,
+}
+
+impl<'a, W: Write> Transcript<'a, W> {
+    pub fn new(
+        mut out: W,
+        source_ref: &'a str,
+        id: Uuid,
+        source: &'a SessionRecord,
+        target: &Model,
+        tag_floor: u64,
+    ) -> io::Result<Self> {
+        let native = Direction::ToOpenCode.native(id);
+        let folder = &source.launch.project_root;
+        let model = json!({"providerID":target.provider,"id":target.model});
+        let source_model = source.launch.model.as_ref().map_or_else(
+            || json!({"providerID":"anthropic","id":"claude-code"}),
+            |model| json!({"providerID":model.provider,"id":model.id}),
+        );
+        let at = source.last_activity;
+        let info = json!({"id":native,"projectID":"global","location":{"directory":folder},
+            "agent":crate::opencode2::DEFAULT_AGENT,"model":model,"time":{"created":at,"updated":at},
+            "tokens":zero_tokens(),"cost":0});
+        out.write_all(b"{\"info\":")?;
+        serde_json::to_writer(&mut out, &info)?;
+        out.write_all(b",\"messages\":[")?;
+        Ok(Self {
+            out,
+            source_ref,
+            native,
+            folder,
+            model,
+            source_model,
+            cut: None,
+            list: MoveList::new(tag_floor),
+            repeats: HashMap::new(),
+            pending: None,
+            following: Vec::new(),
+            wrote_row: false,
+        })
+    }
+
+    pub fn push(&mut self, source: Source, row: Option<&Value>) -> io::Result<()> {
+        let Some(row) = row.filter(|row| row["type"] == "message") else {
+            self.missing(source, false);
+            return Ok(());
+        };
+        let at = row["time"]["created"].as_u64().unwrap_or_default();
+        let message = &row["message"];
+        let content = &message["content"];
+        match message["role"].as_str() {
+            Some("assistant") => {
+                let parts = assistant_parts(content, at)?;
+                if parts.is_empty() {
+                    self.missing(source, false);
+                    return Ok(());
+                }
+                let has_tools = parts.iter().any(|part| part["type"] == "tool");
+                let finish = if has_tools { "tool-calls" } else { "stop" };
+                let model = row["model"]
+                    .as_str()
+                    .filter(|model| !model.is_empty())
+                    .map_or_else(
+                        || self.source_model.clone(),
+                        |model| json!({"providerID":"anthropic","id":model}),
+                    );
+                let row = json!({"type":"assistant","model":model,
+                    "agent":crate::opencode2::DEFAULT_AGENT,
+                    "finish":finish,"tokens":zero_tokens(),"cost":0,"content":parts});
+                self.entry(source, Role::Assistant, has_tools, row, at)
+            }
+            Some("user") => {
+                let mut had_results = false;
+                for block in blocks(content) {
+                    if block["type"] == "tool_result" {
+                        self.tool_result(block, at)?;
+                        had_results = true;
+                    }
+                }
+                let (text, files) = user_content(content);
+                if text.is_empty() && files.is_empty() {
+                    self.missing(source, had_results);
+                    return Ok(());
+                }
+                // OpenCode lands mid-turn user input as its own user row after
+                // the assistant whose parts hold the completed calls.
+                let mut row = json!({"type":"user","text":text});
+                if !files.is_empty() {
+                    row["files"] = json!(files);
+                }
+                self.entry(source, Role::User, false, row, at)
+            }
+            _ => {
+                self.missing(source, false);
+                Ok(())
+            }
+        }
+    }
+
+    fn tool_result(&mut self, result: &Value, at: u64) -> io::Result<()> {
+        let call_id = required(&result["tool_use_id"], "tool result has no call id")?;
+        let part = self
+            .pending
+            .as_mut()
+            .and_then(|pending| pending.row["content"].as_array_mut())
+            .and_then(|parts| {
+                parts.iter_mut().find(|part| {
+                    part["type"] == "tool"
+                        && part["id"] == call_id
+                        && part["state"]["status"] == "streaming"
+                })
+            })
+            .ok_or_else(|| io::Error::other(format!("tool result {call_id} has no open call")))?;
+        let content = &result["content"];
+        part["time"]["ran"] = json!(at);
+        part["time"]["completed"] = json!(at);
+        part["state"]["input"] = serde_json::from_str(
+            part["state"]["input"]
+                .as_str()
+                .expect("only a streaming call accepts a result"),
+        )?;
+        if result["is_error"] == true {
+            part["state"]["status"] = json!("error");
+            part["state"]["error"] = json!({"type":"tool.error","message":user_content(content).0});
+        } else {
+            part["state"]["status"] = json!("completed");
+        }
+        part["state"]["content"] = json!(result_parts(content));
+        Ok(())
+    }
+
+    fn missing(&mut self, source: Source, merged: bool) {
+        if self.pending.is_some() {
+            self.following.push((source, merged));
+        } else {
+            self.list.missing(source, None);
+        }
+    }
+
+    fn entry(
+        &mut self,
+        source: Source,
+        role: Role,
+        has_tools: bool,
+        mut row: Value,
+        at: u64,
+    ) -> io::Result<()> {
+        if let Some(previous) = self.number_pending()? {
+            self.write_row(&previous.row)?;
+        }
+        row["time"] = match role {
+            Role::User => json!({"created":at}),
+            Role::Assistant => json!({"created":at,"completed":at}),
+        };
+        self.pending = Some(Pending {
+            source,
+            role,
+            has_tools,
+            row,
+        });
+        Ok(())
+    }
+
+    fn number_pending(&mut self) -> io::Result<Option<Pending>> {
+        let Some(mut pending) = self.pending.take() else {
+            return Ok(None);
+        };
+        // Message ids are unique across the server's sessions. Namespace a
+        // content id by its source, not the new native id, so previews agree.
+        let mut hash = Sha256::new();
+        hash.update(self.source_ref);
+        hash.update(b"\0");
+        let mut content = pending.row.as_object().expect("mapped row").clone();
+        content.remove("time");
+        if let Some(parts) = content.get_mut("content").and_then(Value::as_array_mut) {
+            for part in parts {
+                part.as_object_mut().expect("mapped part").remove("time");
+            }
+        }
+        serde_json::to_writer(&mut hash, &content)?;
+        let id = disambiguate(&mut self.repeats, &format!("msg_{:x}", hash.finalize()));
+        pending.row["id"] = json!(id);
+        pending.row["sessionID"] = json!(self.native);
+        self.cut = self.list.entry(Some(&pending.source), id);
+        let ordinal = self.list.newest.as_ref().expect("just numbered").ordinal;
+        for (source, merged) in self.following.drain(..) {
+            self.list.missing(source, merged.then_some(ordinal));
+        }
+        Ok(Some(pending))
+    }
+
+    fn write_row(&mut self, row: &Value) -> io::Result<()> {
+        if std::mem::replace(&mut self.wrote_row, true) {
+            self.out.write_all(b",")?;
+        }
+        serde_json::to_writer(&mut self.out, row)?;
+        Ok(())
+    }
+
+    pub fn finish(mut self, numbers: Numbers) -> io::Result<Finished> {
+        let mut tail_source = None;
+        let mut tail_role = None;
+        let mut tail_has_tools = false;
+        if let Some(pending) = self.number_pending()? {
+            let newest = self.list.newest.as_mut().expect("just numbered");
+            let entry = crate::neutral::opencode2::entry(
+                0,
+                &pending.row,
+                newest.ordinal,
+                &Default::default(),
+            )
+            .map_err(|why| io::Error::other(why.reason))?
+            .ok_or_else(|| io::Error::other("the OpenCode 2 mapper left out the newest entry"))?;
+            let mut mapped = [entry];
+            let checkpoint = numbers.map_or(self.list.tag_floor, |(low, _)| low.saturating_sub(1));
+            crate::neutral::number(checkpoint, &mut mapped);
+            newest.digest = Some(mapped[0].digest.clone());
+            if let Some(cut) = &self.cut {
+                let id = marker_id(&self.native);
+                let floor = self.list.tag_floor;
+                let marker = json!({"id":id,"sessionID":self.native,"type":"compaction",
+                "time":{"created":pending.row["time"]["created"]},"status":"completed",
+                "reason":"manual","model":self.model,
+                "summary":crate::claude_code::journal::marker::text(&id, floor),
+                "metadata":{"cortexkit_checkpoint":{
+                    "checkpoint":floor,"session":self.native,"through":cut.mid
+                }}});
+                self.write_row(&marker)?;
+            }
+            self.write_row(&pending.row)?;
+            tail_source = Some(pending.source);
+            tail_role = Some(pending.role);
+            tail_has_tools = pending.has_tools;
+        }
+        self.out.write_all(b"],\"location\":")?;
+        serde_json::to_writer(&mut self.out, &json!({"directory":self.folder}))?;
+        self.out.write_all(b"}")?;
+        self.out.flush()?;
+        Ok(Finished {
+            list: self.list,
+            cut: self.cut,
+            tail_source,
+            tail_role,
+            tail_has_tools,
+        })
+    }
+}
+
+pub(super) fn marker_id(native: &str) -> String {
+    format!("msg_move_{native}")
+}
+
+fn zero_tokens() -> Value {
+    json!({"input":0,"output":0,"reasoning":0,"cache":{"read":0,"write":0}})
+}
+
+fn blocks(content: &Value) -> &[Value] {
+    content.as_array().map_or(&[], Vec::as_slice)
+}
+
+fn required<'a>(value: &'a Value, message: &'static str) -> io::Result<&'a str> {
+    value
+        .as_str()
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| io::Error::other(message))
+}
+
+fn assistant_parts(content: &Value, at: u64) -> io::Result<Vec<Value>> {
+    let mut parts = Vec::new();
+    for block in blocks(content) {
+        match block["type"].as_str() {
+            Some("text") => parts.extend(text_part(&block["text"])),
+            Some("thinking") => {
+                if let (Some(text), Some(signature)) = (
+                    block["thinking"].as_str(),
+                    block["signature"].as_str().filter(|signature| {
+                        !signature.trim().is_empty() && !signature.starts_with("cortexkit-")
+                    }),
+                ) {
+                    parts.push(
+                        json!({"type":"reasoning","text":text,"native":{"signature":signature},
+                        "time":{"created":at,"completed":at}}),
+                    );
+                }
+            }
+            Some("redacted_thinking") => {
+                if let Some(data) = block["data"].as_str().filter(|data| !data.is_empty()) {
+                    parts.push(
+                        json!({"type":"reasoning","text":"","native":{"redactedData":data},
+                        "time":{"created":at,"completed":at}}),
+                    );
+                }
+            }
+            Some("tool_use") => {
+                let id = required(&block["id"], "tool call has no id")?;
+                let name = required(&block["name"], "tool call has no name")?;
+                let name = crate::claude_code::tool_names::model_name(name).unwrap_or(name);
+                parts.push(
+                    json!({"type":"tool","id":id,"name":name,"executed":false,"time":{"created":at},
+                    "state":{"status":"streaming","input":block["input"].to_string()}}),
+                );
+            }
+            _ => {}
+        }
+    }
+    if let Some(text) = content.as_str().filter(|text| !text.is_empty()) {
+        parts.push(json!({"type":"text","text":text}));
+    }
+    Ok(parts)
+}
+
+fn text_part(text: &Value) -> Option<Value> {
+    text.as_str()
+        .filter(|text| !text.is_empty())
+        .map(|text| json!({"type":"text","text":text}))
+}
+
+fn file(block: &Value, tool: bool) -> Option<Value> {
+    let source = &block["source"];
+    let (mime, data) = match (block["type"].as_str()?, source["type"].as_str()?) {
+        ("image" | "document", "base64") => {
+            let mime = source["media_type"].as_str()?;
+            match mime {
+                "image/png" | "image/jpeg" | "image/webp" | "image/gif" | "application/pdf" => (),
+                _ => return None,
+            }
+            (mime, source["data"].as_str()?.to_owned())
+        }
+        ("document", "text") => {
+            use base64::Engine;
+            let data = base64::engine::general_purpose::STANDARD.encode(source["data"].as_str()?);
+            ("text/plain", data)
+        }
+        _ => return None,
+    };
+    let mut file = if tool {
+        json!({"type":"file","mime":mime,"uri":format!("data:{mime};base64,{data}")})
+    } else {
+        json!({"mime":mime,"data":data,"source":{"type":"inline"}})
+    };
+    if let Some(title) = block["title"].as_str().filter(|title| !title.is_empty()) {
+        file["name"] = json!(title);
+    }
+    Some(file)
+}
+
+fn user_content(content: &Value) -> (String, Vec<Value>) {
+    if let Some(text) = content.as_str() {
+        return (text.into(), Vec::new());
+    }
+    let mut text = Vec::new();
+    let mut files = Vec::new();
+    for block in blocks(content) {
+        if block["type"] == "text" {
+            text.extend(block["text"].as_str().filter(|text| !text.is_empty()));
+        } else {
+            files.extend(file(block, false));
+        }
+    }
+    (text.join("\n\n"), files)
+}
+
+fn result_parts(content: &Value) -> Vec<Value> {
+    if content.is_string() {
+        return text_part(content).into_iter().collect();
+    }
+    blocks(content)
+        .iter()
+        .filter_map(|block| {
+            if block["type"] == "text" {
+                text_part(&block["text"])
+            } else {
+                file(block, true)
+            }
+        })
+        .collect()
+}

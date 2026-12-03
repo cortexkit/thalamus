@@ -1,10 +1,13 @@
 //! Durable switch state on the existing agent-move cut and reply tables.
 
-use super::{Files, Translate, Value, HARNESS, TRANSLATE};
+use super::{Direction, Files, Translate, Value, TRANSLATE};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
+
+// Older builds look up only forward moves and assume their output is a Claude Code journal.
+const REVERSE: &str = "harness_move.translate.opencode2";
 
 #[derive(Clone, Deserialize, Serialize)]
 pub(in crate::runner) struct Intent {
@@ -20,17 +23,15 @@ impl Intent {
     pub(super) fn cut_id(&self) -> String {
         self.id.simple().to_string()
     }
-    pub(super) fn new(source: &crate::runner::SessionRecord, setup: super::Setup) -> Self {
+    pub(super) fn new(
+        source: &crate::runner::SessionRecord,
+        direction: Direction,
+        setup: super::Setup,
+    ) -> Self {
         let id = Uuid::new_v4();
         Self {
             id,
-            destination: cortexkit_role_llm_runner::session_ref(
-                &cortexkit_role_llm_runner::SessionIdentity {
-                    runner: crate::runner_module(HARNESS),
-                    harness: HARNESS,
-                    session: &id.to_string(),
-                },
-            ),
+            destination: direction.reference(id),
             folder: source.launch.project_root.clone(),
             project: source
                 .launch
@@ -46,6 +47,25 @@ impl Intent {
         }
     }
 
+    pub(super) fn direction(&self) -> Direction {
+        if self.destination == Direction::ToOpenCode.reference(self.id) {
+            Direction::ToOpenCode
+        } else {
+            Direction::ToClaude
+        }
+    }
+
+    pub(super) fn native(&self) -> String {
+        self.direction().native(self.id)
+    }
+
+    fn op(&self) -> &'static str {
+        match self.direction() {
+            Direction::ToClaude => TRANSLATE,
+            Direction::ToOpenCode => REVERSE,
+        }
+    }
+
     pub(in crate::runner) fn check_setup(
         &self,
         plan: &serde_json::Map<String, Value>,
@@ -55,7 +75,11 @@ impl Intent {
     }
 
     pub(super) fn answer(&self, files: &Files) -> Value {
-        json!({"session_ref_new": self.destination, "session_id_new": self.id, "file": files.file, "move_list": files.list})
+        let mut answer = json!({"session_ref_new": self.destination, "session_id_new": self.native(), "move_list": files.list});
+        if self.direction() == Direction::ToClaude {
+            answer["file"] = json!(files.file);
+        }
+        answer
     }
 }
 
@@ -92,8 +116,8 @@ pub(super) fn at_source(
 ) -> rusqlite::Result<Option<(Intent, Phase, Option<Ready>)>> {
     tx.query_row(
         "SELECT r.reply FROM runner_move_freeze f JOIN runner_move_reply r USING(cut_id)
-         WHERE f.session_ref=?1 AND r.op=?2",
-        params![source, TRANSLATE],
+         WHERE f.session_ref=?1 AND r.op IN (?2,?3)",
+        params![source, TRANSLATE, REVERSE],
         |row| {
             let data: Recorded = decode(row)?;
             Ok((data.intent, data.phase, data.ready))
@@ -107,12 +131,16 @@ pub(in crate::runner) fn admission(
     id: &str,
     reference: &str,
 ) -> rusqlite::Result<Option<(Intent, bool)>> {
+    let (id, op) = match id.strip_prefix("ses_") {
+        Some(id) => (id, REVERSE),
+        None => (id, TRANSLATE),
+    };
     let Ok(id) = Uuid::parse_str(id) else {
         return Ok(None);
     };
     tx.query_row(
         "SELECT reply FROM runner_move_reply WHERE cut_id=?1 AND op=?2",
-        params![id.simple().to_string(), TRANSLATE],
+        params![id.simple().to_string(), op],
         decode::<Recorded>,
     )
     .optional()
@@ -143,8 +171,8 @@ fn ready(tx: &Connection, lineage: &str) -> rusqlite::Result<Option<Ready>> {
         return Ok(None);
     };
     tx.query_row(
-        "SELECT reply FROM runner_move_reply WHERE cut_id=?1 AND op=?2",
-        params![id.simple().to_string(), TRANSLATE],
+        "SELECT reply FROM runner_move_reply WHERE cut_id=?1 AND op IN (?2,?3)",
+        params![id.simple().to_string(), TRANSLATE, REVERSE],
         decode::<Recorded>,
     )
     .optional()
@@ -156,7 +184,7 @@ pub(super) fn begin(tx: &Connection, intent: &Intent, request: &Translate) -> ru
         "INSERT INTO runner_move_reply(cut_id,op,request,reply) VALUES (?1,?2,?3,?4)",
         params![
             intent.cut_id(),
-            TRANSLATE,
+            intent.op(),
             encode(request)?,
             encode(&Recorded {
                 intent: intent.clone(),
@@ -178,7 +206,7 @@ pub(super) fn stage(
         "UPDATE runner_move_reply SET reply=?3 WHERE cut_id=?1 AND op=?2",
         params![
             intent.cut_id(),
-            TRANSLATE,
+            intent.op(),
             encode(&Recorded {
                 intent: intent.clone(),
                 phase,
@@ -192,18 +220,40 @@ pub(super) fn stage(
     Ok(())
 }
 
-/// A durable point of no return, in the same commit that makes the native file a
+/// A durable point of no return, in the same commit that makes the imported history a
 /// live runner session. Later expiry of the new head does not reopen the switch.
 pub(in crate::runner) fn commit(tx: &Connection, intent: &Intent) -> rusqlite::Result<()> {
     let record: Recorded = tx.query_row(
         "SELECT reply FROM runner_move_reply WHERE cut_id=?1 AND op=?2",
-        params![intent.cut_id(), TRANSLATE],
+        params![intent.cut_id(), intent.op()],
         decode,
     )?;
     if !matches!(record.phase, Phase::Pending) {
         return Err(rusqlite::Error::InvalidQuery);
     }
+    unclaim_open_code_tail(tx, intent, record.ready.as_ref())?;
     stage(tx, intent, Phase::Committed, record.ready)
+}
+
+pub(super) fn unclaim_open_code_tail(
+    tx: &Connection,
+    intent: &Intent,
+    ready: Option<&Ready>,
+) -> rusqlite::Result<()> {
+    if intent.direction() == Direction::ToOpenCode {
+        // The snapshot includes the newest message id to validate its saved part
+        // numbers. OpenCode's driver stops scanning at the first indexed message.
+        // Remove the newest id at host start so the driver takes in the full history.
+        let tail = &ready.ok_or(rusqlite::Error::InvalidQuery)?.tail;
+        let removed = tx.execute(
+            "DELETE FROM harness_runner_message_index WHERE session_ref=?1 AND mid=?2 AND ordinal=?3",
+            params![intent.destination, tail.mid, crate::sqlite_integer::sql_i64(tail.ordinal)?],
+        )?;
+        if removed != 1 {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+    }
+    Ok(())
 }
 
 fn encode(value: &impl Serialize) -> rusqlite::Result<String> {

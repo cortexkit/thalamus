@@ -18,6 +18,7 @@ use std::{
 const TAIL: &str = "NEWEST-SYNTHETIC-ANSWER";
 const PROMPT: &str = "FIRST-SYNTHETIC-PROMPT";
 const SUMMARY: &str = "SYNTHETIC-MOVED-SUMMARY";
+const BACK_PROMPT: &str = "FIRST-SYNTHETIC-OPENCODE-PROMPT";
 
 async fn call(
     runner: &Runner,
@@ -46,7 +47,7 @@ async fn real_harness_move_opencode_to_claude_and_abort() {
     use super::super::tests_claude_code_real::{real_claude_version, standin};
     assert_eq!(real_claude_version(), "2.1.332");
     let mc = Arc::new(super::super::test_providers::Mc::default());
-    let rig = Rig::start_with("opencode-claude-move", Some(mc.clone())).await;
+    let mut rig = Rig::start_with("opencode-claude-move", Some(mc.clone())).await;
     let client = rig.running.host().running_client().await.unwrap();
     assert_eq!(
         crate::agent_streams::server::client_version(&client)
@@ -55,6 +56,19 @@ async fn real_harness_move_opencode_to_claude_and_abort() {
         "2.4.3"
     );
     let (seed, mut template) = moved_rows::template(&rig).await;
+    let (landed_tool, landed) = super::promote::landed_person_round(&rig, json!("queue")).await;
+    let tool = template
+        .iter()
+        .position(|row| {
+            row["content"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|part| part["type"] == "tool")
+        })
+        .unwrap();
+    template[tool] = landed_tool;
+    template.insert(tool + 1, landed.clone());
     let person = template
         .iter()
         .position(|row| row["type"] == "user")
@@ -126,6 +140,7 @@ async fn real_harness_move_opencode_to_claude_and_abort() {
         .unwrap();
 
     rig._watcher.abort();
+    rig.running.release().await;
     let executable = PathBuf::from(std::env::var_os("THALAMUS_CLAUDE_CODE_BIN").unwrap());
     let config = claude_code::Config {
         executable: executable.clone(),
@@ -136,6 +151,13 @@ async fn real_harness_move_opencode_to_claude_and_abort() {
         fork_tools: false,
     };
     let claude = ClaudeCodeHost::new(rig.ledger.clone(), config, &rig.root);
+    let opencode = Arc::new(crate::opencode2::Opencode2Host::new(
+        rig.ledger.clone(),
+        rig.config.clone(),
+        &rig.root,
+    ));
+    opencode.set_generation(rig.generation + 1);
+    opencode.set_secrets(rig.secrets.clone());
     let runner = Runner::with_hosts(
         rig.store.clone(),
         crate::high_water::test_handle(&rig.store),
@@ -143,7 +165,7 @@ async fn real_harness_move_opencode_to_claude_and_abort() {
         BTreeMap::from([
             (
                 crate::opencode2::HARNESS.into(),
-                rig.running.host().clone() as Arc<dyn super::super::host::Host>,
+                opencode.clone() as Arc<dyn super::super::host::Host>,
             ),
             (
                 claude_code::HARNESS.into(),
@@ -161,6 +183,11 @@ async fn real_harness_move_opencode_to_claude_and_abort() {
         Some(views.clone()),
     );
     runner.set_harness_move_root(rig.root.clone());
+    rig.running = crate::opencode2::start(&runner, opencode.clone())
+        .await
+        .unwrap();
+    opencode.start_server().await.unwrap();
+    runner.background_recovery().await;
     claude.attach_runner(&runner);
     let capture = rig.root.join("claude-live");
     let (_upstream, port) = standin(&capture, &json!({}));
@@ -414,7 +441,298 @@ async fn real_harness_move_opencode_to_claude_and_abort() {
         tagged_raw.len()
     );
     write_evidence(&samples);
+    reverse_round_trip(&rig, &runner, &destination, &source, &plan, &views, &landed).await;
     rig.running.shutdown().await;
+}
+
+async fn reverse_round_trip(
+    rig: &Rig,
+    runner: &Runner,
+    source: &Binding,
+    original: &Binding,
+    plan: &Value,
+    views: &Path,
+    landed: &Value,
+) {
+    let mut samples = BTreeMap::new();
+    let source_ref = source.session_ref().unwrap();
+    let record = runner.session(&source_ref).unwrap().unwrap();
+    let catalog = runner
+        .store
+        .read(&source_ref, |tx| tx.entry_catalog(&record.lineage))
+        .unwrap();
+    let newest = catalog.last_mid.unwrap();
+    let last = call(
+        runner,
+        source,
+        "session.read",
+        json!({"from_ordinal":catalog.end - 1,"limit":1}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(last["messages"][0]["mid"], newest);
+    let new_answer = last["messages"][0]["message"]["content"].to_string();
+    let answer = serde_json::from_str::<String>(&new_answer)
+        .ok()
+        .or_else(|| {
+            last["messages"][0]["message"]["content"]
+                .as_array()?
+                .iter()
+                .find_map(|part| part["text"].as_str().map(str::to_owned))
+        })
+        .unwrap_or_else(|| panic!("the Claude turn has no answer: {last}"));
+    assert!(!answer.is_empty() && answer != TAIL);
+    let tag = runner
+        .store
+        .read(&source_ref, |tx| tx.highest_given())
+        .unwrap()
+        .unwrap();
+    let target_model = model();
+    let translate = json!({"method":harness_move::TRANSLATE,"params":{
+        "session_ref":source_ref,"to":"opencode2","through_mid":newest,"model":target_model
+    }});
+    let abort = json!({"method":harness_move::ABORT,"params":{"session_ref":source_ref}});
+    evidence(&mut samples, "wire/translate-request.json", &translate);
+    evidence(&mut samples, "wire/abort-request.json", &abort);
+    let reply = management(runner, &abort).await.unwrap();
+    assert_eq!(reply, json!({"aborted":false}));
+    evidence(
+        &mut samples,
+        "wire/abort-noop.json",
+        &json!({"result":reply}),
+    );
+
+    let mut dry_run = translate.clone();
+    dry_run["params"]["dry_run"] = json!(true);
+    let preview = management(runner, &dry_run).await.unwrap();
+    assert!(preview.get("would_refuse").is_none(), "{preview}");
+    assert!(runner.store.cuts.gate.check(&source_ref).is_ok());
+    let first = management(runner, &translate).await.unwrap();
+    let first_id = first["session_id_new"].as_str().unwrap();
+    let first_ref = first["session_ref_new"].as_str().unwrap();
+    assert_eq!(management(runner, &translate).await.unwrap(), first);
+    assert!(pending(runner, first_ref));
+    assert!(first.get("file").is_none());
+    let staging = Path::new(first["move_list"].as_str().unwrap())
+        .parent()
+        .unwrap();
+    let files = fs::read_dir(staging)
+        .unwrap()
+        .map(|file| file.unwrap().file_name())
+        .collect::<Vec<_>>();
+    assert_eq!(files, [std::ffi::OsString::from("move-list.json")]);
+    assert_eq!(
+        move_in_facts(Path::new(preview["move_list"].as_str().unwrap())),
+        move_in_facts(Path::new(first["move_list"].as_str().unwrap())),
+    );
+    let client = rig.running.host().running_client().await.unwrap();
+    assert!(client.session(first_id).await.unwrap().is_some());
+    let raw_uuid = uuid::Uuid::parse_str(first_id.strip_prefix("ses_").unwrap()).unwrap();
+    let journal = claude_code::process::session_file(
+        &rig.root
+            .join("claude-code/sessions")
+            .join(raw_uuid.to_string()),
+        source.project_root().unwrap(),
+        raw_uuid,
+    );
+    fs::create_dir_all(journal.parent().unwrap()).unwrap();
+    fs::write(&journal, "unrelated Claude Code file").unwrap();
+    let removed = management(runner, &abort).await.unwrap();
+    assert_eq!(removed, json!({"aborted":true}));
+    assert_eq!(
+        fs::read_to_string(journal).unwrap(),
+        "unrelated Claude Code file"
+    );
+    assert!(!pending(runner, first_ref));
+    assert!(!Path::new(first["move_list"].as_str().unwrap()).exists());
+    assert!(client.session(first_id).await.unwrap().is_none());
+    assert!(runner.store.cuts.gate.check(&source_ref).is_ok());
+    evidence(
+        &mut samples,
+        "wire/abort-removed.json",
+        &json!({"result":removed}),
+    );
+
+    let moved = management(runner, &translate).await.unwrap();
+    let native = moved["session_id_new"].as_str().unwrap();
+    assert_ne!(native, first_id);
+    assert_ne!(native, original.identity.session);
+    evidence(
+        &mut samples,
+        "wire/translate-reply.json",
+        &json!({"result":moved}),
+    );
+    let list: Value =
+        serde_json::from_slice(&fs::read(moved["move_list"].as_str().unwrap()).unwrap()).unwrap();
+    evidence(&mut samples, "move-list.json", &list);
+    assert_eq!(list["session"]["harness"], "opencode2");
+    write_reverse_evidence(&samples);
+    let imported = client.messages(native, "asc", None, 50).await.unwrap().0;
+    let text = &landed["text"];
+    let (at, person) = imported
+        .iter()
+        .enumerate()
+        .find(|(_, row)| row["text"] == *text)
+        .unwrap();
+    assert!(
+        imported[at - 1]["content"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|part| {
+                part["type"] == "tool"
+                    && part["state"]["status"] == "completed"
+                    && part["state"]["content"].to_string().contains("PROBE_TOOL")
+            }),
+        "the result beside the person's row wasn't imported: {imported:?}"
+    );
+    let stable = |mut row: Value| {
+        let fields = row.as_object_mut().unwrap();
+        // The live delivery receipt, timestamps and ids describe the original send.
+        // Compare only the fields the imported user row should keep.
+        for key in ["id", "sessionID", "time", "metadata"] {
+            fields.remove(key);
+        }
+        serde_json::to_string(&row).unwrap()
+    };
+    assert_eq!(stable(person.clone()), stable(landed.clone()));
+    let mut destination = original.clone();
+    destination.identity = BindIdentity::new(crate::opencode2::HARNESS, native);
+    frozen_reads(runner, source, "before-host-start", &mut samples).await;
+    let refused = call(
+        runner,
+        &destination,
+        "harness.host_start",
+        json!({
+            "plan":plan,"send_id":"reverse-wrong-model","model":{"provider":"probe","model":"other"}
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refused.code, "harness_move_plan_mismatch");
+    assert_eq!(refused.detail.as_ref().unwrap()["field"], "model");
+    evidence(
+        &mut samples,
+        "wire/refused-model-mismatch.json",
+        &json!(refused),
+    );
+    let destination_ref = destination.session_ref().unwrap();
+    assert!(pending(runner, &destination_ref));
+    let started = call(
+        runner,
+        &destination,
+        "harness.host_start",
+        json!({"plan":plan,"send_id":"reverse-start","model":target_model}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(started["started"], true);
+    assert!(!pending(runner, &destination_ref));
+    let refused = management(runner, &abort).await.unwrap_err();
+    assert_eq!(refused.code, "harness_move_committed");
+    evidence(&mut samples, "wire/refused-committed.json", &json!(refused));
+    frozen_reads(runner, source, "after-host-start", &mut samples).await;
+    assert!(runner
+        .store
+        .cuts
+        .gate
+        .check(&original.session_ref().unwrap())
+        .is_err());
+    let mut wrong_preset = plan.clone();
+    wrong_preset["compaction_item"]["preset"] = json!("other");
+    let refused = call(
+        runner,
+        &destination,
+        "session.adopt",
+        json!({"plan":wrong_preset,"send_id":"reverse-wrong-preset"}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refused.code, "harness_move_plan_mismatch");
+    assert_eq!(
+        refused.detail.as_ref().unwrap()["field"],
+        "plan.compaction_item.preset"
+    );
+    evidence(
+        &mut samples,
+        "wire/refused-preset-mismatch.json",
+        &json!(refused),
+    );
+    call(
+        runner,
+        &destination,
+        "session.adopt",
+        json!({"plan":plan,"send_id":"reverse-adopt"}),
+    )
+    .await
+    .unwrap();
+    write_reverse_evidence(&samples);
+    // Adoption can reply before the OpenCode driver has indexed the imported rows.
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        while runner.intake_running(&destination_ref) {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the adopted OpenCode head did not finish its history intake");
+    paged(runner, &destination, &list, tag).await;
+    let before = call(
+        runner,
+        &destination,
+        "session.read",
+        json!({"from_ordinal":1,"limit":2}),
+    )
+    .await
+    .unwrap();
+    evidence(&mut samples, "apps/read-destination-page.json", &before);
+    write_reverse_evidence(&samples);
+
+    install_waiting_view(views, native, &list);
+    let accepted = call(
+        runner,
+        &destination,
+        "session.send",
+        json!({"send_id":"reverse-resumed","prompt":BACK_PROMPT}),
+    )
+    .await
+    .unwrap();
+    evidence(&mut samples, "apps/send-destination.json", &accepted);
+    let finished = settle(runner, &destination, &accepted["run_id"], 60).await;
+    assert_eq!(finished["state"], "completed", "{finished}");
+    let messages = rig
+        .captures()
+        .into_iter()
+        .map(|request| request["body"]["messages"].clone())
+        .find(|messages| messages.to_string().contains(BACK_PROMPT))
+        .unwrap();
+    let conversation = messages
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] != "system")
+        .cloned()
+        .collect::<Vec<_>>();
+    let first_new_tag = list["tag_floor"].as_u64().unwrap() + 1;
+    assert_eq!(
+        conversation,
+        [
+            json!({"role":"user","content":SUMMARY}),
+            json!({"role":"assistant","content":format!("§{tag}§ {answer}")}),
+            json!({"role":"user","content":format!("§{first_new_tag}§ {BACK_PROMPT}")}),
+        ]
+    );
+    evidence(
+        &mut samples,
+        "apps/first-opencode-request-messages.json",
+        &messages,
+    );
+    write_reverse_evidence(&samples);
+}
+
+fn write_reverse_evidence(samples: &BTreeMap<String, Value>) {
+    if let Some(path) = std::env::var_os("THALAMUS_MOVE_REVERSE_EVIDENCE") {
+        fs::write(path, serde_json::to_vec_pretty(samples).unwrap()).unwrap();
+    }
 }
 
 fn write_evidence(samples: &BTreeMap<String, Value>) {

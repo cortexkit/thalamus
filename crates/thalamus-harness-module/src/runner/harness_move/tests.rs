@@ -2,7 +2,10 @@ use super::{
     mapping::{Mapping, Source},
     *,
 };
-use crate::claude_code::journal::{marker, Journal};
+use crate::claude_code::{
+    journal::{marker, Journal},
+    HARNESS,
+};
 use crate::runner::{
     stand_in::{fixture, owner, Fixture},
     tests::send,
@@ -464,17 +467,18 @@ fn harness_move_resumes_partial_publication_without_replacing_an_occupied_path()
     files::write(&files.staged_list, &json!({"synthetic":"move list"})).unwrap();
     let journal = files::digest(&files.staged_file).unwrap();
     let list = files::digest(&files.staged_list).unwrap();
-    std::fs::write(&files.file, b"unrelated").unwrap();
+    let file = files.file.as_ref().unwrap();
+    std::fs::write(file, b"unrelated").unwrap();
     assert!(files.publish(&journal, &list).is_err());
-    assert_eq!(std::fs::read(&files.file).unwrap(), b"unrelated");
+    assert_eq!(std::fs::read(file).unwrap(), b"unrelated");
     assert!(!files.list.exists());
-    std::fs::remove_file(&files.file).unwrap();
+    std::fs::remove_file(file).unwrap();
     // The failed process linked the journal, but had not linked the move list.
-    std::fs::hard_link(&files.staged_file, &files.file).unwrap();
+    std::fs::hard_link(&files.staged_file, file).unwrap();
     files.publish(&journal, &list).unwrap();
     assert_eq!(files::digest(&files.list).unwrap(), list);
     files.discard(Some((&journal, &list))).unwrap();
-    assert!(!files.file.exists() && !files.list.exists());
+    assert!(!file.exists() && !files.list.exists());
 }
 
 fn record_refusal(code: &str, refusal: &Refusal) {
@@ -536,6 +540,226 @@ fn target_model() -> move_in::Model {
     }
 }
 
+fn claude_message(role: &str, content: Value) -> Value {
+    json!({"type":"message","time":{"created":2000},"message":{"role":role,"content":content}})
+}
+
+async fn map_reverse(rows: &[Option<Value>]) -> (Value, Value) {
+    let (f, _, request) = source(false).await;
+    let mut source = f.runner.session(&request.session_ref).unwrap().unwrap();
+    source.launch.model = Some(target_model().open());
+    let mut bytes = Vec::new();
+    let mut transcript = reverse::Transcript::new(
+        &mut bytes,
+        &request.session_ref,
+        Uuid::nil(),
+        &source,
+        &request.model,
+        42,
+    )
+    .unwrap();
+    for (i, body) in rows.iter().enumerate() {
+        transcript
+            .push(
+                Source {
+                    mid: format!("cc-{i}"),
+                    ordinal: i as u64 + 1,
+                },
+                body.as_ref(),
+            )
+            .unwrap();
+    }
+    let finished = transcript.finish(Some((42, 42))).unwrap();
+    (
+        json!(finished.list),
+        serde_json::from_slice(&bytes).unwrap(),
+    )
+}
+
+fn claude_call(id: &str) -> Option<Value> {
+    Some(claude_message(
+        "assistant",
+        json!([{"type":"tool_use","id":id,"name":"mcp__thalamus__echo","input":{"text":"hi"}}]),
+    ))
+}
+
+#[tokio::test]
+async fn harness_move_reverse_parked_journal_reads_at_most_one_index_page() {
+    let rows = (0..3 * SOURCE_PAGE)
+        .map(|i| {
+            assistant(
+                "anthropic",
+                json!([{"type":"text","text":format!("answer {i}")}]),
+            )
+        })
+        .collect::<Vec<_>>();
+    let (mapped, bytes) = map(&rows);
+    let list = json!(mapped.list);
+    let mids = list["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| row["mid"].as_str().unwrap().to_owned())
+        .collect::<Vec<_>>();
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    file.write_all(&bytes).unwrap();
+    let (f, _, request) = source(false).await;
+    let mut session = f.runner.session(&request.session_ref).unwrap().unwrap();
+    session.host = None;
+    session.content = Some(
+        crate::runner::store::harness_content::ContentLocator::ClaudeCode {
+            file: file.path().to_owned(),
+            session: Uuid::nil().to_string(),
+        },
+    );
+    let journal = ParkedJournal::open(&session).unwrap();
+    let error = journal.rows(mids.clone()).await.unwrap_err();
+    assert!(error.message.contains("exceeds one source index page"));
+
+    for (page, mids) in mids.chunks(SOURCE_PAGE).enumerate() {
+        let rows = journal.rows(mids.to_vec()).await.unwrap();
+        assert_eq!(rows.len(), SOURCE_PAGE);
+        assert_eq!(
+            rows[&mids[0]]["message"]["content"][0]["text"],
+            format!("answer {}", page * SOURCE_PAGE)
+        );
+    }
+}
+
+#[tokio::test]
+async fn harness_move_reverse_seeds_part_numbers_without_claiming_intake() {
+    let (f, _, request) = source(false).await;
+    let session = f.runner.session(&request.session_ref).unwrap().unwrap();
+    let setup = Setup::source(&session, &request.model).unwrap();
+    let intent = Intent::new(&session, Direction::ToOpenCode, setup);
+    let newest = "msg_still_in_the_host";
+    let ready = Ready {
+        journal: String::new(),
+        list: String::new(),
+        cut: "msg_cut".into(),
+        tail: transcript::Position {
+            mid: newest.into(),
+            ordinal: 7,
+            digest: None,
+        },
+        numbers: Some((19, 19)),
+        tag_floor: 19,
+    };
+    f.runner.store.cuts.db.with_conn_fenced(|tx| {
+        let args = rusqlite::params![intent.destination, newest];
+        tx.execute("INSERT INTO harness_runner_message_index (session_ref,mid,ordinal,written_at) VALUES (?1,?2,7,42)", args)?;
+        tx.execute("INSERT INTO harness_runner_message_numbers (session_ref,mid,ordinal,low,high) VALUES (?1,?2,7,19,19)", args)?;
+        state::unclaim_open_code_tail(tx, &intent, Some(&ready))
+    }).unwrap();
+    assert!(!f
+        .runner
+        .message_stored(&intent.destination, newest)
+        .unwrap());
+    let numbers: (String, i64, i64) = f.runner.store.read(&intent.destination, |tx| tx.tx.query_row(
+        "SELECT mid,low,high FROM harness_runner_message_numbers WHERE session_ref=?1 AND ordinal=7",
+        [&intent.destination], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )).unwrap();
+    assert_eq!(numbers, (newest.to_owned(), 19, 19));
+}
+
+#[tokio::test]
+async fn harness_move_reverse_merges_tool_results_but_keeps_the_person_in_a_user_row() {
+    let result = |id| json!({"type":"tool_result","tool_use_id":id,"content":"result"});
+    let (list, import) = map_reverse(&[
+        claude_call("toolu_one"),
+        None,
+        Some(claude_message("user", json!([result("toolu_one")]))),
+        claude_call("toolu_two"),
+        Some(claude_message(
+            "user",
+            json!([result("toolu_two"), {"type":"text","text":"mid-turn words"}]),
+        )),
+        Some(claude_message(
+            "assistant",
+            json!([{"type":"text","text":"answer"}]),
+        )),
+    ])
+    .await;
+    let messages = list["messages"].as_array().unwrap();
+    assert_eq!(
+        messages[1],
+        json!({"source_entry":2,"source_mid":"cc-1","mid":"cc-1","entry":null})
+    );
+    assert_eq!(
+        messages[2],
+        json!({"source_entry":3,"source_mid":"cc-2","mid":"cc-2","entry":null,"merged_into":1})
+    );
+    assert_eq!(messages[4]["entry"], 3);
+    assert_eq!(messages[4]["source_mid"], "cc-4");
+    assert!(messages[4].get("merged_into").is_none());
+    let rows = import["messages"].as_array().unwrap();
+    assert_eq!(rows.len(), 5);
+    for row in &rows[..2] {
+        let part = &row["content"][0];
+        assert_eq!(part["name"], "echo");
+        assert_eq!(
+            part["state"],
+            json!({"status":"completed","input":{"text":"hi"},"content":[{"type":"text","text":"result"}]})
+        );
+    }
+    assert_eq!(rows[2]["id"], messages[4]["mid"]);
+    assert_eq!(rows[2]["type"], "user");
+    assert_eq!(rows[2]["text"], "mid-turn words");
+    assert!(rows[2].get("files").is_none());
+    assert_eq!(rows[3]["type"], "compaction");
+    assert_eq!(
+        rows[3]["metadata"]["cortexkit_checkpoint"]["through"],
+        rows[2]["id"]
+    );
+}
+
+#[tokio::test]
+async fn harness_move_reverse_keeps_native_media_and_signed_thinking_and_names_repeats() {
+    let answer = Some(claude_message(
+        "assistant",
+        json!([
+            {"type":"thinking","thinking":"signed thought","signature":"sig"},
+            {"type":"thinking","thinking":"not carried"},
+            {"type":"text","text":"same answer"}
+        ]),
+    ));
+    let user = Some(claude_message(
+        "user",
+        json!([
+            {"type":"image","source":{"type":"base64","media_type":"image/png","data":"YQ=="}},
+            {"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"Yg=="}}
+        ]),
+    ));
+    let effort = Some(claude_message(
+        "system",
+        json!([{"type":"effort","effort":"high"}]),
+    ));
+    let (list, import) = map_reverse(&[user, answer.clone(), effort, answer]).await;
+    let messages = list["messages"].as_array().unwrap();
+    let rows = import["messages"].as_array().unwrap();
+    assert_eq!(
+        rows[0]["files"],
+        json!([{"mime":"image/png","data":"YQ==","source":{"type":"inline"}},{"mime":"application/pdf","data":"Yg==","source":{"type":"inline"}}])
+    );
+    assert_eq!(rows[1]["content"][0]["type"], "reasoning");
+    assert_eq!(rows[1]["content"][0]["native"], json!({"signature":"sig"}));
+    assert_eq!(
+        rows[1]["content"][1],
+        json!({"type":"text","text":"same answer"})
+    );
+    assert!(!import.to_string().contains("not carried"));
+    assert_eq!(messages[2]["entry"], Value::Null);
+    assert_eq!(messages[3]["entry"], 3);
+    let expected = format!("{}.1", rows[1]["id"].as_str().unwrap());
+    assert_eq!(list["newest"]["mid"], expected);
+    let tail = crate::neutral::opencode2::entry(0, &rows[3], 3, &Default::default())
+        .unwrap()
+        .unwrap();
+    let mut mapped = [tail];
+    crate::neutral::number(41, &mut mapped);
+    assert_eq!(list["newest"]["digest"], json!(mapped[0].digest));
+}
+
 #[tokio::test]
 async fn harness_move_request_has_magic_contexts_forward_setup_fields() {
     let (f, _, request) = source(false).await;
@@ -545,11 +769,12 @@ async fn harness_move_request_has_magic_contexts_forward_setup_fields() {
         user("question"),
         assistant("anthropic", json!([{"type":"text","text":"newest"}])),
     ]);
-    let wire = json!(
-        MoveIn::new(&f.runner, &source, Uuid::nil(), setup, mapped.list)
-            .await
-            .unwrap()
-    );
+    let target = f
+        .runner
+        .move_target(Direction::ToClaude, Uuid::nil(), &source, &setup)
+        .await
+        .unwrap();
+    let wire = json!(MoveIn::new(&f.runner, &source, target, setup, mapped.list).await);
     let forward: Value = serde_json::from_str(include_str!("forward.json")).unwrap();
     let keys = |value: &Value| {
         value
@@ -576,7 +801,11 @@ async fn harness_move_request_has_magic_contexts_forward_setup_fields() {
 #[tokio::test]
 async fn harness_move_refuses_an_active_run_without_freezing() {
     let (f, _, request) = source(true).await;
-    let refusal = f.runner.freeze_translation(&request).err().unwrap();
+    let refusal = f
+        .runner
+        .freeze_translation(Direction::ToClaude, &request)
+        .err()
+        .unwrap();
     record_refusal("run_active", &refusal);
     assert!(refusal.detail.unwrap()["run_id"].is_string());
     assert!(f.runner.store.cuts.gate.check(&request.session_ref).is_ok());
@@ -595,7 +824,11 @@ async fn harness_move_refuses_a_pending_send_without_freezing() {
             tx.put_send(&send.send_id, &send)
         })
         .unwrap();
-    let refusal = f.runner.freeze_translation(&request).err().unwrap();
+    let refusal = f
+        .runner
+        .freeze_translation(Direction::ToClaude, &request)
+        .err()
+        .unwrap();
     record_refusal("send_queued", &refusal);
     assert!(f.runner.store.cuts.gate.check(&request.session_ref).is_ok());
 }
@@ -604,7 +837,11 @@ async fn harness_move_refuses_a_pending_send_without_freezing() {
 async fn harness_move_refuses_and_names_a_message_newer_than_wrap_up() {
     let (f, _, mut request) = source(false).await;
     let actual = request.through_mid.replace("msg_earlier".into()).unwrap();
-    let refusal = f.runner.freeze_translation(&request).err().unwrap();
+    let refusal = f
+        .runner
+        .freeze_translation(Direction::ToClaude, &request)
+        .err()
+        .unwrap();
     assert_eq!(refusal.detail.as_ref().unwrap()["newest_mid"], actual);
     record_refusal("harness_move_newer_message", &refusal);
     assert!(f.runner.store.cuts.gate.check(&request.session_ref).is_ok());
@@ -615,7 +852,7 @@ async fn harness_move_cut_is_not_an_agent_data_cut() {
     let (f, _, request) = source(false).await;
     let (_, intent, _, _) = f
         .runner
-        .freeze_translation(&request)
+        .freeze_translation(Direction::ToClaude, &request)
         .unwrap_or_else(|refusal| panic!("{refusal:?}"));
     let abort = cortexkit_role_agent_data::request::Request::decode(
         "agent_data.abort",
@@ -643,9 +880,12 @@ async fn harness_move_cut_is_not_an_agent_data_cut() {
 }
 
 #[tokio::test]
-async fn harness_move_refuses_the_reverse_direction() {
+async fn harness_move_refuses_a_same_harness_move() {
     let (f, _, mut request) = source(false).await;
     request.to = "opencode2".into();
+    request.dry_run = true;
+    let root = tempfile::tempdir().unwrap();
+    f.runner.set_harness_move_root(root.path().to_path_buf());
     let refusal = Box::pin(f.runner.translate(request)).await.unwrap_err();
     record_refusal("harness_move_not_supported", &refusal);
 }
@@ -665,7 +905,9 @@ async fn harness_move_refuses_newest_tool_results_or_a_merged_tail() {
     let mut head = f
         .runner
         .store
-        .snapshot(&request.session_ref, Head::read)
+        .snapshot(&request.session_ref, |tx| {
+            Head::read(tx, Direction::ToClaude)
+        })
         .unwrap()
         .unwrap();
     head.newest = Some("oc-2".into());
@@ -743,7 +985,9 @@ async fn harness_move_refuses_a_standalone_newest_user_entry() {
     let mut head = f
         .runner
         .store
-        .snapshot(&request.session_ref, Head::read)
+        .snapshot(&request.session_ref, |tx| {
+            Head::read(tx, Direction::ToClaude)
+        })
         .unwrap()
         .unwrap();
     head.newest = Some("oc-2".into());

@@ -1423,7 +1423,7 @@ impl Opencode2Host {
     /// [`Self::limits_in`], telling a model the server doesn't list (`Ok(None)`) from one
     /// it couldn't be asked about: its model list wasn't read (`ModelsUnknown`), say while
     /// the server is restarting or too busy to answer within the read's budget.
-    async fn listed_limits(
+    pub(crate) async fn listed_limits(
         &self,
         model: &OpenModel,
         directory: &str,
@@ -2177,7 +2177,7 @@ impl Opencode2Host {
     /// hosted session's turn in flight. A server whose holder is recorded and doesn't answer
     /// is Unknown, and no second server starts while its holder, keeper or server isn't
     /// proven gone.
-    async fn client(&self) -> Result<idle::CallClient, Value> {
+    pub(crate) async fn client(&self) -> Result<idle::CallClient, Value> {
         let activity = self.activity();
         self.client_for(ReachMode::Call)
             .await?
@@ -3293,7 +3293,7 @@ pub(crate) fn message_id() -> String {
 /// The agent every session on the shared server runs under: OpenCode 2's default
 /// (`core/src/agent.ts` `defaultID`, 2.2.3). The plugin replaces its system text and tools
 /// with the plan's on every request, so its own instructions never reach the model.
-const DEFAULT_AGENT: &str = "build";
+pub(crate) const DEFAULT_AGENT: &str = "build";
 
 fn model_ref(model: Option<&OpenModel>, variant: Option<&str>) -> Option<Value> {
     let model = model?;

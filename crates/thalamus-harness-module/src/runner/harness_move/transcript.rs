@@ -34,6 +34,43 @@ pub(super) struct MoveList {
 }
 
 impl MoveList {
+    pub fn new(tag_floor: u64) -> Self {
+        Self {
+            source_runner_entries: true,
+            tag_floor,
+            messages: Vec::new(),
+            newest: None,
+        }
+    }
+
+    pub fn missing(&mut self, source: Source, merged_into: Option<u64>) {
+        self.messages.push(MoveRow {
+            source_entry: Some(source.ordinal),
+            entry: None,
+            mid: source.mid.clone(),
+            source_mid: Some(source.mid),
+            merged_into,
+            added: false,
+        });
+    }
+
+    pub fn entry(&mut self, source: Option<&Source>, mid: String) -> Option<Position> {
+        let ordinal = self.newest.as_ref().map_or(1, |newest| newest.ordinal + 1);
+        self.messages.push(MoveRow {
+            source_entry: source.map(|s| s.ordinal),
+            entry: Some(ordinal),
+            source_mid: source.map(|s| s.mid.clone()),
+            merged_into: None,
+            mid: mid.clone(),
+            added: source.is_none(),
+        });
+        self.newest.replace(Position {
+            mid,
+            ordinal,
+            digest: None,
+        })
+    }
+
     pub fn message_ids(&self) -> std::collections::BTreeMap<String, String> {
         let destination = self
             .messages
@@ -52,6 +89,17 @@ impl MoveList {
             })
             .collect()
     }
+}
+
+pub(super) fn disambiguate(repeats: &mut HashMap<String, usize>, mid: &str) -> String {
+    let count = repeats.entry(mid.to_owned()).or_default();
+    let named = if *count == 0 {
+        mid.to_owned()
+    } else {
+        format!("{mid}.{count}")
+    };
+    *count += 1;
+    named
 }
 
 #[derive(Deserialize, Serialize)]
@@ -103,12 +151,7 @@ impl<'a, W: Write> Transcript<'a, W> {
             tool_assistant: None,
             hashes: Vec::new(),
             repeats: HashMap::new(),
-            list: MoveList {
-                source_runner_entries: true,
-                tag_floor,
-                messages: Vec::new(),
-                newest: None,
-            },
+            list: MoveList::new(tag_floor),
             cut: None,
             pending: None,
         }
@@ -130,14 +173,7 @@ impl<'a, W: Write> Transcript<'a, W> {
                 } else {
                     None
                 };
-                self.list.messages.push(MoveRow {
-                    source_entry: Some(source.ordinal),
-                    entry: None,
-                    mid: source.mid.clone(),
-                    source_mid: Some(source.mid),
-                    merged_into,
-                    added: false,
-                });
+                self.list.missing(source, merged_into);
             }
             Row::Entry(entry) => {
                 if let Some(pending) = self.pending.take() {
@@ -150,27 +186,8 @@ impl<'a, W: Write> Transcript<'a, W> {
                     self.hashes.push(pending.hash);
                 }
                 let hash = message_hash(&entry.message());
-                let repeats = self.repeats.entry(hash.clone()).or_default();
-                let mid = if *repeats == 0 {
-                    hash.clone()
-                } else {
-                    format!("{hash}.{repeats}")
-                };
-                *repeats += 1;
-                let ordinal = self.hashes.len() as u64 + 1;
-                self.list.messages.push(MoveRow {
-                    source_entry: entry.source.as_ref().map(|s| s.ordinal),
-                    entry: Some(ordinal),
-                    source_mid: entry.source.as_ref().map(|s| s.mid.clone()),
-                    merged_into: None,
-                    mid: mid.clone(),
-                    added: entry.source.is_none(),
-                });
-                self.cut = self.list.newest.replace(Position {
-                    mid,
-                    ordinal,
-                    digest: None,
-                });
+                let mid = disambiguate(&mut self.repeats, &hash);
+                self.cut = self.list.entry(entry.source.as_ref(), mid);
                 self.pending = Some(Pending { entry, hash });
             }
         }

@@ -1,11 +1,10 @@
 //! The complete request Magic Context's `ck-mc move-in` command reads for a staged head.
 
-use super::{transcript::MoveList, unavailable, Refusal, Runner, SessionRecord, HARNESS};
+use super::{transcript::MoveList, Refusal, Runner, SessionRecord};
 use crate::{management::OpenModel, neutral::setup};
 use cortexkit_role_compaction::rules::{EditCost, SignedParts};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use uuid::Uuid;
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -80,7 +79,7 @@ fn mismatch(field: &str) -> Refusal {
 struct Session {
     runner: &'static str,
     harness: &'static str,
-    session: Uuid,
+    session: String,
 }
 
 #[derive(Serialize)]
@@ -108,23 +107,24 @@ impl MoveIn {
     pub async fn new(
         runner: &Runner,
         source: &SessionRecord,
-        target: Uuid,
+        target: super::Target,
         setup: Setup,
         list: MoveList,
-    ) -> Result<Self, Refusal> {
-        let (context_window, output_limit) =
-            crate::claude_code::host::model_limits(&setup.model.open()).ok_or_else(|| {
-                unavailable("Claude Code does not report limits for the target model")
-            })?;
+    ) -> Self {
+        let super::Target {
+            direction,
+            id,
+            limits: (context_window, output_limit),
+        } = target;
         let preserved = runner
             .preserved_reasoning(&setup.model.provider, &setup.model.model)
             .await;
         let rules = setup::rules(&setup.model.model, preserved);
-        Ok(Self {
+        Self {
             session: Session {
-                runner: crate::runner_module(HARNESS),
-                harness: HARNESS,
-                session: target,
+                runner: crate::runner_module(direction.target()),
+                harness: direction.target(),
+                session: direction.native(id),
             },
             source_harness: source.harness.clone(),
             source_session: source.session.clone(),
@@ -137,6 +137,6 @@ impl MoveIn {
             },
             now: runner.now(),
             list,
-        })
+        }
     }
 }

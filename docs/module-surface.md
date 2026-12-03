@@ -491,15 +491,19 @@ returns `unavailable`.
 `harness_move.translate` (mutate) admits the same unscoped operator. Once the agent
 has run `/ctx-wrapup` (so the compaction provider's summaries reach its newest message)
 and Prefrontal holds the agent (`runner_head.switch_harness` `prepare`), send
-`{session_ref, to: "claude-code", through_mid, model: {provider, model}}`. Give the
-same Anthropic model to the controller's switch preparation and Claude Code host start.
-`session_ref` is the OpenCode 2 head's hosted reference and `through_mid` is the newest
-message at wrap-up. The operation freezes that head's writes (reads still work) and
-returns `{session_ref_new, session_id_new, file, move_list}`. With `dry_run: true`,
+`{session_ref, to, through_mid, model: {provider, model}}`. Use `to: "claude-code"`
+for an OpenCode 2 head and `to: "opencode2"` for a Claude Code head. Give the same
+target model to the controller's switch preparation and host start; for Claude Code
+it must be an Anthropic model. `session_ref` is the source head's hosted reference
+and `through_mid` is its newest message at wrap-up. Translation freezes writes to
+the source (reads still work) and returns `{session_ref_new, session_id_new, move_list}`.
+For `to: "claude-code"` the reply also has `file`, the native journal. In the other
+direction OpenCode imports the history into a new session on its shared heads server;
+the original OpenCode session stays frozen and is never reused. With `dry_run: true`,
 `through_mid` is optional and the reply is `{move_list, would_refuse?}`; only the
-move-list file is written. Reverse translation is not yet supported.
-The newest message must be a standalone assistant answer: Claude Code would merge
-a newest user entry with the next prompt, losing the old entry and its part numbers.
+move-list file is written. In either direction the newest message must map to a
+standalone assistant answer without tool calls, so the first view can cut immediately
+before it without splitting a tool round or changing the answer's part numbers.
 
 The JSON is a complete request for Magic Context's `ck-mc move-in` command,
 including the destination's Setup facts
@@ -510,9 +514,12 @@ Each ordered row has `source_entry` (source ordinal or
 null), `entry` (destination ordinal or null), and `mid` (destination content id, or
 the source id for a row without an entry). `source_mid` names every indexed source
 row, including where its id is unchanged. `merged_into` names the carrying entry's
-ordinal for a merged source row; a dropped row omits it. A destination-only tool result has `source_entry: null` and
-`added: true` and belongs to the source entry before it. Repeated content ids keep
-their `.<n>` suffix.
+ordinal for a merged source row; a dropped row omits it. On Claude Code a
+destination-only tool result has `source_entry: null` and `added: true` and belongs
+to the source entry before it. On OpenCode 2 tool results become parts of their
+assistant entry. A source row containing only results maps to that assistant via
+`merged_into`; a row that also contains a person's message maps to the separate
+OpenCode user entry. Repeated content ids keep their `.<n>` suffix.
 
 The operator or the reserved `prefrontal` module can call `harness_move.abort`
 (mutate) with `{session_ref}` to remove an unconsumed translation and lift the

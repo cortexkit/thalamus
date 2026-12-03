@@ -3,6 +3,7 @@
 mod files;
 mod mapping;
 mod move_in;
+mod reverse;
 mod state;
 #[cfg(test)]
 mod tests;
@@ -13,7 +14,7 @@ use super::{
     store::message_numbers::{Numbers, Stored},
     Refusal, Runner, SessionRecord,
 };
-use crate::{agent_data::cuts, claude_code::HARNESS, neutral::views::Moved, runner_snapshot};
+use crate::{agent_data::cuts, claude_code, neutral::views::Moved, opencode2, runner_snapshot};
 use cortexkit_role_agent_data::refs::{is_session_ref, Ref};
 use files::Files;
 use move_in::{MoveIn, Setup};
@@ -22,14 +23,70 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use state::{Intent, Phase, Ready};
 use std::{
+    collections::{BTreeMap, HashMap},
     io::{self, BufWriter, Write},
     path::PathBuf,
+    sync::{Arc, Mutex},
 };
 use transcript::{Finished, MoveList, Transcript};
 use uuid::Uuid;
 
 pub(crate) const TRANSLATE: &str = "harness_move.translate";
 pub(crate) const ABORT: &str = "harness_move.abort";
+const SOURCE_PAGE: usize = 16;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Direction {
+    ToClaude,
+    ToOpenCode,
+}
+
+struct Target {
+    direction: Direction,
+    id: Uuid,
+    limits: (u64, u64),
+}
+
+impl Direction {
+    fn for_target(harness: &str) -> Result<Self, Refusal> {
+        match harness {
+            claude_code::HARNESS => Ok(Self::ToClaude),
+            opencode2::HARNESS => Ok(Self::ToOpenCode),
+            _ => Err(unsupported(
+                "only OpenCode 2 and Claude Code heads can be translated",
+            )),
+        }
+    }
+
+    fn target(self) -> &'static str {
+        match self {
+            Self::ToClaude => claude_code::HARNESS,
+            Self::ToOpenCode => opencode2::HARNESS,
+        }
+    }
+
+    fn source(self) -> &'static str {
+        match self {
+            Self::ToClaude => opencode2::HARNESS,
+            Self::ToOpenCode => claude_code::HARNESS,
+        }
+    }
+
+    fn native(self, id: Uuid) -> String {
+        match self {
+            Self::ToClaude => id.to_string(),
+            Self::ToOpenCode => format!("ses_{}", id.simple()),
+        }
+    }
+
+    fn reference(self, id: Uuid) -> String {
+        cortexkit_role_llm_runner::session_ref(&cortexkit_role_llm_runner::SessionIdentity {
+            runner: crate::runner_module(self.target()),
+            harness: self.target(),
+            session: &self.native(id),
+        })
+    }
+}
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -107,6 +164,82 @@ fn unavailable(why: impl std::fmt::Display) -> Refusal {
     Refusal::new("unavailable", &why.to_string(), None)
 }
 
+fn unsupported(why: &str) -> Refusal {
+    Refusal::new("harness_move_not_supported", why, None)
+}
+
+fn disabled_target(direction: Direction) -> Refusal {
+    let name = match direction {
+        Direction::ToClaude => "Claude Code",
+        Direction::ToOpenCode => "OpenCode 2",
+    };
+    unavailable(format!("the {name} host is not enabled"))
+}
+
+enum Destination<'a, W> {
+    Claude(mapping::Mapping, Transcript<'a, W>),
+    OpenCode(reverse::Transcript<'a, W>),
+}
+
+impl<'a, W: Write> Destination<'a, W> {
+    fn new(
+        out: W,
+        reference: &'a str,
+        source: &'a SessionRecord,
+        target: &Target,
+        setup: &Setup,
+        floor: u64,
+    ) -> Result<Self, Refusal> {
+        match target.direction {
+            Direction::ToClaude => Ok(Self::Claude(
+                mapping::Mapping::default(),
+                Transcript::new(out, target.id, &source.launch.project_root, floor),
+            )),
+            Direction::ToOpenCode => Ok(Self::OpenCode(
+                reverse::Transcript::new(out, reference, target.id, source, &setup.model, floor)
+                    .map_err(unavailable)?,
+            )),
+        }
+    }
+
+    fn push(
+        &mut self,
+        source: mapping::Source,
+        body: Option<&Value>,
+        rides: BTreeMap<String, String>,
+    ) -> Result<(), Refusal> {
+        match self {
+            Self::Claude(mapping, transcript) => {
+                for row in mapping
+                    .push(
+                        source,
+                        body.expect("forward mapping reads runner rows"),
+                        rides,
+                    )
+                    .map_err(unavailable)?
+                {
+                    transcript.push(row).map_err(unavailable)?;
+                }
+            }
+            Self::OpenCode(transcript) => transcript.push(source, body).map_err(unavailable)?,
+        }
+        Ok(())
+    }
+
+    fn finish(self, numbers: Numbers) -> Result<Finished, Refusal> {
+        match self {
+            Self::Claude(mut mapping, mut transcript) => {
+                for row in mapping.finish() {
+                    transcript.push(row).map_err(unavailable)?;
+                }
+                transcript.finish(numbers)
+            }
+            Self::OpenCode(transcript) => transcript.finish(numbers),
+        }
+        .map_err(unavailable)
+    }
+}
+
 fn recorded_model_mismatch() -> Refusal {
     Refusal::new(
         "harness_move_plan_mismatch",
@@ -131,7 +264,10 @@ struct Head {
 }
 
 impl Head {
-    fn read(tx: &super::store::Tx<'_>) -> rusqlite::Result<Result<Self, Refusal>> {
+    fn read(
+        tx: &super::store::Tx<'_>,
+        direction: Direction,
+    ) -> rusqlite::Result<Result<Self, Refusal>> {
         let session = tx.session::<SessionRecord>()?;
         let Some(session) = session.filter(crate::agent_streams::is_agent_head) else {
             return Ok(Err(Refusal::new(
@@ -140,12 +276,11 @@ impl Head {
                 None,
             )));
         };
-        if session.harness != crate::opencode2::HARNESS {
-            return Ok(Err(Refusal::new(
-                "harness_move_not_supported",
-                "this translation requires an OpenCode 2 source",
-                None,
-            )));
+        if session.harness != direction.source() {
+            return Ok(Err(unsupported(&format!(
+                "this translation requires a {} source",
+                direction.source()
+            ))));
         }
         let entries = tx.entry_catalog(&session.lineage)?;
         Ok(Ok(Self {
@@ -216,17 +351,49 @@ impl Runner {
             .ok_or_else(|| unavailable("no harness move data directory"))
     }
 
+    fn move_opencode(&self) -> Result<&opencode2::Opencode2Host, Refusal> {
+        self.hosts
+            .get(opencode2::HARNESS)
+            .and_then(|host| host.opencode2())
+            .ok_or_else(|| disabled_target(Direction::ToOpenCode))
+    }
+
+    async fn move_target(
+        &self,
+        direction: Direction,
+        id: Uuid,
+        source: &SessionRecord,
+        setup: &Setup,
+    ) -> Result<Target, Refusal> {
+        let model = setup.model.open();
+        let limits = match direction {
+            Direction::ToClaude => claude_code::host::model_limits(&model),
+            Direction::ToOpenCode => self
+                .move_opencode()?
+                .listed_limits(&model, &source.launch.project_root)
+                .await
+                .map_err(|_| unavailable("the OpenCode 2 model catalog is not available"))?,
+        }
+        .ok_or_else(|| {
+            Refusal::new(
+                "invalid_params",
+                "the destination host does not report limits for the target model",
+                Some(json!({"field":"model"})),
+            )
+        })?;
+        Ok(Target {
+            direction,
+            id,
+            limits,
+        })
+    }
+
     async fn translate(&self, request: Translate) -> Result<Value, Refusal> {
         source_ref(&request.session_ref)?;
-        if request.to != HARNESS {
-            return Err(Refusal::new(
-                "harness_move_not_supported",
-                "only OpenCode 2 to Claude Code translation is supported",
-                None,
-            ));
-        }
-        if request.model.provider != "anthropic"
-            || crate::claude_code::host::model_limits(&request.model.open()).is_none()
+        let direction = Direction::for_target(&request.to)?;
+        if direction == Direction::ToClaude
+            && (request.model.provider != "anthropic"
+                || claude_code::host::model_limits(&request.model.open()).is_none())
         {
             return Err(Refusal::new(
                 "invalid_params",
@@ -243,10 +410,10 @@ impl Runner {
         }
         let root = self.move_root()?;
         if request.dry_run {
-            return self.preview_translation(root, request).await;
+            return self.preview_translation(root, direction, request).await;
         }
-        if !self.hosts.contains_key(HARNESS) {
-            return Err(unavailable("the Claude Code host is not enabled"));
+        if !self.hosts.contains_key(direction.target()) {
+            return Err(disabled_target(direction));
         }
         let reference = &request.session_ref;
         let _source = self.send_gate(reference).await;
@@ -267,7 +434,7 @@ impl Runner {
             self.observe_locked_at_send(reference, &mut guard).await;
             self.observed(reference)?;
         }
-        let (head, intent, phase, ready) = self.freeze_translation(&request)?;
+        let (head, intent, phase, ready) = self.freeze_translation(direction, &request)?;
         let _destination = self.send_gate(&intent.destination).await;
         let files = Files::new(root, &intent);
         let ready = match phase {
@@ -290,7 +457,8 @@ impl Runner {
                 let ready = match ready {
                     Ok(ready) => ready,
                     Err(refusal) => {
-                        self.remove_translation(reference, &files, &intent, None)?;
+                        self.remove_translation(reference, &files, &intent, None)
+                            .await?;
                         return Err(refusal);
                     }
                 };
@@ -304,13 +472,15 @@ impl Runner {
                 ready
             }
         };
-        self.publish_translation(reference, &head, &files, &intent, &ready)?;
+        self.publish_translation(reference, &head, &files, &intent, &ready)
+            .await?;
         files.clear_staging()?;
         Ok(intent.answer(&files))
     }
 
     fn freeze_translation(
         &self,
+        direction: Direction,
         request: &Translate,
     ) -> Result<(Head, Intent, Phase, Option<Ready>), Refusal> {
         let reference = &request.session_ref;
@@ -318,7 +488,7 @@ impl Runner {
         let (head, intent, phase, ready, reservation) = cuts
             .db
             .with_conn_fenced(|tx| {
-                let head = match Head::read(&self.store.reading(tx, reference))? {
+                let head = match Head::read(&self.store.reading(tx, reference), direction)? {
                     Ok(head) => head,
                     Err(refusal) => return Ok(Err(refusal)),
                 };
@@ -343,9 +513,9 @@ impl Runner {
                     Ok(setup) => setup,
                     Err(refusal) => return Ok(Err(refusal)),
                 };
-                let intent = Intent::new(&head.session, setup);
+                let intent = Intent::new(&head.session, direction, setup);
                 let occupied: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM harness_runner_session WHERE session_ref=?1) OR EXISTS(SELECT 1 FROM harness_runner_pending_import WHERE session_ref=?1)", [&intent.destination], |row| row.get(0))?;
-                if occupied || intent.id.to_string() == head.session.session {
+                if occupied || intent.native() == head.session.session {
                     return Ok(Err(Refusal::new("harness_move_destination_not_fresh", "the destination must be a different, unused session", None)));
                 }
                 let cut = intent.cut_id();
@@ -357,7 +527,11 @@ impl Runner {
                         return Ok(Err(Refusal::new(code, text, None)));
                     }
                 };
-                let refs = vec![Ref::new("opencode2-session", reference.as_str())]
+                let kind = crate::agent_data::REF_KINDS.iter()
+                    .find(|(harness, _)| *harness == direction.source())
+                    .map(|(_, kind)| *kind)
+                    .expect("translation source has an agent-data ref kind");
+                let refs = vec![Ref::new(kind, reference.as_str())]
                     .try_into()
                     .map_err(|_| rusqlite::Error::InvalidQuery)?;
                 cuts::begin(
@@ -398,6 +572,7 @@ impl Runner {
     async fn preview_translation(
         &self,
         root: &std::path::Path,
+        direction: Direction,
         request: Translate,
     ) -> Result<Value, Refusal> {
         let reference = &request.session_ref;
@@ -409,22 +584,27 @@ impl Runner {
             } else {
                 None
             };
-            Ok((Head::read(tx)?, busy, existing))
+            Ok((Head::read(tx, direction)?, busy, existing))
         })?;
         let head = head?;
         let id = Uuid::new_v4();
         let setup = Setup::source(&head.session, &request.model)?;
+        let target = self
+            .move_target(direction, id, &head.session, &setup)
+            .await?;
         let floor = self.tag_floor(reference, &head.session)?.unwrap_or(0);
         let numbers = self.source_numbers(reference, &head, floor);
         let translated = self
             .map_translation(
                 reference,
                 &head,
-                Transcript::new(io::sink(), id, &head.session.launch.project_root, floor),
+                Destination::new(io::sink(), reference, &head.session, &target, &setup, floor)?,
                 numbers.as_ref().copied().unwrap_or(None),
             )
             .await?;
-        let still_current = self.store.snapshot(reference, Head::read)??;
+        let still_current = self
+            .store
+            .snapshot(reference, |tx| Head::read(tx, direction))??;
         if head.session.lineage != still_current.session.lineage
             || head.session.history_version != still_current.session.history_version
             || head.end != still_current.end
@@ -441,8 +621,7 @@ impl Runner {
         let refusal = head
             .through_refusal(request.through_mid.as_deref())
             .or_else(|| {
-                (!self.hosts.contains_key(HARNESS))
-                    .then(|| unavailable("the Claude Code host is not enabled"))
+                (!self.hosts.contains_key(direction.target())).then(|| disabled_target(direction))
             })
             .or(busy)
             .or_else(|| match existing {
@@ -457,7 +636,7 @@ impl Runner {
         let list = root
             .join("harness-move-previews")
             .join(format!("{id}.json"));
-        let move_in = MoveIn::new(self, &head.session, id, setup, translated.list).await?;
+        let move_in = MoveIn::new(self, &head.session, target, setup, translated.list).await;
         files::write(&list, &move_in)?;
         let mut reply = json!({"move_list": list});
         if let Some(refusal) = refusal {
@@ -473,6 +652,13 @@ impl Runner {
         reference: &str,
         intent: &Intent,
     ) -> Result<Result<Ready, Refusal>, Refusal> {
+        let target = match self
+            .move_target(intent.direction(), intent.id, &head.session, &intent.setup)
+            .await
+        {
+            Ok(target) => target,
+            Err(refusal) => return Ok(Err(refusal)),
+        };
         files.prepare()?;
         let floor = self.tag_floor(reference, &head.session)?.unwrap_or(0);
         let numbers = self.source_numbers(reference, head, floor);
@@ -487,7 +673,14 @@ impl Runner {
             .map_translation(
                 reference,
                 head,
-                Transcript::new(BufWriter::new(&mut file), intent.id, &intent.folder, floor),
+                Destination::new(
+                    BufWriter::new(&mut file),
+                    reference,
+                    &head.session,
+                    &target,
+                    &intent.setup,
+                    floor,
+                )?,
                 numbers.as_ref().copied().unwrap_or(None),
             )
             .await?;
@@ -506,11 +699,11 @@ impl Runner {
         let move_in = MoveIn::new(
             self,
             &head.session,
-            intent.id,
+            target,
             intent.setup.clone(),
             translated.list,
         )
-        .await?;
+        .await;
         files::persist(file, &files.staged_file)?;
         files::write(&files.staged_list, &move_in)?;
         Ok(Ok(Ready {
@@ -543,14 +736,17 @@ impl Runner {
         &self,
         reference: &str,
         head: &Head,
-        mut transcript: Transcript<'_, W>,
+        mut destination: Destination<'_, W>,
         numbers: Numbers,
     ) -> Result<Finished, Refusal> {
-        let mut mapping = mapping::Mapping::default();
+        let forward = matches!(destination, Destination::Claude(..));
+        let parked = (!forward && head.session.host.is_none())
+            .then(|| ParkedJournal::open(&head.session))
+            .transpose()?;
         let mut next = head.first;
         while next < head.end {
             let page = self.store.snapshot(reference, |tx| {
-                tx.entry_page_index(&head.session.lineage, next, 16, usize::MAX)
+                tx.entry_page_index(&head.session.lineage, next, SOURCE_PAGE, usize::MAX)
             })?;
             let entries = page
                 .entries
@@ -567,43 +763,49 @@ impl Runner {
                 .filter(|entry| entry.origin == "host")
                 .map(|entry| entry.mid.clone())
                 .collect();
-            let assistants: Vec<_> = entries
-                .iter()
-                .filter(|entry| entry.role == "assistant")
-                .map(|entry| entry.mid.as_str())
-                .collect();
-            let mut rides =
-                self.result_ride_suffixes(reference, &head.session.lineage, &assistants)?;
-            let mut bodies = self
-                .host_messages(reference, &head.session, &wanted)
-                .await
-                .map_err(unavailable)?;
+            let mut rides = if forward {
+                let assistants: Vec<_> = entries
+                    .iter()
+                    .filter(|entry| entry.role == "assistant")
+                    .map(|entry| entry.mid.as_str())
+                    .collect();
+                self.result_ride_suffixes(reference, &head.session.lineage, &assistants)?
+            } else {
+                BTreeMap::new()
+            };
+            let mut bodies = if let Some(journal) = &parked {
+                journal.rows(wanted).await?
+            } else {
+                self.host_messages(reference, &head.session, &wanted)
+                    .await
+                    .map_err(unavailable)?
+            };
             for entry in entries {
                 next = entry.ordinal + 1;
                 let body = if entry.origin == "host" {
-                    bodies.remove(&entry.mid).ok_or_else(|| {
-                        unavailable(format!("OpenCode 2 did not return {}", entry.mid))
-                    })?
+                    Some(bodies.remove(&entry.mid).ok_or_else(|| {
+                        unavailable(format!(
+                            "{} did not return {}",
+                            head.session.harness, entry.mid
+                        ))
+                    })?)
+                } else if forward {
+                    Some(serde_json::from_str(&entry.raw).map_err(unavailable)?)
                 } else {
-                    serde_json::from_str(&entry.raw).map_err(unavailable)?
+                    None
                 };
                 let source = mapping::Source {
                     mid: entry.mid,
                     ordinal: entry.ordinal,
                 };
                 let suffixes = rides.remove(&source.mid).unwrap_or_default();
-                for row in mapping.push(source, &body, suffixes).map_err(unavailable)? {
-                    transcript.push(row).map_err(unavailable)?;
-                }
+                destination.push(source, body.as_ref(), suffixes)?;
             }
         }
-        for row in mapping.finish() {
-            transcript.push(row).map_err(unavailable)?;
-        }
-        transcript.finish(numbers).map_err(unavailable)
+        destination.finish(numbers)
     }
 
-    fn publish_translation(
+    async fn publish_translation(
         &self,
         reference: &str,
         head: &Head,
@@ -611,6 +813,9 @@ impl Runner {
         intent: &Intent,
         ready: &Ready,
     ) -> Result<(), Refusal> {
+        if intent.direction() == Direction::ToOpenCode {
+            reverse::import(self.move_opencode()?, files, intent, ready).await?;
+        }
         files.publish(&ready.journal, &ready.list)?;
         let list: MoveList = serde_json::from_reader(std::io::BufReader::new(
             std::fs::File::open(&files.list).map_err(unavailable)?,
@@ -629,7 +834,8 @@ impl Runner {
                     runner_snapshot::Translation {
                         source: reference,
                         destination: &intent.destination,
-                        session: &intent.id.to_string(),
+                        harness: intent.direction().target(),
+                        session: &intent.native(),
                         lineage: &format!("lin_move_{}", intent.id.simple()),
                         last_activity: head.session.last_activity,
                         moved: Moved {
@@ -669,11 +875,12 @@ impl Runner {
             ));
         }
         let files = Files::new(self.move_root()?, &intent);
-        self.remove_translation(reference, &files, &intent, ready.as_ref())?;
+        self.remove_translation(reference, &files, &intent, ready.as_ref())
+            .await?;
         Ok(json!({"aborted": true}))
     }
 
-    fn remove_translation(
+    async fn remove_translation(
         &self,
         reference: &str,
         files: &Files,
@@ -686,6 +893,9 @@ impl Runner {
             .db
             .with_conn_fenced(|tx| state::stage(tx, intent, Phase::Aborting, ready.cloned()))
             .map_err(unavailable)?;
+        if let Some(ready) = ready.filter(|_| intent.direction() == Direction::ToOpenCode) {
+            reverse::abort(self.move_opencode()?, intent, ready).await?;
+        }
         files.discard(ready.map(|ready| (ready.journal.as_str(), ready.list.as_str())))?;
         self.store
             .cuts
@@ -700,5 +910,44 @@ impl Runner {
             .map_err(unavailable)?;
         self.store.cuts.gate.thaw(&cut, [reference]);
         Ok(())
+    }
+}
+
+struct ParkedJournal(Arc<Mutex<claude_code::journal::Journal>>);
+
+impl ParkedJournal {
+    fn open(session: &SessionRecord) -> Result<Self, Refusal> {
+        let Some(super::store::harness_content::ContentLocator::ClaudeCode { file, .. }) =
+            &session.content
+        else {
+            return Err(unavailable(
+                "the parked source's Claude Code journal is not recorded",
+            ));
+        };
+        Ok(Self(Arc::new(Mutex::new(
+            claude_code::journal::Journal::for_session(
+                file,
+                session.launch.host_text_rules.unwrap_or_default(),
+            ),
+        ))))
+    }
+
+    async fn rows(&self, mids: Vec<String>) -> Result<HashMap<String, Value>, Refusal> {
+        if mids.len() > SOURCE_PAGE {
+            return Err(unavailable(
+                "the journal read exceeds one source index page",
+            ));
+        }
+        let journal = Arc::clone(&self.0);
+        tokio::task::spawn_blocking(move || {
+            let mut journal = journal
+                .lock()
+                .map_err(|_| unavailable("the journal reader stopped"))?;
+            journal.refresh().map_err(unavailable)?;
+            let mids: Vec<_> = mids.iter().map(String::as_str).collect();
+            journal.transcript_rows(true, &mids).map_err(unavailable)
+        })
+        .await
+        .map_err(unavailable)?
     }
 }

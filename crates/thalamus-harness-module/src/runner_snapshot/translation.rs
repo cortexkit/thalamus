@@ -7,6 +7,7 @@ use crate::{
 pub(crate) struct Translation<'a> {
     pub source: &'a str,
     pub destination: &'a str,
+    pub harness: &'a str,
     pub session: &'a str,
     pub lineage: &'a str,
     pub last_activity: u64,
@@ -18,14 +19,14 @@ pub(crate) struct Translation<'a> {
 }
 
 /// Stage the destination's empty line and immutable move seed, in the same pending
-/// snapshot format used by a cross-computer move. Normal Claude Code intake indexes
-/// the published journal; no OpenCode index digests travel with it.
+/// snapshot format used by a cross-computer move. Normal destination intake indexes
+/// the imported history; no source index digests travel with it.
 pub(crate) fn stage_translation(tx: &Transaction<'_>, seed: Translation<'_>) -> Result<(), Error> {
     let mut snapshot = Snapshot {
         version: VERSION,
         session_ref: seed.source.into(),
         session: serde_json::from_value(serde_json::json!({
-            "harness": crate::claude_code::HARNESS,
+            "harness": seed.harness,
             "session": seed.session,
             "lineage": seed.lineage,
             "lineage_no": 1,
