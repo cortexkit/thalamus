@@ -10,7 +10,7 @@ It also:
 
 - keeps each session's context in shape with Context and Memory Manager (Magic Context), which decides what to summarize or drop as a conversation grows;
 - takes the account for each run from AI Model Routing and the Credential Vault, so a harness never needs its own copy of a provider key;
-- answers quick questions against an agent's current conversation without writing to it;
+- answers quick questions about an agent's conversation without adding them to it;
 - declares sessions for billing, so their usage is counted;
 - backs up each agent head's history, so it can be rebuilt or moved to another computer;
 - keeps OpenCode 2 and hosted Pi running across a module restart, when that is allowed, so work in flight isn't cut.
@@ -89,7 +89,7 @@ It prints the version and the commit it was built from.
 
 - Sessions run on the plan CortexKit gives them: its system text, its tools and its model. The harness's built-in tools are removed, and the plan's tools run inside the module through the providers that serve them.
 - Context and Memory Manager manages each session's context. The harness's own automatic compaction is switched off, and where it cuts the history, the harness writes its own compaction marker.
-- Quick questions are answered against an agent's newest request without writing to its history, reusing that request so the provider can serve it from its prompt cache. When enabled, a quick question that asks for it may use read-only tools; write tools are never available to it.
+- A quick question is answered against the request the agent had sent when the question was prepared, and nothing is added to the agent's history. Reusing that request lets the provider serve it from its prompt cache, though a cache hit isn't guaranteed; ask a newly prepared question to include what the agent did since. The module saves that request on disk, in the OpenCode 2 server's state folder or beside a Pi or Claude Code session's own files, so the question survives a restart. Treat those files like the conversation itself. When enabled, a quick question that asks for it may use read-only tools; write tools are never available to it.
 - Each run's account comes from AI Model Routing and the Credential Vault. When routing doesn't answer, the module never picks an account for the run itself.
 - A run whose model step is cut by a restart keeps its identity, waits, and continues from the stored history without the half-written reply. It ends instead when a tool call was in flight, when the same step is cut a third time, or after an hour without continuing.
 - An agent head's history is backed up, and heads can be moved between computers.
@@ -114,7 +114,7 @@ Claude Code sessions stop on every module restart and start again on their sessi
 
 ### Linux, macOS and Windows
 
-All three harnesses run on Linux, macOS and Windows. On Linux and macOS the module can also reconnect to an upgraded daemon in place, keeping its hosts and sessions, unless its settings changed.
+All three harnesses run on Linux, macOS and Windows, but the published releases don't include Windows builds yet: on Windows, `ck setup` reports the release as incomplete. On Linux and macOS the module can also reconnect to an upgraded daemon in place, keeping its hosts and sessions, unless its settings changed.
 
 On Windows, the module keeps each harness process and everything it starts in a Windows Job Object, so closing the job ends them even if the module exits. Claude Code runs as its native Windows executable, and OpenCode 2 as its Windows build. Pi runs through `node.exe` and Pi's npm package (`dist\bundle\cli.js`), and needs Node 22.19 or newer for Pi 1.7.0. The vault connection the harnesses use is a named pipe on Windows instead of a socket.
 
