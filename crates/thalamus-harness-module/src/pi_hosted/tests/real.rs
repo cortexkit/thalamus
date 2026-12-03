@@ -2930,6 +2930,7 @@ async fn real_hosted_pi_head_resumes_a_stored_promotion_as_the_next_turn() {
     let runner = open_tests::runner(&rig.f);
     let core = rig.core();
     rig.adopt(&runner, false).await;
+    let watcher = runner.spawn_watcher();
     let first =
         open_tests::went_out(&runner, &core, &json!({"send_id":"first", "prompt":TURN})).await;
     until(
@@ -3016,6 +3017,7 @@ async fn real_hosted_pi_head_resumes_a_stored_promotion_as_the_next_turn() {
             .any(|entry| crate::pi_head::promotion_trigger(&entry).is_some()),
         "the turn should start over the stored entry, not by resending it: {journal}"
     );
+    watcher.abort();
     hosted.shutdown().await;
 }
 
