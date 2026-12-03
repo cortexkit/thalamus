@@ -302,9 +302,10 @@ export function restartTriggersOf(messages: readonly Message[] | undefined): str
   const found: string[] = [];
   for (let at = (messages?.length ?? 0) - 1; at >= 0 && messages![at]!.role === "user"; at--) {
     const { id, content } = messages![at]!;
+    if (!id) continue;
     const restarts = typeof content === "string" ? content === RESTART_PROMPT
-      : content.some((part) => part.type === "text" && part.text === RESTART_PROMPT);
-    if (id && restarts) found.push(id);
+      : Array.isArray(content) && content.some((part) => part.type === "text" && part.text === RESTART_PROMPT);
+    if (restarts) found.push(id);
   }
   return found.reverse();
 }
