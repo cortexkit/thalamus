@@ -54,7 +54,16 @@ async fn real_harness_move_opencode_to_claude_and_abort() {
             .unwrap(),
         "2.4.3"
     );
-    let (seed, template) = moved_rows::template(&rig).await;
+    let (seed, mut template) = moved_rows::template(&rig).await;
+    let person = template
+        .iter()
+        .position(|row| row["type"] == "user")
+        .unwrap();
+    let mut second = template[person].clone();
+    second["id"] = json!("msg_synthetic_second_person");
+    second["text"] = json!("SYNTHETIC-MERGED-PERSON");
+    second["files"] = json!([]);
+    template.insert(person + 1, second);
     let mut rows = moved_rows::history(&template, &seed, ID, 2);
     rows.retain(|row| matches!(row["type"].as_str(), Some("user" | "assistant")));
     for row in &mut rows {
@@ -165,7 +174,8 @@ async fn real_harness_move_opencode_to_claude_and_abort() {
     });
 
     let mut samples = BTreeMap::new();
-    let translate = json!({"method":harness_move::TRANSLATE,"params":{"session_ref":source_ref,"to":"claude-code","through_mid":newest}});
+    let target_model = json!({"provider":"anthropic","model":"claude-haiku-5-5"});
+    let translate = json!({"method":harness_move::TRANSLATE,"params":{"session_ref":source_ref,"to":"claude-code","through_mid":newest,"model":target_model}});
     let abort = json!({"method":harness_move::ABORT,"params":{"session_ref":source_ref}});
     evidence(&mut samples, "wire/translate-request.json", &translate);
     evidence(&mut samples, "wire/abort-request.json", &abort);
@@ -182,15 +192,14 @@ async fn real_harness_move_opencode_to_claude_and_abort() {
         let reply = management(&runner, &request).await.unwrap();
         assert!(reply.get("would_refuse").is_none(), "{reply}");
         assert!(runner.store.cuts.gate.check(&source_ref).is_ok());
-        fs::read(reply["move_list"].as_str().unwrap()).unwrap()
+        move_in_facts(Path::new(reply["move_list"].as_str().unwrap()))
     };
     let first = management(&runner, &translate).await.unwrap();
     assert_eq!(management(&runner, &translate).await.unwrap(), first);
     assert_eq!(
-        fs::read(first["move_list"].as_str().unwrap()).unwrap(),
+        move_in_facts(Path::new(first["move_list"].as_str().unwrap())),
         preview
     );
-    frozen_reads(&runner, &source, "before-host-start", &mut samples).await;
     let removed = management(&runner, &abort).await.unwrap();
     assert_eq!(removed, json!({"aborted":true}));
     evidence(
@@ -214,6 +223,14 @@ async fn real_harness_move_opencode_to_claude_and_abort() {
     );
     let list: Value =
         serde_json::from_slice(&fs::read(moved["move_list"].as_str().unwrap()).unwrap()).unwrap();
+    let messages = list["messages"].as_array().unwrap();
+    assert!(messages
+        .iter()
+        .any(|row| row["entry"].is_null() && row["merged_into"].is_number()));
+    assert!(messages
+        .iter()
+        .filter(|row| row["source_entry"].is_number())
+        .all(|row| row["source_mid"].is_string()));
     evidence(&mut samples, "move-list.json", &list);
     let native = moved["session_id_new"].as_str().unwrap();
     let destination_ref = moved["session_ref_new"].as_str().unwrap();
@@ -225,7 +242,24 @@ async fn real_harness_move_opencode_to_claude_and_abort() {
     let mut destination = source.clone();
     destination.identity = BindIdentity::new(claude_code::HARNESS, native);
     assert_eq!(destination.session_ref().unwrap(), destination_ref);
-    let started = call(&runner, &destination, "harness.host_start", json!({"plan":plan,"send_id":"dest-start","model":{"provider":"anthropic","model":"claude-haiku-5-5"}})).await.unwrap();
+    frozen_reads(&runner, &source, "before-host-start", &mut samples).await;
+    let mismatch = call(&runner, &destination, "harness.host_start", json!({"plan":plan,"send_id":"wrong-model","model":{"provider":"anthropic","model":"claude-opus-5"}})).await.unwrap_err();
+    assert_eq!(mismatch.code, "harness_move_plan_mismatch");
+    assert_eq!(mismatch.detail.as_ref().unwrap()["field"], "model");
+    evidence(
+        &mut samples,
+        "wire/refused-model-mismatch.json",
+        &json!(mismatch),
+    );
+    assert!(pending(&runner, destination_ref));
+    let started = call(
+        &runner,
+        &destination,
+        "harness.host_start",
+        json!({"plan":plan,"send_id":"dest-start","model":target_model}),
+    )
+    .await
+    .unwrap();
     assert_eq!(started["started"], true, "{started}");
     assert!(!pending(&runner, destination_ref));
     let committed = management(&runner, &abort).await.unwrap_err();
@@ -236,6 +270,26 @@ async fn real_harness_move_opencode_to_claude_and_abort() {
         &json!(committed),
     );
     frozen_reads(&runner, &source, "after-host-start", &mut samples).await;
+    let mut wrong_preset = plan.clone();
+    wrong_preset["compaction_item"]["preset"] = json!("other");
+    let mismatch = call(
+        &runner,
+        &destination,
+        "session.adopt",
+        json!({"plan":wrong_preset,"send_id":"wrong-preset"}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(mismatch.code, "harness_move_plan_mismatch");
+    assert_eq!(
+        mismatch.detail.as_ref().unwrap()["field"],
+        "plan.compaction_item.preset"
+    );
+    evidence(
+        &mut samples,
+        "wire/refused-preset-mismatch.json",
+        &json!(mismatch),
+    );
     write_evidence(&samples);
     call(
         &runner,
@@ -369,6 +423,16 @@ fn write_evidence(samples: &BTreeMap<String, Value>) {
     }
 }
 
+fn move_in_facts(path: &Path) -> Value {
+    let mut request: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+    request.as_object_mut().unwrap().remove("now");
+    request["session"]
+        .as_object_mut()
+        .unwrap()
+        .remove("session");
+    request
+}
+
 fn pending(runner: &Runner, reference: &str) -> bool {
     runner
         .store
@@ -450,13 +514,15 @@ async fn paged(runner: &Runner, destination: &Binding, list: &Value, tag: u64) {
     )
     .await
     .unwrap();
-    assert!(
-        numbered["entries"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|entry| entry["mid"] == list["newest"]["mid"]),
-        "{numbered}"
+    let newest = numbered["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["mid"] == list["newest"]["mid"])
+        .unwrap_or_else(|| panic!("the old tag did not reach the moved head: {numbered}"));
+    assert_eq!(
+        newest["digest"], list["newest"]["digest"],
+        "the move-in cursor must match Setup and notices"
     );
 }
 
@@ -534,15 +600,26 @@ fn resume(
 }
 
 fn first_request(capture: &Path) -> String {
-    fs::read_to_string(capture.join("requests.jsonl"))
-        .unwrap()
+    let captured = fs::read_to_string(capture.join("requests.jsonl")).unwrap();
+    let mut kinds = Vec::new();
+    for request in captured
         .lines()
         .map(|line| serde_json::from_str::<Value>(line).unwrap())
-        .find(|request| request["kind"] == "main")
-        .expect("first main request")["body"]
-        .as_str()
-        .unwrap()
-        .to_owned()
+    {
+        kinds.push(request["kind"].to_string());
+        // The stand-in labels requests without tools "side", including a normal
+        // headless turn with tools disabled. Identify the turn by its unique prompt.
+        if matches!(request["kind"].as_str(), Some("main" | "side")) {
+            let raw = request["body"].as_str().unwrap();
+            let body: Value = serde_json::from_str(raw).unwrap();
+            if body["messages"].to_string().contains(PROMPT) {
+                return raw.to_owned();
+            }
+        }
+    }
+    panic!(
+        "the first resumed prompt wasn't sent to the stand-in (captured request kinds: {kinds:?})"
+    );
 }
 
 async fn gateway(

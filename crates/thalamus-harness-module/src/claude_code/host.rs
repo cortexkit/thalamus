@@ -766,7 +766,7 @@ pub const MODEL_LIMITS: &[(&str, u64, u64)] = &[
 ];
 
 /// `model`'s window and output limit ([`MODEL_LIMITS`]), when the table lists it.
-fn model_limits(model: &crate::management::OpenModel) -> Option<(u64, u64)> {
+pub(crate) fn model_limits(model: &crate::management::OpenModel) -> Option<(u64, u64)> {
     if model.provider != PROVIDER {
         return None;
     }

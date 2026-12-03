@@ -42,13 +42,16 @@ pub(crate) use move_verify::verify as verify_move;
 use crate::runner::DispatchMark;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 type Hash = [u8; 32];
+
+/// Identifies the synthetic request that seeds the open segment of a translated head.
+pub(crate) const MOVE_IN_REQUEST_SOURCE: &str = "thalamus-harness-move";
 
 /// Why the journal can't give a session's entries or a message's body.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -490,6 +493,8 @@ pub struct Journal {
     /// Omit a standalone `/compact` marker and its command records ([`marker`]) from
     /// displayed history. The raw request path still counts it in `base` and `keep`.
     standalone_marker: Option<Hash>,
+    translated_segment: bool,
+    translated_effort: HashSet<Hash>,
     /// When a request first carried each message, in Unix milliseconds.
     carried_at: HashMap<Hash, u64>,
     /// The part id of each block of a message as served, by the message's hash, kept once
@@ -816,6 +821,28 @@ pub fn served_form(message: &Value) -> Value {
     served
 }
 
+/// A Claude Code message as the runner's compaction entry mapper reads it.
+pub(crate) fn transcript_message(
+    mid: &str,
+    role: &str,
+    message: &Value,
+    created: Option<u64>,
+) -> Value {
+    json!({"id":mid, "type":"message", "role":role, "message":served_form(message), "time":{"created":created}})
+}
+
+fn is_effort_frame(message: &Value) -> bool {
+    message.as_object().is_some_and(|fields| fields.len() == 3)
+        && message["role"] == "system"
+        && message["content"].as_array().is_some_and(Vec::is_empty)
+        && message["output_config"]
+            .as_object()
+            .is_some_and(|fields| fields.len() == 1)
+        && message["output_config"]["effort"]
+            .as_str()
+            .is_some_and(|effort| !effort.is_empty())
+}
+
 impl Journal {
     /// A reader of the session file at `path`, which need not exist yet, serving every
     /// message as Claude Code wrote it: the reader of a session recorded with no host-text
@@ -855,6 +882,8 @@ impl Journal {
             segment_open: false,
             unmerged: HashMap::new(),
             standalone_marker: None,
+            translated_segment: false,
+            translated_effort: HashSet::new(),
             carried_at: HashMap::new(),
             part_ids: HashMap::new(),
             marker_read: Default::default(),
@@ -987,6 +1016,8 @@ impl Journal {
                     marker: None,
                 });
                 self.standalone_marker = None;
+                self.translated_segment = false;
+                self.translated_effort.clear();
                 self.run = None;
                 self.last_main_refusal = None;
                 self.priming = Priming::Start;
@@ -1009,6 +1040,10 @@ impl Journal {
                         source: Source::Blob(span),
                     });
                     self.open_index.found(&hash);
+                    if self.translated_segment && is_effort_frame(&entry["message"]) {
+                        self.translated_effort.insert(hash);
+                        self.reindex_hidden_prefix(hash, 1);
+                    }
                     if role == "user" {
                         if let Some(resume) = &mut self.restart_continuations {
                             let previous = self.latest.as_ref().ok().and_then(|path| path.last());
@@ -1118,6 +1153,15 @@ impl Journal {
             .map(str::to_owned);
         let keep = entry["keep"].as_u64().unwrap_or(0) as usize;
         let valid_tail = tail.is_some();
+        if entry["querySource"] == MOVE_IN_REQUEST_SOURCE
+            && self
+                .boundaries
+                .last()
+                .is_some_and(|boundary| boundary.marker.is_some())
+            && tail.as_ref().is_some_and(|tail| tail.len() == 1)
+        {
+            self.translated_segment = true;
+        }
         let request = Request {
             id: id.to_owned(),
             base,
@@ -1642,19 +1686,13 @@ impl Journal {
     /// the command's records is indexed under its own hash, read from the blob.
     fn take_marker_blob(&mut self, hash: Hash, content: &Value, span: Span) {
         let blocks = as_blocks(content);
-        if marker::standalone(&blocks).is_some_and(|text| {
-            self.boundaries.last().and_then(|b| b.marker.as_deref()) == Some(text)
-        }) {
+        if self.translated_segment
+            && marker::standalone(&blocks).is_some_and(|text| {
+                self.boundaries.last().and_then(|b| b.marker.as_deref()) == Some(text)
+            })
+        {
             self.standalone_marker = Some(hash);
-            if self
-                .latest
-                .as_ref()
-                .is_ok_and(|path| path.first() == Some(&hash))
-            {
-                if let Some(id) = self.requests.last().map(|request| request.id.clone()) {
-                    self.update_open_index(0, &id);
-                }
-            }
+            self.reindex_hidden_prefix(hash, 0);
             return;
         }
         let Some((_, skip)) = marker::split(&blocks) else {
@@ -1687,6 +1725,18 @@ impl Journal {
                 .is_ok_and(|path| path.first() == Some(&hash))
         {
             self.update_first_hash(unmerged);
+        }
+    }
+
+    fn reindex_hidden_prefix(&mut self, hash: Hash, at: usize) {
+        if self
+            .latest
+            .as_ref()
+            .is_ok_and(|path| self.standalone_prefix(path) > at && path[at] == hash)
+        {
+            if let Some(id) = self.requests.last().map(|request| request.id.clone()) {
+                self.update_open_index(0, &id);
+            }
         }
     }
 
@@ -1759,8 +1809,9 @@ impl Journal {
             }
         }
         if segment > 0 {
-            if self.standalone_prefix(path) > 0 {
-                shown.remove(0);
+            let skip = self.standalone_prefix(path);
+            if skip > 0 {
+                shown.drain(..skip);
                 return shown;
             }
             if let Some(first) = shown.first_mut() {
@@ -1773,10 +1824,19 @@ impl Journal {
     }
 
     fn standalone_prefix(&self, path: &[Hash]) -> usize {
-        usize::from(
-            self.standalone_marker
-                .is_some_and(|hash| path.first() == Some(&hash)),
-        )
+        if self
+            .standalone_marker
+            .is_some_and(|hash| path.first() == Some(&hash))
+        {
+            // Claude Code 2.1.332 inserts its effort control between the command
+            // records and the kept assistant answer. It is not a conversation row.
+            1 + usize::from(
+                path.get(1)
+                    .is_some_and(|hash| self.translated_effort.contains(hash)),
+            )
+        } else {
+            0
+        }
     }
 
     fn shown_first(&self, hash: Hash) -> Hash {
@@ -2410,13 +2470,8 @@ impl Journal {
             JournalError::Unresolved(format!("entry {} names no hash", entry.mid))
         })?;
         let message = self.read_message(file, &hash)?;
-        let mut row = json!({
-            "id": entry.mid,
-            "type": "message",
-            "role": entry.role,
-            "message": served_form(&message),
-        });
         let mut created = None;
+        let mut assistant = None;
         if entry.role == "assistant" {
             // Claude Code writes an answer's model and usage on each of its rows; the last
             // one carries the counts the response ended with.
@@ -2426,13 +2481,19 @@ impl Journal {
                 let reported =
                     line["message"]["model"] != "<synthetic>" && line["isApiErrorMessage"] != true;
                 if reported {
-                    row["model"] = line["message"]["model"].clone();
-                    row["usage"] = line["message"]["usage"].clone();
+                    assistant = Some((
+                        line["message"]["model"].clone(),
+                        line["message"]["usage"].clone(),
+                    ));
                 }
             }
         }
         let created = created.or_else(|| self.carried(&hash));
-        row["time"] = json!({ "created": created });
+        let mut row = transcript_message(&entry.mid, &entry.role, &message, created);
+        if let Some((model, usage)) = assistant {
+            row["model"] = model;
+            row["usage"] = usage;
+        }
         Ok(row)
     }
 
@@ -2469,6 +2530,25 @@ impl Journal {
         with_reply: bool,
         hashes: &[String],
     ) -> Result<Vec<Option<KnownEntry>>, JournalError> {
+        let hidden = self
+            .latest
+            .as_ref()
+            .ok()
+            .and_then(|path| (self.standalone_prefix(path) == 2).then(|| hex(&path[1])))
+            .and_then(|hash| {
+                hashes
+                    .iter()
+                    .position(|candidate| candidate == &hash)
+                    .map(|at| (at, hash))
+            });
+        let mut visible;
+        let hashes = if let Some((at, _)) = &hidden {
+            visible = hashes.to_vec();
+            visible.remove(*at);
+            &visible[..]
+        } else {
+            hashes
+        };
         // The request's stretch of the history, each entry's id and message hash.
         let (start, stretch) = {
             let history = self.history(with_reply)?;
@@ -2501,6 +2581,18 @@ impl Journal {
             }));
         }
         known.resize(hashes.len(), None);
+        if let Some((at, hash)) = hidden {
+            // Account for the raw message in the gateway's parallel arrays without
+            // inventing a timeline entry for the view planner to render.
+            known.insert(
+                at,
+                Some(KnownEntry {
+                    mid: hash,
+                    ordinal: 0,
+                    parts: Vec::new(),
+                }),
+            );
+        }
         Ok(known)
     }
 

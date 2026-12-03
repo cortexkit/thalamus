@@ -3578,6 +3578,18 @@ impl Runner {
         if binding.attested().is_none() || binding.stamp.is_none() {
             return Err(Refusal::not_owner(None));
         }
+        if let Some((intent, _)) = self.store.read(&session_ref, |tx| {
+            super::harness_move::admission(tx.tx, &binding.identity.session, &session_ref)
+        })? {
+            if !binding
+                .attested()
+                .is_some_and(crate::module_identity::is_prefrontal)
+            {
+                return Err(Refusal::not_owner(None));
+            }
+            let (model, _) = parse_model(object.get("model"))?;
+            intent.check_setup(&plan, model.as_ref())?;
+        }
         let key = format!("host_start:{send_id}");
         #[derive(Serialize, Deserialize)]
         struct Started {
@@ -3657,6 +3669,21 @@ impl Runner {
             if !record.awaiting_adopt && !record.owner.admits(binding) {
                 return Err(Refusal::not_owner(Some(&record.owner)));
             }
+        }
+        if let Some((intent, _)) = self.store.read(&session_ref, |tx| {
+            super::harness_move::admission(tx.tx, &binding.identity.session, &session_ref)
+        })? {
+            if !binding
+                .attested()
+                .is_some_and(crate::module_identity::is_prefrontal)
+            {
+                return Err(Refusal::not_owner(
+                    record.as_ref().map(|record| &record.owner),
+                ));
+            }
+            // Host start already checked the launch model. An adoption can replay
+            // after a later model switch; check what this plan actually names.
+            intent.check_setup(&request.plan, None)?;
         }
         #[derive(Serialize, Deserialize)]
         struct Adoption {

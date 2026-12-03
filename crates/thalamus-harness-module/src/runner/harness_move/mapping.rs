@@ -3,6 +3,7 @@
 use crate::runner::store::entry_codec::opencode2::inline_media;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(super) struct Source {
@@ -49,7 +50,7 @@ impl Entry {
 
 pub(super) enum Row {
     Entry(Entry),
-    NoEntry(Source),
+    NoEntry { source: Source, merged: bool },
 }
 
 /// A pending user entry can absorb the next user message. Only that entry's body
@@ -57,11 +58,16 @@ pub(super) enum Row {
 #[derive(Default)]
 pub(super) struct Mapping {
     user: Option<Entry>,
-    discarded: Vec<Source>,
+    deferred: Vec<(Source, bool)>,
 }
 
 impl Mapping {
-    pub fn push(&mut self, source: Source, row: &Value) -> Result<Vec<Row>, String> {
+    pub fn push(
+        &mut self,
+        source: Source,
+        row: &Value,
+        mut rides: BTreeMap<String, String>,
+    ) -> Result<Vec<Row>, String> {
         let time_ms = row["time"]["created"].as_u64().unwrap_or_default();
         match row["type"].as_str() {
             Some("user") | Some("synthetic")
@@ -87,12 +93,12 @@ impl Mapping {
                 if let Some(user) = &mut self.user {
                     user.blocks.append(&mut blocks);
                     if user.source.is_some() {
-                        self.discarded.push(source);
+                        self.deferred.push((source, true));
                     } else {
                         // Results belong to this user entry, rather than to an added
                         // entry, when there is user text immediately after them.
                         user.source = Some(source);
-                        ready.extend(self.discarded.drain(..).map(Row::NoEntry));
+                        ready.extend(self.deferred.drain(..).map(no_entry));
                     }
                 } else {
                     self.user = Some(Entry {
@@ -106,7 +112,7 @@ impl Mapping {
                 Ok(ready)
             }
             Some("assistant") => {
-                let (blocks, results) = assistant(row)?;
+                let (blocks, results) = assistant(row, &source.mid, &mut rides)?;
                 if blocks.is_empty() {
                     return Ok(self.discard(source));
                 }
@@ -136,10 +142,13 @@ impl Mapping {
 
     fn discard(&mut self, source: Source) -> Vec<Row> {
         if self.user.is_some() {
-            self.discarded.push(source);
+            self.deferred.push((source, false));
             Vec::new()
         } else {
-            vec![Row::NoEntry(source)]
+            vec![Row::NoEntry {
+                source,
+                merged: false,
+            }]
         }
     }
 
@@ -148,12 +157,20 @@ impl Mapping {
             .take()
             .map(Row::Entry)
             .into_iter()
-            .chain(self.discarded.drain(..).map(Row::NoEntry))
+            .chain(self.deferred.drain(..).map(no_entry))
             .collect()
     }
 }
 
-fn assistant(row: &Value) -> Result<(Vec<Value>, Vec<Value>), String> {
+fn no_entry((source, merged): (Source, bool)) -> Row {
+    Row::NoEntry { source, merged }
+}
+
+fn assistant(
+    row: &Value,
+    mid: &str,
+    rides: &mut BTreeMap<String, String>,
+) -> Result<(Vec<Value>, Vec<Value>), String> {
     let anthropic = row["model"]["providerID"] == "anthropic";
     let mut blocks = Vec::new();
     let mut results = Vec::new();
@@ -173,17 +190,24 @@ fn assistant(row: &Value) -> Result<(Vec<Value>, Vec<Value>), String> {
                 }
             }
             Some("tool") => {
-                let (call, result) = tool(part)?;
+                let call_id = part["id"].as_str().ok_or("tool call has no id")?;
+                let ride = rides.remove(&format!("{mid}/{call_id}"));
+                let (call, result) = tool(part, ride.as_deref())?;
                 blocks.push(call);
                 results.extend(result);
             }
             _ => {}
         }
     }
+    if let Some(key) = rides.keys().next() {
+        return Err(format!(
+            "the tool-result ride on {key} has no carrying call"
+        ));
+    }
     Ok((blocks, results))
 }
 
-fn tool(part: &Value) -> Result<(Value, Option<Value>), String> {
+fn tool(part: &Value, ride: Option<&str>) -> Result<(Value, Option<Value>), String> {
     let id = part["id"].as_str().ok_or("tool call has no id")?;
     let name = part["name"].as_str().ok_or("tool call has no name")?;
     let state = &part["state"];
@@ -197,24 +221,49 @@ fn tool(part: &Value) -> Result<(Value, Option<Value>), String> {
     let result = match state["status"].as_str() {
         Some("completed") => {
             let mut content = Vec::new();
-            for block in array(&state["content"]) {
+            let stored = array(&state["content"]);
+            for block in stored {
                 if block["type"] == "text" {
-                    content.extend(text_block(&block["text"]));
+                    if let Some(text) = block["text"].as_str() {
+                        content.push(json!({"type":"text","text":text}));
+                    }
                 } else {
                     content.push(attachment(block));
+                }
+            }
+            if let Some(ride) = ride {
+                // OpenCode appends the stored bytes to the last text block, or
+                // adds a text block after the last result item if it isn't text.
+                if stored.last().is_some_and(|block| block["type"] == "text") {
+                    if let Some(last) = content.last_mut() {
+                        let text = last["text"].as_str().unwrap_or_default();
+                        last["text"] = json!(format!("{text}{ride}"));
+                    } else {
+                        content.push(json!({"type":"text","text":ride}));
+                    }
+                } else {
+                    content.push(json!({"type":"text","text":ride}));
                 }
             }
             Some(json!({"type": "tool_result", "tool_use_id": id, "content": content}))
         }
         Some("error") => {
             let error = &state["error"];
-            let detail = error["message"]
+            let mut detail = error["message"]
                 .as_str()
                 .or_else(|| error.as_str())
                 .map_or_else(|| error.to_string(), str::to_owned);
+            if let Some(ride) = ride {
+                detail.push_str(ride);
+            }
             Some(
                 json!({"type": "tool_result", "tool_use_id": id, "is_error": true, "content": detail}),
             )
+        }
+        _ if ride.is_some() => {
+            return Err(format!(
+                "the tool-result ride on {id} has no finished result"
+            ))
         }
         _ => None,
     };

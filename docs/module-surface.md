@@ -489,7 +489,9 @@ can rebuild missing harness data from agent streams. Other callers are refused
 returns `unavailable`.
 
 `harness_move.translate` (mutate) admits the same unscoped operator. After wrapping
-up the source and holding its agent, send `{session_ref, to: "claude-code", through_mid}`.
+up the source and holding its agent, send
+`{session_ref, to: "claude-code", through_mid, model: {provider, model}}`. Give the
+same Anthropic model to the controller's switch preparation and Claude Code host start.
 `session_ref` is the OpenCode 2 head's hosted reference and `through_mid` is the newest
 message at wrap-up. The operation freezes that head's writes (reads still work) and
 returns `{session_ref_new, session_id_new, file, move_list}`. With `dry_run: true`,
@@ -498,11 +500,16 @@ move-list file is written. Reverse translation is not yet supported.
 The newest message must be a standalone assistant answer: Claude Code would merge
 a newest user entry with the next prompt, losing the old entry and its part numbers.
 
-The move-list JSON has `source_runner_entries: true`, `tag_floor`, `messages`, and
-`newest: {mid, ordinal}`. Each ordered row has `source_entry` (source ordinal or
+The JSON is a complete request for Magic Context's `ck-mc move-in` command,
+including the destination's Setup facts
+and its `source_runner_entries: true`, `tag_floor`, `messages`, and
+`newest: {mid, ordinal, digest}`. The dry run uses a fresh destination id and timestamp;
+its Setup and mapped history match a real translation of the same unchanged source.
+Each ordered row has `source_entry` (source ordinal or
 null), `entry` (destination ordinal or null), and `mid` (destination content id, or
-the source id for a row without an entry). `source_mid` is present when the source
-id differs from `mid`. A destination-only tool result has `source_entry: null` and
+the source id for a row without an entry). `source_mid` names every indexed source
+row, including where its id is unchanged. `merged_into` names the carrying entry's
+ordinal for a merged source row; a dropped row omits it. A destination-only tool result has `source_entry: null` and
 `added: true` and belongs to the source entry before it. Repeated content ids keep
 their `.<n>` suffix.
 
@@ -513,6 +520,8 @@ source freeze. It answers `{aborted: false}` when there was nothing to remove an
 `harness.host_start` consumes the import; after that, abort returns
 `harness_move_committed` and Prefrontal retries `session.adopt` instead. The source
 then stays frozen as the rollback copy.
+Host start and adoption refuse `harness_move_plan_mismatch` if the destination plan
+names a different model or compaction preset than the move-in request.
 
 `scenario.copy` (mutate) takes `{session}`, the native id of an idle session on the
 shared OpenCode 2 server. It admits the same unscoped operator as

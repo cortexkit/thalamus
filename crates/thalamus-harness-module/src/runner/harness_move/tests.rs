@@ -8,6 +8,7 @@ use crate::runner::{
     tests::send,
     Binding, SendRecord, SendState,
 };
+use std::collections::BTreeMap;
 
 fn user(text: &str) -> Value {
     json!({"type":"user", "text":text, "time":{"created":1000}})
@@ -25,6 +26,13 @@ fn tool() -> Value {
 }
 
 fn map(rows: &[Value]) -> (Finished, Vec<u8>) {
+    map_with_rides(rows, BTreeMap::new())
+}
+
+fn map_with_rides(
+    rows: &[Value],
+    mut rides: BTreeMap<String, BTreeMap<String, String>>,
+) -> (Finished, Vec<u8>) {
     let mut bytes = Vec::new();
     let mut transcript = Transcript::new(&mut bytes, Uuid::nil(), "/synthetic", 42);
     let mut mapping = Mapping::default();
@@ -33,14 +41,15 @@ fn map(rows: &[Value]) -> (Finished, Vec<u8>) {
             mid: format!("oc-{}", i + 1),
             ordinal: i as u64 + 1,
         };
-        for mapped in mapping.push(source, row).unwrap() {
+        let suffixes = rides.remove(&source.mid).unwrap_or_default();
+        for mapped in mapping.push(source, row, suffixes).unwrap() {
             transcript.push(mapped).unwrap();
         }
     }
     for mapped in mapping.finish() {
         transcript.push(mapped).unwrap();
     }
-    (transcript.finish().unwrap(), bytes)
+    (transcript.finish(None).unwrap(), bytes)
 }
 
 fn lines(bytes: &[u8]) -> Vec<Value> {
@@ -69,11 +78,11 @@ fn harness_move_maps_merged_and_added_rows_in_source_order() {
     assert_eq!(messages[0]["source_mid"], "oc-1");
     assert_eq!(
         messages[1],
-        json!({"source_entry":2,"entry":null,"mid":"oc-2"})
+        json!({"source_entry":2,"entry":null,"mid":"oc-2","source_mid":"oc-2","merged_into":1})
     );
     assert_eq!(
         messages[2],
-        json!({"source_entry":3,"entry":null,"mid":"oc-3"})
+        json!({"source_entry":3,"entry":null,"mid":"oc-3","source_mid":"oc-3"})
     );
     assert_eq!(messages[4]["source_mid"], "oc-5");
     assert_eq!(messages[4]["entry"], 3);
@@ -102,6 +111,58 @@ fn harness_move_maps_merged_and_added_rows_in_source_order() {
 }
 
 #[test]
+fn harness_move_names_the_result_entry_carrying_a_merged_indexed_steer() {
+    let rows = [
+        assistant("anthropic", json!([tool()])),
+        user("person owns the results entry"),
+        json!({"type":"synthetic","text":"indexed steer", "time":{"created":2000},
+            "metadata":{"cortexkit_delivery":{"mode":"steer"}}}),
+        assistant("anthropic", json!([{"type":"text","text":"newest"}])),
+    ];
+    let (mapped, bytes) = map(&rows);
+    let list = json!(mapped.list);
+    assert_eq!(
+        list["messages"][2],
+        json!({"source_entry":3,"source_mid":"oc-3","mid":"oc-3","entry":null,"merged_into":2})
+    );
+    assert!(lines(&bytes)
+        .iter()
+        .any(|row| row["message"]["content"][0]["type"] == "tool_result"
+            && row["message"]["content"][2]["text"] == "indexed steer"));
+}
+
+#[test]
+fn harness_move_keeps_a_result_ride_in_its_output_without_a_list_row() {
+    let rows = [
+        user("question"),
+        assistant("anthropic", json!([tool()])),
+        assistant("anthropic", json!([{"type":"text","text":"newest"}])),
+    ];
+    let rendered = "\n\nsteering receipt only";
+    let (mapped, bytes) = map_with_rides(
+        &rows,
+        BTreeMap::from([(
+            "oc-2".into(),
+            BTreeMap::from([("oc-2/toolu_synthetic".into(), rendered.into())]),
+        )]),
+    );
+    let list = json!(mapped.list);
+    assert_eq!(
+        list["messages"].as_array().unwrap().len(),
+        4,
+        "three source entries and their one added result: {list}"
+    );
+    assert_eq!(list["messages"][2]["added"], true);
+    assert!(list["messages"][2].get("source_mid").is_none());
+    let expected = format!("hi{rendered}");
+    assert!(lines(&bytes)
+        .iter()
+        .any(|row| row["message"]["content"][0]["type"] == "tool_result"
+            && row["message"]["content"][0]["content"][0]["text"] == expected));
+    assert!(!list.to_string().contains("steering receipt only"));
+}
+
+#[test]
 fn harness_move_journal_resolves_content_ids_and_the_latest_entry_before_resume() {
     let repeated = assistant("anthropic", json!([{"type":"text","text":"same answer"}]));
     let (mapped, bytes) = map(&[user("one"), repeated.clone(), user("two"), repeated]);
@@ -112,7 +173,21 @@ fn harness_move_journal_resolves_content_ids_and_the_latest_entry_before_resume(
     let entries = journal.entries(true).unwrap();
     assert_eq!(entries.len(), 4);
     assert_eq!(entries[3].mid, format!("{}.1", entries[1].mid));
-    assert_eq!(mapped.list.newest.unwrap().mid, entries[3].mid);
+    let newest = mapped.list.newest.unwrap();
+    assert_eq!(newest.mid, entries[3].mid);
+    let rows = journal.transcript_rows(true, &[&newest.mid]).unwrap();
+    let entry = crate::neutral::claude_code::entry(
+        0,
+        &rows[&newest.mid],
+        newest.ordinal,
+        &Default::default(),
+        &Default::default(),
+    )
+    .unwrap()
+    .unwrap();
+    let mut mapped_tail = [entry];
+    crate::neutral::number(42, &mut mapped_tail);
+    assert_eq!(newest.digest.as_ref(), Some(&mapped_tail[0].digest));
     assert_eq!(mapped.cut.unwrap().mid, entries[2].mid);
 
     let lines = lines(&bytes);
@@ -187,6 +262,98 @@ fn harness_move_resume_omits_only_the_known_standalone_marker() {
         let entries = journal.entries(true).unwrap();
         assert_eq!(entries[position].mid, tail);
         assert_eq!(entries.len(), position + 2);
+    }
+}
+
+#[test]
+fn harness_move_resume_keeps_the_native_effort_frame_out_of_the_moved_ordinals_only() {
+    use crate::claude_code::journal::{message_hash, MOVE_IN_REQUEST_SOURCE};
+    let captured: Value = serde_json::from_str(include_str!("resume-tail.json")).unwrap();
+    let tail: Vec<String> = serde_json::from_value(captured["tail"].clone()).unwrap();
+    let blobs = captured["blobs"].as_array().unwrap();
+    for blob in blobs {
+        assert_eq!(
+            message_hash(&blob["message"]),
+            blob["hash"],
+            "fixture's native blob hash changed"
+        );
+    }
+    let (mapped, translated) = map(&[
+        user("old"),
+        assistant(
+            "anthropic",
+            json!([{"type":"text","text":"NEWEST-SYNTHETIC-ANSWER"}]),
+        ),
+    ]);
+    let newest = mapped.list.newest.unwrap().mid;
+    assert_eq!(newest, tail[2]);
+    let original = lines(&translated)
+        .into_iter()
+        .find_map(|r| {
+            r["message"]["content"]
+                .as_str()
+                .filter(|text| marker::id_of(text).is_some())
+                .map(str::to_owned)
+        })
+        .unwrap();
+    let recorded = blobs[0]["message"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .trim_end();
+    let rows = String::from_utf8(translated).unwrap().replace(
+        Value::String(original).to_string().trim_matches('"'),
+        Value::String(recorded.into()).to_string().trim_matches('"'),
+    );
+    let prompt = json!({"role":"user","content":"FIRST-SYNTHETIC-PROMPT"});
+    assert_eq!(message_hash(&prompt), tail[3]);
+    for translated in [false, true] {
+        let rows = if translated {
+            rows.clone()
+        } else {
+            rows.replace(MOVE_IN_REQUEST_SOURCE, "sdk")
+        };
+        let mut file = tempfile::NamedTempFile::new().unwrap();
+        file.write_all(rows.as_bytes()).unwrap();
+        for blob in blobs {
+            writeln!(file, "{blob}").unwrap();
+        }
+        writeln!(
+            file,
+            "{}",
+            json!({"type":"api-request-blob","hash":tail[3],"message":prompt})
+        )
+        .unwrap();
+        writeln!(
+            file,
+            "{}",
+            json!({"type":"api-request","id":"real","base":null,"keep":0,"tail":tail})
+        )
+        .unwrap();
+        let mut journal = Journal::new(file.path());
+        journal.refresh().unwrap();
+        let entries = journal.entries(false).unwrap();
+        let at = if translated { 1 } else { 3 };
+        assert_eq!(entries[at].mid, newest);
+        assert_eq!(entries.len(), at + 3);
+        assert_eq!(entries.last().unwrap().mid, tail[4]);
+        if translated {
+            let known = journal.known(false, &tail[1..]).unwrap();
+            assert_eq!(known[0].as_ref().unwrap().ordinal, 0);
+            assert_eq!(known[1].as_ref().unwrap().ordinal, 2);
+            assert!(known.iter().all(Option::is_some));
+        } else {
+            assert_eq!(entries[2].mid, tail[1]);
+        }
+        writeln!(
+            file,
+            "{}",
+            json!({"type":"api-request","id":"follow","base":"real","keep":3,"tail":[]})
+        )
+        .unwrap();
+        journal.refresh().unwrap();
+        let entries = journal.entries(false).unwrap();
+        assert_eq!(entries.len(), at + 1);
+        assert_eq!(entries[at].mid, newest);
     }
 }
 
@@ -286,6 +453,10 @@ fn harness_move_resumes_partial_publication_without_replacing_an_occupied_path()
         folder: "/synthetic".into(),
         project: None,
         agent: "synthetic-agent".into(),
+        setup: Setup {
+            preset: "head".into(),
+            model: target_model(),
+        },
     };
     let files = Files::new(&root, &intent);
     files.prepare().unwrap();
@@ -333,6 +504,8 @@ async fn source(active: bool) -> (Fixture, Binding, Translate) {
     }
     let mut record = f.runner.session(&reference).unwrap().unwrap();
     record.launch.agent = Some("synthetic-agent".into());
+    record.compaction =
+        Some(serde_json::from_value(json!({"provider":"magic-context","preset":"head"})).unwrap());
     f.runner
         .store
         .write(&reference, |tx| tx.put_session(&record, f.runner.now()))
@@ -349,10 +522,55 @@ async fn source(active: bool) -> (Fixture, Binding, Translate) {
         Translate {
             session_ref: reference,
             to: HARNESS.into(),
+            model: target_model(),
             through_mid: newest,
             dry_run: false,
         },
     )
+}
+
+fn target_model() -> move_in::Model {
+    move_in::Model {
+        provider: "anthropic".into(),
+        model: "claude-haiku-5-5".into(),
+    }
+}
+
+#[tokio::test]
+async fn harness_move_request_has_magic_contexts_forward_setup_fields() {
+    let (f, _, request) = source(false).await;
+    let source = f.runner.session(&request.session_ref).unwrap().unwrap();
+    let setup = Setup::source(&source, &request.model).unwrap();
+    let (mapped, _) = map(&[
+        user("question"),
+        assistant("anthropic", json!([{"type":"text","text":"newest"}])),
+    ]);
+    let wire = json!(
+        MoveIn::new(&f.runner, &source, Uuid::nil(), setup, mapped.list)
+            .await
+            .unwrap()
+    );
+    let forward: Value = serde_json::from_str(include_str!("forward.json")).unwrap();
+    let keys = |value: &Value| {
+        value
+            .as_object()
+            .unwrap()
+            .keys()
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    assert_eq!(keys(&wire), keys(&forward));
+    assert_eq!(keys(&wire["newest"]), keys(&forward["newest"]));
+    assert_eq!(keys(&wire["rules"]), keys(&forward["rules"]));
+    assert_eq!(
+        wire["model"],
+        json!({"provider":"anthropic","model":"claude-haiku-5-5"})
+    );
+    assert_eq!(wire["preset"], "head");
+    assert_eq!(wire["context_window"], 1_000_000);
+    assert_eq!(wire["output_reserve"], 128_000);
+    assert_eq!(wire["rules"]["signed_parts"], "bound");
+    assert_eq!(wire["rules"]["history_edit_cost"], "suffix");
 }
 
 #[tokio::test]
@@ -430,6 +648,15 @@ async fn harness_move_refuses_the_reverse_direction() {
     request.to = "opencode2".into();
     let refusal = Box::pin(f.runner.translate(request)).await.unwrap_err();
     record_refusal("harness_move_not_supported", &refusal);
+}
+
+#[tokio::test]
+async fn harness_move_refuses_a_non_anthropic_target() {
+    let (f, _, mut request) = source(false).await;
+    request.model.provider = "other-provider".into();
+    let refusal = Box::pin(f.runner.translate(request)).await.unwrap_err();
+    assert_eq!(refusal.detail.as_ref().unwrap()["field"], "model");
+    record_refusal("invalid_params", &refusal);
 }
 
 #[tokio::test]

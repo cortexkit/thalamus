@@ -561,6 +561,31 @@ impl Runner {
             .collect())
     }
 
+    /// The rendered suffixes of the tool results carried by the indexed assistant
+    /// messages in this page. A turn note was not appended to a tool result.
+    pub(super) fn result_ride_suffixes(
+        &self,
+        session_ref: &str,
+        lineage: &str,
+        mids: &[&str],
+    ) -> Result<BTreeMap<String, BTreeMap<String, String>>, Error> {
+        let sends: Vec<SendRecord> = self
+            .store
+            .read(session_ref, |tx| tx.tool_result_sends_on(mids))?;
+        let mut results = BTreeMap::<String, BTreeMap<String, String>>::new();
+        for (send, landing) in landings(&sends, lineage) {
+            if !super::turn_notes::is_note(send) {
+                results
+                    .entry(landing.mid.clone())
+                    .or_default()
+                    .entry(landing.call_key.clone())
+                    .or_default()
+                    .push_str(&landing.rendered);
+            }
+        }
+        Ok(results)
+    }
+
     /// The rides-only plan of a model request of a session that renders no compaction
     /// plan: every send its history carries on a tool result ([`RidePlan`]). Read
     /// through the index of such sends and the entry index, so a long session costs no

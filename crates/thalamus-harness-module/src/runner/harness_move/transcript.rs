@@ -13,12 +13,16 @@ const VERSION: &str = "2.1.332";
 pub(in crate::runner) struct Position {
     pub mid: String,
     pub ordinal: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub digest: Option<cortexkit_role_compaction::Digest>,
 }
 
 /// Magic Context's runner-entries move list. `source_entry`/`entry` are the source
 /// and destination ordinals (null for a missing entry). `mid` always exists: it is
 /// the destination content id, or the source id if there is no destination entry.
-/// `source_mid` is omitted when it equals `mid`. A destination-only `added` row
+/// `source_mid` always names an indexed source row. `merged_into` points from
+/// a numbered source row without its own destination entry to its carrying entry.
+/// A destination-only `added` row
 /// belongs to the source entry immediately before it. The list includes the newest
 /// destination position and the highest part number issued by the source.
 #[derive(Deserialize, Serialize)]
@@ -31,14 +35,20 @@ pub(super) struct MoveList {
 
 impl MoveList {
     pub fn message_ids(&self) -> std::collections::BTreeMap<String, String> {
+        let destination = self
+            .messages
+            .iter()
+            .filter_map(|row| row.entry.map(|at| (at, row.mid.as_str())))
+            .collect::<HashMap<_, _>>();
         self.messages
             .iter()
-            .filter(|row| row.source_entry.is_some() && row.entry.is_some())
-            .map(|row| {
-                (
-                    row.source_mid.as_ref().unwrap_or(&row.mid).clone(),
-                    row.mid.clone(),
-                )
+            .filter_map(|row| {
+                let source = row.source_mid.as_ref()?;
+                let mid = row
+                    .entry
+                    .or(row.merged_into)
+                    .and_then(|at| destination.get(&at))?;
+                Some((source.clone(), (*mid).to_owned()))
             })
             .collect()
     }
@@ -51,6 +61,8 @@ struct MoveRow {
     mid: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     source_mid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    merged_into: Option<u64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     added: bool,
 }
@@ -104,13 +116,29 @@ impl<'a, W: Write> Transcript<'a, W> {
 
     pub fn push(&mut self, row: Row) -> io::Result<()> {
         match row {
-            Row::NoEntry(source) => self.list.messages.push(MoveRow {
-                source_entry: Some(source.ordinal),
-                entry: None,
-                mid: source.mid,
-                source_mid: None,
-                added: false,
-            }),
+            Row::NoEntry { source, merged } => {
+                let merged_into = if merged {
+                    Some(
+                        self.list
+                            .newest
+                            .as_ref()
+                            .ok_or_else(|| {
+                                io::Error::other("the merged source row has no carrying entry")
+                            })?
+                            .ordinal,
+                    )
+                } else {
+                    None
+                };
+                self.list.messages.push(MoveRow {
+                    source_entry: Some(source.ordinal),
+                    entry: None,
+                    mid: source.mid.clone(),
+                    source_mid: Some(source.mid),
+                    merged_into,
+                    added: false,
+                });
+            }
             Row::Entry(entry) => {
                 if let Some(pending) = self.pending.take() {
                     self.write_entry(&pending.entry)?;
@@ -133,22 +161,23 @@ impl<'a, W: Write> Transcript<'a, W> {
                 self.list.messages.push(MoveRow {
                     source_entry: entry.source.as_ref().map(|s| s.ordinal),
                     entry: Some(ordinal),
-                    source_mid: entry
-                        .source
-                        .as_ref()
-                        .filter(|s| s.mid != mid)
-                        .map(|s| s.mid.clone()),
+                    source_mid: entry.source.as_ref().map(|s| s.mid.clone()),
+                    merged_into: None,
                     mid: mid.clone(),
                     added: entry.source.is_none(),
                 });
-                self.cut = self.list.newest.replace(Position { mid, ordinal });
+                self.cut = self.list.newest.replace(Position {
+                    mid,
+                    ordinal,
+                    digest: None,
+                });
                 self.pending = Some(Pending { entry, hash });
             }
         }
         Ok(())
     }
 
-    pub fn finish(mut self) -> io::Result<Finished> {
+    pub fn finish(mut self, numbers: super::Numbers) -> io::Result<Finished> {
         let mut tail_source = None;
         let mut tail_role = None;
         let mut tail_has_tools = false;
@@ -164,6 +193,30 @@ impl<'a, W: Write> Transcript<'a, W> {
             // its standalone body needn't have a matching conversation-row hash.
             self.blob(&pending)?;
             self.request(at, &[pending.hash])?;
+            let newest = self
+                .list
+                .newest
+                .as_mut()
+                .expect("only a numbered entry can be pending");
+            let row = crate::claude_code::journal::transcript_message(
+                &newest.mid,
+                pending.entry.role.as_str(),
+                &pending.entry.message(),
+                Some(at),
+            );
+            let mapped = crate::neutral::claude_code::entry(
+                0,
+                &row,
+                newest.ordinal,
+                &Default::default(),
+                &Default::default(),
+            )
+            .map_err(|why| io::Error::other(why.reason))?
+            .ok_or_else(|| io::Error::other("the Claude Code mapper left out the newest entry"))?;
+            let mut mapped = [mapped];
+            let checkpoint = numbers.map_or(self.list.tag_floor, |(low, _)| low.saturating_sub(1));
+            crate::neutral::number(checkpoint, &mut mapped);
+            newest.digest = Some(mapped[0].digest.clone());
             tail_has_tools = pending.entry.has_tools();
             tail_role = Some(pending.entry.role);
             tail_source = pending.entry.source;
@@ -201,7 +254,7 @@ impl<'a, W: Write> Transcript<'a, W> {
     fn request(&mut self, at: u64, hashes: &[String]) -> io::Result<()> {
         self.line(
             &json!({"type": "api-request", "sessionId": self.id, "version": VERSION,
-            "id": Uuid::new_v4(), "timestamp": timestamp(at), "querySource": "sdk",
+            "id": Uuid::new_v4(), "timestamp": timestamp(at), "querySource": crate::claude_code::journal::MOVE_IN_REQUEST_SOURCE,
             "base": null, "keep": 0, "tail": hashes}),
         )
     }

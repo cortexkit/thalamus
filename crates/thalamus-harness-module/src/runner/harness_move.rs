@@ -2,6 +2,7 @@
 
 mod files;
 mod mapping;
+mod move_in;
 mod state;
 #[cfg(test)]
 mod tests;
@@ -15,6 +16,7 @@ use super::{
 use crate::{agent_data::cuts, claude_code::HARNESS, neutral::views::Moved, runner_snapshot};
 use cortexkit_role_agent_data::refs::{is_session_ref, Ref};
 use files::Files;
+use move_in::{MoveIn, Setup};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -34,6 +36,7 @@ pub(crate) const ABORT: &str = "harness_move.abort";
 struct Translate {
     session_ref: String,
     to: String,
+    model: move_in::Model,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     through_mid: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -102,6 +105,14 @@ fn invalid(why: impl std::fmt::Display) -> Refusal {
 
 fn unavailable(why: impl std::fmt::Display) -> Refusal {
     Refusal::new("unavailable", &why.to_string(), None)
+}
+
+fn recorded_model_mismatch() -> Refusal {
+    Refusal::new(
+        "harness_move_plan_mismatch",
+        "a translation is already recorded for another target model",
+        Some(json!({"field":"model"})),
+    )
 }
 
 fn source_ref(reference: &str) -> Result<(), Refusal> {
@@ -214,6 +225,15 @@ impl Runner {
                 None,
             ));
         }
+        if request.model.provider != "anthropic"
+            || crate::claude_code::host::model_limits(&request.model.open()).is_none()
+        {
+            return Err(Refusal::new(
+                "invalid_params",
+                "the target must be an Anthropic model whose limits Claude Code reports",
+                Some(json!({"field":"model"})),
+            ));
+        }
         if request.through_mid.as_deref() == Some("")
             || (!request.dry_run && request.through_mid.is_none())
         {
@@ -306,6 +326,9 @@ impl Runner {
                     return Ok(Err(refusal));
                 }
                 if let Some((intent, phase, ready)) = state::at_source(tx, reference)? {
+                    if intent.setup.model != request.model {
+                        return Ok(Err(recorded_model_mismatch()));
+                    }
                     return Ok(Ok((head, intent, phase, ready, None)));
                 }
                 if let Some(refusal) = self.busy_translation(tx, reference)? {
@@ -316,7 +339,15 @@ impl Runner {
                         "the source has no recorded native session",
                     )));
                 };
-                let intent = Intent::new(&head.session);
+                let setup = match Setup::source(&head.session, &request.model) {
+                    Ok(setup) => setup,
+                    Err(refusal) => return Ok(Err(refusal)),
+                };
+                let intent = Intent::new(&head.session, setup);
+                let occupied: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM harness_runner_session WHERE session_ref=?1) OR EXISTS(SELECT 1 FROM harness_runner_pending_import WHERE session_ref=?1)", [&intent.destination], |row| row.get(0))?;
+                if occupied || intent.id.to_string() == head.session.session {
+                    return Ok(Err(Refusal::new("harness_move_destination_not_fresh", "the destination must be a different, unused session", None)));
+                }
                 let cut = intent.cut_id();
                 let reservation = match cuts.gate.reserve(&cut, &[reference]) {
                     Ok(reservation) => reservation,
@@ -371,7 +402,8 @@ impl Runner {
     ) -> Result<Value, Refusal> {
         let reference = &request.session_ref;
         let (head, busy, existing) = self.store.snapshot(reference, |tx| {
-            let existing = state::at_source(tx.tx, reference)?.map(|(_, phase, _)| phase);
+            let existing = state::at_source(tx.tx, reference)?
+                .map(|(intent, phase, _)| (intent.setup.model, phase));
             let busy = if existing.is_none() {
                 self.busy_translation(tx.tx, reference)?
             } else {
@@ -381,12 +413,15 @@ impl Runner {
         })?;
         let head = head?;
         let id = Uuid::new_v4();
+        let setup = Setup::source(&head.session, &request.model)?;
         let floor = self.tag_floor(reference, &head.session)?.unwrap_or(0);
+        let numbers = self.source_numbers(reference, &head, floor);
         let translated = self
             .map_translation(
                 reference,
                 &head,
                 Transcript::new(io::sink(), id, &head.session.launch.project_root, floor),
+                numbers.as_ref().copied().unwrap_or(None),
             )
             .await?;
         let still_current = self.store.snapshot(reference, Head::read)??;
@@ -411,16 +446,19 @@ impl Runner {
             })
             .or(busy)
             .or_else(|| match existing {
-                Some(Phase::Aborting) => Some(unavailable(
+                Some((model, _)) if model != request.model => Some(recorded_model_mismatch()),
+                Some((_, Phase::Aborting)) => Some(unavailable(
                     "translation abort was interrupted; retry harness_move.abort",
                 )),
-                Some(Phase::Pending | Phase::Committed | Phase::Ready) => None,
-                Some(Phase::Building) | None => head.tail_refusal(&translated),
-            });
+                Some((_, Phase::Pending | Phase::Committed | Phase::Ready)) => None,
+                Some((_, Phase::Building)) | None => head.tail_refusal(&translated),
+            })
+            .or_else(|| numbers.err());
         let list = root
             .join("harness-move-previews")
             .join(format!("{id}.json"));
-        files::write(&list, &translated.list)?;
+        let move_in = MoveIn::new(self, &head.session, id, setup, translated.list).await?;
+        files::write(&list, &move_in)?;
         let mut reply = json!({"move_list": list});
         if let Some(refusal) = refusal {
             reply["would_refuse"] = json!(refusal);
@@ -437,6 +475,7 @@ impl Runner {
     ) -> Result<Result<Ready, Refusal>, Refusal> {
         files.prepare()?;
         let floor = self.tag_floor(reference, &head.session)?.unwrap_or(0);
+        let numbers = self.source_numbers(reference, head, floor);
         let mut file = crate::private_fs::temp_file_in(
             files
                 .staged_file
@@ -449,40 +488,55 @@ impl Runner {
                 reference,
                 head,
                 Transcript::new(BufWriter::new(&mut file), intent.id, &intent.folder, floor),
+                numbers.as_ref().copied().unwrap_or(None),
             )
             .await?;
         if let Some(refusal) = head.tail_refusal(&translated) {
             return Ok(Err(refusal));
         }
-        let newest = head
-            .newest
-            .as_deref()
-            .expect("standalone tail has a source");
-        let numbers = self
-            .store
-            .read(reference, |tx| tx.message_numbers(&[newest]))?;
-        let numbers = match numbers.as_slice() {
-            [Stored::Row(numbers)] => *numbers,
-            _ if floor == 0 => None,
-            _ => {
-                return Err(unavailable(
-                    "the source's newest message has no recorded part numbers",
-                ))
-            }
+        let numbers = match numbers {
+            Ok(numbers) => numbers,
+            Err(refusal) => return Ok(Err(refusal)),
         };
+        let tail = translated
+            .list
+            .newest
+            .clone()
+            .expect("the translated tail was checked");
+        let move_in = MoveIn::new(
+            self,
+            &head.session,
+            intent.id,
+            intent.setup.clone(),
+            translated.list,
+        )
+        .await?;
         files::persist(file, &files.staged_file)?;
-        files::write(&files.staged_list, &translated.list)?;
+        files::write(&files.staged_list, &move_in)?;
         Ok(Ok(Ready {
             journal: files::digest(&files.staged_file)?,
             list: files::digest(&files.staged_list)?,
             cut: translated.cut.expect("the translated cut was checked").mid,
-            tail: translated
-                .list
-                .newest
-                .expect("the translated tail was checked"),
+            tail,
             numbers,
             tag_floor: floor,
         }))
+    }
+
+    fn source_numbers(&self, reference: &str, head: &Head, floor: u64) -> Result<Numbers, Refusal> {
+        let Some(newest) = &head.newest else {
+            return Ok(None);
+        };
+        let numbers = self
+            .store
+            .read(reference, |tx| tx.message_numbers(&[newest]))?;
+        match numbers.as_slice() {
+            [Stored::Row(numbers)] => Ok(*numbers),
+            _ if floor == 0 => Ok(None),
+            _ => Err(unavailable(
+                "the source's newest message has no recorded part numbers",
+            )),
+        }
     }
 
     async fn map_translation<W: Write>(
@@ -490,6 +544,7 @@ impl Runner {
         reference: &str,
         head: &Head,
         mut transcript: Transcript<'_, W>,
+        numbers: Numbers,
     ) -> Result<Finished, Refusal> {
         let mut mapping = mapping::Mapping::default();
         let mut next = head.first;
@@ -512,6 +567,13 @@ impl Runner {
                 .filter(|entry| entry.origin == "host")
                 .map(|entry| entry.mid.clone())
                 .collect();
+            let assistants: Vec<_> = entries
+                .iter()
+                .filter(|entry| entry.role == "assistant")
+                .map(|entry| entry.mid.as_str())
+                .collect();
+            let mut rides =
+                self.result_ride_suffixes(reference, &head.session.lineage, &assistants)?;
             let mut bodies = self
                 .host_messages(reference, &head.session, &wanted)
                 .await
@@ -529,7 +591,8 @@ impl Runner {
                     mid: entry.mid,
                     ordinal: entry.ordinal,
                 };
-                for row in mapping.push(source, &body).map_err(unavailable)? {
+                let suffixes = rides.remove(&source.mid).unwrap_or_default();
+                for row in mapping.push(source, &body, suffixes).map_err(unavailable)? {
                     transcript.push(row).map_err(unavailable)?;
                 }
             }
@@ -537,7 +600,7 @@ impl Runner {
         for row in mapping.finish() {
             transcript.push(row).map_err(unavailable)?;
         }
-        transcript.finish().map_err(unavailable)
+        transcript.finish(numbers).map_err(unavailable)
     }
 
     fn publish_translation(

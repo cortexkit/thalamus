@@ -13,13 +13,14 @@ pub(in crate::runner) struct Intent {
     pub folder: String,
     pub project: Option<String>,
     pub agent: String,
+    pub(super) setup: super::Setup,
 }
 
 impl Intent {
     pub(super) fn cut_id(&self) -> String {
         self.id.simple().to_string()
     }
-    pub(super) fn new(source: &crate::runner::SessionRecord) -> Self {
+    pub(super) fn new(source: &crate::runner::SessionRecord, setup: super::Setup) -> Self {
         let id = Uuid::new_v4();
         Self {
             id,
@@ -41,7 +42,16 @@ impl Intent {
                 .agent
                 .clone()
                 .expect("only a hosted agent can be translated"),
+            setup,
         }
+    }
+
+    pub(in crate::runner) fn check_setup(
+        &self,
+        plan: &serde_json::Map<String, Value>,
+        launch: Option<&crate::management::OpenModel>,
+    ) -> Result<(), super::Refusal> {
+        self.setup.check(plan, launch)
     }
 
     pub(super) fn answer(&self, files: &Files) -> Value {
