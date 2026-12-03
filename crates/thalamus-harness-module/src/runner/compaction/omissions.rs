@@ -33,8 +33,9 @@ impl Runner {
             };
             // A failed row is final as soon as OpenCode stores its error, even while it is
             // the session's newest row and its run goes on. Deciding then means the first
-            // notice that carries it already marks its unrun calls omitted, so they never
-            // take a number the plugin's count leaves out.
+            // notice that carries it already marks its unrun calls omitted. OpenCode leaves
+            // those calls out of every later request, so they must never take a part
+            // number: the plugin numbers only the parts a request shows.
             let final_row = index + 1 < rows.len()
                 || failed_and_settled(row)
                 || self.store.read(session_ref, |tx| {

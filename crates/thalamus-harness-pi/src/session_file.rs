@@ -16,7 +16,8 @@ pub fn read_header(path: &Path) -> Option<serde_json::Value> {
     read_header_from(fs::File::open(path).ok()?)
 }
 
-/// Read the same header on a descriptor the caller has already checked.
+/// Read the session file's header, as [`read_header`] does, from a descriptor the caller
+/// has already opened and checked.
 pub fn read_header_from(file: impl Read) -> Option<serde_json::Value> {
     let mut reader = io::BufReader::new(file.take(HEADER_SCAN_BYTES));
     let mut line = Vec::new();

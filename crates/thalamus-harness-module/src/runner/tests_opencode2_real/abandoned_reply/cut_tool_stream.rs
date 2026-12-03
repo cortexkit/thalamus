@@ -32,7 +32,7 @@ async fn real_opencode2_omits_a_cut_tool_before_continuing_the_turn() {
     )
     .await;
     // Recording step records makes the plugin render every request in full and compare
-    // its counted numbers with the plan's. Otherwise the plugin may send a request built
+    // the part numbers it counted with the module's. Otherwise the plugin may send a request built
     // by appending to the session's previous one, and such a request is never compared.
     let records = rig.root.join("cut-tool-step-records");
     std::fs::create_dir_all(rig.root.join("opencode2-server/state")).unwrap();
