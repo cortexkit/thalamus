@@ -226,6 +226,7 @@ fn a_queued_report_with_cache_chain_still_decodes_on_rollback() {
     report["attempt_id"] = json!("attempt-with-chain");
     let chain = json!({"continued": false, "reason": "expired"});
     report["cache"]["chain"] = chain.clone();
+    report["fallback"] = json!({"host_request_id": "host-request", "role": "refused"});
     rig.report("reference", report);
 
     let queued = |attempt_id: &str| -> String {
@@ -246,6 +247,10 @@ fn a_queued_report_with_cache_chain_still_decodes_on_rollback() {
     let stored: Value = serde_json::from_str(&raw).unwrap();
     assert_eq!(stored["cache"], old_cache);
     assert_eq!(stored["cache_chain"], chain);
+    assert_eq!(
+        stored["fallback"],
+        json!({"host_request_id": "host-request", "refused": true})
+    );
 }
 
 #[test]
@@ -592,6 +597,215 @@ fn pi_row(response: &str) -> Value {
 
 fn pi_step_ref(row: &Value) -> String {
     crate::runner::step_events::harness_step_ref(crate::pi_head::HARNESS, row, "e1").unwrap()
+}
+
+fn credited_refusal_reports(host: &str) -> [Value; 3] {
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/payer-refusal-2.18")
+        .join(host)
+        .join("credited-retry");
+    [
+        "01-refused-attempt.json",
+        "02-credited-retry.json",
+        "03-round-step.json",
+    ]
+    .map(|file| serde_json::from_slice(&std::fs::read(dir.join(file)).unwrap()).unwrap())
+}
+
+fn credited_refusal_transcript(host: &str) -> (String, Vec<(String, Value)>) {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("test-vectors/payer-refusal-fallback-2.18-v2")
+        .join(host)
+        .join("credited-retry.json");
+    let capture: Value = serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();
+    let native = capture["payer_record"][0]["session"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let replies = if host == "oc2" {
+        capture["session_message"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["type"] == "assistant")
+            .map(|row| (row["id"].as_str().unwrap().to_owned(), row["data"].clone()))
+            .collect()
+    } else {
+        capture["journal"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|row| row["message"]["role"] == "assistant")
+            .map(|row| (pi_step_ref(row), row.clone()))
+            .collect()
+    };
+    (native, replies)
+}
+
+fn assert_credited_refusal_replay(host: &str, harness: &str, order: [usize; 3], interleaved: bool) {
+    let (native, replies) = credited_refusal_transcript(host);
+    let [(retry_key, retry_reply), (round_key, round_reply)] = replies.try_into().unwrap();
+    let reports = credited_refusal_reports(host);
+    let rig = rig();
+    let session = "credited-refusal";
+    rig.session(session, harness, &native);
+    let retry_reply_after = if interleaved { 0 } else { 1 };
+    for (index, attempt) in order.into_iter().enumerate() {
+        rig.report(session, reports[attempt].clone());
+        if index == retry_reply_after {
+            rig.stored(session, &retry_key, retry_reply.clone());
+        }
+    }
+    rig.stored(session, &round_key, round_reply);
+    rig.store.write(session, |tx| tx.payer_flush(None)).unwrap();
+
+    let rows = rig.outbox();
+    let attempt_id = |index: usize| reports[index]["attempt_id"].as_str().unwrap();
+    let refused = (attempt_id(0), "resend_first_attempt", None);
+    let retry = (attempt_id(1), "main", Some(retry_key.as_str()));
+    let round = (attempt_id(2), "main", Some(round_key.as_str()));
+    let expected = if interleaved && host == "pi" {
+        [retry, round, refused]
+    } else if interleaved {
+        [retry, refused, round]
+    } else {
+        [refused, retry, round]
+    };
+    assert_eq!(kinds_of(&rows), owned(&expected), "{host}, order={order:?}");
+    for row in &rows {
+        assert_eq!(row.provider, "anthropic");
+        if row.attempt_id == attempt_id(0) {
+            assert_eq!(row.model, "claude-opus-5-5");
+            let usage: Value = serde_json::from_str(row.usage_json.as_deref().unwrap()).unwrap();
+            assert_eq!(
+                usage,
+                json!({"usage": {"input_tokens": 11, "output_tokens": 17,
+                    "cached_input_tokens": 5, "cache_write_tokens": 222}})
+            );
+        } else {
+            assert_eq!(row.model, "claude-opus-4-8");
+            assert_eq!(row.usage_json, None);
+        }
+    }
+    assert!(rig.queued(session).is_empty());
+    assert_eq!(rig.payer.mismatches(), 0);
+
+    if interleaved && host == "oc2" {
+        use crate::tests::payer_refusal::{self, INTERLEAVED_CASE};
+
+        assert_eq!(rig.store.payer_drain(&rig.payer).unwrap(), 3);
+        let capture = json!({"payer_record": payer_refusal::read_payer_rows(&rig.payer, &native)});
+        if std::env::var_os("THALAMUS_PAYER_REFUSAL_SAMPLES").is_some() {
+            payer_refusal::record(host, INTERLEAVED_CASE, &capture, &[]);
+        } else {
+            let file = payer_refusal::pinned()
+                .join(host)
+                .join(format!("{INTERLEAVED_CASE}.json"));
+            let pinned: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+            assert_eq!(capture, pinned);
+        }
+    }
+}
+
+#[test]
+fn opencode_credited_refusal_groups_queued_reports_in_either_order() {
+    for order in [[0, 1, 2], [1, 0, 2]] {
+        assert_credited_refusal_replay("oc2", "opencode2", order, false);
+    }
+}
+
+#[test]
+fn pi_credited_refusal_groups_queued_reports_in_either_order() {
+    for order in [[0, 1, 2], [1, 0, 2]] {
+        assert_credited_refusal_replay("pi", "pi", order, false);
+    }
+}
+
+#[test]
+fn opencode_credited_refusal_keeps_usage_when_the_retry_joined_first() {
+    assert_credited_refusal_replay("oc2", "opencode2", [1, 0, 2], true);
+}
+
+#[test]
+fn pi_credited_refusal_keeps_usage_when_the_retry_joined_first() {
+    assert_credited_refusal_replay("pi", "pi", [1, 0, 2], true);
+}
+
+#[test]
+fn opencode_a_late_refusal_cannot_take_a_normal_reply_with_identical_counts() {
+    let (native, replies) = credited_refusal_transcript("oc2");
+    let [(retry_key, retry_reply), (round_key, mut round_reply)] = replies.try_into().unwrap();
+    let [refused, retry, mut round] = credited_refusal_reports("oc2");
+    let rig = rig();
+    let session = "credited-refusal";
+    rig.session(session, "opencode2", &native);
+    rig.report(session, retry.clone());
+    rig.stored(session, &retry_key, retry_reply);
+    rig.report(session, refused.clone());
+    round["usage"] = refused["usage"].clone();
+    rig.report(session, round.clone());
+    assert_eq!(round_reply["finish"], "stop");
+    round_reply["tokens"] = json!({"input": 11, "output": 17, "reasoning": 0,
+        "cache": {"read": 5, "write": 222}});
+    rig.stored(session, &round_key, round_reply);
+    rig.store.write(session, |tx| tx.payer_flush(None)).unwrap();
+
+    let rows = rig.outbox();
+    assert_eq!(
+        kinds_of(&rows),
+        owned(&[
+            (
+                retry["attempt_id"].as_str().unwrap(),
+                "main",
+                Some(&retry_key)
+            ),
+            (
+                refused["attempt_id"].as_str().unwrap(),
+                "resend_first_attempt",
+                None
+            ),
+            (
+                round["attempt_id"].as_str().unwrap(),
+                "main",
+                Some(&round_key)
+            ),
+        ])
+    );
+    assert_eq!(rows[1].model, "claude-opus-5-5");
+    let usage: Value = serde_json::from_str(rows[1].usage_json.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        usage,
+        json!({"usage": {"input_tokens": 11, "output_tokens": 17,
+            "cached_input_tokens": 5, "cache_write_tokens": 222}})
+    );
+}
+
+#[test]
+fn opencode_a_zero_count_normal_reply_cannot_take_a_refused_report() {
+    let rig = rig();
+    rig.session("oc", "opencode2", "ses_1");
+    let mut report = primary(
+        "refused",
+        1,
+        "completed",
+        Some(json!({"input": 0, "output": 0})),
+    );
+    report["fallback"] = json!({"host_request_id": "host-request", "role": "refused"});
+    rig.report("oc", report);
+    let mut row = opencode2_row(0, 0);
+    row["finish"] = json!("stop");
+    rig.stored("oc", "msg_1", row);
+    rig.store.write("oc", |tx| tx.payer_flush(None)).unwrap();
+
+    let rows = rig.outbox();
+    assert_eq!(
+        kinds_of(&rows),
+        owned(&[("refused", "resend_first_attempt", None)])
+    );
+    assert_eq!(
+        rows[0].usage_json.as_deref(),
+        Some(r#"{"usage":{"input_tokens":0,"output_tokens":0}}"#)
+    );
 }
 
 /// On Pi the report and its row are tied by the provider's response id, whichever comes

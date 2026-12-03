@@ -512,7 +512,7 @@ fn a_row_takes_the_oldest_group_that_agrees_on_every_count_it_gives() {
     ]);
     assert_eq!(groups[0][0].report.attempt_id, "a", "oldest group first");
     assert_eq!(
-        matching::on_row(&groups, &counts(5, 6), None),
+        matching::on_row(&groups, &counts(5, 6), None, false),
         Decision::Matched {
             group: 1,
             report: 0,
@@ -521,7 +521,7 @@ fn a_row_takes_the_oldest_group_that_agrees_on_every_count_it_gives() {
         }
     );
     assert_eq!(
-        matching::on_row(&groups, &counts(7, 8), None),
+        matching::on_row(&groups, &counts(7, 8), None, false),
         Decision::Matched {
             group: 2,
             report: 0,
@@ -531,7 +531,7 @@ fn a_row_takes_the_oldest_group_that_agrees_on_every_count_it_gives() {
         "a group older than the row's is a leftover"
     );
     assert_eq!(
-        matching::on_row(&groups, &counts(5, 9), None),
+        matching::on_row(&groups, &counts(5, 9), None, false),
         Decision::Mismatch { group: 1 },
         "no agreeing group: the oldest goes out unmatched"
     );
@@ -556,7 +556,7 @@ fn opencode_a_failed_refusal_retry_does_not_own_the_refused_reply() {
         "input": 11, "output": 17, "cache": {"read": 5, "write": 222}, "reasoning": 0
     }}));
     assert_eq!(
-        matching::on_row(&groups, &row, None),
+        matching::on_row(&groups, &row, None, true),
         Decision::Matched {
             group: 1,
             report: 0,
@@ -595,7 +595,7 @@ fn opencode_joins_the_credited_serving_model_even_when_the_row_names_the_request
         "input": 9, "output": 29, "cache": {"read": 277, "write": 0}, "reasoning": 0
     }}));
     assert_eq!(
-        matching::on_row(&groups, &row, None),
+        matching::on_row(&groups, &row, None, false),
         Decision::Matched {
             group: 1,
             report: 1,
@@ -626,12 +626,15 @@ fn opencode_ties_use_the_response_id_before_the_latest_attempt() {
         leftovers: vec![],
     };
     assert_eq!(
-        matching::on_row(&groups, &counts(5, 6), Some("msg_first")),
+        matching::on_row(&groups, &counts(5, 6), Some("msg_first"), false),
         expected(0)
     );
-    assert_eq!(matching::on_row(&groups, &counts(5, 6), None), expected(1));
     assert_eq!(
-        matching::on_row(&groups, &counts(5, 7), Some("msg_first")),
+        matching::on_row(&groups, &counts(5, 6), None, false),
+        expected(1)
+    );
+    assert_eq!(
+        matching::on_row(&groups, &counts(5, 7), Some("msg_first"), false),
         Decision::Mismatch { group: 1 }
     );
 }
@@ -640,7 +643,7 @@ fn opencode_ties_use_the_response_id_before_the_latest_attempt() {
 fn a_zero_count_row_matches_only_a_lone_group() {
     let one = matching::groups(vec![queued(1, 1, with_usage("a", json!({"input": 5})))]);
     assert_eq!(
-        matching::on_row(&one, &RowCounts::default(), None),
+        matching::on_row(&one, &RowCounts::default(), None, false),
         Decision::Matched {
             group: 1,
             report: 0,
@@ -653,11 +656,11 @@ fn a_zero_count_row_matches_only_a_lone_group() {
         queued(2, 2, with_usage("b", json!({"input": 6}))),
     ]);
     assert_eq!(
-        matching::on_row(&two, &RowCounts::default(), None),
+        matching::on_row(&two, &RowCounts::default(), None, false),
         Decision::Nothing
     );
     assert_eq!(
-        matching::on_row(&[], &counts(1, 1), None),
+        matching::on_row(&[], &counts(1, 1), None, false),
         Decision::Nothing
     );
 }

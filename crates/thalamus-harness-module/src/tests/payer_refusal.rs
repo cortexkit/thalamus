@@ -6,6 +6,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
 pub(crate) const CASES: [&str; 3] = ["refused-no-retry", "credited-retry", "plain-steps"];
+pub(crate) const INTERLEAVED_CASE: &str = "credited-retry-interleaved";
 
 pub(crate) struct Replay {
     _provider: Provider,
@@ -102,20 +103,9 @@ impl Replay {
             .iter()
             .map(|turn| turn["reports"].as_array().unwrap().len())
             .sum();
-        let read = || {
-            payer.store().with_read(|c| {
-                c.prepare("SELECT json_object('seq',seq,'attempt_id',attempt_id,'harness',harness,
-                    'session',session,'request_kind',request_kind,'step_ref',step_ref,'recorded_at_ms',recorded_at_ms,
-                    'provider',provider,'model',model,'charge_basis',charge_basis,'auth_selection',auth_selection,
-                    'account_ref',account_ref,'outcome',outcome,'provider_request_id',provider_request_id,
-                    'provider_response_id',provider_response_id,'usage_json',usage_json)
-                    FROM payer_record WHERE session=?1 ORDER BY seq")?
-                    .query_map([native], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()
-            }).unwrap()
-        };
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
         let rows = loop {
-            let rows = read();
+            let rows = read_payer_rows(payer, native);
             if rows.len() >= expected || tokio::time::Instant::now() >= deadline {
                 break rows;
             }
@@ -127,9 +117,7 @@ impl Replay {
             "payer rows: {rows:?}; reports: {:?}",
             self.turns
         );
-        rows.iter()
-            .map(|row| serde_json::from_str(row).unwrap())
-            .collect()
+        rows
     }
 
     /// Validate the join using the real host keys before any ids are scrubbed for publication.
@@ -205,7 +193,22 @@ impl Replay {
     }
 }
 
-fn pinned() -> PathBuf {
+pub(crate) fn read_payer_rows(payer: &crate::payer::Payer, native: &str) -> Vec<Value> {
+    let rows = payer.store().with_read(|c| {
+        c.prepare("SELECT json_object('seq',seq,'attempt_id',attempt_id,'harness',harness,
+            'session',session,'request_kind',request_kind,'step_ref',step_ref,'recorded_at_ms',recorded_at_ms,
+            'provider',provider,'model',model,'charge_basis',charge_basis,'auth_selection',auth_selection,
+            'account_ref',account_ref,'outcome',outcome,'provider_request_id',provider_request_id,
+            'provider_response_id',provider_response_id,'usage_json',usage_json)
+            FROM payer_record WHERE session=?1 ORDER BY seq")?
+            .query_map([native], |r| r.get::<_, String>(0))?.collect::<rusqlite::Result<Vec<_>>>()
+    }).unwrap();
+    rows.iter()
+        .map(|row| serde_json::from_str(row).unwrap())
+        .collect()
+}
+
+pub(crate) fn pinned() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("test-vectors/payer-refusal-fallback-2.18-v2")
 }
 
@@ -274,7 +277,10 @@ fn the_payer_refusal_samples_use_the_production_provider_id() {
 
 fn assert_pinned_bytes() {
     let dir = pinned();
-    let mut files = vec!["README.md".to_owned()];
+    let mut files = vec![
+        "README.md".to_owned(),
+        format!("oc2/{INTERLEAVED_CASE}.json"),
+    ];
     for host in ["oc2", "pi"] {
         for case in CASES {
             files.push(format!("{host}/{case}.json"));

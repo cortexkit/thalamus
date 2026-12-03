@@ -2,23 +2,23 @@
 //! rows their replies became, so each `main` payer row names its row (`step_ref`).
 //!
 //! The module keeps, per session, a queue of the reports still waiting for their row (in
-//! the runner store, `runner::store::payer_queue`). A report joins a request group by its
-//! `attempt`: attempt 1 starts a new request, a higher one is a retry of the newest
-//! request. The send whose reply the host stored is `main`; the other sends have no
-//! transcript row and keep their own usage.
+//! the runner store, `runner::store::payer_queue`). Refusal fallback reports with a host
+//! request ID join by that ID. Without one, attempt 1 starts a new request and a higher
+//! attempt retries the newest request. The send whose reply the host stored is `main`;
+//! the other sends have no transcript row and keep their own usage.
 //!
-//! - **OpenCode 2** stores no provider id on its rows, so a stored assistant row takes the
-//!   oldest group with a report that agrees with its normalized counts. OpenCode stores
-//!   the requested model, not necessarily the serving model. The reply can be an earlier
-//!   send: a failed retry can leave the original refusal visible. When multiple sends
-//!   agree, prefer the matching response id if known, otherwise the latest attempt. Older
-//!   groups are leftovers: requests that never got a row (an abort, a cut stream), or a
-//!   report that came after its row. Without leftovers going out, one of them would shift
-//!   every later match in the session by one. When no group agrees, the oldest group's
-//!   final report goes out unmatched (no `step_ref`, no usage), so the row, which Astrocyte
-//!   records from the transcript, is never counted twice. A row with no counts (a failed
-//!   or stopped step) can't be checked, so it takes the queue's only group, and nothing
-//!   when there are more.
+//! - An **OpenCode 2** assistant row takes the oldest group with a report that agrees
+//!   with its normalized counts. A refused attempt can only take a reply that ended in
+//!   an error. OpenCode stores the requested model, not necessarily the serving model.
+//!   The reply can be an earlier send: a failed retry can leave the original refusal
+//!   visible. When multiple sends agree, prefer the matching response id if known,
+//!   otherwise the latest attempt. Older groups are leftovers: requests that never got
+//!   a row (an abort, a cut stream), or a report that came after its row. Without
+//!   leftovers going out, one of them would shift every later match in the session by
+//!   one. When no group agrees, the oldest group's final report goes out without a
+//!   `step_ref`. Only refused attempts retain usage then, since the transcript supplies
+//!   the counts for other replies. A row with no counts (a failed or stopped step) can
+//!   only take an eligible report from the queue's only group.
 //!   OpenCode 2.2.3 (`core/src/session/usage.ts`) stores non-cached input and separates
 //!   output from reasoning, clamping output at zero. Compare total input including
 //!   cache reads and writes; check reported cache counts and reasoning individually.
@@ -30,10 +30,12 @@
 //! - **Pi** stores the provider's `responseId`, so a report matches the row with the same
 //!   `provider_response_id`, in whichever order the two arrive.
 //! - **Leftovers** (and groups still waiting after [`super::WAIT_MS`] or when the session
-//!   is done): a completed final report goes out as an unmatched `main` row, since its
-//!   reply was likely stored where the module couldn't tie it; any other is
-//!   `failed_before_row`, with its usage. A group is not counted as waiting too long
-//!   while the run that made its request is under way: a reply that ends in a tool call
+//!   is done): a reported refusal with usage and no transcript match is a
+//!   `resend_first_attempt` with its own usage. Other completed final reports are
+//!   unmatched `main` rows, since their replies were likely stored where the module
+//!   couldn't tie them. Other leftovers are `failed_before_row`, with their usage.
+//!   A group is not counted as waiting too long while the run that made its request is
+//!   under way: a reply that ends in a tool call
 //!   is stored only when the call ends, which can be much later than the wait.
 use super::report::{kinds, Report, Row};
 use serde_json::Value;
@@ -121,7 +123,8 @@ pub(crate) fn agrees(report: &Report, row: &RowCounts) -> bool {
         && same(total.reasoning, row.reasoning)
 }
 
-/// `queued` as request groups, oldest first, each in arrival order.
+/// `queued` as request groups, oldest first. Order keyed groups by attempt number and
+/// leave unkeyed groups in arrival order.
 pub(crate) fn groups(mut queued: Vec<Queued>) -> Vec<Vec<Queued>> {
     queued.sort_by_key(|item| (item.group, item.arrival));
     let mut groups: Vec<Vec<Queued>> = Vec::new();
@@ -129,6 +132,14 @@ pub(crate) fn groups(mut queued: Vec<Queued>) -> Vec<Vec<Queued>> {
         match groups.last_mut() {
             Some(group) if group[0].group == item.group => group.push(item),
             _ => groups.push(vec![item]),
+        }
+    }
+    for group in &mut groups {
+        if group
+            .iter()
+            .any(|item| item.report.fallback_host_request_id().is_some())
+        {
+            group.sort_by_key(|item| (item.report.attempt, item.arrival));
         }
     }
     groups
@@ -157,20 +168,26 @@ pub(crate) fn on_row(
     groups: &[Vec<Queued>],
     row: &RowCounts,
     response_id: Option<&str>,
+    reply_errored: bool,
 ) -> Decision {
     let Some(oldest) = groups.first() else {
         return Decision::Nothing;
     };
+    let eligible = |item: &Queued| reply_errored || !item.report.is_refused_fallback();
     if row.is_zero() {
-        // Nothing to check the order against, so only a queue with exactly one final
-        // report gives it its row.
+        // With no counts to compare, only a lone group can give the row a report.
         return match groups {
-            [only] => Decision::Matched {
-                group: only[0].group,
-                report: only.len() - 1,
-                agreeing: 0,
-                leftovers: Vec::new(),
-            },
+            [only] => {
+                let Some(report) = only.iter().rposition(eligible) else {
+                    return Decision::Nothing;
+                };
+                Decision::Matched {
+                    group: only[0].group,
+                    report,
+                    agreeing: 0,
+                    leftovers: Vec::new(),
+                }
+            }
             _ => Decision::Nothing,
         };
     }
@@ -180,7 +197,7 @@ pub(crate) fn on_row(
             .iter()
             .enumerate()
             .filter(|(_, item)| {
-                let agrees = agrees(&item.report, row);
+                let agrees = eligible(item) && agrees(&item.report, row);
                 agreeing += usize::from(agrees);
                 agrees
             })
@@ -218,7 +235,7 @@ pub(crate) enum End<'a> {
     Leftover,
 }
 
-/// The payer rows of `group` (in arrival order), its report at `selected` ending as `end`.
+/// The payer rows of `group` in group order, its report at `selected` ending as `end`.
 /// Every other report is a send of the same request with no transcript row of its own.
 pub(crate) fn group_rows(group: &[Queued], selected: usize, end: End<'_>) -> Vec<Row> {
     group
@@ -232,6 +249,11 @@ pub(crate) fn group_rows(group: &[Queued], selected: usize, end: End<'_>) -> Vec
             match end {
                 End::Matched(step_ref) => {
                     Row::main(report, harness, session, Some(step_ref.to_owned()))
+                }
+                // If no transcript can be tied to the refusal, its payer row is the
+                // only place to keep the refused send's counts.
+                End::Unmatched | End::Leftover if report.is_refused_fallback() => {
+                    Row::row_less(report, harness, session, kinds::RESEND_FIRST_ATTEMPT)
                 }
                 End::Unmatched => Row::main(report, harness, session, None),
                 End::Leftover if report.completed() => Row::main(report, harness, session, None),

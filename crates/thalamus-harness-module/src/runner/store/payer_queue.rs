@@ -192,9 +192,9 @@ impl Tx<'_> {
         }
     }
 
-    /// Put a `primary` report in the session's queue, in its request group: attempt 1 starts
-    /// a new request, a later attempt joins the newest. A Pi report whose row is already
-    /// stored is matched to it at once.
+    /// Put a `primary` report in the session's queue. Refusal attempts with a host request
+    /// ID join by that ID; without one, attempt 1 starts a group and a retry joins the
+    /// newest. A Pi report whose row is already stored is matched to it at once.
     fn queue_report(
         &self,
         report: &Report,
@@ -208,10 +208,23 @@ impl Tx<'_> {
             [self.session_ref],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        let group = match newest {
-            Some(newest) if report.attempt > 1 => newest,
-            Some(newest) => newest + 1,
-            None => 1,
+        let next_group = newest.unwrap_or(0) + 1;
+        let group = if let Some(host_request_id) = report.fallback_host_request_id() {
+            self.tx
+                .query_row(
+                    "SELECT request_group FROM harness_runner_payer_report
+                     WHERE session_ref=?1 AND json_extract(report, '$.provider')=?2
+                       AND json_extract(report, '$.fallback.host_request_id')=?3
+                     LIMIT 1",
+                    params![self.session_ref, report.provider, host_request_id],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .unwrap_or(next_group)
+        } else if report.attempt > 1 {
+            newest.unwrap_or(next_group)
+        } else {
+            next_group
         };
         let added = self.tx.execute(
             "INSERT OR IGNORE INTO harness_runner_payer_report
@@ -384,8 +397,10 @@ impl Tx<'_> {
         let response_id = row["provider_response_id"]
             .as_str()
             .filter(|id| !id.is_empty());
+        let reply_errored = !row["error"].is_null()
+            || matches!(row["finish"].as_str(), Some("error" | "content-filter"));
         let row = RowCounts::opencode2(row);
-        match matching::on_row(&groups, &row, response_id) {
+        match matching::on_row(&groups, &row, response_id, reply_errored) {
             Decision::Nothing => Ok(StepCache::NoReport),
             Decision::Matched {
                 group,

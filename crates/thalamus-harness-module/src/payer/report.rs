@@ -198,6 +198,15 @@ pub(crate) struct Report {
     /// it ignores new members of this record but rejects unknown members inside `cache`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_chain: Option<Chain>,
+    /// Kept as an optional outer member so an older runner can read a queued report.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<Fallback>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct Fallback {
+    pub host_request_id: Option<String>,
+    pub refused: bool,
 }
 
 /// What [`Report::read`] made of a routing report.
@@ -336,6 +345,12 @@ impl Report {
                     .ok_or(names::ATTEMPT)?,
             };
             let attempt_id = text(names::ATTEMPT_ID)?;
+            let fallback = &report["fallback"];
+            let host_request_id = fallback["host_request_id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned);
+            let refused = fallback["role"] == "refused";
             let mut parsed = Report {
                 attempt_id,
                 request_kind: text(names::REQUEST_KIND)?,
@@ -355,6 +370,10 @@ impl Report {
                     .filter(|basis| CHARGE_BASES.contains(&basis.as_str())),
                 cache: None,
                 cache_chain: None,
+                fallback: (host_request_id.is_some() || refused).then_some(Fallback {
+                    host_request_id,
+                    refused,
+                }),
             };
             // A malformed payer report is refused without also warning about its cache.
             (parsed.cache, parsed.cache_chain) =
@@ -365,6 +384,16 @@ impl Report {
             Ok(report) => Read::Billing(Box::new(report)),
             Err(member) => Read::Malformed(member),
         }
+    }
+
+    pub(crate) fn fallback_host_request_id(&self) -> Option<&str> {
+        self.fallback.as_ref()?.host_request_id.as_deref()
+    }
+
+    pub(crate) fn is_refused_fallback(&self) -> bool {
+        self.fallback
+            .as_ref()
+            .is_some_and(|fallback| fallback.refused)
     }
 
     /// How a request of this report's kind is recorded, or `None` for a kind the module
