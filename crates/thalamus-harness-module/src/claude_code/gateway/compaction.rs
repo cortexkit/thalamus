@@ -102,6 +102,9 @@ pub(super) struct Compacted {
     /// the plan inserts or a note. The media check names a message's media by it
     /// (`media`).
     pub mids: Vec<Option<String>>,
+    /// Where each of the request's messages' media come from in the stored message it
+    /// renders, in order: the media check names them by it (`media`).
+    pub origins: Vec<super::media::MediaOrigin>,
     /// Where the time went.
     pub spent: ViewSpent,
 }
@@ -552,10 +555,12 @@ fn render_once(
         .next_back()
         .unwrap_or_else(|| br#"{"type":"ephemeral"}"#.to_vec());
     anthropic::cache_markers(&mut out, anthropic::run_start(&ready.messages), &marker)?;
-    let mids = if crate::runner::media_limits::ENABLED {
-        out.iter().map(|message| message.mid.clone()).collect()
+    let (mids, origins) = if crate::runner::media_limits::ENABLED {
+        out.iter()
+            .map(|message| (message.mid.clone(), message.media.clone()))
+            .unzip()
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
     let messages: Vec<Vec<u8>> = out.into_iter().map(|message| message.bytes).collect();
     // The comparison renders the whole request a second time, so it runs only in tests.
@@ -570,6 +575,7 @@ fn render_once(
         unplaced,
         view_version: ready.view_version,
         mids,
+        origins,
         spent: ViewSpent {
             render: lap(&mut mark),
             ..ready.spent

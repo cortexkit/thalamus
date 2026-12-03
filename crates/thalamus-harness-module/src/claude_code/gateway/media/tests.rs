@@ -44,7 +44,7 @@ fn a_request_s_media_are_counted_and_named_as_the_runner_resolves_them() {
         json!({"count": {"max": 600}, "long_edge_above": [{"above": 2, "px": 2000}], "request_bytes": 100}),
     );
     let body = body();
-    let found = find(&body, &limits).unwrap();
+    let found = find(&body, &limits, None).unwrap();
     assert_eq!((found.images, found.documents, found.edge), (3, 0, 5000));
     assert!(!found.item_over());
     // Three items is more than two, so the 2,000-pixel side applies and the 5,000 breaks
@@ -57,7 +57,7 @@ fn a_request_s_media_are_counted_and_named_as_the_runner_resolves_them() {
         ]
     );
     let names: Vec<_> = found
-        .inventory(&mids())
+        .inventory(&body, &mids())
         .into_iter()
         .map(|item| (item["mid"].clone(), item["part"].clone()))
         .collect();
@@ -72,7 +72,9 @@ fn a_request_s_media_are_counted_and_named_as_the_runner_resolves_them() {
     );
     // An item whose entry can't be told is left out.
     assert_eq!(
-        found.inventory(&[None, Some("a1".to_owned()), None]).len(),
+        found
+            .inventory(&body, &[None, Some("a1".to_owned()), None])
+            .len(),
         1
     );
 }
@@ -81,14 +83,17 @@ fn a_request_s_media_are_counted_and_named_as_the_runner_resolves_them() {
 fn each_limit_is_checked_only_where_it_is_known() {
     let body = body();
     let none = limits(json!({}));
-    let found = find(&body, &none).unwrap();
+    let found = find(&body, &none, None).unwrap();
     assert!(found.over(&none, body.len() as u64).is_empty());
     assert_eq!(found.edge, 0, "no limit needed an image's sides");
     let count = limits(json!({"count": {"max": 2, "kinds": ["document"]}}));
-    assert!(find(&body, &count).unwrap().over(&count, 0).is_empty());
+    assert!(find(&body, &count, None)
+        .unwrap()
+        .over(&count, 0)
+        .is_empty());
     let both = limits(json!({"count": {"max": 2}}));
     assert_eq!(
-        find(&body, &both).unwrap().over(&both, 0),
+        find(&body, &both, None).unwrap().over(&both, 0),
         vec![json!({"limit": "count", "value": 2, "actual": 3})]
     );
 }
@@ -96,21 +101,29 @@ fn each_limit_is_checked_only_where_it_is_known() {
 #[test]
 fn an_image_over_a_limit_of_its_own_is_marked() {
     let body = body();
-    assert!(find(&body, &limits(json!({"image_long_edge_px": 4000})))
-        .unwrap()
-        .item_over());
-    assert!(!find(&body, &limits(json!({"image_long_edge_px": 8000})))
-        .unwrap()
-        .item_over());
-    assert!(find(&body, &limits(json!({"image_formats": ["jpeg"]})))
-        .unwrap()
-        .item_over());
     assert!(
-        !find(&body, &limits(json!({"image_formats": ["png", "jpeg"]})))
+        find(&body, &limits(json!({"image_long_edge_px": 4000})), None)
             .unwrap()
             .item_over()
     );
-    assert!(find(&body, &limits(json!({"image_bytes": 10})))
+    assert!(
+        !find(&body, &limits(json!({"image_long_edge_px": 8000})), None)
+            .unwrap()
+            .item_over()
+    );
+    assert!(
+        find(&body, &limits(json!({"image_formats": ["jpeg"]})), None)
+            .unwrap()
+            .item_over()
+    );
+    assert!(!find(
+        &body,
+        &limits(json!({"image_formats": ["png", "jpeg"]})),
+        None
+    )
+    .unwrap()
+    .item_over());
+    assert!(find(&body, &limits(json!({"image_bytes": 10})), None)
         .unwrap()
         .item_over());
 }
@@ -118,7 +131,7 @@ fn an_image_over_a_limit_of_its_own_is_marked() {
 #[test]
 fn the_runner_s_rows_go_out_as_notes_and_every_other_byte_is_kept() {
     let body = body();
-    let found = find(&body, &limits(json!({}))).unwrap();
+    let found = find(&body, &limits(json!({})), None).unwrap();
     let noted = found
         .with_notes(
             &body,
@@ -127,6 +140,7 @@ fn the_runner_s_rows_go_out_as_notes_and_every_other_byte_is_kept() {
                 json!({"mid": "u1", "part": "media:0", "note": "[an \"earlier\" image]"}),
                 json!({"mid": "a1", "part": "call:toolu_1/1", "note": "[a screenshot]"}),
             ],
+            false,
         )
         .unwrap();
     let value: Value = serde_json::from_slice(&noted).unwrap();
@@ -151,6 +165,81 @@ fn the_runner_s_rows_go_out_as_notes_and_every_other_byte_is_kept() {
         &body,
         &mids(),
         &[json!({"mid": "u1", "part": "media:7", "note": "x"})],
+        false,
     );
     assert!(missing.unwrap_err().contains("doesn't hold"));
+    // A note the runner kept from an earlier last resort covers only what this request
+    // still shows: one for an item it doesn't hold is skipped.
+    let kept = found
+        .with_notes(
+            &body,
+            &mids(),
+            &[json!({"mid": "u1", "part": "media:7", "note": "x"})],
+            true,
+        )
+        .unwrap();
+    assert_eq!(kept, body);
+}
+
+// A media block is counted by its place among the message's media blocks, URL and inline
+// alike, as the runner counts the stored ones, and the ask carries the SHA-256 of each
+// item's decoded bytes.
+#[test]
+fn an_inline_image_after_a_url_image_is_named_by_its_stored_place() {
+    let inline = png(100, 100);
+    let body = serde_json::to_vec(&json!({"messages": [{"role": "user", "content": [
+        {"type": "image", "source": {"type": "url", "url": "https://example.invalid/a.png"}},
+        image(&inline),
+    ]}]}))
+    .unwrap();
+    let found = find(&body, &limits(json!({})), None).unwrap();
+    let ask = found.inventory(&body, &[Some("u1".to_owned())]);
+    let decoded =
+        base64::Engine::decode(&base64::engine::general_purpose::STANDARD, &inline).unwrap();
+    assert_eq!(
+        ask,
+        vec![
+            json!({"mid": "u1", "part": "media:1", "wire_bytes": inline.len(),
+            "digest": format!("{:x}", sha2::Sha256::digest(&decoded))})
+        ]
+    );
+}
+
+// A request rendered from its compaction view names each item by its place in the stored
+// message, which the view's edits can move: here the view left out the stored message's
+// first image and the result's first attachment.
+#[test]
+fn a_rendered_request_names_media_by_their_stored_place() {
+    let body = body();
+    let origins = vec![
+        MediaOrigin {
+            own: vec![Some(1), Some(2)],
+            results: Default::default(),
+        },
+        MediaOrigin::default(),
+        MediaOrigin {
+            own: Vec::new(),
+            results: [("toolu_1".to_owned(), vec![Some(3)])]
+                .into_iter()
+                .collect(),
+        },
+    ];
+    let found = find(&body, &limits(json!({})), Some(&origins)).unwrap();
+    let names: Vec<_> = found
+        .inventory(&body, &mids())
+        .into_iter()
+        .map(|item| (item["mid"].clone(), item["part"].clone()))
+        .collect();
+    assert_eq!(
+        names,
+        vec![
+            (json!("u1"), json!("media:1")),
+            (json!("u1"), json!("media:2")),
+            (json!("a1"), json!("call:toolu_1/3")),
+        ]
+    );
+    // A message with no origin, such as one the plan inserted, has nothing a stored
+    // message holds: its media are left out rather than named by guess.
+    let found = find(&body, &limits(json!({})), Some(&origins[..1])).unwrap();
+    assert_eq!(found.inventory(&body, &mids()).len(), 2);
 }

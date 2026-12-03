@@ -27,6 +27,7 @@
 //! but its request's last. So a message reads the same in every request that carries it.
 //! The gateway then puts its own cache markers on ([`cache_markers`]).
 
+use super::media::MediaOrigin;
 use super::render::{append_to_block, follow, join, text_block, Note, ResultSend};
 use super::request::encoded;
 use super::scan::{self, Edits, Malformed, Member, Span};
@@ -543,6 +544,7 @@ fn inserted(role: &impl serde::Serialize, texts: &[String]) -> Result<Option<Out
         role,
         mid: None,
         source: None,
+        media: MediaOrigin::default(),
     }))
 }
 
@@ -556,6 +558,9 @@ pub(super) struct Out {
     /// Its position among the request's messages; `None` for a message the plan inserts
     /// or a note.
     pub source: Option<usize>,
+    /// Where its media come from in the stored message it renders; empty for a message
+    /// the plan inserts or a note, and while media limits are off.
+    pub media: MediaOrigin,
 }
 
 /// How one of the request's messages is rendered.
@@ -706,12 +711,14 @@ pub(super) fn render_anthropic(
         match slot {
             Slot::Inserted(inserted) => out.push(inserted),
             Slot::Message(at) => {
-                if let Some(bytes) = rendered_message(messages, known, &modes, at, epoch)? {
+                if let Some((bytes, media)) = rendered_message(messages, known, &modes, at, epoch)?
+                {
                     out.push(Out {
                         bytes,
                         role: messages[at].role.clone(),
                         mid: Some(known[at].mid.clone()),
                         source: Some(at),
+                        media,
                     });
                 }
             }
@@ -749,51 +756,140 @@ fn through_ordinal(plan: &HostPlan, known: &[KnownMessage]) -> Result<Option<u64
         .ok_or_else(|| format!("the plan covers entry {through}, which this request doesn't carry"))
 }
 
-/// The message at `at` rendered by its mode; `None` when no block of it is left.
+/// The message at `at` rendered by its mode, with where its media come from in the stored
+/// message ([`MediaOrigin`], worked out only while media limits are on); `None` when no
+/// block of it is left.
 fn rendered_message(
     messages: &[Message],
     known: &[KnownMessage],
     modes: &HashMap<usize, Mode<'_>>,
     at: usize,
     epoch: u32,
-) -> Result<Option<Vec<u8>>, RenderFailed> {
+) -> Result<Option<(Vec<u8>, MediaOrigin)>, RenderFailed> {
     let message = &messages[at];
     let clean = message.role == "assistant";
+    let origins = crate::runner::media_limits::ENABLED;
+    let mut origin = MediaOrigin::default();
+    // The position of the stored block among the stored message's media blocks.
+    let mut stored_media = 0;
     let mut prefixed = HashSet::new();
     let mut blocks = Vec::with_capacity(message.blocks.len());
     for (index, block) in message.blocks.iter().enumerate() {
         let block = without_cache_marker(block)?;
-        if kind(&block).as_deref() == Some("tool_result") {
-            match result_fate(messages, known, modes, at, &block)? {
-                Fate::Keep => blocks.push(block),
-                Fate::Drop => {}
-                Fate::Apply(part, owner) => blocks.push(
-                    rendered_result(block, part, epoch)
+        let stored_kind = kind(&block);
+        if stored_kind.as_deref() == Some("tool_result") {
+            let fate = result_fate(messages, known, modes, at, &block)?;
+            let rendered = match fate {
+                Fate::Keep => Some((block.clone(), None)),
+                Fate::Drop => None,
+                Fate::Apply(part, owner) => Some((
+                    rendered_result(block.clone(), part, epoch)
                         .map_err(|why| located(why, &known[owner].mid, part))?,
-                ),
+                    Some(part),
+                )),
+            };
+            if let Some((rendered, part)) = rendered {
+                if origins {
+                    if let Some((call, survivors)) = result_origin(&block, &rendered, part) {
+                        origin.results.insert(call, survivors);
+                    }
+                }
+                blocks.push(rendered);
             }
             continue;
         }
-        match &modes[&at] {
-            Mode::AsIs => blocks.push(block),
-            Mode::ResultsOnly => {}
+        let media = matches!(stored_kind.as_deref(), Some("image" | "document"));
+        let ordinal = media.then_some(stored_media);
+        stored_media += usize::from(media);
+        let rendered = match &modes[&at] {
+            Mode::AsIs => Some(block),
+            Mode::ResultsOnly => None,
             Mode::Kept { parts, dropped } => match &known[at].parts[index] {
-                None => blocks.push(block),
-                Some(id) if dropped.contains(id.as_str()) => {}
+                None => Some(block),
+                Some(id) if dropped.contains(id.as_str()) => None,
                 Some(id) => match parts.get(id.as_str()) {
-                    None => blocks.push(block),
-                    Some(part) => blocks.push(
+                    None => Some(block),
+                    Some(part) => Some(
                         rendered_part(block, part, clean, &mut prefixed)
                             .map_err(|why| located(why, &known[at].mid, part))?,
                     ),
                 },
             },
+        };
+        if let Some(rendered) = rendered {
+            if origins && matches!(kind(&rendered).as_deref(), Some("image" | "document")) {
+                origin.own.push(ordinal);
+            }
+            blocks.push(rendered);
         }
     }
     if blocks.is_empty() && !message.blocks.is_empty() {
         return Ok(None);
     }
-    Ok(message.with_blocks(&blocks).map(Some)?)
+    Ok(message
+        .with_blocks(&blocks)
+        .map(|bytes| Some((bytes, origin)))?)
+}
+
+/// The call a stored tool result answers and, for each non-text item its rendered form
+/// keeps, in order, that item's position in the stored result: the stored non-text items
+/// a kept-attachments edit (`part`) keeps, else all of them. `None` when the rendered
+/// result doesn't hold exactly those items, so no stored place can be proved for them.
+fn result_origin(
+    stored: &[u8],
+    rendered: &[u8],
+    part: Option<&PlanPart>,
+) -> Option<(String, Vec<Option<usize>>)> {
+    let call = tool_use_id_of_result(stored)?;
+    let keep: Option<HashSet<String>> = part.and_then(|part| {
+        part.replace
+            .iter()
+            .find(|edit| edit.field == "attachments")
+            .and_then(|edit| edit.value.as_array())
+            .map(|kept| {
+                kept.iter()
+                    .map(|position| match position {
+                        serde_json::Value::String(position) => position.clone(),
+                        other => other.to_string(),
+                    })
+                    .collect()
+            })
+    });
+    let survivors: Vec<Option<usize>> = nontext_items(stored)?
+        .into_iter()
+        .filter(|at| {
+            keep.as_ref()
+                .is_none_or(|keep| keep.contains(&at.to_string()))
+        })
+        .map(Some)
+        .collect();
+    (nontext_items(rendered)?.len() == survivors.len()).then_some((call, survivors))
+}
+
+/// The id of the call a `tool_result` block answers.
+fn tool_use_id_of_result(block: &[u8]) -> Option<String> {
+    let fields = fields(block).ok()?;
+    scan::member(&fields, "tool_use_id").and_then(|id| scan::string(block, &id.value))
+}
+
+/// The positions of a tool result's non-text content items, in order; none when its
+/// content is a string.
+fn nontext_items(block: &[u8]) -> Option<Vec<usize>> {
+    let fields = fields(block).ok()?;
+    let Some(content) =
+        scan::member(&fields, "content").filter(|c| scan::is_array(block, &c.value))
+    else {
+        return Some(Vec::new());
+    };
+    Some(
+        scan::array(block, &content.value)
+            .ok()?
+            .into_iter()
+            .enumerate()
+            .filter(|(_, item)| kind(&block[item.clone()]).as_deref() != Some("text"))
+            .map(|(at, _)| at)
+            .collect(),
+    )
 }
 
 /// What becomes of `result`, a `tool_result` block of the message at `at`: it follows its
@@ -949,6 +1045,7 @@ pub(super) fn place_notes(
                         role: "system".to_owned(),
                         mid: None,
                         source: None,
+                        media: MediaOrigin::default(),
                     },
                 );
             }

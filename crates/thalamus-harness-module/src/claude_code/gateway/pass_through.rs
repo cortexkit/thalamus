@@ -43,6 +43,7 @@ impl Gateway {
             sender: Arc::new(forward::Sender::new(upstream)?),
             kept: Arc::default(),
             sequence: AtomicU64::new(0),
+            notes: Default::default(),
             pass_through: true,
         })
         .await

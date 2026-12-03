@@ -313,6 +313,7 @@ fn outs(raw: &[&str], mids: &[Option<&str>]) -> Vec<Out> {
             role: Message::parse(bytes.as_bytes().to_vec()).unwrap().role,
             mid: mid.map(str::to_owned),
             source: mid.map(|_| at),
+            media: Default::default(),
         })
         .collect()
 }
@@ -666,4 +667,65 @@ fn rendered_result_render_epoch_preserves_plain_text_bytes() {
             );
         }
     }
+}
+
+/// Each rendered message records where its media sit in the stored message it renders: a
+/// view that leaves out a stored image moves the rest in the request but not in the stored
+/// message, and a result's kept attachments keep their stored positions.
+#[test]
+fn rendered_media_keep_their_stored_places() {
+    let image = |data: &str| {
+        format!(
+            r#"{{"type":"image","source":{{"type":"base64","media_type":"image/png","data":"{data}"}}}}"#
+        )
+    };
+    let raw = [
+        format!(r#"{{"role":"user","content":[{{"type":"text","text":"look"}},{},{}]}}"#, image("AAAA"), image("BBBB")),
+        r#"{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"shot","input":{}}]}"#.to_owned(),
+        format!(r#"{{"role":"user","content":[{{"tool_use_id":"t1","type":"tool_result","content":[{{"type":"text","text":"here"}},{},{}]}}]}}"#, image("CCCC"), image("DDDD")),
+    ];
+    let raw: Vec<&str> = raw.iter().map(String::as_str).collect();
+    let known = [
+        known("u0", 1, &[Some("0"), Some("1"), Some("2")]),
+        known("a0", 2, &[Some("t1")]),
+        known("r0", 3, &[None]),
+    ];
+    let plan = plan(
+        json!([
+            {"item": "entry", "mid": "u0", "ordinal": 1, "parts": []},
+            {"item": "entry", "mid": "a0", "ordinal": 2, "parts": [
+                {"id": "t1", "prefix": false, "replace": [{"field": "attachments", "value": ["2"]}]}]}
+        ]),
+        json!({"u0": ["1"]}),
+        Some("r0"),
+        3,
+    );
+    let out = render_anthropic(
+        &walked(&raw),
+        &known,
+        &plan,
+        crate::neutral::views::RENDER_EPOCH_RESULT_EDITS,
+    )
+    .unwrap();
+    let origins: Vec<_> = out.iter().map(|message| message.media.clone()).collect();
+    if !crate::runner::media_limits::ENABLED {
+        assert!(origins
+            .iter()
+            .all(|origin| *origin == MediaOrigin::default()));
+        return;
+    }
+    assert_eq!(
+        origins[0],
+        MediaOrigin {
+            own: vec![Some(1)],
+            results: Default::default()
+        }
+    );
+    assert_eq!(
+        origins[2],
+        MediaOrigin {
+            own: Vec::new(),
+            results: [("t1".to_owned(), vec![Some(2)])].into_iter().collect()
+        }
+    );
 }
