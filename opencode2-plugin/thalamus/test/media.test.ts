@@ -202,7 +202,7 @@ test("a request the module's last resort can't bring under its limits is refused
     [{ session_id: "ses_1", reason: "media_too_large", detail: "count" }]);
 });
 
-test("an item that breaks only its own limit is refused with that limit, never count", async () => {
+test("an item that breaks only its own limit is refused with no detail, never count", async () => {
   const endpoint = module((path, body) => {
     if (path === "/oc2/step/refused") return {};
     if (body.ask === undefined) return { ...plan, media_limits: { image_formats: ["jpeg"] } };
@@ -210,7 +210,7 @@ test("an item that breaks only its own limit is refused with that limit, never c
   });
   await assert.rejects(createThalamus({ call: endpoint.call }).context(fake(ctx()), request(conversation())), { code: "media_too_large" });
   assert.deepEqual(endpoint.calls.filter((c) => c.path === "/oc2/step/refused").map((c) => c.body),
-    [{ session_id: "ses_1", reason: "media_too_large", detail: "image_formats" }]);
+    [{ session_id: "ses_1", reason: "media_too_large" }]);
 });
 
 test("notes that leave the request over a limit are refused, not sent", async () => {
@@ -224,4 +224,18 @@ test("notes that leave the request over a limit are refused, not sent", async ()
   await assert.rejects(createThalamus({ call: endpoint.call }).context(fake(ctx()), request(conversation())), { code: "media_too_large" });
   assert.deepEqual(endpoint.calls.filter((c) => c.path === "/oc2/step/refused").map((c) => c.body),
     [{ session_id: "ses_1", reason: "media_too_large", detail: "count" }]);
+});
+
+// Notes an earlier last resort chose come back on every full answer and go out in place of
+// their items; a note for an item the request no longer shows is skipped.
+test("a full answer's kept notes go out in place of their items", async () => {
+  const endpoint = module(() => ({ ...plan, media_notes: [
+    { mid: "user_1", part: "media:0", note: "[an earlier image]" },
+    { mid: "gone", part: "media:0", note: "[not in this request]" },
+  ] }));
+  const event = request(conversation());
+  await createThalamus({ call: endpoint.call }).context(fake(ctx()), event);
+  assert.deepEqual((event.messages[0]!.content as unknown[])[1], { type: "text", text: "[an earlier image]" });
+  assert.equal(((event.messages[0]!.content as unknown[])[2] as { type: string }).type, "media");
+  assert.deepEqual(asks(endpoint.calls), []);
 });

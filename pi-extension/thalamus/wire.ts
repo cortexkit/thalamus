@@ -191,6 +191,9 @@ export type StepAnswer = {
   // The serving model's media limits (head/media.ts), on every full answer; absent when
   // none is known. A short answer never carries them: the last full answer's stand.
   media_limits?: import("./head/media.ts").MediaLimits;
+  // The images an earlier last resort replaced with notes, which a full render sends as
+  // those notes again (head/media.ts `withNotes`); absent when there are none.
+  media_notes?: { mid: string; part: string; note: string }[];
   // The cache policy of the request's run, or null for the auth plugin's own settings.
   cache?: CachePolicy | null;
   // The store the module answers from, and the run the request belongs to: what a report

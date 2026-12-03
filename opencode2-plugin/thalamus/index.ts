@@ -595,23 +595,32 @@ export function createClient(link: Link, fetchImpl: typeof fetch = fetch, {
   }
   const call = (async (path: Route, body: unknown, ms = ROUTE_MS) => {
     const fields = body !== null && typeof body === "object" && !Array.isArray(body) ? body as Record<string, unknown> : undefined;
-    const session = outboxDir !== undefined && typeof fields?.session_id === "string" ? fields.session_id : undefined;
-    if (session === undefined) return send(path, JSON.stringify(withRequestId(body)), ms, retryOf(path, body));
-    if (path === "/oc2/step/refused") return report(session, "refused", fields!);
-    if (path === "/oc2/step/rendered") return report(session, "rendered", fields!);
-    const step = path === "/oc2/surface" && fields!.step === true;
+    const id = typeof fields?.session_id === "string" ? fields.session_id : undefined;
+    const session = outboxDir !== undefined ? id : undefined;
+    const step = path === "/oc2/surface" && fields?.step === true;
     // A media ask (media.ts) is a second exchange about the request the last step
     // answered: it leaves that step's run key in place, so a refusal that follows still
     // names the run whose request it refuses.
-    const mediaAsk = fields!.ask !== undefined;
+    const mediaAsk = fields?.ask !== undefined;
     // Until a step of the run is answered, a refusal names no run: the module takes it as
     // the run in progress when it was made. That holds from a prompt's admission on, since
     // the run it starts may send its first request without asking.
-    if (path === "/oc2/surface" && !mediaAsk) namedOf(session).answered = false;
-    // Every request says the plugin keeps a report queue.
-    const answer = await send(path, JSON.stringify({ ...withRequestId(body) as object, outbox: 1 }), ms, retryOf(path, body), session);
-    if (step && !mediaAsk) {
-      const seen = namedOf(session);
+    if (id !== undefined && path === "/oc2/surface" && !mediaAsk) namedOf(id).answered = false;
+    let answer;
+    if (session === undefined) {
+      // Without a report queue a refusal goes at once, naming the run whose step was
+      // answered last, when one was.
+      const seen = id === undefined ? undefined : named.get(id);
+      const sent = path === "/oc2/step/refused" && seen?.answered && fields!.run_id === undefined ? { ...fields, run_id: seen.run } : body;
+      answer = await send(path, JSON.stringify(withRequestId(sent)), ms, retryOf(path, sent));
+    } else {
+      if (path === "/oc2/step/refused") return report(session, "refused", fields!);
+      if (path === "/oc2/step/rendered") return report(session, "rendered", fields!);
+      // Every request says the plugin keeps a report queue.
+      answer = await send(path, JSON.stringify({ ...withRequestId(body) as object, outbox: 1 }), ms, retryOf(path, body), session);
+    }
+    if (step && !mediaAsk && id !== undefined) {
+      const seen = namedOf(id);
       if (typeof answer?.store_epoch === "string") seen.epoch = answer.store_epoch;
       const run = answer?.report?.run_id;
       if (typeof run === "string") {
@@ -1134,16 +1143,19 @@ export function createThalamus({
       // The request carries the results of every call answered before it.
       answeredRides.delete(event.sessionID);
     } catch (error) {
-      const thrown = error as { code?: unknown; message?: unknown } | null | undefined;
+      const thrown = error as { code?: unknown; message?: unknown; detail?: unknown } | null | undefined;
       const code = typeof thrown?.code === "string" ? thrown.code : "thalamus_step_failed";
       if (!MODULE_REFUSALS.has(code)) {
         // `detail` names what failed, such as which message a trace couldn't account for,
-        // so the module's log can say it; message ids only, never message text.
-        const detail = typeof thrown?.message === "string" ? thrown.message.slice(0, 300) : undefined;
+        // so the module's log can say it; message ids only, never message text. An error
+        // that carries its own `detail` (a media refusal's limit, or none) sends that.
+        const detail = thrown !== null && typeof thrown === "object" && "detail" in thrown
+          ? (typeof thrown.detail === "string" ? thrown.detail : undefined)
+          : typeof thrown?.message === "string" ? thrown.message.slice(0, 300) : undefined;
         // A request refused although it had nothing to ask the module for says so.
         const unasked = timing.asked && timing.asked.must === undefined ? { unasked: true } : {};
         const run = fork ? { run_id: fork.run_id } : {};
-        await call("/oc2/step/refused", { session_id: event.sessionID, reason: code, detail, ...run, ...unasked }).catch(() => {});
+        await call("/oc2/step/refused", { session_id: event.sessionID, reason: code, ...(detail !== undefined ? { detail } : {}), ...run, ...unasked }).catch(() => {});
       }
       throw error;
     }
@@ -1382,6 +1394,11 @@ export function createThalamus({
     event.options = withOutputCap(event.options, surface.limits?.max_output_tokens);
     event.tools = planned;
     lap("tools");
+    // Images an earlier last resort replaced go out as their notes again, as they did
+    // then: the notes the module keeps for the session, on every full answer.
+    if (surface.media_notes && surface.media_notes.length > 0) {
+      event.messages = asRequestMessages(withNotes(event.messages as readonly Message[], surface.media_notes, true));
+    }
     // The serving model's media limits stand from each full answer to the next.
     rememberMediaLimits(event.sessionID, surface.media_limits);
     const head: Head = { system: event.system, tools: event.tools, digest: surface.tools_digest };
@@ -1515,10 +1532,11 @@ export function createThalamus({
     const over = overLimits(limits, summary, headBytes);
     if (over.length === 0 && !summary.item_over) return summary;
     const ask = { ask: "media_over_limit", media_over: over, inventory: inventory(messages), request_bytes: requestBytes(summary, headBytes) };
-    // A refusal names the limit the request breaks: a request-wide one first, else the
-    // first limit an item breaks on its own. It is never filled in with another limit.
-    const refused = (code: string, failed = over[0]?.limit ?? summary.item_limit) => (code === "media_too_large"
-      ? Object.assign(new Error(failed ?? code), { code })
+    // A refusal names the limit the request breaks, when the error contract can say it: a
+    // request-wide limit. A request over only an item's own limit is refused with no
+    // detail, never one filled in with another limit.
+    const refused = (code: string, failed = over[0]?.limit) => (code === "media_too_large"
+      ? Object.assign(new Error(failed ?? code), { code, detail: failed })
       : failure(code));
     if (over.length > 0 && !timing.media_rode) {
       timing.media_rode = true;
@@ -1535,7 +1553,7 @@ export function createThalamus({
     // request still over one is refused with the limit it still breaks, never sent.
     const after = measure(noted, limits);
     const still = overLimits(limits, after, headBytes);
-    if (still.length > 0 || after.item_over) throw refused("media_too_large", still[0]?.limit ?? after.item_limit);
+    if (still.length > 0 || after.item_over) throw refused("media_too_large", still[0]?.limit);
     event.messages = asRequestMessages(noted);
     return after;
   }

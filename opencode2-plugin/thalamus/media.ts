@@ -48,12 +48,9 @@ export type MediaSummary = {
   other_bytes: number;
   edge: number;
   // Some item breaks a limit of its own: an image too large or in a format the model
-  // doesn't take. Only the module can say what goes out instead. `item_limit` names the
-  // first such limit.
+  // doesn't take. Only the module can say what goes out instead.
   item_over: boolean;
-  item_limit?: ItemLimit;
 };
-export type ItemLimit = "image_bytes" | "image_long_edge_px" | "image_formats";
 
 // One media item of a request, as the module's ask lists it: `mid` the stored message
 // it belongs to, `part` where in that message (`media:<k>`, the k-th media block of the
@@ -210,14 +207,14 @@ const normalized = (mime: string) => {
   return name === "jpg" ? "jpeg" : name;
 };
 
-// The limit an image breaks on its own, if any: a format the model doesn't take, more
+// Whether an image breaks a limit of its own: a format the model doesn't take, more
 // bytes than one image may have, or a longer side than any image may have.
-function itemOver(limits: MediaLimits, item: { data: string; mime: string }, edge: () => number | undefined): ItemLimit | undefined {
-  if (!item.mime.startsWith("image/")) return undefined;
-  if (limits.image_formats && !limits.image_formats.some((format) => normalized(format) === normalized(item.mime))) return "image_formats";
-  if (limits.image_bytes !== undefined && rawBytes(item.data) > limits.image_bytes) return "image_bytes";
+function itemOver(limits: MediaLimits, item: { data: string; mime: string }, edge: () => number | undefined): boolean {
+  if (!item.mime.startsWith("image/")) return false;
+  if (limits.image_formats && !limits.image_formats.some((format) => normalized(format) === normalized(item.mime))) return true;
+  if (limits.image_bytes !== undefined && rawBytes(item.data) > limits.image_bytes) return true;
   const longest = limits.image_long_edge_px === undefined ? undefined : edge();
-  return longest !== undefined && longest > limits.image_long_edge_px! ? "image_long_edge_px" : undefined;
+  return longest !== undefined && longest > limits.image_long_edge_px!;
 }
 
 // The measure of `messages` under `limits`.
@@ -233,11 +230,7 @@ export function measure(messages: readonly Message[], limits: MediaLimits): Medi
     let edge: number | undefined;
     const measured = () => (edge ??= image && edges ? imageEdge(item.data) : undefined);
     if (image && edges) summary.edge = Math.max(summary.edge, measured() ?? 0);
-    const over = itemOver(limits, item, measured);
-    if (over !== undefined) {
-      summary.item_over = true;
-      summary.item_limit ??= over;
-    }
+    if (itemOver(limits, item, measured)) summary.item_over = true;
   }
   return summary;
 }
@@ -252,7 +245,6 @@ export function added(kept: MediaSummary, appended: MediaSummary): MediaSummary 
     other_bytes: kept.other_bytes + appended.other_bytes,
     edge: Math.max(kept.edge, appended.edge),
     item_over: kept.item_over || appended.item_over,
-    ...(kept.item_limit ?? appended.item_limit ? { item_limit: kept.item_limit ?? appended.item_limit } : {}),
   };
 }
 
@@ -286,9 +278,12 @@ export function inventory(messages: readonly Message[]): InventoryItem[] {
 
 // `messages` with each item the module named going out as its note instead: the
 // message holding it, the part and the result are copied, and everything else is shared.
-// Throws when a named item isn't in the request, which a module answering for another
-// request would cause.
-export function withNotes(messages: readonly Message[], rows: readonly { mid: string; part: string; note: string }[]): Message[] {
+// A last-resort answer names only items the request holds, so an unplaced note throws
+// (a module answering for another request would cause it). The notes a full answer
+// carries (`media_notes`, kept from earlier last resorts) cover whatever this request
+// still shows of them, so they pass `partial`, and a note for an item it doesn't hold is
+// skipped.
+export function withNotes(messages: readonly Message[], rows: readonly { mid: string; part: string; note: string }[], partial = false): Message[] {
   const notes = new Map(rows.map((row) => [`${row.mid}\u0000${row.part}`, row.note]));
   const out = [...messages];
   let placed = 0;
@@ -309,7 +304,7 @@ export function withNotes(messages: readonly Message[], rows: readonly { mid: st
     out[item.message] = { ...message, content } as Message;
     placed++;
   }
-  if (placed !== notes.size) throw Object.assign(new Error("media_note_unplaced: the module named an item this request doesn't hold"), { code: "media_note_unplaced" });
+  if (!partial && placed !== notes.size) throw Object.assign(new Error("media_note_unplaced: the module named an item this request doesn't hold"), { code: "media_note_unplaced" });
   return out;
 }
 

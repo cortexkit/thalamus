@@ -638,8 +638,11 @@ export function createHeadConnector({
         return answer;
       });
     },
-    // A model request the extension refused; the run ends with the reason.
-    stepRefused: (payload) => queue ? report("refused", payload) : routePath("/pi/step/refused", payload),
+    // A model request the extension refused; the run ends with the reason. Without a
+    // report queue it goes at once, naming the run whose step was answered last, when one
+    // was.
+    stepRefused: (payload) => queue ? report("refused", payload)
+      : routePath("/pi/step/refused", stepAnswered && run.id ? { ...payload, run_id: run.id } : payload),
     // Asked while a model request waits, once: a module that can't answer leaves the
     // request refused as it would have been.
     renderFailed: (payload) => routePath("/pi/step/render_failed", payload, deadlineMs, "once"),

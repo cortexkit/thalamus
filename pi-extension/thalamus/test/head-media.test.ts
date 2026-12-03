@@ -133,13 +133,14 @@ test("a rendered request's images are placed from its provenance, reading only i
   assert.deepEqual([...new Set(read)].sort(), ["t1", "u2"]);
 });
 
-test("an image that breaks only a limit of its own is refused with that limit, never count", async () => {
+test("an image that breaks only a limit of its own is refused with no detail, never count", async () => {
   const { step, refusals } = stepWith((payload) => {
     if (payload.ask === undefined) return { per_request: true, media_limits: { image_formats: ["jpeg"] } };
     return { media_outcome: "refused", refused: "media_too_large" };
   });
-  await assert.rejects(step.render({ messages: handed() }, manager()), { code: "media_too_large", message: "image_formats" });
-  assert.deepEqual(refusals, [{ reason: "media_too_large", detail: "image_formats" }]);
+  await assert.rejects(step.render({ messages: handed() }, manager()), { code: "media_too_large" });
+  // The error contract has no detail for an image's own limit, so none is sent.
+  assert.deepEqual(refusals, [{ reason: "media_too_large" }]);
 });
 
 test("notes that leave the request over a limit are refused, not sent", async () => {
@@ -179,4 +180,17 @@ test("a JPEG's side is read only from a complete frame header", () => {
   };
   assert.equal(imageEdge(jpeg(false)), 4000);
   assert.equal(imageEdge(jpeg(true)), undefined);
+});
+
+// Notes an earlier last resort chose come back on every full answer, and Pi's own
+// messages go out with them; a note for an image the request no longer shows is skipped.
+test("a full answer's kept notes go out in place of their images", async () => {
+  const { step, calls } = stepWith(() => ({ per_request: true, media_notes: [
+    { mid: "u1", part: "media:0", note: "[an earlier image]" },
+    { mid: "gone", part: "media:0", note: "[not in this request]" },
+  ] }));
+  const messages = await step.render({ messages: handed() }, manager());
+  assert.deepEqual(messages[0].content[1], { type: "text", text: "[an earlier image]" });
+  assert.equal(messages[0].content[2].type, "image");
+  assert.deepEqual(asks(calls), []);
 });

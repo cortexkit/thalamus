@@ -761,13 +761,24 @@ export function createStep({ connection, helpers, clean = libraryClean, now = Da
         joiner.forget();
         // Signed reasoning written before the session's tools changed, which the provider
         // would now reject, leaves Pi's messages first, on this request and every later one.
-        // Pi's own messages lose what a restart left behind before anything else.
-        return renderOwn(event?.messages ?? [], manager, answer?.ride_plan, excluded);
+        // Pi's own messages lose what a restart left behind before anything else, and the
+        // images an earlier last resort replaced go out as their notes again.
+        const own = renderOwn(event?.messages ?? [], manager, answer?.ride_plan, excluded);
+        const notes = answer?.media_notes;
+        if (!notes || notes.length === 0) return own;
+        const list = own ?? event?.messages ?? [];
+        return withNotes(list, placedByPath(list, manager), notes, true);
       }
       const cleaner = await clean();
       // The parts timed below start here, after the answer's notes were taken.
       mark = performance.now();
-      const { rows, messages, sources, owners, last } = renderFull(manager, answer.plan, excluded, helpers, cleaner, epoch, part);
+      const full = renderFull(manager, answer.plan, excluded, helpers, cleaner, epoch, part);
+      const { rows, sources, owners, last } = full;
+      // Images an earlier last resort replaced go out as their notes again, as they did
+      // then: the notes the module keeps for the session, on every full answer.
+      const messages = answer.media_notes && answer.media_notes.length > 0
+        ? withNotes(full.messages, placedByRender(full.messages, full, manager), answer.media_notes, true)
+        : full.messages;
       joinedReport = joiner.take({
         generation, version: timing.view_version ?? null, epoch, through: lastListed(answer.plan),
         rows, messages, sources, owners, last, leaf: manager.getLeafId() ?? null,
@@ -853,7 +864,9 @@ export function createStep({ connection, helpers, clean = libraryClean, now = Da
       // messages, from Pi's path (head/media.ts).
       const placed = rendered !== undefined && rendered.messages === list
         ? placedByRender(list, rendered, manager) : placedByPath(list, manager);
-      const failed = over[0]?.limit ?? summary.item_limit;
+      // A refusal names the limit the request breaks when the error contract can say it: a
+      // request-wide limit. One over only an image's own limit is refused with no detail.
+      const failed = over[0]?.limit;
       const ask = { ask: "media_over_limit", media_over: over, inventory: inventory(list, placed), request_bytes: requestBytes(summary) };
       if (over.length > 0 && !timing.media_rode) {
         timing.media_rode = true;
@@ -872,7 +885,7 @@ export function createStep({ connection, helpers, clean = libraryClean, now = Da
       // request still over one is refused with the limit it still breaks, never sent.
       const after = measure(noted, limits);
       const still = overLimits(limits, after);
-      if (still.length > 0 || after.item_over) return refuse("media_too_large", still[0]?.limit ?? after.item_limit);
+      if (still.length > 0 || after.item_over) return refuseMedia(still[0]?.limit);
       // The session's kept request goes out with the notes from now on, so the next
       // request joined from it carries them unchanged.
       joiner.replaced(list, noted);
@@ -883,13 +896,13 @@ export function createStep({ connection, helpers, clean = libraryClean, now = Da
   }
   // Asks the module about a request's images: the step route, answered without a render
   // plan. A refusal ends the request here, reported to the module with its reason and the
-  // limit the request breaks (`failed`), when the request knows it.
+  // request-wide limit the request breaks (`failed`), when there is one.
   async function askMedia(ask: Record<string, unknown>, model: string | undefined, failed: string | undefined): Promise<MediaAnswer> {
     const body: Record<string, unknown> = { at_ms: now(), ...ask };
     if (typeof model === "string" && model) body.model = model;
     const answer = await connection.step(body as StepBody, deadlineMs) as unknown as MediaAnswer | { refused?: unknown };
     if ("media_outcome" in answer && answer.media_outcome === "refused") {
-      return answer.refused === "media_too_large" ? refuse("media_too_large", failed) : refuse(answer.refused);
+      return answer.refused === "media_too_large" ? refuseMedia(failed) : refuse(answer.refused);
     }
     if (!("media_outcome" in answer)) return refuse(typeof answer.refused === "string" ? answer.refused : "thalamus_media_unanswered");
     return answer;
@@ -897,6 +910,12 @@ export function createStep({ connection, helpers, clean = libraryClean, now = Da
   async function refuse(reason: string, detail: string = reason): Promise<never> {
     await connection.stepRefused({ reason, detail }).catch(() => {});
     throw Object.assign(new Error(detail), { code: reason });
+  }
+  // A request refused `media_too_large`, with `limit` its detail only when it names a
+  // request-wide limit: the error contract has no detail for an image's own limit.
+  async function refuseMedia(limit: string | undefined): Promise<never> {
+    await connection.stepRefused(limit === undefined ? { reason: "media_too_large" } : { reason: "media_too_large", detail: limit }).catch(() => {});
+    throw Object.assign(new Error(limit ?? "media_too_large"), { code: "media_too_large" });
   }
   return {
     render(event: StepEvent, manager: EntryReader, timing: Timing = {}, model: string | undefined = undefined) {
