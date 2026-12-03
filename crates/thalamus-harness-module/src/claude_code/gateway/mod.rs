@@ -68,6 +68,7 @@ pub(crate) use fork::{ForkAsk, ForkBase, ForkLane, ForkSent};
 #[cfg(test)]
 pub(crate) use kept::ReplyUsage;
 mod vault_upstream;
+pub use crate::runner::media_limits::MediaNote;
 pub use forward::{AuthScheme, GatewayAuth, GatewayUpstream, Upstream};
 #[cfg(all(test, feature = "test-support"))]
 pub(crate) use pass_through::ANSWERED;
@@ -595,7 +596,7 @@ pub trait GatewaySessions: Send + Sync {
     }
 
     /// Validated fallback notes for the session's current render.
-    async fn media_notes(&self, _session_ref: &str) -> Vec<crate::runner::media_limits::MediaNote> {
+    async fn media_notes(&self, _session_ref: &str) -> Vec<MediaNote> {
         Vec::new()
     }
 

@@ -2,7 +2,7 @@
 //! the host actually rebuilt. A fallback note is stored before it is sent so
 //! later renders of the same image show the same text.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use cortexkit_role_compaction::media::{
     render_media_note, MediaKind, MediaLimit, MediaNoteReason, MediaOver,
@@ -14,9 +14,10 @@ use sha2::{Digest, Sha256};
 use super::{effort_catalog::MediaFacts, Refusal, RunRecord, Runner, SessionRecord};
 use crate::neutral::{self, plan::HostPlan};
 
+mod indexed;
 mod notes;
 pub(crate) use notes::prune_media_notes;
-pub(crate) use notes::MediaNote;
+pub use notes::MediaNote;
 
 pub(crate) const REASON: &str = "media_over_limit";
 pub(crate) const TOO_LARGE: &str = cortexkit_role_llm_runner::errors::MEDIA_TOO_LARGE;
@@ -181,7 +182,7 @@ struct Candidate<'a> {
     item: &'a Inventory,
     ordinal: u64,
     answered: bool,
-    mime: &'a str,
+    mime: String,
     content: Option<Content>,
     view_part: String,
 }
@@ -227,7 +228,7 @@ impl Candidate<'_> {
                     format => format.to_owned(),
                 }
             };
-            let mime = normalize(self.mime);
+            let mime = normalize(&self.mime);
             if !formats.iter().any(|name| normalize(name) == mime) {
                 return Some(MediaNoteReason::Mime);
             }
@@ -251,11 +252,33 @@ impl Candidate<'_> {
             mid: self.item.mid.clone(),
             part: self.item.part.clone(),
             reason,
-            note: render_media_note(self.mime, content.size, &content.sha, reason),
+            note: render_media_note(&self.mime, content.size, &content.sha, reason),
             digest: content.digest(),
             view_part: self.view_part.clone(),
         })
     }
+}
+
+fn candidate<'a>(
+    item: &'a Inventory,
+    ordinal: u64,
+    (mime, content, view_part): (&str, Option<Content>, String),
+) -> Option<Candidate<'a>> {
+    if item.digest.as_ref().is_some_and(|expected| {
+        content
+            .as_ref()
+            .is_none_or(|found| found.digest() != *expected)
+    }) {
+        return None;
+    }
+    Some(Candidate {
+        item,
+        ordinal,
+        answered: false,
+        mime: mime.to_owned(),
+        content,
+        view_part,
+    })
 }
 
 impl Content {
@@ -378,63 +401,27 @@ fn replacements(facts: &MediaFacts, ask: &Ask, mut candidates: Vec<Candidate<'_>
     refusal()
 }
 
+#[cfg(test)]
 #[derive(Default)]
 struct MediaHistory {
-    positions: HashMap<String, u64>,
-    rows: HashMap<String, Value>,
-    following: HashMap<String, Vec<String>>,
+    positions: std::collections::HashMap<String, u64>,
+    rows: std::collections::HashMap<String, Value>,
     newest_reply: Option<u64>,
 }
 
+#[cfg(test)]
 impl MediaHistory {
-    fn candidates<'a>(&'a self, ask: &'a Ask, harness: &str) -> Vec<Candidate<'a>> {
+    fn candidates<'a>(&self, ask: &'a Ask, harness: &str) -> Vec<Candidate<'a>> {
         ask.inventory
             .iter()
             .filter_map(|item| {
                 let ordinal = *self.positions.get(&item.mid)?;
                 let row = self.rows.get(&item.mid)?;
-                let (mime, content, view_part) = native_media(harness, row, &item.part, |call| {
-                    self.tool_result(harness, &item.mid, call)
-                })?;
-                if item.digest.as_ref().is_some_and(|expected| {
-                    content
-                        .as_ref()
-                        .is_none_or(|found| found.digest() != *expected)
-                }) {
-                    return None;
-                }
-                Some(Candidate {
-                    item,
-                    ordinal,
-                    answered: self.newest_reply.is_some_and(|reply| reply > ordinal),
-                    mime,
-                    content,
-                    view_part,
-                })
+                let mut found = candidate(item, ordinal, native_media(harness, row, &item.part)?)?;
+                found.answered = self.newest_reply.is_some_and(|reply| reply > ordinal);
+                Some(found)
             })
             .collect()
-    }
-
-    fn tool_result(&self, harness: &str, mid: &str, call: &str) -> Option<&Value> {
-        let next = self.following.get(mid)?;
-        match harness {
-            crate::pi_head::HARNESS => {
-                for id in next {
-                    let message = &self.rows.get(id)?["message"];
-                    match message["role"].as_str()? {
-                        "toolResult" if message["toolCallId"] == call => return Some(message),
-                        "toolResult" | "system" => continue,
-                        _ => break,
-                    }
-                }
-                None
-            }
-            crate::claude_code::HARNESS => self.rows.get(next.first()?)?["message"]["content"]
-                .as_array()?
-                .iter()
-                .find(|block| block["type"] == "tool_result" && block["tool_use_id"] == call),
-            _ => None,
-        }
     }
 }
 
@@ -511,7 +498,6 @@ fn native_media<'a>(
     harness: &str,
     row: &'a Value,
     part: &str,
-    tool_result: impl FnOnce(&str) -> Option<&'a Value>,
 ) -> Option<(&'a str, Option<Content>, String)> {
     let location = Location::parse(part)?;
     let data =
@@ -557,10 +543,7 @@ fn native_media<'a>(
                         .nth(index)?;
                     (block, at.to_string())
                 }
-                Location::Call(call, index) => {
-                    native_calls(harness, row).find(|id| *id == call)?;
-                    (at(&tool_result(call)?["content"], index)?, call.to_owned())
-                }
+                Location::Call(..) => return None,
             };
             if block["type"] != "image" {
                 return None;
@@ -574,22 +557,27 @@ fn native_media<'a>(
                         neutral::media::anthropic_media_blocks(&row["message"]).nth(index)?;
                     (block, at.to_string())
                 }
-                Location::Call(call, index) => {
-                    native_calls(harness, row).find(|id| *id == call)?;
-                    (at(&tool_result(call)?["content"], index)?, call.to_owned())
-                }
+                Location::Call(..) => return None,
             };
-            if !neutral::media::anthropic_media_block(block) {
-                return None;
-            }
-            let mime = block["source"]["media_type"]
-                .as_str()
-                .or_else(|| (block["type"] == "document").then_some("application/pdf"))?;
-            (mime, anthropic_bytes(block), view_part)
+            return claude_media(block, view_part);
         }
         _ => return None,
     };
     Some((mime, bytes.as_deref().map(Content::of), view_part))
+}
+
+fn claude_media(block: &Value, part: String) -> Option<(&str, Option<Content>, String)> {
+    if !neutral::media::anthropic_media_block(block) {
+        return None;
+    }
+    let mime = block["source"]["media_type"]
+        .as_str()
+        .or_else(|| (block["type"] == "document").then_some("application/pdf"))?;
+    Some((
+        mime,
+        anthropic_bytes(block).as_deref().map(Content::of),
+        part,
+    ))
 }
 
 fn native_calls<'a>(harness: &str, row: &'a Value) -> impl Iterator<Item = &'a str> {
@@ -693,125 +681,6 @@ impl Runner {
             .flatten()
     }
 
-    async fn indexed_media_history(
-        &self,
-        reference: &str,
-        session: &SessionRecord,
-        ask: &Ask,
-    ) -> Result<MediaHistory, Refusal> {
-        let mids: HashSet<_> = ask.inventory.iter().map(|item| item.mid.as_str()).collect();
-        let indexed = self.store.read(reference, |tx| {
-            tx.entry_indexes_by_mid(&session.lineage, &mids.into_iter().collect::<Vec<_>>())
-        })?;
-        let positions: HashMap<_, _> = indexed
-            .into_iter()
-            .filter(|entry| entry.origin == "host")
-            .map(|entry| (entry.mid, entry.ordinal))
-            .collect();
-        let mids: Vec<_> = positions.keys().cloned().collect();
-        let mut rows = self
-            .host_messages_if_present(reference, session, &mids)
-            .await;
-
-        let mut wants = HashMap::<&str, HashSet<&str>>::new();
-        for item in &ask.inventory {
-            if let Some(Location::Call(call, _)) = Location::parse(&item.part) {
-                wants.entry(&item.mid).or_default().insert(call);
-            }
-        }
-        let following = self.store.read(reference, |tx| {
-            let mut following = HashMap::new();
-            for (mid, wanted) in wants {
-                let Some(row) = rows.get(mid) else {
-                    continue;
-                };
-                let Some(&ordinal) = positions.get(mid) else {
-                    continue;
-                };
-                let calls: Vec<_> = native_calls(&session.harness, row).collect();
-                if !calls.iter().any(|id| wanted.contains(id)) {
-                    continue;
-                }
-                let count = if session.harness == crate::pi_head::HARNESS {
-                    calls.len()
-                } else {
-                    1
-                };
-                following.insert(
-                    mid.to_owned(),
-                    tx.media_result_mids(&session.lineage, ordinal, count)?,
-                );
-            }
-            Ok(following)
-        })?;
-        let result_mids: HashSet<_> = following
-            .values()
-            .flatten()
-            .filter(|mid| !rows.contains_key(*mid))
-            .cloned()
-            .collect();
-        rows.extend(
-            self.host_messages_if_present(
-                reference,
-                session,
-                &result_mids.into_iter().collect::<Vec<_>>(),
-            )
-            .await,
-        );
-
-        let newest_reply = if ask.media_over.is_empty() || positions.is_empty() {
-            None
-        } else {
-            self.latest_media_reply(reference, session, &rows).await
-        };
-        Ok(MediaHistory {
-            positions,
-            rows,
-            following,
-            newest_reply,
-        })
-    }
-
-    async fn latest_media_reply(
-        &self,
-        reference: &str,
-        session: &SessionRecord,
-        rows: &HashMap<String, Value>,
-    ) -> Option<u64> {
-        const PAGE: u32 = 32;
-        const PAGES: usize = 4;
-        let mut before = u64::MAX;
-        for _ in 0..PAGES {
-            let page = self
-                .store
-                .read(reference, |tx| {
-                    tx.media_reply_page(&session.lineage, before, PAGE)
-                })
-                .ok()?;
-            before = page.last()?.0;
-            for (ordinal, mid, assistant) in page {
-                if !assistant {
-                    continue;
-                }
-                let finished = if let Some(row) = rows.get(&mid) {
-                    is_finished_reply(&session.harness, row)
-                } else {
-                    self.host_messages(reference, session, std::slice::from_ref(&mid))
-                        .await
-                        .ok()?
-                        .get(&mid)
-                        .is_some_and(|row| is_finished_reply(&session.harness, row))
-                };
-                if finished {
-                    return Some(ordinal);
-                }
-            }
-        }
-        // No proof that the model answered any candidate: request-wide limits
-        // must never remove media on the strength of an incomplete tail read.
-        None
-    }
-
     async fn request_media_facts(
         &self,
         reference: &str,
@@ -880,14 +749,12 @@ impl Runner {
             return Ok(reply.unwrap_or(Answer::Nothing));
         }
         let facts = self.request_media_facts(reference, &session).await?;
-        let history = self
-            .indexed_media_history(reference, &session, &ask)
+        let candidates = self
+            .indexed_media_candidates(reference, &session, &ask)
             .await?;
-        let answer = replacements(&facts, &ask, history.candidates(&ask, &session.harness));
-        if let Answer::Replace { media_replacements } = &answer {
-            if !self.record_media_notes(reference, &session, media_replacements)? {
-                return Ok(Answer::Refused { refused: TOO_LARGE });
-            }
+        let answer = replacements(&facts, &ask, candidates);
+        if !self.record_media_notes(reference, &session, &answer)? {
+            return Ok(Answer::Refused { refused: TOO_LARGE });
         }
         Ok(answer)
     }
@@ -922,6 +789,7 @@ pub(crate) mod samples;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap;
 
     const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
 
@@ -940,7 +808,6 @@ mod tests {
                 ),
             ]),
             newest_reply: Some(2),
-            ..Default::default()
         }
     }
 
@@ -1002,7 +869,6 @@ mod tests {
             positions: HashMap::from([("prompt".into(), 1)]),
             rows: HashMap::from([("prompt".into(), row)]),
             newest_reply: Some(2),
-            ..Default::default()
         };
         let ask = |digest: String| {
             Ask::parse(&json!({"ask":REASON,"phase":"fallback",

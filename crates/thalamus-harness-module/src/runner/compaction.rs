@@ -2784,21 +2784,16 @@ impl Runner {
         let Some(mut facts) = self.compaction_facts(session).await? else {
             return Ok(None);
         };
+        if !compaction
+            .sessions
+            .media_ride_ready(session_ref, &facts)
+            .map_err(unavailable)?
+        {
+            return Ok(None);
+        }
         let route = self.compaction_route(session, &facts)?;
         let (rows, entries, _) = self.compaction_transcript(session_ref, session).await?;
         facts.fills = step_fills(&session.harness, &rows);
-        if held_at_ms.is_some()
-            && compaction
-                .sessions
-                .media_setup_needed(session_ref, &facts)
-                .map_err(unavailable)?
-        {
-            compaction
-                .sessions
-                .setup(session_ref, &facts, route.as_ref(), &entries, self.now())
-                .await
-                .map_err(unavailable)?;
-        }
         let route = self.ordered_ride_route(session_ref, route);
         let deadline = if held_at_ms.is_some() {
             crate::neutral::rides::DEADLINE_MS

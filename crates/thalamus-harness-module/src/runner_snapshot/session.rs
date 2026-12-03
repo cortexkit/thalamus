@@ -120,7 +120,24 @@ pub(super) fn read(tx: &Transaction<'_>, reference: &str) -> Result<Option<Value
             |row| row.get(0),
         )
         .optional()?;
-    Ok(raw.map(|raw| serde_json::from_str(&raw)).transpose()?)
+    let mut record: Option<Value> = raw.map(|raw| serde_json::from_str(&raw)).transpose()?;
+    if crate::runner::media_limits::ENABLED {
+        if let Some(record) = record.as_mut().and_then(Value::as_object_mut) {
+            let boundary: Option<i64> = tx
+                .query_row(
+                    "SELECT ordinal FROM harness_runner_media_boundary WHERE session_ref=?1",
+                    [reference],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            set(
+                record,
+                MEDIA_SIZE_BOUNDARY.path,
+                boundary.map(Value::from).as_ref(),
+            );
+        }
+    }
+    Ok(record)
 }
 
 pub(super) fn check_identity(reference: &str, record: &Map<String, Value>) -> Result<(), Error> {
@@ -180,6 +197,27 @@ pub(super) fn merge(tx: &Transaction<'_>, snapshot: &Snapshot) -> Result<(), Err
     )?;
     for &Member { path, .. } in members() {
         set(&mut admitted, path, field(&portable, path));
+    }
+    if crate::runner::media_limits::ENABLED {
+        match admitted
+            .remove("media_size_boundary")
+            .and_then(|value| value.as_u64())
+        {
+            Some(ordinal) => tx.execute(
+                "INSERT INTO harness_runner_media_boundary(session_ref,ordinal) VALUES (?1,?2)
+                 ON CONFLICT(session_ref) DO UPDATE SET ordinal=excluded.ordinal",
+                params![
+                    reference,
+                    i64::try_from(ordinal).map_err(|_| invalid(
+                        "media_size_boundary exceeds the stored ordinal range"
+                    ))?
+                ],
+            )?,
+            None => tx.execute(
+                "DELETE FROM harness_runner_media_boundary WHERE session_ref=?1",
+                [reference],
+            )?,
+        };
     }
     admitted.remove("media_notes");
     tx.execute(

@@ -365,8 +365,9 @@ unreduced until the provider's first view applies.
 The module opens its main SQLite store at the path the daemon gives in `HELLO_ACK`,
 through `cortexkit-store` under the daemon's single-writer lease. The separate payer
 store records who paid for each model request.
-The main store has six migration chains: three from the schema squash and separate
-chains for open routing admissions, agent-data moves, and head stream discard.
+The main store has seven migration chains: the runner schema, delivery ledger,
+and restore high-water state, plus independent chains for open routing admissions,
+agent-data moves, head stream discard, and the media digest boundary.
 `--migration-chains` prints them, and a test requires a fresh store to record exactly
 those chains. In-place upgrades require all versions from the last build before the squash;
 see the [migration chains](docs/data-model.md#2-migration-chains). Migrations only go

@@ -2,20 +2,20 @@ use cortexkit_role_compaction::view::{EditOp, View};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
-use super::{Ask, Inventory, Phase, Replacement, Runner, SessionRecord, ENABLED};
+use super::{Answer, Ask, Inventory, Phase, Runner, SessionRecord, ENABLED};
 use crate::runner::Refusal;
 use serde_json::{json, Value};
 
 /// A durable text replacement the host applies at a message's image index or
 /// at a tool result's content index.
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub(crate) struct MediaNote {
-    pub(crate) mid: String,
-    pub(crate) part: String,
-    pub(crate) note: String,
+#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
+pub struct MediaNote {
+    pub mid: String,
+    pub part: String,
+    pub note: String,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq, Serialize, Deserialize)]
 struct StoredNote {
     #[serde(flatten)]
     wire: MediaNote,
@@ -38,7 +38,7 @@ fn read(conn: &Connection, reference: &str) -> rusqlite::Result<Option<NoteState
         .query_row(
             "SELECT json_object('lineage',json_extract(record,'$.lineage'),
                           'history_version',coalesce(json_extract(record,'$.history_version'),0),
-                          'media_notes',coalesce(json_extract(record,'$.media_notes'),json('[]')))
+                          'media_notes',json(coalesce(json_extract(record,'$.media_notes'),'[]')))
              FROM harness_runner_session WHERE session_ref=?1
                AND json_extract(record,'$.ended_reason') IS NULL
                AND json_extract(record,'$.expired_at') IS NULL",
@@ -183,11 +183,18 @@ impl Runner {
                 .collect(),
             request_bytes: 0,
         };
-        let Ok(history) = self.indexed_media_history(reference, &session, &ask).await else {
+        let Ok(candidates) = self
+            .collect_media_candidates(
+                reference,
+                &session,
+                &ask,
+                &mut super::indexed::ReadBudget::new(usize::MAX),
+            )
+            .await
+        else {
             return Vec::new();
         };
-        let digests: std::collections::HashMap<_, _> = history
-            .candidates(&ask, &session.harness)
+        let digests: std::collections::HashMap<_, _> = candidates
             .into_iter()
             .filter_map(|c| {
                 Some((
@@ -202,8 +209,9 @@ impl Runner {
         if current.lineage != state.lineage || current.history_version != state.history_version {
             return Vec::new();
         }
+        let current: std::collections::HashSet<_> = current.media_notes.into_iter().collect();
         state.media_notes.into_iter().filter_map(|note| {
-            if !current.media_notes.contains(&note) {
+            if !current.contains(&note) {
                 // A view could have taken out this part while the host read was in flight.
                 return None;
             }
@@ -233,8 +241,11 @@ impl Runner {
         &self,
         reference: &str,
         session: &SessionRecord,
-        replacements: &[Replacement],
+        answer: &Answer,
     ) -> Result<bool, Refusal> {
+        let Answer::Replace { media_replacements } = answer else {
+            return Ok(true);
+        };
         Ok(self.store.write(reference, |tx| {
             let Some(mut state) = read(tx.tx, reference)? else {
                 return Ok(false);
@@ -254,7 +265,7 @@ impl Runner {
                 .transpose()
                 .map_err(conversion)?
                 .flatten();
-            for replacement in replacements {
+            for replacement in media_replacements {
                 let note = StoredNote {
                     wire: MediaNote {
                         mid: replacement.mid.clone(),
@@ -275,6 +286,7 @@ impl Runner {
                 state.media_notes.push(note);
             }
             write(tx.tx, reference, &state.media_notes)?;
+            tx.keep_answer_here(&json!(answer), session.plan_identity.as_deref(), self.now())?;
             Ok(true)
         })?)
     }

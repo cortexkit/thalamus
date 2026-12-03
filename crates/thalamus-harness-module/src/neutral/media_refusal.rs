@@ -1,12 +1,14 @@
-//! Provider media refusals can look like other HTTP errors. Recognize only
-//! recorded status, type and message combinations, never a generic 400 or 413.
+//! This classifier sees the provider's response, after forwarding. It does not
+//! handle pre-forward request checks. Host observation decides when to end a
+//! run on a recognized provider refusal; a compaction ride is separate.
 
 use cortexkit_role_compaction::media::{MediaLimit, MediaOver};
 use cortexkit_role_llm_runner::{errors::provider_codes, run::RunError};
 use serde_json::{json, Value};
 
 /// Shapes recorded by the live probes in `test-vectors/provider-media-refusals-v1`.
-/// A Gemini 500 carries no typed evidence of a media limit.
+/// OpenAI Responses' error inside an HTTP 200 SSE stream does not reach this
+/// classifier. Gemini's generic 500 carries no typed evidence of a media limit.
 const RECORDED: &[(u16, Shape)] = &[
     (400, Shape::AnthropicCount),
     (413, Shape::AnthropicRequestBytes),
@@ -69,32 +71,43 @@ pub(crate) fn parse(status: u16, body: &[u8]) -> Option<MediaRefusal> {
     let body: Value = serde_json::from_slice(body).ok()?;
     let error = &body["error"];
     let message = error["message"].as_str()?;
-    let over = RECORDED
+    let (over, message) = RECORDED
         .iter()
         .filter(|(recorded, _)| *recorded == status)
         .find_map(|(_, shape)| match shape {
             Shape::AnthropicCount
                 if body["type"] == "error" && error["type"] == "invalid_request_error" =>
             {
-                let (actual, value) = anthropic_count(message)?;
-                Some(MediaOver::new(MediaLimit::Count, Some(value), Some(actual)))
+                let (images, documents, limit) = anthropic_counts(message)?;
+                Some((
+                    MediaOver::new(MediaLimit::Count, Some(limit), Some(images + documents)),
+                    format!("too many images and documents: {images} + {documents} > {limit}"),
+                ))
             }
-            Shape::AnthropicRequestBytes if error["type"] == "request_too_large" => {
-                Some(MediaOver::new(MediaLimit::RequestBytes, None, None))
-            }
-            Shape::OpenAiChatCount if error["code"] == "max_images_per_request" => {
-                Some(MediaOver::new(MediaLimit::Count, None, None))
-            }
+            Shape::AnthropicRequestBytes if error["type"] == "request_too_large" => Some((
+                MediaOver::new(MediaLimit::RequestBytes, None, None),
+                "the model provider refused the request because it was too large".to_owned(),
+            )),
+            Shape::OpenAiChatCount if error["code"] == "max_images_per_request" => Some((
+                MediaOver::new(MediaLimit::Count, None, None),
+                "the model provider refused the request because it contained too many images"
+                    .to_owned(),
+            )),
             _ => None,
         })?;
     Some(MediaRefusal {
         status,
-        message: message.to_owned(),
+        message,
         over,
     })
 }
 
 fn anthropic_count(message: &str) -> Option<(u64, u64)> {
+    let (images, documents, limit) = anthropic_counts(message)?;
+    Some((images + documents, limit))
+}
+
+fn anthropic_counts(message: &str) -> Option<(u64, u64, u64)> {
     let (images, tail) = message
         .strip_prefix("too many images and documents: ")?
         .split_once(" + ")?;
@@ -106,9 +119,11 @@ fn anthropic_count(message: &str) -> Option<(u64, u64)> {
             .then(|| digits.parse::<u64>().ok())
             .flatten()
     };
-    let actual = count(images)?.checked_add(count(documents)?)?;
+    let images = count(images)?;
+    let documents = count(documents)?;
+    let actual = images.checked_add(documents)?;
     let limit = count(limit)?;
-    (actual > limit && actual <= 9_007_199_254_740_991).then_some((actual, limit))
+    (actual > limit && actual <= 9_007_199_254_740_991).then_some((images, documents, limit))
 }
 
 pub(crate) fn of_run(error: &Value) -> Option<MediaOver> {
@@ -131,6 +146,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn typed_provider_media_refusals_do_not_expose_provider_text() {
+        let marker = "PRIVATE-ATTACHMENT-URL-FROM-PROVIDER";
+        for (status, error, expected) in [
+            (
+                400,
+                json!({"code":"max_images_per_request","message":marker}),
+                MediaLimit::Count,
+            ),
+            (
+                413,
+                json!({"type":"request_too_large","message":marker}),
+                MediaLimit::RequestBytes,
+            ),
+        ] {
+            let body = json!({"error":error});
+            let refusal = parse(status, body.to_string().as_bytes()).unwrap();
+            assert_eq!(refusal.over.limit, expected);
+            let mut error =
+                RunError::new("provider", "host summary", provider_codes::PROVIDER_ERROR);
+            refusal.classify(&mut error);
+            let wire = run_error_wire(error);
+            assert!(!wire.to_string().contains(marker), "{wire}");
+            assert_eq!(wire["provider_code"], "media_limit_exceeded");
+            if crate::runner::media_limits::ENABLED {
+                assert_eq!(wire["detail"]["limit"], json!(expected));
+            }
+        }
+    }
+
+    #[test]
     fn only_recorded_media_refusal_shapes_override_the_provider_error() {
         let anthropic = include_bytes!(
             "../../test-vectors/provider-media-refusals-v1/anthropic-count-400.json"
@@ -143,7 +188,11 @@ mod tests {
         );
         let gemini =
             include_bytes!("../../test-vectors/provider-media-refusals-v1/gemini-count-500.json");
+        let responses = include_bytes!(
+            "../../test-vectors/provider-media-refusals-v1/openai-responses-count-200.sse"
+        );
         assert!(parse(500, gemini).is_none());
+        assert!(parse(200, responses).is_none());
         assert!(parse(400, large).is_none());
         assert!(parse(413, anthropic).is_none());
         assert_eq!(

@@ -3823,7 +3823,7 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
                     return true;
                 }
                 if let Some(session) = self.by_reference(session_ref) {
-                    if let Err(error) = self.interrupt_session(&session).await {
+                    if let Err(error) = self.interrupt_media_run(&session, run_id).await {
                         tracing::warn!(target: "claude_code", session = %session_ref, ?error,
                             "the turn of a media-refused request couldn't be stopped");
                     }

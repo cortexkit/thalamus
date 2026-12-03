@@ -335,7 +335,12 @@ fn media_size_boundary_moves_as_given_including_legacy_absence() {
         let source = source.transaction().unwrap();
         let reference = seed(&source, "opencode2");
         if let Some(boundary) = boundary {
-            source.execute("UPDATE harness_runner_session SET record=json_set(record,'$.media_size_boundary',?2) WHERE session_ref=?1", params![reference, boundary]).unwrap();
+            source
+                .execute(
+                    "INSERT INTO harness_runner_media_boundary(session_ref,ordinal) VALUES (?1,?2)",
+                    params![reference, boundary],
+                )
+                .unwrap();
         }
         let bytes = snapshot(&source, &reference).unwrap();
         let mut receiver = store();
@@ -345,8 +350,14 @@ fn media_size_boundary_moves_as_given_including_legacy_absence() {
             &admit,
             &reference,
             &json!({"harness":"opencode2", "session":NATIVE,
-            "lineage":"receiver-line", "media_size_boundary":0}),
+            "lineage":"receiver-line"}),
         );
+        admit
+            .execute(
+                "INSERT INTO harness_runner_media_boundary(session_ref,ordinal) VALUES (?1,0)",
+                [&reference],
+            )
+            .unwrap();
         assert!(take_pending(&admit, &reference).unwrap());
         let saved = session::read(&admit, &reference).unwrap().unwrap();
         assert_eq!(

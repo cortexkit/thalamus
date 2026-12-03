@@ -1480,17 +1480,13 @@ impl Compaction {
         .await
     }
 
-    pub(crate) fn media_setup_needed(
+    pub(crate) fn media_ride_ready(
         &self,
         session_ref: &str,
         facts: &Facts,
     ) -> Result<bool, String> {
         let setup = self.read(session_ref)?.setup;
-        Ok(!setup.ready
-            || setup
-                .media_route
-                .as_ref()
-                .is_some_and(|route| !facts.serving_route_matches(route)))
+        Ok(setup.ready && facts.media_for(&setup))
     }
 
     /// Apply a view a held media request just received. An out-of-band provider

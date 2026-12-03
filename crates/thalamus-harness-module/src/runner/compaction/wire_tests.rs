@@ -357,11 +357,42 @@ async fn media_setup_is_projected_and_a_held_media_ride_applies_its_view() {
                 .contains(&json!("media_over_limit")),
             declared
         );
+        rig.runner
+            .transcript_reads_from_start
+            .store(0, Ordering::Relaxed);
+        rig.host.messages.store(0, Ordering::Relaxed);
         let nothing = rig.runner.answer_media_step_wire(&rig.key, &ask).await;
         assert_eq!(nothing, json!({"media_outcome":"nothing"}));
         let rides = rig.mc.calls_to("compaction.ride");
         assert_eq!(rides.len(), usize::from(declared));
         if !declared {
+            assert_eq!(
+                rig.runner
+                    .transcript_reads_from_start
+                    .load(Ordering::Relaxed),
+                0,
+                "the held ask cannot ride before the provider declares media limits"
+            );
+            assert_eq!(rig.host.messages.load(Ordering::Relaxed), 0);
+            let session = rig.runner.session(&rig.key).unwrap().unwrap();
+            // Drive the exact background operation directly so it can't pass by
+            // reading history after the assertions have already run.
+            let over = serde_json::from_value(ask["media_over"].clone()).unwrap();
+            assert!(rig
+                .runner
+                .ride_for_media(&rig.key, &session, over, None)
+                .await
+                .unwrap()
+                .is_none());
+            assert_eq!(
+                rig.runner
+                    .transcript_reads_from_start
+                    .load(Ordering::Relaxed),
+                0,
+                "a provider refusal cannot ride before the provider declares media limits"
+            );
+            assert_eq!(rig.host.messages.load(Ordering::Relaxed), 0);
+            assert!(rig.mc.calls_to("compaction.ride").is_empty());
             continue;
         }
         assert_eq!(rides[0]["params"]["causes"], json!(["media_over_limit"]));
@@ -465,6 +496,150 @@ struct SetupWarning {
 
 #[cfg(feature = "test-support")]
 #[tokio::test]
+async fn media_digest_boundary_survives_a_pre_media_typed_session_rewrite() {
+    use cortexkit_role_compaction::part::PartBody;
+
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
+    let shape = Shape::Opencode2;
+    let image = |n, at| {
+        let mut row = shape.prompt(n, at).remove(0);
+        row["files"] = json!([{"mime":"image/png","data":PNG,"source":{"type":"inline"}}]);
+        row
+    };
+    let mut rig = Rig::new(shape, vec![image(0, 1000)]).await;
+    rig.index();
+    rig.runner
+        .store
+        .write(&rig.key, |tx| {
+            tx.tx.execute(
+                "DELETE FROM harness_runner_media_boundary WHERE session_ref=?1",
+                [&rig.key],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    rig.host.rows.lock().unwrap().push(image(1, 2000));
+    rig.index();
+    let mapped = |entries: Vec<cortexkit_role_compaction::read::Entry>| -> Vec<_> {
+        entries
+            .into_iter()
+            .filter_map(|entry| {
+                let part = entry
+                    .parts
+                    .into_iter()
+                    .find(|part| matches!(part.body, PartBody::File(_)))?;
+                Some((entry.mid, part.digest, json!(part.body)))
+            })
+            .collect()
+    };
+    let session = rig.runner.session(&rig.key).unwrap().unwrap();
+    let (_, entries, _) = rig
+        .runner
+        .compaction_transcript(&rig.key, &session)
+        .await
+        .unwrap();
+    let before = mapped(entries);
+    assert_eq!(before.len(), 2);
+    assert_ne!(
+        before[0].1, before[1].1,
+        "the two sides must have distinct image descriptors"
+    );
+    let boundary = rig
+        .runner
+        .store
+        .read(&rig.key, |tx| tx.media_size_boundary())
+        .unwrap();
+    assert!(boundary.is_some_and(|ordinal| ordinal > 1));
+
+    let rewritten = if let Some(writer) = std::env::var_os("THALAMUS_TEST_PRE_MEDIA_WRITER") {
+        let copy = tempfile::tempdir().unwrap();
+        let path = copy.path().join("store.db");
+        rig.copy_store(&path);
+        let status = std::process::Command::new(writer)
+            .args([
+                "--exact",
+                "runner::pre_media_boundary_probe::pre_media_writer_rewrites_the_typed_session",
+                "--nocapture",
+            ])
+            .env("THALAMUS_TEST_ROLLBACK_MEDIA_STORE", &path)
+            .env("THALAMUS_TEST_ROLLBACK_MEDIA_REF", &rig.key)
+            .status()
+            .unwrap();
+        assert!(
+            status.success(),
+            "the pre-media build could not open and rewrite the store"
+        );
+        let db = rusqlite::Connection::open(path).unwrap();
+        let after: i64 = db
+            .query_row(
+                "SELECT ordinal FROM harness_runner_media_boundary WHERE session_ref=?1",
+                [&rig.key],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(Some(after as u64), boundary);
+        let record: String = db
+            .query_row(
+                "SELECT record FROM harness_runner_session WHERE session_ref=?1",
+                [&rig.key],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Value>(&record).unwrap()["last_activity"],
+            9999
+        );
+        record
+    } else {
+        // The pre-media writer's typed serialization discarded unknown JSON members.
+        serde_json::to_string(&session).unwrap()
+    };
+    rig.runner
+        .store
+        .write(&rig.key, |tx| {
+            tx.tx.execute(
+                "UPDATE harness_runner_session SET record=?2 WHERE session_ref=?1",
+                rusqlite::params![rig.key, rewritten],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    rig.restart();
+    rig.host.rows.lock().unwrap().push(image(2, 3000));
+    rig.index();
+    let session = rig.runner.session(&rig.key).unwrap().unwrap();
+    let (_, entries, _) = rig
+        .runner
+        .compaction_transcript(&rig.key, &session)
+        .await
+        .unwrap();
+    let after = mapped(entries);
+    assert_eq!(&after[..2], &before);
+    assert_eq!(after[2].2, before[1].2);
+    assert_eq!(
+        rig.runner
+            .store
+            .read(&rig.key, |tx| tx.media_size_boundary())
+            .unwrap(),
+        boundary
+    );
+    let mut ended = session;
+    ended.ended_reason = Some("closed".into());
+    rig.runner
+        .store
+        .write(&rig.key, |tx| tx.put_session(&ended, 4000))
+        .unwrap();
+    assert_eq!(
+        rig.runner
+            .store
+            .read(&rig.key, |tx| tx.media_size_boundary())
+            .unwrap(),
+        None
+    );
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
 async fn media_notes_survive_restart_and_only_cover_unchanged_visible_parts() {
     use cortexkit_role_compaction::view::{Edit, EditOp, View};
 
@@ -477,18 +652,32 @@ async fn media_notes_survive_restart_and_only_cover_unchanged_visible_parts() {
     ]);
     let mut rig = Rig::new(shape, rows).await;
     index_media_history(&rig);
+    let ask = json!({
+        "ask":"media_over_limit", "phase":"fallback", "request_bytes":1000,
+        "media_over":[{"limit":"count","value":0,"actual":2}],
+        "inventory":[{"mid":mid,"part":"media:0","wire_bytes":130},
+                     {"mid":mid,"part":"media:1","wire_bytes":130}],
+    });
+    let route = crate::bridge::shim_v4::PI_STEP;
+    rig.runner.stop_before_keeping(&rig.key);
     let answer = rig
         .runner
-        .answer_media_step_wire(
-            &rig.key,
-            &json!({
-                "ask":"media_over_limit", "phase":"fallback", "request_bytes":1000,
-                "media_over":[{"limit":"count","value":0,"actual":2}],
-                "inventory":[{"mid":mid,"part":"media:0","wire_bytes":130},
-                             {"mid":mid,"part":"media:1","wire_bytes":130}],
-            }),
-        )
+        .answer_once(&rig.key, route, "media-replacement", || async {
+            Ok::<_, ()>(rig.runner.answer_media_step_wire(&rig.key, &ask).await)
+        })
+        .await
+        .unwrap();
+    // The test tripwire that skips the post-handler save was never reached.
+    assert!(rig
+        .runner
+        .stops_at(&rig.key, crate::runner::answers::BEFORE_KEEPING));
+    let replay: Result<Value, ()> = rig
+        .runner
+        .answer_once(&rig.key, route, "media-replacement", || async {
+            panic!("a retry must find the reply already stored alongside the notes");
+        })
         .await;
+    assert_eq!(replay.unwrap(), answer);
     assert_eq!(answer["media_outcome"], "replace", "{answer}");
     let note = |at: usize, part: &str| {
         json!({
@@ -502,6 +691,25 @@ async fn media_notes_survive_restart_and_only_cover_unchanged_visible_parts() {
         .store
         .write(&rig.key, |tx| tx.put_session(&session, 2_000))
         .unwrap();
+    let record = rig
+        .runner
+        .store
+        .read(&rig.key, |tx| tx.session::<Value>())
+        .unwrap()
+        .unwrap();
+    let moved = crate::move_sessions::moved_record(
+        &record.to_string(),
+        &rig.key,
+        "destination",
+        crate::MODULE_ID,
+        None,
+    )
+    .unwrap();
+    assert!(record.get("media_notes").is_some());
+    assert!(serde_json::from_str::<Value>(&moved)
+        .unwrap()
+        .get("media_notes")
+        .is_none());
     for (field, should_serve) in [("plan", true), ("ride_plan", true), ("held", false)] {
         let mut reply = json!({});
         reply[field] = json!({"same":!should_serve});
@@ -547,6 +755,30 @@ async fn media_notes_survive_restart_and_only_cover_unchanged_visible_parts() {
         .put(&rig.key, &stored)
         .unwrap();
     assert!(rig.runner.media_notes(&rig.key).await.is_empty());
+    let record = rig
+        .runner
+        .store
+        .read(&rig.key, |tx| tx.session::<Value>())
+        .unwrap()
+        .unwrap();
+    assert!(record.get("media_notes").is_none());
+
+    std::sync::Arc::make_mut(&mut stored.views).applied = None;
+    rig.compaction()
+        .sessions
+        .store_for_test()
+        .put(&rig.key, &stored)
+        .unwrap();
+    assert_eq!(
+        rig.runner.answer_media_step_wire(&rig.key, &ask).await["media_outcome"],
+        "replace"
+    );
+    let mut ended = session;
+    ended.ended_reason = Some("closed".into());
+    rig.runner
+        .store
+        .write(&rig.key, |tx| tx.put_session(&ended, 3_000))
+        .unwrap();
     let record = rig
         .runner
         .store

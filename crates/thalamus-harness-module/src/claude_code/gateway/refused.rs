@@ -33,6 +33,12 @@ impl RunRefusals {
     pub(crate) fn clear(&mut self) {
         self.0 = None;
     }
+
+    pub(crate) fn is_for(&self, run_id: &str) -> bool {
+        self.0
+            .as_ref()
+            .is_some_and(|(current, _)| current == run_id)
+    }
 }
 
 /// A replay slot shared by requests admitted to the same live run.

@@ -200,12 +200,7 @@ async fn off_mode_matches_the_legacy_heads_server_byte_for_byte() {
 
 fn compare_golden(name: &str, actual: &str) {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/opencode2/testdata/off_goldens");
-    let mut expected = fs::read_to_string(dir.join(name)).unwrap();
-    if cfg!(feature = "test-support") && name == "session-record.json" {
-        let mut record: Value = serde_json::from_str(&expected).unwrap();
-        record["media_size_boundary"] = json!(0);
-        expected = record.to_string();
-    }
+    let expected = fs::read_to_string(dir.join(name)).unwrap();
     assert_eq!(actual, expected, "{name}");
 }
 

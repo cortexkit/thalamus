@@ -248,6 +248,8 @@ pub(crate) const TABLES: &[(&str, Treatment, SnapshotTreatment)] =
         ("harness_runner_cleanup", SessionRef, Busy("cleanup_pending")),
         ("harness_runner_user_command", SessionRef, Local),
         ("harness_runner_media", SessionRef, Keep),
+        // Portable snapshots carry the ordinal in their session member.
+        ("harness_runner_media_boundary", SessionRef, Local),
         ("harness_runner_upload", SessionRef, Local),
         ("harness_runner_upload_chunk", SessionRef, Local),
         ("harness_runner_upload_send", SessionRef, Local),

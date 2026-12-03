@@ -60,8 +60,8 @@ large backlog is deleted offline with `reclaim-lines`
 
 ## 2. Migration chains
 
-The main store has six migration chains. Each has a namespace and records its
-applied versions in `cortexkit_schema_version`. A start applies all six chains,
+The main store has seven migration chains. Each has a namespace and records its
+applied versions in `cortexkit_schema_version`. A start applies all seven chains,
 regardless of which features are configured. There are no down migrations. A build
 refuses a version ahead of a chain it knows and otherwise ignores unknown namespaces.
 `ck-thalamus-harness --migration-chains` prints the chains and their highest
@@ -75,6 +75,7 @@ versions as JSON, without opening a store.
 | `thalamus_routing_admissions` | `thalamus-harness-module` | [Open routing admissions](../crates/thalamus-harness-module/src/routing/admissions.sql) |
 | `thalamus_agent_data` | `thalamus-harness-module` | Agent moves: [cuts, freezes and first replies](../crates/thalamus-harness-module/src/agent_data/schema.sql), [receiver staging and import intent](../crates/thalamus-harness-module/src/agent_data/receive/schema.sql), [pending runner records with their display facts and media](../crates/thalamus-harness-module/src/runner_snapshot/pending.sql), and [session-ref stream cursors](../crates/thalamus-harness-module/src/agent_streams/session_ref.sql) |
 | `thalamus_stream_discard` | `thalamus-harness-module` | [Head stream discard state](../crates/thalamus-harness-module/src/agent_streams/discard.sql) |
+| `thalamus_media_boundary` | `thalamus-harness-module` | [First entry ordinal whose image descriptors include dimensions](../crates/thalamus-harness-module/src/runner/store/media_boundary.sql). Independent of the typed session record so older writers do not erase it. |
 
 Version 1 of the first three chains reproduces the schema of the squash point: the 59 chains as builds `d298bf681`
 through `fed625f31` record them (`fed625f31` is the placed release of that chain set). An
