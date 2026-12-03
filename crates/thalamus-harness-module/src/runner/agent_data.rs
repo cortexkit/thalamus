@@ -721,7 +721,7 @@ impl Runner {
 
     async fn file_move_version(&self, head: &Head) -> Result<Option<String>, ErrorBody> {
         use data::receive::{self, Kind};
-        let (version, kind, required) = match head.harness.as_str() {
+        let (version, kind) = match head.harness.as_str() {
             crate::pi_head::HARNESS => (
                 self.pi_move_versions
                     .lock()
@@ -730,7 +730,6 @@ impl Runner {
                     .filter(|(native, _)| native == &head.native)
                     .map(|(_, version)| version.clone()),
                 Kind::Pi,
-                None,
             ),
             crate::claude_code::HARNESS => {
                 let agent_streams::sources::Source::File { path } = &head.source else {
@@ -758,11 +757,7 @@ impl Runner {
                         export_refusal("source_host_version_unknown", why.to_string())
                     }
                 })?;
-                (
-                    version,
-                    Kind::ClaudeCode,
-                    Some(receive::CLAUDE_MOVE_VERSION),
-                )
+                (version, Kind::ClaudeCode)
             }
             _ => return Ok(None),
         };
@@ -775,7 +770,9 @@ impl Runner {
                 ),
             )
         })?;
-        receive::check_version(kind, &version, required.unwrap_or(&version))?;
+        // Check that the source version supports moves. The receiver compares the
+        // cut's version to its own executable's version before importing it.
+        receive::check_version(kind, &version, &version)?;
         Ok(Some(version))
     }
 }

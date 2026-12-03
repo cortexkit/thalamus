@@ -268,10 +268,15 @@ A Pi head runs the same runner with a different host:
   keeps, so a request after a marker is byte for byte the one without it, apart from
   the short hash at the end of the billing line Claude Code writes in its first system
   block, which Claude Code changes on its own. If the gateway can't place a message or
-  read a marker, it refuses the step with HTTP 400. Claude Code 2.1.332 can resend the
+  read a marker, it refuses the step with HTTP 400. Claude Code can resend the
   request despite `x-should-retry: false`. If every attempt is refused, nothing reaches
   the model and the run ends `compaction_unavailable`. A session whose plan names no
   provider is forwarded as before.
+- **Release and rollback.** New deployments use Claude Code 2.1.335. A session can
+  continue on the older 2.1.332 executable, but that rollback can rewrite its cached
+  conversation prefix once. An agent-data move exports the session journal with the
+  version that wrote it. A destination can import a Claude Code 2.1.332 or 2.1.335
+  journal only if it runs that exact release.
 - **Billing.** Each session's folder is listed for Astrocyte in `claude-code/roots.json`
   before Claude Code first starts, and a finished session's folder is deleted only after
   Astrocyte has read it.

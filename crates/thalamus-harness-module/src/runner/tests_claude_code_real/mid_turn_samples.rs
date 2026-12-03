@@ -9,7 +9,7 @@ use cortexkit_role_llm_runner::read::{ReadPage as RunnerReadPage, TagReadAnswer}
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Claude Code in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_records_merged_mid_turn_reader_bodies() {
-    if real_claude_version() != "2.1.332" {
+    if !mid_turn::merged_carrier(real_claude_version()) {
         // The steer-frame recorder checks the standalone system message on older releases.
         return;
     }

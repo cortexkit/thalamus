@@ -1,7 +1,7 @@
 //! Agent streams on real Claude Code: a session's file streamed to a stand-in
 //! session door while it runs turns with a plan tool call and an edit, then, with Claude
 //! Code stopped, deleted and rebuilt from the stream for Claude Code to resume.
-use super::{model, plan, Rig};
+use super::{model, plan, real_claude_version, Rig};
 use crate::agent_streams::round_trip::{FileHosts, Listed, Streaming};
 use crate::runner::store::harness_content::ContentLocator;
 use serde_json::{json, Value};
@@ -25,9 +25,7 @@ async fn real_claude_code_agent_data_freeze_blocks_send_until_abort() {
         &rig.runner,
         &binding,
         "claude-code-session",
-        Arc::new(FileHosts(
-            crate::claude_code::process::PINNED_VERSION.into(),
-        )),
+        Arc::new(FileHosts(real_claude_version().into())),
     )
     .await;
     let after = rig
@@ -337,9 +335,7 @@ async fn real_claude_code_session_file_is_rebuilt_exactly_from_its_stream() {
     let listed = Listed::new(&rig.runner, &[&reference]);
     let mut streaming = Streaming::start(
         listed.clone(),
-        Arc::new(FileHosts(
-            crate::claude_code::process::PINNED_VERSION.into(),
-        )),
+        Arc::new(FileHosts(real_claude_version().into())),
     );
     streaming.settle().await;
     for (send, prompt) in [

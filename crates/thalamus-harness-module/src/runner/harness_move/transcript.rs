@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use std::{io, io::Write};
 use uuid::Uuid;
 
-const VERSION: &str = "2.1.332";
+const VERSION: &str = crate::claude_code::process::PINNED_VERSION;
 
 pub(super) fn bounded_json<W: Write>(
     out: W,

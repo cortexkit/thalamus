@@ -22,7 +22,7 @@ async fn real_claude_code_records_steer_frame_samples() {
     } else {
         ("host_frames", COMPACTION_HOST_FRAMES_PROVIDES)
     };
-    let part = usize::from(version == "2.1.332");
+    let part = usize::from(super::mid_turn::merged_carrier(version));
     let stored_role = if part == 0 { "system" } else { "user" };
     let part_key = part.to_string();
     let head_key = format!("{part}#host_frame:head");
@@ -276,12 +276,12 @@ fn write_samples(
     let commit = std::env::var("THALAMUS_STEER_SAMPLES_BUILD_COMMIT")
         .expect("set THALAMUS_STEER_SAMPLES_BUILD_COMMIT to the commit built for this capture");
     assert!(commit.len() == 40 && commit.bytes().all(|b| b.is_ascii_hexdigit()));
-    let stored = if version == "2.1.332" {
+    let stored = if super::mid_turn::merged_carrier(version) {
         "a `role: user` message with one tool result followed by the wrapped text."
     } else {
         "a `role: system` message that retains Claude Code's wrapper."
     };
-    let numbering = if version == "2.1.332" {
+    let numbering = if super::mid_turn::merged_carrier(version) {
         "The wrapped words occupy a numbered user text part; the tool result is not numbered."
     } else {
         "A native `system` message is not numbered, so `session.read` with a `tag` cannot select it."

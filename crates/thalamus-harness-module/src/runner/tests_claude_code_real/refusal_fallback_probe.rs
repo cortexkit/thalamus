@@ -263,7 +263,7 @@ async fn safety_note_reads(rig: &Rig, binding: &crate::runner::Binding) -> (Valu
     let text = part["text"].as_str().unwrap();
     let bare = match real_claude_version() {
         "2.1.330" => text,
-        "2.1.331" | "2.1.332" => text
+        "2.1.331" | "2.1.332" | "2.1.335" => text
             .strip_prefix("<system-reminder>\n")
             .and_then(|text| text.strip_suffix("\n</system-reminder>"))
             .unwrap_or_else(|| panic!("not a wrapped safety note: {row}")),

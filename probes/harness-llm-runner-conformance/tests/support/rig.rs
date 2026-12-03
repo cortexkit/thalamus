@@ -462,18 +462,21 @@ fn opencode2_executable() -> PathBuf {
     opencode
 }
 
-/// Claude Code at the one version the module's host accepts, named by
-/// `THALAMUS_CLAUDE_CODE_BIN` (`probes/claude-code-linux/fetch.sh` stages it).
+/// The current or rollback release named by `THALAMUS_CLAUDE_CODE_BIN`.
+/// `probes/claude-code-linux/fetch.sh` stages either release.
 fn claude_code_executable() -> PathBuf {
-    use thalamus_harness_module::claude_code::process::PINNED_VERSION;
     let claude = PathBuf::from(
         std::env::var_os("THALAMUS_CLAUDE_CODE_BIN").unwrap_or_else(|| {
-            panic!("set THALAMUS_CLAUDE_CODE_BIN to Claude Code {PINNED_VERSION}")
+            panic!("set THALAMUS_CLAUDE_CODE_BIN to Claude Code 2.1.335 or 2.1.332")
         }),
     );
-    assert_eq!(
-        version_of(&claude),
-        format!("{PINNED_VERSION} (Claude Code)")
+    let version = version_of(&claude);
+    assert!(
+        matches!(
+            version.as_str(),
+            "2.1.335 (Claude Code)" | "2.1.332 (Claude Code)"
+        ),
+        "expected Claude Code 2.1.335 or 2.1.332, got {version}"
     );
     claude
 }

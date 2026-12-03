@@ -50,7 +50,6 @@ pub(crate) use host::Host;
 #[cfg(test)]
 pub(crate) use host::{Connected, Server};
 pub(crate) use journal::FileHost;
-pub(crate) use journal::CLAUDE_MOVE_VERSION;
 
 /// Download a sealed cut and replay it exactly as `import` stages it, returning the
 /// runner state that activation would install.
@@ -1063,6 +1062,9 @@ fn check_ref(reference: &Ref) -> Result<Kind, ErrorBody> {
 /// declares no Pi format and a move is refused before anything freezes.
 const PI_MOVE_VERSIONS: &[&str] = &["1.7.0", "1.8.0"];
 
+/// Claude Code releases whose same-version moves passed the real move tests.
+const CLAUDE_MOVE_VERSIONS: &[&str] = &["2.1.332", "2.1.335"];
+
 /// The format this build writes for `kind` when its host runs `version`, or `None` when
 /// moves at that version haven't been proven on a real host. This is the only rule for
 /// what this build reads: it reads exactly what it writes, because a move between
@@ -1071,7 +1073,7 @@ pub(crate) fn write_format(kind: Kind, version: &str) -> Option<String> {
     let proven = match kind {
         Kind::OpenCode => true,
         Kind::Pi => PI_MOVE_VERSIONS.contains(&version),
-        Kind::ClaudeCode => version == CLAUDE_MOVE_VERSION,
+        Kind::ClaudeCode => CLAUDE_MOVE_VERSIONS.contains(&version),
     };
     proven.then(|| super::format(kind.harness(), version, FRAME_VERSION))
 }
@@ -1079,8 +1081,8 @@ pub(crate) fn write_format(kind: Kind, version: &str) -> Option<String> {
 /// What `describe` declares: a write format for each harness whose host is enabled and
 /// installed on this computer, and no other. A ref kind is written in the format of the
 /// harness version this computer launches: OpenCode 2's running server or configured
-/// executable, the configured Pi executable, or the pinned Claude Code version. `reads`
-/// holds exactly the `writes` formats.
+/// executable, or the configured Pi or Claude Code executable if that release supports
+/// moves. `reads` holds exactly the `writes` formats.
 pub(crate) async fn formats(receiver: Option<&Receiver>) -> Result<Formats, ErrorBody> {
     let mut versions = Vec::new();
     if let Some(receiver) = receiver {
@@ -1090,8 +1092,8 @@ pub(crate) async fn formats(receiver: Option<&Receiver>) -> Result<Formats, Erro
         if let Some(pi) = &receiver.pi {
             versions.push((Kind::Pi, pi.version().await?));
         }
-        if receiver.claude_code.is_some() {
-            versions.push((Kind::ClaudeCode, CLAUDE_MOVE_VERSION.to_owned()));
+        if let Some(claude) = &receiver.claude_code {
+            versions.push((Kind::ClaudeCode, claude.version().await?));
         }
     }
     let writes: BTreeMap<String, String> = versions
@@ -1117,7 +1119,7 @@ pub(crate) fn check_format(kind: Kind, found: &str, running: &str) -> Result<(),
         let proven = match kind {
             Kind::OpenCode => running,
             Kind::Pi => crate::pi_head::open::DEFAULT_PI_VERSION,
-            Kind::ClaudeCode => CLAUDE_MOVE_VERSION,
+            Kind::ClaudeCode => crate::claude_code::process::PINNED_VERSION,
         };
         super::format(kind.harness(), proven, FRAME_VERSION)
     });

@@ -1083,6 +1083,15 @@ mod tests {
         }
     }
 
+    #[test]
+    fn billing_accepts_2_1_335_and_2_1_332() {
+        for version in ["2.1.335", "2.1.332"] {
+            assert!(billing_header(&format!(
+                "x-anthropic-billing-header: cc_version={version}.d6a; cc_entrypoint=sdk-cli;"
+            )));
+        }
+    }
+
     /// A session whose plan names no system text: Claude Code sends no block for it, only
     /// its own billing header and SDK line, and such a request goes out byte for byte; a
     /// plan applied since with a text of its own gets it as a block after those lines. A

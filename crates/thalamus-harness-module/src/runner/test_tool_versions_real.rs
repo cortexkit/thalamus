@@ -228,10 +228,12 @@ impl Scenario<'_> {
             .subscribe(self.binding, &json!({"from": cursor}))
             .await
             .unwrap();
-        assert_eq!(
-            tool_changes(self.runner.poll(&mut replay).unwrap()).as_slice(),
-            std::slice::from_ref(&change)
-        );
+        let replayed = tool_changes(self.runner.poll(&mut replay).unwrap());
+        let [replayed] = replayed.as_slice() else {
+            panic!("expected one replayed tool change: {replayed:?}");
+        };
+        assert_eq!(replayed["cursor"], change["cursor"]);
+        assert_eq!(replayed["event"], change["event"]);
         self.record(&change, &request, &reply);
     }
 

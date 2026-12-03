@@ -734,7 +734,7 @@ of these hosts can hold the request while a person signs in, so the module doesn
 declare `account_continue_signed_out` and never sends a `signed_out` continuation. A
 plugin that asks with `refusals: true` is told `{refused: {code:
 "account_selection_final", routing_code: "auth_required"}}` and sends nothing. The Claude
-Code gateway refuses the request with HTTP 400. Claude Code 2.1.332 can resend a refused
+Code gateway refuses the request with HTTP 400. Claude Code can resend a refused
 400 despite `x-should-retry: false`; no refused attempt reaches the model. The run ends
 `error` with `provider_code: "auth_required"` (class `auth_required`), whose expected
 party is the person, to sign in (`errors::expected_party`). Work continues with an
@@ -1094,7 +1094,7 @@ the host has Claude Code store the view's marker through its `/compact` command.
 the gateway can't render from the view (a message of the request the session file
 doesn't hold within 2 s, or a marker in a shape other than Claude Code 2.1.318's) is
 answered with HTTP 400 `invalid_request_error` and `x-should-retry: false`. Claude Code
-2.1.332 can resend the request anyway. If every attempt is refused, nothing reaches the
+can resend the request anyway. If every attempt is refused, nothing reaches the
 model and the run ends `error` with `compaction_unavailable`. A Claude Code session whose
 plan names no compaction provider skips that render. A refusal from the model provider
 itself follows the [provider HTTP 400 rules](#claude-code-notes), not this gateway check.
@@ -1365,8 +1365,9 @@ may call it, and `session_ref` must be the route's own session.
 ## Claude Code notes
 
 How a Claude Code session meets the parts of the runner contract where Claude Code
-does something of its own. The conformance kit runs against Claude Code 2.1.332 with
-`KIT_HOST=claude-code` (see the [conformance probe](../probes/harness-llm-runner-conformance/README.md#claude-code)).
+does something of its own. With `KIT_HOST=claude-code`, the conformance kit runs on
+Claude Code 2.1.335 by default and also accepts 2.1.332 for rollback (see the
+[conformance probe](../probes/harness-llm-runner-conformance/README.md#claude-code)).
 The observations below that explicitly name 2.1.318 were made on that earlier release.
 
 - **Provider HTTP 400s.** If the provider answers a main-thread request with a length

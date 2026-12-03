@@ -654,7 +654,7 @@ fn outside_messages_excludes_only_messages_and_the_tested_billing_suffix() {
             r#"{{"messages":[{{"role":"user","content":"{suffix}"}}],"system":[{{"type":"text","text":"x-anthropic-billing-header: cc_version={version}.{suffix}; cc_entrypoint={tail};"}}],"model":"{model}"}}"#,
         )
     };
-    for version in ["2.1.330", "2.1.331", "2.1.332"] {
+    for version in ["2.1.330", "2.1.331", "2.1.332", "2.1.335"] {
         let outside =
             |suffix, tail, model| outside_messages(&body(version, suffix, tail, model), version);
         let before = outside("985", "sdk-cli", "m");
@@ -1416,13 +1416,17 @@ async fn real_claude_code_without_a_compaction_provider_forwards_as_before() {
         .unwrap();
         return;
     }
-    let capture = match real_claude_version() {
-        "2.1.330" => include_str!("uncompacted-requests-2.1.330.json"),
-        "2.1.331" => include_str!("uncompacted-requests-2.1.331.json"),
-        "2.1.332" => include_str!("uncompacted-requests-2.1.332.json"),
+    let capture: std::borrow::Cow<'_, str> = match real_claude_version() {
+        "2.1.330" => include_str!("uncompacted-requests-2.1.330.json").into(),
+        "2.1.331" => include_str!("uncompacted-requests-2.1.331.json").into(),
+        "2.1.332" => include_str!("uncompacted-requests-2.1.332.json").into(),
+        // The billing line's cc_version value is the only byte change between captures.
+        "2.1.335" => include_str!("uncompacted-requests-2.1.332.json")
+            .replace("cc_version=2.1.332.32e;", "cc_version=2.1.335.5d0;")
+            .into(),
         version => panic!("no request capture for {version}"),
     };
-    let captured: Vec<String> = serde_json::from_str(capture).unwrap();
+    let captured: Vec<String> = serde_json::from_str(&capture).unwrap();
     assert_eq!(received.len(), captured.len());
     for (at, (now, was)) in received.iter().zip(&captured).enumerate() {
         assert_eq!(now, was, "request {at} differs from the capture");

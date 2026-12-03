@@ -27,11 +27,11 @@ mod windows;
 pub use windows::{Child, ChildStdin, ChildStdout};
 
 /// The Claude Code version staged for new installs.
-pub const PINNED_VERSION: &str = "2.1.332";
+pub const PINNED_VERSION: &str = "2.1.335";
 
 /// Releases whose journal and stream-json shapes the host understands. Keep the last
 /// release accepted so the executable alone can be swapped back.
-pub const SUPPORTED_VERSIONS: &[&str] = &["2.1.330", "2.1.331", PINNED_VERSION];
+pub const SUPPORTED_VERSIONS: &[&str] = &["2.1.330", "2.1.331", "2.1.332", PINNED_VERSION];
 
 /// How long `claude --version` may take.
 const VERSION_GRACE: Duration = Duration::from_secs(20);
@@ -1203,6 +1203,7 @@ pub(crate) mod tests {
             ("2.1.331 (Claude Code)", 1, false),
             ("2.1.329 (Claude Code)", 0, false),
             ("2.1.332 (Claude Code)", 0, true),
+            ("2.1.335 (Claude Code)", 0, true),
             ("2.1.333 (Claude Code)", 0, false),
             ("2.1.3300 (Claude Code)", 0, false),
             ("2.1.331", 0, false),

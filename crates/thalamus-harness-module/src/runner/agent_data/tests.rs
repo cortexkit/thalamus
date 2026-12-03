@@ -69,6 +69,15 @@ async fn file_move_versions_require_evidence_for_the_current_native_session() {
         f.runner.file_move_version(&head).await.unwrap().as_deref(),
         Some("2.1.332")
     );
+    std::fs::write(
+        &path,
+        "{\"sessionId\":\"current\",\"version\":\"2.1.335\"}\n",
+    )
+    .unwrap();
+    assert_eq!(
+        f.runner.file_move_version(&head).await.unwrap().as_deref(),
+        Some("2.1.335")
+    );
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1161,7 +1170,7 @@ fn describe_with(
         files.contains(&kind).then(|| FileHost::Fixture {
             kind,
             root: f._dir.path().to_owned(),
-            version: if kind == Kind::Pi { "1.8.0" } else { "unused" }.into(),
+            version: if kind == Kind::Pi { "1.8.0" } else { "2.1.335" }.into(),
         })
     };
     f.runner.set_move_receiver(
@@ -1201,11 +1210,11 @@ async fn describe_names_the_formats_this_build_writes_and_reads_only_those() {
     let formats = |opencode: &str| {
         json!({
             "writes": {
-                "claude-code-session": "claude-code/2.1.332/1",
+                "claude-code-session": "claude-code/2.1.335/1",
                 "opencode2-session": opencode,
                 "pi-session": "pi/1.8.0/1",
             },
-            "reads": ["claude-code/2.1.332/1", opencode, "pi/1.8.0/1"],
+            "reads": ["claude-code/2.1.335/1", opencode, "pi/1.8.0/1"],
         })
     };
     // With no server running, the configured executable is asked once per module start.
@@ -1250,7 +1259,7 @@ async fn describe_leaves_out_every_ref_kind_whose_host_is_not_enabled_here() {
     );
     assert_eq!(
         reply["formats"]["writes"],
-        json!({"claude-code-session": "claude-code/2.1.332/1", "opencode2-session": "opencode2/2.4.3/1"})
+        json!({"claude-code-session": "claude-code/2.1.335/1", "opencode2-session": "opencode2/2.4.3/1"})
     );
 
     let none = fixture();

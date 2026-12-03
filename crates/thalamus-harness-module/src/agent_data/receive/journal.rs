@@ -17,8 +17,6 @@ use std::{
     sync::Arc,
 };
 
-pub(crate) const CLAUDE_MOVE_VERSION: &str = "2.1.332";
-
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
 pub(super) struct PiHeaderLengths {
     source_bytes: usize,

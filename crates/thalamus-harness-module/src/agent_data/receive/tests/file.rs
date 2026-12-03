@@ -173,7 +173,7 @@ const CASES: [(super::super::Kind, &str, &str); 2] = [
 #[tokio::test]
 async fn file_move_activates_several_refs_with_exact_pending_state_bytes() {
     let kind = super::super::Kind::ClaudeCode;
-    let rig = FileCut::new(kind, CLAUDE_MOVE_VERSION, Some(CLAUDE_MOVE_VERSION), false).await;
+    let rig = FileCut::new(kind, "2.1.335", Some("2.1.335"), false).await;
     let door = Door::new(rig.door.clone());
     let (page, _) = door.read_cut(CUT, &rig.reference, 0).await.unwrap();
     let frames = crate::agent_streams::frame::Decoder::new(0)
@@ -279,9 +279,14 @@ async fn file_move_refuses_mismatched_and_unproven_pairs() {
             let error = rig.call("import").await.unwrap_err();
             assert_eq!(error.code, RefusalCode::IncompatibleVersion, "{kind:?}");
             let format = |version| crate::agent_data::format(kind.harness(), version, 1);
+            let required = if kind == super::super::Kind::ClaudeCode && receiver == old {
+                "2.1.335"
+            } else {
+                pin
+            };
             assert_eq!(
                 error.detail.unwrap(),
-                json!({"found":format(old),"required":format(pin)})
+                json!({"found":format(old),"required":format(required)})
             );
             assert!(!rig.target.exists());
         }
@@ -307,6 +312,46 @@ async fn file_move_rejects_a_pi_1_7_cut_against_the_pi_1_8_receiver_format() {
         json!({"found":"pi/1.7.0/1","required":"pi/1.8.0/1"})
     );
     assert!(!rig.target.exists());
+}
+
+#[tokio::test]
+async fn claude_move_formats_follow_the_receiver_without_allowing_cross_version_cuts() {
+    let kind = super::super::Kind::ClaudeCode;
+    for (writer, receiver) in [("2.1.335", "2.1.332"), ("2.1.332", "2.1.335")] {
+        let rig = FileCut::new(kind, writer, Some(receiver), false).await;
+        let description = rig
+            .local
+            .runner
+            .agent_data(Request::decode("agent_data.describe", &json!({})).unwrap())
+            .await
+            .unwrap();
+        let format = |version| format!("claude-code/{version}/1");
+        assert_eq!(
+            description["formats"],
+            json!({
+                "writes": {"claude-code-session": format(receiver)},
+                "reads": [format(receiver)],
+            })
+        );
+        let error = rig.call("import").await.unwrap_err();
+        assert_eq!(error.code, RefusalCode::IncompatibleVersion);
+        assert_eq!(
+            error.detail.unwrap(),
+            json!({
+                "found": format(writer), "required": format(receiver),
+            })
+        );
+        assert!(!rig.target.exists());
+    }
+
+    let unproven = FileCut::new(kind, "2.1.332", Some("2.1.331"), false).await;
+    let description = unproven
+        .local
+        .runner
+        .agent_data(Request::decode("agent_data.describe", &json!({})).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(description["formats"], json!({"writes": {}, "reads": []}));
 }
 
 #[tokio::test]

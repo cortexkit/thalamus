@@ -3,9 +3,11 @@ use crate::claude_code::stream::prompt_text::{STEER_TAIL, STEER_WRAPPER};
 use crate::runner::Binding;
 use serde_json::{json, Value};
 
+mod upgrade;
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code in THALAMUS_CLAUDE_CODE_BIN, its 2.1.331 rollback in THALAMUS_CC_MID_TURN_RESUME_BIN, and python3"]
-async fn real_claude_code_mid_turn_carrier_survives_resume_on_2_1_331() {
+#[ignore = "needs Claude Code in THALAMUS_CLAUDE_CODE_BIN, its rollback binary in THALAMUS_CC_MID_TURN_RESUME_BIN, and python3"]
+async fn real_claude_code_mid_turn_carrier_on_rollback() {
     use super::{model, plan, real_claude_version, settle};
     const WORDS: &str = "MID_TURN_BEFORE_RESUME";
     let writing = real_claude_version();
@@ -46,9 +48,16 @@ async fn real_claude_code_mid_turn_carrier_survives_resume_on_2_1_331() {
     )
     .await;
 
-    if writing == "2.1.332" {
+    let rollback = match writing {
+        "2.1.335" => Some("2.1.332"),
+        "2.1.332" => Some("2.1.331"),
+        _ => None,
+    };
+    if let Some(rollback) = rollback {
         rig.config.executable = std::env::var_os("THALAMUS_CC_MID_TURN_RESUME_BIN")
-            .expect("stage Claude Code 2.1.331 and set THALAMUS_CC_MID_TURN_RESUME_BIN")
+            .unwrap_or_else(|| {
+                panic!("stage Claude Code {rollback} in THALAMUS_CC_MID_TURN_RESUME_BIN")
+            })
             .into();
         let output = std::process::Command::new(&rig.config.executable)
             .arg("--version")
@@ -57,7 +66,7 @@ async fn real_claude_code_mid_turn_carrier_survives_resume_on_2_1_331() {
         assert!(output.status.success());
         assert_eq!(
             String::from_utf8(output.stdout).unwrap().trim(),
-            "2.1.331 (Claude Code)"
+            format!("{rollback} (Claude Code)")
         );
     }
     drop(gateway);
@@ -74,6 +83,23 @@ async fn real_claude_code_mid_turn_carrier_survives_resume_on_2_1_331() {
     assert_eq!(status["state"], "completed", "{status}");
     assert_eq!(status["usage"]["steps"], 1, "{status}");
     let after = rig.requests().pop().unwrap();
+    if writing == "2.1.335" {
+        let first = &before["messages"][0];
+        assert_eq!(first["role"], "user");
+        assert_eq!(
+            first["content"],
+            "[[script:cc-steer]] start the resume control"
+        );
+        assert_eq!(
+            super::uncached(&after["messages"][0]),
+            json!({
+                "role": "user", "content": [
+                    {"type": "text", "text": "<system-reminder>\n\n</system-reminder>\n"},
+                    {"type": "text", "text": first["content"]},
+                ],
+            })
+        );
+    }
     let carrier = |request: &Value| {
         request["messages"]
             .as_array()
@@ -85,7 +111,35 @@ async fn real_claude_code_mid_turn_carrier_survives_resume_on_2_1_331() {
     };
     let before = carrier(before);
     let after = carrier(&after);
-    if part != 0 {
+    if writing == "2.1.335" {
+        // The older host rewrites the historical tool result. The steer itself must
+        // still land at the same part and carry exactly the original text.
+        let mut expected = super::uncached(&before);
+        assert_eq!(
+            expected["content"][0]["content"],
+            json!([{"type": "text", "text": "echo: hi"}])
+        );
+        expected["content"][0]["content"] = json!([
+            {"type": "text", "text": "echo: hi\n"},
+            {"type": "text", "text": "<system-reminder>\n\n</system-reminder>"},
+        ]);
+        assert_eq!(super::uncached(&after), expected);
+        assert_rewritten_row(&rig, &binding, &receipt, &expected).await;
+
+        let next = "Another turn after emergency rollback.";
+        let status = rig
+            .turn(
+                &binding,
+                json!({"prompt": next, "send_id": "after-rollback"}),
+            )
+            .await;
+        assert_eq!(status["state"], "completed", "{status}");
+        assert_eq!(status["usage"]["steps"], 1, "{status}");
+        let next_request = rig.requests().pop().unwrap();
+        assert!(next_request["messages"].to_string().contains(next));
+        assert_eq!(super::uncached(&carrier(&next_request)), expected);
+        return;
+    } else if part != 0 {
         assert_eq!(super::uncached(&before), super::uncached(&after));
     } else {
         assert_eq!(after["role"], "system", "{after}");
@@ -106,6 +160,45 @@ async fn real_claude_code_mid_turn_carrier_survives_resume_on_2_1_331() {
     .await;
 }
 
+async fn assert_rewritten_row(rig: &Rig, binding: &Binding, receipt: &Value, message: &Value) {
+    let old_mid = receipt["delivered"]["ref"].as_str().unwrap();
+    let current_receipt = rig
+        .call(binding, "session.send_status", json!({"send_id": "joined"}))
+        .await;
+    assert_eq!(current_receipt["delivered"]["ref"], old_mid);
+    let read = rig
+        .call(
+            binding,
+            "session.read",
+            json!({"from_ordinal": 1, "limit": 50, "include_display_facts": true}),
+        )
+        .await;
+    let rows = entries(&read);
+    assert!(!rows.iter().any(|entry| entry["mid"] == old_mid));
+    let rewritten = rows
+        .iter()
+        .find(|entry| &entry["message"] == message)
+        .expect("the rewritten carrier is still visible in session.read");
+    let new_mid = rewritten["mid"]
+        .as_str()
+        .expect("the rewritten carrier has a mid");
+    assert_ne!(new_mid, old_mid);
+    for fact in ["sender", "send_id", "host_frames"] {
+        assert!(
+            rewritten.get(fact).is_none(),
+            "the rewritten row has {fact}"
+        );
+    }
+}
+
+pub(super) fn merged_carrier(version: &str) -> bool {
+    match version {
+        "2.1.332" | "2.1.335" => true,
+        "2.1.330" | "2.1.331" => false,
+        _ => panic!("no mid-turn carrier expectation for {version}"),
+    }
+}
+
 pub(super) fn assert_wire(request: &Value, version: &str, words: &str, results: usize) -> usize {
     let messages = request["messages"].as_array().unwrap();
     let result_at = messages
@@ -116,25 +209,23 @@ pub(super) fn assert_wire(request: &Value, version: &str, words: &str, results: 
     assert_eq!(result["role"], "user", "{result}");
     let blocks = result["content"].as_array().unwrap();
     let wrapped = format!("{STEER_WRAPPER}{words}{STEER_TAIL}");
-    match version {
-        "2.1.332" => {
-            assert_eq!(blocks.len(), results + 1, "{result}");
-            assert_eq!(blocks[results]["type"], "text", "{result}");
-            assert_eq!(blocks[results]["text"], wrapped, "{result}");
-        }
-        "2.1.330" | "2.1.331" => {
-            assert_eq!(blocks.len(), results, "{result}");
-            let carrier = &messages[result_at + 1];
-            assert_eq!(carrier["role"], "system", "{carrier}");
-            let content = carrier["content"]
-                .as_array()
-                .expect("fresh system text block");
-            assert_eq!(content.len(), 1, "{carrier}");
-            assert_eq!(content[0]["type"], "text", "{carrier}");
-            assert_eq!(content[0]["text"], wrapped, "{carrier}");
-        }
-        _ => panic!("no mid-turn carrier expectation for {version}"),
-    }
+    let part = if merged_carrier(version) {
+        assert_eq!(blocks.len(), results + 1, "{result}");
+        assert_eq!(blocks[results]["type"], "text", "{result}");
+        assert_eq!(blocks[results]["text"], wrapped, "{result}");
+        results
+    } else {
+        assert_eq!(blocks.len(), results, "{result}");
+        let carrier = &messages[result_at + 1];
+        assert_eq!(carrier["role"], "system", "{carrier}");
+        let content = carrier["content"]
+            .as_array()
+            .expect("fresh system text block");
+        assert_eq!(content.len(), 1, "{carrier}");
+        assert_eq!(content[0]["type"], "text", "{carrier}");
+        assert_eq!(content[0]["text"], wrapped, "{carrier}");
+        0
+    };
     for block in &blocks[..results] {
         assert_eq!(block["type"], "tool_result", "{result}");
         assert!(!block.to_string().contains(words), "{result}");
@@ -146,11 +237,7 @@ pub(super) fn assert_wire(request: &Value, version: &str, words: &str, results: 
             .count(),
         1
     );
-    if version == "2.1.332" {
-        results
-    } else {
-        0
-    }
+    part
 }
 
 pub(super) async fn assert_read(

@@ -2214,7 +2214,7 @@ async fn real_claude_code_ends_a_run_cut_at_its_output_cap_without_going_on() {
     );
     let continuation = match real_claude_version() {
         "2.1.330" => OUTPUT_CAP_CONTINUATION.to_owned(),
-        "2.1.331" | "2.1.332" => {
+        "2.1.331" | "2.1.332" | "2.1.335" => {
             format!("<system-reminder>\n{OUTPUT_CAP_CONTINUATION}\n</system-reminder>")
         }
         version => panic!("no cap continuation expectation for {version}"),
@@ -3961,10 +3961,10 @@ fn main_requests(routed: &Routed, marker: &str) -> Vec<Value> {
 /// Code offers at its next run's first request, moves the floor in the write before that
 /// request goes, and the request already leaves the earlier signed reasoning out; the
 /// answer's text and later reasoning are kept. A plan change that takes the tool away
-/// again moves no floor while Claude Code still offers it, and a module restart on the
-/// same tools moves nothing and sends the same history bytes.
+/// moves no floor until the resumed host actually stops offering it. On that request
+/// the floor advances, and reasoning written on the reduced tool set is kept.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs supported Claude Code in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_a_tool_change_strips_earlier_signed_reasoning() {
     let mut rig = Rig::start("real-claude-code-signed-floor").await;
     let routed = rig.route_through_gateway().await;
@@ -3984,7 +3984,18 @@ async fn real_claude_code_a_tool_change_strips_earlier_signed_reasoning() {
     first["model"] = model();
     first["plan"] = plan_with(&["echo"]);
     assert_eq!(rig.turn(&binding, first).await["state"], "completed");
-    read_when_answered(&rig, &binding, "Said CCFLOOR").await;
+    let mut before_restart = rig
+        .runner
+        .subscribe(&binding, &json!({"from":"start"}))
+        .await
+        .unwrap();
+    let finished = |frame: &Value, mid: &str| {
+        frame["event"]["type"] == "message_finished" && frame["event"]["mid"] == mid
+    };
+    wait_for_signed_floor_event(&rig, &mut before_restart, "first signed answer", |frame| {
+        finished(frame, "msg_CCFLOOR")
+    })
+    .await;
     assert_eq!(
         rig.turn(&binding, turn("second turn", "second")).await["state"],
         "completed"
@@ -4029,7 +4040,10 @@ async fn real_claude_code_a_tool_change_strips_earlier_signed_reasoning() {
         rig.turn(&binding, turn("fourth turn", "fourth")).await["state"],
         "completed"
     );
-    read_when_answered(&rig, &binding, "Said CCTWO").await;
+    wait_for_signed_floor_event(&rig, &mut before_restart, "second signed answer", |frame| {
+        finished(frame, "msg_CCTWO")
+    })
+    .await;
     assert_eq!(
         rig.turn(&binding, turn("fifth turn", "fifth")).await["state"],
         "completed"
@@ -4048,6 +4062,20 @@ async fn real_claude_code_a_tool_change_strips_earlier_signed_reasoning() {
         rig.turn(&binding, turn("sixth turn", "sixth")).await["state"],
         "completed"
     );
+    // The restart must follow the committed removal and the last answer on the old
+    // tools, not just the CLI reporting that the turn ended.
+    let (mut applied, mut answered) = (false, false);
+    wait_for_signed_floor_event(
+        &rig,
+        &mut before_restart,
+        "tool removal and sixth answer",
+        |frame| {
+            applied |= frame["runner_event"] == "plan_applied" && frame["generation"] == 2;
+            answered |= finished(frame, "msg_sixth");
+            applied && answered
+        },
+    )
+    .await;
     let baseline = rig.call(&binding, "session.baseline", json!({})).await;
     assert_eq!(baseline["baseline"]["applied_generation"], 2, "{baseline}");
     let sixth = main_requests(&routed, "sixth turn").remove(0);
@@ -4066,25 +4094,108 @@ async fn real_claude_code_a_tool_change_strips_earlier_signed_reasoning() {
         (&floor.through_mid, floor.through_ordinal),
         "a plan change whose tools Claude Code didn't offer moved the floor"
     );
-    let floor = floor_now;
+    drop(before_restart);
 
-    // A restart, on the same tools: nothing moves, and the history goes out with the same
-    // bytes.
+    // A new process lists the applied plan without knowhow. The first request on
+    // that tool set already omits the reasoning written before the change.
     rig.restart().await;
     let routed = rig.route_through_gateway().await;
-    routed.answer([named_reply("msg_seventh", "seventh answer")]);
+    routed.answer([
+        signed_reply("CCTHREE"),
+        named_reply("msg_eighth", "eighth answer"),
+    ]);
+    let mut after_restart = rig
+        .runner
+        .subscribe(&binding, &json!({"from":"live"}))
+        .await
+        .unwrap();
     assert_eq!(
         rig.turn(&binding, turn("seventh turn", "seventh")).await["state"],
         "completed"
     );
     let seventh = main_requests(&routed, "seventh turn").remove(0);
-    let shared = sixth["messages"].as_array().unwrap().len() - 1;
+    let names = |request: &Value| {
+        request["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(names(&sixth), ["echo", "knowhow"]);
     assert_eq!(
-        seventh["messages"].as_array().unwrap()[..shared],
-        sixth["messages"].as_array().unwrap()[..shared],
-        "the history before the restart renders other bytes"
+        names(&seventh),
+        ["echo"],
+        "the resumed host still offered the removed tool"
     );
-    assert_eq!(rig.runner.stored_floor(&reference), Some(floor));
+    let mut expected = sixth["messages"].as_array().unwrap().clone();
+    expected.pop();
+    let retired = expected
+        .iter_mut()
+        .filter_map(|message| message["content"].as_array_mut())
+        .find(|parts| parts.iter().any(|part| part["signature"] == "SIG_CCTWO"))
+        .expect("the request on the old tool set carried the signature");
+    let at = retired
+        .iter()
+        .position(|part| part["signature"] == "SIG_CCTWO")
+        .unwrap();
+    assert_eq!(
+        retired.remove(at),
+        json!({
+            "type": "thinking", "thinking": "Thought CCTWO", "signature": "SIG_CCTWO",
+        })
+    );
+    assert_eq!(
+        seventh["messages"].as_array().unwrap()[..expected.len()],
+        expected,
+        "only the newly retired reasoning may change in the shared history"
+    );
+    let reduced_floor = rig.runner.stored_floor(&reference).unwrap();
+    assert_eq!(reduced_floor.through_mid, "msg_sixth");
+    assert!(reduced_floor.through_ordinal > floor_now.through_ordinal);
+
+    wait_for_signed_floor_event(
+        &rig,
+        &mut after_restart,
+        "answer on the reduced tool set",
+        |frame| finished(frame, "msg_CCTHREE"),
+    )
+    .await;
+    assert_eq!(
+        rig.turn(&binding, turn("eighth turn", "eighth")).await["state"],
+        "completed"
+    );
+    let eighth = main_requests(&routed, "eighth turn").remove(0);
+    assert_eq!(names(&eighth), ["echo"]);
+    let messages = eighth["messages"].as_array().unwrap();
+    assert!(!eighth["messages"].to_string().contains("SIG_CCTWO"));
+    assert!(
+        messages.iter().any(|message| message["content"]
+            .as_array()
+            .is_some_and(|parts| parts.contains(&json!({
+                "type": "thinking", "thinking": "Thought CCTHREE", "signature": "SIG_CCTHREE",
+            })))),
+        "the answer written after the tool change lost its signed reasoning"
+    );
+    assert_eq!(rig.runner.stored_floor(&reference), Some(reduced_floor));
+}
+
+async fn wait_for_signed_floor_event(
+    rig: &Rig,
+    subscription: &mut super::Subscription,
+    label: &str,
+    mut seen: impl FnMut(&Value) -> bool,
+) {
+    tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            let frames = rig.runner.next_events(subscription).await.unwrap();
+            if frames.iter().any(&mut seen) {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the subscription never delivered {label}"));
 }
 
 /// A company gateway credential, listed and served as the vault's pinned samples have it,

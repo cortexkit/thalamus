@@ -80,6 +80,8 @@ and rolling forward again can't recover them. A rollback to a build that predate
   that session one prompt-cache rewrite. Claude Code reads its exclusions from the
   session file again.
 
+Rolling back Claude Code from 2.1.335 to 2.1.332 renames a historical message carrying a mid-turn steer, and its delivery receipt still points at the old name.
+
 ### 2.1 The store's migration chains
 
 The store's schema is a set of migration chains, each a namespace with its own version
