@@ -24,6 +24,7 @@ const FILE_MOVE_CUT: &str = "3ca04221932c46e1bddce3c22c15ad97";
 pub(crate) struct StreamMove {
     reference: String,
     kind: &'static str,
+    format: String,
     takeover: Arc<Takeover>,
     producer: Option<super::producer::Producer>,
     restarted_source: Option<Driver>,
@@ -233,14 +234,9 @@ impl StreamMove {
         let bytes = std::fs::read(path).unwrap();
         let mut end = self.door().records(&self.reference).last().unwrap().1;
         if let Some((runner, journal)) = peer {
-            let (harness, version) = if self.kind == "pi-session" {
-                ("pi", crate::agent_data::receive::PI_MOVE_VERSION)
-            } else {
-                (
-                    "claude-code",
-                    crate::agent_data::receive::CLAUDE_MOVE_VERSION,
-                )
-            };
+            let mut format = self.format.split('/');
+            let harness = format.next().unwrap();
+            let version = format.next().unwrap();
             let state = runner.move_snapshot_with_source_for_test(
                 &self.reference,
                 Some(crate::runner_snapshot::Source {
@@ -373,6 +369,7 @@ impl StreamMove {
         let mut moved = Self {
             reference: reference.to_owned(),
             kind,
+            format: String::new(),
             takeover,
             producer: Some(producer),
             restarted_source: None,
@@ -394,6 +391,7 @@ impl StreamMove {
         // use: prepare's end already includes the runner state, so export must answer
         // the same end without writing.
         moved.end = prepare["items"][0]["endOffset"].as_u64().unwrap();
+        moved.format = prepare["items"][0]["format"].as_str().unwrap().to_owned();
         moved.takeover.seal(FILE_MOVE_CUT, reference, moved.end);
         let export = samples
             .call(source, moved.request("agent_data.export"), "export")
@@ -458,6 +456,8 @@ impl StreamMove {
             .await
             .unwrap();
         assert_eq!(described["ref_kinds"], json!([self.kind]));
+        assert_eq!(described["formats"]["writes"][self.kind], self.format);
+        assert_eq!(described["formats"]["reads"], json!([self.format]));
         samples
             .call(receiver, self.request("agent_data.import"), "import")
             .await

@@ -166,7 +166,7 @@ impl FileCut {
 }
 
 const CASES: [(super::super::Kind, &str, &str); 2] = [
-    (super::super::Kind::Pi, "1.7.0", "1.6.1"),
+    (super::super::Kind::Pi, "1.7.0", "1.6.2"),
     (super::super::Kind::ClaudeCode, "2.1.332", "2.1.331"),
 ];
 
@@ -286,6 +286,27 @@ async fn file_move_refuses_mismatched_and_unproven_pairs() {
             assert!(!rig.target.exists());
         }
     }
+}
+
+#[tokio::test]
+async fn file_move_activates_a_pi_1_8_cut_on_a_pi_1_8_host() {
+    let rig = FileCut::new(super::super::Kind::Pi, "1.8.0", Some("1.8.0"), false).await;
+    rig.call("import").await.unwrap();
+    assert!(!rig.target.exists(), "import must only stage the cut");
+    rig.call("activate").await.unwrap();
+    assert_eq!(fs::read(&rig.target).unwrap(), rig.bytes);
+}
+
+#[tokio::test]
+async fn file_move_rejects_a_pi_1_7_cut_against_the_pi_1_8_receiver_format() {
+    let rig = FileCut::new(super::super::Kind::Pi, "1.7.0", Some("1.8.0"), false).await;
+    let error = rig.call("import").await.unwrap_err();
+    assert_eq!(error.code, RefusalCode::IncompatibleVersion);
+    assert_eq!(
+        error.detail.unwrap(),
+        json!({"found":"pi/1.7.0/1","required":"pi/1.8.0/1"})
+    );
+    assert!(!rig.target.exists());
 }
 
 #[tokio::test]

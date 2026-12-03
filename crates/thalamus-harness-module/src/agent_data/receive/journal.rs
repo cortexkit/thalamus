@@ -17,7 +17,6 @@ use std::{
     sync::Arc,
 };
 
-pub(crate) const PI_MOVE_VERSION: &str = "1.7.0";
 pub(crate) const CLAUDE_MOVE_VERSION: &str = "2.1.332";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
@@ -182,26 +181,14 @@ pub(crate) struct FileConnection {
 #[async_trait::async_trait]
 impl Host for FileHost {
     async fn connect(&self) -> Result<Connected, ErrorBody> {
-        let version_error = |why: String| failed("receiver_host_version_unreadable", why);
-        let (kind, root, version) = match self {
+        let (kind, root) = match self {
             #[cfg(any(unix, windows))]
-            Self::Pi(host) => (
-                Kind::Pi,
-                host.data(),
-                host.move_version().await.map_err(version_error)?,
-            ),
-            Self::ClaudeCode(host) => (
-                Kind::ClaudeCode,
-                host.move_data(),
-                host.move_version().await.map_err(version_error)?,
-            ),
+            Self::Pi(host) => (Kind::Pi, host.data()),
+            Self::ClaudeCode(host) => (Kind::ClaudeCode, host.move_data()),
             #[cfg(test)]
-            Self::Fixture {
-                kind,
-                root,
-                version,
-            } => (*kind, root.as_path(), version.clone()),
+            Self::Fixture { kind, root, .. } => (*kind, root.as_path()),
         };
+        let version = self.version().await?;
         let root = root.canonicalize().map_err(io_error)?;
         Ok(Connected::File(FileConnection {
             kind,
@@ -212,6 +199,17 @@ impl Host for FileHost {
 }
 
 impl FileHost {
+    pub(super) async fn version(&self) -> Result<String, ErrorBody> {
+        match self {
+            #[cfg(any(unix, windows))]
+            Self::Pi(host) => host.move_version().await,
+            Self::ClaudeCode(host) => host.move_version().await,
+            #[cfg(test)]
+            Self::Fixture { version, .. } => Ok(version.clone()),
+        }
+        .map_err(|why| failed("receiver_host_version_unreadable", why))
+    }
+
     #[cfg(any(unix, windows))]
     pub(super) fn pi_paths(
         &self,

@@ -40,17 +40,19 @@ async fn file_move_versions_require_evidence_for_the_current_native_session() {
         Some("source_host_version_unknown")
     );
     f.runner
-        .note_pi_move_version(&head.session_ref, &head.native, "1.6.1");
+        .note_pi_move_version(&head.session_ref, &head.native, "1.6.2");
     assert_eq!(
         f.runner.file_move_version(&head).await.unwrap_err().code,
         RefusalCode::IncompatibleVersion
     );
-    f.runner
-        .note_pi_move_version(&head.session_ref, &head.native, "1.7.0");
-    assert_eq!(
-        f.runner.file_move_version(&head).await.unwrap().as_deref(),
-        Some("1.7.0")
-    );
+    for version in ["1.7.0", "1.8.0"] {
+        f.runner
+            .note_pi_move_version(&head.session_ref, &head.native, version);
+        assert_eq!(
+            f.runner.file_move_version(&head).await.unwrap().as_deref(),
+            Some(version)
+        );
+    }
 
     head.harness = crate::claude_code::HARNESS.into();
     std::fs::write(
@@ -1159,7 +1161,7 @@ fn describe_with(
         files.contains(&kind).then(|| FileHost::Fixture {
             kind,
             root: f._dir.path().to_owned(),
-            version: "unused".into(),
+            version: if kind == Kind::Pi { "1.8.0" } else { "unused" }.into(),
         })
     };
     f.runner.set_move_receiver(
@@ -1201,9 +1203,9 @@ async fn describe_names_the_formats_this_build_writes_and_reads_only_those() {
             "writes": {
                 "claude-code-session": "claude-code/2.1.332/1",
                 "opencode2-session": opencode,
-                "pi-session": "pi/1.7.0/1",
+                "pi-session": "pi/1.8.0/1",
             },
-            "reads": ["claude-code/2.1.332/1", opencode, "pi/1.7.0/1"],
+            "reads": ["claude-code/2.1.332/1", opencode, "pi/1.8.0/1"],
         })
     };
     // With no server running, the configured executable is asked once per module start.
@@ -1232,7 +1234,7 @@ async fn describe_leaves_out_every_ref_kind_whose_host_is_not_enabled_here() {
     assert_eq!(reply["ref_kinds"], json!(["pi-session"]));
     assert_eq!(
         reply["formats"],
-        json!({"writes": {"pi-session": "pi/1.7.0/1"}, "reads": ["pi/1.7.0/1"]})
+        json!({"writes": {"pi-session": "pi/1.8.0/1"}, "reads": ["pi/1.8.0/1"]})
     );
 
     let opencode_and_claude = fixture();

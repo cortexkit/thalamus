@@ -730,7 +730,7 @@ impl Runner {
                     .filter(|(native, _)| native == &head.native)
                     .map(|(_, version)| version.clone()),
                 Kind::Pi,
-                receive::PI_MOVE_VERSION,
+                None,
             ),
             crate::claude_code::HARNESS => {
                 let agent_streams::sources::Source::File { path } = &head.source else {
@@ -758,7 +758,11 @@ impl Runner {
                         export_refusal("source_host_version_unknown", why.to_string())
                     }
                 })?;
-                (version, Kind::ClaudeCode, receive::CLAUDE_MOVE_VERSION)
+                (
+                    version,
+                    Kind::ClaudeCode,
+                    Some(receive::CLAUDE_MOVE_VERSION),
+                )
             }
             _ => return Ok(None),
         };
@@ -771,7 +775,7 @@ impl Runner {
                 ),
             )
         })?;
-        receive::check_version(kind, &version, required)?;
+        receive::check_version(kind, &version, required.unwrap_or(&version))?;
         Ok(Some(version))
     }
 }

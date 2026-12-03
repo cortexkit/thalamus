@@ -21,7 +21,8 @@ type Notice = { message: string; level: unknown };
 type Hook = (event: unknown, ctx: unknown) => unknown;
 
 const safe = () => ({ compaction: { enabled: false }, cacheWarming: "off" });
-const pinnedPiVersion = manifest.devDependencies["@earendil-works/pi-coding-agent"];
+const testPiVersion = manifest.devDependencies["@earendil-works/pi-coding-agent"];
+const defaultPiVersion = "1.7.0";
 // A launch token as the Pi heads module makes one.
 const LAUNCH = "ab".repeat(32);
 const HOLDER = { link: { origin: "http://127.0.0.1:4555", token: randomBytes(32).toString("hex") } };
@@ -50,7 +51,7 @@ test("version_is_read_from_the_executing_pi_package_not_an_extension_dependency"
   await assert.rejects(readPiVersion({ entry: bin }), /unknown_pi_install/);
   await assert.rejects(readPiVersion({ entry: join(root, "missing") }));
 });
-function fixture({ version = pinnedPiVersion, settings = safe(), tools = [], commands = [], connectError, readError, register = registerHead,
+function fixture({ version = testPiVersion, settings = safe(), tools = [], commands = [], connectError, readError, register = registerHead,
   launch = LAUNCH, runControl = "rpc", holder = HOLDER }: {
   version?: string;
   // Pi's settings as a test writes them, including ones that aren't settings at all.
@@ -121,7 +122,7 @@ async function refused(f: ReturnType<typeof fixture>, reason: RegExp) {
 }
 
 test("supported_versions_attach_with_project_metadata_and_the_launch_token_without_persona", async () => {
-  assert.deepEqual(SUPPORTED_VERSIONS, new Set(["1.6.0", "1.6.1", pinnedPiVersion]));
+  assert.deepEqual(SUPPORTED_VERSIONS, new Set(["1.6.0", "1.6.1", defaultPiVersion, "1.8.0"]));
   for (const version of SUPPORTED_VERSIONS) {
     const f = fixture({ version });
     await Promise.all([f.start(), f.start()]);
@@ -186,7 +187,7 @@ test("unsupported_versions_do_not_attach", async () => {
     const head = registerHead(f.pi, { launch: LAUNCH, holder: HOLDER, readVersion: async () => version, connect: () => assert.fail("unsupported version connected") });
     f.head = head;
     await refused(f, /Unsupported Pi version/);
-    assert.equal(f.notices[0].message, `Thalamus did not attach this Pi. Unsupported Pi version ${version ?? "unknown"}; use Pi ${pinnedPiVersion}.`);
+    assert.equal(f.notices[0].message, `Thalamus did not attach this Pi. Unsupported Pi version ${version ?? "unknown"}; use Pi ${defaultPiVersion}.`);
   }
 });
 

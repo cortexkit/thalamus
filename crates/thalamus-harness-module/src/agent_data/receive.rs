@@ -50,7 +50,7 @@ pub(crate) use host::Host;
 #[cfg(test)]
 pub(crate) use host::{Connected, Server};
 pub(crate) use journal::FileHost;
-pub(crate) use journal::{CLAUDE_MOVE_VERSION, PI_MOVE_VERSION};
+pub(crate) use journal::CLAUDE_MOVE_VERSION;
 
 /// Download a sealed cut and replay it exactly as `import` stages it, returning the
 /// runner state that activation would install.
@@ -1065,7 +1065,7 @@ fn check_ref(reference: &Ref) -> Result<Kind, ErrorBody> {
 pub(crate) fn write_format(kind: Kind, version: &str) -> Option<String> {
     let proven = match kind {
         Kind::OpenCode => true,
-        Kind::Pi => version == PI_MOVE_VERSION,
+        Kind::Pi => crate::pi_head::open::SUPPORTED_PI_VERSIONS.contains(&version),
         Kind::ClaudeCode => version == CLAUDE_MOVE_VERSION,
     };
     proven.then(|| super::format(kind.harness(), version, FRAME_VERSION))
@@ -1074,7 +1074,7 @@ pub(crate) fn write_format(kind: Kind, version: &str) -> Option<String> {
 /// What `describe` declares: a write format for each harness whose host is enabled and
 /// installed on this computer, and no other. A ref kind is written in the format of the
 /// harness version this computer launches: OpenCode 2's running server or configured
-/// executable, and the pinned Pi and Claude Code versions moves are proven at. `reads`
+/// executable, the configured Pi executable, or the pinned Claude Code version. `reads`
 /// holds exactly the `writes` formats.
 pub(crate) async fn formats(receiver: Option<&Receiver>) -> Result<Formats, ErrorBody> {
     let mut versions = Vec::new();
@@ -1082,13 +1082,11 @@ pub(crate) async fn formats(receiver: Option<&Receiver>) -> Result<Formats, Erro
         if let Some(version) = receiver.opencode_version().await? {
             versions.push((Kind::OpenCode, version));
         }
-        for (kind, version) in [
-            (Kind::Pi, PI_MOVE_VERSION),
-            (Kind::ClaudeCode, CLAUDE_MOVE_VERSION),
-        ] {
-            if receiver.host(kind).is_ok() {
-                versions.push((kind, version.to_owned()));
-            }
+        if let Some(pi) = &receiver.pi {
+            versions.push((Kind::Pi, pi.version().await?));
+        }
+        if receiver.claude_code.is_some() {
+            versions.push((Kind::ClaudeCode, CLAUDE_MOVE_VERSION.to_owned()));
         }
     }
     let writes: BTreeMap<String, String> = versions
@@ -1109,11 +1107,11 @@ pub(crate) fn check_format(kind: Kind, found: &str, running: &str) -> Result<(),
         return Ok(());
     }
     let required = reads.unwrap_or_else(|| {
-        // A host version moves aren't proven at reads nothing; name the format this
-        // build reads once the host runs its proven version.
+        // The runtime has no move format. Suggest a supported version, without
+        // advertising it as one this runtime can read.
         let proven = match kind {
             Kind::OpenCode => running,
-            Kind::Pi => PI_MOVE_VERSION,
+            Kind::Pi => crate::pi_head::open::DEFAULT_PI_VERSION,
             Kind::ClaudeCode => CLAUDE_MOVE_VERSION,
         };
         super::format(kind.harness(), proven, FRAME_VERSION)

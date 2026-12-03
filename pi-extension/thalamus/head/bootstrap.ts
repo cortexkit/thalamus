@@ -11,7 +11,7 @@ import type { OpenBody, OpenState, ReportedModel } from "../wire.ts";
 // keeps the same list (`SUPPORTED_PI_VERSIONS`), and a module test keeps the two equal.
 // Hosted Pi is pinned to 1.7.0; accepting 1.6.1 and 1.6.0 lets the operator roll back by
 // swapping the binary. Plan tools use the running release's schema validator.
-export const SUPPORTED_VERSIONS = new Set(["1.6.0", "1.6.1", "1.7.0"]);
+export const SUPPORTED_VERSIONS = new Set(["1.6.0", "1.6.1", "1.7.0", "1.8.0"]);
 // The variable the Pi heads module gives a Pi it starts its launch token in
 // (`pi_hosted::LAUNCH_ENV`). The attach names the token, which ties the session to the
 // RPC pipe of that Pi: the module reads from it whether a turn runs, stops turns and

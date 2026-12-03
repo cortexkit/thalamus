@@ -5,7 +5,7 @@ use super::*;
 use crate::agent_streams::round_trip::{FileHosts, Listed, Streaming};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs Pi 1.7.0 in PI_BIN and python3; loopback stand-in model"]
+#[ignore = "needs a real Pi in PI_BIN and python3; loopback stand-in model"]
 async fn real_pi_agent_data_freeze_blocks_send_until_abort() {
     let f = fixture();
     let mut pi = start_real_pi(&f).await;
@@ -22,11 +22,23 @@ async fn real_pi_agent_data_freeze_blocks_send_until_abort() {
     .await
     .unwrap();
     core_turn(runner, &binding, &mut pi, "first", "First turn").await;
+    let executable = std::fs::canonicalize(std::env::var_os("PI_BIN").unwrap()).unwrap();
+    let dist = executable.parent().unwrap();
+    let dist = if dist.ends_with("bundle") {
+        dist.parent().unwrap()
+    } else {
+        dist
+    };
+    let manifest: Value = serde_json::from_slice(
+        &std::fs::read(dist.parent().unwrap().join("package.json")).unwrap(),
+    )
+    .unwrap();
+    let version = manifest["version"].as_str().unwrap();
     crate::agent_streams::round_trip::check_move_cut(
         runner,
         &binding,
         "pi-session",
-        Arc::new(FileHosts("1.7.0".into())),
+        Arc::new(FileHosts(version.into())),
     )
     .await;
     core_turn(runner, &binding, &mut pi, "after", "After abort").await;
