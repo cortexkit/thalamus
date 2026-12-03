@@ -16,13 +16,13 @@ use thalamus_harness::{
 
 mod carry;
 mod dead_lines;
-mod recovery;
 mod recovery_pick;
 mod relaunch;
 #[cfg(test)]
 mod relaunch_open_id_tests;
 mod reseal;
 mod standby;
+mod startup_recovery;
 #[cfg(test)]
 mod test_support;
 
