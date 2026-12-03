@@ -178,6 +178,7 @@ impl Runner {
                     mid: note.wire.mid.clone(),
                     part: note.wire.part.clone(),
                     wire_bytes: 0,
+                    digest: None,
                 })
                 .collect(),
             request_bytes: 0,

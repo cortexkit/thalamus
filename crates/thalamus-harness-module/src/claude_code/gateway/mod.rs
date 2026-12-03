@@ -594,11 +594,19 @@ pub trait GatewaySessions: Send + Sync {
         json!({"media_outcome":"refused", "refused":"shim_unavailable"})
     }
 
-    /// The gateway refused a request its media can't be brought under the model's
-    /// `limit` for (a limit name, such as `count`): the run ends `error` with
-    /// `provider_code: media_limit_exceeded` and that limit as its detail, and its turn
-    /// stops. Answers whether a run was ended.
-    async fn media_step_refused(&self, _session_ref: &str, _detail: &str) -> bool {
+    /// Validated fallback notes for the session's current render.
+    async fn media_notes(&self, _session_ref: &str) -> Vec<crate::runner::media_limits::MediaNote> {
+        Vec::new()
+    }
+
+    /// A media check stopped this request before forwarding. End only the run
+    /// the request was admitted under; attach the failed limit when representable.
+    async fn media_step_refused(
+        &self,
+        _session_ref: &str,
+        _run_id: &str,
+        _limit: Option<&str>,
+    ) -> bool {
         false
     }
 
@@ -934,6 +942,7 @@ async fn serve(
     spent.parse = Spent::lap(&mut mark);
     request::main_thread(parts, &value, false).map_err(Refusal::not_served)?;
     let run = require_run(&*state.sessions, &hosted.session_ref)?;
+    let media_run_id = run.media_request_run_id();
     // Claude Code's repairs can change its optional betas and stop offering deferred
     // tools. This is still the main loop, and it must get the original refusal before
     // the gateway checks its tools or runs any more admission work.
@@ -1244,6 +1253,7 @@ async fn serve(
             &limits,
             mids,
             &mut media_rode,
+            media_run_id,
         )
         .await?
         {
@@ -1647,6 +1657,7 @@ enum Checked {
 /// `mids` names the entry of each of the request's messages when it was rendered from its
 /// compaction view; otherwise its messages are Claude Code's own, named from `written`,
 /// the body as Claude Code sent it, only when an ask needs them.
+#[allow(clippy::too_many_arguments)]
 async fn check_media(
     state: &State,
     hosted: &HostedSession,
@@ -1655,6 +1666,7 @@ async fn check_media(
     limits: &media::Limits,
     mids: Option<Vec<Option<String>>>,
     rode: &mut bool,
+    run_id: Option<&str>,
 ) -> Result<Checked, Refusal> {
     let found = media::find(&sent, limits).map_err(|why| Refusal::invalid(&why))?;
     let over = found.over(limits, sent.len() as u64);
@@ -1665,11 +1677,7 @@ async fn check_media(
         Some(mids) => mids,
         None => written_mids(state, hosted, written, &sent).await,
     };
-    let limit = over
-        .first()
-        .and_then(|over| over["limit"].as_str())
-        .unwrap_or("count")
-        .to_owned();
+    let limit = over.first().and_then(|over| over["limit"].as_str());
     let mut ask = json!({
         "ask": "media_over_limit",
         "media_over": over,
@@ -1689,7 +1697,9 @@ async fn check_media(
             Some("view") => return Ok(Checked::Rerender),
             // The compaction provider brought no view, and the last resort follows.
             Some("nothing") => {}
-            Some("refused") => return Err(media_refused(state, hosted, &answer, &limit).await),
+            Some("refused") => {
+                return Err(media_refused(state, hosted, run_id, &answer, limit).await)
+            }
             _ => return Err(unanswered()),
         }
     }
@@ -1710,7 +1720,7 @@ async fn check_media(
                 .map(Checked::Send)
                 .map_err(|why| Refusal::invalid(&why))
         }
-        Some("refused") => Err(media_refused(state, hosted, &answer, &limit).await),
+        Some("refused") => Err(media_refused(state, hosted, run_id, &answer, limit).await),
         _ => Err(unanswered()),
     }
 }
@@ -1753,28 +1763,34 @@ async fn written_mids(
     }
 }
 
-/// The refusal for a request whose media ask the runner refused: `media_too_large` ends
-/// the run with `limit`, and Claude Code doesn't send the request again; any other code
-/// (the runner couldn't answer) is a refusal Claude Code tries again after its backoff.
+/// A pre-forward media stop never sends the rejected request. Claude Code can
+/// resend after receiving the HTTP error, but this refusal is recorded only
+/// against the run that admitted the rejected request.
 async fn media_refused(
     state: &State,
     hosted: &HostedSession,
+    run_id: Option<&str>,
     answer: &Value,
-    limit: &str,
+    limit: Option<&str>,
 ) -> Refusal {
     if answer["refused"] != "media_too_large" {
         return Refusal::plan_unavailable("the runner couldn't answer the request's media ask");
     }
-    tracing::warn!(target: "claude_code", session = %hosted.session_ref, limit,
+    tracing::warn!(target: "claude_code", session = %hosted.session_ref, ?limit,
         "a model step was refused: its media can't be brought under the model's limits");
-    state
-        .sessions
-        .media_step_refused(&hosted.session_ref, limit)
-        .await;
+    if let Some(run_id) = run_id {
+        state
+            .sessions
+            .media_step_refused(&hosted.session_ref, run_id, limit)
+            .await;
+    }
+    let failed = limit.map_or("a media limit".to_owned(), |limit| {
+        format!("the model's {limit} limit")
+    });
     Refusal::new(
         StatusCode::BAD_REQUEST,
         "invalid_request_error",
-        &format!("the model step was refused (media_too_large): the request breaks the model's {limit} limit"),
+        &format!("the model step was refused (media_too_large): the request breaks {failed}"),
         false,
     )
 }

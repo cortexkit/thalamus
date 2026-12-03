@@ -444,7 +444,7 @@ async fn claude_gateway_media_step_refusal_ends_with_the_named_limit() {
         .unwrap();
     assert!(
         rig.host
-            .media_step_refused(&reference, "long_edge_above")
+            .media_step_refused(&reference, &run.run_id, Some("long_edge_above"))
             .await
     );
     let ended = dispatch(

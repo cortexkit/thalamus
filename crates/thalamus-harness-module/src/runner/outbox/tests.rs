@@ -306,6 +306,102 @@ async fn a_queued_refusal_is_recorded_against_the_run_it_names_only() {
     );
 }
 
+#[cfg(feature = "test-support")]
+#[tokio::test(start_paused = true)]
+async fn queued_media_refusal_ends_the_pending_run_but_never_its_successor() {
+    use crate::runner::RunRecord;
+
+    let f = fixture();
+    let binding = owner();
+    f.call(&binding, "session.send", send("hello", "admit"))
+        .await
+        .unwrap();
+    let reference = binding.session_ref().unwrap();
+    f.handover_finished(&reference).await;
+    f.host.answer(&f.host.only(), "answer");
+    f.observe(&reference).await;
+    assert!(!f.runner.has_live_run(&reference));
+
+    let read = |run: &str| {
+        f.runner
+            .store
+            .read(&reference, |tx| tx.run_state::<RunRecord>(run))
+            .unwrap()
+            .unwrap()
+    };
+    let drain = |entry| async {
+        f.runner
+            .drain_outbox(&reference, &[entry], |report| {
+                let result = f.runner.refuse_queued_step(&reference, &report);
+                async move { result }
+            })
+            .await
+    };
+    let refusal = |run: &str, step: u64| {
+        json!({
+            "kind":"refused", "key":{"run_id":run,"step":step,"attempt":0},
+            "store_epoch":f.runner.store_epoch_token(), "made_at_ms":f.runner.now(),
+            "reason":"media_too_large", "detail":"count",
+        })
+    };
+    let first = f.runner.seed_held_media_run(&reference);
+    assert_eq!(
+        f.runner.media_request_run_id(&reference).as_deref(),
+        Some(first.as_str())
+    );
+    assert!(read(&first).started_at.is_none());
+    assert_eq!(
+        drain(refusal("", 1)).await["acks"][0]["refused"],
+        "invalid_request"
+    );
+    assert_eq!(read(&first).state, "pending");
+    assert_eq!(
+        drain(refusal(&first, 1)).await,
+        json!({"acks":[{"acked":true}]})
+    );
+    let ended = read(&first);
+    assert_eq!(ended.state, "error");
+    assert_eq!(ended.error.unwrap()["detail"], json!({"limit":"count"}));
+
+    let second = f.runner.seed_held_media_run(&reference);
+    assert_eq!(
+        drain(refusal(&first, 2)).await,
+        json!({"acks":[{"acked":true}]})
+    );
+    assert_eq!(read(&second).state, "pending");
+    assert_eq!(read(&first).ended_at, ended.ended_at);
+}
+
+#[cfg(feature = "test-support")]
+#[tokio::test]
+async fn an_item_media_refusal_has_no_invented_count_detail() {
+    use crate::runner::RunRecord;
+
+    let f = fixture();
+    let binding = owner();
+    f.call(&binding, "session.send", send("hello", "admit"))
+        .await
+        .unwrap();
+    let reference = binding.session_ref().unwrap();
+    let run = f.runner.seed_held_media_run(&reference);
+    f.runner
+        .refuse_queued_step(
+            &reference,
+            &json!({"reason":"media_too_large", "key":{"run_id":run}}),
+        )
+        .unwrap();
+    let ended = f
+        .runner
+        .store
+        .read(&reference, |tx| tx.run_state::<RunRecord>(&run))
+        .unwrap()
+        .unwrap();
+    assert_eq!(ended.state, "error");
+    let error = ended.error.unwrap();
+    assert_eq!(error["provider_code"], "media_limit_exceeded");
+    assert!(error.get("detail").is_none(), "{error}");
+}
+
 /// A step's render report and its refusal share run, step and attempt, and are still two
 /// reports: the one acknowledged first never stands in for the other.
 #[tokio::test]

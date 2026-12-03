@@ -374,8 +374,16 @@ impl GatewaySessions for Sessions {
             .unwrap_or_else(|| json!({"media_outcome": "refused", "refused": "shim_unavailable"}))
     }
 
-    async fn media_step_refused(&self, _session_ref: &str, limit: &str) -> bool {
-        self.media_refusals.lock().unwrap().push(limit.to_owned());
+    async fn media_step_refused(
+        &self,
+        _session_ref: &str,
+        _run_id: &str,
+        limit: Option<&str>,
+    ) -> bool {
+        self.media_refusals
+            .lock()
+            .unwrap()
+            .push(limit.unwrap_or_default().to_owned());
         true
     }
 }
