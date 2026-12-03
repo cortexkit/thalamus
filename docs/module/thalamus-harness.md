@@ -1,6 +1,6 @@
 # Third-Party Harnesses
 
-Third-Party Harnesses lets CortexKit run agent sessions inside coding harnesses that CortexKit does not own: OpenCode 2, Pi and Claude Code. CortexKit decides what each session sees (its system text, tools, model and context management), and the harness runs the model loop. The module itself is a program called Thalamus, which runs under the CortexKit daemon as the module `thalamus-harness`. It is alpha software: its settings, stored data and interfaces can change between versions.
+Third-Party Harnesses lets CortexKit run agent sessions inside coding harnesses that CortexKit does not own: OpenCode 2, Pi and Claude Code. CortexKit decides what each session sees (its system text, tools, model and context management), and the harness runs the model loop. The module itself is a program called Thalamus, which runs under the CortexKit daemon as the module `thalamus-harness`.
 
 ## What it does
 
@@ -8,14 +8,14 @@ For you, the module turns an installed harness into a place where CortexKit's ag
 
 It also:
 
-- keeps each session's context in shape with Magic Context, which decides what to summarize or drop as a conversation grows;
-- takes the account for each run from CortexKit's routing and the vault, so a harness never needs its own copy of a provider key;
+- keeps each session's context in shape with Context and Memory Manager (Magic Context), which decides what to summarize or drop as a conversation grows;
+- takes the account for each run from AI Model Routing and the Credential Vault, so a harness never needs its own copy of a provider key;
 - answers quick questions against an agent's current conversation without writing to it;
 - declares sessions for billing, so their usage is counted;
 - backs up each agent head's history, so it can be rebuilt or moved to another computer;
 - keeps OpenCode 2 and hosted Pi running across a module restart, when that is allowed, so work in flight isn't cut.
 
-Several CortexKit modules work with it. The agent coordinator sends each session its plan and turns, and supplies the plan for a Pi head when it attaches. Magic Context manages each session's context. The routing module chooses the account for each run, and the vault holds the credentials. Tool providers serve the tools a plan names, and the model catalog tells the module each model's limits and how it treats its prompt cache. The billing module reads the sessions to count usage. The backup module keeps the backups of agent heads' history, and the agents module moves heads between computers.
+Several CortexKit modules work with it. Agent Coordination sends each session its plan and turns, and supplies the plan for a Pi head when it attaches. Context and Memory Manager manages each session's context. AI Model Routing chooses the account for each run, and the Credential Vault holds the credentials. Tool providers serve the tools a plan names, and Model Catalog tells the module each model's limits and how it treats its prompt cache. Spending Tracker reads the sessions to count usage. Backup and Restore keeps the backups of agent heads' history, and Agents and Projects moves heads between computers.
 
 ## How to use it
 
@@ -88,9 +88,9 @@ It prints the version and the commit it was built from.
 ### On every harness
 
 - Sessions run on the plan CortexKit gives them: its system text, its tools and its model. The harness's built-in tools are removed, and the plan's tools run inside the module through the providers that serve them.
-- Magic Context manages each session's context. The harness's own automatic compaction is switched off, and where Magic Context cuts the history, the harness writes its own compaction marker.
+- Context and Memory Manager manages each session's context. The harness's own automatic compaction is switched off, and where it cuts the history, the harness writes its own compaction marker.
 - Quick questions are answered against an agent's newest request without writing to its history, reusing that request so the provider can serve it from its prompt cache. When enabled, a quick question that asks for it may use read-only tools; write tools are never available to it.
-- Each run's account comes from routing and the vault. When routing doesn't answer, the module never picks an account for the run itself.
+- Each run's account comes from AI Model Routing and the Credential Vault. When routing doesn't answer, the module never picks an account for the run itself.
 - A run whose model step is cut by a restart keeps its identity, waits, and continues from the stored history without the half-written reply. It ends instead when a tool call was in flight, when the same step is cut a third time, or after an hour without continuing.
 - An agent head's history is backed up, and heads can be moved between computers.
 
@@ -122,7 +122,7 @@ On Windows, the module keeps each harness process and everything it starts in a 
 
 The module runs on one computer, as the user who runs the CortexKit daemon, and handles that user's conversations. It is not a sandbox against a compromised account: protect the daemon, the module, its data folders and your user account as one trust boundary.
 
-**What it can reach.** The module reads provider credentials from the vault under its own identity. OpenCode 2 and Pi auth plugins get their accounts through a relay in the module, over a socket only your user can open, and each server or Pi process gets its own token limited to the plugins configured for it. The Claude Code gateway leases a credential just before each request, keeps it in memory for at most 60 seconds, and sends it upstream in place of Claude Code's own key. Every endpoint the module and its hosts open listens only on `127.0.0.1` and needs a token of its own, because any local process can connect to a loopback address. The module calls tool providers, routing and the compaction provider under the identity the daemon vouches for, so another program can't call them in its name.
+**What it can reach.** The module reads provider credentials from the Credential Vault under its own identity. OpenCode 2 and Pi auth plugins get their accounts through a relay in the module, over a socket only your user can open, and each server or Pi process gets its own token limited to the plugins configured for it. The Claude Code gateway leases a credential just before each request, keeps it in memory for at most 60 seconds, and sends it upstream in place of Claude Code's own key. Every endpoint the module and its hosts open listens only on `127.0.0.1` and needs a token of its own, because any local process can connect to a loopback address. The module calls tool providers, routing and the compaction provider under the identity the daemon vouches for, so another program can't call them in its name.
 
 **What it stores, and where.** Settings are in `<config home>/cortexkit/thalamus-harness.jsonc`. Everything else is in the module's data folder, by default `<data home>/cortexkit/thalamus-harness/`, where `<data home>` is `$XDG_DATA_HOME`, or `~/.local/share` when that is unset. The stores are owner-only. Conversation content lives in the harnesses' own stores: the OpenCode 2 databases under `opencode2-server/` and `opencode2-worker-server/`, each Pi head's session journal, and each Claude Code session's journal under `claude-code/sessions/`. The module's own store keeps message indexes and digests, uploads, compaction views (which include summaries of the conversation), published event bodies, and message bodies Pi reported before its journal held them. A separate payer store records who paid for each model request. Keep all of these out of diagnostic bundles, along with OpenCode's private data folder, where its own sign-in methods can save login state.
 
@@ -144,7 +144,7 @@ To report a vulnerability, use GitHub's private vulnerability reporting for the 
 
 ## Settings
 
-Every setting lives in `<config home>/cortexkit/thalamus-harness.jsonc` and takes effect when the module restarts. On a computer with an approval stamp, a change applies at the first restart after it is approved.
+You can change these settings in the desktop app's Settings screen, or in `<config home>/cortexkit/thalamus-harness.jsonc`. Every setting takes effect when the module restarts. On a computer with an approval stamp, a change applies at the first restart after it is approved.
 
 ### `/carry_containment`
 
@@ -320,6 +320,8 @@ Only one command is accepted at a time, and an unknown argument is refused befor
 
 ## Troubleshooting
 
+The module has no `ck doctor` checks of its own. `ck doctor` still checks that its program is installed and that the module is running and healthy. For the detail of each part, run `ck health thalamus-harness --verbose`, described below.
+
 ### What the health report checks
 
 The module reports its health as `Ok` or `Degraded`, and keeps answering either way. The report has a component for each part it checks: among them its store and the store's writer lease, its settings, migrations, the daemon features it needs, the message bus, host readiness, the vault relay, OpenCode 2 sign-ins, sessions that keep failing to take a model step, and moved sessions. A degraded report names the reason; for a settings problem it names the file, the setting's JSON pointer and the problem, never the value.
@@ -350,7 +352,7 @@ When a live session's three newest runs all ended because a model step couldn't 
 
 ### The vault relay is unavailable
 
-If the relay can't open, OpenCode 2 and Pi still start but their auth plugins can't reach the vault through it. Health shows the relay as not ready, without degrading the module on its own.
+If the relay can't open, OpenCode 2 and Pi still start but their auth plugins can't reach the Credential Vault through it. Health shows the relay as not ready, without degrading the module on its own.
 
 ### Pi heads don't start
 
