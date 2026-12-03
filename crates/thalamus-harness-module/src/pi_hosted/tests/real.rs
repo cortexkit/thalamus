@@ -2929,7 +2929,7 @@ async fn real_hosted_pi_head_resumes_a_stored_promotion_as_the_next_turn() {
     let hosted = rig.start().await;
     let runner = open_tests::runner(&rig.f);
     let core = rig.core();
-    rig.adopt(&runner, true).await;
+    rig.adopt(&runner, false).await;
     let first =
         open_tests::went_out(&runner, &core, &json!({"send_id":"first", "prompt":TURN})).await;
     until(
@@ -2982,6 +2982,8 @@ async fn real_hosted_pi_head_resumes_a_stored_promotion_as_the_next_turn() {
     let successor = turn_end::delivered_turn(&rig, &runner, &core, "promoted").await;
     assert_ne!(successor["run_id"], first["run_id"]);
     rig.requested(PROMOTED).await;
+    let result = open_tests::run_end(&runner, &core, &successor["run_id"]).await;
+    assert_eq!(result["state"], "completed", "{result}");
     let requests: Vec<_> = open_tests::captures(rig.mock.1)
         .into_iter()
         .map(|capture| capture["body"]["messages"].clone())
