@@ -64,8 +64,9 @@ from the offline `move-sessions` command and the operator's `restore-agents` com
 
 The first start after upgrading to the move-enabled build begins filling Engram
 containers named by session reference for existing heads. It uses the normal
-background backup pacing and logs `head backup first-fill progress` per head
-with admitted and covered bytes, and
+background backup pacing and logs `head backup first-fill progress` per head with
+`admitted_bytes` (history bytes Engram has accepted into the new container) and
+`covered_bytes` (bytes Engram reports are in its cloud copy), and
 `complete=true` once the first fill is covered. It does not copy or rename the old
 containers. See the [rollback note](deploy-and-rollback.md#agent-moves-and-backup-backfill).
 
