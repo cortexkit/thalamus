@@ -483,7 +483,7 @@ async fn effort_change_catalog_failure_is_frozen_as_false() {
     assert_eq!(
         fusiform.calls.lock().unwrap().as_slice(),
         [json!({"name":"catalog.get", "arguments":{
-        "provider_id":"anthropic", "model_id":"claude-opus-5-5", "fact_prefixes":[FACT, PRESERVED_REASONING]}})]
+        "provider_id":"anthropic", "model_id":"claude-opus-5-5", "fact_prefixes":[FACT, PRESERVED_REASONING, IMAGE_COUNT, IMAGE_EDGE, REQUEST_BYTES, IMAGE_BYTES, IMAGE_FORMATS]}})]
     );
 }
 
