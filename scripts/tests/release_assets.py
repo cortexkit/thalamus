@@ -121,6 +121,15 @@ print({reported!r})
         self.assertEqual(sorted(path.name for path in self.output.glob("*.zip")),
                          sorted(f"{BINARY}-{target}.zip" for target in UNIX_TARGETS))
 
+    def test_assembly_attaches_the_committed_module_page_with_its_checksum(self):
+        self.make_inventory(UNIX_TARGETS)
+        with patch.dict(os.environ, {"THALAMUS_REQUIRES_CORE": ""}):
+            self.assemble()
+        page = self.output / "module-thalamus-harness.md"
+        self.assertEqual(page.read_bytes(), subprocess.check_output(
+            ["git", "show", f"{self.revision}:docs/module/thalamus-harness.md"], cwd=assets.ROOT))
+        self.assertEqual((self.output / "module-thalamus-harness.md.sha256").read_text(), self.sidecar(page))
+
     def test_windows_switch_requires_both_windows_archives(self):
         self.assertEqual(assets.targets(True), UNIX_TARGETS + WINDOWS_TARGETS)
         self.make_inventory(UNIX_TARGETS + WINDOWS_TARGETS[:1])

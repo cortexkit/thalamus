@@ -19,7 +19,9 @@ native tests before packaging. macOS uses Developer ID Application
 signing with the hardened runtime and no entitlements, then submits the ZIP for
 notarization. The workflow verifies the extracted executable and loads the host
 code in a fresh folder, then writes a SHA-256 sidecar for each final ZIP and
-`release-manifest.json` for the installer.
+`release-manifest.json` for the installer. It also attaches the module's page for
+the documentation site, `docs/module/thalamus-harness.md` as committed, under the
+name `module-thalamus-harness.md` with its own SHA-256 sidecar.
 
 Each ZIP has the executable at its root alongside `opencode2-plugin/thalamus/`,
 `pi-extension/thalamus/` and `claude-code-plugin/thalamus/`. The OpenCode and Pi

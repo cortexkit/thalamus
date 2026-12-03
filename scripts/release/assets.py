@@ -36,6 +36,10 @@ REQUIRED_HOST_FILES = {
     f"{CLAUDE}/.claude-plugin/plugin.json", f"{CLAUDE}/hooks/hooks.json",
 }
 TRIPLET = r"(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)"
+# The documentation site takes each module's page from its newest release, under this
+# asset name, with a SHA-256 sidecar like the archives.
+MODULE_PAGE = "docs/module/thalamus-harness.md"
+MODULE_PAGE_ASSET = "module-thalamus-harness.md"
 
 
 def targets(publish_windows):
@@ -192,6 +196,10 @@ def assemble(args):
     for path in archives.values():
         for source in (path, path.with_suffix(".zip.sha256")):
             shutil.copyfile(source, args.output / source.name)
+    # The page as committed at the released revision, not the runner's working tree.
+    page = args.output / MODULE_PAGE_ASSET
+    page.write_bytes(git_bytes("show", f"{args.revision}:{MODULE_PAGE}"))
+    page.with_name(f"{MODULE_PAGE_ASSET}.sha256").write_bytes(checksum(page))
     manifest: dict[str, object] = {"binaries": {BINARY: {"reports": args.revision}}}
     if floor:
         manifest["requires_core"] = floor
