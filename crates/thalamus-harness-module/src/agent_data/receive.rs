@@ -1058,6 +1058,11 @@ fn check_ref(reference: &Ref) -> Result<Kind, ErrorBody> {
     Ok(kind)
 }
 
+/// The Pi releases whose same-version moves passed the real move tests. Pi releases the
+/// host accepts only for rollback (1.6.x) are not among them, so a computer running one
+/// declares no Pi format and a move is refused before anything freezes.
+const PI_MOVE_VERSIONS: &[&str] = &["1.7.0", "1.8.0"];
+
 /// The format this build writes for `kind` when its host runs `version`, or `None` when
 /// moves at that version haven't been proven on a real host. This is the only rule for
 /// what this build reads: it reads exactly what it writes, because a move between
@@ -1065,7 +1070,7 @@ fn check_ref(reference: &Ref) -> Result<Kind, ErrorBody> {
 pub(crate) fn write_format(kind: Kind, version: &str) -> Option<String> {
     let proven = match kind {
         Kind::OpenCode => true,
-        Kind::Pi => crate::pi_head::open::SUPPORTED_PI_VERSIONS.contains(&version),
+        Kind::Pi => PI_MOVE_VERSIONS.contains(&version),
         Kind::ClaudeCode => version == CLAUDE_MOVE_VERSION,
     };
     proven.then(|| super::format(kind.harness(), version, FRAME_VERSION))
