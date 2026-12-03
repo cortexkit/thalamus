@@ -889,7 +889,7 @@ async fn pi_promotion_observation_does_not_read_to_the_root_after_a_branch_chang
     use crate::pi_head::promotion_cost;
     use std::io::Write;
 
-    let (f, binding, _, mid) = pi_with_a_stored_promoted_send(None, true).await;
+    let (f, binding, original_run, mid) = pi_with_a_stored_promoted_send(None, true).await;
     let path = f._dir.path().join("pi.jsonl");
     let original = thalamus_harness_pi::content::Journal::new(&path, "s1")
         .path()
@@ -917,6 +917,10 @@ async fn pi_promotion_observation_does_not_read_to_the_root_after_a_branch_chang
         file.flush().unwrap();
     }
     promotion_cost::start(&path);
+    f.call(&binding, "run.status", json!({"run_id":original_run}))
+        .await
+        .unwrap();
+    let (read, _) = promotion_cost::finish(&path);
     let status = f
         .call(
             &binding,
@@ -925,9 +929,8 @@ async fn pi_promotion_observation_does_not_read_to_the_root_after_a_branch_chang
         )
         .await
         .unwrap();
-    let (read, _) = promotion_cost::finish(&path);
     let journal_bytes = path.metadata().unwrap().len();
-    eprintln!("promotion send_status: {read:?}, journal bytes: {journal_bytes}");
+    eprintln!("promotion run.status: {read:?}, journal bytes: {journal_bytes}");
     assert!(read.visits > 0);
     assert!(
         read.bytes < journal_bytes / 2 && read.peak_rows <= 210,
@@ -1011,12 +1014,12 @@ async fn pi_promotion_intake_keeps_one_page_of_hints_even_with_a_long_step() {
     let journal_bytes = path.metadata().unwrap().len();
     eprintln!("promotion intake lookback and hints: {intake:?}, journal bytes: {journal_bytes}");
     assert!(
-        intake.visits >= 4,
-        "intake did not visit multiple pages: {intake:?}"
-    );
-    assert!(
         intake.bytes < journal_bytes / 2 && intake.peak_rows <= 200,
         "kept more than one page: {intake:?}"
+    );
+    assert!(
+        intake.visits >= 4,
+        "intake did not visit multiple pages: {intake:?}"
     );
     let owner = f
         .runner
