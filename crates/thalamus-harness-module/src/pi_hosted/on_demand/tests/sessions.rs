@@ -116,7 +116,7 @@ async fn finish_resumed_prompt(
         body["session_token"] = credential.clone();
         body["protocol_version"] = json!(PROTOCOL_VERSION);
         body["request_id"] = json!(uuid::Uuid::new_v4());
-        endpoint.exchange_held(generation.id(), path, body)
+        Box::pin(endpoint.exchange_held(generation.id(), path, body))
     };
     if runner.awaits_outbox(reference) {
         let (status, answer) = request(PI_OUTBOX, json!({"entries":[]})).await;
@@ -147,8 +147,8 @@ async fn finish_resumed_prompt(
     assert!(answer["refused"].is_null(), "{answer}");
     assert!(!runner.waits_for_restart(reference).unwrap());
     append_journal_reply(generation, MARKER, crate::now().0);
-    endpoint.take_in(reference, false).await.unwrap();
-    runner.host_reported(reference).await;
+    Box::pin(endpoint.take_in(reference, false)).await.unwrap();
+    Box::pin(runner.host_reported(reference)).await;
 }
 
 struct SessionRig {
@@ -617,14 +617,14 @@ async fn pi_session_unexpected_exit_parks_but_an_old_notice_cannot_park_its_repl
     assert!(!record.parked);
     assert_eq!(record.host.unwrap().host.id.0, next.id());
     assert!(alive(pid));
-    finish_resumed_prompt(
+    Box::pin(finish_resumed_prompt(
         &next,
         &rig.fixture.endpoint,
         &rig.runner,
         &rig.reference,
         &opened["session_token"],
         &trigger,
-    )
+    ))
     .await;
     let end = open_tests::run_end(&rig.runner, &rig.binding, &run).await;
     assert_eq!(end["state"], "completed", "{end}");

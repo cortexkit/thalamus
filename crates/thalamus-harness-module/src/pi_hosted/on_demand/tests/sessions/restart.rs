@@ -488,14 +488,14 @@ async fn pi_session_restart_without_survival_resumes_the_run_on_the_same_file() 
     })).await;
     assert_eq!(status.as_u16(), 503, "{watch}");
     let trigger = rig.resume_trigger(&second, pid).await;
-    finish_resumed_prompt(
+    Box::pin(finish_resumed_prompt(
         &second,
         &next.endpoint,
         &next.runner,
         &rig.reference,
         &opened["session_token"],
         &trigger,
-    )
+    ))
     .await;
     let end = open_tests::run_end(&next.runner, &rig.binding, &run).await;
     assert_eq!(end["state"], "completed", "{end}");
