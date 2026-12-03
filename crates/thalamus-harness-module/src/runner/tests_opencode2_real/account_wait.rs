@@ -571,6 +571,7 @@ async fn real_opencode2_routing_capacity_without_opt_in_still_ends_final() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_routing_silence_holds_the_first_request_until_routing_answers() {
+    use crate::runner::test_account_wait_samples::{Recorder, State};
     use std::sync::atomic::Ordering::Relaxed;
     let (rig, fake, folder) = routed_rig_with(
         "real-opencode2-selection-wait",
@@ -581,6 +582,7 @@ async fn real_opencode2_routing_silence_holds_the_first_request_until_routing_an
     .await;
     fake.unreachable.store(true, Relaxed);
     let binding = rig.binding("ses_waitselect01");
+    let recorder = Recorder::subscribe(&rig.runner, &binding, &rig.root).await;
     let answer = async {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
         while seen(&folder)
@@ -608,6 +610,9 @@ async fn real_opencode2_routing_silence_holds_the_first_request_until_routing_an
                 .any(|request| request["body"].to_string().contains("SILENT_ROUTING")),
             "the request went out before routing answered"
         );
+        if let Some(recorder) = recorder {
+            recorder.record(State::WaitingForAccount, "silent").await;
+        }
         *fake.answer.lock().unwrap() =
             Ok(json!({"account": {"account_id": "a", "credential_id": "c"}}));
         fake.unreachable.store(false, Relaxed);
@@ -652,9 +657,11 @@ async fn real_opencode2_routing_silence_holds_the_first_request_until_routing_an
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_auth_required_ends_the_run_for_a_sign_in() {
+    use crate::runner::test_account_wait_samples::{Recorder, State};
     let (rig, fake, folder) = routed_rig_asking("real-opencode2-sign-in", true, false).await;
     *fake.answer.lock().unwrap() = Err(json!({"code": "auth_required"}));
     let binding = rig.binding("ses_waitsignin01");
+    let recorder = Recorder::subscribe(&rig.runner, &binding, &rig.root).await;
     let status = rig
         .turn(&binding, send("SIGN_IN_TURN now.", "signin", true))
         .await;
@@ -665,6 +672,9 @@ async fn real_opencode2_auth_required_ends_the_run_for_a_sign_in() {
     );
     assert_eq!(status["error"]["class"], "auth_required", "{status}");
     assert_eq!(status["error"]["routing_code"], "auth_required", "{status}");
+    if let Some(recorder) = recorder {
+        recorder.record(State::SignInNeeded, "signin").await;
+    }
     let seen = seen(&folder);
     assert!(
         seen.iter().any(|line| line["kind"] == "refused"

@@ -119,6 +119,8 @@ pub(crate) mod structured;
 pub(crate) mod subscribe;
 mod sweep;
 #[cfg(test)]
+pub(crate) mod test_account_wait_samples;
+#[cfg(test)]
 pub(crate) mod test_datetime;
 #[cfg(test)]
 pub(crate) mod test_providers;

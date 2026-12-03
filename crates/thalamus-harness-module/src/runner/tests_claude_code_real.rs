@@ -4581,12 +4581,14 @@ async fn real_claude_code_pages_below_a_cut_are_the_whole_reads_after_the_fill()
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_routing_silence_holds_the_first_request_until_routing_answers() {
+    use super::test_account_wait_samples::{Recorder, State};
     use std::sync::atomic::Ordering::Relaxed;
     let rig = Rig::start("cc-selection-wait").await;
     let routed = rig.route_through_gateway().await;
     routed.fake.unreachable.store(true, Relaxed);
     routed.answer([text_reply("Answered once routing came back.")]);
     let binding = rig.binding("cc-silent");
+    let recorder = Recorder::subscribe(&rig.runner, &binding, &rig.root).await;
     let run = rig
         .start_run(
             &binding,
@@ -4612,6 +4614,9 @@ async fn real_claude_code_routing_silence_holds_the_first_request_until_routing_
         routed.tokens().is_empty(),
         "the request went out before routing answered"
     );
+    if let Some(recorder) = recorder {
+        recorder.record(State::WaitingForAccount, "silent").await;
+    }
     routed.fake.unreachable.store(false, Relaxed);
     let ended = settle(&rig.runner, &binding, &run, 60).await;
     assert_eq!(ended["state"], "completed", "{ended}");
@@ -4625,10 +4630,12 @@ async fn real_claude_code_routing_silence_holds_the_first_request_until_routing_
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_auth_required_ends_the_run_for_a_sign_in() {
+    use super::test_account_wait_samples::{Recorder, State};
     let rig = Rig::start("cc-sign-in").await;
     let routed = rig.route_through_gateway().await;
     *routed.fake.answer.lock().unwrap() = Err(json!({"code": "auth_required"}));
     let binding = rig.binding("cc-sign-in");
+    let recorder = Recorder::subscribe(&rig.runner, &binding, &rig.root).await;
     let ended = rig
         .turn(
             &binding,
@@ -4638,6 +4645,9 @@ async fn real_claude_code_auth_required_ends_the_run_for_a_sign_in() {
     assert_eq!(ended["state"], "error", "{ended}");
     assert_eq!(ended["error"]["provider_code"], "auth_required", "{ended}");
     assert_eq!(ended["error"]["class"], "auth_required", "{ended}");
+    if let Some(recorder) = recorder {
+        recorder.record(State::SignInNeeded, "sign-in").await;
+    }
     assert!(
         routed.tokens().is_empty(),
         "a request went to the provider: {:?}",

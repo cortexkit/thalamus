@@ -2718,6 +2718,15 @@ export default function anthropicAuthStandIn(pi) {
     hosted.shutdown().await;
 }
 
+async fn account_wait_rig() -> Rig {
+    if std::env::var_os(crate::runner::test_account_wait_samples::RECORD_DIR).is_some() {
+        // A build-server snapshot may lack Git metadata. The test only uses the label
+        // to find the extension staged from this checkout in its private directory.
+        return rig_with_commit("012345678".into()).await;
+    }
+    rig().await
+}
+
 /// A Pi run whose auth plugin waits when routing doesn't answer (`refusals` and
 /// `waits_for_selection`), on a run that holds no account yet, while routing is silent:
 /// over the real extension and module the plugin is told to ask again after 1 s and then
@@ -2726,8 +2735,9 @@ export default function anthropicAuthStandIn(pi) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
 async fn real_hosted_pi_head_routing_silence_holds_the_first_request_until_routing_answers() {
+    use crate::runner::test_account_wait_samples::{Recorder, State};
     use std::sync::atomic::Ordering::Relaxed;
-    let rig = rig().await;
+    let rig = account_wait_rig().await;
     let package = rig
         .home
         .join("auth/node_modules/@cortexkit/pi-anthropic-auth");
@@ -2762,6 +2772,7 @@ export default function anthropicAuthStandIn(pi) {
     let hosted = rig.start().await;
     let core = rig.core();
     rig.adopt(&runner, false).await;
+    let recorder = Recorder::subscribe(&runner, &core, rig._dir.path()).await;
     let turn = open_tests::went_out(
         &runner,
         &core,
@@ -2792,6 +2803,9 @@ export default function anthropicAuthStandIn(pi) {
         status["awaits"]["reason"], "account_selection_unavailable",
         "{status}"
     );
+    if let Some(recorder) = recorder {
+        recorder.record(State::WaitingForAccount, "silent").await;
+    }
     *fake.answer.lock().unwrap() =
         Ok(json!({"account": {"account_id": "a", "credential_id": "c"}}));
     fake.unreachable.store(false, Relaxed);
@@ -2828,7 +2842,8 @@ export default function anthropicAuthStandIn(pi) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
 async fn real_hosted_pi_head_auth_required_ends_the_run_for_a_sign_in() {
-    let rig = rig().await;
+    use crate::runner::test_account_wait_samples::{Recorder, State};
+    let rig = account_wait_rig().await;
     let package = rig
         .home
         .join("auth/node_modules/@cortexkit/pi-anthropic-auth");
@@ -2857,6 +2872,7 @@ export default function anthropicAuthStandIn(pi) {
     let hosted = rig.start().await;
     let core = rig.core();
     rig.adopt(&runner, false).await;
+    let recorder = Recorder::subscribe(&runner, &core, rig._dir.path()).await;
     let turn = open_tests::went_out(
         &runner,
         &core,
@@ -2880,6 +2896,9 @@ export default function anthropicAuthStandIn(pi) {
         "{status}"
     );
     assert_eq!(status["error"]["class"], "auth_required", "{status}");
+    if let Some(recorder) = recorder {
+        recorder.record(State::SignInNeeded, "sign-in").await;
+    }
     let head = open_tests::call_as(&runner, &core, "session.head", json!({}))
         .await
         .unwrap();
