@@ -30,6 +30,11 @@ const hook: Make = (call) => createThalamus({ call });
 // The most the hook may hold a request that has nothing to ask for, at the 99th
 // percentile, in milliseconds.
 const BUDGET_MS = 10;
+// The first such request this process runs also compiles the hook's code paths for the
+// first time, once per OpenCode server process. Under 100 requests the 99th percentile
+// is simply the slowest request, so that one request is held to its own bound instead
+// of deciding the budget for the rest, and it is reported.
+const FIRST_BUDGET_MS = 25;
 
 for (const [where, dir] of [["committed", committed], ["local", local]] as const) {
   if (dir === undefined || !existsSync(dir)) continue;
@@ -40,6 +45,7 @@ for (const [where, dir] of [["committed", committed], ["local", local]] as const
     const different: string[] = [];
     const called: string[] = [];
     const held: number[] = [];
+    let first: number | undefined;
     // The largest request that went out unasked, in messages, and the hook's time for
     // the largest ones: the budget is for a long session, not only for the short ones.
     let largest = 0;
@@ -56,9 +62,12 @@ for (const [where, dir] of [["committed", committed], ["local", local]] as const
         const asked = found.reports[index].asked as { unasked_at_ms?: number } | undefined;
         if (typeof asked?.unasked_at_ms !== "number") return;
         unasked += 1;
-        held.push(render.hook_ms);
         largest = Math.max(largest, render.messages);
-        if (render.messages >= LARGE) large.push(render.hook_ms);
+        if (first === undefined) first = render.hook_ms;
+        else {
+          held.push(render.hook_ms);
+          if (render.messages >= LARGE) large.push(render.hook_ms);
+        }
         const routes = Object.entries(render.calls).map(([route, count]) => `${route} x${count}`);
         if (render.host_reads > 0) routes.push(`the session's rows x${render.host_reads}`);
         if (routes.length) called.push(`${session.name} request ${index + 1}: ${routes.join(", ")}`);
@@ -68,10 +77,11 @@ for (const [where, dir] of [["committed", committed], ["local", local]] as const
     assert.deepEqual(called.slice(0, 5), [], `${called.length} of ${unasked} unasked requests called someone while the hook held them`);
     assert.ok(unasked > 0, "no request went out without asking");
     held.sort((a, b) => a - b);
-    const at = (share: number) => held[Math.min(held.length - 1, Math.floor(held.length * share))];
+    const at = (share: number) => held.length ? held[Math.min(held.length - 1, Math.floor(held.length * share))] : 0;
     large.sort((a, b) => a - b);
-    const line = `${unasked} of ${same} requests went out without asking; hook time median ${at(0.5).toFixed(2)} ms, p99 ${at(0.99).toFixed(2)} ms, longest ${held.at(-1)!.toFixed(2)} ms`
+    const line = `${unasked} of ${same} requests went out without asking; the first took ${first!.toFixed(2)} ms; the rest: hook time median ${at(0.5).toFixed(2)} ms, p99 ${at(0.99).toFixed(2)} ms, longest ${(held.at(-1) ?? 0).toFixed(2)} ms`
       + `; largest request ${largest} messages, ${large.length} of ${LARGE} messages or more${large.length ? `, the slowest of those ${large.at(-1)!.toFixed(2)} ms` : ""}`;
+    assert.ok(first! <= FIRST_BUDGET_MS, line);
     assert.ok(at(0.99) <= BUDGET_MS, line);
     // The committed records hold a long session; a folder of local records need not.
     if (where === "committed") {
