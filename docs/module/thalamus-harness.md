@@ -15,7 +15,7 @@ It also:
 - backs up each agent head's history, so it can be rebuilt or moved to another computer;
 - keeps OpenCode 2 and hosted Pi running across a module restart, when that is allowed, so work in flight isn't cut.
 
-Several CortexKit modules work with it. Prefrontal Core sends each session its plan and turns, and supplies the plan for a Pi head when it attaches. Magic Context is the compaction provider. Routing chooses the account for each run, and Claustrum, the vault, holds the credentials. Tool providers serve the tools a plan names, and Fusiform's model catalog tells the module how each model treats its prompt cache. Astrocyte reads the sessions for billing. Engram keeps the backups of agent heads' history, and Entorhinal moves heads between computers.
+Several CortexKit modules work with it. The agent coordinator sends each session its plan and turns, and supplies the plan for a Pi head when it attaches. Magic Context manages each session's context. The routing module chooses the account for each run, and the vault holds the credentials. Tool providers serve the tools a plan names, and the model catalog tells the module each model's limits and how it treats its prompt cache. The billing module reads the sessions to count usage. The backup module keeps the backups of agent heads' history, and the agents module moves heads between computers.
 
 ## How to use it
 
@@ -96,7 +96,7 @@ It prints the version and the commit it was built from.
 
 ### OpenCode 2
 
-OpenCode 2 sessions share one server by default. With `opencode2.worker_server` on, new worker sessions get a separate server, which starts when needed and stops after two idle minutes. A session stays on the server it started on.
+The module is tested against OpenCode 2.4.3. OpenCode 2 sessions share one server by default. With `opencode2.worker_server` on, new worker sessions get a separate server, which starts when needed and stops after two idle minutes. A session stays on the server it started on.
 
 Each server runs with a private home, configuration, data and temporary folder, with project configuration and external skills switched off. Auth plugins listed by your deployment make the model requests, reading their accounts from the vault through the module. A model chosen in OpenCode's own interface is honoured.
 
@@ -114,9 +114,9 @@ Claude Code sessions stop on every module restart and start again on their sessi
 
 ### Linux, macOS and Windows
 
-All three harnesses run on Linux and macOS. On Linux and macOS the module can also reconnect to an upgraded daemon in place, keeping its hosts and sessions, unless its settings changed.
+All three harnesses run on Linux, macOS and Windows. On Linux and macOS the module can also reconnect to an upgraded daemon in place, keeping its hosts and sessions, unless its settings changed.
 
-On Windows, Claude Code runs as its native Windows executable, and the module keeps the process and everything it starts in a Windows Job Object, so closing the job ends them even if the module exits. Pi runs through `node.exe` and Pi's npm package (`dist\bundle\cli.js`), and needs Node 22.19 or newer for Pi 1.7.0. The vault connection the harnesses use is a named pipe on Windows instead of a socket.
+On Windows, the module keeps each harness process and everything it starts in a Windows Job Object, so closing the job ends them even if the module exits. Claude Code runs as its native Windows executable, and OpenCode 2 as its Windows build. Pi runs through `node.exe` and Pi's npm package (`dist\bundle\cli.js`), and needs Node 22.19 or newer for Pi 1.7.0. The vault connection the harnesses use is a named pipe on Windows instead of a socket.
 
 ## Security
 
