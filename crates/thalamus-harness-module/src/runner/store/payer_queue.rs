@@ -4,9 +4,9 @@
 //! - `harness_runner_payer_report`: OpenCode 2 and Pi `primary` reports waiting for the
 //!   transcript row their reply became ([`crate::payer::matching`]), per session in
 //!   arrival order, each with its request group.
-//! - `harness_runner_payer_awaiting`: Pi rows stored before their report arrived, by the
-//!   provider response id the report will carry, with the step key the row is recorded
-//!   under.
+//! - `harness_runner_payer_awaiting`: Pi rows stored before their report arrived, by
+//!   provider response id, and recent unmatched OpenCode errors with counts, by step
+//!   key under a reserved prefix. Both are pruned on the same waiting window.
 //! - `harness_runner_payer_outbox`: payer rows decided and not yet written to the payer
 //!   store, in the order they were decided. Keyed by attempt, not by session: a row
 //!   decided as its session retires is still written.
@@ -23,6 +23,7 @@ use crate::payer::{
 };
 use crate::runner::Runner;
 use cortexkit_role_llm_runner::cache::{Chain, Report as CacheReport};
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 #[cfg(test)]
@@ -35,6 +36,19 @@ const PI: &str = "pi";
 const OPENCODE: &str = "opencode";
 /// The feed name the Claude Code host's rows carry.
 const CLAUDE_CODE: &str = "claude-code";
+
+// OpenCode sessions never store Pi response keys. A prefix range on the existing
+// (session_ref, response_id) key keeps these lookups off the transcript and Pi rows.
+const OPENCODE_AWAITING_PREFIX: &str = "opencode-refusal-v1:";
+const OPENCODE_AWAITING_END: &str = "opencode-refusal-v1;";
+const OPENCODE_AWAITING_LIMIT: i64 = 8;
+
+/// Matching facts only; the step key is in the awaiting row's prefixed key.
+#[derive(Serialize, Deserialize)]
+struct AwaitingOpenCode {
+    counts: RowCounts,
+    response_id: Option<String>,
+}
 
 /// What the payer match knew about a stored step's cache facts.
 ///
@@ -174,6 +188,13 @@ impl Tx<'_> {
                     Row::row_less(report, harness, &session, kinds::FAILED_BEFORE_ROW)
                 };
                 self.payer_out(&[row])
+            }
+            Class::Primary
+                if harness == OPENCODE
+                    && report.is_refused_fallback()
+                    && self.opencode2_match_late_refusal(report, &session, now)? =>
+            {
+                Ok(())
             }
             // A finished session stores no more rows, so its report goes out as a leftover
             // now rather than wait for one.
@@ -392,6 +413,95 @@ impl Tx<'_> {
         self.payer_out(std::slice::from_ref(row))
     }
 
+    fn opencode2_remember_error(
+        &self,
+        mid: &str,
+        counts: RowCounts,
+        response_id: Option<&str>,
+        now: u64,
+    ) -> rusqlite::Result<()> {
+        let key = format!("{OPENCODE_AWAITING_PREFIX}{mid}");
+        let data = AwaitingOpenCode {
+            counts,
+            response_id: response_id.map(str::to_owned),
+        };
+        self.tx.execute(
+            "INSERT OR IGNORE INTO harness_runner_payer_awaiting(session_ref,response_id,step_ref,stored_at_ms)
+             VALUES (?1,?2,?3,?4)",
+            params![self.session_ref, key, super::encode(&data)?, now as i64],
+        )?;
+        self.tx.execute(
+            "DELETE FROM harness_runner_payer_awaiting WHERE session_ref=?1 AND response_id IN (
+                SELECT response_id FROM harness_runner_payer_awaiting
+                WHERE session_ref=?1 AND response_id>=?2 AND response_id<?3
+                ORDER BY stored_at_ms DESC,response_id DESC LIMIT -1 OFFSET ?4)",
+            params![
+                self.session_ref,
+                OPENCODE_AWAITING_PREFIX,
+                OPENCODE_AWAITING_END,
+                OPENCODE_AWAITING_LIMIT
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn opencode2_match_late_refusal(
+        &self,
+        report: &Report,
+        session: &str,
+        now: u64,
+    ) -> rusqlite::Result<bool> {
+        let cutoff = now.saturating_sub(crate::payer::WAIT_MS);
+        let mut query = self.tx.prepare(
+            "SELECT response_id,step_ref FROM harness_runner_payer_awaiting
+             WHERE session_ref=?1 AND response_id>=?2 AND response_id<?3 AND stored_at_ms>?4
+             ORDER BY stored_at_ms,response_id LIMIT ?5",
+        )?;
+        let rows = query.query_map(
+            params![
+                self.session_ref,
+                OPENCODE_AWAITING_PREFIX,
+                OPENCODE_AWAITING_END,
+                cutoff as i64,
+                OPENCODE_AWAITING_LIMIT
+            ],
+            |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
+        )?;
+        let mut agreed = None;
+        for row in rows {
+            let (key, data) = row?;
+            let data: AwaitingOpenCode = super::decode(&data)?;
+            if !matching::agrees(report, &data.counts) {
+                continue;
+            }
+            match report
+                .provider_response_id
+                .as_deref()
+                .zip(data.response_id.as_deref())
+            {
+                Some((reported, stored)) if reported == stored => {
+                    agreed = Some(key);
+                    break;
+                }
+                Some(_) => continue,
+                None if agreed.is_none() => agreed = Some(key),
+                None => {}
+            }
+        }
+        let Some(key) = agreed else {
+            return Ok(false);
+        };
+        let mid = &key[OPENCODE_AWAITING_PREFIX.len()..];
+        // The step's hint is already built. Tie only this send to the existing reply;
+        // other reports for the request can still be waiting for their own fate.
+        self.payer_out(&[Row::main(report, OPENCODE, session, Some(mid.to_owned()))])?;
+        self.tx.execute(
+            "DELETE FROM harness_runner_payer_awaiting WHERE session_ref=?1 AND response_id=?2",
+            params![self.session_ref, key],
+        )?;
+        Ok(true)
+    }
+
     fn opencode2_step(&self, payer: &Payer, mid: &str, row: &Value) -> rusqlite::Result<StepCache> {
         let groups = matching::groups(self.payer_queued()?);
         let response_id = row["provider_response_id"]
@@ -400,7 +510,11 @@ impl Tx<'_> {
         let reply_errored = !row["error"].is_null()
             || matches!(row["finish"].as_str(), Some("error" | "content-filter"));
         let row = RowCounts::opencode2(row);
-        match matching::on_row(&groups, &row, response_id, reply_errored) {
+        let decision = matching::on_row(&groups, &row, response_id, reply_errored);
+        if reply_errored && !row.is_zero() && !matches!(decision, Decision::Matched { .. }) {
+            self.opencode2_remember_error(mid, row, response_id, payer.now())?;
+        }
+        match decision {
             Decision::Nothing => Ok(StepCache::NoReport),
             Decision::Matched {
                 group,
@@ -471,7 +585,7 @@ impl Tx<'_> {
 
     /// Send the session's queued requests out as leftovers ([`crate::payer::matching`]):
     /// every one when `cutoff` is `None` (the session is done or retiring), otherwise
-    /// those whose newest report arrived at or before `cutoff`. Pi rows still waiting for
+    /// those whose newest report arrived at or before `cutoff`. Rows still waiting for
     /// their report are forgotten the same way.
     ///
     /// A request is not given up for its age while the run that made it is under way,
@@ -546,7 +660,7 @@ impl Tx<'_> {
         Ok(since.map(|since| since as u64))
     }
 
-    /// The sessions with queued reports or waiting Pi rows that may be due to go out:
+    /// The sessions with queued reports or waiting rows that may be due to go out:
     /// those with a report or a waiting row older than `cutoff`, and those that are done
     /// or no longer recorded. A report whose run is still under way is not due for its
     /// age ([`Tx::payer_flush`]), so a session waiting only on such reports costs no

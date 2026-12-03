@@ -218,7 +218,10 @@ deletion rule below.
   (OpenCode 2 by usage, Pi by the provider's response id), and every other
   kind goes out at once with its own `usage_json`. If a request had several physical
   sends, the one whose reply is stored takes the transcript row; other sends keep
-  their own usage. OpenCode's transcript model is the requested model; the matched
+  their own usage. An OpenCode refusal report can also match an already stored
+  errored reply with agreeing usage. The runner keeps only the eight most recent
+  unmatched errors with counts per session, for the same waiting window as Pi's
+  response IDs. OpenCode's transcript model is the requested model; the matched
   payer row keeps the serving model from the billing report.
   OpenCode 2 and Pi `main` rows carry SQL NULL in `usage_json` unless the billing
   report supplies both cache-write lifetime counts. With both present, the value is

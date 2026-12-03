@@ -13,10 +13,11 @@
 //!   The reply can be an earlier send: a failed retry can leave the original refusal
 //!   visible. When multiple sends agree, prefer the matching response id if known,
 //!   otherwise the latest attempt. Older groups are leftovers: requests that never got
-//!   a row (an abort, a cut stream), or a report that came after its row. Without
-//!   leftovers going out, one of them would shift every later match in the session by
-//!   one. When no group agrees, the oldest group's final report goes out without a
-//!   `step_ref`. Only refused attempts retain usage then, since the transcript supplies
+//!   a row (an abort, a cut stream), or a report that came after its row. An unmatched
+//!   errored reply with counts can still take a late refusal report during the waiting
+//!   window. An unresolved leftover group can shift later matches by one. When no group
+//!   agrees, the oldest group's final report goes out without a `step_ref`. Only
+//!   refused attempts retain usage then, since the transcript supplies
 //!   the counts for other replies. A row with no counts (a failed or stopped step) can
 //!   only take an eligible report from the queue's only group.
 //!   OpenCode 2.2.3 (`core/src/session/usage.ts`) stores non-cached input and separates
@@ -38,6 +39,7 @@
 //!   under way: a reply that ends in a tool call
 //!   is stored only when the call ends, which can be much later than the wait.
 use super::report::{kinds, Report, Row};
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 /// One report waiting in a session's queue.
@@ -57,7 +59,7 @@ pub(crate) struct Queued {
 
 /// A stored OpenCode 2 assistant row's counts (`tokens`), each 0 when the row doesn't
 /// give it.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct RowCounts {
     pub input: u64,
     pub output: u64,

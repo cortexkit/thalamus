@@ -743,6 +743,126 @@ fn pi_credited_refusal_keeps_usage_when_the_retry_joined_first() {
     assert_credited_refusal_replay("pi", "pi", [1, 0, 2], true);
 }
 
+#[test]
+fn opencode_a_late_refusal_counts_each_send_once() {
+    use crate::tests::payer_refusal::{read_payer_rows, NEXT_RELEASE};
+
+    for (case, retry_file, total, kind) in [
+        (
+            "credited-retry",
+            "02-credited-retry.json",
+            [20, 46, 282, 222],
+            "resend_first_attempt",
+        ),
+        (
+            "refused-no-retry",
+            "02-failed-retry.json",
+            [11, 17, 5, 222],
+            "main",
+        ),
+    ] {
+        let host = "oc2";
+        let (native, replies) = refusal_transcript(NEXT_RELEASE, host, case);
+        let (key, reply) = &replies[0];
+        let dir = NEXT_RELEASE.inputs(host, case);
+        let [refused, retry]: [Value; 2] = ["01-refused-attempt.json", retry_file]
+            .map(|file| serde_json::from_slice(&std::fs::read(dir.join(file)).unwrap()).unwrap());
+        let rig = rig();
+        let session = "late-refusal";
+        rig.session(session, "opencode2", &native);
+        rig.report(session, retry);
+        rig.stored(session, key, reply.clone());
+        rig.report(session, refused.clone());
+        rig.store.write(session, |tx| tx.payer_flush(None)).unwrap();
+        assert_eq!(rig.store.payer_drain(&rig.payer).unwrap(), 2, "{case}");
+
+        let rows = read_payer_rows(&rig.payer, &native);
+        let tokens = &reply["tokens"];
+        let mut billed = [
+            tokens["input"].as_u64().unwrap(),
+            tokens["output"].as_u64().unwrap(),
+            tokens["cache"]["read"].as_u64().unwrap(),
+            tokens["cache"]["write"].as_u64().unwrap(),
+        ];
+        for row in &rows {
+            if let Some(usage_json) = row["usage_json"].as_str() {
+                let usage: Value = serde_json::from_str(usage_json).unwrap();
+                for (sum, field) in billed.iter_mut().zip([
+                    "input_tokens",
+                    "output_tokens",
+                    "cached_input_tokens",
+                    "cache_write_tokens",
+                ]) {
+                    *sum += usage["usage"][field].as_u64().unwrap_or(0);
+                }
+            }
+        }
+        assert_eq!(billed, total, "{case}: transcript plus payer usage");
+
+        let refused_row = rows
+            .iter()
+            .find(|row| row["attempt_id"] == refused["attempt_id"])
+            .unwrap();
+        assert_eq!(refused_row["request_kind"], kind, "{case}");
+        assert_eq!(
+            refused_row["step_ref"].as_str(),
+            (kind == "main").then_some(key.as_str()),
+            "{case}"
+        );
+    }
+}
+
+#[test]
+fn opencode_late_refusal_lookup_is_bounded_and_expires() {
+    let rig = rig();
+    let session = "oc";
+    rig.session(session, "opencode2", "ses_1");
+    for i in 1..=9 {
+        rig.clock.store(1_000 + i, Ordering::SeqCst);
+        let mut row = opencode2_row(i, 1);
+        row["finish"] = json!("content-filter");
+        rig.stored(session, &format!("msg_{i}"), row);
+    }
+    rig.stored(session, "normal", opencode2_row(10, 1));
+
+    let waiting = || {
+        rig.store
+            .read(session, |tx| {
+                tx.tx.query_row(
+                    "SELECT COUNT(*) FROM harness_runner_payer_awaiting WHERE session_ref=?1",
+                    [session],
+                    |row| row.get::<_, i64>(0),
+                )
+            })
+            .unwrap()
+    };
+    assert_eq!(waiting(), 8);
+    // Drop the second row at the quiet-window boundary; the first was already evicted.
+    rig.clock
+        .store(1_002 + crate::payer::WAIT_MS, Ordering::SeqCst);
+    rig.store
+        .write(session, |tx| tx.payer_flush(Some(1_002)))
+        .unwrap();
+    assert_eq!(waiting(), 7);
+
+    for (id, input) in [("evicted", 1), ("expired", 2), ("match", 9), ("normal", 10)] {
+        let mut report = primary(
+            id,
+            1,
+            "completed",
+            Some(json!({"input": input, "output": 1})),
+        );
+        report["fallback"] = json!({"host_request_id": id, "role": "refused"});
+        rig.report(session, report);
+    }
+    assert_eq!(
+        kinds_of(&rig.outbox()),
+        owned(&[("match", "main", Some("msg_9"))])
+    );
+    assert_eq!(rig.queued(session), ["evicted", "expired", "normal"]);
+    assert_eq!(waiting(), 6);
+}
+
 /// Anthropic Auth 2.18.0 reports a refused send before it sends the retry, and a retry
 /// that fails before any response reports at once, so the two reports can reach the
 /// module in either order. 2.18.0's reports carry no `fallback` member: the retry
