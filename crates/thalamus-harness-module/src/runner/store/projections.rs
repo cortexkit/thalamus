@@ -177,6 +177,9 @@ impl Tx<'_> {
         run: &str,
         delivered: Option<&str>,
     ) -> rusqlite::Result<()> {
+        if self.keeps_pi_promotion_binding(mid, run)? {
+            return Ok(());
+        }
         self.bind_mid_owner(mid, run, delivered)?;
         let mut query = self.tx.prepare(&unowned_answer_sql())?;
         let entries = query

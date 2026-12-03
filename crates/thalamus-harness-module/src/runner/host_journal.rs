@@ -9,6 +9,7 @@
 //! session's history.
 use super::window::unreadable;
 use super::*;
+use std::collections::BTreeSet;
 use store::truncate::{CutOutcome, LineCut};
 
 /// Removed-entry facts retained while Pi streams the rest of a replacement. These
@@ -24,6 +25,20 @@ impl PiReplay {
     pub(crate) fn had(&self, lineage: &str, mid: &str) -> bool {
         self.lineage == lineage && self.removed.contains_key(mid)
     }
+}
+
+/// Entries on Pi's active journal path after a particular promotion trigger.
+pub(crate) struct PiPromotionEntries {
+    pub run_id: String,
+    pub resume: super::promote::PiResume,
+    pub mids: BTreeSet<String>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PiHostFacts<'a> {
+    pub publish: &'a (dyn Fn() + Send + Sync),
+    pub replay: &'a Mutex<PiReplay>,
+    pub promotion: Option<&'a PiPromotionEntries>,
 }
 
 /// Where a journal entry stands on a session's current history line.

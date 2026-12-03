@@ -2489,6 +2489,19 @@ impl Runner {
                     tx.needs_mid_owner(&ids.message_id.0, &send.run_id, delivery.as_deref())
                 })? {
                     self.store.write(session_ref, |tx| {
+                        if is_pi_promoted_steer(&session, send) {
+                            // Another observer may have reserved this delivery for its
+                            // successor while this pass was outside the session lock.
+                            let current = tx.send::<SendRecord>(&send.send_id)?;
+                            if !current.is_some_and(|current| {
+                                current.run_id == send.run_id && current.delivery_id == send.delivery_id
+                            }) || tx.keeps_pi_promotion_binding(&ids.message_id.0, &send.run_id)?
+                            {
+                                tracing::debug!(target: "runner", session = session_ref, send = %send.send_id, run = %send.run_id,
+                                    mid = %ids.message_id.0, "discarded a stale Pi promotion receipt binding");
+                                return Ok(());
+                            }
+                        }
                         tx.bind_mid_owner(&ids.message_id.0, &send.run_id, delivery.as_deref())
                     })?;
                 }
@@ -3081,7 +3094,12 @@ impl Runner {
                     if run.state != "active" {
                         continue;
                     }
-                    let latest_user = tx.latest_native_user_mid(&session.lineage, &run.run_id)?;
+                    let mut latest_user =
+                        tx.latest_native_user_mid(&session.lineage, &run.run_id)?;
+                    if latest_user.is_none() && session.harness == crate::pi_head::HARNESS {
+                        // The resumed turn uses the stored prompt without moving its index row.
+                        latest_user = tx.pi_resume_of(run)?.map(|resume| resume.mid);
+                    }
                     let asked = match &latest_user {
                         Some(mid) => tx.entry_ordinal(&session.lineage, mid)?,
                         None => None,

@@ -25,7 +25,7 @@ use cortexkit_role_llm_runner::{
 };
 
 /// A stored Pi user entry that will start a new turn without sending its words again.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct PiResume {
     pub mid: String,
     pub trigger: String,
@@ -68,15 +68,27 @@ impl Runner {
         &self,
         reference: &str,
     ) -> Result<Option<(String, PiResume)>, Error> {
+        self.pi_promotion_for(reference, false)
+    }
+
+    pub(crate) fn live_pi_promotion(
+        &self,
+        reference: &str,
+    ) -> Result<Option<(String, PiResume)>, Error> {
+        self.pi_promotion_for(reference, true)
+    }
+
+    fn pi_promotion_for(
+        &self,
+        reference: &str,
+        include_active: bool,
+    ) -> Result<Option<(String, PiResume)>, Error> {
         self.store.snapshot(reference, |tx| {
             for run in tx.live_runs::<RunRecord>()? {
-                if run.state != "pending" {
+                if run.state != "pending" && !(include_active && run.state == "active") {
                     continue;
                 }
-                if let Some(resume) = tx
-                    .send::<SendRecord>(&run.send_id)?
-                    .and_then(|send| send.ordered?.pi_resume)
-                {
+                if let Some(resume) = tx.pi_resume_of(&run)? {
                     return Ok(Some((run.run_id, resume)));
                 }
             }
@@ -85,7 +97,8 @@ impl Runner {
     }
 
     /// Reserve a successor in a transaction that already holds the original run's end.
-    /// The delivery stays landed; only ownership of its journal entry moves.
+    /// Keep the delivery landed and bind its message to the successor without moving
+    /// any entry already indexed under the old run.
     pub(super) fn reserve_pi_promotion_in(
         tx: &mut store::Tx<'_>,
         reference: &str,
@@ -131,7 +144,7 @@ impl Runner {
         let delivered = serde_json::to_string(&order::EntryDelivery::new(order::Mode::IdleStart))
             .expect("delivery JSON");
         tx.put_run_state(&run.run_id, &run)?;
-        tx.attribute_receipt(&session.lineage, mid, &run.run_id, Some(&delivered))?;
+        tx.bind_mid_owner(mid, &run.run_id, Some(&delivered))?;
         tx.put_send(&stored.send_id, &stored)?;
         tx.event(json!({"event": "send_requeued", "send_id": stored.send_id, "run_id": left}));
         Ok(true)
@@ -207,15 +220,14 @@ impl Runner {
             else {
                 return Ok(());
             };
-            let Some(order) = send.ordered.as_mut().filter(|order| {
-                order
-                    .pi_resume
-                    .as_ref()
-                    .is_some_and(|record| record.trigger == resume.trigger)
-            }) else {
+            if send
+                .ordered
+                .as_ref()
+                .and_then(|order| order.pi_resume.as_ref())
+                != Some(&resume)
+            {
                 return Ok(());
-            };
-            order.pi_resume = None;
+            }
             run.state = "active".into();
             run.start_message = Some(resume.mid);
             run.started_at = Some(now);

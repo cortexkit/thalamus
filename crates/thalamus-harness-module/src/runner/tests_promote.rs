@@ -537,7 +537,10 @@ async fn pi_with_a_stored_promoted_send(
     if let Some(content) = aborted_content {
         journal.push(
             json!({"type":"message", "id":PI_ABORTED_ENTRY, "parentId":mid,
-            "message":{"role":"assistant", "stopReason":"aborted", "content":content}}),
+            "timestamp":"2026-10-31T10:00:00.500Z",
+            "message":{"role":"assistant", "stopReason":"aborted", "content":content,
+                "provider":"test", "model":"pi-model", "timestamp":2,
+                "usage":{"input":0,"output":0,"cacheRead":0,"cacheWrite":0,"totalTokens":0}}}),
         );
     }
     std::fs::write(
@@ -619,6 +622,108 @@ async fn pi_reserves_the_successor_in_the_observation_that_ends_the_original_run
     assert!(stored.reconcile_deadline_ms.is_none());
     assert_eq!(resume.mid, mid);
     assert_eq!(user_rows_saying(&f, PI_PROMOTED_WORDS), 1);
+}
+
+#[tokio::test]
+async fn pi_counts_the_reply_after_a_promotion_trigger_for_the_successor() {
+    use crate::pi_head::open::{Endpoint, HealthLiveness};
+    use crate::pi_head::PiHeadHost;
+    use crate::runner::plan::UnavailableHeadPlan;
+    use std::{io::Write, sync::Arc};
+    use tokio::sync::oneshot;
+
+    let (f, binding, original, mid) = pi_with_a_stored_promoted_send(Some(json!([])), true).await;
+    let reference = binding.session_ref().unwrap();
+    let (resume_observation, stale) = {
+        // Keep one pass's view of the send on the old run while another reserves its successor.
+        let (asked, entered) = oneshot::channel();
+        let (go_on, resume) = oneshot::channel();
+        *f.host.pause_next_refused_prompt.lock().unwrap() = Some((asked, resume));
+        let runner = f.runner.clone();
+        let reference = reference.clone();
+        let stale = tokio::spawn(async move { runner.host_reported(&reference).await });
+        entered.await.unwrap();
+        (go_on, stale)
+    };
+    observe_pi_receipt(&f, &reference).await;
+    let (successor, resume) = f.runner.pending_pi_promotion(&reference).unwrap().unwrap();
+    resume_observation.send(()).unwrap();
+    stale.await.unwrap();
+    let owner_after_stale = f
+        .runner
+        .store
+        .read(&reference, |tx| tx.mid_owner(&mid))
+        .unwrap();
+
+    let endpoint = Endpoint::new(
+        f.runner.clone(),
+        Arc::new(PiHeadHost::new(f.ledger.clone()).unwrap()),
+        Arc::new(UnavailableHeadPlan),
+        Arc::new(HealthLiveness(Arc::default())),
+    );
+    let append = |row: Value| {
+        let mut journal = std::fs::OpenOptions::new()
+            .append(true)
+            .open(f._dir.path().join("pi.jsonl"))
+            .unwrap();
+        writeln!(journal, "{row}").unwrap();
+    };
+    append(
+        json!({"type":"custom_message", "id":"wake", "parentId":PI_ABORTED_ENTRY,
+        "customType":"thalamus_resume", "details":{"trigger":resume.trigger}}),
+    );
+    endpoint.take_in(&reference, false).await.unwrap();
+    f.runner
+        .confirm_pi_promotion_step(&reference)
+        .await
+        .unwrap();
+    let active = stored_pi_promotion(&f, &reference);
+    assert_eq!(active.ordered.unwrap().pi_resume.as_ref(), Some(&resume));
+    append(json!({"type":"message", "id":"final", "parentId":"wake",
+        "timestamp":"2026-10-31T10:00:01.000Z",
+        "message":{"role":"assistant", "stopReason":"stop",
+            "content":[{"type":"text", "text":"cf-after-boundary-2"}],
+            "provider":"test", "model":"pi-model", "timestamp":3,
+            "usage":{"input":10,"output":5,"cacheRead":0,"cacheWrite":0,"totalTokens":15}}}));
+    f.host.stop_turn(&f.host.only());
+    endpoint.take_in(&reference, false).await.unwrap();
+
+    let (prompt, aborted, reply, binding, run) = f
+        .runner
+        .store
+        .read(&reference, |tx| {
+            let lineage = &tx
+                .session::<crate::runner::SessionRecord>()?
+                .unwrap()
+                .lineage;
+            Ok((
+                tx.entry_index_by_mid(lineage, &mid)?.unwrap(),
+                tx.entry_index_by_mid(lineage, PI_ABORTED_ENTRY)?.unwrap(),
+                tx.entry_index_by_mid(lineage, "final")?.unwrap(),
+                tx.mid_owner(&mid)?.unwrap(),
+                tx.run_state::<RunRecord>(&successor)?.unwrap(),
+            ))
+        })
+        .unwrap();
+    assert_eq!(
+        reply.run_id.as_deref(),
+        Some(successor.as_str()),
+        "Pi's final reply must belong to the successor; the original is {original}; binding after stale observation: {owner_after_stale:?}"
+    );
+    assert_eq!(prompt.run_id.as_deref(), original.as_str());
+    assert_eq!(aborted.run_id.as_deref(), original.as_str());
+    assert_eq!(
+        owner_after_stale.unwrap().0,
+        successor,
+        "a stale receipt observation cannot return the binding to the canceled run"
+    );
+    assert_eq!(binding.0, successor);
+    assert_eq!(run.state, "completed");
+    assert!(stored_pi_promotion(&f, &reference)
+        .ordered
+        .unwrap()
+        .pi_resume
+        .is_none());
 }
 
 #[tokio::test(start_paused = true)]

@@ -566,6 +566,35 @@ impl Endpoint {
             .runner
             .waits_for_restart(reference)
             .map_err(|_| "shim_unavailable")?;
+        let promotion = if let Some((run_id, resume)) = self
+            .runner
+            .live_pi_promotion(reference)
+            .map_err(|_| "shim_unavailable")?
+        {
+            // Look from the stored prompt even when intake's cursor has passed the
+            // trigger, or a reconnect has rebuilt the reader from an indexed entry.
+            let mid = resume.mid.clone();
+            read(&reader.journal, move |journal| {
+                journal.path_after(Some(&mid))
+            })
+            .await?
+            .and_then(|rows| {
+                let mut rows = rows.into_iter();
+                rows.find(|row| {
+                    crate::pi_head::promotion_trigger(&row.entry) == Some(resume.trigger.as_str())
+                })?;
+                Some(crate::runner::host_journal::PiPromotionEntries {
+                    run_id,
+                    resume,
+                    mids: rows
+                        .filter(|row| counted(&row.entry))
+                        .filter_map(|row| id_of(&row.entry).map(str::to_owned))
+                        .collect(),
+                })
+            })
+        } else {
+            None
+        };
         loop {
             if !batch.entries.is_empty() {
                 after = Some(last_id(&batch)?);
@@ -619,6 +648,7 @@ impl Endpoint {
                     &reader.turn,
                     &mut turn,
                     &reader.replay,
+                    promotion.as_ref(),
                 )
                 .await?;
             if !batch.more {
@@ -831,6 +861,7 @@ impl Endpoint {
         known_turn: &Mutex<JournalTurn>,
         turn: &mut JournalTurn,
         replay: &Mutex<PiReplay>,
+        promotion: Option<&crate::runner::host_journal::PiPromotionEntries>,
     ) -> Result<bool, &'static str> {
         let mut messages = Vec::with_capacity(entries.len());
         for found in entries {
@@ -933,7 +964,17 @@ impl Endpoint {
             let publish = || *known_turn.lock().unwrap() = turn.clone();
             let ack = self
                 .runner
-                .batch_with_host_facts(reference, batch, replace, read_at, &publish, replay)
+                .batch_with_host_facts(
+                    reference,
+                    batch,
+                    replace,
+                    read_at,
+                    crate::runner::host_journal::PiHostFacts {
+                        publish: &publish,
+                        replay,
+                        promotion,
+                    },
+                )
                 .await?;
             stored |= !ack.assigned.is_empty();
             #[cfg(test)]

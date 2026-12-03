@@ -1,18 +1,16 @@
 //! Ordered native-window ingestion, shared by the bridge and pending-prefix drain.
 use super::dispatched_calls::DispatchMark;
+use super::host_journal::PiHostFacts;
 use super::window::unreadable;
 use super::{store, Runner};
 use crate::bridge::shim_v4::{Assigned, Batch, BatchAck, Step};
 use serde_json::{json, Value};
-use std::{collections::BTreeMap, sync::Mutex};
+use std::collections::BTreeMap;
 
 #[derive(Clone, Copy)]
 enum Observe<'a> {
     Default,
-    Publish(
-        &'a (dyn Fn() + Send + Sync),
-        &'a Mutex<super::host_journal::PiReplay>,
-    ),
+    Publish(PiHostFacts<'a>),
 }
 
 impl Runner {
@@ -84,8 +82,7 @@ impl Runner {
         batch: Batch,
         kept: Option<usize>,
         read_at: DispatchMark,
-        publish: &(dyn Fn() + Send + Sync),
-        replay: &Mutex<super::host_journal::PiReplay>,
+        facts: PiHostFacts<'_>,
     ) -> Result<BatchAck, &'static str> {
         let mut guard = Some(self.bridge_lock(session_ref).await?);
         let rewrite = kept.map(|count| super::lineage::PrefixRewrite {
@@ -95,7 +92,7 @@ impl Runner {
         Box::pin(self.batch_locked_inner(
             session_ref,
             batch,
-            Some(Observe::Publish(publish, replay)),
+            Some(Observe::Publish(facts)),
             &mut guard,
             rewrite,
             read_at,
@@ -253,7 +250,7 @@ impl Runner {
         // run. Usage/step marks, recorded calls and part numbers survive the cut separately
         // (store::truncate's module notes); they don't supply that reply's run.
         let replayed = match (moving.is_none(), observe) {
-            (true, Some(Observe::Publish(_, replay))) => {
+            (true, Some(Observe::Publish(PiHostFacts { replay, .. }))) => {
                 let replay = replay.lock().unwrap();
                 batch
                     .messages
@@ -404,7 +401,11 @@ impl Runner {
         let entry_host = self.host_for(&session).ok();
         let limit_marker =
             |message: &Value| entry_host.is_some_and(|host| host.is_limit_stop_entry(message));
-        let (mut current, fresh_users, mut active_run, limit_stop) = self
+        let promotion = match observe {
+            Some(Observe::Publish(facts)) => facts.promotion,
+            _ => None,
+        };
+        let (mut current, fresh_users, mut active_run, limit_stop, promotion_owners) = self
             .store
             .snapshot(session_ref, |tx| {
                 let current = match &moving {
@@ -458,7 +459,26 @@ impl Runner {
                 } else {
                     None
                 };
-                Ok((current, fresh, active_run, limit_stop))
+                let mut promotion_owners = BTreeMap::new();
+                if let Some(promotion) = promotion {
+                    if let Some(run) = tx
+                        .run_state::<super::RunRecord>(&promotion.run_id)?
+                        .filter(|run| !run.terminal() && run.lineage == session.lineage)
+                    {
+                        if tx.pi_resume_of(&run)?.as_ref() == Some(&promotion.resume) {
+                            for message in &batch.messages {
+                                if promotion.mids.contains(&message.mid) {
+                                    let owner = tx
+                                        .entry_index_by_mid(&session.lineage, &message.mid)?
+                                        .and_then(|entry| entry.run_id)
+                                        .unwrap_or_else(|| run.run_id.clone());
+                                    promotion_owners.insert(message.mid.as_str(), owner);
+                                }
+                            }
+                        }
+                    }
+                }
+                Ok((current, fresh, active_run, limit_stop, promotion_owners))
             })
             .map_err(unreadable!())?;
         // Turns the person types in their own app on a head are runs too (llm-runner,
@@ -510,7 +530,12 @@ impl Runner {
             }
             // A user row nobody took a turn with (a host's own switch note) belongs to the
             // run it happened in, as other rows do.
-            let owner = if entry.role == Some("user") && entry.turn {
+            let owner = if let Some(owner) = promotion_owners.get(m.mid.as_str()) {
+                // Pi's control entry is omitted from the transcript. Only journal
+                // entries after the matched trigger carry this separate owner hint.
+                current = Some(owner.clone());
+                current.clone()
+            } else if entry.role == Some("user") && entry.turn {
                 let earlier_run = restored(&m.mid).map(|removed| removed.run_id.clone());
                 let mut owner = match &earlier_run {
                     Some(run) => run.clone(),
@@ -983,7 +1008,10 @@ impl Runner {
                 self.store.window_changed(session_ref);
                 "window_ingest_failed"
             })?;
-        if let Some(Observe::Publish(publish, replay)) = observe {
+        if let Some(Observe::Publish(PiHostFacts {
+            publish, replay, ..
+        })) = observe
+        {
             if let Some((moving, _)) = moving {
                 *replay.lock().unwrap() = super::host_journal::PiReplay {
                     lineage: session.lineage.clone(),

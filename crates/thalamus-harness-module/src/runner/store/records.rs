@@ -545,6 +545,19 @@ impl Tx<'_> {
             .as_str()
             .filter(|state| !matches!(*state, "pending" | "active"))
         {
+            // Every run ending uses this write, including cancellation and host loss.
+            // Retire the promotion marker with its successor, not during intake.
+            if let Some(send_id) = value["send_id"].as_str().filter(|id| !id.is_empty()) {
+                let cleared = self.tx.execute(
+                    "UPDATE harness_runner_send SET record=json_remove(record,'$.ordered.pi_resume')
+                     WHERE session_ref=?1 AND send_id=?2 AND json_extract(record,'$.run_id')=?3
+                       AND json_type(record,'$.ordered.pi_resume')='object'",
+                    params![self.session_ref, send_id, id],
+                )?;
+                if cleared != 0 {
+                    self.notice_sends.borrow_mut().insert(send_id.to_owned());
+                }
+            }
             self.finished_runs.borrow_mut().insert(
                 id.to_owned(),
                 crate::routing::RunEnd {
@@ -1351,6 +1364,27 @@ impl Tx<'_> {
     ) -> rusqlite::Result<Option<(String, Option<String>)>> {
         self.tx.query_row("SELECT run_id,delivered_as FROM harness_runner_mid_owner WHERE session_ref=?1 AND mid=?2",params![self.session_ref,mid],|row| Ok((row.get(0)?,row.get(1)?))).optional()
     }
+
+    /// The promotion marker belonging to this run's own send, if still retained.
+    pub(in crate::runner) fn pi_resume_of(
+        &self,
+        run: &crate::runner::RunRecord,
+    ) -> rusqlite::Result<Option<crate::runner::promote::PiResume>> {
+        if run.send_id.is_empty() {
+            return Ok(None);
+        }
+        self.tx
+            .query_row(
+                "SELECT record -> '$.ordered.pi_resume' FROM harness_runner_send
+             WHERE session_ref=?1 AND send_id=?2 AND json_extract(record,'$.run_id')=?3
+               AND json_type(record,'$.ordered.pi_resume')='object'",
+                params![self.session_ref, run.send_id, run.run_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .map(|raw| parse(&raw, Kind::Send))
+            .transpose()
+    }
     pub(crate) fn needs_mid_owner(
         &self,
         mid: &str,
@@ -1520,8 +1554,34 @@ impl Tx<'_> {
         run: &str,
         delivered: Option<&str>,
     ) -> rusqlite::Result<()> {
+        if self.keeps_pi_promotion_binding(mid, run)? {
+            return Ok(());
+        }
         self.tx.execute("INSERT INTO harness_runner_mid_owner(session_ref,mid,run_id,delivered_as) VALUES (?1,?2,?3,?4) ON CONFLICT(session_ref,mid) DO UPDATE SET run_id=excluded.run_id,delivered_as=COALESCE(excluded.delivered_as,delivered_as) WHERE run_id IS NOT excluded.run_id OR (?4 IS NOT NULL AND delivered_as IS NOT ?4)",params![self.session_ref,mid,run,delivered])?;
         Ok(())
+    }
+
+    /// A terminal run cannot take back the prompt of a live Pi promotion successor.
+    pub(in crate::runner) fn keeps_pi_promotion_binding(
+        &self,
+        mid: &str,
+        run: &str,
+    ) -> rusqlite::Result<bool> {
+        let Some((owner, _)) = self.mid_owner(mid)?.filter(|(owner, _)| owner != run) else {
+            return Ok(false);
+        };
+        let Some(successor) = self
+            .run_state::<crate::runner::RunRecord>(&owner)?
+            .filter(|run| !run.terminal())
+        else {
+            return Ok(false);
+        };
+        Ok(self
+            .pi_resume_of(&successor)?
+            .is_some_and(|resume| resume.mid == mid)
+            && self
+                .run_state::<crate::runner::RunRecord>(run)?
+                .is_some_and(|old| old.terminal()))
     }
     pub(crate) fn window_landings(
         &self,
