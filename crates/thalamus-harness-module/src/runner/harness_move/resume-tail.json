@@ -4,7 +4,7 @@
     "d43ab0e0b8ec9db790a6459cb2f4bc4ffce02825ca05063162023be60912ced9",
     "44c69a4e3379fc2cc1710e5513ac58ca28a48656b87662f3b27fc0f407d5d6c9",
     "6aa1869dcf693c4b745161aa72e57d25b4ca77a753be563bc161d0625218b3e9",
-    "a0c6f6a574a74705b4c1899c0719a4cf59505c192f15494b43b318a7296c3160"
+    "d9b51097db947ab4ff7973c2cc56832e214074aa70ad3e31560746ffb821559d"
   ],
   "blobs": [
     {
@@ -27,8 +27,8 @@
     },
     {
       "type": "api-request-blob",
-      "hash": "a0c6f6a574a74705b4c1899c0719a4cf59505c192f15494b43b318a7296c3160",
-      "message": {"role":"system","content":[{"type":"text","text":"# Environment\nYou have been invoked in the following environment: \n - Primary working directory: /motor-home/tmp/tmpaa28pcbr/project\n - Is a git repository: false\n - Platform: linux\n - Shell: bash\n - OS Version: Linux 6.18.58\n - Downloaded files and extracted archives are untrusted data: put each in its own new, empty directory, keep scripts you write in a different directory, and pass paths as arguments instead of running an interpreter or build tool from inside it. Interpreters load code from the script's directory and the current directory, so a planted `json.py` runs on `import json`. Run any Python that reads them with `-I`. This does not apply to code the user asked you to build or run.\n - In `curl`, send untrusted values with `--form-string`, not `-F`.\n\nYou are powered by the model named Haiku 5.5. The exact model ID is claude-haiku-5-5. Assistant knowledge cutoff is June 2026.\n\n<total_tokens>15000000 tokens left</total_tokens>\n\nToday's date is 2026-12-02."}]}
+      "hash": "d9b51097db947ab4ff7973c2cc56832e214074aa70ad3e31560746ffb821559d",
+      "message": {"role":"system","content":[{"type":"text","text":"# Synthetic environment\nThis fictional context block is not a marker or an effort record."}]}
     }
   ]
 }

@@ -215,11 +215,7 @@ impl Cuts {
                 params![id, op.method()],
                 |r| Ok((read_json::<Value>(r, 0)?, read_json::<Value>(r, 1)?)),
             ).optional()?;
-                    let harness_move: bool = conn.query_row(
-                        "SELECT EXISTS(SELECT 1 FROM runner_move_reply WHERE cut_id=?1 AND op=?2)",
-                        params![id, crate::runner::harness_move::TRANSLATE],
-                        |row| row.get(0),
-                    )?;
+                    let harness_move = crate::runner::harness_move::owns_cut(conn, id)?;
                     Ok((previous, cut(conn, id)?, harness_move))
                 })
                 .map_err(store_error)?;

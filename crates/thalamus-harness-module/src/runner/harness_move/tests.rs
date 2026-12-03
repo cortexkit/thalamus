@@ -37,7 +37,12 @@ fn map_with_rides(
     mut rides: BTreeMap<String, BTreeMap<String, String>>,
 ) -> (Finished, Vec<u8>) {
     let mut bytes = Vec::new();
-    let mut transcript = Transcript::new(&mut bytes, Uuid::nil(), "/synthetic", 42);
+    let mut transcript = Transcript::new(
+        &mut bytes,
+        Uuid::nil(),
+        "/synthetic",
+        MoveList::new(42, spool::Spool::memory()),
+    );
     let mut mapping = Mapping::default();
     for (i, row) in rows.iter().enumerate() {
         let source = Source {
@@ -45,7 +50,10 @@ fn map_with_rides(
             ordinal: i as u64 + 1,
         };
         let suffixes = rides.remove(&source.mid).unwrap_or_default();
-        for mapped in mapping.push(source, row, suffixes).unwrap() {
+        for mapped in mapping
+            .push(source, row, suffixes, transcript.spool())
+            .unwrap()
+        {
             transcript.push(mapped).unwrap();
         }
     }
@@ -274,6 +282,10 @@ fn harness_move_resume_keeps_the_native_effort_frame_out_of_the_moved_ordinals_o
     let captured: Value = serde_json::from_str(include_str!("resume-tail.json")).unwrap();
     let tail: Vec<String> = serde_json::from_value(captured["tail"].clone()).unwrap();
     let blobs = captured["blobs"].as_array().unwrap();
+    assert_eq!(
+        blobs[2]["message"]["content"][0]["text"],
+        "# Synthetic environment\nThis fictional context block is not a marker or an effort record."
+    );
     for blob in blobs {
         assert_eq!(
             message_hash(&blob["message"]),
@@ -454,6 +466,7 @@ fn harness_move_resumes_partial_publication_without_replacing_an_occupied_path()
         id: Uuid::new_v4(),
         destination: "synthetic".into(),
         folder: "/synthetic".into(),
+        claude_project: Some("/synthetic".into()),
         project: None,
         agent: "synthetic-agent".into(),
         setup: Setup {
@@ -465,20 +478,332 @@ fn harness_move_resumes_partial_publication_without_replacing_an_occupied_path()
     files.prepare().unwrap();
     files::write(&files.staged_file, &json!({"synthetic":"journal"})).unwrap();
     files::write(&files.staged_list, &json!({"synthetic":"move list"})).unwrap();
-    let journal = files::digest(&files.staged_file).unwrap();
-    let list = files::digest(&files.staged_list).unwrap();
+    let deadline = std::time::Instant::now() + STAGING_BUDGET;
+    let journal = files::Seal::record(&files.staged_file, deadline).unwrap();
+    let list = files::Seal::record(&files.staged_list, deadline).unwrap();
     let file = files.file.as_ref().unwrap();
     std::fs::write(file, b"unrelated").unwrap();
     assert!(files.publish(&journal, &list).is_err());
     assert_eq!(std::fs::read(file).unwrap(), b"unrelated");
     assert!(!files.list.exists());
     std::fs::remove_file(file).unwrap();
+    // Matching bytes do not make a separately created file ours to remove.
+    std::fs::copy(&files.staged_file, file).unwrap();
+    assert!(files.publish(&journal, &list).is_err());
+    assert!(files.discard(Some((&journal, &list))).is_err());
+    assert!(file.exists());
+    std::fs::remove_file(file).unwrap();
     // The failed process linked the journal, but had not linked the move list.
     std::fs::hard_link(&files.staged_file, file).unwrap();
     files.publish(&journal, &list).unwrap();
-    assert_eq!(files::digest(&files.list).unwrap(), list);
+    assert!(list.open(&files.list).is_ok());
     files.discard(Some((&journal, &list))).unwrap();
     assert!(!file.exists() && !files.list.exists());
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn harness_move_claude_attachment_uses_canonical_folder_and_requires_its_journal() {
+    use crate::runner::store::harness_content::ContentLocator;
+
+    let (f, _, request) = source(false).await;
+    let root = f._dir.path();
+    let project = root.join("actual-project");
+    let alias = root.join("project-alias");
+    std::fs::create_dir(&project).unwrap();
+    std::os::unix::fs::symlink(&project, &alias).unwrap();
+    let mut session = f.runner.session(&request.session_ref).unwrap().unwrap();
+    session.project_root = alias.to_str().unwrap().into();
+    session.launch.project_root = session.project_root.clone();
+    f.runner
+        .store
+        .write(&request.session_ref, |tx| {
+            tx.put_session(&session, f.runner.now())
+        })
+        .unwrap();
+    f.runner.set_harness_move_root(root.to_path_buf());
+    let (head, intent, _, _) = f
+        .runner
+        .freeze_translation(Direction::ToClaude, &request)
+        .unwrap();
+    let files = Files::new(root, &intent);
+    let ready = f
+        .runner
+        .stage_translation(&files, &head, &request.session_ref, &intent)
+        .await
+        .unwrap();
+    f.runner
+        .publish_translation(&head, &files, &intent, &ready)
+        .await
+        .unwrap();
+    let expected = crate::claude_code::process::session_file(
+        &root.join("claude-code/sessions").join(intent.native()),
+        &project.canonicalize().unwrap(),
+        intent.id,
+    );
+    assert_eq!(files.file.as_deref(), Some(expected.as_path()));
+    let locator = ContentLocator::ClaudeCode {
+        file: expected.clone(),
+        session: intent.native(),
+    };
+    f.runner
+        .validate_claude_move_attachment(&intent, &ready, Some(&locator))
+        .await
+        .unwrap();
+    std::fs::remove_file(expected).unwrap();
+    let refusal = f
+        .runner
+        .validate_claude_move_attachment(&intent, &ready, Some(&locator))
+        .await
+        .unwrap_err();
+    assert!(
+        refusal.message.contains("abort is still available"),
+        "{refusal:?}"
+    );
+    assert_eq!(
+        f.runner
+            .abort_translation(Abort {
+                session_ref: request.session_ref
+            })
+            .await
+            .unwrap(),
+        json!({"aborted":true})
+    );
+}
+
+#[tokio::test]
+async fn harness_move_refuses_modified_staging_before_the_first_link() {
+    let (f, _, request) = source(false).await;
+    f.runner.set_harness_move_root(f._dir.path().to_path_buf());
+    let (head, intent, _, _) = f
+        .runner
+        .freeze_translation(Direction::ToClaude, &request)
+        .unwrap();
+    let files = Files::new(f._dir.path(), &intent);
+    let ready = f
+        .runner
+        .stage_translation(&files, &head, &request.session_ref, &intent)
+        .await
+        .unwrap();
+    let journal = std::fs::read(&files.staged_file).unwrap();
+    let list = std::fs::read(&files.staged_list).unwrap();
+    let mut changed_list: Value = serde_json::from_slice(&list).unwrap();
+    changed_list["newest"]["mid"] = json!("changed-tail");
+    for (path, changed, original) in [
+        (&files.staged_file, b"{}\n".to_vec(), &journal),
+        (
+            &files.staged_list,
+            serde_json::to_vec(&changed_list).unwrap(),
+            &list,
+        ),
+    ] {
+        std::fs::write(path, changed).unwrap();
+        let refusal = f
+            .runner
+            .publish_translation(&head, &files, &intent, &ready)
+            .await
+            .unwrap_err();
+        assert!(refusal.message.contains("recorded digest"), "{refusal:?}");
+        assert!(!files.file.as_ref().unwrap().exists());
+        assert!(!files.list.exists());
+        std::fs::write(path, original).unwrap();
+    }
+    f.runner
+        .publish_translation(&head, &files, &intent, &ready)
+        .await
+        .unwrap();
+    let reply = f
+        .runner
+        .abort_translation(Abort {
+            session_ref: request.session_ref.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(reply, json!({"aborted":true}));
+    assert!(f.runner.store.cuts.gate.check(&request.session_ref).is_ok());
+    assert!(!files.file.unwrap().exists() && !files.list.exists());
+}
+
+#[tokio::test]
+async fn harness_move_unpublished_staging_failure_thaws_in_the_same_call() {
+    for disk in [false, true] {
+        let (f, _, request) = source(false).await;
+        f.runner.set_harness_move_root(f._dir.path().to_path_buf());
+        let (head, intent, _, _) = f
+            .runner
+            .freeze_translation(Direction::ToClaude, &request)
+            .unwrap();
+        let files = Files::new(f._dir.path(), &intent);
+        if disk {
+            let parent = files.staged_file.parent().unwrap();
+            std::fs::create_dir_all(parent.parent().unwrap()).unwrap();
+            std::fs::write(parent, b"not a directory").unwrap();
+        } else {
+            f.host.forget();
+        }
+        let refusal = f
+            .runner
+            .stage_translation(&files, &head, &request.session_ref, &intent)
+            .await
+            .err()
+            .unwrap();
+        assert!(
+            refusal
+                .message
+                .contains(if disk { "not a directory" } else { "message" }),
+            "{refusal:?}"
+        );
+        assert!(refusal.message.contains("source was thawed"), "{refusal:?}");
+        assert!(f.runner.store.cuts.gate.check(&request.session_ref).is_ok());
+        assert!(f
+            .store
+            .with_read(|tx| state::at_source(tx, &request.session_ref))
+            .unwrap()
+            .is_none());
+        assert!(!files.file.unwrap().exists() && !files.list.exists());
+    }
+}
+
+#[tokio::test]
+async fn harness_move_abort_requires_opencode_only_after_import_may_have_reached_it() {
+    for ambiguous in [false, true] {
+        let (f, _, request) = source_in(Direction::ToOpenCode, false).await;
+        f.runner.set_harness_move_root(f._dir.path().to_path_buf());
+        let (head, intent, _, _) = f
+            .runner
+            .freeze_translation(Direction::ToOpenCode, &request)
+            .unwrap();
+        let ready = Ready {
+            journal: files::Seal::default(),
+            list: files::Seal::default(),
+            spool: String::new(),
+            cut: "msg_cut".into(),
+            tail: transcript::Position {
+                mid: "msg_tail".into(),
+                ordinal: 2,
+                digest: None,
+            },
+            numbers: None,
+            tag_floor: 0,
+            import_may_have_reached_host: ambiguous,
+        };
+        assert_eq!(head.session.harness, HARNESS);
+        f.store
+            .with_conn_fenced(|tx| state::stage(tx, &intent, Phase::Ready, Some(ready)))
+            .unwrap();
+        let abort = f
+            .runner
+            .abort_translation(Abort {
+                session_ref: request.session_ref.clone(),
+            })
+            .await;
+        if ambiguous {
+            let refusal = abort.unwrap_err();
+            assert!(
+                refusal.message.contains("OpenCode 2 host is not enabled"),
+                "{refusal:?}"
+            );
+            assert!(f
+                .runner
+                .store
+                .cuts
+                .gate
+                .check(&request.session_ref)
+                .is_err());
+            let (_, phase, _) = f
+                .store
+                .with_read(|tx| state::at_source(tx, &request.session_ref))
+                .unwrap()
+                .unwrap();
+            assert!(matches!(phase, Phase::Aborting));
+        } else {
+            assert_eq!(abort.unwrap(), json!({"aborted":true}));
+            assert!(f.runner.store.cuts.gate.check(&request.session_ref).is_ok());
+        }
+    }
+}
+
+#[tokio::test]
+async fn harness_move_release_erases_only_the_committed_source_and_its_list() {
+    use std::sync::atomic::Ordering;
+
+    let (f, binding, request) = source(false).await;
+    f.runner.set_harness_move_root(f._dir.path().to_path_buf());
+    let (head, intent, _, _) = f
+        .runner
+        .freeze_translation(Direction::ToClaude, &request)
+        .unwrap();
+    let files = Files::new(f._dir.path(), &intent);
+    let ready = f
+        .runner
+        .stage_translation(&files, &head, &request.session_ref, &intent)
+        .await
+        .unwrap();
+    f.runner
+        .publish_translation(&head, &files, &intent, &ready)
+        .await
+        .unwrap();
+    let mut destination = head.session.clone();
+    destination.harness = HARNESS.into();
+    destination.session = intent.native();
+    destination.host = None;
+    f.runner
+        .store
+        .write(&intent.destination, |tx| {
+            tx.put_session(&destination, f.runner.now())?;
+            assert!(runner_snapshot::take_pending(tx.tx, &intent.destination).unwrap());
+            state::commit(tx.tx, &intent)
+        })
+        .unwrap();
+    let destination_state = || {
+        f.runner
+            .store
+            .read(&intent.destination, |tx| {
+                Ok(runner_snapshot::snapshot(tx.tx, &intent.destination))
+            })
+            .unwrap()
+            .unwrap()
+    };
+    let before = destination_state();
+    f.host
+        .retirement_reader_ready
+        .store(false, Ordering::SeqCst);
+    assert_eq!(
+        f.call(&binding, "session.release", json!({}))
+            .await
+            .unwrap()["state"],
+        "pending"
+    );
+    assert!(files.list.exists());
+    assert!(f
+        .runner
+        .store
+        .cuts
+        .gate
+        .check(&request.session_ref)
+        .is_err());
+
+    f.host.retirement_reader_ready.store(true, Ordering::SeqCst);
+    assert_eq!(
+        f.call(&binding, "session.release", json!({}))
+            .await
+            .unwrap()["state"],
+        "deleted"
+    );
+    assert!(!files.list.exists());
+    assert!(files.file.unwrap().exists());
+    assert_eq!(destination_state(), before);
+    assert!(!f
+        .store
+        .with_read(|tx| state::owns_cut(tx, &intent.cut_id()))
+        .unwrap());
+    assert!(f
+        .runner
+        .session(&request.session_ref)
+        .unwrap()
+        .unwrap()
+        .expired_at
+        .is_some());
 }
 
 fn record_refusal(code: &str, refusal: &Refusal) {
@@ -495,8 +820,14 @@ fn record_refusal(code: &str, refusal: &Refusal) {
 }
 
 async fn source(active: bool) -> (Fixture, Binding, Translate) {
-    let f = fixture();
-    let binding = owner();
+    source_in(Direction::ToClaude, active).await
+}
+
+async fn source_in(direction: Direction, active: bool) -> (Fixture, Binding, Translate) {
+    let f = crate::runner::stand_in::fixture_for(direction.source());
+    let mut binding = owner();
+    binding.identity = subc_protocol::BindIdentity::new(direction.source(), "s1");
+    binding.set_folder(f._dir.path().to_str().unwrap());
     let reference = binding.session_ref().unwrap();
     Box::pin(f.call(&binding, "session.send", send("First turn", "test-first")))
         .await
@@ -512,7 +843,21 @@ async fn source(active: bool) -> (Fixture, Binding, Translate) {
         Some(serde_json::from_value(json!({"provider":"magic-context","preset":"head"})).unwrap());
     f.runner
         .store
-        .write(&reference, |tx| tx.put_session(&record, f.runner.now()))
+        .write(&reference, |tx| {
+            if direction == Direction::ToOpenCode && !active {
+                // The stand-in answers in the OpenCode row format. Settle its fake
+                // delivery directly instead of asking the Claude intake to read it.
+                for mut run in tx.live_runs::<crate::runner::RunRecord>()? {
+                    run.state = "completed".into();
+                    tx.put_run(&run.run_id, &run)?;
+                }
+                for mut send in tx.live_sends::<SendRecord>()? {
+                    send.state = SendState::Expired;
+                    tx.put_send(&send.send_id, &send)?;
+                }
+            }
+            tx.put_session(&record, f.runner.now())
+        })
         .unwrap();
     let newest = f
         .runner
@@ -525,7 +870,7 @@ async fn source(active: bool) -> (Fixture, Binding, Translate) {
         binding,
         Translate {
             session_ref: reference,
-            to: HARNESS.into(),
+            to: direction.target().into(),
             model: target_model(),
             through_mid: newest,
             dry_run: false,
@@ -555,7 +900,7 @@ async fn map_reverse(rows: &[Option<Value>]) -> (Value, Value) {
         Uuid::nil(),
         &source,
         &request.model,
-        42,
+        MoveList::new(42, spool::Spool::memory()),
     )
     .unwrap();
     for (i, body) in rows.iter().enumerate() {
@@ -585,7 +930,7 @@ fn claude_call(id: &str) -> Option<Value> {
 
 #[tokio::test]
 async fn harness_move_reverse_parked_journal_reads_at_most_one_index_page() {
-    let rows = (0..3 * SOURCE_PAGE)
+    let rows = (0..128 * SOURCE_PAGE)
         .map(|i| {
             assistant(
                 "anthropic",
@@ -612,18 +957,123 @@ async fn harness_move_reverse_parked_journal_reads_at_most_one_index_page() {
             session: Uuid::nil().to_string(),
         },
     );
-    let journal = ParkedJournal::open(&session).unwrap();
+    let sources = crate::runner::store::harness_content::ContentSources::default();
+    let journal = ParkedJournal::open(&request.session_ref, &session, &sources).unwrap();
+    assert_eq!(journal.0.journal_read_bytes(), (0, 0));
     let error = journal.rows(mids.clone()).await.unwrap_err();
     assert!(error.message.contains("exceeds one source index page"));
 
-    for (page, mids) in mids.chunks(SOURCE_PAGE).enumerate() {
-        let rows = journal.rows(mids.to_vec()).await.unwrap();
+    for (page, mids) in mids.chunks(SOURCE_PAGE).take(3).enumerate() {
+        let reader = ParkedJournal::open(&request.session_ref, &session, &sources).unwrap();
+        let rows = reader.rows(mids.to_vec()).await.unwrap();
         assert_eq!(rows.len(), SOURCE_PAGE);
         assert_eq!(
             rows[&mids[0]]["message"]["content"][0]["text"],
             format!("answer {}", page * SOURCE_PAGE)
         );
     }
+    let (scan, bodies) = journal.0.journal_read_bytes();
+    assert_eq!(scan, bytes.len() as u64, "one cold index scan");
+    assert!(
+        bodies > 0 && bodies < scan / 8,
+        "the three pages read {bodies} body bytes after scanning {scan}"
+    );
+    eprintln!("HARNESS_MOVE_PARKED_JOURNAL_BYTES scan={scan} bodies={bodies} pages=3");
+}
+
+#[tokio::test]
+async fn harness_move_display_pages_leave_the_writer_available_to_other_heads() {
+    let (f, _, request) = source(false).await;
+    let spool = spool::Spool::temporary(f._dir.path()).unwrap();
+    spool.finish(0, &None).unwrap();
+    let facts = json!({"dialect":"1.0","catalog_digest":"c".repeat(64)}).to_string();
+    f.runner
+        .store
+        .write(&request.session_ref, |tx| {
+            for id in 0..300 {
+                tx.tx.execute(
+                    "INSERT INTO harness_runner_imported_display VALUES (?1,'rich_ui',?2,?3)",
+                    rusqlite::params![request.session_ref, id.to_string(), facts],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    f.runner
+        .store
+        .read(&request.session_ref, |tx| {
+            spool.collect_facts(tx.tx, &request.session_ref)
+        })
+        .unwrap();
+    let stage = "synthetic-unadmitted-destination";
+    let other = "synthetic-unrelated-session";
+    let (entered, entered_rx) = std::sync::mpsc::channel();
+    let (written, written_rx) = std::sync::mpsc::channel();
+    let writer_store = f.runner.store.clone();
+    let writer = std::thread::spawn(move || {
+        entered_rx.recv().unwrap();
+        writer_store.write(other, |tx| {
+            tx.tx.execute("INSERT INTO harness_runner_imported_display VALUES (?1,'rich_ui','other','{}')", [other])
+        }).unwrap();
+        written.send(()).unwrap();
+    });
+    let mut pages = 0;
+    spool
+        .publish_display(&f.runner.store, stage, || {
+            pages += 1;
+            if pages == 1 {
+                entered.send(()).unwrap();
+                written_rx
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .unwrap();
+            }
+        })
+        .unwrap();
+    writer.join().unwrap();
+    assert_eq!(pages, 3);
+    assert!(f.runner.session(stage).unwrap().is_none());
+    eprintln!("HARNESS_MOVE_DISPLAY_FACT_PAGES {pages}; unrelated writer committed while publication was paused");
+}
+
+#[test]
+fn harness_move_refuses_a_merged_claude_row_before_it_exceeds_the_line_limit() {
+    let list = MoveList::new(0, spool::Spool::memory());
+    let mut mapping = Mapping::default();
+    let chunk = user(&"a".repeat(1024 * 1024));
+    for ordinal in 1..128 {
+        let rows = mapping
+            .push(
+                Source {
+                    mid: format!("row-{ordinal}"),
+                    ordinal,
+                },
+                &chunk,
+                BTreeMap::new(),
+                &list.messages,
+            )
+            .unwrap();
+        assert!(rows.is_empty());
+    }
+    let error = mapping
+        .push(
+            Source {
+                mid: "overflow".into(),
+                ordinal: 128,
+            },
+            &chunk,
+            BTreeMap::new(),
+            &list.messages,
+        )
+        .err()
+        .unwrap();
+    assert_eq!(
+        error,
+        "merged Claude Code user row would exceed the journal line limit"
+    );
+    assert!(list.newest.is_none());
+    eprintln!(
+        "HARNESS_MOVE_MERGED_ROW refused at 128 consecutive 1 MiB users before native output"
+    );
 }
 
 #[tokio::test]
@@ -631,11 +1081,12 @@ async fn harness_move_reverse_seeds_part_numbers_without_claiming_intake() {
     let (f, _, request) = source(false).await;
     let session = f.runner.session(&request.session_ref).unwrap().unwrap();
     let setup = Setup::source(&session, &request.model).unwrap();
-    let intent = Intent::new(&session, Direction::ToOpenCode, setup);
+    let intent = Intent::new(&session, Direction::ToOpenCode, setup).unwrap();
     let newest = "msg_still_in_the_host";
     let ready = Ready {
-        journal: String::new(),
-        list: String::new(),
+        journal: files::Seal::default(),
+        list: files::Seal::default(),
+        spool: String::new(),
         cut: "msg_cut".into(),
         tail: transcript::Position {
             mid: newest.into(),
@@ -644,6 +1095,7 @@ async fn harness_move_reverse_seeds_part_numbers_without_claiming_intake() {
         },
         numbers: Some((19, 19)),
         tag_floor: 19,
+        import_may_have_reached_host: false,
     };
     f.runner.store.cuts.db.with_conn_fenced(|tx| {
         let args = rusqlite::params![intent.destination, newest];
@@ -660,6 +1112,274 @@ async fn harness_move_reverse_seeds_part_numbers_without_claiming_intake() {
         [&intent.destination], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
     )).unwrap();
     assert_eq!(numbers, (newest.to_owned(), 19, 19));
+}
+
+#[tokio::test]
+async fn harness_move_computer_snapshot_preserves_a_viewed_translated_tail() {
+    use crate::neutral::views::{Views, WindowBase};
+    use cortexkit_compaction_view::rules::Floor;
+    use cortexkit_role_compaction::{
+        rules::{EditCost, ProviderRules, SignedParts},
+        view::{Edit, EditOp, View},
+    };
+
+    let (source, _, request) = source(false).await;
+    let mut session = source
+        .runner
+        .session(&request.session_ref)
+        .unwrap()
+        .unwrap();
+    let setup = Setup::source(&session, &request.model).unwrap();
+    let intent = Intent::new(&session, Direction::ToOpenCode, setup).unwrap();
+    let reference = &intent.destination;
+    session.session = intent.native();
+    session.lineage = format!("lin_move_{}", intent.id.simple());
+    session.host = None;
+    let cut = "msg_cut";
+    let tail = "msg_translated_tail";
+    let ready = Ready {
+        journal: files::Seal::default(),
+        list: files::Seal::default(),
+        spool: String::new(),
+        cut: cut.into(),
+        tail: transcript::Position {
+            mid: tail.into(),
+            ordinal: 2,
+            digest: None,
+        },
+        numbers: Some((19, 19)),
+        tag_floor: 19,
+        import_may_have_reached_host: false,
+    };
+    let base = WindowBase {
+        through: cut.into(),
+        ordinal: 1,
+        checkpoint: 19,
+    };
+    let mut native_tail = assistant(
+        "anthropic",
+        json!([{"type":"text","text":"translated tail"}]),
+    );
+    native_tail["id"] = json!(tail);
+    let mut next = user("first new question");
+    next["id"] = json!("msg_next");
+    let rows = [Arc::new(native_tail), Arc::new(next)];
+
+    source
+        .runner
+        .store
+        .write(reference, |tx| {
+            tx.tx.execute(
+                "INSERT INTO runner_move_cut VALUES (?1,?2,'none')",
+                rusqlite::params![intent.cut_id(), json!([request.session_ref]).to_string()],
+            )?;
+            state::begin(tx.tx, &intent, &request)?;
+            state::stage(tx.tx, &intent, Phase::Committed, Some(ready.clone()))?;
+            Ok(runner_snapshot::stage_translation(
+                tx.tx,
+                runner_snapshot::Translation {
+                    destination: reference,
+                    harness: opencode2::HARNESS,
+                    session: &session.session,
+                    lineage: &session.lineage,
+                    last_activity: session.last_activity,
+                    moved: Moved {
+                        through: cut.into(),
+                        checkpoint: 19,
+                    },
+                    newest: tail,
+                    ordinal: 2,
+                    numbers: ready.numbers,
+                },
+            ))
+        })
+        .unwrap()
+        .unwrap();
+    source
+        .runner
+        .store
+        .write(reference, |tx| {
+            tx.put_session(&session, source.runner.now())?;
+            Ok(runner_snapshot::take_pending(tx.tx, reference))
+        })
+        .unwrap()
+        .unwrap();
+
+    let entries = source
+        .runner
+        .map_rows(reference, &session, &rows, Some(&base))
+        .await
+        .unwrap();
+    let install = |mut views: Views, entries: &[cortexkit_role_compaction::read::Entry]| {
+        views
+            .install_moved(
+                View::seal(
+                    1,
+                    vec![Edit::new(
+                        1,
+                        EditOp::Cut {
+                            through: cut.into(),
+                        },
+                    )],
+                ),
+                19,
+                entries,
+                Some(&base),
+                &ProviderRules::new(SignedParts::None, EditCost::Suffix),
+                Floor::none(),
+            )
+            .unwrap();
+        assert!(views.applied.is_some());
+        views
+    };
+    let before_first = source
+        .runner
+        .store
+        .read(reference, |tx| {
+            Ok(runner_snapshot::snapshot(tx.tx, reference))
+        })
+        .unwrap()
+        .unwrap();
+    let views = source
+        .runner
+        .compaction()
+        .unwrap()
+        .sessions
+        .views(reference)
+        .unwrap();
+    let views = install((*views).clone(), &entries);
+    let after_first = source
+        .runner
+        .store
+        .write(reference, |tx| {
+            tx.tx.execute(
+                "UPDATE runner_compaction_session SET views=?2 WHERE session_ref=?1",
+                rusqlite::params![reference, serde_json::to_string(&views).unwrap()],
+            )?;
+            Ok(runner_snapshot::snapshot(tx.tx, reference))
+        })
+        .unwrap()
+        .unwrap();
+
+    let identity = |entries: &[cortexkit_role_compaction::read::Entry]| {
+        entries
+            .iter()
+            .map(|entry| {
+                (
+                    entry.mid.clone(),
+                    entry.ordinal,
+                    entry.digest.clone(),
+                    entry.parts[0].tag,
+                )
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(entries[0].parts[0].tag, Some(19));
+    assert_eq!(entries[1].parts[0].tag, Some(20));
+    for (first_installed, bytes) in [(false, before_first), (true, after_first)] {
+        let receiver = fixture();
+        assert_eq!(
+            serde_json::from_slice::<Value>(&bytes).unwrap()["version"],
+            2
+        );
+        receiver
+            .runner
+            .store
+            .write(reference, |tx| Ok(runner_snapshot::apply(tx.tx, &bytes)))
+            .unwrap()
+            .unwrap();
+        receiver
+            .runner
+            .store
+            .write(reference, |tx| {
+                tx.put_session(&session, receiver.runner.now())?;
+                Ok(runner_snapshot::take_pending(tx.tx, reference))
+            })
+            .unwrap()
+            .unwrap();
+        let received_views = receiver
+            .runner
+            .compaction()
+            .unwrap()
+            .sessions
+            .views(reference)
+            .unwrap();
+        assert_eq!(received_views.applied.is_some(), first_installed);
+        assert_eq!(received_views.translated_seed, views.translated_seed);
+        assert!(!receiver
+            .store
+            .with_read(|tx| state::owns_cut(tx, &intent.cut_id()))
+            .unwrap());
+        let received = receiver
+            .runner
+            .map_rows(reference, &session, &rows, Some(&base))
+            .await
+            .unwrap();
+        if !first_installed {
+            install((*received_views).clone(), &received);
+        }
+        assert_eq!(
+            identity(&received),
+            identity(&entries),
+            "the portable state changed the tail's digest or numbering"
+        );
+    }
+}
+
+#[tokio::test]
+async fn harness_move_number_seed_refusal_names_direction_and_counts_only() {
+    use crate::neutral::views::{TranslatedSeed, Views, WindowBase};
+
+    for (direction, label) in [
+        (Direction::ToClaude, "OpenCode 2 to Claude Code"),
+        (Direction::ToOpenCode, "Claude Code to OpenCode 2"),
+    ] {
+        let (f, _, request) = source(false).await;
+        let reference = &request.session_ref;
+        let mut session = f.runner.session(reference).unwrap().unwrap();
+        session.harness = direction.target().into();
+        session.lineage = "lin_move_synthetic".into();
+        let mut views = Views::seeded_move(Moved {
+            through: "synthetic-cut".into(),
+            checkpoint: 19,
+        });
+        views.translated_seed = Some(TranslatedSeed {
+            cut: "synthetic-cut".into(),
+            tail_mid: "synthetic-tail".into(),
+            tail_ordinal: 2,
+            numbers: Some((18, 19)),
+            tag_floor: 19,
+        });
+        f.runner
+            .store
+            .write(reference, |tx| {
+                tx.tx.execute(
+                    "INSERT INTO runner_compaction_session VALUES (?1,?2,'{}','{}')
+            ON CONFLICT(session_ref) DO UPDATE SET views=excluded.views",
+                    rusqlite::params![reference, serde_json::to_string(&views).unwrap()],
+                )
+            })
+            .unwrap();
+        let content = json!([{"type":"text","text":"synthetic private tail"}]);
+        let mut native = assistant("anthropic", content);
+        native["id"] = json!("synthetic-tail");
+        let base = WindowBase {
+            through: "synthetic-cut".into(),
+            ordinal: 1,
+            checkpoint: 19,
+        };
+        let entry = crate::neutral::opencode2::entry(0, &native, 2, &Default::default())
+            .unwrap()
+            .unwrap();
+        let refusal = f
+            .runner
+            .seed_moved_tail_numbers(reference, &session, &mut [entry], Some(&base))
+            .unwrap_err();
+        assert_eq!(
+            refusal.message,
+            format!("{label} move tail has 1 numbered parts; source seed expects 2")
+        );
+    }
 }
 
 #[tokio::test]
@@ -710,6 +1430,74 @@ async fn harness_move_reverse_merges_tool_results_but_keeps_the_person_in_a_user
     assert_eq!(
         rows[3]["metadata"]["cortexkit_checkpoint"]["through"],
         rows[2]["id"]
+    );
+}
+
+#[tokio::test]
+async fn harness_move_round_trip_keeps_an_errored_tools_image_below_the_cut() {
+    let inline =
+        json!({"type":"image","mime":"image/png","data":"YQ==","source":{"type":"inline"}});
+    let mut error = tool();
+    error["state"]["status"] = json!("error");
+    error["state"]["error"] = json!({"type":"tool.error","message":"synthetic failure"});
+    error["state"]["content"] = json!([{"type":"text","text":"synthetic failure"}, inline]);
+    let (translated, bytes) = map(&[
+        user("question"),
+        assistant("anthropic", json!([error])),
+        assistant("anthropic", json!([{"type":"text","text":"newest"}])),
+    ]);
+    let mut file = tempfile::NamedTempFile::new().unwrap();
+    file.write_all(&bytes).unwrap();
+    let mut journal = Journal::new(file.path());
+    journal.refresh().unwrap();
+    let entries = journal.entries(true).unwrap();
+    let ids: Vec<_> = entries.iter().map(|entry| entry.mid.as_str()).collect();
+    let bodies = journal.transcript_rows(true, &ids).unwrap();
+    let (result_entry, result) = entries
+        .iter()
+        .enumerate()
+        .find_map(|(index, entry)| {
+            bodies[&entry.mid]["message"]["content"]
+                .as_array()?
+                .iter()
+                .find(|block| block["type"] == "tool_result")
+                .map(|block| (index as u64 + 1, block))
+        })
+        .unwrap();
+    assert!(result_entry <= translated.cut.unwrap().ordinal);
+    assert_eq!(result["is_error"], true);
+    assert_eq!(
+        result["content"],
+        json!([
+            {"type":"text","text":"synthetic failure"},
+            {"type":"image","source":{"type":"base64","media_type":"image/png","data":"YQ=="}},
+        ])
+    );
+
+    let inputs: Vec<_> = ids.iter().map(|id| Some(bodies[*id].clone())).collect();
+    let (_, import) = map_reverse(&inputs).await;
+    let rows = import["messages"].as_array().unwrap();
+    let boundary = rows
+        .iter()
+        .position(|row| row["type"] == "compaction")
+        .unwrap();
+    let state = rows[..boundary]
+        .iter()
+        .find_map(|row| {
+            row["content"]
+                .as_array()?
+                .iter()
+                .find(|block| block["type"] == "tool")
+                .map(|tool| &tool["state"])
+        })
+        .unwrap();
+    assert_eq!(state["status"], "error");
+    assert_eq!(state["error"]["message"], "synthetic failure");
+    assert_eq!(
+        state["content"],
+        json!([{
+            "type":"file","mime":"image/png","uri":"data:image/png;base64,YQ==",
+        }])
     );
 }
 
@@ -771,7 +1559,7 @@ async fn harness_move_request_has_magic_contexts_forward_setup_fields() {
     ]);
     let target = f
         .runner
-        .move_target(Direction::ToClaude, Uuid::nil(), &source, &setup)
+        .move_target(Direction::ToClaude, Uuid::nil(), &source, &setup, false)
         .await
         .unwrap();
     let wire = json!(MoveIn::new(&f.runner, &source, target, setup, mapped.list).await);
@@ -796,6 +1584,126 @@ async fn harness_move_request_has_magic_contexts_forward_setup_fields() {
     assert_eq!(wire["output_reserve"], 128_000);
     assert_eq!(wire["rules"]["signed_parts"], "bound");
     assert_eq!(wire["rules"]["history_edit_cost"], "suffix");
+}
+
+#[tokio::test]
+async fn harness_move_preview_reports_disabled_targets_in_both_directions() {
+    use crate::runner::store::entries::{EntryInput, SourceCheckpoint};
+
+    for direction in [Direction::ToClaude, Direction::ToOpenCode] {
+        let (f, _, mut request) = source_in(direction, false).await;
+        f.runner.set_harness_move_root(f._dir.path().to_path_buf());
+        if direction == Direction::ToOpenCode {
+            let (_, bytes) = map(&[
+                user("question"),
+                assistant("anthropic", json!([{"type":"text","text":"newest"}])),
+            ]);
+            let path = f._dir.path().join("parked-source.jsonl");
+            std::fs::write(&path, bytes).unwrap();
+            let mut journal = Journal::new(&path);
+            journal.refresh().unwrap();
+            let entries = journal.entries(true).unwrap();
+            let ids: Vec<_> = entries.iter().map(|entry| entry.mid.as_str()).collect();
+            let bodies = journal.transcript_rows(true, &ids).unwrap();
+            let raw: Vec<_> = ids.iter().map(|id| bodies[*id].to_string()).collect();
+            let input: Vec<_> = entries
+                .iter()
+                .zip(&raw)
+                .map(|(entry, raw)| EntryInput {
+                    mid: &entry.mid,
+                    raw,
+                    written_at: 1,
+                    role: bodies[&entry.mid]["message"]["role"].as_str().unwrap(),
+                    parent_mid: None,
+                    origin: "host",
+                    host_semantic_digest: "test",
+                    entry_digest: "test",
+                    run_id: None,
+                    delivered_as: None,
+                    anchor_mid: None,
+                    tag_rendered: false,
+                })
+                .collect();
+            let mut source = f.runner.session(&request.session_ref).unwrap().unwrap();
+            source.host = None;
+            source.lineage = "synthetic_parked_line".into();
+            source.content = Some(
+                crate::runner::store::harness_content::ContentLocator::ClaudeCode {
+                    file: path,
+                    session: Uuid::nil().to_string(),
+                },
+            );
+            f.runner
+                .store
+                .write(&request.session_ref, |tx| {
+                    tx.put_session(&source, f.runner.now())?;
+                    tx.create_lineage(&source.lineage)?;
+                    tx.append_entries_as(
+                        crate::compaction::ANTHROPIC_SERIALIZER_PROFILE,
+                        &source.lineage,
+                        &input,
+                        SourceCheckpoint::default(),
+                    )?;
+                    Ok(())
+                })
+                .unwrap();
+            request.through_mid = Some(entries.last().unwrap().mid.clone());
+        }
+        request.dry_run = true;
+        let reply = f.runner.translate(request).await.unwrap();
+        assert_eq!(reply["would_refuse"], json!(disabled_target(direction)));
+        let list: Value =
+            serde_json::from_slice(&std::fs::read(reply["move_list"].as_str().unwrap()).unwrap())
+                .unwrap();
+        assert!(list["newest"].is_object());
+        assert!(list["messages"].is_array());
+        assert_eq!(
+            list.get("context_window").is_some(),
+            direction == Direction::ToClaude
+        );
+        assert_eq!(
+            list.get("output_reserve").is_some(),
+            direction == Direction::ToClaude
+        );
+    }
+}
+
+#[tokio::test]
+async fn harness_move_preview_files_expire_and_do_not_survive_restart() {
+    use std::{
+        fs,
+        time::{Duration, SystemTime},
+    };
+
+    let (mut f, _, mut request) = source(false).await;
+    let root = f._dir.path().to_path_buf();
+    f.runner.set_harness_move_root(root.clone());
+    request.dry_run = true;
+    let preview = f.runner.translate(request).await.unwrap();
+    let path = PathBuf::from(preview["move_list"].as_str().unwrap());
+    let older = path.with_file_name("synthetic-old.json");
+    fs::copy(&path, &older).unwrap();
+    fs::File::options()
+        .write(true)
+        .open(&older)
+        .unwrap()
+        .set_times(
+            fs::FileTimes::new().set_modified(SystemTime::now() - Duration::from_secs(86_401)),
+        )
+        .unwrap();
+    f.runner.expire_harness_move_previews();
+    assert!(!older.exists());
+    assert!(path.exists());
+    let stale = root
+        .join("harness-moves")
+        .join(Direction::ToOpenCode.native(Uuid::new_v4()))
+        .join(".harness-move-spool");
+    fs::create_dir_all(stale.parent().unwrap()).unwrap();
+    fs::write(&stale, b"stale private spool").unwrap();
+    f.restart();
+    f.runner.set_harness_move_root(root);
+    assert!(!path.exists());
+    assert!(!stale.exists());
 }
 
 #[tokio::test]
@@ -849,34 +1757,93 @@ async fn harness_move_refuses_and_names_a_message_newer_than_wrap_up() {
 
 #[tokio::test]
 async fn harness_move_cut_is_not_an_agent_data_cut() {
-    let (f, _, request) = source(false).await;
-    let (_, intent, _, _) = f
-        .runner
-        .freeze_translation(Direction::ToClaude, &request)
-        .unwrap_or_else(|refusal| panic!("{refusal:?}"));
-    let abort = cortexkit_role_agent_data::request::Request::decode(
-        "agent_data.abort",
-        &json!({
-            "cutId": intent.cut_id(),
-            "refs": [Ref::new("opencode2-session", request.session_ref.as_str())],
-        }),
-    )
-    .unwrap();
-    let refusal = f.runner.store.cuts.next(&abort).unwrap_err();
-    assert_eq!(
-        refusal.code,
-        cortexkit_role_agent_data::errors::RefusalCode::IdReused
-    );
-    assert_eq!(
-        f.runner
-            .store
-            .cuts
-            .gate
-            .check(&request.session_ref)
-            .unwrap_err()
-            .code(),
-        "session_moving"
-    );
+    use cortexkit_role_agent_data::{errors::RefusalCode, request::Request};
+
+    for (direction, committed) in [
+        (Direction::ToClaude, false),
+        (Direction::ToOpenCode, false),
+        (Direction::ToOpenCode, true),
+    ] {
+        let (mut f, _, request) = source_in(direction, false).await;
+        // Bring the stand-in's synthetic records through ordinary startup maintenance
+        // before taking the cut, so the subsequent restart opens an already settled store.
+        f.restart();
+        let (head, intent, _, _) = f
+            .runner
+            .freeze_translation(direction, &request)
+            .unwrap_or_else(|refusal| panic!("{refusal:?}"));
+        let mut destination = head.session.clone();
+        destination.harness = direction.target().into();
+        destination.session = intent.native();
+        destination.lineage = format!("lin_move_{}", intent.id.simple());
+        destination.host = None;
+        f.runner.store.write(&intent.destination, |tx| {
+            if committed {
+                tx.put_session(&destination, f.runner.now())?;
+                state::stage(tx.tx, &intent, Phase::Committed, None)?;
+            } else {
+                tx.tx.execute("INSERT INTO harness_runner_pending_import (session_ref,snapshot) VALUES (?1,X'7B7D')", [&intent.destination])?;
+                state::stage(tx.tx, &intent, Phase::Pending, None)?;
+            }
+            Ok(())
+        }).unwrap();
+        let kind = crate::agent_data::REF_KINDS
+            .iter()
+            .find(|(harness, _)| *harness == direction.source())
+            .unwrap()
+            .1;
+        let check_destination = |f: &Fixture| {
+            f.runner
+                .store
+                .read(&intent.destination, |tx| {
+                    tx.tx.query_row(
+                        "SELECT (SELECT record FROM harness_runner_session WHERE session_ref=?1),
+                        (SELECT snapshot FROM harness_runner_pending_import WHERE session_ref=?1)",
+                        [&intent.destination],
+                        |row| {
+                            Ok((
+                                row.get::<_, Option<String>>(0)?,
+                                row.get::<_, Option<Vec<u8>>>(1)?,
+                            ))
+                        },
+                    )
+                })
+                .unwrap()
+        };
+        let original = check_destination(&f);
+        for restart in [false, true] {
+            if restart {
+                f.restart();
+            }
+            for operation in ["agent_data.prepare", "agent_data.abort"] {
+                let cut = Request::decode(
+                    operation,
+                    &json!({
+                        "cutId": intent.cut_id(),
+                        "refs": [Ref::new(kind, request.session_ref.as_str())],
+                    }),
+                )
+                .unwrap();
+                let refusal = f.runner.agent_data(cut).await.unwrap_err();
+                assert_eq!(
+                    refusal.code,
+                    RefusalCode::IdReused,
+                    "{operation} {kind} committed={committed} restarted={restart}: {refusal:?}"
+                );
+                assert_eq!(
+                    f.runner
+                        .store
+                        .cuts
+                        .gate
+                        .check(&request.session_ref)
+                        .unwrap_err()
+                        .code(),
+                    "session_moving"
+                );
+                assert_eq!(check_destination(&f), original);
+            }
+        }
+    }
 }
 
 #[tokio::test]

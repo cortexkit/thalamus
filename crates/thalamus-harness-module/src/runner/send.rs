@@ -1705,7 +1705,7 @@ impl Runner {
                     && stamp.attributes.agent_id.as_deref() == Some(intent.agent.as_str())
                     && stamp.project_id == intent.project
             });
-            if !ready
+            if ready.is_none()
                 || moving.is_some()
                 || head.is_none()
                 || !matches_scope
@@ -2008,7 +2008,10 @@ impl Runner {
         let records_billing_owner = selected_host.records_billing_owner();
         let launch = host::Launch {
             session_ref: session_ref.to_owned(),
-            project_root: project_root.clone(),
+            project_root: translated
+                .as_ref()
+                .and_then(|(intent, _)| intent.claude_project.clone())
+                .unwrap_or_else(|| project_root.clone()),
             model,
             variant,
             bootstrap: bootstrap.into(),
@@ -2288,6 +2291,16 @@ impl Runner {
                 self.abandon_launch(session_ref, guard, selected_host, &session.key, &undo)
                     .await;
                 return Err(refusal);
+            }
+            if let Some((intent, Some(ready))) = &translated {
+                if let Err(refusal) = self
+                    .validate_claude_move_attachment(intent, ready, session.content.as_ref())
+                    .await
+                {
+                    self.abandon_launch(session_ref, guard, selected_host, &session.key, &undo)
+                        .await;
+                    return Err(refusal);
+                }
             }
             // Host start applies the plan and starts the host; it writes no message and
             // starts no run.

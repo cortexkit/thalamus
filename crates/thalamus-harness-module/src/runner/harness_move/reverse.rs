@@ -3,12 +3,12 @@
 use super::{
     mapping::{Role, Source},
     move_in::Model,
-    transcript::{disambiguate, Finished, MoveList, Position},
-    unavailable, Direction, Files, Intent, Numbers, Ready, Refusal, SessionRecord,
+    transcript::{Finished, MoveList, Position},
+    unavailable, Direction, Intent, Numbers, Ready, Refusal, SessionRecord,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{collections::HashMap, io, io::Write};
+use std::{io, io::Write};
 use uuid::Uuid;
 
 type Client = thalamus_harness_opencode::v2::Client;
@@ -23,26 +23,23 @@ fn occupied() -> Refusal {
 
 pub(super) async fn import(
     host: &crate::opencode2::Opencode2Host,
-    files: &Files,
+    file: std::fs::File,
     intent: &Intent,
     ready: &Ready,
+    before_send: impl FnOnce() -> Result<(), Refusal>,
 ) -> Result<(), Refusal> {
     let client = host.client().await.map_err(unavailable)?;
     let native = intent.native();
     if let Some(info) = client.session(&native).await.map_err(unavailable)? {
         // The import HTTP call may have succeeded before the pending runner
         // snapshot was committed. Do not retry it over an existing session.
-        return if owns(&client, intent, ready, &info).await? {
-            Ok(())
-        } else {
-            Err(occupied())
-        };
+        if !ready.import_may_have_reached_host || !owns(&client, intent, ready, &info).await? {
+            return Err(occupied());
+        }
+        return check_tail(&client, intent, ready).await;
     }
-    if super::files::digest(&files.staged_file)? != ready.journal {
-        return Err(unavailable("the staged OpenCode 2 import changed"));
-    }
-    let file = std::fs::File::open(&files.staged_file).map_err(unavailable)?;
     let len = file.metadata().map_err(unavailable)?.len();
+    before_send()?;
     let info = client
         .session_import_file(file, len)
         .await
@@ -51,6 +48,18 @@ pub(super) async fn import(
         return Err(unavailable(
             "OpenCode 2 did not publish the translated session",
         ));
+    }
+    check_tail(&client, intent, ready).await
+}
+
+async fn check_tail(client: &Client, intent: &Intent, ready: &Ready) -> Result<(), Refusal> {
+    if client
+        .message(&intent.native(), &ready.tail.mid)
+        .await
+        .map_err(unavailable)?
+        .is_none_or(|row| row["id"] != ready.tail.mid)
+    {
+        return Err(unavailable("the imported OpenCode 2 session does not hold the recorded tail; abort is still available"));
     }
     Ok(())
 }
@@ -102,9 +111,7 @@ pub(super) struct Transcript<'a, W> {
     source_model: Value,
     cut: Option<Position>,
     list: MoveList,
-    repeats: HashMap<String, usize>,
     pending: Option<Pending>,
-    following: Vec<(Source, bool)>,
     wrote_row: bool,
 }
 
@@ -113,6 +120,7 @@ struct Pending {
     role: Role,
     has_tools: bool,
     row: Value,
+    bytes: usize,
 }
 
 impl<'a, W: Write> Transcript<'a, W> {
@@ -122,10 +130,10 @@ impl<'a, W: Write> Transcript<'a, W> {
         id: Uuid,
         source: &'a SessionRecord,
         target: &Model,
-        tag_floor: u64,
+        list: MoveList,
     ) -> io::Result<Self> {
         let native = Direction::ToOpenCode.native(id);
-        let folder = &source.launch.project_root;
+        let folder = &source.project_root;
         let model = json!({"providerID":target.provider,"id":target.model});
         let source_model = source.launch.model.as_ref().map_or_else(
             || json!({"providerID":"anthropic","id":"claude-code"}),
@@ -146,17 +154,15 @@ impl<'a, W: Write> Transcript<'a, W> {
             model,
             source_model,
             cut: None,
-            list: MoveList::new(tag_floor),
-            repeats: HashMap::new(),
+            list,
             pending: None,
-            following: Vec::new(),
             wrote_row: false,
         })
     }
 
     pub fn push(&mut self, source: Source, row: Option<&Value>) -> io::Result<()> {
         let Some(row) = row.filter(|row| row["type"] == "message") else {
-            self.missing(source, false);
+            self.missing(source, false)?;
             return Ok(());
         };
         let at = row["time"]["created"].as_u64().unwrap_or_default();
@@ -166,7 +172,7 @@ impl<'a, W: Write> Transcript<'a, W> {
             Some("assistant") => {
                 let parts = assistant_parts(content, at)?;
                 if parts.is_empty() {
-                    self.missing(source, false);
+                    self.missing(source, false)?;
                     return Ok(());
                 }
                 let has_tools = parts.iter().any(|part| part["type"] == "tool");
@@ -193,7 +199,7 @@ impl<'a, W: Write> Transcript<'a, W> {
                 }
                 let (text, files) = user_content(content);
                 if text.is_empty() && files.is_empty() {
-                    self.missing(source, had_results);
+                    self.missing(source, had_results)?;
                     return Ok(());
                 }
                 // OpenCode lands mid-turn user input as its own user row after
@@ -205,7 +211,7 @@ impl<'a, W: Write> Transcript<'a, W> {
                 self.entry(source, Role::User, false, row, at)
             }
             _ => {
-                self.missing(source, false);
+                self.missing(source, false)?;
                 Ok(())
             }
         }
@@ -213,6 +219,10 @@ impl<'a, W: Write> Transcript<'a, W> {
 
     fn tool_result(&mut self, result: &Value, at: u64) -> io::Result<()> {
         let call_id = required(&result["tool_use_id"], "tool result has no call id")?;
+        if let Some(pending) = &mut self.pending {
+            let remaining = super::SOURCE_PAGE_BYTES - pending.bytes;
+            pending.bytes += super::transcript::bounded_json(io::sink(), result, remaining)?;
+        }
         let part = self
             .pending
             .as_mut()
@@ -233,22 +243,35 @@ impl<'a, W: Write> Transcript<'a, W> {
                 .as_str()
                 .expect("only a streaming call accepts a result"),
         )?;
-        if result["is_error"] == true {
+        let is_error = result["is_error"] == true;
+        if is_error {
             part["state"]["status"] = json!("error");
-            part["state"]["error"] = json!({"type":"tool.error","message":user_content(content).0});
+            let detail = content.as_str().map_or_else(
+                || {
+                    blocks(content)
+                        .iter()
+                        .filter(|block| block["type"] == "text")
+                        .filter_map(|block| block["text"].as_str().filter(|text| !text.is_empty()))
+                        .collect::<Vec<_>>()
+                        .join("\n\n")
+                },
+                str::to_owned,
+            );
+            part["state"]["error"] = json!({"type":"tool.error","message":detail});
         } else {
             part["state"]["status"] = json!("completed");
         }
-        part["state"]["content"] = json!(result_parts(content));
+        part["state"]["content"] = json!(result_parts(content, !is_error));
         Ok(())
     }
 
-    fn missing(&mut self, source: Source, merged: bool) {
+    fn missing(&mut self, source: Source, merged: bool) -> io::Result<()> {
         if self.pending.is_some() {
-            self.following.push((source, merged));
+            self.list.messages.defer(source, merged)?;
         } else {
-            self.list.missing(source, None);
+            self.list.missing(source, None)?;
         }
+        Ok(())
     }
 
     fn entry(
@@ -266,11 +289,13 @@ impl<'a, W: Write> Transcript<'a, W> {
             Role::User => json!({"created":at}),
             Role::Assistant => json!({"created":at,"completed":at}),
         };
+        let bytes = super::transcript::bounded_json(io::sink(), &row, super::SOURCE_PAGE_BYTES)?;
         self.pending = Some(Pending {
             source,
             role,
             has_tools,
             row,
+            bytes,
         });
         Ok(())
     }
@@ -293,14 +318,15 @@ impl<'a, W: Write> Transcript<'a, W> {
             }
         }
         serde_json::to_writer(&mut hash, &content)?;
-        let id = disambiguate(&mut self.repeats, &format!("msg_{:x}", hash.finalize()));
+        let id = self
+            .list
+            .messages
+            .identify(&format!("msg_{:x}", hash.finalize()))?;
         pending.row["id"] = json!(id);
         pending.row["sessionID"] = json!(self.native);
-        self.cut = self.list.entry(Some(&pending.source), id);
+        self.cut = self.list.entry(Some(&pending.source), id)?;
         let ordinal = self.list.newest.as_ref().expect("just numbered").ordinal;
-        for (source, merged) in self.following.drain(..) {
-            self.list.missing(source, merged.then_some(ordinal));
-        }
+        self.list.messages.flush_deferred(Some(ordinal))?;
         Ok(Some(pending))
     }
 
@@ -308,7 +334,7 @@ impl<'a, W: Write> Transcript<'a, W> {
         if std::mem::replace(&mut self.wrote_row, true) {
             self.out.write_all(b",")?;
         }
-        serde_json::to_writer(&mut self.out, row)?;
+        super::transcript::bounded_json(&mut self.out, row, super::SOURCE_PAGE_BYTES)?;
         Ok(())
     }
 
@@ -351,6 +377,9 @@ impl<'a, W: Write> Transcript<'a, W> {
         serde_json::to_writer(&mut self.out, &json!({"directory":self.folder}))?;
         self.out.write_all(b"}")?;
         self.out.flush()?;
+        self.list
+            .messages
+            .finish(self.list.tag_floor, &self.list.newest)?;
         Ok(Finished {
             list: self.list,
             cut: self.cut,
@@ -475,15 +504,19 @@ fn user_content(content: &Value) -> (String, Vec<Value>) {
     (text.join("\n\n"), files)
 }
 
-fn result_parts(content: &Value) -> Vec<Value> {
+fn result_parts(content: &Value, include_text: bool) -> Vec<Value> {
     if content.is_string() {
-        return text_part(content).into_iter().collect();
+        return include_text
+            .then(|| text_part(content))
+            .flatten()
+            .into_iter()
+            .collect();
     }
     blocks(content)
         .iter()
         .filter_map(|block| {
             if block["type"] == "text" {
-                text_part(&block["text"])
+                include_text.then(|| text_part(&block["text"])).flatten()
             } else {
                 file(block, true)
             }

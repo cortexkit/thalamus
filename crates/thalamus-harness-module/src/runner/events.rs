@@ -3847,6 +3847,7 @@ impl Runner {
         // Each session to visit, and whether the full list of sessions named it.
         let mut visits: BTreeMap<String, bool> = BTreeMap::new();
         if starts_pass {
+            self.expire_harness_move_previews();
             let Ok(refs) = self.store.session_refs() else {
                 return;
             };

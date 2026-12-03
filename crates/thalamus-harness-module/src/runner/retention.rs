@@ -397,11 +397,19 @@ impl Runner {
         mut session: SessionRecord,
         guard: &mut Option<super::session_lock::SessionGuard>,
     ) -> Result<(), Error> {
-        let _move_activity = self
-            .store
-            .cuts
-            .gate
-            .enter(session_ref, crate::agent_data::freeze::Work::Write)?;
+        let harness_release = session.released.is_some()
+            && self.store.cuts.gate.check(session_ref).is_err()
+            && self.is_committed_harness_source(session_ref)?;
+        let _move_activity = if harness_release {
+            None
+        } else {
+            Some(
+                self.store
+                    .cuts
+                    .gate
+                    .enter(session_ref, crate::agent_data::freeze::Work::Write)?,
+            )
+        };
         self.forget_display(session_ref);
         self.forget_host_activity(session_ref);
         let expired_at = session
@@ -413,7 +421,7 @@ impl Runner {
             .store
             .snapshot(session_ref, |tx| tx.cleanup_started(&session.lineage))?;
         if starting {
-            if session.has_session_retention() {
+            if harness_release || session.has_session_retention() {
                 if !self
                     .retirement_reader_ready(session_ref, &session, guard)
                     .await?
@@ -441,6 +449,10 @@ impl Runner {
             super::crash_hook::reached(cortexkit_role_llm_runner::points::RETENTION_TOMBSTONED);
         }
         self.finish_cleanup(session_ref, &session, guard).await?;
+        if harness_release && self.cleanup_complete(session_ref, &session.lineage)? {
+            self.cleanup_released_harness_source(session_ref)
+                .map_err(|why| why.message)?;
+        }
         Ok(())
     }
 
@@ -469,12 +481,13 @@ impl Runner {
         if session.released.is_none() {
             let now = self.now();
             session.released = Some(Released::new(now, now.max(session.last_activity)));
+            let harness_release = self.is_committed_harness_source(&session_ref)?;
             let agent = session
                 .launch
                 .agent
                 .as_deref()
-                .filter(|_| crate::agent_streams::is_agent_head(&session));
-            self.store.write(&session_ref, |tx| {
+                .filter(|_| !harness_release && crate::agent_streams::is_agent_head(&session));
+            let write = |tx: &mut store::Tx<'_>| {
                 if let Some(agent) = agent {
                     crate::agent_streams::discard::enqueue(
                         tx.tx,
@@ -485,7 +498,12 @@ impl Runner {
                     )?;
                 }
                 tx.put_session(&session, now)
-            })?;
+            };
+            if harness_release {
+                self.store.write_harness_release(&session_ref, write)?;
+            } else {
+                self.store.write(&session_ref, write)?;
+            }
             if agent.is_some() {
                 self.stream_discard_wake.notify_one();
             }
@@ -565,6 +583,9 @@ impl Runner {
             (false, _) => reason,
         };
         let now = self.now();
+        let harness_release = !closed
+            && session.released.is_some()
+            && self.is_committed_harness_source(session_ref)?;
         self.dispatched_calls.forget(session_ref);
         self.forget_cache_facts(session_ref);
         // A restored copy with the lifetime still in it replays the journaled removal.
@@ -583,6 +604,8 @@ impl Runner {
                 };
                 if closed {
                     crate::agent_data::cuts::retiring_closed(conn, session_ref, retire)
+                } else if harness_release {
+                    super::harness_move::retiring_source(conn, session_ref, retire)
                 } else {
                     retire()
                 }
@@ -675,6 +698,10 @@ impl Runner {
                 write(&self.store.reading(tx, key))
             })?;
             Ok(())
+        } else if self.store.cuts.gate.check(key).is_err()
+            && self.is_committed_harness_source(key)?
+        {
+            self.store.write_harness_release(key, |tx| write(tx))
         } else {
             self.store.write(key, |tx| write(tx))
         }
@@ -734,7 +761,10 @@ impl Runner {
             // The session can no longer write: a private server has exited, and a shared
             // one no longer takes its prompts. Publish its final state before asking
             // whether Astrocyte committed a read covering that publication.
-            let permitted = if closed || session.has_session_retention() {
+            let permitted = if closed
+                || session.has_session_retention()
+                || (session.released.is_some() && self.is_committed_harness_source(session_ref)?)
+            {
                 self.retirement_reader_ready(session_ref, session, guard)
                     .await?
             } else {
@@ -995,8 +1025,11 @@ fn replay_removal_with_scope(
         [], |row| row.get::<_, bool>(0),
     )?;
     let closed = has_move_chain && crate::agent_data::cuts::is_closed(tx, session_ref)?;
+    let harness_release = has_move_chain
+        && reason == "deleted"
+        && super::harness_move::committed_source(tx, session_ref)?.is_some();
     let mut retire = || {
-        if closed {
+        if closed || harness_release {
             session.released = Some(Released::new(expired_at, expired_at));
         }
         retire_lifetime(&mut handle, &mut session, expired_at, reason, at_ms)?;
@@ -1007,6 +1040,8 @@ fn replay_removal_with_scope(
     };
     if closed {
         crate::agent_data::cuts::retiring_closed(tx, session_ref, retire)
+    } else if harness_release {
+        super::harness_move::retiring_source(tx, session_ref, retire)
     } else {
         retire()
     }

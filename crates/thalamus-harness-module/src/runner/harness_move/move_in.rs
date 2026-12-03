@@ -95,8 +95,10 @@ pub(super) struct MoveIn {
     source_session: String,
     #[serde(flatten)]
     setup: Setup,
-    context_window: u64,
-    output_reserve: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    context_window: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    output_reserve: Option<u64>,
     rules: Rules,
     now: u64,
     #[serde(flatten)]
@@ -114,7 +116,7 @@ impl MoveIn {
         let super::Target {
             direction,
             id,
-            limits: (context_window, output_limit),
+            limits,
         } = target;
         let preserved = runner
             .preserved_reasoning(&setup.model.provider, &setup.model.model)
@@ -129,8 +131,10 @@ impl MoveIn {
             source_harness: source.harness.clone(),
             source_session: source.session.clone(),
             setup,
-            context_window,
-            output_reserve: super::super::compaction::output_reserve(context_window, output_limit),
+            context_window: limits.map(|(context_window, _)| context_window),
+            output_reserve: limits.map(|(context_window, output_limit)| {
+                super::super::compaction::output_reserve(context_window, output_limit)
+            }),
             rules: Rules {
                 signed_parts: rules.signed_parts,
                 history_edit_cost: rules.history_edit_cost,

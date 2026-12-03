@@ -499,17 +499,21 @@ and `through_mid` is its newest message at wrap-up. Translation freezes writes t
 the source (reads still work) and returns `{session_ref_new, session_id_new, move_list}`.
 For `to: "claude-code"` the reply also has `file`, the native journal. In the other
 direction OpenCode imports the history into a new session on its shared heads server;
-the original OpenCode session stays frozen and is never reused. With `dry_run: true`,
+the original Claude Code session stays frozen. In the forward direction the original
+OpenCode 2 session stays frozen. With `dry_run: true`,
 `through_mid` is optional and the reply is `{move_list, would_refuse?}`; only the
-move-list file is written. In either direction the newest message must map to a
+move-list file is written. A disabled destination still produces a preview and a
+`would_refuse` explanation. With OpenCode 2 disabled there is no model catalog, so
+the preview omits `context_window` and `output_reserve`. Previews are removed on
+module startup and after one day. In either direction the newest message must map to a
 standalone assistant answer without tool calls, so the first view can cut immediately
 before it without splitting a tool round or changing the answer's part numbers.
 
 The JSON is a complete request for Magic Context's `ck-mc move-in` command,
 including the destination's Setup facts
 and its `source_runner_entries: true`, `tag_floor`, `messages`, and
-`newest: {mid, ordinal, digest}`. The dry run uses a fresh destination id and timestamp;
-its Setup and mapped history match a real translation of the same unchanged source.
+`newest: {mid, ordinal, digest}`. A preview uses a fresh destination ID and timestamp;
+its mapped history matches a real translation of the same unchanged source.
 Each ordered row has `source_entry` (source ordinal or
 null), `entry` (destination ordinal or null), and `mid` (destination content id, or
 the source id for a row without an entry). `source_mid` names every indexed source
@@ -521,13 +525,39 @@ assistant entry. A source row containing only results maps to that assistant via
 `merged_into`; a row that also contains a person's message maps to the separate
 OpenCode user entry. Repeated content ids keep their `.<n>` suffix.
 
+Prefrontal only prepares and commits the switch. Between those two steps, the
+operator translates the history, runs Magic Context's `ck-mc move-in` with the exact
+returned `move_list` bytes, and places the returned first view. A preview file is for
+inspection, not for admitting the destination. Handle the move-in response as follows:
+
+- On `move_incomplete` (`{"code":"move_incomplete","detail":{"rerun":true}}` on
+  standard error), run the identical request again, with the same bytes. Try a few
+  times, a few seconds apart; the operation finishes on replay. Never abort or change
+  the request.
+- On a reply with `source_advanced: true`, stop and keep everything held. Do not
+  commit or abort; a person must decide what to do next.
+- Abort only on any other move-in error. Those errors occur before Magic Context's
+  first write and leave both stores as they were.
+- After success, an identical request returns the same reply while it is saved.
+  Rerunning after a lost reply is safe.
+
+After a successful move-in, place its first view with `ck-thalamus-harness
+install-moved-view --data <module data folder> --session <session_id_new> --from
+<first-view file>`. Then ask Prefrontal to commit. It starts the destination with the
+same scoped plan and model, then calls `session.adopt`. The runner checks and applies
+the waiting view before the destination's next step. Sends are withheld until the
+first view installs; a refused view must be corrected and installed before retrying
+the send.
+
 The operator or the reserved `prefrontal` module can call `harness_move.abort`
 (mutate) with `{session_ref}` to remove an unconsumed translation and lift the
 source freeze. It answers `{aborted: false}` when there was nothing to remove and
 `{aborted: true}` when it removed the translation. A successful scoped
 `harness.host_start` consumes the import; after that, abort returns
-`harness_move_committed` and Prefrontal retries `session.adopt` instead. The source
-then stays frozen as the rollback copy.
+`harness_move_committed` and Prefrontal rolls forward by retrying `session.adopt` and
+finishing the first-view installation instead. The frozen rollback copy stays until its
+owner calls `session.release` on that source. The runner erases the released history
+after billing has read it, and removes the move list. The live destination is unaffected.
 Host start and adoption refuse `harness_move_plan_mismatch` if the destination plan
 names a different model or compaction preset than the move-in request.
 

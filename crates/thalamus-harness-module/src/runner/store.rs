@@ -1704,12 +1704,21 @@ impl Store {
                 .entry(format!("{}:{}", at.file(), at.line()))
                 .or_default() += 1;
         }
-        self.transact(session_ref, f)
+        self.transact(session_ref, false, f)
+    }
+
+    pub(super) fn write_harness_release<T>(
+        &self,
+        session_ref: &str,
+        f: impl FnOnce(&mut Tx<'_>) -> rusqlite::Result<T>,
+    ) -> Result<T, Error> {
+        self.transact(session_ref, true, f)
     }
     #[track_caller]
     fn transact<T>(
         &self,
         session_ref: &str,
+        harness_release: bool,
         f: impl FnOnce(&mut Tx<'_>) -> rusqlite::Result<T>,
     ) -> Result<T, Error> {
         #[cfg(test)]
@@ -1736,7 +1745,12 @@ impl Store {
                 let _callback = timing.callback();
                 // Prepare takes the same writer. Check after it is acquired so a queued
                 // write cannot use an admission check made before the freeze committed.
-                if let Err(refusal) = self.cuts.gate.check(session_ref) {
+                let admission = if harness_release {
+                    Ok(())
+                } else {
+                    self.cuts.gate.check(session_ref)
+                };
+                if let Err(refusal) = admission {
                     frozen = Some(refusal);
                     return Err(rusqlite::Error::InvalidQuery);
                 }
@@ -1774,7 +1788,12 @@ impl Store {
                     fresh: Default::default(),
                     payer: payer.as_deref(),
                 };
-                let value = served_change(&changed, f(&mut handle))?;
+                let result = if harness_release {
+                    super::harness_move::retiring_source(tx, session_ref, || f(&mut handle))
+                } else {
+                    f(&mut handle)
+                };
+                let value = served_change(&changed, result)?;
                 line_changed.set(handle.line_changed.get());
                 let lifetime = handle.lifetime_changed.get();
                 let finished = handle.finished_runs.take();

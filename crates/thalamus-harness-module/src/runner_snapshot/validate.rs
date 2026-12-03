@@ -65,11 +65,50 @@ pub(super) fn document(tx: &Connection, snapshot: &Snapshot) -> Result<(), Error
         }
         rows::check(tx, table, data)?;
     }
+    if snapshot.version != expected_version(snapshot)? {
+        return Err(invalid(
+            "runner state version does not match its translated seed",
+        ));
+    }
     references(snapshot)?;
     output_refs(snapshot)?;
     display::validate(snapshot)
         .map_err(|error| named_json_error(error, "harness_runner_imported_display.facts"))?;
     Ok(())
+}
+
+pub(super) fn expected_version(snapshot: &Snapshot) -> Result<u64, Error> {
+    let Some(table) = snapshot.tables.get("runner_compaction_session") else {
+        return Ok(VERSION);
+    };
+    let column = table.column("views")?;
+    for row in &table.rows {
+        let Some(raw) = row.get(column).and_then(rows::Cell::text) else {
+            continue;
+        };
+        let views: crate::neutral::views::Views = serde_json::from_str(raw)?;
+        if let Some(seed) = views.translated_seed {
+            if seed.cut.is_empty()
+                || seed.tail_mid.is_empty()
+                || seed.tail_mid == seed.cut
+                || seed.tail_ordinal < 2
+                || seed.tail_ordinal >= i64::MAX as u64
+                || views
+                    .moved
+                    .as_ref()
+                    .is_none_or(|moved| moved.checkpoint < seed.tag_floor)
+                || seed
+                    .numbers
+                    .is_some_and(|(low, high)| low == 0 || high < low)
+            {
+                return Err(invalid(
+                    "translated runner state has an invalid cut, tail or numbering seed",
+                ));
+            }
+            return Ok(TRANSLATED_SEED_VERSION);
+        }
+    }
+    Ok(VERSION)
 }
 
 fn named_json_error(error: Error, field: &str) -> Error {

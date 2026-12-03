@@ -101,6 +101,14 @@ the squash.
 | Routing relay | Account observations (`route.account_observe`) not yet sent to routing, keyed by event id and kept in the order they happened. A row is deleted once routing has it or routing itself refuses it, never on the daemon's refusal, and waits while routing is away, across a stop and across a crash. A row whose answer couldn't be read, that the daemon refuses for a reason no wait changes, or that can't be read back is kept, marked parked, and tried again at the next start. |
 | Open routing admissions | `harness_runner_routing_admissions` keeps the session, run, admission, routing module, provider, model and account, with the optional upstream origin, whether the session is a head, and whether the relay recorded an account limit. The row commits with its `admission_started` observation and is removed in the same write that queues its `run_finished`. On restart, the relay queues remaining finishes for runs already ended and restores admissions for runs that have not ended. Session retention erases any rows left for the session. `move-sessions` leaves the admissions with the source module's routing identity and outbox. |
 | Agent-data moves and runner imports | `runner_move_cut`, `runner_move_reply` and `runner_move_freeze` hold the runner's move state. `runner_move_receive` holds the receiver's staged cut metadata and native import intent and fences the moved stream until handoff. `harness_runner_pending_import` holds a staged runner snapshot by session reference, separately from admitted session records. `harness_runner_imported_display` and `harness_runner_imported_media` hold imported display and media data. These tables and the session-ref stream cursors are in version 1 of `thalamus_agent_data`. |
+
+The portable runner snapshot remains version 1 for heads without a harness translation
+seed. A translated head writes its immutable `translated_seed` member in
+`runner_compaction_session.views`. It holds the original cut, the translated tail's ID
+and ordinal, its source part number range (if any), and the source's numbering floor.
+Snapshots carrying that member are version 2: older decoders refuse the version instead
+of dropping the seed. It belongs to the destination and survives both first-view installation
+and erasure of the frozen source. This snapshot version does not change the SQLite schema.
 | Restore detection | The store's restore marker (§4). |
 | Payer queue | OpenCode 2 and Pi `billing` reports waiting for the transcript row their reply became, Pi rows waiting for their report, and payer rows decided but not yet written to the payer store. |
 | Retired provider notices | `harness_runner_provider_notice_key`, keyed by `(session_ref, provider, notice_key)`. No current path reads or writes these receipts. Retention erases a session's rows with its runner content. |

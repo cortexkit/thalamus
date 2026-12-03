@@ -2428,7 +2428,7 @@ impl Runner {
             .views(session_ref)
             .map_err(unavailable)?;
         let translated = self.store.read(session_ref, |tx| {
-            super::harness_move::seed(tx.tx, &session.lineage)
+            super::harness_move::seed(tx.tx, session_ref, &session.lineage)
         })?;
         let seeded = translated.is_some() && views.applied.is_none() && views.base.is_none();
         if views.moved.is_none() || seeded {
@@ -2438,8 +2438,7 @@ impl Runner {
             // outside that window, is refused; it stays waiting.
             let version = waiting.view.version;
             let cut = crate::neutral::views::cut_through(&waiting.view).cloned();
-            if let (Some((tail, _, _)), Some(moved), Some(cut)) = (&translated, &views.moved, &cut)
-            {
+            if let (Some(seed), Some(moved), Some(cut)) = (&translated, &views.moved, &cut) {
                 if waiting.tag_checkpoint < moved.checkpoint {
                     return Err(unavailable(format!(
                         "the moved view's checkpoint {} is below the recorded floor {}",
@@ -2450,7 +2449,7 @@ impl Runner {
                     .store
                     .read(session_ref, |tx| tx.entry_ordinal(&session.lineage, cut))?;
                 match ordinal {
-                    Some(ordinal) if ordinal < tail.ordinal - 1 => {
+                    Some(ordinal) if ordinal < seed.tail_ordinal - 1 => {
                         let refusal = crate::neutral::views::CUT_BEFORE_MOVE_REFUSAL(moved);
                         return Err(unavailable(format!(
                             "the moved session's first view was refused: {refusal:?}"
@@ -2525,8 +2524,8 @@ impl Runner {
             // the moved history, before the move's checkpoint was known: their rows take
             // the installed numbering, and the messages after them follow it.
             if let (Some(mut entries), Some(cut)) = (after_cut, &cut) {
-                if let Some((tail, _, _)) = &translated {
-                    entries.retain(|entry| entry.mid != tail.mid);
+                if let Some(seed) = &translated {
+                    entries.retain(|entry| entry.mid != seed.tail_mid);
                 }
                 self.number_moved_window(session_ref, session, cut, &entries);
             }

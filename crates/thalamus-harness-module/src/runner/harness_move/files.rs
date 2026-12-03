@@ -3,8 +3,9 @@ use crate::agent_data::receive::stage::{mkdir, sync_directory};
 use sha2::{Digest, Sha256};
 use std::{
     fs,
-    io::{self, Write},
+    io::{self, Read, Seek, Write},
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 pub(super) struct Files {
@@ -12,6 +13,97 @@ pub(super) struct Files {
     pub list: PathBuf,
     pub staged_file: PathBuf,
     pub staged_list: PathBuf,
+    pub spool: PathBuf,
+}
+
+#[derive(Clone, serde::Deserialize, serde::Serialize)]
+#[cfg_attr(test, derive(Default))]
+pub(super) struct Seal {
+    digest: String,
+    identity: (u64, u64),
+}
+
+impl Seal {
+    pub fn record(path: &Path, deadline: Instant) -> Result<Self, Refusal> {
+        let file = crate::private_fs::open_regular(path).map_err(unavailable)?;
+        Ok(Self {
+            digest: digest_file(&file, Some(deadline))?,
+            identity: thalamus_harness::files::volume_identity(&file).map_err(unavailable)?,
+        })
+    }
+
+    pub fn open(&self, path: &Path) -> Result<fs::File, Refusal> {
+        let file = verified(path, &self.digest)?;
+        if thalamus_harness::files::volume_identity(&file).map_err(unavailable)? != self.identity {
+            return Err(unavailable(format!("move output path {} no longer names the recorded file; move the unexpected file aside before aborting", path.display())));
+        }
+        Ok(file)
+    }
+}
+
+pub(super) fn clean_previews(root: &Path, startup: bool) -> io::Result<()> {
+    const DAY: Duration = Duration::from_secs(24 * 60 * 60);
+    let dir = root.join("harness-move-previews");
+    for path in children(&dir)? {
+        let path = path?.path();
+        let metadata = match fs::symlink_metadata(&path) {
+            Ok(metadata) => metadata,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if !metadata.is_dir()
+            && (startup || metadata.modified()?.elapsed().is_ok_and(|age| age >= DAY))
+        {
+            match fs::remove_file(path) {
+                Ok(()) => (),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => (),
+                Err(error) => return Err(error),
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn clean_stale_spools(
+    root: &Path,
+    mut active: impl FnMut(uuid::Uuid) -> Result<bool, Refusal>,
+) -> Result<(), Refusal> {
+    for (subfolder, reverse) in [("claude-code/sessions", false), ("harness-moves", true)] {
+        for dir in children(&root.join(subfolder)).map_err(unavailable)? {
+            let dir = dir.map_err(unavailable)?;
+            if !dir.file_type().map_err(unavailable)?.is_dir() {
+                continue;
+            }
+            let name = dir.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let id = if reverse {
+                name.strip_prefix("ses_").unwrap_or_default()
+            } else {
+                name
+            };
+            let Ok(id) = uuid::Uuid::parse_str(id) else {
+                continue;
+            };
+            let spool = dir.path().join(".harness-move-spool");
+            if fs::symlink_metadata(&spool).is_ok() && !active(id)? {
+                remove(&spool)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn children(dir: &Path) -> io::Result<impl Iterator<Item = io::Result<fs::DirEntry>>> {
+    match fs::symlink_metadata(dir) {
+        Ok(metadata) if metadata.is_dir() => Ok(Some(fs::read_dir(dir)?).into_iter().flatten()),
+        Ok(_) => Err(io::Error::other(
+            "harness move cleanup path is not a directory",
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None.into_iter().flatten()),
+        Err(error) => Err(error),
+    }
 }
 
 impl Files {
@@ -23,6 +115,7 @@ impl Files {
                 list: session.join("move-list.json"),
                 staged_file: session.join(".harness-move-import"),
                 staged_list: session.join(".harness-move-list"),
+                spool: session.join(".harness-move-spool"),
             };
         }
         let session = root
@@ -30,7 +123,12 @@ impl Files {
             .join(intent.id.to_string());
         let file = crate::claude_code::process::session_file(
             &session,
-            Path::new(&intent.folder),
+            Path::new(
+                intent
+                    .claude_project
+                    .as_deref()
+                    .expect("Claude moves resolve a project"),
+            ),
             intent.id,
         );
         Self {
@@ -38,6 +136,7 @@ impl Files {
             file: Some(file),
             staged_file: session.join(".harness-move-journal"),
             staged_list: session.join(".harness-move-list"),
+            spool: session.join(".harness-move-spool"),
         }
     }
 
@@ -45,14 +144,17 @@ impl Files {
         parents(&self.list)
     }
 
-    pub fn publish(&self, journal: &str, list: &str) -> Result<(), Refusal> {
+    pub fn publish(&self, journal: &Seal, list: &Seal) -> Result<(), Refusal> {
+        // Check both staged outputs before giving either a final name.
+        journal.open(&self.staged_file)?;
+        list.open(&self.staged_list)?;
         if let Some(file) = &self.file {
             publish(&self.staged_file, file, journal)?;
         }
         publish(&self.staged_list, &self.list, list)
     }
 
-    pub fn discard(&self, digests: Option<(&str, &str)>) -> Result<(), Refusal> {
+    pub fn discard(&self, digests: Option<(&Seal, &Seal)>) -> Result<(), Refusal> {
         if let Some((journal, list)) = digests {
             if let Some(file) = &self.file {
                 remove_owned(file, journal)?;
@@ -62,13 +164,18 @@ impl Files {
         self.clear_staging()
     }
 
+    pub fn remove_list(&self, digest: &Seal) -> Result<(), Refusal> {
+        remove_owned(&self.list, digest)
+    }
+
     pub fn clear_staging(&self) -> Result<(), Refusal> {
         remove(&self.staged_file)?;
-        remove(&self.staged_list)
+        remove(&self.staged_list)?;
+        remove(&self.spool)
     }
 }
 
-fn parents(path: &Path) -> Result<(), Refusal> {
+pub(super) fn parents(path: &Path) -> Result<(), Refusal> {
     let parents: Vec<_> = path.ancestors().skip(1).collect();
     for dir in parents.into_iter().rev() {
         match fs::symlink_metadata(dir) {
@@ -100,36 +207,60 @@ pub(super) fn write<T: serde::Serialize>(path: &Path, body: &T) -> Result<(), Re
     persist(file, path)
 }
 
-pub(super) fn digest(path: &Path) -> Result<String, Refusal> {
-    let mut file = fs::File::open(path).map_err(unavailable)?;
+pub(super) fn digest(path: &Path, deadline: Instant) -> Result<String, Refusal> {
+    let file = crate::private_fs::open_regular(path).map_err(unavailable)?;
+    digest_file(&file, Some(deadline))
+}
+
+fn digest_file(mut file: &fs::File, deadline: Option<Instant>) -> Result<String, Refusal> {
     let mut digest = Sha256::new();
-    io::copy(&mut file, &mut digest).map_err(unavailable)?;
+    let mut buf = [0; 64 * 1024];
+    loop {
+        if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
+            return Err(unavailable("translation exceeded the staging time budget"));
+        }
+        let n = file.read(&mut buf).map_err(unavailable)?;
+        if n == 0 {
+            break;
+        }
+        digest.update(&buf[..n]);
+    }
     Ok(format!("{:x}", digest.finalize()))
 }
 
-fn publish(from: &Path, to: &Path, expected: &str) -> Result<(), Refusal> {
+pub(super) fn verified(path: &Path, expected: &str) -> Result<fs::File, Refusal> {
+    let mut file = crate::private_fs::open_regular(path).map_err(unavailable)?;
+    if digest_file(&file, None)? != expected {
+        return Err(unavailable(format!("move output at {} does not match the recorded digest; restore the recorded bytes to retry, or abort", path.display())));
+    }
+    file.rewind().map_err(unavailable)?;
+    Ok(file)
+}
+
+fn publish(from: &Path, to: &Path, expected: &Seal) -> Result<(), Refusal> {
     match fs::hard_link(from, to) {
         Ok(()) => (),
         // A crash can leave the journal linked but not yet admitted. Never replace
         // an existing journal; only recognize the exact bytes staged for this move.
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => check_owned(to, expected)?,
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
         Err(error) => return Err(unavailable(error)),
     }
+    expected.open(to)?;
     sync_directory(to.parent().expect("move output has a parent"))
         .map_err(|e| unavailable(e.message))
 }
 
-fn check_owned(path: &Path, expected: &str) -> Result<(), Refusal> {
-    if !fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file()) || digest(path)? != expected {
+fn check_owned(path: &Path, expected: &Seal) -> Result<(), Refusal> {
+    if expected.open(path).is_err() {
         return Err(unavailable(format!(
-            "move output path {} is occupied",
+            "move output path {} is occupied; move the unexpected file aside to retry abort",
             path.display()
         )));
     }
     Ok(())
 }
 
-fn remove_owned(path: &Path, expected: &str) -> Result<(), Refusal> {
+fn remove_owned(path: &Path, expected: &Seal) -> Result<(), Refusal> {
     if fs::symlink_metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
         return Ok(());
     }

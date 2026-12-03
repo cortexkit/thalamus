@@ -151,6 +151,18 @@ pub(crate) trait HarnessContent: Send + Sync {
     fn transcript(&self) -> Result<Vec<Value>, String> {
         Err("this harness's store doesn't list a session's transcript".into())
     }
+    /// Full transcript rows (including message position metadata), by indexed id.
+    fn transcript_rows(
+        &self,
+        _mids: &[&str],
+        _max_bytes: usize,
+    ) -> Result<HashMap<String, Value>, String> {
+        Err("this harness's store cannot read transcript rows by id".into())
+    }
+    #[cfg(test)]
+    fn journal_read_bytes(&self) -> (u64, u64) {
+        (0, 0)
+    }
     /// The entries after entry `after` on the session's active path (all of them when
     /// `after` is `None`), as [`Self::transcript`] gives them; `None` when `after` isn't on
     /// the path any more.
@@ -761,6 +773,21 @@ pub(crate) fn claude_code_journal(file: &std::path::Path, rules: u32) -> Arc<dyn
 }
 
 impl HarnessContent for ClaudeCodeJournal {
+    #[cfg(test)]
+    fn journal_read_bytes(&self) -> (u64, u64) {
+        self.journal.lock().unwrap().read_bytes()
+    }
+    fn transcript_rows(
+        &self,
+        mids: &[&str],
+        max_bytes: usize,
+    ) -> Result<HashMap<String, Value>, String> {
+        let mut journal = self.journal.lock().map_err(|_| "journal mutex poisoned")?;
+        journal.refresh().map_err(|error| error.to_string())?;
+        journal
+            .transcript_rows_bounded(true, mids, max_bytes)
+            .map_err(|error| error.to_string())
+    }
     fn entry_facts(
         &self,
         mids: &[&str],

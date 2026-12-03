@@ -73,6 +73,10 @@ pub struct Views {
     /// view installed before its first step ([`Views::install_moved`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub moved: Option<Moved>,
+    /// The original cut and tail numbering on an imported cross-harness head, independent
+    /// of the first view and of the source's local move record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) translated_seed: Option<TranslatedSeed>,
     /// Where the session's window starts: the applied view's cut, once a step has
     /// seen the entry it ends at. `None` reads the whole transcript.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -125,6 +129,16 @@ pub struct Views {
     /// renders the view whole, as before.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub render_fallback: Option<RenderFallback>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TranslatedSeed {
+    pub cut: String,
+    pub tail_mid: String,
+    pub tail_ordinal: u64,
+    pub numbers: Option<(u64, u64)>,
+    pub tag_floor: u64,
 }
 
 /// How a view version renders after its host reported it couldn't render it

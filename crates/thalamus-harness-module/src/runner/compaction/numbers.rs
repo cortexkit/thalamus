@@ -60,7 +60,7 @@ fn hash_of(value: impl Hash) -> u64 {
 }
 
 impl Runner {
-    pub(super) fn seed_moved_tail_numbers(
+    pub(in crate::runner) fn seed_moved_tail_numbers(
         &self,
         session_ref: &str,
         session: &SessionRecord,
@@ -70,27 +70,34 @@ impl Runner {
         if !session.lineage.starts_with("lin_move_") {
             return Ok(());
         }
-        let Some((tail, numbers, floor)) = self.store.read(session_ref, |tx| {
-            crate::runner::harness_move::seed(tx.tx, &session.lineage)
+        let Some(seed) = self.store.read(session_ref, |tx| {
+            crate::runner::harness_move::seed(tx.tx, session_ref, &session.lineage)
         })?
         else {
             return Ok(());
         };
         let Some(at) = entries
             .iter()
-            .position(|entry| entry.mid == tail.mid && entry.ordinal == tail.ordinal)
+            .position(|entry| entry.mid == seed.tail_mid && entry.ordinal == seed.tail_ordinal)
         else {
             return Ok(());
         };
-        if let Some((low, high)) = numbers {
-            if crate::neutral::numbered_parts(&entries[at]) != high - low + 1 {
-                return Err(super::unavailable(
-                    "the moved tail's numbered parts disagree with its OpenCode seed",
-                ));
+        if let Some((low, high)) = seed.numbers {
+            let actual = crate::neutral::numbered_parts(&entries[at]);
+            let expected = high - low + 1;
+            if actual != expected {
+                let direction = if session.harness == crate::claude_code::HARNESS {
+                    "OpenCode 2 to Claude Code"
+                } else {
+                    "Claude Code to OpenCode 2"
+                };
+                return Err(super::unavailable(format!(
+                    "{direction} move tail has {actual} numbered parts; source seed expects {expected}"
+                )));
             }
             crate::neutral::number(low.saturating_sub(1), &mut entries[at..=at]);
         }
-        let checkpoint = window.map_or(floor, |base| base.checkpoint.max(floor));
+        let checkpoint = window.map_or(seed.tag_floor, |base| base.checkpoint.max(seed.tag_floor));
         crate::neutral::number(checkpoint, &mut entries[at + 1..]);
         Ok(())
     }

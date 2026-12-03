@@ -381,6 +381,15 @@ the session-reference backfill at its own cursor. A store upgrading from before 
 `thalamus_agent_data` migration namespace, which tracks the store schema for move
 state, applies its existing version 1. The move-enabled build does not revise that chain.
 
+A same-computer harness switch is a separate cut, created by `harness_move.translate`,
+not an `agent-data/v1` computer move. Abort an unconsumed translation with
+`harness_move.abort`; do not prepare or abort it through `agent-data`. Scoped
+`harness.host_start` commits the switch. After that, finish destination adoption and
+first-view installation on a build that supports the translated head. The original source
+is retained read-only until its owner releases it, and is not an abort route after commit.
+A later computer move of the translated head carries a version 2 runner snapshot so a
+receiver that cannot keep its translated numbering seed refuses the import.
+
 ### Saved fork bases
 
 Before reverting to a build that does not remove saved fork bases, stop preparing and

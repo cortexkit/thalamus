@@ -31,6 +31,7 @@
 //! earlier message in that request, so the id depends only on what the file says, never
 //! on when or how often it was read.
 mod file;
+pub(crate) const LINE_LIMIT: usize = file::LINE_LIMIT;
 pub mod held_continuation;
 pub mod host_parts;
 pub mod image_note;
@@ -380,6 +381,8 @@ pub struct Journal {
     path: PathBuf,
     /// The byte offset just after the last complete line read.
     read_to: u64,
+    #[cfg(test)]
+    point_read_bytes: std::sync::atomic::AtomicU64,
     /// How many complete lines were read.
     lines: u64,
     /// Whether lines were read since the host's last pass over the journal took them
@@ -893,6 +896,8 @@ impl Journal {
             work: Default::default(),
             path,
             read_to: 0,
+            #[cfg(test)]
+            point_read_bytes: std::sync::atomic::AtomicU64::new(0),
             lines: 0,
             grown: false,
             marks: None,
@@ -1318,7 +1323,7 @@ impl Journal {
         let mut rows = vec![last];
         let mut content = as_blocks(&json!(host_parts::NO_VISIBLE_OUTPUT));
         for &span in before.iter().rev() {
-            let Ok(line) = Self::read_line(&mut file, span) else {
+            let Ok(line) = self.read_line(&mut file, span) else {
                 return;
             };
             let mut blocks = as_blocks(&line["message"]["content"]);
@@ -2217,7 +2222,7 @@ impl Journal {
         let Some(span) = self.result_span(mid, tool_use) else {
             return Ok(None);
         };
-        let row = Self::read_line(&mut self.open()?, span)?;
+        let row = self.read_line(&mut self.open()?, span)?;
         let Some(block) = as_blocks(&row["message"]["content"])
             .into_iter()
             .find(|block| block["type"] == "tool_result" && block["tool_use_id"] == tool_use)
@@ -2448,6 +2453,15 @@ impl Journal {
         with_reply: bool,
         mids: &[&str],
     ) -> Result<HashMap<String, Value>, JournalError> {
+        self.transcript_rows_bounded(with_reply, mids, usize::MAX)
+    }
+
+    pub(crate) fn transcript_rows_bounded(
+        &self,
+        with_reply: bool,
+        mids: &[&str],
+        mut budget: usize,
+    ) -> Result<HashMap<String, Value>, JournalError> {
         let mut out = HashMap::with_capacity(mids.len());
         if mids.is_empty() {
             return Ok(out);
@@ -2455,8 +2469,29 @@ impl Journal {
         let wanted: std::collections::HashSet<&str> = mids.iter().copied().collect();
         let mut file = self.open()?;
         let history = self.history(with_reply)?;
+        let positions = history.positions_of_mids(&wanted);
+        if budget != usize::MAX {
+            for at in &positions {
+                let entry = history.entry(*at);
+                let source = unhex(&entry.body_hash).and_then(|hash| self.messages.get(&hash));
+                let Some(source) = source else {
+                    continue;
+                };
+                let spans = match &source.source {
+                    Source::Blob(span) | Source::Trimmed { span, .. } => std::slice::from_ref(span),
+                    Source::Rows(spans) => spans.as_slice(),
+                };
+                for span in spans {
+                    budget = budget.checked_sub(span.len as usize).ok_or_else(|| {
+                        JournalError::Unreadable(
+                            "the Claude Code move source page exceeds its byte limit".into(),
+                        )
+                    })?;
+                }
+            }
+        }
         // Read in history order, as the first entry each id names.
-        for at in history.positions_of_mids(&wanted) {
+        for at in positions {
             let entry = history.entry(at);
             let row = self.transcript_row(&mut file, &entry)?;
             out.insert(entry.mid, row);
@@ -2476,7 +2511,7 @@ impl Journal {
             // Claude Code writes an answer's model and usage on each of its rows; the last
             // one carries the counts the response ended with.
             if let Some(last) = self.row_spans(&entry.mid).and_then(<[Span]>::last) {
-                let line = Self::read_line(file, *last)?;
+                let line = self.read_line(file, *last)?;
                 created = timestamp_ms(&line);
                 let reported =
                     line["message"]["model"] != "<synthetic>" && line["isApiErrorMessage"] != true;
@@ -2858,7 +2893,7 @@ impl Journal {
         let Some(last) = spans.last() else {
             return Ok(None);
         };
-        let line = Self::read_line(&mut self.open()?, *last)?;
+        let line = self.read_line(&mut self.open()?, *last)?;
         let message = &line["message"];
         if message["role"] != "assistant" {
             return Err(JournalError::Changed(format!(
@@ -2998,7 +3033,7 @@ impl Journal {
         };
         let mut file = self.open()?;
         for span in spans {
-            let row = Self::read_line(&mut file, *span)?;
+            let row = self.read_line(&mut file, *span)?;
             let message = &row["message"];
             let at = row["timestamp"]
                 .as_str()
@@ -3047,12 +3082,24 @@ impl Journal {
         file::open_regular(&self.path).map_err(file::unreadable)
     }
 
-    fn read_line(file: &mut File, span: Span) -> Result<Value, JournalError> {
+    #[cfg(test)]
+    pub(crate) fn read_bytes(&self) -> (u64, u64) {
+        (
+            self.read_to,
+            self.point_read_bytes
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
+    fn read_line(&self, file: &mut File, span: Span) -> Result<Value, JournalError> {
         file.seek(SeekFrom::Start(span.offset))
             .map_err(|error| JournalError::Unreadable(error.to_string()))?;
         let mut bytes = vec![0; span.len as usize];
         file.read_exact(&mut bytes)
             .map_err(|error| JournalError::Unreadable(error.to_string()))?;
+        #[cfg(test)]
+        self.point_read_bytes
+            .fetch_add(u64::from(span.len), std::sync::atomic::Ordering::Relaxed);
         serde_json::from_slice(&bytes).map_err(|_| {
             JournalError::Changed(format!("the line at byte {} no longer parses", span.offset))
         })
@@ -3094,7 +3141,7 @@ impl Journal {
         let mut origins = Vec::new();
         let message = match &indexed.source {
             Source::Blob(span) => {
-                let line = Self::read_line(file, *span)?;
+                let line = self.read_line(file, *span)?;
                 if line["hash"].as_str() != Some(hex(hash).as_str()) {
                     return Err(JournalError::Changed(format!("blob {} moved", hex(hash))));
                 }
@@ -3107,7 +3154,7 @@ impl Journal {
             Source::Rows(spans) => {
                 let mut blocks = Vec::new();
                 for span in spans {
-                    let line = Self::read_line(file, *span)?;
+                    let line = self.read_line(file, *span)?;
                     let row = as_blocks(&line["message"]["content"]);
                     if traced {
                         let code = self.host_rows.get(&span.offset).copied();
@@ -3118,7 +3165,7 @@ impl Journal {
                 json!({"role": indexed.role, "content": blocks})
             }
             Source::Trimmed { blob, span, skip } => {
-                let line = Self::read_line(file, *span)?;
+                let line = self.read_line(file, *span)?;
                 if line["hash"].as_str() != Some(hex(blob).as_str()) {
                     return Err(JournalError::Changed(format!("blob {} moved", hex(blob))));
                 }
@@ -3171,7 +3218,7 @@ impl Journal {
             let mut rows = Vec::with_capacity(stretch.len());
             let mut wrapped = Vec::new();
             for span in stretch {
-                let line = Self::read_line(file, *span)?;
+                let line = self.read_line(file, *span)?;
                 let origin = self.host_rows.get(&span.offset).copied();
                 if let Some(block) = host_parts::wrapped_note(&line, origin) {
                     wrapped.push((rows.len(), block));

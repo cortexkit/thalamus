@@ -9,11 +9,37 @@ use uuid::Uuid;
 // Older builds look up only forward moves and assume their output is a Claude Code journal.
 const REVERSE: &str = "harness_move.translate.opencode2";
 
+pub(crate) fn owns_cut(tx: &Connection, cut_id: &str) -> rusqlite::Result<bool> {
+    tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runner_move_reply WHERE cut_id=?1 AND op IN (?2,?3))",
+        params![cut_id, TRANSLATE, REVERSE],
+        |row| row.get(0),
+    )
+}
+
+pub(super) fn has_staging(tx: &Connection, id: Uuid) -> rusqlite::Result<bool> {
+    tx.query_row(
+        "SELECT reply FROM runner_move_reply WHERE cut_id=?1 AND op IN (?2,?3)",
+        params![id.simple().to_string(), TRANSLATE, REVERSE],
+        decode::<Recorded>,
+    )
+    .optional()
+    .map(|record| {
+        record.is_some_and(|record| {
+            matches!(
+                record.phase,
+                Phase::Ready | Phase::Building | Phase::Aborting
+            )
+        })
+    })
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 pub(in crate::runner) struct Intent {
     pub id: Uuid,
     pub destination: String,
     pub folder: String,
+    pub claude_project: Option<String>,
     pub project: Option<String>,
     pub agent: String,
     pub(super) setup: super::Setup,
@@ -27,12 +53,25 @@ impl Intent {
         source: &crate::runner::SessionRecord,
         direction: Direction,
         setup: super::Setup,
-    ) -> Self {
+    ) -> Result<Self, super::Refusal> {
         let id = Uuid::new_v4();
-        Self {
+        let folder = source.project_root.clone();
+        let claude_project = if direction == Direction::ToClaude {
+            let project =
+                crate::runner::host::canonicalize_project_root(&folder).map_err(|_| {
+                    super::unavailable("the Claude Code move project could not be resolved")
+                })?;
+            Some(project.into_os_string().into_string().map_err(|_| {
+                super::unavailable("the Claude Code move project is not valid UTF-8")
+            })?)
+        } else {
+            None
+        };
+        Ok(Self {
             id,
             destination: direction.reference(id),
-            folder: source.launch.project_root.clone(),
+            folder,
+            claude_project,
             project: source
                 .launch
                 .scope
@@ -44,7 +83,7 @@ impl Intent {
                 .clone()
                 .expect("only a hosted agent can be translated"),
             setup,
-        }
+        })
     }
 
     pub(super) fn direction(&self) -> Direction {
@@ -84,13 +123,15 @@ impl Intent {
 }
 
 #[derive(Clone, Deserialize, Serialize)]
-pub(super) struct Ready {
-    pub journal: String,
-    pub list: String,
-    pub cut: String,
-    pub tail: super::transcript::Position,
-    pub numbers: super::Numbers,
-    pub tag_floor: u64,
+pub(in crate::runner) struct Ready {
+    pub(super) journal: super::files::Seal,
+    pub(super) list: super::files::Seal,
+    pub(super) spool: String,
+    pub(super) cut: String,
+    pub(super) tail: super::transcript::Position,
+    pub(super) numbers: super::Numbers,
+    pub(super) tag_floor: u64,
+    pub(super) import_may_have_reached_host: bool,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -126,11 +167,34 @@ pub(super) fn at_source(
     .optional()
 }
 
+pub(in crate::runner) fn committed_source(
+    tx: &Connection,
+    reference: &str,
+) -> rusqlite::Result<Option<(Intent, Ready)>> {
+    Ok(match at_source(tx, reference)? {
+        Some((intent, Phase::Committed, Some(ready))) => Some((intent, ready)),
+        _ => None,
+    })
+}
+
+pub(in crate::runner) fn retiring_source<T>(
+    tx: &Connection,
+    reference: &str,
+    work: impl FnOnce() -> rusqlite::Result<T>,
+) -> rusqlite::Result<T> {
+    let (intent, _) = committed_source(tx, reference)?.ok_or(rusqlite::Error::InvalidQuery)?;
+    let cut = intent.cut_id();
+    crate::agent_data::fences::remove(tx, &cut)?;
+    let result = work()?;
+    crate::agent_data::fences::install(tx, &cut)?;
+    Ok(result)
+}
+
 pub(in crate::runner) fn admission(
     tx: &Connection,
     id: &str,
     reference: &str,
-) -> rusqlite::Result<Option<(Intent, bool)>> {
+) -> rusqlite::Result<Option<(Intent, Option<Ready>)>> {
     let (id, op) = match id.strip_prefix("ses_") {
         Some(id) => (id, REVERSE),
         None => (id, TRANSLATE),
@@ -147,36 +211,36 @@ pub(in crate::runner) fn admission(
     .map(|record| {
         record
             .filter(|record| record.intent.destination == reference)
-            .map(|record| (record.intent, matches!(record.phase, Phase::Pending)))
+            .map(|record| {
+                (
+                    record.intent,
+                    if matches!(record.phase, Phase::Pending) {
+                        record.ready
+                    } else {
+                        None
+                    },
+                )
+            })
     })
 }
 
 pub(in crate::runner) fn seed(
     tx: &Connection,
+    reference: &str,
     lineage: &str,
-) -> rusqlite::Result<Option<(super::transcript::Position, super::Numbers, u64)>> {
-    ready(tx, lineage)
-        .map(|record| record.map(|ready| (ready.tail, ready.numbers, ready.tag_floor)))
-}
-
-pub(super) fn cut(tx: &Connection, lineage: &str) -> rusqlite::Result<Option<String>> {
-    ready(tx, lineage).map(|record| record.map(|ready| ready.cut))
-}
-
-fn ready(tx: &Connection, lineage: &str) -> rusqlite::Result<Option<Ready>> {
-    let Some(id) = lineage
-        .strip_prefix("lin_move_")
-        .and_then(|id| Uuid::parse_str(id).ok())
-    else {
+) -> rusqlite::Result<Option<crate::neutral::views::TranslatedSeed>> {
+    if !lineage.starts_with("lin_move_") {
         return Ok(None);
-    };
+    }
     tx.query_row(
-        "SELECT reply FROM runner_move_reply WHERE cut_id=?1 AND op IN (?2,?3)",
-        params![id.simple().to_string(), TRANSLATE, REVERSE],
-        decode::<Recorded>,
+        "SELECT json_extract(views,'$.translated_seed') FROM runner_compaction_session WHERE session_ref=?1",
+        [reference],
+        |row| row.get::<_, Option<String>>(0)?.map(|raw| {
+            serde_json::from_str(&raw).map_err(|error| rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error)))
+        }).transpose(),
     )
     .optional()
-    .map(|record| record.and_then(|record| record.ready))
+    .map(Option::flatten)
 }
 
 pub(super) fn begin(tx: &Connection, intent: &Intent, request: &Translate) -> rusqlite::Result<()> {

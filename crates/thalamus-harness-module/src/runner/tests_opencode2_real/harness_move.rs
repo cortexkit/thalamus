@@ -107,8 +107,17 @@ async fn real_harness_move_opencode_to_claude_and_abort() {
     stamp.owner_authorized = true;
     stamp.attributes.agent_id = Some("synthetic-agent".into());
     stamp.project_id = Some("synthetic-project".into());
-    let cwd = source.project_root().unwrap().to_owned();
-    moved_rows::import(&rig, ID, &cwd, &rows);
+    let cwd = source.project_root().unwrap().canonicalize().unwrap();
+    #[cfg(unix)]
+    let alias = {
+        let alias = rig.root.join("project-symlink");
+        std::os::unix::fs::symlink(&cwd, &alias).unwrap();
+        alias
+    };
+    #[cfg(not(unix))]
+    let alias = cwd.clone();
+    source.set_folder(alias.to_str().unwrap());
+    moved_rows::import(&rig, ID, &alias, &rows);
     let mut plan = plan(&["prefrontal-core"]);
     plan["compaction_item"] = json!({"provider":"magic-context","preset":"head"});
     rig.call(
@@ -227,6 +236,32 @@ async fn real_harness_move_opencode_to_claude_and_abort() {
         move_in_facts(Path::new(first["move_list"].as_str().unwrap())),
         preview
     );
+    let native = first["session_id_new"].as_str().unwrap();
+    let reference = first["session_ref_new"].as_str().unwrap();
+    let expected = claude_code::process::session_file(
+        &rig.root.join("claude-code/sessions").join(native),
+        &cwd,
+        uuid::Uuid::parse_str(native).unwrap(),
+    );
+    assert_eq!(Path::new(first["file"].as_str().unwrap()), expected);
+    fs::remove_file(&expected).unwrap();
+    let mut missing = source.clone();
+    missing.identity = BindIdentity::new(claude_code::HARNESS, native);
+    let refused = call(
+        &runner,
+        &missing,
+        "harness.host_start",
+        json!({
+            "plan":plan,"send_id":"dest-start-missing-file","model":target_model,
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        refused.message.contains("abort is still available"),
+        "{refused:?}"
+    );
+    assert!(pending(&runner, reference));
     let removed = management(&runner, &abort).await.unwrap();
     assert_eq!(removed, json!({"aborted":true}));
     evidence(
@@ -508,6 +543,25 @@ async fn reverse_round_trip(
     let preview = management(runner, &dry_run).await.unwrap();
     assert!(preview.get("would_refuse").is_none(), "{preview}");
     assert!(runner.store.cuts.gate.check(&source_ref).is_ok());
+    let client = rig.running.host().running_client().await.unwrap();
+    fs::write(rig.root.join(".test-lose-harness-import-reply"), b"").unwrap();
+    let lost = management(runner, &translate).await.unwrap_err();
+    assert_eq!(lost.message, "synthetic lost import reply");
+    let native = lost.detail.as_ref().unwrap()["native"].as_str().unwrap();
+    assert!(
+        client.session(native).await.unwrap().is_some(),
+        "the import landed despite the lost result"
+    );
+    assert_eq!(
+        management(runner, &abort).await.unwrap(),
+        json!({"aborted":true})
+    );
+    assert!(
+        client.session(native).await.unwrap().is_none(),
+        "abort did not clean up the landed import"
+    );
+    assert!(runner.store.cuts.gate.check(&source_ref).is_ok());
+
     let first = management(runner, &translate).await.unwrap();
     let first_id = first["session_id_new"].as_str().unwrap();
     let first_ref = first["session_ref_new"].as_str().unwrap();
@@ -526,7 +580,6 @@ async fn reverse_round_trip(
         move_in_facts(Path::new(preview["move_list"].as_str().unwrap())),
         move_in_facts(Path::new(first["move_list"].as_str().unwrap())),
     );
-    let client = rig.running.host().running_client().await.unwrap();
     assert!(client.session(first_id).await.unwrap().is_some());
     let raw_uuid = uuid::Uuid::parse_str(first_id.strip_prefix("ses_").unwrap()).unwrap();
     let journal = claude_code::process::session_file(

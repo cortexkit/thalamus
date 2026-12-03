@@ -51,6 +51,7 @@ impl Entry {
 pub(super) enum Row {
     Entry(Entry),
     NoEntry { source: Source, merged: bool },
+    FlushDeferred,
 }
 
 /// A pending user entry can absorb the next user message. Only that entry's body
@@ -58,15 +59,27 @@ pub(super) enum Row {
 #[derive(Default)]
 pub(super) struct Mapping {
     user: Option<Entry>,
-    deferred: Vec<(Source, bool)>,
+    user_bytes: usize,
 }
 
 impl Mapping {
+    fn add_user_bytes(&mut self, blocks: &[Value]) -> Result<(), String> {
+        // Leave the native envelope room for the workdir, IDs, and framing.
+        let remaining =
+            (crate::claude_code::journal::LINE_LIMIT - 4096).saturating_sub(self.user_bytes);
+        let size =
+            super::transcript::bounded_json(std::io::sink(), &blocks, remaining).map_err(|_| {
+                "merged Claude Code user row would exceed the journal line limit".to_owned()
+            })?;
+        self.user_bytes += size;
+        Ok(())
+    }
     pub fn push(
         &mut self,
         source: Source,
         row: &Value,
         mut rides: BTreeMap<String, String>,
+        spool: &super::spool::Spool,
     ) -> Result<Vec<Row>, String> {
         let time_ms = row["time"]["created"].as_u64().unwrap_or_default();
         match row["type"].as_str() {
@@ -87,18 +100,21 @@ impl Mapping {
                     blocks.push(attachment(file));
                 }
                 if blocks.is_empty() {
-                    return Ok(self.discard(source));
+                    return self.discard(source, spool);
                 }
+                self.add_user_bytes(&blocks)?;
                 let mut ready = Vec::new();
                 if let Some(user) = &mut self.user {
                     user.blocks.append(&mut blocks);
                     if user.source.is_some() {
-                        self.deferred.push((source, true));
+                        spool
+                            .defer(source, true)
+                            .map_err(|error| error.to_string())?;
                     } else {
                         // Results belong to this user entry, rather than to an added
                         // entry, when there is user text immediately after them.
                         user.source = Some(source);
-                        ready.extend(self.deferred.drain(..).map(no_entry));
+                        ready.push(Row::FlushDeferred);
                     }
                 } else {
                     self.user = Some(Entry {
@@ -114,7 +130,7 @@ impl Mapping {
             Some("assistant") => {
                 let (blocks, results) = assistant(row, &source.mid, &mut rides)?;
                 if blocks.is_empty() {
-                    return Ok(self.discard(source));
+                    return self.discard(source, spool);
                 }
                 let mut ready = self.finish();
                 ready.push(Row::Entry(Entry {
@@ -125,6 +141,7 @@ impl Mapping {
                     model: row["model"]["id"].as_str().map(str::to_owned),
                 }));
                 if !results.is_empty() {
+                    self.add_user_bytes(&results)?;
                     self.user = Some(Entry {
                         source: None,
                         role: Role::User,
@@ -136,34 +153,33 @@ impl Mapping {
                 Ok(ready)
             }
             // Host-only notes, activity markers and switches aren't conversation rows.
-            _ => Ok(self.discard(source)),
+            _ => self.discard(source, spool),
         }
     }
 
-    fn discard(&mut self, source: Source) -> Vec<Row> {
+    fn discard(&self, source: Source, spool: &super::spool::Spool) -> Result<Vec<Row>, String> {
         if self.user.is_some() {
-            self.deferred.push((source, false));
-            Vec::new()
+            spool
+                .defer(source, false)
+                .map_err(|error| error.to_string())?;
+            Ok(Vec::new())
         } else {
-            vec![Row::NoEntry {
+            Ok(vec![Row::NoEntry {
                 source,
                 merged: false,
-            }]
+            }])
         }
     }
 
     pub fn finish(&mut self) -> Vec<Row> {
+        self.user_bytes = 0;
         self.user
             .take()
             .map(Row::Entry)
             .into_iter()
-            .chain(self.deferred.drain(..).map(no_entry))
+            .chain(std::iter::once(Row::FlushDeferred))
             .collect()
     }
-}
-
-fn no_entry((source, merged): (Source, bool)) -> Row {
-    Row::NoEntry { source, merged }
 }
 
 fn assistant(
@@ -248,17 +264,8 @@ fn tool(part: &Value, ride: Option<&str>) -> Result<(Value, Option<Value>), Stri
             Some(json!({"type": "tool_result", "tool_use_id": id, "content": content}))
         }
         Some("error") => {
-            let error = &state["error"];
-            let mut detail = error["message"]
-                .as_str()
-                .or_else(|| error.as_str())
-                .map_or_else(|| error.to_string(), str::to_owned);
-            if let Some(ride) = ride {
-                detail.push_str(ride);
-            }
-            Some(
-                json!({"type": "tool_result", "tool_use_id": id, "is_error": true, "content": detail}),
-            )
+            let content = error_content(state, ride);
+            Some(json!({"type":"tool_result","tool_use_id":id,"is_error":true,"content":content}))
         }
         _ if ride.is_some() => {
             return Err(format!(
@@ -268,6 +275,49 @@ fn tool(part: &Value, ride: Option<&str>) -> Result<(Value, Option<Value>), Stri
         _ => None,
     };
     Ok((call, result))
+}
+
+fn error_content(state: &Value, ride: Option<&str>) -> Value {
+    let error = &state["error"];
+    let mut detail = error["message"]
+        .as_str()
+        .or_else(|| error.as_str())
+        .map(str::to_owned)
+        .unwrap_or_else(|| {
+            if error.is_null() {
+                String::new()
+            } else {
+                error.to_string()
+            }
+        });
+    let stored = array(&state["content"]);
+    let texts: Vec<_> = stored
+        .iter()
+        .filter(|block| block["type"] == "text")
+        .filter_map(|block| block["text"].as_str().filter(|text| !text.is_empty()))
+        .collect();
+    if texts.join("\n\n") != detail {
+        let additional = texts
+            .into_iter()
+            .filter(|text| *text != detail)
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        if !detail.is_empty() && !additional.is_empty() {
+            detail.push_str("\n\n");
+        }
+        detail.push_str(&additional);
+    }
+    detail.push_str(ride.unwrap_or_default());
+    let files = stored.iter().filter(|block| block["type"] != "text");
+    if files.clone().next().is_none() {
+        return json!(detail);
+    }
+    let mut content = Vec::new();
+    if !detail.is_empty() {
+        content.push(json!({"type":"text","text":detail}));
+    }
+    content.extend(files.map(attachment));
+    json!(content)
 }
 
 fn text_block(value: &Value) -> Option<Value> {

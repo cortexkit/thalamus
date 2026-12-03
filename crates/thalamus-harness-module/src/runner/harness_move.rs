@@ -4,6 +4,7 @@ mod files;
 mod mapping;
 mod move_in;
 mod reverse;
+mod spool;
 mod state;
 #[cfg(test)]
 mod tests;
@@ -21,12 +22,13 @@ use move_in::{MoveIn, Setup};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use state::{Intent, Phase, Ready};
+pub(crate) use state::owns_cut;
+use state::{Intent, Phase};
 use std::{
     collections::{BTreeMap, HashMap},
     io::{self, BufWriter, Write},
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::Arc,
 };
 use transcript::{Finished, MoveList, Transcript};
 use uuid::Uuid;
@@ -34,6 +36,8 @@ use uuid::Uuid;
 pub(crate) const TRANSLATE: &str = "harness_move.translate";
 pub(crate) const ABORT: &str = "harness_move.abort";
 const SOURCE_PAGE: usize = 16;
+const SOURCE_PAGE_BYTES: usize = 64 * 1024 * 1024;
+const STAGING_BUDGET: std::time::Duration = std::time::Duration::from_secs(300);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Direction {
@@ -44,7 +48,7 @@ enum Direction {
 struct Target {
     direction: Direction,
     id: Uuid,
-    limits: (u64, u64),
+    limits: Option<(u64, u64)>,
 }
 
 impl Direction {
@@ -188,15 +192,16 @@ impl<'a, W: Write> Destination<'a, W> {
         source: &'a SessionRecord,
         target: &Target,
         setup: &Setup,
-        floor: u64,
+        list: MoveList,
+        claude_cwd: &'a str,
     ) -> Result<Self, Refusal> {
         match target.direction {
             Direction::ToClaude => Ok(Self::Claude(
                 mapping::Mapping::default(),
-                Transcript::new(out, target.id, &source.launch.project_root, floor),
+                Transcript::new(out, target.id, claude_cwd, list),
             )),
             Direction::ToOpenCode => Ok(Self::OpenCode(
-                reverse::Transcript::new(out, reference, target.id, source, &setup.model, floor)
+                reverse::Transcript::new(out, reference, target.id, source, &setup.model, list)
                     .map_err(unavailable)?,
             )),
         }
@@ -215,6 +220,7 @@ impl<'a, W: Write> Destination<'a, W> {
                         source,
                         body.expect("forward mapping reads runner rows"),
                         rides,
+                        transcript.spool(),
                     )
                     .map_err(unavailable)?
                 {
@@ -327,21 +333,77 @@ impl Head {
     }
 }
 
-pub(in crate::runner) use state::{admission, commit, seed};
+pub(in crate::runner) use state::{
+    admission, commit, committed_source, retiring_source, seed, Ready,
+};
 
 impl Runner {
+    pub(super) fn is_committed_harness_source(
+        &self,
+        reference: &str,
+    ) -> Result<bool, super::Error> {
+        self.store.read(reference, |tx| {
+            Ok(committed_source(tx.tx, reference)?.is_some())
+        })
+    }
+
+    pub(super) fn cleanup_released_harness_source(&self, reference: &str) -> Result<(), Refusal> {
+        let Some((intent, ready)) = self
+            .store
+            .read(reference, |tx| committed_source(tx.tx, reference))?
+        else {
+            return Ok(());
+        };
+        let files = Files::new(self.move_root()?, &intent);
+        files.remove_list(&ready.list)?;
+        files.clear_staging()?;
+        let cut = intent.cut_id();
+        self.store
+            .cuts
+            .db
+            .with_conn_fenced(|tx| {
+                crate::agent_data::fences::remove(tx, &cut)?;
+                tx.execute("DELETE FROM runner_move_cut WHERE cut_id=?1", [&cut])?;
+                Ok(())
+            })
+            .map_err(unavailable)?;
+        self.store.cuts.gate.thaw(&cut, [reference]);
+        Ok(())
+    }
+
     pub(crate) fn translated_marker_cut(&self, reference: &str) -> Result<Option<String>, Refusal> {
         self.store
             .read(reference, |tx| {
                 let Some(session) = tx.session::<SessionRecord>()? else {
                     return Ok(None);
                 };
-                state::cut(tx.tx, &session.lineage)
+                state::seed(tx.tx, reference, &session.lineage)
+                    .map(|seed| seed.map(|seed| seed.cut))
             })
             .map_err(Into::into)
     }
     pub(crate) fn set_harness_move_root(&self, root: PathBuf) {
+        if let Err(error) = files::clean_previews(&root, true) {
+            tracing::warn!(%error, "could not clear harness move previews at startup");
+        }
+        if let Err(refusal) = files::clean_stale_spools(&root, |id| {
+            self.store
+                .cuts
+                .db
+                .with_read(|tx| state::has_staging(tx, id))
+                .map_err(unavailable)
+        }) {
+            tracing::warn!(message = %refusal.message, "could not remove stale harness move staging at startup");
+        }
         let _ = self.harness_move_root.set(root);
+    }
+
+    pub(super) fn expire_harness_move_previews(&self) {
+        if let Some(root) = self.harness_move_root.get() {
+            if let Err(error) = files::clean_previews(root, false) {
+                tracing::warn!(%error, "could not remove old harness move previews");
+            }
+        }
     }
 
     fn move_root(&self) -> Result<&std::path::Path, Refusal> {
@@ -349,6 +411,38 @@ impl Runner {
             .get()
             .map(PathBuf::as_path)
             .ok_or_else(|| unavailable("no harness move data directory"))
+    }
+
+    pub(super) async fn validate_claude_move_attachment(
+        &self,
+        intent: &Intent,
+        ready: &Ready,
+        content: Option<&super::store::harness_content::ContentLocator>,
+    ) -> Result<(), Refusal> {
+        use super::store::harness_content::ContentLocator;
+        if intent.direction() != Direction::ToClaude {
+            return Ok(());
+        }
+        let files = Files::new(self.move_root()?, intent);
+        let expected = files.file.expect("Claude moves publish a journal");
+        if !matches!(content, Some(ContentLocator::ClaudeCode {file, session})
+            if *file == expected && *session == intent.native())
+        {
+            return Err(unavailable(
+                "Claude Code did not attach the staged journal; abort is still available",
+            ));
+        }
+        let seal = ready.journal.clone();
+        // The Ready record binds the translated cut and tail to these sealed bytes.
+        let matches = tokio::task::spawn_blocking(move || seal.open(&expected).is_ok())
+            .await
+            .map_err(unavailable)?;
+        if !matches {
+            return Err(unavailable(
+                "Claude Code's staged journal is missing or changed; abort is still available",
+            ));
+        }
+        Ok(())
     }
 
     fn move_opencode(&self) -> Result<&opencode2::Opencode2Host, Refusal> {
@@ -364,13 +458,24 @@ impl Runner {
         id: Uuid,
         source: &SessionRecord,
         setup: &Setup,
+        preview: bool,
     ) -> Result<Target, Refusal> {
         let model = setup.model.open();
+        if preview
+            && direction == Direction::ToOpenCode
+            && !self.hosts.contains_key(direction.target())
+        {
+            return Ok(Target {
+                direction,
+                id,
+                limits: None,
+            });
+        }
         let limits = match direction {
             Direction::ToClaude => claude_code::host::model_limits(&model),
             Direction::ToOpenCode => self
                 .move_opencode()?
-                .listed_limits(&model, &source.launch.project_root)
+                .listed_limits(&model, &source.project_root)
                 .await
                 .map_err(|_| unavailable("the OpenCode 2 model catalog is not available"))?,
         }
@@ -384,7 +489,7 @@ impl Runner {
         Ok(Target {
             direction,
             id,
-            limits,
+            limits: Some(limits),
         })
     }
 
@@ -451,28 +556,11 @@ impl Runner {
                 ready.ok_or_else(|| unavailable("ready translation has no recorded output"))?
             }
             Phase::Building => {
-                let ready = self
-                    .build_translation(&files, &head, reference, &intent)
-                    .await?;
-                let ready = match ready {
-                    Ok(ready) => ready,
-                    Err(refusal) => {
-                        self.remove_translation(reference, &files, &intent, None)
-                            .await?;
-                        return Err(refusal);
-                    }
-                };
-                self.store
-                    .cuts
-                    .db
-                    .with_conn_fenced(|tx| {
-                        state::stage(tx, &intent, Phase::Ready, Some(ready.clone()))
-                    })
-                    .map_err(unavailable)?;
-                ready
+                self.stage_translation(&files, &head, reference, &intent)
+                    .await?
             }
         };
-        self.publish_translation(reference, &head, &files, &intent, &ready)
+        self.publish_translation(&head, &files, &intent, &ready)
             .await?;
         files.clear_staging()?;
         Ok(intent.answer(&files))
@@ -513,7 +601,10 @@ impl Runner {
                     Ok(setup) => setup,
                     Err(refusal) => return Ok(Err(refusal)),
                 };
-                let intent = Intent::new(&head.session, direction, setup);
+                let intent = match Intent::new(&head.session, direction, setup) {
+                    Ok(intent) => intent,
+                    Err(refusal) => return Ok(Err(refusal)),
+                };
                 let occupied: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM harness_runner_session WHERE session_ref=?1) OR EXISTS(SELECT 1 FROM harness_runner_pending_import WHERE session_ref=?1)", [&intent.destination], |row| row.get(0))?;
                 if occupied || intent.native() == head.session.session {
                     return Ok(Err(Refusal::new("harness_move_destination_not_fresh", "the destination must be a different, unused session", None)));
@@ -590,15 +681,29 @@ impl Runner {
         let id = Uuid::new_v4();
         let setup = Setup::source(&head.session, &request.model)?;
         let target = self
-            .move_target(direction, id, &head.session, &setup)
+            .move_target(direction, id, &head.session, &setup, true)
             .await?;
         let floor = self.tag_floor(reference, &head.session)?.unwrap_or(0);
         let numbers = self.source_numbers(reference, &head, floor);
+        let list = root
+            .join("harness-move-previews")
+            .join(format!("{id}.json"));
+        files::parents(&list)?;
+        let messages = spool::Spool::temporary(list.parent().expect("preview has a folder"))
+            .map_err(unavailable)?;
         let translated = self
             .map_translation(
                 reference,
                 &head,
-                Destination::new(io::sink(), reference, &head.session, &target, &setup, floor)?,
+                Destination::new(
+                    io::sink(),
+                    reference,
+                    &head.session,
+                    &target,
+                    &setup,
+                    MoveList::new(floor, messages),
+                    &head.session.project_root,
+                )?,
                 numbers.as_ref().copied().unwrap_or(None),
             )
             .await?;
@@ -633,9 +738,6 @@ impl Runner {
                 Some((_, Phase::Building)) | None => head.tail_refusal(&translated),
             })
             .or_else(|| numbers.err());
-        let list = root
-            .join("harness-move-previews")
-            .join(format!("{id}.json"));
         let move_in = MoveIn::new(self, &head.session, target, setup, translated.list).await;
         files::write(&list, &move_in)?;
         let mut reply = json!({"move_list": list});
@@ -645,21 +747,67 @@ impl Runner {
         Ok(reply)
     }
 
+    async fn stage_translation(
+        &self,
+        files: &Files,
+        head: &Head,
+        reference: &str,
+        intent: &Intent,
+    ) -> Result<Ready, Refusal> {
+        let staged = async {
+            let ready = tokio::time::timeout(
+                STAGING_BUDGET,
+                self.build_translation(files, head, reference, intent),
+            )
+            .await
+            .map_err(|_| unavailable("translation exceeded the staging time budget"))??;
+            self.store
+                .cuts
+                .db
+                .with_conn_fenced(|tx| state::stage(tx, intent, Phase::Ready, Some(ready.clone())))
+                .map_err(unavailable)?;
+            Ok::<_, Refusal>(ready)
+        }
+        .await;
+        match staged {
+            Ok(ready) => Ok(ready),
+            Err(mut refusal) => {
+                if self
+                    .remove_translation(reference, files, intent, None)
+                    .await
+                    .is_ok()
+                {
+                    refusal
+                        .message
+                        .push_str("; nothing was published or sent and the source was thawed");
+                } else {
+                    refusal.message.push_str("; nothing was published or sent, but the source could not be thawed; retry harness_move.abort");
+                }
+                Err(refusal)
+            }
+        }
+    }
+
     async fn build_translation(
         &self,
         files: &Files,
         head: &Head,
         reference: &str,
         intent: &Intent,
-    ) -> Result<Result<Ready, Refusal>, Refusal> {
-        let target = match self
-            .move_target(intent.direction(), intent.id, &head.session, &intent.setup)
-            .await
-        {
-            Ok(target) => target,
-            Err(refusal) => return Ok(Err(refusal)),
-        };
+    ) -> Result<Ready, Refusal> {
+        let deadline = std::time::Instant::now() + STAGING_BUDGET;
+        let target = self
+            .move_target(
+                intent.direction(),
+                intent.id,
+                &head.session,
+                &intent.setup,
+                false,
+            )
+            .await?;
         files.prepare()?;
+        files.clear_staging()?;
+        let messages = spool::Spool::create(&files.spool, deadline).map_err(unavailable)?;
         let floor = self.tag_floor(reference, &head.session)?.unwrap_or(0);
         let numbers = self.source_numbers(reference, head, floor);
         let mut file = crate::private_fs::temp_file_in(
@@ -679,23 +827,24 @@ impl Runner {
                     &head.session,
                     &target,
                     &intent.setup,
-                    floor,
+                    MoveList::new(floor, messages),
+                    intent.claude_project.as_deref().unwrap_or(&intent.folder),
                 )?,
                 numbers.as_ref().copied().unwrap_or(None),
             )
             .await?;
         if let Some(refusal) = head.tail_refusal(&translated) {
-            return Ok(Err(refusal));
+            return Err(refusal);
         }
-        let numbers = match numbers {
-            Ok(numbers) => numbers,
-            Err(refusal) => return Ok(Err(refusal)),
-        };
+        let numbers = numbers?;
         let tail = translated
             .list
             .newest
             .clone()
             .expect("the translated tail was checked");
+        self.store.read(reference, |tx| {
+            translated.list.messages.collect_facts(tx.tx, reference)
+        })?;
         let move_in = MoveIn::new(
             self,
             &head.session,
@@ -706,14 +855,23 @@ impl Runner {
         .await;
         files::persist(file, &files.staged_file)?;
         files::write(&files.staged_list, &move_in)?;
-        Ok(Ok(Ready {
-            journal: files::digest(&files.staged_file)?,
-            list: files::digest(&files.staged_list)?,
+        drop(move_in);
+        crate::private_fs::open_regular(&files.spool)
+            .and_then(|file| file.sync_all())
+            .map_err(unavailable)?;
+        if std::time::Instant::now() >= deadline {
+            return Err(unavailable("translation exceeded the staging time budget"));
+        }
+        Ok(Ready {
+            journal: files::Seal::record(&files.staged_file, deadline)?,
+            list: files::Seal::record(&files.staged_list, deadline)?,
+            spool: files::digest(&files.spool, deadline)?,
             cut: translated.cut.expect("the translated cut was checked").mid,
             tail,
             numbers,
             tag_floor: floor,
-        }))
+            import_may_have_reached_host: false,
+        })
     }
 
     fn source_numbers(&self, reference: &str, head: &Head, floor: u64) -> Result<Numbers, Refusal> {
@@ -740,13 +898,14 @@ impl Runner {
         numbers: Numbers,
     ) -> Result<Finished, Refusal> {
         let forward = matches!(destination, Destination::Claude(..));
-        let parked = (!forward && head.session.host.is_none())
-            .then(|| ParkedJournal::open(&head.session))
+        let parked = (!forward && (head.session.host.is_none() || head.session.content.is_some()))
+            .then(|| ParkedJournal::open(reference, &head.session, &self.store.content))
             .transpose()?;
         let mut next = head.first;
         while next < head.end {
+            tokio::task::yield_now().await;
             let page = self.store.snapshot(reference, |tx| {
-                tx.entry_page_index(&head.session.lineage, next, SOURCE_PAGE, usize::MAX)
+                tx.entry_page_index(&head.session.lineage, next, SOURCE_PAGE, SOURCE_PAGE_BYTES)
             })?;
             let entries = page
                 .entries
@@ -807,24 +966,49 @@ impl Runner {
 
     async fn publish_translation(
         &self,
-        reference: &str,
         head: &Head,
         files: &Files,
         intent: &Intent,
         ready: &Ready,
     ) -> Result<(), Refusal> {
+        ready.list.open(&files.staged_list)?;
+        let _verified_spool = files::verified(&files.spool, &ready.spool)?;
+        let spool = spool::Spool::read(&files.spool).map_err(unavailable)?;
+        if !spool.matches(ready).map_err(unavailable)? {
+            return Err(unavailable("the staged move list does not match the recorded cut and tail; abort is still available"));
+        }
+        // The send gates own these writes. A detached task could keep writing the
+        // destination's still-private facts after an abort has erased them.
+        spool
+            .publish_display(&self.store, &intent.destination, std::thread::yield_now)
+            .map_err(unavailable)?;
+        let mut published = ready.clone();
         if intent.direction() == Direction::ToOpenCode {
-            reverse::import(self.move_opencode()?, files, intent, ready).await?;
+            let import = ready.journal.open(&files.staged_file)?;
+            published.import_may_have_reached_host = true;
+            reverse::import(self.move_opencode()?, import, intent, ready, || {
+                self.store
+                    .cuts
+                    .db
+                    .with_conn_fenced(|tx| {
+                        state::stage(tx, intent, Phase::Ready, Some(published.clone()))
+                    })
+                    .map_err(unavailable)
+            })
+            .await?;
+            #[cfg(test)]
+            if std::fs::remove_file(self.move_root()?.join(".test-lose-harness-import-reply"))
+                .is_ok()
+            {
+                return Err(Refusal::new(
+                    "unavailable",
+                    "synthetic lost import reply",
+                    Some(json!({"native":intent.native()})),
+                ));
+            }
         }
         files.publish(&ready.journal, &ready.list)?;
-        let list: MoveList = serde_json::from_reader(std::io::BufReader::new(
-            std::fs::File::open(&files.list).map_err(unavailable)?,
-        ))
-        .map_err(unavailable)?;
-        let newest = list
-            .newest
-            .as_ref()
-            .ok_or_else(|| unavailable("published move list has no newest entry"))?;
+        let newest = &ready.tail;
         self.store
             .cuts
             .db
@@ -832,7 +1016,6 @@ impl Runner {
                 runner_snapshot::stage_translation(
                     tx,
                     runner_snapshot::Translation {
-                        source: reference,
                         destination: &intent.destination,
                         harness: intent.direction().target(),
                         session: &intent.native(),
@@ -840,16 +1023,15 @@ impl Runner {
                         last_activity: head.session.last_activity,
                         moved: Moved {
                             through: ready.cut.clone(),
-                            checkpoint: list.tag_floor,
+                            checkpoint: ready.tag_floor,
                         },
                         newest: &newest.mid,
                         ordinal: newest.ordinal,
                         numbers: ready.numbers,
-                        message_ids: &list.message_ids(),
                     },
                 )
                 .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-                state::stage(tx, intent, Phase::Pending, Some(ready.clone()))
+                state::stage(tx, intent, Phase::Pending, Some(published))
             })
             .map_err(unavailable)
     }
@@ -893,10 +1075,28 @@ impl Runner {
             .db
             .with_conn_fenced(|tx| state::stage(tx, intent, Phase::Aborting, ready.cloned()))
             .map_err(unavailable)?;
-        if let Some(ready) = ready.filter(|_| intent.direction() == Direction::ToOpenCode) {
+        if let Some(ready) = ready.filter(|ready| {
+            ready.import_may_have_reached_host && intent.direction() == Direction::ToOpenCode
+        }) {
             reverse::abort(self.move_opencode()?, intent, ready).await?;
         }
-        files.discard(ready.map(|ready| (ready.journal.as_str(), ready.list.as_str())))?;
+        let staged_cleanup = files.discard(ready.map(|ready| (&ready.journal, &ready.list)));
+        if ready.is_some() {
+            staged_cleanup?;
+        } else if let Err(refusal) = staged_cleanup {
+            // Staging is private to this intent. A failed unlink cannot have exposed
+            // history or let a future move write over it under another intent's id.
+            tracing::warn!(message = %refusal.message, "could not discard unpublished harness move staging");
+        }
+        loop {
+            let removed = self.store.write(&intent.destination, |tx| tx.tx.execute(
+                "DELETE FROM harness_runner_imported_display WHERE session_ref=?1 AND (kind,id) IN
+                 (SELECT kind,id FROM harness_runner_imported_display WHERE session_ref=?1 LIMIT 128)", [&intent.destination]))?;
+            if removed == 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
         self.store
             .cuts
             .db
@@ -913,23 +1113,29 @@ impl Runner {
     }
 }
 
-struct ParkedJournal(Arc<Mutex<claude_code::journal::Journal>>);
+struct ParkedJournal(Arc<dyn super::store::harness_content::HarnessContent>);
 
 impl ParkedJournal {
-    fn open(session: &SessionRecord) -> Result<Self, Refusal> {
-        let Some(super::store::harness_content::ContentLocator::ClaudeCode { file, .. }) =
+    fn open(
+        reference: &str,
+        session: &SessionRecord,
+        sources: &super::store::harness_content::ContentSources,
+    ) -> Result<Self, Refusal> {
+        let Some(locator @ super::store::harness_content::ContentLocator::ClaudeCode { .. }) =
             &session.content
         else {
             return Err(unavailable(
                 "the parked source's Claude Code journal is not recorded",
             ));
         };
-        Ok(Self(Arc::new(Mutex::new(
-            claude_code::journal::Journal::for_session(
-                file,
+        sources
+            .reader(
+                reference,
+                locator,
                 session.launch.host_text_rules.unwrap_or_default(),
-            ),
-        ))))
+            )
+            .map(Self)
+            .map_err(unavailable)
     }
 
     async fn rows(&self, mids: Vec<String>) -> Result<HashMap<String, Value>, Refusal> {
@@ -940,12 +1146,10 @@ impl ParkedJournal {
         }
         let journal = Arc::clone(&self.0);
         tokio::task::spawn_blocking(move || {
-            let mut journal = journal
-                .lock()
-                .map_err(|_| unavailable("the journal reader stopped"))?;
-            journal.refresh().map_err(unavailable)?;
             let mids: Vec<_> = mids.iter().map(String::as_str).collect();
-            journal.transcript_rows(true, &mids).map_err(unavailable)
+            journal
+                .transcript_rows(&mids, SOURCE_PAGE_BYTES)
+                .map_err(unavailable)
         })
         .await
         .map_err(unavailable)?

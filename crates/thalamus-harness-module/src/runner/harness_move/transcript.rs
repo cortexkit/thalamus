@@ -1,15 +1,50 @@
 //! Write a Claude Code transcript and its Magic Context move list in one pass.
 
-use super::mapping::{Entry, Role, Row, Source};
+use super::{
+    mapping::{Entry, Role, Row, Source},
+    spool::{self, Spool},
+};
 use crate::claude_code::journal::{marker, message_hash};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{collections::HashMap, io, io::Write};
+use std::{io, io::Write};
 use uuid::Uuid;
 
 const VERSION: &str = "2.1.332";
 
-#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(super) fn bounded_json<W: Write>(
+    out: W,
+    value: &impl Serialize,
+    limit: usize,
+) -> io::Result<usize> {
+    struct Bounded<W> {
+        out: W,
+        remaining: usize,
+    }
+    impl<W: Write> Write for Bounded<W> {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if bytes.len() > self.remaining {
+                return Err(io::Error::other(
+                    "harness move record exceeds its byte limit",
+                ));
+            }
+            let written = self.out.write(bytes)?;
+            self.remaining -= written;
+            Ok(written)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.out.flush()
+        }
+    }
+    let mut bounded = Bounded {
+        out,
+        remaining: limit,
+    };
+    serde_json::to_writer(&mut bounded, value)?;
+    Ok(limit - bounded.remaining)
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub(in crate::runner) struct Position {
     pub mid: String,
     pub ordinal: u64,
@@ -25,94 +60,65 @@ pub(in crate::runner) struct Position {
 /// A destination-only `added` row
 /// belongs to the source entry immediately before it. The list includes the newest
 /// destination position and the highest part number issued by the source.
-#[derive(Deserialize, Serialize)]
+#[derive(Serialize)]
 pub(super) struct MoveList {
     pub source_runner_entries: bool,
     pub tag_floor: u64,
-    messages: Vec<MoveRow>,
+    #[serde(serialize_with = "spool::messages")]
+    pub(super) messages: Spool,
     pub newest: Option<Position>,
 }
 
 impl MoveList {
-    pub fn new(tag_floor: u64) -> Self {
+    pub fn new(tag_floor: u64, messages: Spool) -> Self {
         Self {
             source_runner_entries: true,
             tag_floor,
-            messages: Vec::new(),
+            messages,
             newest: None,
         }
     }
 
-    pub fn missing(&mut self, source: Source, merged_into: Option<u64>) {
-        self.messages.push(MoveRow {
+    pub fn missing(&mut self, source: Source, merged_into: Option<u64>) -> io::Result<()> {
+        self.messages.record(MoveRow {
             source_entry: Some(source.ordinal),
             entry: None,
             mid: source.mid.clone(),
             source_mid: Some(source.mid),
             merged_into,
             added: false,
-        });
+        })
     }
 
-    pub fn entry(&mut self, source: Option<&Source>, mid: String) -> Option<Position> {
+    pub fn entry(&mut self, source: Option<&Source>, mid: String) -> io::Result<Option<Position>> {
         let ordinal = self.newest.as_ref().map_or(1, |newest| newest.ordinal + 1);
-        self.messages.push(MoveRow {
+        self.messages.record(MoveRow {
             source_entry: source.map(|s| s.ordinal),
             entry: Some(ordinal),
             source_mid: source.map(|s| s.mid.clone()),
             merged_into: None,
             mid: mid.clone(),
             added: source.is_none(),
-        });
-        self.newest.replace(Position {
+        })?;
+        Ok(self.newest.replace(Position {
             mid,
             ordinal,
             digest: None,
-        })
-    }
-
-    pub fn message_ids(&self) -> std::collections::BTreeMap<String, String> {
-        let destination = self
-            .messages
-            .iter()
-            .filter_map(|row| row.entry.map(|at| (at, row.mid.as_str())))
-            .collect::<HashMap<_, _>>();
-        self.messages
-            .iter()
-            .filter_map(|row| {
-                let source = row.source_mid.as_ref()?;
-                let mid = row
-                    .entry
-                    .or(row.merged_into)
-                    .and_then(|at| destination.get(&at))?;
-                Some((source.clone(), (*mid).to_owned()))
-            })
-            .collect()
+        }))
     }
 }
 
-pub(super) fn disambiguate(repeats: &mut HashMap<String, usize>, mid: &str) -> String {
-    let count = repeats.entry(mid.to_owned()).or_default();
-    let named = if *count == 0 {
-        mid.to_owned()
-    } else {
-        format!("{mid}.{count}")
-    };
-    *count += 1;
-    named
-}
-
-#[derive(Deserialize, Serialize)]
-struct MoveRow {
-    source_entry: Option<u64>,
-    entry: Option<u64>,
-    mid: String,
+#[derive(Serialize)]
+pub(super) struct MoveRow {
+    pub(super) source_entry: Option<u64>,
+    pub(super) entry: Option<u64>,
+    pub(super) mid: String,
     #[serde(skip_serializing_if = "Option::is_none")]
-    source_mid: Option<String>,
+    pub(super) source_mid: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    merged_into: Option<u64>,
+    pub(super) merged_into: Option<u64>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    added: bool,
+    pub(super) added: bool,
 }
 
 pub(super) struct Finished {
@@ -129,8 +135,7 @@ pub(super) struct Transcript<'a, W> {
     cwd: &'a str,
     parent: Option<Uuid>,
     tool_assistant: Option<Uuid>,
-    hashes: Vec<String>,
-    repeats: HashMap<String, usize>,
+    prefix_count: usize,
     list: MoveList,
     cut: Option<Position>,
     pending: Option<Pending>,
@@ -142,16 +147,19 @@ struct Pending {
 }
 
 impl<'a, W: Write> Transcript<'a, W> {
-    pub fn new(out: W, id: Uuid, cwd: &'a str, tag_floor: u64) -> Self {
+    pub fn spool(&self) -> &Spool {
+        &self.list.messages
+    }
+
+    pub fn new(out: W, id: Uuid, cwd: &'a str, list: MoveList) -> Self {
         Self {
             out,
             id,
             cwd,
             parent: None,
             tool_assistant: None,
-            hashes: Vec::new(),
-            repeats: HashMap::new(),
-            list: MoveList::new(tag_floor),
+            prefix_count: 0,
+            list,
             cut: None,
             pending: None,
         }
@@ -159,6 +167,10 @@ impl<'a, W: Write> Transcript<'a, W> {
 
     pub fn push(&mut self, row: Row) -> io::Result<()> {
         match row {
+            Row::FlushDeferred => self
+                .list
+                .messages
+                .flush_deferred(self.list.newest.as_ref().map(|pos| pos.ordinal))?,
             Row::NoEntry { source, merged } => {
                 let merged_into = if merged {
                     Some(
@@ -173,21 +185,25 @@ impl<'a, W: Write> Transcript<'a, W> {
                 } else {
                     None
                 };
-                self.list.missing(source, merged_into);
+                self.list.missing(source, merged_into)?;
             }
             Row::Entry(entry) => {
                 if let Some(pending) = self.pending.take() {
                     self.write_entry(&pending.entry)?;
-                    if self.hashes.is_empty() {
+                    if self.prefix_count == 0 {
                         // The journal doesn't index the first conversation group by
                         // its rows, so the first request must name a blob for it.
                         self.blob(&pending)?;
                     }
-                    self.hashes.push(pending.hash);
+                    if self.prefix_count == (crate::claude_code::journal::LINE_LIMIT - 4096) / 67 {
+                        return Err(io::Error::other("Claude Code's translated request record exceeds the journal line limit"));
+                    }
+                    self.list.messages.push_hash(&pending.hash)?;
+                    self.prefix_count += 1;
                 }
                 let hash = message_hash(&entry.message());
-                let mid = disambiguate(&mut self.repeats, &hash);
-                self.cut = self.list.entry(entry.source.as_ref(), mid);
+                let mid = self.list.messages.identify(&hash)?;
+                self.cut = self.list.entry(entry.source.as_ref(), mid)?;
                 self.pending = Some(Pending { entry, hash });
             }
         }
@@ -200,16 +216,20 @@ impl<'a, W: Write> Transcript<'a, W> {
         let mut tail_has_tools = false;
         if let Some(pending) = self.pending.take() {
             let at = pending.entry.time_ms;
-            if !self.hashes.is_empty() {
-                let hashes = std::mem::take(&mut self.hashes);
-                self.request(at, &hashes)?;
+            if self.prefix_count != 0 {
+                Self::request(
+                    &mut self.out,
+                    self.id,
+                    at,
+                    &spool::Prefix(&self.list.messages),
+                )?;
             }
             self.write_boundary(at)?;
             self.write_entry(&pending.entry)?;
             // A user tail can share a physical row run with the marker records, so
             // its standalone body needn't have a matching conversation-row hash.
             self.blob(&pending)?;
-            self.request(at, &[pending.hash])?;
+            Self::request(&mut self.out, self.id, at, &[pending.hash])?;
             let newest = self
                 .list
                 .newest
@@ -239,6 +259,9 @@ impl<'a, W: Write> Transcript<'a, W> {
             tail_source = pending.entry.source;
         }
         self.out.flush()?;
+        self.list
+            .messages
+            .finish(self.list.tag_floor, &self.list.newest)?;
         Ok(Finished {
             list: self.list,
             cut: self.cut,
@@ -249,7 +272,11 @@ impl<'a, W: Write> Transcript<'a, W> {
     }
 
     fn line(&mut self, row: &Value) -> io::Result<()> {
-        serde_json::to_writer(&mut self.out, row)?;
+        bounded_json(
+            &mut self.out,
+            row,
+            crate::claude_code::journal::LINE_LIMIT - 1,
+        )?;
         self.out.write_all(b"\n")
     }
 
@@ -268,12 +295,34 @@ impl<'a, W: Write> Transcript<'a, W> {
             "hash": pending.hash, "message": pending.entry.message()}))
     }
 
-    fn request(&mut self, at: u64, hashes: &[String]) -> io::Result<()> {
-        self.line(
-            &json!({"type": "api-request", "sessionId": self.id, "version": VERSION,
-            "id": Uuid::new_v4(), "timestamp": timestamp(at), "querySource": crate::claude_code::journal::MOVE_IN_REQUEST_SOURCE,
-            "base": null, "keep": 0, "tail": hashes}),
-        )
+    fn request(out: &mut W, session: Uuid, at: u64, tail: &impl Serialize) -> io::Result<()> {
+        #[derive(Serialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Request<'a, T> {
+            #[serde(rename = "type")]
+            kind: &'static str,
+            session_id: Uuid,
+            version: &'static str,
+            id: Uuid,
+            timestamp: String,
+            query_source: &'static str,
+            base: Option<Uuid>,
+            keep: u8,
+            tail: &'a T,
+        }
+        let row = Request {
+            kind: "api-request",
+            session_id: session,
+            version: VERSION,
+            id: Uuid::new_v4(),
+            timestamp: timestamp(at),
+            query_source: crate::claude_code::journal::MOVE_IN_REQUEST_SOURCE,
+            base: None,
+            keep: 0,
+            tail,
+        };
+        bounded_json(&mut *out, &row, crate::claude_code::journal::LINE_LIMIT - 1)?;
+        out.write_all(b"\n")
     }
 
     fn write_entry(&mut self, entry: &Entry) -> io::Result<()> {

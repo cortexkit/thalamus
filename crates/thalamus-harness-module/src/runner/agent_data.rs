@@ -232,7 +232,14 @@ impl Runner {
                     | "session.apply_view"
             )
         {
-            self.check_move_write(&binding.session_ref()?)?;
+            let reference = binding.session_ref()?;
+            if let Err(refusal) = self.check_move_write(&reference) {
+                if method != ops::SESSION_RELEASE
+                    || !self.is_committed_harness_source(&reference)?
+                {
+                    return Err(refusal);
+                }
+            }
         }
         Ok(())
     }

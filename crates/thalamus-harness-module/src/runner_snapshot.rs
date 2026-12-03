@@ -19,6 +19,7 @@ use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 
 const VERSION: u64 = 1;
+const TRANSLATED_SEED_VERSION: u64 = 2;
 /// Bound the receiver's buffer for one session while its pending import is one SQLite value.
 pub(crate) const MAX_MOVE_STATE: usize = 1024 * 1024 * 1024;
 
@@ -148,6 +149,7 @@ pub(crate) fn snapshot_with_source(
     }
     display::collect(tx, &mut snapshot)?;
     media::collect(tx, &mut snapshot)?;
+    snapshot.version = validate::expected_version(&snapshot)?;
     validate::document(tx, &snapshot)?;
     Ok(serde_json::to_vec(&snapshot)?)
 }
@@ -158,7 +160,7 @@ fn decode(bytes: &[u8]) -> Result<Snapshot, Error> {
         version: u64,
     }
     let header: Header = serde_json::from_slice(bytes)?;
-    if header.version != VERSION {
+    if !matches!(header.version, VERSION | TRANSLATED_SEED_VERSION) {
         return Err(refuse(
             "unknown_runner_state_version",
             header.version.to_string(),

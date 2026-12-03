@@ -32,13 +32,14 @@ pub(super) fn restore(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-pub(super) fn install(conn: &Connection, cut: &str) -> rusqlite::Result<()> {
+pub(crate) fn install(conn: &Connection, cut: &str) -> rusqlite::Result<()> {
     let cut = checked_cut(cut)?;
+    let harness_move = crate::runner::harness_move::owns_cut(conn, cut)?;
     let rows = conn.prepare("SELECT f.session_ref, f.runner_session, f.native_session FROM runner_move_freeze f
-         JOIN runner_move_cut c ON c.cut_id=f.cut_id WHERE f.cut_id=?1 AND NOT (c.step='released' AND EXISTS (
+         JOIN runner_move_cut c ON c.cut_id=f.cut_id WHERE f.cut_id=?1 AND NOT ((c.step='released' OR ?2) AND EXISTS (
            SELECT 1 FROM harness_runner_cleanup h JOIN harness_runner_session s ON s.session_ref=h.session_ref
            WHERE h.session_ref=f.session_ref AND h.lineage=json_extract(s.record,'$.lineage')))")?
-        .query_map([cut], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)))?
+         .query_map(rusqlite::params![cut, harness_move], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?)))?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     if rows.is_empty() {
         return Ok(());
