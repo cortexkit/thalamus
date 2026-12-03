@@ -781,6 +781,10 @@ async fn frozen_reads(
     .await
     .unwrap_err();
     assert_eq!(reply.code, "session_moving");
+    assert_eq!(
+        reply.message,
+        "This agent is being moved between computers or between harnesses. Try again when the move is complete."
+    );
     evidence(samples, &format!("apps/send-{when}.json"), &json!(reply));
     for (name, request) in [
         ("head", json!({})),

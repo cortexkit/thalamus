@@ -671,12 +671,15 @@ impl Billing {
         false
     }
 
-    fn health_reason(&self, now: u64) -> Option<String> {
+    fn health(&self, now: u64) -> Option<(String, &'static str)> {
         let published = self.published.lock().unwrap_or_else(|p| p.into_inner());
         if published.missing_worker_store {
-            return Some(format!(
-                "OpenCode 2 workers billing store is unavailable: {}",
-                self.workers.path.display()
+            return Some((
+                format!(
+                    "OpenCode 2 workers billing store is unavailable: {}",
+                    self.workers.path.display()
+                ),
+                "The OpenCode workers' billing store is unavailable",
             ));
         }
         let document = &published.document;
@@ -686,7 +689,12 @@ impl Billing {
             || document
                 .shared_sessions()
                 .any(|item| overdue(item.done_at_ms)))
-        .then(|| "OpenCode billing erasure has waited over 24 hours for Astrocyte".into())
+        .then(|| {
+            (
+                "OpenCode billing erasure has waited over 24 hours for Astrocyte".into(),
+                "OpenCode billing data is overdue for cleanup",
+            )
+        })
     }
 }
 
@@ -852,22 +860,28 @@ impl Runner {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn billing_health_reason(&self) -> Option<String> {
+        self.billing_health().map(|(detail, _)| detail)
+    }
+
+    pub(crate) fn billing_health(&self) -> Option<(String, &'static str)> {
         let now = self.now();
         if self
             .store
             .policy_host_cleanup_overdue(now.saturating_sub(OVERDUE_MS))
             .unwrap_or(false)
         {
-            return Some(
+            return Some((
                 "a retired session's host copy has waited over 24 hours for cleanup".into(),
-            );
+                "A retired session is overdue for cleanup on its host",
+            ));
         }
         self.billing
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .as_ref()
-            .and_then(|billing| billing.health_reason(now))
+            .and_then(|billing| billing.health(now))
     }
 
     pub(super) fn billing_waiting(&self, reference: &str, lineage: &str) -> Option<u64> {

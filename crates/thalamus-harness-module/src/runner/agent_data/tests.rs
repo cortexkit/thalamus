@@ -408,8 +408,14 @@ async fn assert_send_refused(f: &Fixture, binding: &Binding) {
     ))
     .await
     .unwrap_err();
-    assert_eq!(refusal.code, "session_moving");
-    assert_eq!(refusal.detail.unwrap(), json!({"cutId": CUT}));
+    assert_eq!(
+        json!(refusal),
+        json!({
+            "code": "session_moving",
+            "message": "This agent is being moved between computers or between harnesses. Try again when the move is complete.",
+            "detail": {"cutId": CUT},
+        }),
+    );
 }
 
 #[tokio::test]

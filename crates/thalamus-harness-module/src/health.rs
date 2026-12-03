@@ -7,13 +7,14 @@ use std::{
     },
     time::Duration,
 };
-use subc_protocol::session::HealthStatus;
+use subc_protocol::session::{HealthReport, HealthStatus};
 
 pub(crate) mod bus;
 
 /// How long a health report waits for the writer-lease read before it reports the
 /// lease as unknown rather than holding up the reply.
 const LEASE_CHECK_DEADLINE: Duration = Duration::from_secs(1);
+const HOST_NOT_READY: &str = "A harness host isn't ready";
 
 #[derive(Clone)]
 struct Readiness {
@@ -28,11 +29,13 @@ struct Readiness {
     catalog: Option<String>,
     lease: Option<String>,
     settings: Option<String>,
+    settings_summary: &'static str,
     settings_warnings: Vec<String>,
     missing_daemon_ops: Vec<&'static str>,
     vault_relay: Option<String>,
     migration: Option<String>,
     host: Option<String>,
+    host_summary: &'static str,
     observation: Option<String>,
     /// Why the start's compatibility preflight refused (`crate::preflight`), while it does.
     preflight: Option<String>,
@@ -79,11 +82,13 @@ impl Default for Health {
                 catalog: None,
                 lease: Some("writer lease not acquired".into()),
                 settings: None,
+                settings_summary: "",
                 settings_warnings: Vec::new(),
                 missing_daemon_ops: Vec::new(),
                 vault_relay: None,
                 migration: Some("ledger migrations not ready".into()),
                 host: None,
+                host_summary: HOST_NOT_READY,
                 observation: None,
                 preflight: None,
                 restore_retention: None,
@@ -223,6 +228,7 @@ impl Health {
         let mut r = self.readiness.write().unwrap_or_else(|p| p.into_inner());
         log_error_change("host_readiness", &r.host, &error);
         r.host = error;
+        r.host_summary = HOST_NOT_READY;
     }
     pub fn host_for(&self, caller: &str, error: Option<String>) {
         let mut r = self.readiness.write().unwrap_or_else(|p| p.into_inner());
@@ -237,6 +243,12 @@ impl Health {
             r.host_errors.remove(caller);
         }
         r.host = r.host_errors.values().next().cloned();
+        r.host_summary = match r.host_errors.keys().next().map(String::as_str) {
+            Some(crate::opencode2::HARNESS) => "An OpenCode server isn't ready",
+            Some(caller) if caller.starts_with("pi") => "A Pi host isn't ready",
+            Some(caller) if caller.starts_with("claude-code") => "Claude Code isn't ready",
+            _ => HOST_NOT_READY,
+        };
     }
     #[cfg(any(unix, windows))]
     pub(crate) fn pi_billing(&self, kept: usize, error: Option<String>) {
@@ -283,10 +295,16 @@ impl Health {
         log_error_change("routing_outbox", &r.routing_outbox, &error);
         r.routing_outbox = error;
     }
-    pub(crate) fn settings(&self, error: Option<String>, warnings: Vec<String>) {
+    pub(crate) fn settings(
+        &self,
+        error: Option<String>,
+        summary: &'static str,
+        warnings: Vec<String>,
+    ) {
         let mut r = self.readiness.write().unwrap_or_else(|p| p.into_inner());
         log_error_change("settings", &r.settings, &error);
         r.settings = error;
+        r.settings_summary = summary;
         r.settings_warnings = warnings;
     }
 
@@ -304,6 +322,15 @@ impl Health {
         r.held_settings = flagged;
     }
     pub fn report(&self) -> (HealthStatus, Option<String>, Value) {
+        let report = self.health_report();
+        (
+            report.status,
+            report.detail,
+            report.metrics.unwrap_or_default(),
+        )
+    }
+
+    pub(crate) fn health_report(&self) -> HealthReport {
         let loaders: Vec<_> = self
             .loaders
             .read()
@@ -331,12 +358,14 @@ impl Health {
             .then_some("daemon control disconnected".to_string());
         let daemon_features = (!r.missing_daemon_ops.is_empty())
             .then(|| format!("missing daemon ops: {}", r.missing_daemon_ops.join(", ")));
-        let billing = self
+        let (billing, billing_summary) = self
             .runner
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .upgrade()
-            .and_then(|runner| runner.billing_health_reason());
+            .and_then(|runner| runner.billing_health())
+            .map(|(detail, summary)| (Some(detail), summary))
+            .unwrap_or_default();
         // Runs a held host has gone quiet on: kept open for the host to end, so named here.
         let held_runs = self
             .runner
@@ -377,30 +406,65 @@ impl Health {
         let bus = bus_unreachable_age_ms
             .filter(|age| *age >= bus::UNREACHABLE_AFTER_MS)
             .map(|_| "bus_unreachable".to_owned());
-        let detail = [
+        let (detail, summary) = [
             // The store and lease stay unopened when settings are refused.
-            &r.settings,
-            &r.preflight,
-            &r.restore_retention,
-            &r.store,
-            &r.lease,
-            &r.migration,
-            &control,
-            &daemon_features,
-            &r.host,
-            &r.observation,
-            &billing,
-            &held_runs,
-            &restored,
-            &moved_rows,
-            &sign_in,
-            &loader_failure,
-            &r.routing_outbox,
-            &bus,
-            &refusing_steps,
+            (&r.settings, r.settings_summary),
+            (
+                &r.preflight,
+                "The runner couldn't start with the hosts already running",
+            ),
+            (
+                &r.restore_retention,
+                "The runner couldn't check what to keep after restoring its data",
+            ),
+            (&r.store, "The runner's session store isn't ready"),
+            (&r.lease, "The runner can't write to its session store"),
+            (
+                &r.migration,
+                "The runner's session store upgrade hasn't finished",
+            ),
+            (&control, "The runner isn't connected to the daemon"),
+            (
+                &daemon_features,
+                "The daemon doesn't support all the operations the runner needs",
+            ),
+            (&r.host, r.host_summary),
+            (
+                &r.observation,
+                "Some activity from the harness wasn't recorded",
+            ),
+            (&billing, billing_summary),
+            (
+                &held_runs,
+                "A host stopped reporting progress on one or more runs",
+            ),
+            (
+                &restored,
+                "Some restored sessions are blocked because their history couldn't be read",
+            ),
+            (
+                &moved_rows,
+                "Some moved OpenCode sessions couldn't be opened because their histories disagree",
+            ),
+            (&sign_in, "OpenCode couldn't sign in to a provider"),
+            (&loader_failure, "A harness plugin couldn't be loaded"),
+            (
+                &r.routing_outbox,
+                "Some account updates are waiting for the routing service",
+            ),
+            (&bus, "The runner can't reach the event bus"),
+            (
+                &refusing_steps,
+                "Some sessions have repeatedly refused new steps",
+            ),
         ]
         .into_iter()
-        .find_map(|e| e.clone());
+        .find_map(|(reason, summary)| {
+            reason
+                .as_ref()
+                .map(|reason| (Some(reason.clone()), Some(summary.to_owned())))
+        })
+        .unwrap_or_default();
         let status = if detail.is_some() {
             HealthStatus::Degraded
         } else {
@@ -490,7 +554,13 @@ impl Health {
         for publisher in &r.fact_events {
             metrics["components"][publisher.kind()] = publisher.snapshot();
         }
-        (status, detail, metrics)
+        HealthReport {
+            status,
+            detail,
+            metrics: Some(metrics),
+            ..HealthReport::ok()
+        }
+        .with_summary(summary)
     }
 }
 
@@ -846,11 +916,16 @@ mod tests {
         health.storage(None);
         health.connected(true);
         assert_eq!(health.report().0, HealthStatus::Ok);
+        assert_eq!(health.health_report().summary, None);
         health.host(Some("host 4: not ready".into()));
         assert_eq!(health.report().0, HealthStatus::Degraded);
         assert!(health.report().1.unwrap().starts_with("host 4"));
         health.lease(Some("writer lease lost".into()));
         assert_eq!(health.report().1.as_deref(), Some("writer lease lost"));
+        assert_eq!(
+            health.health_report().summary.as_deref(),
+            Some("The runner can't write to its session store")
+        );
         assert_eq!(health.report().2["components"]["store"]["ready"], true);
         assert_eq!(health.report().2["components"]["lease"]["ready"], false);
         health.lease(None);
@@ -896,6 +971,7 @@ mod tests {
         health.connected(true);
         health.settings(
             None,
+            "Settings aren't approved; the runner is using defaults",
             vec!["/pi/env/SHARED_DIR: user variable unused".into()],
         );
         health.vault_relay_unavailable();

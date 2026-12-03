@@ -378,10 +378,15 @@ async fn invalid_settings_refuse_runner_requests_after_hello_without_touching_st
             .unwrap();
         let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
         assert_eq!(body["status"], "degraded", "{body}");
+        assert_eq!(
+            body["summary"],
+            "The runner couldn't load its settings and isn't serving sessions"
+        );
         let settings = &body["metrics"]["components"]["settings"];
         assert_eq!(settings["ready"], false, "{body}");
         let reason = settings["reason"].as_str().unwrap();
         assert!(reason.contains(file) && reason.contains(at), "{reason}");
+        assert_eq!(body["detail"], reason);
         assert!(!body.to_string().contains("sentinel"));
         write_frame(
             &mut control,

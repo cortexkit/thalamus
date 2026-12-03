@@ -1714,8 +1714,11 @@ impl Runner {
                     .attested()
                     .is_some_and(crate::module_identity::is_prefrontal)
             {
-                return Err(Refusal::new("session_moving",
-                    "the translated head must be started by Prefrontal in its staged project folder", None));
+                return Err(Refusal::new(
+                    "session_moving",
+                    "This agent is being moved between harnesses. Try again when the move is complete.",
+                    None,
+                ));
             }
         }
         let native_id = if let Some((activated, pending)) = &moving {
@@ -1733,8 +1736,11 @@ impl Runner {
                     .is_some_and(crate::module_identity::is_prefrontal)
                 || folder.as_deref() != Some(&pending.folder.path)
             {
-                return Err(Refusal::new("session_moving",
-                    "the imported head must be activated and started by its owner in its staged project folder", None));
+                return Err(Refusal::new(
+                    "session_moving",
+                    "This agent is being moved between computers. Try again when the move is complete.",
+                    None,
+                ));
             }
             Some(NativeSessionId(pending.native.clone()))
         } else {

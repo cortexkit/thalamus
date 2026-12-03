@@ -340,6 +340,10 @@ async fn config_gate_no_approved_config_runs_the_built_in_defaults_and_shows_deg
             tokio::time::sleep(Duration::from_millis(1)).await;
         };
         let metrics = &health["metrics"];
+        assert_eq!(
+            health["summary"],
+            "Settings aren't approved; the runner is using defaults"
+        );
         assert_eq!(metrics["components"]["settings"]["ready"], false);
         assert!(metrics["reason"]
             .as_str()

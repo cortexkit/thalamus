@@ -9,7 +9,7 @@ use std::{
 };
 use subc_protocol::{
     manifest::*,
-    session::{HealthStatus, ModuleControlRequest, ModuleControlResponse},
+    session::{HealthReport, HealthStatus, ModuleControlRequest, ModuleControlResponse},
     ErrorBody, Flags, Frame, FrameType, ModuleHelloAckBody, ModuleHelloBody, Priority,
     PROTOCOL_VERSION,
 };
@@ -1137,7 +1137,11 @@ async fn run_inner(
     let (config, unapproved) = match loaded {
         Ok(loaded) => (Arc::new(loaded.config), loaded.unapproved),
         Err(error) => {
-            health.settings(Some(error.to_string()), Vec::new());
+            health.settings(
+                Some(error.to_string()),
+                "The runner couldn't load its settings and isn't serving sessions",
+                Vec::new(),
+            );
             serving.send_replace(Serving::Unavailable);
             let end = control.wait(None).await;
             return registration::connection_result(
@@ -1151,7 +1155,11 @@ async fn run_inner(
         tracing::warn!(target: "settings", pointer = %warning.pointer, reason = warning.reason, "settings warning");
         format!("{}: {}", warning.pointer, warning.reason)
     }).collect();
-    health.settings(unapproved, warnings);
+    health.settings(
+        unapproved,
+        "Settings aren't approved; the runner is using defaults",
+        warnings,
+    );
     let opening = async {
         let (secrets, resolver) =
             crate::module_secrets::connect(&connection_file_path, &health, signal.clone()).await;
@@ -2913,13 +2921,18 @@ async fn control(frame: &Frame, health: &Arc<Health>) -> Result<Frame, Error> {
         ModuleControlRequest::HealthCheck {} => {
             health.check_lease().await;
             let health = health.clone();
-            let (status, detail, metrics) =
-                tokio::task::spawn_blocking(move || health.report()).await?;
+            let HealthReport {
+                status,
+                detail,
+                metrics,
+                summary,
+            } = tokio::task::spawn_blocking(move || health.health_report()).await?;
             debug_assert!(status != HealthStatus::Failing);
             ModuleControlResponse::HealthCheck {
                 status,
                 detail,
-                metrics: Some(metrics),
+                metrics,
+                summary,
             }
         }
     };

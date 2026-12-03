@@ -44,13 +44,18 @@ impl std::error::Error for Frozen {}
 
 impl From<Frozen> for Refusal {
     fn from(frozen: Frozen) -> Self {
-        let message = frozen.to_string();
-        let code = frozen.code();
-        let detail = match frozen {
-            Frozen::Moving(cut) => Some(serde_json::json!({"cutId": cut})),
-            Frozen::Closed(detail) => serde_json::to_value(detail).ok(),
-        };
-        Self::new(code, &message, detail)
+        match frozen {
+            Frozen::Moving(cut) => Self::new(
+                CODE,
+                "This agent is being moved between computers or between harnesses. Try again when the move is complete.",
+                Some(serde_json::json!({"cutId": cut})),
+            ),
+            Frozen::Closed(ref detail) => Self::new(
+                frozen.code(),
+                &frozen.to_string(),
+                serde_json::to_value(detail).ok(),
+            ),
+        }
     }
 }
 

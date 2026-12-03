@@ -340,7 +340,11 @@ impl<'a> Control<'a> {
             result = &mut self.wire.task => result,
             result = self.wire.replies.report(&self.wire.tx, &report) => {
                 if let Err(error) = result {
-                    self.health.settings(Some(error.to_string()), Vec::new());
+                    self.health.settings(
+                        Some(error.to_string()),
+                        "The runner couldn't report its settings status to the daemon",
+                        Vec::new(),
+                    );
                 }
                 return Ok(());
             }
