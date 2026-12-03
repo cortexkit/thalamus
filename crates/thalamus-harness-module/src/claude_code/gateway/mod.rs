@@ -6,7 +6,7 @@
 //! 1. takes it only from this machine, and only with the launch secret of the session it
 //!    names in `x-claude-code-session-id`, a session the module hosts;
 //! 2. serves only the session's main-thread model requests, refusing Claude Code's side
-//!    requests with an error it doesn't retry (`request.rs`);
+//!    requests before they reach the model (`request.rs`);
 //! 3. shows the model the plan's tool names instead of Claude Code's MCP names, changing
 //!    only those bytes (`request.rs`), renders the plan's system text, plan notes and the
 //!    sends delivered with tool results into it from the runner's records (`render.rs`),
@@ -107,8 +107,8 @@ pub const SESSION_HEADER: &str = "x-claude-code-session-id";
 const MAX_CONNECTIONS: usize = 256;
 
 /// How long a request that can't be rendered is held unanswered while the module stops
-/// its turn. Claude Code drops the request when its turn is interrupted, so the answer
-/// given after this, a refusal it doesn't retry, reaches it only if the stop failed.
+/// its turn. Claude Code drops the request when its turn is interrupted. If it is still
+/// waiting when the refusal arrives, it can send the request again.
 pub const HELD_FOR: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// How long the gateway waits for the session's history to hold every message of a
@@ -1514,8 +1514,8 @@ fn step_now_ms() -> u64 {
 
 /// Hold a request that can't be rendered from the session's plan, or doesn't carry its
 /// run's model and effort (`why` says how, and `reason` is its code): it is never
-/// forwarded, the module stops the session's running turn, and the request is answered
-/// with a refusal Claude Code doesn't retry only after [`HELD_FOR`].
+/// forwarded, and the module tries to stop the session's running turn. The refusal is
+/// sent after [`HELD_FOR`]; if the stop failed, Claude Code can receive it and resend.
 async fn hold(state: &State, hosted: &HostedSession, reason: &str, why: &str) -> Refusal {
     tracing::warn!(target: "claude_code", session = %hosted.session_ref, code = reason, reason = %why,
         "a request was held, never forwarded; its turn is stopped");
@@ -1550,8 +1550,8 @@ struct Refusal {
     /// The Anthropic error type Claude Code reads.
     kind: &'static str,
     message: String,
-    /// Whether Claude Code may send the request again. When it may not, the response
-    /// says so (`x-should-retry: false`), which Claude Code's client honours.
+    /// When false, ask Claude Code not to retry with `x-should-retry: false`.
+    /// Claude Code 2.1.332 can still resend some requests, including refused HTTP 400s.
     retry: bool,
     upstream_unreachable: bool,
 }
@@ -1585,8 +1585,7 @@ impl Refusal {
         )
     }
 
-    /// A request that isn't the session's main thread. Not retried: sending it again
-    /// can't change the answer.
+    /// A request the gateway doesn't serve, including requests outside the main thread.
     fn not_served(message: &str) -> Self {
         Self::new(
             StatusCode::BAD_REQUEST,
@@ -1606,8 +1605,8 @@ impl Refusal {
     }
 
     /// A compaction step that was refused, by the runner or by the gateway: the message
-    /// names its code and says why. Not retried: Claude Code ends the turn, and the run
-    /// ends with the code.
+    /// names its code and says why. If every attempt is refused, the run ends with that
+    /// code once Claude Code ends the turn.
     fn step(refused: &compaction::Refused) -> Self {
         Self::new(
             StatusCode::BAD_REQUEST,

@@ -261,10 +261,11 @@ A Pi head runs the same runner with a different host:
   out of that request and puts back, from the session file, the messages the view still
   keeps, so a request after a marker is byte for byte the one without it, apart from
   the short hash at the end of the billing line Claude Code writes in its first system
-  block, which Claude Code changes on its own. A message it can't place, or a marker in any other shape,
-  refuses the step with HTTP 400, which Claude Code doesn't retry, and the run ends
-  `compaction_unavailable`. A session whose plan names no provider is forwarded as
-  before.
+  block, which Claude Code changes on its own. If the gateway can't place a message or
+  read a marker, it refuses the step with HTTP 400. Claude Code 2.1.332 can resend the
+  request despite `x-should-retry: false`. If every attempt is refused, nothing reaches
+  the model and the run ends `compaction_unavailable`. A session whose plan names no
+  provider is forwarded as before.
 - **Billing.** Each session's folder is listed for Astrocyte in `claude-code/roots.json`
   before Claude Code first starts, and a finished session's folder is deleted only after
   Astrocyte has read it.

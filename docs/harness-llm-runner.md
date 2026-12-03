@@ -731,8 +731,9 @@ When routing answers `auth_required` (the only usable account needs a new sign-i
 of these hosts can hold the request while a person signs in, so the module doesn't
 declare `account_continue_signed_out` and never sends a `signed_out` continuation. A
 plugin that asks with `refusals: true` is told `{refused: {code:
-"account_selection_final", routing_code: "auth_required"}}` and sends nothing; the Claude
-Code gateway refuses the request with a 400 Claude Code doesn't retry. The run ends
+"account_selection_final", routing_code: "auth_required"}}` and sends nothing. The Claude
+Code gateway refuses the request with HTTP 400. Claude Code 2.1.332 can resend a refused
+400 despite `x-should-retry: false`; no refused attempt reaches the model. The run ends
 `error` with `provider_code: "auth_required"` (class `auth_required`), whose expected
 party is the person, to sign in (`errors::expected_party`). Work continues with an
 ordinary new send once the person has signed in. No `credential_refused` is sent for an
@@ -1090,9 +1091,10 @@ On Claude Code the module's gateway renders each main-thread request from the vi
 the host has Claude Code store the view's marker through its `/compact` command. A step
 the gateway can't render from the view (a message of the request the session file
 doesn't hold within 2 s, or a marker in a shape other than Claude Code 2.1.318's) is
-answered with HTTP 400 `invalid_request_error`, which Claude Code doesn't retry, and the
-run ends `error` with `compaction_unavailable`; nothing reaches the model. A Claude Code
-session whose plan names no compaction provider sends its requests as before.
+answered with HTTP 400 `invalid_request_error` and `x-should-retry: false`. Claude Code
+2.1.332 can resend the request anyway. If every attempt is refused, nothing reaches the
+model and the run ends `error` with `compaction_unavailable`. A Claude Code session whose
+plan names no compaction provider sends its requests as before.
 
 A `session.entries` read that needs messages from before the session's window (the
 messages after its cut) reads just those messages from the host, and numbers their parts
