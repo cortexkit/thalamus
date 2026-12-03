@@ -304,6 +304,12 @@ impl FreezeError {
 #[async_trait]
 pub trait Provider: Send + Sync {
     async fn modules(&self) -> Result<Vec<String>, Outcome>;
+    /// Whether the current watched listing includes this tool provider, if known.
+    /// Idle late reads use it without starting or waiting for catalog discovery.
+    fn tool_provider_listed(&self, _module_id: &str) -> Option<bool> {
+        None
+    }
+
     /// Modules whose manifest declares `system-text-default/v1`: they answer a
     /// `system_text` item that names no preset with their default text. A provider
     /// without daemon access knows of none.
@@ -546,6 +552,12 @@ impl Provider for SubcProvider {
     async fn modules(&self) -> Result<Vec<String>, Outcome> {
         subc_route::modules(self).await
     }
+    fn tool_provider_listed(&self, module_id: &str) -> Option<bool> {
+        let generation = self.upgrade.generation();
+        let listed = self.catalog.tool_provider_listed(generation, module_id)?;
+        (!self.upgrade.cut_off(generation)).then_some(listed)
+    }
+
     async fn system_text_default_modules(&self) -> Result<Vec<String>, Outcome> {
         subc_route::system_text_default_modules(self).await
     }
@@ -1288,8 +1300,8 @@ pub(crate) mod test_log;
 /// reads all of it.
 #[async_trait]
 pub(crate) trait LateSource: Send + Sync {
-    /// Acquire a route for a page, keeping any daemon refusal code from the open.
-    async fn open(self: Arc<Self>) -> Result<LateRoute, LateReadError>;
+    /// Acquire a route for a page, or skip a new open when the idle feed can wait.
+    async fn open(self: Arc<Self>, idle: bool) -> Result<Option<LateRoute>, LateReadError>;
 
     fn bind_scope(
         &self,
@@ -1405,9 +1417,14 @@ impl LateSource for RouteSource {
         Some((&self.bind, &self.scope))
     }
 
-    async fn open(self: Arc<Self>) -> Result<LateRoute, LateReadError> {
+    async fn open(self: Arc<Self>, idle: bool) -> Result<Option<LateRoute>, LateReadError> {
         if let Some(route) = self.route.as_ref().filter(|route| !route.is_closed()) {
-            return Ok(LateRoute::Borrowed(route.clone()));
+            return Ok(Some(LateRoute::Borrowed(route.clone())));
+        }
+        // Only a successful listing can rule out an optional open. A held call or
+        // an asked-for read still uses the route even if the listing omits the role.
+        if idle && self.provider.tool_provider_listed(&self.module_id) == Some(false) {
+            return Ok(None);
         }
         // Provider restarts close their old routes. The late-result log belongs
         // to this module's authenticated identity and the same session scope,
@@ -1419,7 +1436,7 @@ impl LateSource for RouteSource {
         )
         .await
         .unwrap_or_else(|_| Err(Outcome::DeadlineExceeded.into()))
-        .map(LateRoute::Owned)
+        .map(|opened| Some(LateRoute::Owned(opened)))
         .map_err(LateReadError::opening)
     }
 }
@@ -1620,6 +1637,20 @@ struct FeedState {
     polling: bool,
 }
 
+impl FeedState {
+    fn idle(&self) -> bool {
+        // A command pull lends a source without registering a held-call waiter.
+        !self.asked
+            && self.waiters.is_empty()
+            && self.sources.keys().all(|key| key.starts_with("session:"))
+    }
+}
+
+struct ReadOffers {
+    sources: Vec<(String, Arc<dyn LateSource>)>,
+    idle: bool,
+}
+
 struct OpenRetry {
     delay: Duration,
     at: tokio::time::Instant,
@@ -1679,10 +1710,10 @@ impl OpenRetries {
         provider: &str,
         scope: Option<&str>,
         hosted: bool,
-        result: &Result<LateRoute, LateReadError>,
+        result: &Result<Option<LateRoute>, LateReadError>,
     ) {
         let changed = match result {
-            Ok(LateRoute::Owned(_)) => {
+            Ok(Some(LateRoute::Owned(_))) => {
                 let mut state = self.state();
                 let provider_cleared = state.providers.remove(provider).is_some();
                 let scope_cleared = scope.is_some_and(|scope| state.scopes.remove(scope).is_some());
@@ -2083,6 +2114,7 @@ impl LateFeed {
         self: &Arc<Self>,
         key: &str,
         source: &Arc<dyn LateSource>,
+        idle: bool,
     ) -> Result<Option<Arc<PageRoute>>, LateReadError> {
         {
             let mut state = self.state();
@@ -2110,9 +2142,13 @@ impl LateFeed {
             (true, Some(scope)) => Some(self.open_retries.lock_scope(scope).await),
             _ => None,
         };
-        if !self.source_live(&self.state(), key, source) {
-            return Err(LateReadError::cancelled("lease_invalidated"));
-        }
+        let idle = {
+            let state = self.state();
+            if !self.source_live(&state, key, source) {
+                return Err(LateReadError::cancelled("lease_invalidated"));
+            }
+            idle && state.idle()
+        };
         if hosted
             && self
                 .open_retries
@@ -2121,18 +2157,19 @@ impl LateFeed {
         {
             return Ok(None);
         }
-        let opened = source.clone().open().await;
+        let opened = source.clone().open(idle).await;
         self.open_retries
             .record_open(&self.provider, scope.as_deref(), hosted, &opened);
         drop(scope_open);
         let OpenedRoute { route, pushes } = match opened? {
-            LateRoute::Owned(opened) => opened,
-            LateRoute::Borrowed(route) => {
+            Some(LateRoute::Owned(opened)) => opened,
+            Some(LateRoute::Borrowed(route)) => {
                 return Ok(Some(Arc::new(PageRoute {
                     route,
                     owned: false,
                 })))
             }
+            None => return Ok(None),
         };
         let page = Arc::new(PageRoute { route, owned: true });
         let (stop, stopped) = oneshot::channel();
@@ -2267,15 +2304,15 @@ impl LateFeed {
 
     async fn read_sources(
         self: &Arc<Self>,
-        sources: Vec<(String, Arc<dyn LateSource>)>,
+        offers: ReadOffers,
         health: &mut ReadHealth,
     ) -> Result<LatePage, LateReadError> {
         let mut last = Outcome::Cancelled.into();
-        for (key, source) in sources {
+        for (key, source) in offers.sources {
             if !self.source_live(&self.state(), &key, &source) {
                 continue;
             }
-            let read = match self.route_for(&key, &source).await {
+            let read = match self.route_for(&key, &source, offers.idle).await {
                 Ok(Some(route)) => {
                     pull_late(&self.ledger, &self.provider, &self.stream, |body| {
                         self.page_request(&key, &source, &route, body)
@@ -2380,7 +2417,7 @@ impl LateFeed {
     async fn next_read(
         &self,
         mut after: Option<(tokio::time::Instant, Duration)>,
-    ) -> Option<Vec<(String, Arc<dyn LateSource>)>> {
+    ) -> Option<ReadOffers> {
         loop {
             // Register the wakes before reading state so a change cannot be lost
             // between choosing a deadline and starting to wait on it.
@@ -2440,8 +2477,9 @@ impl LateFeed {
                     self.stream
                         .reads
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let idle = state.idle();
                     state.asked = false;
-                    return Some(sources);
+                    return Some(ReadOffers { sources, idle });
                 }
             };
             tokio::select! {

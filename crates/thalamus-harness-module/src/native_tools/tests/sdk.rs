@@ -162,8 +162,14 @@ async fn catalog_is_read_once_per_watch_push_not_per_query() {
                 }
                 "catalog.list" => {
                     observed.fetch_add(1, Ordering::SeqCst);
+                    let roles = if generation == 1 {
+                        json!([])
+                    } else {
+                        json!([{"role":"tool_provider","tools":[],"identity_scope":[],
+                            "concurrency":"serial","emits_push":false,"sub_supervises":false}])
+                    };
                     json!({"op":"catalog.list","generation":generation,"subc_ops":[], "modules":[{
-                        "module_id":format!("tools-{generation}"), "roles":[],"control_ops":[],
+                        "module_id":format!("tools-{generation}"), "roles":roles,"control_ops":[],
                         "capabilities":{"provides":["test/v1"],"requires":[],"must_never_reach":[]}
                     }]})
                 }
@@ -187,11 +193,13 @@ async fn catalog_is_read_once_per_watch_push_not_per_query() {
         }
     });
     let provider = SubcProvider::with_upgrade(path, Default::default());
+    assert_eq!(provider.tool_provider_listed("tools-1"), None);
     for _ in 0..20 {
         assert_eq!(
             provider.modules_providing("test/v1").await.unwrap(),
             ["tools-1"]
         );
+        assert_eq!(provider.tool_provider_listed("tools-1"), Some(false));
     }
     assert_eq!(
         reads.load(Ordering::SeqCst),
@@ -209,6 +217,7 @@ async fn catalog_is_read_once_per_watch_push_not_per_query() {
     })
     .await
     .expect("the watch advance never refreshed the catalog");
+    assert_eq!(provider.tool_provider_listed("tools-2"), Some(true));
     assert_eq!(reads.load(Ordering::SeqCst), 2);
     daemon.abort();
     let _ = daemon.await;

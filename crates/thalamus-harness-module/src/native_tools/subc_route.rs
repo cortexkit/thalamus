@@ -91,6 +91,26 @@ pub(crate) struct CatalogCache {
     watched: Mutex<Option<(u64, watch::Receiver<CatalogSnapshot>)>>,
 }
 impl CatalogCache {
+    pub(super) fn tool_provider_listed(&self, generation: u64, module_id: &str) -> Option<bool> {
+        // An idle feed must not wait for discovery or use a listing from a closed watch.
+        let slot = self.watched.try_lock().ok()?;
+        let (previous, watched) = slot.as_ref()?;
+        if *previous != generation || watched.has_changed().is_err() {
+            return None;
+        }
+        let snapshot = watched.borrow();
+        let catalog = snapshot.as_ref()?.as_ref().ok()?;
+        let modules = provider_modules(catalog).ok()?;
+        Some(modules.iter().any(|id| id == module_id))
+    }
+
+    #[cfg(test)]
+    pub(super) fn watch_for_test(&self) -> watch::Sender<CatalogSnapshot> {
+        let (updated, watched) = watch::channel(None);
+        *self.watched.try_lock().unwrap() = Some((0, watched));
+        updated
+    }
+
     pub(crate) async fn read(&self, connection: &Path) -> Result<Value, Outcome> {
         self.read_generation(connection, 0).await
     }

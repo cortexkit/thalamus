@@ -412,8 +412,8 @@ impl Route for Feed {
 }
 #[async_trait]
 impl LateSource for Feed {
-    async fn open(self: Arc<Self>) -> Result<LateRoute, LateReadError> {
-        Ok(LateRoute::Borrowed(self))
+    async fn open(self: Arc<Self>, _: bool) -> Result<Option<LateRoute>, LateReadError> {
+        Ok(Some(LateRoute::Borrowed(self)))
     }
 }
 
@@ -423,7 +423,7 @@ struct RefusingSource {
 }
 #[async_trait]
 impl LateSource for RefusingSource {
-    async fn open(self: Arc<Self>) -> Result<LateRoute, LateReadError> {
+    async fn open(self: Arc<Self>, _: bool) -> Result<Option<LateRoute>, LateReadError> {
         self.reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Err(Outcome::ProviderError {
             code: self.code.into(),
@@ -443,6 +443,7 @@ fn refusing(code: &'static str) -> Arc<RefusingSource> {
 #[derive(Default)]
 pub(super) struct ScopedProvider {
     feed: Arc<Feed>,
+    catalog: subc_route::CatalogCache,
     refusals: std::sync::Mutex<std::collections::BTreeMap<u64, &'static str>>,
     opens: std::sync::Mutex<Vec<u64>>,
     routes: std::sync::Mutex<Vec<Arc<ScopedRoute>>>,
@@ -466,6 +467,9 @@ impl Route for ScopedRoute {
     async fn request(&self, body: Value, _: Duration) -> Result<Value, Outcome> {
         let name = body["name"].as_str().unwrap();
         self.requests.lock().unwrap().push(name.into());
+        if name == "tool.catalog" {
+            return Ok(tests::catalog(1000));
+        }
         let answer = self.feed.answer(&body);
         if name == "late_results" {
             let gate = self.page_gate.lock().unwrap().take();
@@ -497,6 +501,10 @@ impl Provider for ScopedProvider {
     async fn modules(&self) -> Result<Vec<String>, Outcome> {
         Ok(vec!["aft".into()])
     }
+    fn tool_provider_listed(&self, module_id: &str) -> Option<bool> {
+        self.catalog.tool_provider_listed(0, module_id)
+    }
+
     async fn open(
         &self,
         module: &str,
@@ -590,6 +598,120 @@ async fn assert_route_closed(route: &ScopedRoute) {
         tokio::task::yield_now().await;
     }
     assert_eq!(route.closes.load(Ordering::SeqCst), 1);
+}
+
+fn aft_listing(provides_tools: bool) -> Value {
+    let roles = if provides_tools {
+        json!([{"role":"tool_provider","tools":[]}])
+    } else {
+        json!([])
+    };
+    json!({"modules":[{"module_id":"aft","roles":roles}]})
+}
+
+async fn wait_for_feed_pass(feed: &LateFeed, pass: u64) {
+    let mut finished = feed.finished.subscribe();
+    tokio::time::timeout(
+        LATE_IDLE + LATE_READ_LIMIT,
+        finished.wait_for(|done| *done >= pass),
+    )
+    .await
+    .expect("the idle pass did not finish")
+    .unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_feed_skips_an_unlisted_role_until_the_watched_listing_restores_it() {
+    let log = test_log::Log::default();
+    let _guard = log.enter();
+    let (_root, ledger) = tests::freeze_ledger();
+    let provider = Arc::new(ScopedProvider::default());
+    provider.refuse(1, "target_unavailable");
+    let watch = provider.catalog.watch_for_test();
+    watch.send_replace(Some(Ok(aft_listing(false))));
+    let feed = late_feed(&ledger, "aft");
+    keep_late_source(&ledger, "aft", "head", || provider.source(1));
+
+    for pass in 1..=3 {
+        wait_for_feed_pass(&feed, pass).await;
+        assert_eq!(
+            provider.opens(1),
+            0,
+            "idle pass {pass} opened an unlisted role"
+        );
+    }
+    assert!(log
+        .events("a provider's late-results feed read started failing")
+        .is_empty());
+
+    watch.send_replace(Some(Ok(aft_listing(true))));
+    provider.allow(1);
+    wait_for_feed_pass(&feed, 4).await;
+    assert_eq!(provider.opens(1), 1, "the next idle pass did not reopen");
+    assert_eq!(*feed.committed.borrow(), 4);
+}
+
+#[tokio::test(start_paused = true)]
+async fn idle_feed_opens_without_a_successful_catalog_listing() {
+    let (_root, ledger) = tests::freeze_ledger();
+    let provider = Arc::new(ScopedProvider::default());
+    provider.refuse(1, "target_unavailable");
+    let watch = provider.catalog.watch_for_test();
+    let feed = late_feed(&ledger, "aft");
+    keep_late_source(&ledger, "aft", "head", || provider.source(1));
+
+    wait_for_feed_pass(&feed, 1).await;
+    assert_eq!(
+        provider.opens(1),
+        1,
+        "an unread catalog must allow the open"
+    );
+
+    watch.send_replace(Some(Ok(aft_listing(false))));
+    wait_for_feed_pass(&feed, 2).await;
+    assert_eq!(provider.opens(1), 1, "an unlisted role must skip the open");
+
+    watch.send_replace(Some(Err(Outcome::unavailable())));
+    wait_for_feed_pass(&feed, 3).await;
+    assert_eq!(provider.opens(1), 2, "a failed catalog must allow the open");
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_explicit_tool_call_opens_even_when_the_idle_feed_skips_the_role() {
+    let (_root, ledger) = tests::freeze_ledger();
+    let provider = Arc::new(ScopedProvider::default());
+    let mut scope = tests::scope();
+    scope.epoch = 1;
+    let lane = Lane::freeze(
+        provider.clone(),
+        ledger.clone(),
+        scope,
+        &tests::selections(),
+        SessionBind::new(tool_harness(), "head"),
+    )
+    .await
+    .unwrap();
+    let catalog_opens = provider.opens(1);
+    provider.refuse(1, "module_removed");
+    let watch = provider.catalog.watch_for_test();
+    watch.send_replace(Some(Ok(aft_listing(false))));
+    let feed = late_feed(&ledger, "aft");
+    keep_late_source(&ledger, "aft", "head", || provider.source(1));
+    wait_for_feed_pass(&feed, 1).await;
+    assert_eq!(provider.opens(1), catalog_opens);
+
+    let host = Arc::new(crate::pi_head::PiHeadHost::new(ledger.clone()).unwrap());
+    let outcome = lane
+        .execute(
+            NoticeTarget::Host(host, "key".into()),
+            session("head"),
+            "read",
+            "call-1",
+            json!({"filePath":"README.md"}),
+        )
+        .await;
+    assert!(matches!(outcome, Outcome::ProviderUnavailable { provider, .. } if provider == "aft"));
+    assert_eq!(provider.opens(1), catalog_opens + 1);
 }
 
 #[tokio::test(start_paused = true)]
