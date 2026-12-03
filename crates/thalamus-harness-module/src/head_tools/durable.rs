@@ -643,7 +643,14 @@ impl HeadTools {
             dispatches: 1,
             withdrawal: None,
         };
-        match self.runner.record_new_tool_call(reference, &record, step) {
+        // Pi's call key prefixes the reply id with the native session; OpenCode's
+        // starts with the reply id itself. The restart exclusion set names replies.
+        let reply = step.map(|step| {
+            step.strip_prefix(session)
+                .and_then(|tail| tail.strip_prefix('/'))
+                .unwrap_or(step)
+        });
+        match self.runner.record_new_tool_call(reference, &record, reply) {
             Ok(crate::runner::NewCall::Recorded) => {}
             Ok(crate::runner::NewCall::AlreadyRecorded) => {
                 self.unclaim_keyed(&map_key, settled, &answer, None);

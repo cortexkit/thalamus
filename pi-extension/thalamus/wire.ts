@@ -155,7 +155,7 @@ export type StepHeld = {
   tail: { mid: string; tags: number[] }[];
   next: number;
 };
-export type StepBody = { at_ms: number; model?: string; held?: StepHeld };
+export type StepBody = { at_ms: number; model?: string; held?: StepHeld; restart_trigger?: string };
 // What an answered step says about the requests after it, until the next answered one
 // (the module's `runner::step_asks::Asks`): every request asks while the run has a limit
 // (`every_step`); the request may grow by `room_bytes` before its size must be checked

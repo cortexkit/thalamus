@@ -11,7 +11,7 @@ use std::sync::Arc;
 async fn real_hosted_pi_a_cut_execute_does_not_run_before_the_resumed_step() {
     use thalamus_harness::process_identity::signal_process;
 
-    let rig = rig().await;
+    let rig = rig_recording(true).await;
     let provider = open_tests::provider(&rig.f);
     provider.tool_replies.lock().unwrap().insert(
         ("aft".into(), "bash".into()),
@@ -46,10 +46,11 @@ async fn real_hosted_pi_a_cut_execute_does_not_run_before_the_resumed_step() {
         .unwrap()
         .insert(reference.clone(), restart.clone());
 
+    const PROMPT: &str = "TOOL_TURN before Pi is killed";
     let run = open_tests::went_out(
         &runner,
         &core,
-        &json!({"send_id":"cut-tool", "prompt":"TOOL_TURN before Pi is killed"}),
+        &json!({"send_id":"cut-tool", "prompt":PROMPT}),
     )
     .await;
     tokio::time::timeout(Duration::from_secs(60), executing.notified())
@@ -97,6 +98,10 @@ async fn real_hosted_pi_a_cut_execute_does_not_run_before_the_resumed_step() {
     };
     assert!(bash_keys().is_empty(), "the cut Pi step's call ran");
     assert!(runner.tool_call_record(&reference, &key).unwrap().is_none());
+    assert!(
+        runner.excluded_host_message(&reference, &mid).unwrap(),
+        "the cut reply remained in the replacement request's history"
+    );
 
     RESTART_OFFER_GATES.lock().unwrap().remove(&reference);
     release_restart.send_replace(true);
@@ -109,6 +114,19 @@ async fn real_hosted_pi_a_cut_execute_does_not_run_before_the_resumed_step() {
         "only the replacement step should execute a call: {keys:?}"
     );
     assert_ne!(keys[0], key);
+    let requests: Vec<_> = open_tests::captures(rig.mock.1)
+        .into_iter()
+        .filter(|capture| capture["body"]["messages"].to_string().contains(PROMPT))
+        .collect();
+    assert!(
+        requests.len() >= 2,
+        "the cut step did not reach the model twice"
+    );
+    assert_eq!(
+        requests[0]["raw_body"].as_str().expect("raw capture"),
+        requests[1]["raw_body"].as_str().expect("raw capture"),
+        "the resumed Pi request differed from the cut request"
+    );
     watcher.abort();
     hosted.shutdown().await;
 }

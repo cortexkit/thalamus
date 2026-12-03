@@ -3163,6 +3163,10 @@ impl Host for PiHeadHost {
             .map_err(delivery_error)
     }
 
+    fn restart_waits_for_step(&self) -> bool {
+        true
+    }
+
     /// Ask the extension to resume the cut turn on the attached Pi. The extension
     /// checks the trigger with the runner before starting the turn.
     async fn restart_turn(

@@ -16,7 +16,7 @@ import { added, inventory, limitsKey, measure, overLimits, requestBytes, withNot
 import type { MediaAnswer, MediaLimits, MediaSummary } from "./media.ts";
 import type { AgentMessage, ContentBlock, EntryOf, SessionEntry, SessionManager, TextBlock, ToolResultMessage } from "../host.ts";
 import type { PlanNotes } from "./plan-notes.ts";
-import type { HostPlan, PlanItem, Ride, StepAnswer, StepBody, StepHeld, TurnNote } from "../wire.ts";
+import type { HostPlan, PlanItem, Ride, StepAnswer, StepBody, TurnNote } from "../wire.ts";
 
 // The view library's `clean_reply`, which removes from a reply the numbers the model
 // wrote into it itself.
@@ -603,6 +603,7 @@ export function createStep({ connection, helpers, clean = libraryClean, now = Da
   // (`StepAnswer.excluded_message_ids`). Requests that go out without asking leave them
   // out too; an extension started anew learns them again from its first answer.
   let excluded: ReadonlySet<string> = new Set();
+  let answeredRestart: string | undefined;
   // Each ended outage restarts the module's answer window, while an ongoing outage keeps
   // its own deadline. The total wait is capped at one outage budget plus one answer window
   // so answers to other requests cannot keep a stuck step waiting indefinitely.
@@ -653,12 +654,18 @@ export function createStep({ connection, helpers, clean = libraryClean, now = Da
       const route = typeof model === "string" ? model : "";
       const decided = asks && session !== undefined ? asks.decide(session, tail, !("not" in prepared), route) : undefined;
       if (decided) timing.asked = decided.must === undefined ? { bytes: decided.bytes } : { must: decided.must, bytes: decided.bytes };
+      // The hidden resume message identifies the replacement step before rendering
+      // removes it. An old request built before the resume cannot carry this trigger.
+      const resume = event?.messages?.findLast((message) => message.role === "custom" && message.customType === RESUME_TYPE);
+      const trigger = (resume as { details?: { trigger?: unknown } } | undefined)?.details?.trigger;
+      const restart = typeof trigger === "string" && !trigger.startsWith("promoted-") && trigger !== answeredRestart
+        ? trigger : undefined;
       // Nothing to ask, and the module said to act on that: the request is the one the
       // session holds plus the entries Pi appended since, numbered by counting on, with no
       // call to the module, even while it is away. The report afterwards says when it was
       // rendered and under which plan generation, and the module reads the new entries
       // then.
-      if (decided && decided.must === undefined && !("not" in prepared) && asks!.acts(session!)) {
+      if (restart === undefined && decided && decided.must === undefined && !("not" in prepared) && asks!.acts(session!)) {
         const { kept } = prepared;
         const cleaner = await clean();
         const joined = joiner.join(prepared, undefined, cleaner, { generation: kept.generation, version: kept.version, epoch: kept.epoch });
@@ -673,9 +680,10 @@ export function createStep({ connection, helpers, clean = libraryClean, now = Da
       await connection.available();
       const asked = now();
       const limit = { at: asked + deadlineMs, until: asked + OUTAGE_MS + deadlineMs, recovery: connection.outageRecovery().count };
-      const request: { at_ms: number; model?: string; held?: StepHeld } = { at_ms: now() };
+      const request: StepBody = { at_ms: now() };
       if (typeof model === "string" && model) request.model = model;
-      if (!("not" in prepared)) request.held = prepared.held;
+      if (restart !== undefined) request.restart_trigger = restart;
+      else if (!("not" in prepared)) request.held = prepared.held;
       const answer = await bounded(connection.step(request, Math.max(1, limit.at - now())), limit);
       if (gathered) gathered.answer = answer;
       timing.wait_ms = now() - asked;
@@ -695,6 +703,7 @@ export function createStep({ connection, helpers, clean = libraryClean, now = Da
       if (typeof answer?.refused === "string") {
         throw Object.assign(failure(answer.refused), { fromModule: true });
       }
+      if (restart !== undefined) answeredRestart = restart;
       if (decided && asks && session !== undefined) asks.sent(session, decided, answer?.asks, route);
       const listed = Array.isArray(answer?.excluded_message_ids) ? answer.excluded_message_ids.filter((id) => typeof id === "string") : [];
       const before = excluded;

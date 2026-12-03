@@ -347,15 +347,17 @@ test("what a restart left behind reaches no request, planned or Pi's own", async
     { role: "user", content: [{ type: "text", text: "go" }] },
     structuredClone((entries[1] as Observed).message),
     structuredClone((entries[2] as Observed).message),
-    { role: "custom", customType: "thalamus_resume", content: "", display: false, timestamp: 101 },
+    { role: "custom", customType: "thalamus_resume", content: "", display: false, timestamp: 101, details: { trigger: "cut-step" } },
   ];
   let answer: object = { per_request: true, excluded_message_ids: ["a"] };
   const module = connection({ answer: () => answer });
   const step = makeStep({ connection: module, helpers: { toMessages }, clean });
   assert.deepEqual(await step.render({ messages: pi }, manager(entries)), [pi[0]]);
+  assert.equal(module.calls[0]?.restart_trigger, "cut-step");
   // A trigger is left out by its type, before the module lists anything.
   answer = { per_request: true };
   assert.deepEqual(await step.render({ messages: pi }, manager(entries)), pi.slice(0, 3));
+  assert.equal(module.calls[1]?.restart_trigger, undefined);
   // Nothing left behind: the request goes out as Pi built it.
   assert.equal(await step.render({ messages: pi.slice(0, 1) }, manager(entries.slice(0, 1))), undefined);
   // A planned request renders from the entries without them.

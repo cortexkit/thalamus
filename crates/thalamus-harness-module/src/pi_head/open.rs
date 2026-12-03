@@ -1369,6 +1369,17 @@ impl Endpoint {
             .confirm_pi_promotion_step(reference)
             .await
             .map_err(|_| "shim_unavailable")?;
+        if let Some(trigger) = value["restart_trigger"].as_str() {
+            self.runner
+                .confirm_restart_step(reference, &[trigger])
+                .await
+                .map_err(|_| "shim_unavailable")?;
+            // A cut execute could have named its unrun reply while the step was
+            // being planned. Include every exclusion recorded before the fence opened.
+            self.runner
+                .answer_message_exclusions(reference, &mut answer)
+                .map_err(|_| "shim_unavailable")?;
+        }
         answer["store_epoch"] = json!(self.runner.store_epoch_token());
         if let Some(run_id) = self.runner.active_run_id(reference) {
             answer["report"] = json!({"run_id": run_id});

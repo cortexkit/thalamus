@@ -32,7 +32,7 @@ pub(super) struct Restart {
     since_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     trigger: Option<String>,
-    /// OpenCode has a resume trigger, but the replacement request has not asked
+    /// The host has a resume trigger, but the replacement request has not asked
     /// for its plan yet. A trigger in the store or in the host is not a model step.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     awaiting_step: bool,
@@ -315,10 +315,9 @@ impl Runner {
         })
     }
 
-    /// End the wait only for a successfully planned OpenCode step carrying the
-    /// exact restart trigger. The endpoint brings in the old reply exclusions
-    /// before it plans this step.
-    pub(crate) async fn confirm_opencode_restart_step(
+    /// End the wait only for a successfully planned step carrying the exact
+    /// restart trigger.
+    pub(crate) async fn confirm_restart_step(
         &self,
         reference: &str,
         triggers: &[&str],
@@ -515,15 +514,7 @@ impl Runner {
         }
         let _guard = self.lock(reference).await;
         self.store.write(reference, |tx| {
-            let mut session = tx
-                .session::<SessionRecord>()?
-                .ok_or(rusqlite::Error::InvalidQuery)?;
-            let before = session.excluded_message_ids.len();
-            session.excluded_message_ids.extend(mids.iter().cloned());
-            if session.excluded_message_ids.len() != before {
-                tx.put_session(&session, self.now())?;
-            }
-            Ok(())
+            exclude_host_messages_in(tx, mids, self.now())
         })
     }
 
@@ -538,6 +529,48 @@ impl Runner {
         }
         Ok(())
     }
+}
+
+fn exclude_host_messages_in(
+    tx: &mut store::Tx<'_>,
+    mids: &[String],
+    now: u64,
+) -> rusqlite::Result<()> {
+    let mut session = tx
+        .session::<SessionRecord>()?
+        .ok_or(rusqlite::Error::InvalidQuery)?;
+    let before = session.excluded_message_ids.len();
+    session.excluded_message_ids.extend(mids.iter().cloned());
+    if session.excluded_message_ids.len() != before {
+        tx.put_session(&session, now)?;
+    }
+    Ok(())
+}
+
+/// Pi writes a tool-use reply before sending its execute. The reply may already be
+/// indexed. If this execute was never recorded and its cut fenced it, the reply is
+/// left out of the replay just like a reply Pi was still streaming when cut.
+pub(super) fn exclude_unrun_pi_reply(
+    tx: &mut store::Tx<'_>,
+    step: Option<&str>,
+    prefix: Option<&str>,
+    now: u64,
+) -> rusqlite::Result<()> {
+    let (Some(mid), Some(prefix)) = (step, prefix) else {
+        return Ok(());
+    };
+    if !tx.live_runs::<RunRecord>()?.iter().any(|run| {
+        run.restart
+            .as_ref()
+            .is_some_and(|restart| restart.since_ms.is_some())
+    }) || !tx
+        .session::<SessionRecord>()?
+        .is_some_and(|session| session.harness == crate::pi_head::HARNESS)
+        || tx.has_calls_of_reply(prefix)?
+    {
+        return Ok(());
+    }
+    exclude_host_messages_in(tx, &[mid.to_owned()], now)
 }
 
 fn end(
@@ -569,7 +602,7 @@ fn cut_through(tx: &store::Tx<'_>, run: &RunRecord) -> rusqlite::Result<Option<S
 
 /// Whether a tool call of host message `step` (its key's prefix, when it has one) must not
 /// be sent because a restart cut the step it belongs to. Before a resume is offered, every
-/// new call can only be from the cut step. OpenCode keeps that fence until a model-step
+/// new call can only be from the cut step. The host keeps that fence until a model-step
 /// request names the restart trigger and is answered. Calls from excluded messages stay refused.
 pub(super) fn fences_new_call(tx: &store::Tx<'_>, step: Option<&str>) -> rusqlite::Result<bool> {
     let waiting = tx.live_runs::<RunRecord>()?.iter().any(|run| {
@@ -778,7 +811,7 @@ mod tests {
         };
         assert!(fenced("unseen-cut-reply"));
         f.runner
-            .confirm_opencode_restart_step(&reference, &["other-prompt", "newer-steer"])
+            .confirm_restart_step(&reference, &["other-prompt", "newer-steer"])
             .await
             .unwrap();
         assert!(fenced("unseen-cut-reply"));
@@ -788,7 +821,7 @@ mod tests {
             .await
             .unwrap();
         f.runner
-            .confirm_opencode_restart_step(&reference, &[&trigger, "newer-steer"])
+            .confirm_restart_step(&reference, &[&trigger, "newer-steer"])
             .await
             .unwrap();
         assert!(!f.runner.waits_for_restart(&reference).unwrap());

@@ -160,6 +160,11 @@ impl Runner {
         let resume = self.resume_after_restart();
         self.store.write(session_ref, |tx| {
             if resume && super::restart::fences_new_call(tx, step)? {
+                let prefix = record
+                    .call_key
+                    .strip_suffix(&record.tool_call_id)
+                    .and_then(|key| key.strip_suffix('/'));
+                super::restart::exclude_unrun_pi_reply(tx, step, prefix, self.now())?;
                 return Ok(NewCall::CutByRestart);
             }
             Ok(if tx.record_tool_call(record, crate::now().0)? {

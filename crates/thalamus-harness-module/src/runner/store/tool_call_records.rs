@@ -265,6 +265,18 @@ impl Tx<'_> {
             .map(|found| found.map(|(_, record)| record))
     }
 
+    /// Whether a reply's key prefix has any recorded call, including settled siblings.
+    pub(crate) fn has_calls_of_reply(&self, prefix: &str) -> rusqlite::Result<bool> {
+        // The slash separates the reply identity from each call id. Zero immediately
+        // follows the slash in the key's byte order.
+        self.tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM harness_runner_tool_call
+             WHERE session_ref=?1 AND call_key>=?2 AND call_key<?3)",
+            params![self.session_ref, format!("{prefix}/"), format!("{prefix}0")],
+            |row| row.get(0),
+        )
+    }
+
     /// The session's recorded calls still waiting for their outcomes, by key.
     pub(crate) fn open_tool_call_records(&self) -> rusqlite::Result<Vec<ToolCallRecord>> {
         self.tx

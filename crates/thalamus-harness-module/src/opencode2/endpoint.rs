@@ -1379,7 +1379,7 @@ impl Endpoint {
                 }) {
                     let triggers: Vec<_> = triggers.iter().filter_map(Value::as_str).collect();
                     self.runner
-                        .confirm_opencode_restart_step(reference, &triggers)
+                        .confirm_restart_step(reference, &triggers)
                         .await
                         .map_err(|_| "shim_unavailable")?;
                 }
