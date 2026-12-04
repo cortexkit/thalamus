@@ -65,6 +65,8 @@ function rig({ surface, confirm, override, model, toolConnection }: {
   };
   return {
     connection, definitions, ctx,
+    // The system text a fork copies for this session's runs (head/forks.ts).
+    systemText: (id: string) => plan.systemText(id),
     active: () => active,
     confirmed, orders, diverged, refused, notices, aborted: () => aborted,
     // One model request's `context_with_system`, its system messages declaring `tools`.
@@ -94,6 +96,9 @@ test("an_attached_plan_without_system_text_never_inherits_the_pi_prompt", async 
   const r = rig({ surface: () => empty, confirm: () => empty });
   await r.start();
   assert.equal(await r.run(), "");
+  // A fork copies the same empty text, not Pi's prompt; a session without a surface has none.
+  assert.equal(r.systemText("s"), "");
+  assert.equal(r.systemText("other"), undefined);
 });
 
 test("a_due_change_is_installed_read_back_and_confirmed_at_the_runs_start", async () => {

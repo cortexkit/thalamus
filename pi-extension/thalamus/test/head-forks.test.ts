@@ -358,6 +358,13 @@ test("a run's own system text leads the fork's request, as Pi puts it in front o
   assert.ok(!rest.some((message) => message.role === "system"), "no other system message goes out");
 });
 
+test("a plan without system text: the fork leads with the empty text the head ran with, not the transcript's prompt", async () => {
+  const { calls } = await forked({ systemText: "" });
+  const [head, ...rest] = calls[0]!.context.messages;
+  assert.deepEqual(head, { role: "system", content: "", toolsAdded: [{ name: "t" }], timestamp: 5 });
+  assert.ok(!rest.some((message) => message.role === "system"), "the transcript's own system prompt does not go out");
+});
+
 test("the declarations in force replay each system message's removals, then its additions", () => {
   const system = (fields: Record<string, unknown>) => ({ role: "system", content: "", ...fields }) as unknown as AgentMessage;
   assert.equal(declarations([msg("user", "hi")]), undefined);

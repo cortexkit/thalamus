@@ -447,10 +447,13 @@ export function registerPlanTools(pi: ExtensionAPI, { session, onError = () => {
   pi.on("agent_end", endTurn);
   pi.on("session_shutdown", endTurn);
   // The system text the session's current run went out with (`before_agent_start`
-  // above), for a fork's copy of one of its requests (head/forks.ts).
+  // above), for a fork's copy of one of its requests (head/forks.ts): the plan's text, or
+  // "" for a plan without one, exactly as the run was forced. Undefined only for a
+  // session with no surface, whose runs were not forced at all.
   const systemText = (id: string) => {
-    const text = surfaces.get(id)?.system_text;
-    return typeof text === "string" ? text : undefined;
+    const surface = surfaces.get(id);
+    if (!surface) return undefined;
+    return typeof surface.system_text === "string" ? surface.system_text : "";
   };
   return { attached, systemText, runOver: (id: string) => turns.get(id)?.over === true };
 }

@@ -341,8 +341,10 @@ export function registerManagedHead(pi: ExtensionAPI, {
       const notes = createPlanNotes();
       notes.answered(surface.plan_notes, manager);
       notes.missing(messages);
+      // The head's runs are forced to the plan's system text, or to "" when the plan has
+      // none (head/tools.ts `before_agent_start`); never Pi's own prompt.
       const system = {
-        role: "system", content: surface.system_text ?? ctx.getSystemPrompt(),
+        role: "system", content: typeof surface.system_text === "string" ? surface.system_text : "",
         toolsAdded: order.map((name) => {
           const tool = tools.get(name)!;
           return { name, description: tool.description ?? "", parameters: parameters(tool) };
