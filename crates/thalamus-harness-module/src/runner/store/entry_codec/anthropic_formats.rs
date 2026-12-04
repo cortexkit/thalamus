@@ -1,7 +1,9 @@
 use crate::native_tools::OUTCOME_UNKNOWN_MESSAGE;
 use cortexkit_role_llm_runner::attribution::host_frames::{
-    CLAUDE_CODE_MID_TURN_HEAD, CLAUDE_CODE_MID_TURN_TAIL,
+    CLAUDE_CODE_MID_TURN, CLAUDE_CODE_MID_TURN_HEAD, CLAUDE_CODE_MID_TURN_TAIL,
+    CLAUDE_CODE_MID_TURN_TAIL_FOLLOWED,
 };
+use cortexkit_role_llm_runner::attribution::HostFrame;
 use serde_json::{json, Value};
 
 /// The members a block may have to count as a whole text block.
@@ -54,7 +56,7 @@ pub fn steer_words(message: &Value) -> Option<&str> {
     steer_parts(message).map(|(_, _, words)| words)
 }
 
-pub(crate) fn text_of(block: &Value) -> Option<&str> {
+fn text_of(block: &Value) -> Option<&str> {
     match block_of(block) {
         Block::Text(text) => Some(text),
         _ => None,
@@ -69,14 +71,14 @@ fn framed_words(text: &str) -> Option<&str> {
 /// Claude Code 2.1.332 puts a mid-turn message into the user message that carries the
 /// step's tool results, after all of them. Skip those results
 /// without looking inside them: a tool's output is never a person's steer.
-pub(crate) fn after_results(blocks: &[Value]) -> Option<(usize, &[Value])> {
+fn after_results(blocks: &[Value]) -> Option<(usize, &[Value])> {
     let part = blocks
         .iter()
         .position(|block| block["type"] != "tool_result")?;
     (part != 0).then(|| (part, &blocks[part..]))
 }
 
-pub(crate) fn steer_parts(message: &Value) -> Option<(usize, &str, &str)> {
+fn steer_parts(message: &Value) -> Option<(usize, &str, &str)> {
     let (part, text) = match (message["role"].as_str(), &message["content"]) {
         (Some("system"), Value::String(text)) => (0, text.as_str()),
         (Some("system"), Value::Array(blocks)) if blocks.len() == 1 => (0, text_of(&blocks[0])?),
@@ -186,3 +188,41 @@ pub const AMBIGUOUS: &str = "thalamus: tool_use id is ambiguous; not run";
 /// What a call is refused with, unrun, when no response of the session holds its
 /// `tool_use` id, so it has no key to be recorded under.
 pub const NOT_FOUND: &str = "thalamus: tool_use id not found; not run";
+
+/// A candidate only: the runner still has to match the send that landed here.
+pub(crate) fn steer_frame(message: &Value) -> Option<(&str, HostFrame)> {
+    let (part, text, words) = steer_parts(message)?;
+    let fact = HostFrame::verified(u32::try_from(part).ok()?, CLAUDE_CODE_MID_TURN, text)?;
+    Some((words, fact))
+}
+
+/// Read-side candidates, not delivery proof. Check each trailing part separately
+/// so a broken wrapper cannot hide another send on the same tool-result message.
+pub(crate) fn steer_frames(message: &Value) -> Vec<(&str, HostFrame)> {
+    if message["role"] != "user" {
+        return steer_frame(message).into_iter().collect();
+    }
+    let Some((start, blocks)) = message["content"].as_array().and_then(|b| after_results(b)) else {
+        return Vec::new();
+    };
+    blocks
+        .iter()
+        .enumerate()
+        .filter_map(|(i, block)| {
+            let text = text_of(block)?;
+            let framed = text.strip_prefix(STEER_WRAPPER)?;
+            let words = if i + 1 < blocks.len() {
+                framed.strip_suffix(CLAUDE_CODE_MID_TURN_TAIL_FOLLOWED)
+            } else {
+                None
+            }
+            .or_else(|| framed.strip_suffix(STEER_TAIL))?;
+            if words.is_empty() {
+                return None;
+            }
+            let frame =
+                HostFrame::verified(u32::try_from(start + i).ok()?, CLAUDE_CODE_MID_TURN, text)?;
+            Some((words, frame))
+        })
+        .collect()
+}

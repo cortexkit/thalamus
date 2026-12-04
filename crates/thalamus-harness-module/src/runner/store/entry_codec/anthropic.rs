@@ -92,11 +92,11 @@ impl EntryCodec for Anthropic {
         value: &'a Value,
         list: bool,
     ) -> Vec<(&'a str, cortexkit_role_llm_runner::attribution::HostFrame)> {
-        use crate::claude_code::stream::prompt_text;
+        use super::anthropic_formats;
         if list {
-            prompt_text::steer_frames(value)
+            anthropic_formats::steer_frames(value)
         } else {
-            prompt_text::steer_frame(value).into_iter().collect()
+            anthropic_formats::steer_frame(value).into_iter().collect()
         }
     }
 

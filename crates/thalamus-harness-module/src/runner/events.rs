@@ -4573,7 +4573,7 @@ impl Runner {
                     .as_ref()
                     .is_none_or(|replay| replay.run != target)
             {
-                let replay = crate::pi_head::turn_end::Replay {
+                let replay = super::pi_replay::Replay {
                     run: target,
                     members: members
                         .iter()

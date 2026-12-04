@@ -16,10 +16,6 @@
 //! messages and the plan's system text are never touched. Text that already starts with
 //! the mark or with the wrapper line gets one more mark in front, so taking exactly one
 //! off always gives back the text sent, whatever it was.
-use cortexkit_role_llm_runner::attribution::host_frames::{
-    CLAUDE_CODE_MID_TURN, CLAUDE_CODE_MID_TURN_TAIL_FOLLOWED,
-};
-use cortexkit_role_llm_runner::attribution::HostFrame;
 use serde_json::Value;
 use std::borrow::Cow;
 
@@ -30,48 +26,11 @@ use std::borrow::Cow;
 pub use crate::runner::store::entry_codec::pi_delivery::MARK;
 
 // Crate split compatibility: use the runner codec when Claude Code is a crate.
-use crate::runner::store::entry_codec::anthropic_formats::{after_results, steer_parts, text_of};
+#[cfg(test)]
+use crate::runner::store::entry_codec::anthropic_formats::steer_frame;
 pub use crate::runner::store::entry_codec::anthropic_formats::{
     steer_words, STEER_TAIL, STEER_WRAPPER,
 };
-
-/// A candidate only: the runner still has to match the send that landed here.
-pub(crate) fn steer_frame(message: &Value) -> Option<(&str, HostFrame)> {
-    let (part, text, words) = steer_parts(message)?;
-    let fact = HostFrame::verified(u32::try_from(part).ok()?, CLAUDE_CODE_MID_TURN, text)?;
-    Some((words, fact))
-}
-
-/// Read-side candidates, not delivery proof. Check each trailing part separately
-/// so a broken wrapper cannot hide another send on the same tool-result message.
-pub(crate) fn steer_frames(message: &Value) -> Vec<(&str, HostFrame)> {
-    if message["role"] != "user" {
-        return steer_frame(message).into_iter().collect();
-    }
-    let Some((start, blocks)) = message["content"].as_array().and_then(|b| after_results(b)) else {
-        return Vec::new();
-    };
-    blocks
-        .iter()
-        .enumerate()
-        .filter_map(|(i, block)| {
-            let text = text_of(block)?;
-            let framed = text.strip_prefix(STEER_WRAPPER)?;
-            let words = if i + 1 < blocks.len() {
-                framed.strip_suffix(CLAUDE_CODE_MID_TURN_TAIL_FOLLOWED)
-            } else {
-                None
-            }
-            .or_else(|| framed.strip_suffix(STEER_TAIL))?;
-            if words.is_empty() {
-                return None;
-            }
-            let frame =
-                HostFrame::verified(u32::try_from(start + i).ok()?, CLAUDE_CODE_MID_TURN, text)?;
-            Some((words, frame))
-        })
-        .collect()
-}
 
 /// The text to write to Claude Code for a person's prompt or steer `text`: with one
 /// [`MARK`] in front when it starts with `/`, with the mark itself, or with
