@@ -11,7 +11,7 @@ use tokio::net::TcpListener;
 #[derive(Default)]
 struct Probe {
     computations: AtomicUsize,
-    consumers: Mutex<Vec<(&'static str, Arc<crate::holder::compat::Compat>)>>,
+    consumers: Mutex<Vec<(&'static str, Arc<crate::holder_launch::compat::Compat>)>>,
     changed: tokio::sync::Notify,
 }
 
@@ -50,15 +50,15 @@ impl Drop for Registered {
     }
 }
 
-pub(super) fn computed(root: &Path) -> Option<crate::holder::compat::Compat> {
+pub(super) fn computed(root: &Path) -> Option<crate::holder_launch::compat::Compat> {
     let probe = probe(root)?;
     let count = probe.computations.fetch_add(1, Ordering::SeqCst) + 1;
     // Different results expose a second computation even when no native binary is staged.
-    let mut compat = crate::holder::compat::Compat::this_build();
+    let mut compat = crate::holder_launch::compat::Compat::this_build();
     compat.digests.insert(
         "snapshot-host".into(),
-        crate::holder::compat::Digests {
-            algorithm: crate::holder::digest::ALGORITHM.into(),
+        crate::holder_launch::compat::Digests {
+            algorithm: crate::holder_launch::digest::ALGORITHM.into(),
             launch: format!("sha256:{count:064x}"),
             plugin: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
                 .into(),
@@ -71,7 +71,7 @@ pub(super) fn computed(root: &Path) -> Option<crate::holder::compat::Compat> {
 pub(super) fn received(
     root: &Path,
     consumer: &'static str,
-    compat: &Arc<crate::holder::compat::Compat>,
+    compat: &Arc<crate::holder_launch::compat::Compat>,
 ) {
     if let Some(probe) = probe(root) {
         probe
@@ -86,7 +86,7 @@ pub(super) fn received(
 async fn one_start(
     root: &Path,
     probe: &Probe,
-) -> Vec<(&'static str, Arc<crate::holder::compat::Compat>)> {
+) -> Vec<(&'static str, Arc<crate::holder_launch::compat::Compat>)> {
     // An ambient operator config must not redirect this test outside its private root.
     assert!(std::env::var_os("THALAMUS_HARNESS_CONFIG").is_none());
     let legacy = [
@@ -96,7 +96,7 @@ async fn one_start(
     ];
     for path in &legacy {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(path, crate::holder::secret::random_hex(32)).unwrap();
+        std::fs::write(path, thalamus_holder::secret::random_hex(32)).unwrap();
     }
     let (listener, mut task, control, key, daemon_id, version) = start_control(root).await;
     let mut sdk = tokio::task::JoinSet::new();
@@ -478,7 +478,7 @@ async fn windows_pi_starts_its_hosted_supervisor_without_a_listed_head() {
         None,
         None,
         1,
-        Arc::new(crate::holder::compat::Compat::this_build()),
+        Arc::new(crate::holder_launch::compat::Compat::this_build()),
         crate::module_secrets::Secrets::stand_in(),
     )
     .await

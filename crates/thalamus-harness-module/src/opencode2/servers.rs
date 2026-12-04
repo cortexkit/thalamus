@@ -1,8 +1,9 @@
 //! Per-server identities and the module tasks that follow their holders.
 
 use super::*;
-use crate::holder::{compat::Compat, record};
+use crate::holder_launch::compat::Compat;
 use std::{path::Path, sync::atomic::AtomicU64};
+use thalamus_holder::record;
 
 #[cfg(test)]
 mod tests;
@@ -13,7 +14,7 @@ pub(crate) fn expects_workers(root: &Path, config: &Config) -> bool {
     config.worker_server
         || may_exist(&root.join(workers.handle_id()))
         || may_exist(&record::record_path(
-            &crate::holder::holders_dir(root),
+            &thalamus_holder::holders_dir(root),
             workers.holder_id(),
         ))
 }

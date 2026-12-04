@@ -219,8 +219,8 @@ async fn pi_session_billing_refuses_taken_paths_without_spawning() {
         assert_eq!(reply.code, "host_unavailable", "{reply:?}");
         assert_eq!(reply.detail.unwrap()["host_error"], code);
         assert!(rig.supervisor.room.lock().unwrap().slots.is_empty());
-        assert!(!crate::holder::record::record_path(
-            &crate::holder::holders_dir(&rig.layout.data),
+        assert!(!thalamus_holder::record::record_path(
+            &thalamus_holder::holders_dir(&rig.layout.data),
             &paths.host_id
         )
         .exists());
@@ -244,7 +244,7 @@ async fn pi_session_billing_refuses_taken_paths_without_spawning() {
 
 impl SessionRig {
     fn new() -> Self {
-        crate::holder::image().expect("holder image");
+        crate::holder_launch::image().expect("holder image");
         let layout = Layout::new("demo");
         let (home_dir, home) = home_with(json!(["../../auth/@cortexkit/pi-anthropic-auth"]));
         let mut settings = settings(&layout, &home, Some("012345678"));
@@ -338,7 +338,7 @@ impl SessionRig {
         .await;
         let (pid, token) = until(|| {
             let path = record::record_path(
-                &crate::holder::holders_dir(&self.layout.data),
+                &thalamus_holder::holders_dir(&self.layout.data),
                 &generation.request.paths.host_id,
             );
             let holder = record::read_record(&path).unwrap()?;

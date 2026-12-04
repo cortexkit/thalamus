@@ -65,21 +65,22 @@ async fn real_hosted_pi_launch_update_replaces_idle_and_busy_heads_independently
     crate::pi_hosted::recovering(&rig.data, &host);
     rig.generation.fetch_add(1, SeqCst);
     let mut settings = rig.settings_for_loader(host, &rig.f.endpoint, Some(&loader));
-    let mut compat = crate::holder::compat::Compat::this_build();
+    let mut compat = crate::holder_launch::compat::Compat::this_build();
     for record in crate::pi_hosted::read_records(&crate::pi_hosted::folder(&rig.data))
         .0
         .into_values()
     {
-        let mut expected: crate::holder::compat::Expectation = crate::pi_hosted::head_digests(
-            &record,
-            &settings.hosted,
-            &settings.home,
-            false,
-            &settings.data,
-            settings.commit.as_deref(),
-        )
-        .unwrap()
-        .into();
+        let mut expected: crate::holder_launch::compat::Expectation =
+            crate::pi_hosted::head_digests(
+                &record,
+                &settings.hosted,
+                &settings.home,
+                false,
+                &settings.data,
+                settings.commit.as_deref(),
+            )
+            .unwrap()
+            .into();
         expected.replace_changed_launch = true;
         compat
             .digests
@@ -122,7 +123,7 @@ async fn real_hosted_pi_launch_update_replaces_idle_and_busy_heads_independently
 }
 
 fn identity(rig: &Rig, name: &str) -> Option<ProcessIdentity> {
-    use crate::holder::{holders_dir, record};
+    use thalamus_holder::{holders_dir, record};
     let path = record::record_path(&holders_dir(&rig.data), &format!("pi-{name}"));
     Some(record::read_record(&path).unwrap()?.host?.identity)
 }

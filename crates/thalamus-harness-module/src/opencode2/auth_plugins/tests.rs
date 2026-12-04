@@ -1,5 +1,5 @@
 use super::*;
-use crate::holder::compat::{Compat, Digests, Verdict};
+use crate::holder_launch::compat::{Compat, Digests, Verdict};
 
 fn facts(plugin: &str) -> Value {
     json!({"executable":"binary", "env":{}, "providers":{}, "arguments":[],
@@ -16,10 +16,10 @@ fn record(facts: &Value) -> HolderRecord {
     serde_json::from_value(json!({
         "version":1, "host_id":"opencode2", "holder":{
             "identity":{"pid":4242,"start":"boot:1","group":4242,"uid":owner},
-            "exe_digest":"holder", "protocol":crate::holder::protocol::HOLDER_PROTOCOL},
+            "exe_digest":"holder", "protocol":thalamus_holder::protocol::HOLDER_PROTOCOL},
         "control_endpoint":"127.0.0.1:1", "pin":"/pin",
-        "launch_digest":crate::holder::digest::launch_digest(facts),
-        "digest_algorithm":crate::holder::digest::ALGORITHM,
+        "launch_digest":crate::holder_launch::digest::launch_digest(facts),
+        "digest_algorithm":crate::holder_launch::digest::ALGORITHM,
         "plugin":{"digest":"loader"}
     }))
     .unwrap()
@@ -27,9 +27,9 @@ fn record(facts: &Value) -> HolderRecord {
 
 fn compat(root: &Path, facts: &Value) -> Compat {
     let mut compat = Compat::this_build();
-    let mut expected: crate::holder::compat::Expectation = Digests {
-        algorithm: crate::holder::digest::ALGORITHM.into(),
-        launch: crate::holder::digest::launch_digest(facts),
+    let mut expected: crate::holder_launch::compat::Expectation = Digests {
+        algorithm: crate::holder_launch::digest::ALGORITHM.into(),
+        launch: crate::holder_launch::digest::launch_digest(facts),
         plugin: "loader".into(),
     }
     .into();
@@ -40,9 +40,9 @@ fn compat(root: &Path, facts: &Value) -> Compat {
 }
 
 fn write(root: &Path, record: &HolderRecord, facts: &Value) {
-    crate::holder::record::private_dir(&crate::holder::holders_dir(root)).unwrap();
+    thalamus_holder::record::private_dir(&thalamus_holder::holders_dir(root)).unwrap();
     let sidecar = json!({"holder": record.holder.identity, "facts": facts,
-        "digest": crate::holder::digest::launch_digest(facts), "state": "applied"});
+        "digest": crate::holder_launch::digest::launch_digest(facts), "state": "applied"});
     write_private_atomically(
         &path(root, held::HOST_ID),
         &serde_json::to_vec(&sidecar).unwrap(),
@@ -264,7 +264,7 @@ fn auth_plugins_sidecar_leaves_holder_records_and_legacy_decisions_unchanged() {
     write(root.path(), &record, &b);
     assert!(
         crate::staging::check(
-            &crate::holder::holders_dir(root.path()),
+            &thalamus_holder::holders_dir(root.path()),
             &Compat::this_build()
         )
         .is_ok(),

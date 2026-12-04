@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 use thalamus_harness::process_identity::{
     read_identity, signal_child, signal_process, ProcessIdentity, KILL,
 };
-use thalamus_harness_module::holder::{
+use thalamus_holder::{
     client::{self, Attachment, Credentials, LaunchError, LaunchSpec, Mutation},
     host_calls::ControlSpec,
     plugin::PluginLink,
@@ -75,12 +75,12 @@ impl Rig {
             data,
             markers,
             standins: Vec::new(),
-            secret: thalamus_harness_module::holder::secret::random_hex(32),
+            secret: thalamus_holder::secret::random_hex(32),
         }
     }
 
     pub fn dir(&self) -> PathBuf {
-        thalamus_harness_module::holder::holders_dir(&self.data)
+        thalamus_holder::holders_dir(&self.data)
     }
 
     /// A host that sleeps `seconds`, then exits on its own.
@@ -112,7 +112,12 @@ impl Rig {
     /// exits. Its exit status goes to `holder-exits`, which a failing case prints: a holder
     /// whose log can't be read leaves no other trace of how it ended.
     pub fn launch(&self, spec: &LaunchSpec) -> Result<HolderRecord, LaunchError> {
-        let mut launched = client::launch(&self.data, &self.image, spec, &self.secret)?;
+        let mut launched = thalamus_harness_module::holder_launch::launch(
+            &self.data,
+            &self.image,
+            spec,
+            &self.secret,
+        )?;
         let exits = self.root.join("holder-exits");
         std::thread::spawn(move || {
             let pid = launched.child.id();
@@ -359,12 +364,12 @@ impl Rig {
                 token_fd_variable: Some("THALAMUS_HOLDER_TOKEN_FD".into()),
                 withhold_token: true,
             }),
-            inventory: Some(thalamus_harness_module::holder::process::InventorySpec {
+            inventory: Some(thalamus_holder::process::InventorySpec {
                 path: self.root.join("inventory.json"),
                 record: json!({"module": "test", "schema": 1}),
             }),
             rpc: true,
-            stderr: Some(thalamus_harness_module::holder::process::StderrLog {
+            stderr: Some(thalamus_holder::process::StderrLog {
                 path: self.markers.join("stderr"),
                 limit: 64,
             }),
@@ -544,7 +549,12 @@ fn standin_module() {
     };
     let mut secret = String::new();
     std::io::stdin().read_line(&mut secret).unwrap();
-    let launched = client::launch(&path("data"), &path("image"), &spec, secret.trim());
+    let launched = thalamus_harness_module::holder_launch::launch(
+        &path("data"),
+        &path("image"),
+        &spec,
+        secret.trim(),
+    );
     std::fs::write(path("result"), format!("{:?}", launched.map(|l| l.record))).unwrap();
     loop {
         std::thread::park();
@@ -673,9 +683,14 @@ fn a_new_module_adopts_a_live_version_one_holder() {
     });
     rig.kill_module();
     runtime.block_on(async {
-        let reopened = client::hello_checked(&credentials, "new-module", 2, &Default::default())
-            .await
-            .unwrap();
+        let reopened = client::hello_checked(
+            &credentials,
+            "new-module",
+            2,
+            &thalamus_harness_module::holder_launch::compat::Compat::default(),
+        )
+        .await
+        .unwrap();
         assert_eq!(reopened.protocol, LEGACY_HOLDER_PROTOCOL);
         assert_eq!(reopened.generation, 2);
         assert_eq!(reopened.record.holder, first.holder);
@@ -792,7 +807,7 @@ fn a_holder_found_skewed_at_hello_stays_unattached_at_its_generation() {
     });
     let credentials = rig.credentials();
     let runtime = runtime();
-    let this_build = thalamus_harness_module::holder::compat::Compat::this_build();
+    let this_build = thalamus_harness_module::holder_launch::compat::Compat::this_build();
     let described = runtime.block_on(client::describe(&credentials)).unwrap();
     assert!(
         this_build.problems(&described.record).is_empty(),
@@ -2140,7 +2155,7 @@ fn a_line_hosts_long_line_arrives_cut_not_as_a_catch_up() {
             .await
             .unwrap();
         let cut = long_line(&mut a).await;
-        assert_eq!(cut.len(), thalamus_harness_module::holder::rpc::RECORD_KEEP);
+        assert_eq!(cut.len(), thalamus_holder::rpc::RECORD_KEEP);
     });
 }
 
@@ -2625,7 +2640,7 @@ fn a_stop_ends_a_line_host_that_never_reads_its_stdin_within_the_grace() {
         );
         client::stop_once(&credentials, 1, "test").await.unwrap();
         wait_until(
-            thalamus_harness_module::holder::rpc::STDIN_GRACE + stop_bound(),
+            thalamus_holder::rpc::STDIN_GRACE + stop_bound(),
             "the host's end within the stop's grace and the keeper's ladder",
             || thalamus_harness::process_identity::proven_gone(&host),
         );
@@ -3035,7 +3050,7 @@ fn a_hosts_password_never_reaches_its_log() {
 
 #[test]
 fn launch_secrets_are_masked_in_the_host_log_and_separate_pi_stderr() {
-    use thalamus_harness_module::holder::process::StderrLog;
+    use thalamus_holder::process::StderrLog;
     let rig = Rig::new("holder-launch-masks");
     let program = rig.bin.join("mask-writer");
     copy_executable(std::path::Path::new("/bin/sh"), &program);
@@ -3494,7 +3509,7 @@ fn a_control_connection_is_bounded_until_it_proves_the_secret() {
         "newest peer was not refused: {refusal}"
     );
 
-    use thalamus_harness_module::holder::secret::{holder_proof, module_proof};
+    use thalamus_holder::secret::{holder_proof, module_proof};
     let holder_nonce = challenge["nonce"].as_str().unwrap();
     let module_nonce = "1".repeat(32);
     let proof = module_proof(&credentials.secret, holder_nonce, &module_nonce);

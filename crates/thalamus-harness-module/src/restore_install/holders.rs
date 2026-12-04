@@ -3,7 +3,7 @@
 use std::fmt;
 use std::path::Path;
 
-use crate::holder::record::{self, Absence};
+use thalamus_holder::record::{self, Absence};
 
 #[derive(Debug)]
 pub(super) struct HostsMayBeAlive(Vec<String>);
@@ -21,7 +21,7 @@ impl fmt::Display for HostsMayBeAlive {
 /// A stopped module may have left hosts running; adopting them after restoring an
 /// older store would mix their newer runs and messages with the restored history.
 pub(super) fn check(data: &Path) -> Result<(), HostsMayBeAlive> {
-    let dir = crate::holder::holders_dir(data);
+    let dir = thalamus_holder::holders_dir(data);
     let entries = match std::fs::read_dir(&dir) {
         Ok(entries) => entries,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),

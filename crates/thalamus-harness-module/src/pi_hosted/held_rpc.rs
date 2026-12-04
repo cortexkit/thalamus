@@ -1,13 +1,13 @@
 //! Pi's RPC messages carried over a holder attachment.
 
 use super::rpc::PiRpc;
-use crate::holder::{
+use serde_json::Value;
+use std::sync::Arc;
+use thalamus_holder::{
     attached::{Attached, HeldEvent, MutateError},
     client::Mutation,
     protocol::{OpRecord, OpState},
 };
-use serde_json::Value;
-use std::sync::Arc;
 use tokio::sync::watch;
 
 /// A held head's RPC pipe, carried by its holder attachment: Pi's records come in as the
@@ -147,14 +147,14 @@ pub(super) fn line_mutation(
 const MUTATION_FIELDS_BYTES: usize = 256;
 
 /// Whether `mutation`, made from the command line `line` ([`line_mutation`]), fits the
-/// holder's control line ([`crate::holder::protocol::MAX_LINE`]). The mutation carries the
+/// holder's control line ([`thalamus_holder::protocol::MAX_LINE`]). The mutation carries the
 /// command without its delivery subject, so `line` bounds the command's part of it.
 pub(super) fn fits_holder_line(line: &str, mutation: &Mutation) -> bool {
     let envelope = MUTATION_FIELDS_BYTES
         + mutation.op_id.len()
         + mutation.fingerprint.len()
         + mutation.subject.as_ref().map_or(0, String::len);
-    line.len() + envelope <= crate::holder::protocol::MAX_LINE
+    line.len() + envelope <= thalamus_holder::protocol::MAX_LINE
 }
 
 /// Why Pi's stdin can carry no more lines after `written`, one line's outcome: the line
@@ -168,7 +168,7 @@ pub(super) fn stdin_broken(written: &Result<OpRecord, MutateError>) -> Option<St
             op.op_id
         )),
         Err(MutateError::Refused { code, message })
-            if code == crate::holder::protocol::code::BLOCKED_BY_UNKNOWN =>
+            if code == thalamus_holder::protocol::code::BLOCKED_BY_UNKNOWN =>
         {
             Some(format!(
                 "Pi's stdin is held back behind a command that may be partly written: {message}"

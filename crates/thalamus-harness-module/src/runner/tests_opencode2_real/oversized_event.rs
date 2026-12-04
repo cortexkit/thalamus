@@ -83,8 +83,8 @@ async fn real_opencode2_an_oversized_person_message_only_wakes_its_session() {
 
     // Require evidence from the real holder, not merely a large request whose SSE
     // happened to fit the bound. No oversized event in this rig may lose its scope.
-    let log = std::fs::read_to_string(crate::holder::record::holder_log_path(
-        &crate::holder::holders_dir(&rig.root),
+    let log = std::fs::read_to_string(thalamus_holder::record::holder_log_path(
+        &thalamus_holder::holders_dir(&rig.root),
         crate::opencode2::held::HOST_ID,
     ))
     .unwrap();

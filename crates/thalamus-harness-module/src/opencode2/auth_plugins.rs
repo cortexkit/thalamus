@@ -3,11 +3,11 @@
 //! remains the only writer of its record; the module keeps accepted facts in its own sidecar.
 
 use super::*;
-use crate::holder::record::{write_private_atomically, HolderRecord};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::path::Path;
 use thalamus_harness::process_identity::ProcessIdentity;
+use thalamus_holder::record::{write_private_atomically, HolderRecord};
 
 mod abandoned;
 
@@ -43,7 +43,7 @@ impl Facts {
 
     fn redact(&mut self) {
         self.facts = redact(std::mem::take(&mut self.facts));
-        let digest = crate::holder::digest::launch_digest(&self.facts);
+        let digest = crate::holder_launch::digest::launch_digest(&self.facts);
         self.launch_digest = Some(std::mem::replace(&mut self.digest, digest));
     }
 }
@@ -55,7 +55,7 @@ fn redact(mut facts: Value) -> Value {
     if let Some(facts) = facts.as_object_mut() {
         for field in ["env", "providers", "auth", "logins"] {
             if let Some(value) = facts.get_mut(field) {
-                *value = json!(crate::holder::digest::launch_digest(value));
+                *value = json!(crate::holder_launch::digest::launch_digest(value));
             }
         }
     }
@@ -77,7 +77,7 @@ pub(crate) fn interrupt_after_config_for_test(root: &Path) {
 fn path(root: &Path, holder_id: &str) -> PathBuf {
     // Holder scans, including those in older modules, treat every .json as a holder
     // record. Keep the JSON sidecar under another extension so they ignore it.
-    crate::holder::holders_dir(root).join(format!("{holder_id}.launch-facts"))
+    thalamus_holder::holders_dir(root).join(format!("{holder_id}.launch-facts"))
 }
 
 // Preflight, adoption and retries can read the same facts. Log each reason once per data
@@ -129,7 +129,7 @@ fn load(root: &Path, sidecar: &Path) -> Option<Facts> {
         retire_invalid(root, sidecar);
         return unavailable(root, "sidecar_invalid");
     };
-    if facts.digest != crate::holder::digest::launch_digest(&facts.facts) {
+    if facts.digest != crate::holder_launch::digest::launch_digest(&facts.facts) {
         retire_invalid(root, sidecar);
         return unavailable(root, "sidecar_digest_mismatch");
     }
@@ -243,7 +243,7 @@ impl Opencode2Host {
     ) -> std::io::Result<()> {
         let mut recorded = Facts {
             holder: record.holder.identity.clone(),
-            digest: crate::holder::digest::launch_digest(&facts),
+            digest: crate::holder_launch::digest::launch_digest(&facts),
             facts,
             state,
             launch_digest: None,
@@ -260,7 +260,7 @@ impl Opencode2Host {
             // A server an earlier build launched has no sidecar. When it runs exactly the
             // launch this build would make, record that now, so a later sign-in plugin
             // update can be applied in place instead of replacing the server.
-            if crate::holder::digest::launch_digest(&facts) == held.record.launch_digest {
+            if crate::holder_launch::digest::launch_digest(&facts) == held.record.launch_digest {
                 if let Err(error) = self.write_launch_facts(&held.record, facts, State::Applied) {
                     tracing::warn!(target: "opencode2", %error, "could not record the adopted OpenCode 2 server's launch facts");
                 }
@@ -318,7 +318,7 @@ impl Opencode2Host {
         let root = self
             .data_root
             .join(format!("{}{}", abandoned::PREFIX, message_id()));
-        crate::holder::record::private_dir(&root).map_err(|e| e.to_string())?;
+        thalamus_holder::record::private_dir(&root).map_err(|e| e.to_string())?;
         let test = Arc::new(Self::new_server(
             self.ledger.clone(),
             self.config.clone(),

@@ -1518,13 +1518,13 @@ use std::time::{Duration, Instant};
 struct RealPiChildren {
     mock: std::process::Child,
     holder: Option<(
-        crate::holder::client::HolderChild,
-        crate::holder::record::HolderRecord,
+        thalamus_holder::client::HolderChild,
+        thalamus_holder::record::HolderRecord,
     )>,
 }
 
 impl RealPiChildren {
-    fn stop_holder(&mut self) -> Option<crate::holder::record::HolderRecord> {
+    fn stop_holder(&mut self) -> Option<thalamus_holder::record::HolderRecord> {
         let (mut child, record) = self.holder.take()?;
         let _ = child.kill();
         let _ = child.wait();
@@ -1540,7 +1540,8 @@ impl Drop for RealPiChildren {
         if let Some(record) = holder {
             // After its owner exits, the keeper still has to stop the host and leave.
             let deadline = Instant::now() + Duration::from_secs(10);
-            while crate::holder::record::absence(&record) != crate::holder::record::Absence::Gone
+            while thalamus_holder::record::absence(&record)
+                != thalamus_holder::record::Absence::Gone
                 && Instant::now() < deadline
             {
                 std::thread::sleep(Duration::from_millis(25));
@@ -1570,7 +1571,7 @@ pub(crate) struct RealPi {
     root: tempfile::TempDir,
     host: std::sync::Weak<PiHeadHost>,
     launch_hash: String,
-    _attached: Arc<crate::holder::attached::Attached>,
+    _attached: Arc<thalamus_holder::attached::Attached>,
     _secrets: crate::module_secrets::Secrets,
 }
 
@@ -1578,7 +1579,9 @@ impl RealPi {
     pub(crate) async fn stop(&mut self) {
         if let Some(record) = self.children.stop_holder() {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-            while crate::holder::record::absence(&record) != crate::holder::record::Absence::Gone {
+            while thalamus_holder::record::absence(&record)
+                != thalamus_holder::record::Absence::Gone
+            {
                 assert!(
                     tokio::time::Instant::now() < deadline,
                     "the stopped Pi is not proven gone"
@@ -1874,7 +1877,7 @@ async fn start_real_pi_configured(
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
     let hash = crate::pi_head::launch_hash(&token);
-    let spec = crate::holder::LaunchSpec {
+    let spec = thalamus_holder::LaunchSpec {
         host_id: "real-pi".into(),
         kind: "pi".into(),
         program: command.get_program().into(),
@@ -1895,12 +1898,12 @@ async fn start_real_pi_configured(
             .collect(),
         env_clear: true,
         cwd: command.get_current_dir().map(Path::to_path_buf),
-        pi: Some(crate::holder::record::PiEntry {
+        pi: Some(thalamus_holder::record::PiEntry {
             head: "real-pi".into(),
             session_file: PathBuf::new(),
             launch_token_hash: hash.clone(),
         }),
-        plugin_link: Some(crate::holder::plugin::PluginLink {
+        plugin_link: Some(thalamus_holder::plugin::PluginLink {
             url_variable: "THALAMUS_HOLDER_ENDPOINT".into(),
             token_variable: String::new(),
             token_fd_variable: Some("THALAMUS_HOLDER_TOKEN_FD".into()),
@@ -1911,32 +1914,34 @@ async fn start_real_pi_configured(
     };
     let secrets = crate::module_secrets::Secrets::stand_in();
     let launched = secrets
-        .launch(root.path(), &crate::holder::image().unwrap(), &spec)
+        .launch(root.path(), &crate::holder_launch::image().unwrap(), &spec)
         .await
         .unwrap();
     children.holder = Some((launched.child, launched.record.clone()));
     f.endpoint.host.recovering_pi(&hash, PathBuf::new());
     let (sender, events) = tokio::sync::mpsc::unbounded_channel();
     let endpoint = f.endpoint.clone();
-    let plugin: crate::holder::attached::PluginAnswerer = Arc::new(move |path, headers, value| {
-        let endpoint = endpoint.clone();
-        let hash = hash.clone();
-        Box::pin(async move {
-            let (status, body) = endpoint
-                .exchange_held_headers(&hash, "real-pi", &path, &headers, value)
-                .await;
-            (status.as_u16(), body)
-        }) as std::pin::Pin<Box<dyn std::future::Future<Output = (u16, Value)> + Send>>
-    });
+    let plugin: thalamus_holder::attached::PluginAnswerer =
+        Arc::new(move |path, headers, value| {
+            let endpoint = endpoint.clone();
+            let hash = hash.clone();
+            Box::pin(async move {
+                let (status, body) = endpoint
+                    .exchange_held_headers(&hash, "real-pi", &path, &headers, value)
+                    .await;
+                (status.as_u16(), body)
+            })
+                as std::pin::Pin<Box<dyn std::future::Future<Output = (u16, Value)> + Send>>
+        });
     let attached = Arc::new(
-        crate::holder::attached::Attached::attach(
+        thalamus_holder::attached::Attached::attach(
             &secrets,
             &launched.record,
             1,
             Duration::from_secs(10),
             sender,
             Some(plugin),
-            &Default::default(),
+            &crate::holder_launch::compat::Compat::default(),
         )
         .await
         .unwrap(),

@@ -199,7 +199,7 @@ pub const COMMANDS: &[HelpCommand] = &[
         make: make_move_sessions,
     },
     HelpCommand {
-        name: crate::holder::digest::SUBCOMMAND,
+        name: crate::holder_launch::digest::SUBCOMMAND,
         summary: "Print this build's launch and plugin digests (prints JSON).",
         synopsis: &["launch-digests --data <module data folder>"],
         options: &[

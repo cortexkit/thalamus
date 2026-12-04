@@ -26,7 +26,7 @@ fn absent_error() -> ModuleSecretError {
 
 impl Memory {
     #[cfg(any(test, feature = "test-support"))]
-    pub(crate) fn from_launches(launches: &[&crate::holder::HolderLaunch]) -> Self {
+    pub(crate) fn from_launches(launches: &[&thalamus_holder::HolderLaunch]) -> Self {
         Self {
             values: Mutex::new(
                 snapshot_for(launches)

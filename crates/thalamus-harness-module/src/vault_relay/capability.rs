@@ -109,7 +109,7 @@ impl HostedRelay {
     pub(crate) fn mint(&self) -> Launch {
         Launch {
             address: self.address.clone(),
-            token: crate::holder::secret::random_hex(32),
+            token: thalamus_holder::secret::random_hex(32),
         }
     }
 

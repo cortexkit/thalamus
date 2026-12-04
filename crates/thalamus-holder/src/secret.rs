@@ -72,7 +72,7 @@ pub fn holder_proof(secret: &str, holder_nonce: &str, module_nonce: &str) -> Str
 /// Whether `given` equals `expected`, compared in constant time, so the time an answer takes
 /// says nothing about how much of a guess was right. Lengths may differ: every secret, proof
 /// and token here has a fixed length, so a length leaks nothing.
-pub fn same_secret(expected: &str, given: &str) -> bool {
+pub(crate) fn same_secret(expected: &str, given: &str) -> bool {
     use subtle::ConstantTimeEq;
     expected.len() == given.len() && bool::from(expected.as_bytes().ct_eq(given.as_bytes()))
 }

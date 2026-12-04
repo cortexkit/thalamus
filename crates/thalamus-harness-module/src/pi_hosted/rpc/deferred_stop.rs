@@ -52,7 +52,7 @@ async fn finish(
 
 impl PiRpc {
     #[cfg(any(unix, windows, test))]
-    pub(crate) fn bind_holder(&self, holder: Arc<crate::holder::attached::Attached>) {
+    pub(crate) fn bind_holder(&self, holder: Arc<thalamus_holder::attached::Attached>) {
         let _ = self.held.set(holder);
     }
 
@@ -73,7 +73,7 @@ impl PiRpc {
 #[async_trait::async_trait]
 impl StopLink for PiRpc {
     async fn write_once(&self, key: &str, command: &str) -> Result<(), RpcError> {
-        use crate::holder::{client::Mutation, protocol::OpState};
+        use thalamus_holder::{client::Mutation, protocol::OpState};
         let holder = self.held.get().ok_or(RpcError::Closed)?;
         let body = json!({"id":key,"type":command});
         // The holder records this operation key before writing. A retry replays a

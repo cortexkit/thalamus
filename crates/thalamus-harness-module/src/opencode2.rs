@@ -3,7 +3,7 @@
 //! session in its own project folder, so one server serves them all (measured on 2.2.3:
 //! nine 5,000-message sessions peak under 1 GB).
 //!
-//! The server runs under a holder (`crate::holder`, [`held`]), so it outlives a module
+//! The server runs under a holder (`thalamus_holder`, [`held`]), so it outlives a module
 //! restart: the holder alone knows its address and password, and every call to it goes
 //! through the holder. The module drives sessions over the server's HTTP API that way: it
 //! creates them, posts each delivery under a message id it chooses and records before
@@ -110,7 +110,7 @@ mod unresolved;
 
 #[cfg(all(test, feature = "test-support", debug_assertions))]
 impl Opencode2Host {
-    pub(crate) async fn holder_for_test(&self) -> Arc<crate::holder::attached::Attached> {
+    pub(crate) async fn holder_for_test(&self) -> Arc<thalamus_holder::attached::Attached> {
         self.server
             .lock()
             .await
@@ -210,13 +210,13 @@ fn empty_object() -> Value {
     json!({})
 }
 
-/// What the shared server's launch digest covers ([`crate::holder::digest`]), from its
+/// What the shared server's launch digest covers ([`crate::holder_launch::digest`]), from its
 /// configuration and whether the vault relay is switched on: everything that decides how
 /// the server runs, apart from the plugin folder (its own digest), the server's password,
 /// its port and its plugin's link (the holder's), and the relay's address and token.
 /// `worker_server` controls session placement, not how this server runs.
 pub(crate) fn launch_facts(config: &Config, relay: bool) -> std::io::Result<Value> {
-    use crate::holder::digest::{content_digest, file_digest};
+    use crate::holder_launch::digest::{content_digest, file_digest};
     let env = crate::vault_relay::host_environment(
         &config.hosts.env,
         relay.then_some(&crate::vault_relay::HostVault::Unavailable),
@@ -256,11 +256,11 @@ pub(crate) fn launch_facts(config: &Config, relay: bool) -> std::io::Result<Valu
 pub(crate) fn launch_digests(
     config: &Config,
     relay: bool,
-) -> std::io::Result<crate::holder::compat::Digests> {
-    Ok(crate::holder::compat::Digests {
-        algorithm: crate::holder::digest::ALGORITHM.into(),
-        launch: crate::holder::digest::launch_digest(&launch_facts(config, relay)?),
-        plugin: crate::holder::digest::content_digest(config.loaded_plugin())?,
+) -> std::io::Result<crate::holder_launch::compat::Digests> {
+    Ok(crate::holder_launch::compat::Digests {
+        algorithm: crate::holder_launch::digest::ALGORITHM.into(),
+        launch: crate::holder_launch::digest::launch_digest(&launch_facts(config, relay)?),
+        plugin: crate::holder_launch::digest::content_digest(config.loaded_plugin())?,
     })
 }
 
@@ -522,7 +522,7 @@ struct TestSeams {
     #[allow(clippy::type_complexity)]
     launch: OnceLock<Box<dyn Fn() -> Result<Arc<Client>, Value> + Send + Sync>>,
     /// Capture the exact spec before a holder is started.
-    launch_spec: OnceLock<Mutex<Option<crate::holder::LaunchSpec>>>,
+    launch_spec: OnceLock<Mutex<Option<thalamus_holder::LaunchSpec>>>,
     /// How many times a caller started waiting for another caller's ending.
     waits: std::sync::atomic::AtomicUsize,
     /// How long a stop waits for the server to be proven gone, in place of [`STOP_WITHIN`].
@@ -673,7 +673,7 @@ enum Seen {
 /// Keep a wanted shared server up ([`Watch`]): start a new
 /// one, through a new holder, when the one wanted ended or failed to start, retrying at a
 /// growing backoff; ask the holder of an Unknown server again every
-/// [`crate::holder::reask_every`]; and name a server that answers no probe for
+/// [`thalamus_holder::reask_every`]; and name a server that answers no probe for
 /// [`Watch::hung_after`] on health, never replacing or signalling it. Starts go through the
 /// server's lock, as every operation's start does, so they never overlap.
 async fn watch(host: std::sync::Weak<Opencode2Host>) {
@@ -878,8 +878,8 @@ pub struct Opencode2Host {
     /// The server's events, from the attachment of whichever holder is attached now, for the
     /// driver ([`Self::take_events`]).
     events: (
-        crate::holder::attached::EventSink,
-        Mutex<Option<crate::holder::events::Receiver<held::HeldEvent>>>,
+        thalamus_holder::attached::EventSink,
+        Mutex<Option<thalamus_holder::events::Receiver<held::HeldEvent>>>,
     ),
     /// This instance's cached classification, changed under the server lock at
     /// the same attachment, release and bounded-refusal points as the transport.
@@ -900,8 +900,8 @@ pub struct Opencode2Host {
     #[cfg(test)]
     seams: TestSeams,
     /// How long an attach waits for the holder's answer, and how often an Unknown
-    /// server's holder is asked again ([`crate::holder::hello_wait`],
-    /// [`crate::holder::reask_every`]); tests shorten them.
+    /// server's holder is asked again ([`thalamus_holder::hello_wait`],
+    /// [`thalamus_holder::reask_every`]); tests shorten them.
     waits: Mutex<(std::time::Duration, std::time::Duration)>,
     /// Set by a test to start servers without the vault accessor plugin while the relay
     /// is on, as servers started before there was one, to compare the two.
@@ -1417,15 +1417,15 @@ impl Opencode2Host {
             state_dir: root.join(role.handle_id()),
             inventory_dir: root.join("hosts"),
             data_root: root.to_path_buf(),
-            holders_dir: crate::holder::holders_dir(root),
+            holders_dir: thalamus_holder::holders_dir(root),
             plugin: OnceLock::new(),
             this: OnceLock::new(),
             #[cfg(test)]
             stopped_serving: std::sync::atomic::AtomicBool::new(false),
             events: {
-                let (sender, receiver) = crate::holder::events::channel();
+                let (sender, receiver) = thalamus_holder::events::channel();
                 (
-                    crate::holder::attached::EventSink::OpenCode(sender),
+                    thalamus_holder::attached::EventSink::OpenCode(sender),
                     Mutex::new(Some(receiver)),
                 )
             },
@@ -1435,7 +1435,10 @@ impl Opencode2Host {
             ending: Mutex::new(None),
             #[cfg(test)]
             seams: TestSeams::default(),
-            waits: Mutex::new((crate::holder::hello_wait(), crate::holder::reask_every())),
+            waits: Mutex::new((
+                thalamus_holder::hello_wait(),
+                thalamus_holder::reask_every(),
+            )),
             #[cfg(test)]
             without_vault_accessor: std::sync::atomic::AtomicBool::new(false),
             driver: OnceLock::new(),
@@ -2002,7 +2005,7 @@ impl Opencode2Host {
 
     /// What this build serves and the digests it gives the server, which a held server's
     /// record must pass before this instance attaches to its holder.
-    pub fn set_compat(&self, compat: impl Into<Arc<crate::holder::compat::Compat>>) {
+    pub fn set_compat(&self, compat: impl Into<Arc<crate::holder_launch::compat::Compat>>) {
         *self.module.compat.lock().unwrap_or_else(|p| p.into_inner()) = compat.into();
     }
 
@@ -2019,7 +2022,7 @@ impl Opencode2Host {
             .ok_or_else(|| refusal("host_unavailable", "the module's vault is not connected"))
     }
 
-    fn compat(&self) -> Arc<crate::holder::compat::Compat> {
+    fn compat(&self) -> Arc<crate::holder_launch::compat::Compat> {
         self.module
             .compat
             .lock()
@@ -2093,7 +2096,7 @@ impl Opencode2Host {
     }
 
     /// The server's events, for the driver; `None` once taken.
-    pub(crate) fn take_events(&self) -> Option<crate::holder::events::Receiver<held::HeldEvent>> {
+    pub(crate) fn take_events(&self) -> Option<thalamus_holder::events::Receiver<held::HeldEvent>> {
         self.events.1.lock().unwrap().take()
     }
 
@@ -2399,11 +2402,11 @@ impl Opencode2Host {
 
     /// The server's holder record path.
     fn record_path(&self) -> PathBuf {
-        crate::holder::record::record_path(&self.holders_dir, self.role.holder_id())
+        thalamus_holder::record::record_path(&self.holders_dir, self.role.holder_id())
     }
 
-    fn holder_record(&self) -> std::io::Result<Option<crate::holder::record::HolderRecord>> {
-        let record = crate::holder::record::read_record(&self.record_path())?;
+    fn holder_record(&self) -> std::io::Result<Option<thalamus_holder::record::HolderRecord>> {
+        let record = thalamus_holder::record::read_record(&self.record_path())?;
         if record
             .as_ref()
             .is_some_and(|record| record.host_id != self.role.holder_id())
@@ -2437,7 +2440,7 @@ impl Opencode2Host {
     }
 
     /// Reach a server into `server`, which holds none, by what its holder record says
-    /// ([`crate::holder::classify`]): adopt a Live server once it serves; record that the
+    /// ([`thalamus_holder::classify`]): adopt a Live server once it serves; record that the
     /// runs of a Gone one end by its recorded reason, or of one whose holder reports its end
     /// by that `exit` ([`ending`]), and start a new server once its holder is gone, through
     /// which those runs then end ([`Self::hand_out`]); leave an Unknown one unreached, named
@@ -2447,9 +2450,9 @@ impl Opencode2Host {
         server: &mut Option<Server>,
         may_launch: bool,
     ) -> Result<Reached, Value> {
-        use crate::holder::classify::{classify_found, Classification};
-        use crate::holder::record::{absence, Absence};
         use crate::runner::held_ends::{reason_of, HOLDER_LOST};
+        use thalamus_holder::classify::{classify_found, Classification};
+        use thalamus_holder::record::{absence, Absence};
         // While a caller ends an ended server's runs and waits for its holder to exit,
         // nobody asks that holder again: on its way out it may not answer, which would
         // read as Unknown.
@@ -2474,9 +2477,9 @@ impl Opencode2Host {
         // A server whose plugin isn't this build's is stopped through its holder and
         // launched fresh with this build's plugin. Only it: no other host is touched.
         let found = if let Some(found) = record {
-            if let (crate::holder::record::Absence::NotProven(_), Some(why)) = (
+            if let (thalamus_holder::record::Absence::NotProven(_), Some(why)) = (
                 absence(&found),
-                crate::holder::client::to_replace(&self.compat(), &found),
+                crate::holder_launch::compat::to_replace(&self.compat(), &found),
             ) {
                 return self.replace(found, why, generation).await;
             }
@@ -2487,7 +2490,7 @@ impl Opencode2Host {
                 self.waits().0,
                 self.events.0.clone(),
                 Some(self.plugin_answerer()),
-                &self.compat(),
+                self.compat().as_ref(),
             )
             .await
         } else {
@@ -2591,8 +2594,8 @@ impl Opencode2Host {
         loop {
             let unproven = match self.holder_record() {
                 Ok(Some(record))
-                    if crate::holder::record::absence(&record)
-                        == crate::holder::record::Absence::Gone =>
+                    if thalamus_holder::record::absence(&record)
+                        == thalamus_holder::record::Absence::Gone =>
                 {
                     if let Ok(secrets) = self.secrets() {
                         secrets.revoke_relay(&record.host_id);
@@ -2743,7 +2746,7 @@ impl Opencode2Host {
         // What a later build compares before it keeps this server across a restart.
         let digests = launch_digests(&self.config, self.module.vault_relay.get().is_some())
             .map_err(|error| unavailable(&format!("the server's digests: {error}")))?;
-        let spec = crate::holder::LaunchSpec {
+        let spec = thalamus_holder::LaunchSpec {
             host_id: self.role.holder_id().into(),
             kind: HARNESS.into(),
             program: prepared.executable.clone(),
@@ -2753,24 +2756,24 @@ impl Opencode2Host {
             cwd: Some(prepared.cwd.clone()),
             launch_digest: digests.launch,
             digest_algorithm: Some(digests.algorithm),
-            plugin: crate::holder::record::PluginEntry {
+            plugin: thalamus_holder::record::PluginEntry {
                 path: Some(prepared.plugin_dir.clone()),
                 digest: digests.plugin,
                 protocols_in_use: [plugin_protocol()].into_iter().collect(),
             },
             pi: None,
-            plugin_link: Some(crate::holder::plugin::PluginLink {
+            plugin_link: Some(thalamus_holder::plugin::PluginLink {
                 url_variable: launcher::BRIDGE_URL_VARIABLE.into(),
                 token_variable: String::new(),
                 token_fd_variable: Some(launcher::BRIDGE_TOKEN_FD_VARIABLE.into()),
                 withhold_token: false,
             }),
-            control: Some(crate::holder::host_calls::ControlSpec {
+            control: Some(thalamus_holder::host_calls::ControlSpec {
                 username: launcher::SERVER_USERNAME.into(),
                 password_variable: launcher::PASSWORD_VARIABLE.into(),
                 events_path: Some(launcher::EVENTS_PATH.into()),
             }),
-            inventory: Some(crate::holder::process::InventorySpec {
+            inventory: Some(thalamus_holder::process::InventorySpec {
                 path: prepared.inventory_path.clone(),
                 record: prepared.inventory_record.clone(),
             }),
@@ -2786,7 +2789,7 @@ impl Opencode2Host {
                 "the holder was not started",
             ));
         }
-        let image = crate::holder::image().map_err(|error| unavailable(&error))?;
+        let image = crate::holder_launch::image().map_err(|error| unavailable(&error))?;
         let launched = self
             .secrets()?
             .launch_with_relay(
@@ -2798,7 +2801,7 @@ impl Opencode2Host {
             .await;
         let launched = match launched {
             Ok(launched) => launched,
-            Err(crate::holder::LaunchError::Held(roles)) => {
+            Err(thalamus_holder::LaunchError::Held(roles)) => {
                 return Err(self.mark_unknown(format!(
                     "an earlier holder's {} isn't proven gone",
                     roles.join(", ")
@@ -2843,7 +2846,7 @@ impl Opencode2Host {
             self.waits().0,
             self.events.0.clone(),
             Some(self.plugin_answerer()),
-            &self.compat(),
+            self.compat().as_ref(),
         )
         .await
         .map_err(|error| unavailable(&error))?;
@@ -3140,8 +3143,8 @@ impl Opencode2Host {
         loop {
             match self.holder_record() {
                 Ok(Some(record))
-                    if crate::holder::record::absence(&record)
-                        != crate::holder::record::Absence::Gone => {}
+                    if thalamus_holder::record::absence(&record)
+                        != thalamus_holder::record::Absence::Gone => {}
                 Ok(_) => {
                     self.delete_holder_secret().await;
                     return;
@@ -3485,7 +3488,7 @@ impl Host for Opencode2Host {
                 .map(|host| host.identity.clone())
         });
         attached.or_else(|| {
-            crate::holder::record::read_record(&self.record_path())
+            thalamus_holder::record::read_record(&self.record_path())
                 .ok()
                 .flatten()
                 .and_then(|record| record.host.map(|host| host.identity))

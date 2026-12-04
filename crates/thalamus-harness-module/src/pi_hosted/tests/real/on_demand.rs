@@ -491,11 +491,11 @@ fn pi_identity(
     session: &SessionRecord,
 ) -> thalamus_harness::process_identity::ProcessIdentity {
     let paths = session.launch.private_host_paths.as_ref().unwrap();
-    let path = crate::holder::record::record_path(
-        &crate::holder::holders_dir(&rig.data),
+    let path = thalamus_holder::record::record_path(
+        &thalamus_holder::holders_dir(&rig.data),
         &paths.holder_id,
     );
-    crate::holder::record::read_record(&path)
+    thalamus_holder::record::read_record(&path)
         .unwrap()
         .unwrap()
         .host

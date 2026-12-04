@@ -194,10 +194,10 @@ impl Opencode2Host {
 
     pub(super) fn clean_stopped_record(
         &self,
-        record: &crate::holder::record::HolderRecord,
+        record: &thalamus_holder::record::HolderRecord,
     ) -> bool {
         self.idle.is_some()
-            && record.exit_reason == Some(crate::holder::record::ExitReason::Stopped)
+            && record.exit_reason == Some(thalamus_holder::record::ExitReason::Stopped)
             && matches!(ending::read(&self.ending_path()), Ok(None))
             && self
                 .runner
@@ -243,7 +243,7 @@ impl Opencode2Host {
         }
         let stopped = current.held.stop("idle").await;
         let end = current.held.end(self.stop_within()).await;
-        if !matches!(end, Some(held::End::Exit(notice)) if notice.reason == crate::holder::record::ExitReason::Stopped)
+        if !matches!(end, Some(held::End::Exit(notice)) if notice.reason == thalamus_holder::record::ExitReason::Stopped)
         {
             // Do not detach or claim a clean stop if the holder did not confirm it.
             self.wanted.store(true, std::sync::atomic::Ordering::SeqCst);

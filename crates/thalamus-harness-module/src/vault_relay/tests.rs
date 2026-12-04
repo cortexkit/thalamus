@@ -1458,8 +1458,8 @@ mod relay {
         assert_eq!(client.line().await, None);
     }
 
-    fn holder_record(name: &str) -> crate::holder::record::HolderRecord {
-        use crate::holder::record::*;
+    fn holder_record(name: &str) -> thalamus_holder::record::HolderRecord {
+        use thalamus_holder::record::*;
         let identity = thalamus_harness::process_identity::read_identity(std::process::id())
             .unwrap()
             .unwrap();
@@ -1469,7 +1469,7 @@ mod relay {
             holder: HolderEntry {
                 identity: identity.clone(),
                 exe_digest: String::new(),
-                protocol: crate::holder::protocol::HOLDER_PROTOCOL.into(),
+                protocol: thalamus_holder::protocol::HOLDER_PROTOCOL.into(),
             },
             keeper: None,
             host: Some(HostEntry {
@@ -1492,8 +1492,8 @@ mod relay {
         }
     }
 
-    fn record_as_gone(root: &std::path::Path, record: &mut crate::holder::record::HolderRecord) {
-        use crate::holder::record::*;
+    fn record_as_gone(root: &std::path::Path, record: &mut thalamus_holder::record::HolderRecord) {
+        use thalamus_holder::record::*;
         record.holder.identity.start.push_str("-former");
         record
             .host
@@ -1502,7 +1502,7 @@ mod relay {
             .identity
             .start
             .push_str("-former");
-        let holders = crate::holder::holders_dir(root);
+        let holders = thalamus_holder::holders_dir(root);
         private_dir(&holders).unwrap();
         write_record(&record_path(&holders, &record.host_id), record).unwrap();
     }
@@ -1608,14 +1608,14 @@ mod relay {
 
     #[tokio::test]
     async fn the_old_shared_relay_token_is_refused() {
-        use crate::holder::record::*;
+        use thalamus_holder::record::*;
         let dir = tempfile::tempdir().unwrap();
         let record = holder_record("pi-carried");
-        let holders = crate::holder::holders_dir(dir.path());
+        let holders = thalamus_holder::holders_dir(dir.path());
         private_dir(&holders).unwrap();
         write_record(&record_path(&holders, &record.host_id), &record).unwrap();
         let secrets = crate::module_secrets::Secrets::stand_in();
-        let legacy = crate::holder::secret::random_hex(32);
+        let legacy = thalamus_holder::secret::random_hex(32);
         secrets
             .put("vault-relay.token", legacy.as_bytes(), None)
             .await

@@ -206,7 +206,7 @@ impl Secrets {
     }
 
     #[cfg(any(test, feature = "test-support"))]
-    pub fn stand_in_for(launches: &[&crate::holder::HolderLaunch]) -> Self {
+    pub fn stand_in_for(launches: &[&thalamus_holder::HolderLaunch]) -> Self {
         Self::new(Arc::new(memory::Memory::from_launches(launches)))
     }
     pub(crate) fn new(vault: Arc<dyn Vault>) -> Self {
@@ -231,8 +231,8 @@ impl Secrets {
         &self,
         data: &Path,
         image: &Path,
-        spec: &crate::holder::LaunchSpec,
-    ) -> Result<crate::holder::client::HolderLaunch, crate::holder::LaunchError> {
+        spec: &thalamus_holder::LaunchSpec,
+    ) -> Result<thalamus_holder::client::HolderLaunch, thalamus_holder::LaunchError> {
         self.launch_with_relay(data, image, spec, None).await
     }
 
@@ -240,11 +240,11 @@ impl Secrets {
         &self,
         data: &Path,
         image: &Path,
-        spec: &crate::holder::LaunchSpec,
+        spec: &thalamus_holder::LaunchSpec,
         relay: Option<(&HostVault, Vec<Plugin>)>,
-    ) -> Result<crate::holder::client::HolderLaunch, crate::holder::LaunchError> {
-        use crate::holder::{record, LaunchError};
-        let path = record::record_path(&crate::holder::holders_dir(data), &spec.host_id);
+    ) -> Result<thalamus_holder::client::HolderLaunch, thalamus_holder::LaunchError> {
+        use thalamus_holder::{record, LaunchError};
+        let path = record::record_path(&thalamus_holder::holders_dir(data), &spec.host_id);
         if let Some(found) = record::read_record(&path)? {
             if let record::Absence::NotProven(roles) = record::absence(&found) {
                 return Err(LaunchError::Held(roles));
@@ -260,7 +260,7 @@ impl Secrets {
         {
             return Err(std::io::Error::other("the holder id cannot name a vault secret").into());
         }
-        let secret = crate::holder::secret::random_hex(32);
+        let secret = thalamus_holder::secret::random_hex(32);
         let previous = self.get(&name).await.map_err(|_| {
             std::io::Error::other("the holder secret could not be read from claustrum")
         })?;
@@ -292,7 +292,7 @@ impl Secrets {
             }
         }
         let result = tokio::task::spawn_blocking(move || {
-            crate::holder::client::launch_recording_relay(
+            crate::holder_launch::launch_recording_relay(
                 &data,
                 &image,
                 &spec,
@@ -365,7 +365,7 @@ impl Secrets {
     /// launch has no usable saved capability, or None if there is no relay or live host.
     pub(crate) async fn restore_relay(
         &self,
-        record: &crate::holder::record::HolderRecord,
+        record: &thalamus_holder::record::HolderRecord,
         holder_secret: &str,
     ) -> Option<bool> {
         let relay = self.1.relay.get()?;
@@ -373,7 +373,7 @@ impl Secrets {
             || !record
                 .host
                 .as_ref()
-                .is_some_and(|host| crate::holder::classify::running(&host.identity) == Ok(true))
+                .is_some_and(|host| thalamus_holder::classify::running(&host.identity) == Ok(true))
         {
             return None;
         }
@@ -402,10 +402,10 @@ impl Secrets {
 
     pub async fn credentials(
         &self,
-        record: &crate::holder::record::HolderRecord,
-    ) -> Result<crate::holder::client::Credentials, crate::Error> {
+        record: &thalamus_holder::record::HolderRecord,
+    ) -> Result<thalamus_holder::client::Credentials, crate::Error> {
         let secret = self.get(&holder_name(&record.host_id)).await?;
-        Ok(crate::holder::client::Credentials::of(
+        Ok(thalamus_holder::client::Credentials::of(
             secret
                 .as_ref()
                 .map(|secret| secret.value.expose().as_slice()),
@@ -424,7 +424,7 @@ impl Secrets {
         let started = std::time::Instant::now();
         let mut logged = false;
         let mut names = Vec::new();
-        let dir = crate::holder::holders_dir(root);
+        let dir = thalamus_holder::holders_dir(root);
         match std::fs::read_dir(dir) {
             Ok(entries) => {
                 for entry in entries {
@@ -433,7 +433,7 @@ impl Secrets {
                         .extension()
                         .is_some_and(|extension| extension == "json")
                     {
-                        if let Ok(Some(record)) = crate::holder::record::read_record(&path) {
+                        if let Ok(Some(record)) = thalamus_holder::record::read_record(&path) {
                             names.push(holder_name(&record.host_id));
                             if record.relay_provisioned {
                                 names.push(relay_name(&record.host_id));
@@ -531,7 +531,7 @@ impl Secrets {
 
     /// After preflight passes, discard secrets of recorded processes proven gone.
     pub(crate) async fn prune_gone(&self, root: &Path) -> Result<(), crate::Error> {
-        let entries = match std::fs::read_dir(crate::holder::holders_dir(root)) {
+        let entries = match std::fs::read_dir(thalamus_holder::holders_dir(root)) {
             Ok(entries) => entries,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
             Err(error) => return Err(error.into()),
@@ -541,8 +541,10 @@ impl Secrets {
             if path.extension().is_none_or(|extension| extension != "json") {
                 continue;
             }
-            if let Ok(Some(found)) = crate::holder::record::read_record(&path) {
-                if crate::holder::record::absence(&found) == crate::holder::record::Absence::Gone {
+            if let Ok(Some(found)) = thalamus_holder::record::read_record(&path) {
+                if thalamus_holder::record::absence(&found)
+                    == thalamus_holder::record::Absence::Gone
+                {
                     self.delete_holder(&found.host_id).await?;
                 }
             }
@@ -552,7 +554,7 @@ impl Secrets {
 }
 
 fn matching_relay(
-    record: &crate::holder::record::HolderRecord,
+    record: &thalamus_holder::record::HolderRecord,
     saved: Option<&ModuleSecret>,
     holder_secret: &[u8],
 ) -> Option<capability::Saved> {
@@ -565,7 +567,7 @@ fn matching_relay(
 
 pub(crate) fn has_saved_relay(
     snapshot: &Snapshot,
-    record: &crate::holder::record::HolderRecord,
+    record: &thalamus_holder::record::HolderRecord,
 ) -> bool {
     let Some(holder) = snapshot.get(&holder_name(&record.host_id)) else {
         return false;
@@ -613,7 +615,7 @@ pub(crate) fn relay_name(host_id: &str) -> String {
 }
 
 #[cfg(any(test, feature = "test-support"))]
-pub fn snapshot_for(launches: &[&crate::holder::HolderLaunch]) -> Snapshot {
+pub fn snapshot_for(launches: &[&thalamus_holder::HolderLaunch]) -> Snapshot {
     launches
         .iter()
         .map(|launch| {
@@ -643,7 +645,7 @@ fn retryable(error: &ModuleSecretError) -> bool {
 
 /// Remove the old secret files; older builds must not recover their contents on rollback.
 pub(crate) fn remove_legacy_files(root: &Path) -> std::io::Result<()> {
-    let dir = crate::holder::holders_dir(root);
+    let dir = thalamus_holder::holders_dir(root);
     match std::fs::read_dir(dir) {
         Ok(entries) => {
             for entry in entries {
@@ -667,5 +669,37 @@ fn remove_if_present(path: &Path) -> std::io::Result<()> {
     match std::fs::remove_file(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         result => result,
+    }
+}
+#[async_trait::async_trait]
+impl thalamus_holder::attached::AttachmentSecrets for Secrets {
+    async fn credentials(
+        &self,
+        record: &thalamus_holder::record::HolderRecord,
+    ) -> Result<thalamus_holder::client::Credentials, String> {
+        self.credentials(record)
+            .await
+            .map_err(|error| error.to_string())
+    }
+
+    async fn delete_holder(&self, host_id: &str) -> bool {
+        self.delete_holder(host_id).await.is_ok()
+    }
+
+    async fn restore_relay(
+        &self,
+        record: &thalamus_holder::record::HolderRecord,
+        secret: &str,
+    ) -> Option<bool> {
+        self.restore_relay(record, secret).await
+    }
+
+    fn relay_revocation(&self, host_id: &str) -> Option<Box<dyn Fn() + Send>> {
+        self.relay_grant(host_id)
+            .map(|grant| Box::new(move || grant.revoke()) as _)
+    }
+
+    fn revoke_relay(&self, host_id: &str) {
+        self.revoke_relay(host_id);
     }
 }

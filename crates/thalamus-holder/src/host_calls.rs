@@ -15,20 +15,28 @@ use serde_json::Value;
 use std::time::Duration;
 
 /// How long a call waits for the host to announce its listener after the holder started it.
-pub const ANNOUNCE_WITHIN: Duration = Duration::from_secs(60);
+pub(crate) const ANNOUNCE_WITHIN: Duration = Duration::from_secs(60);
 
 /// How long a finite read or a mutation may take before the holder gives up on its answer.
 /// A mutation given up on is `unknown`: it may have taken effect.
-pub const CALL_WITHIN: Duration = Duration::from_secs(60);
+#[allow(
+    dead_code,
+    reason = "Used by the complete-response helper; current calls stream."
+)]
+pub(crate) const CALL_WITHIN: Duration = Duration::from_secs(60);
 
 /// The largest answer the holder takes from its host for one call.
-pub const ANSWER_BYTES: usize = 32 << 20;
+#[allow(
+    dead_code,
+    reason = "Used by the complete-response helper; current calls stream."
+)]
+pub(crate) const ANSWER_BYTES: usize = 32 << 20;
 
 /// How long the host's event stream may stay silent before the holder takes the connection
 /// for dead and connects again, reporting a break. OpenCode 2.2.3 sends a `: heartbeat`
 /// comment on an idle stream about every 15 s, so a live connection is never this quiet; a
 /// half-open one is (the machine slept, or a stalled host kept the socket open).
-pub const EVENTS_IDLE: Duration = Duration::from_secs(180);
+pub(crate) const EVENTS_IDLE: Duration = Duration::from_secs(180);
 
 /// How the holder reaches its host, as the launch spec says.
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -44,7 +52,7 @@ pub struct ControlSpec {
 
 /// Why a call to the host failed.
 #[derive(Debug)]
-pub enum CallError {
+pub(crate) enum CallError {
     /// The request never reached the host: it had no effect.
     NotSent(String),
     /// The request may have reached the host, and its answer is lost.
@@ -77,20 +85,20 @@ type Sender = hyper::client::conn::http1::SendRequest<HostBody>;
 /// replay; and a loopback read takes milliseconds, so 200 reads queued behind it finish
 /// within a fraction of a second. Every read connection fits in the pool, so none is
 /// closed for want of room.
-pub const READ_CONNECTIONS: usize = 16;
+pub(crate) const READ_CONNECTIONS: usize = 16;
 
 /// How long a read waits for one of the [`READ_CONNECTIONS`] before it is refused as not
 /// sent. Reads finish in milliseconds, so a read waits this long only when that many reads
 /// are stuck on the host; the module's own read budgets are 10 s and more, so the refusal
 /// reaches it, naming the cause, before its budget runs out.
-pub const READ_WAIT: Duration = Duration::from_secs(5);
+pub(crate) const READ_WAIT: Duration = Duration::from_secs(5);
 
 /// How long an idle connection is kept for the next read. OpenCode 2.2.3 answers with
 /// `Keep-Alive: timeout=5` and closes an idle connection about 6 s after its last answer
 /// (measured on the Linux build); a read sent on a connection the host is closing at that
 /// moment fails. Kept connections are never used past this, and are closed between this
 /// and one and a half times this after their last answer, well before the host's 5 s.
-pub const IDLE_FOR: Duration = Duration::from_secs(2);
+pub(crate) const IDLE_FOR: Duration = Duration::from_secs(2);
 
 /// How long a kept connection may take to be ready for its next request. hyper marks it
 /// ready a moment after the previous answer's last byte; one that isn't by then is closed.
@@ -110,7 +118,7 @@ impl Drop for Driver {
 /// aborted, so a cancelled call closes its socket and the host sees the caller gone. The
 /// one exception is [`Connection::release`], for a read whose answer was read to its end:
 /// that connection goes back to the holder's pool for the next read.
-pub struct Connection {
+pub(crate) struct Connection {
     /// A task that lives as long as the call does, so the proxy can end the call from
     /// elsewhere ([`Connection::abort_handle`]) and tell a finished call from a running one.
     /// Aborting it closes the connection, unless the call released it first.
@@ -321,7 +329,7 @@ async fn reap(pool: std::sync::Weak<Pool>) {
 
 /// The host's control listener, once announced, and the authorization it takes.
 #[derive(Clone)]
-pub struct HostControl {
+pub(crate) struct HostControl {
     address: tokio::sync::watch::Receiver<Option<String>>,
     authorization: String,
     pool: std::sync::Arc<Pool>,
@@ -593,6 +601,10 @@ impl HostControl {
     }
 
     /// One call: its status and its answer, as JSON when it parses, else as text.
+    #[allow(
+        dead_code,
+        reason = "Current host calls stream their responses instead."
+    )]
     pub async fn call(
         &self,
         method: &str,

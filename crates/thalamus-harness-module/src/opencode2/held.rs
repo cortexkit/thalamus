@@ -1,19 +1,19 @@
-//! The shared OpenCode 2 server under its holder (`crate::holder`): launched through a new
+//! The shared OpenCode 2 server under its holder (`thalamus_holder`): launched through a new
 //! holder, or adopted from the holder an earlier module instance launched, and reached only
 //! through it.
 //!
 //! The module never learns the server's address or password. It attaches to the holder at
 //! its generation and gets the holder's host-call listener with a token for that generation;
 //! every call to the server goes there ([`Held::client`]). The attachment carries the rest
-//! ([`crate::holder::attached`]): the server's events, which the holder follows and the
+//! ([`thalamus_holder::attached`]): the server's events, which the holder follows and the
 //! driver takes in ([`HeldEvent`]); the plugin's requests, which the holder proxies from its
 //! own listener and the module answers through its plugin endpoint; the fenced `stop`; and
 //! the `exit` notice when the server ends.
 
-pub(crate) use crate::holder::attached::{End, HeldEvent, PluginAnswerer};
-use crate::holder::{attached::Attached, record::HolderRecord};
 use std::sync::Arc;
 use thalamus_harness_opencode::{http::HolderEndpoint, v2::Client};
+pub(crate) use thalamus_holder::attached::{End, HeldEvent, PluginAnswerer};
+use thalamus_holder::{attached::Attached, record::HolderRecord};
 
 /// The holder's host id for the shared OpenCode 2 server.
 // Compatibility exports for the crate split; remove when the hosts become crates.
@@ -33,16 +33,16 @@ pub(crate) struct Held {
 
 impl Held {
     /// Attach to the holder `record` names, using its secret in Claustrum, as this module
-    /// instance at `generation`, waiting at most `wait` ([`crate::holder::hello_wait`]).
+    /// instance at `generation`, waiting at most `wait` ([`thalamus_holder::hello_wait`]).
     /// Events go to `events`, and plugin requests are answered by `plugin`.
     pub(crate) async fn attach(
         secrets: &crate::module_secrets::Secrets,
         record: &HolderRecord,
         generation: u64,
         wait: std::time::Duration,
-        events: impl Into<crate::holder::attached::EventSink>,
+        events: impl Into<thalamus_holder::attached::EventSink>,
         plugin: Option<PluginAnswerer>,
-        compat: &crate::holder::compat::Compat,
+        compat: &crate::holder_launch::compat::Compat,
     ) -> Result<Self, String> {
         let attached =
             Attached::attach(secrets, record, generation, wait, events, plugin, compat).await?;

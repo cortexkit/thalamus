@@ -1769,7 +1769,7 @@ fn recover_queued(driver: &Arc<Driver>, task: &mut tokio::task::JoinSet<Recovere
 /// loses them, and once it is up again the driver catches up.
 #[cfg(test)]
 async fn next_event(
-    events: &mut crate::holder::events::Receiver<super::held::HeldEvent>,
+    events: &mut thalamus_holder::events::Receiver<super::held::HeldEvent>,
     down: &mut tokio::sync::watch::Receiver<bool>,
 ) -> Option<super::held::HeldEvent> {
     loop {
@@ -3177,18 +3177,19 @@ mod tests {
 
     async fn oversized_holder_catch_up(driver: &Arc<Driver>, session: Option<&str>) {
         let mut event = json!({"type": "session.message.content.updated",
-            "data": {"content": "x".repeat(crate::holder::process::EVENT_BYTES)}});
+            "data": {"content": "x".repeat(thalamus_holder::process::EVENT_BYTES)}});
         if let Some(session) = session {
             event["data"]["sessionID"] = json!(session);
         }
-        let wire = crate::holder::process::forwarded_event_for_test(event.to_string());
-        let message = crate::holder::protocol::receive::<_, crate::holder::protocol::FromHolder>(
-            &mut format!("{wire}\n").as_bytes(),
-        )
-        .await
-        .unwrap()
-        .unwrap();
-        let crate::holder::protocol::FromHolder::CatchUp { session_id, .. } = message else {
+        let wire = thalamus_holder::process::forwarded_event_for_test(event.to_string());
+        let message =
+            thalamus_holder::protocol::receive::<_, thalamus_holder::protocol::FromHolder>(
+                &mut format!("{wire}\n").as_bytes(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let thalamus_holder::protocol::FromHolder::CatchUp { session_id, .. } = message else {
             panic!("the oversized event was not replaced by a catch-up");
         };
         driver.seqs.lock().unwrap().insert("ses_a".into(), 5.into());

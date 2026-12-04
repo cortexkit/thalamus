@@ -88,7 +88,7 @@ impl Versions {
     }
 
     pub(crate) fn digest(folder: &Path) -> String {
-        crate::holder::digest::content_digest(folder).unwrap()
+        crate::holder_launch::digest::content_digest(folder).unwrap()
     }
 
     pub(crate) fn assert_imported_once(&self) {

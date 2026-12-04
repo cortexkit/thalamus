@@ -36,8 +36,10 @@ async fn off_mode_matches_the_legacy_heads_server_byte_for_byte() {
     let (store, ledger) = crate::tests::open(&root.join("store.db"));
     let host = Arc::new(Opencode2Host::new(ledger.clone(), config, &root));
     let workers = root.join("opencode2-worker-server");
-    let workers_holder =
-        crate::holder::record::record_path(&crate::holder::holders_dir(&root), "opencode2-workers");
+    let workers_holder = thalamus_holder::record::record_path(
+        &thalamus_holder::holders_dir(&root),
+        "opencode2-workers",
+    );
     assert!(!workers.exists() && !workers_holder.exists());
 
     host.seams.launch_spec.set(Mutex::new(None)).unwrap();

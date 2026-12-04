@@ -231,13 +231,13 @@ async fn a_dead_holders_runs_end_once_and_spare_the_next_servers_runs() {
         .unwrap();
     exited.kill().unwrap();
     exited.wait().unwrap();
-    let record = crate::holder::record::HolderRecord {
-        version: crate::holder::record::RECORD_VERSION,
+    let record = thalamus_holder::record::HolderRecord {
+        version: thalamus_holder::record::RECORD_VERSION,
         host_id: held::HOST_ID.into(),
-        holder: crate::holder::record::HolderEntry {
+        holder: thalamus_holder::record::HolderEntry {
             identity,
             exe_digest: "sha256:aa".into(),
-            protocol: crate::holder::protocol::HOLDER_PROTOCOL.into(),
+            protocol: thalamus_holder::protocol::HOLDER_PROTOCOL.into(),
         },
         keeper: None,
         host: None,
@@ -245,7 +245,7 @@ async fn a_dead_holders_runs_end_once_and_spare_the_next_servers_runs() {
         launch_digest: String::new(),
         digest_algorithm: None,
         relay_provisioned: false,
-        plugin: crate::holder::record::PluginEntry::default(),
+        plugin: thalamus_holder::record::PluginEntry::default(),
         highest_generation: 0,
         instance: None,
         pi: None,
@@ -255,7 +255,7 @@ async fn a_dead_holders_runs_end_once_and_spare_the_next_servers_runs() {
         exit_status: None,
     };
     std::fs::create_dir_all(&host.holders_dir).unwrap();
-    crate::holder::record::write_record(&host.record_path(), &record).unwrap();
+    thalamus_holder::record::write_record(&host.record_path(), &record).unwrap();
 
     // The runs on the servers, by name: live or ended.
     let runs = Arc::new(Mutex::new(BTreeMap::<&str, bool>::from([(

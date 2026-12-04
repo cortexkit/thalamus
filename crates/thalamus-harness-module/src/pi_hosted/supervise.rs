@@ -1,5 +1,5 @@
 //! Starting and keeping listed heads running. Each head runs under a holder
-//! (`crate::holder`), which alone holds Pi's stdin and stdout, so Pi outlives a module
+//! (`thalamus_holder`), which alone holds Pi's stdin and stdout, so Pi outlives a module
 //! restart. Each head has its own task, which adopts the holder an earlier module instance
 //! left for the head, or launches Pi through a new one (the launch resolved by
 //! `thalamus_harness_pi::host::prepare_held_head`); attaches to the holder at this
@@ -33,13 +33,13 @@ use super::{
     LAUNCH_ENV,
 };
 use crate::config::HostedHeadsConfig;
-use crate::holder::{
+use crate::pi_head::{AttachState, PiHeadHost};
+use thalamus_holder::{
     attached::{Attached, End, HeldEvent, PluginAnswerer},
     classify::{classify_found, Classification},
     protocol::ExitNotice,
     record::{self, Absence, HolderRecord, PiEntry},
 };
-use crate::pi_head::{AttachState, PiHeadHost};
 
 /// The variable a held head's extension finds its holder's plugin listener in.
 pub const HOLDER_ENDPOINT_ENV: &str = "THALAMUS_HOLDER_ENDPOINT";
@@ -93,8 +93,8 @@ pub(crate) struct Settings {
     pub endpoint: Option<std::sync::Weak<crate::pi_head::open::Endpoint>>,
     /// Where a head whose holder doesn't answer is named.
     pub health: Option<Arc<crate::health::Health>>,
-    /// How long an attach waits for a holder ([`crate::holder::hello_wait`]), and how
-    /// often an unknown head's holder is asked again ([`crate::holder::reask_every`]).
+    /// How long an attach waits for a holder ([`thalamus_holder::hello_wait`]), and how
+    /// often an unknown head's holder is asked again ([`thalamus_holder::reask_every`]).
     pub hello_wait: Duration,
     pub reask: Duration,
     /// How long an adopted head's Pi has to answer `get_state` through its holder before
@@ -104,7 +104,7 @@ pub(crate) struct Settings {
     pub serve_wait: Duration,
     /// What this build serves of a head an earlier instance left under its holder; a
     /// holder whose record fails it at `hello` stays Unknown and unattached.
-    pub compat: Arc<crate::holder::compat::Compat>,
+    pub compat: Arc<crate::holder_launch::compat::Compat>,
     pub update: drain::Settings,
     /// Ends the runs on a head's Pi, by the session file Pi ran on, with a run-ending
     /// reason; whether they were ended. `None` ends nothing (no runner, as in a test).
@@ -261,7 +261,7 @@ pub fn start(
     host: Arc<PiHeadHost>,
     vault_relay: Option<crate::vault_relay::HostVault>,
     generation: u64,
-    compat: Arc<crate::holder::compat::Compat>,
+    compat: Arc<crate::holder_launch::compat::Compat>,
     endpoint: std::sync::Weak<crate::pi_head::open::Endpoint>,
     health: Arc<crate::health::Health>,
     runner: std::sync::Weak<crate::runner::Runner>,
@@ -297,9 +297,9 @@ pub fn start(
         generation,
         endpoint: Some(endpoint),
         health: Some(health),
-        hello_wait: crate::holder::hello_wait(),
-        reask: crate::holder::reask_every(),
-        serve_wait: crate::holder::hello_wait(),
+        hello_wait: thalamus_holder::hello_wait(),
+        reask: thalamus_holder::reask_every(),
+        serve_wait: thalamus_holder::hello_wait(),
         compat,
         update: drain::Settings::new(
             runner.clone(),
@@ -525,20 +525,20 @@ fn session_launch_for(
 pub(crate) const STOP_BOUND: Duration = Duration::from_secs(20);
 
 /// The holder host id of head `name`.
-/// What a hosted head's launch digest covers ([`crate::holder::digest`]): everything that
+/// What a hosted head's launch digest covers ([`crate::holder_launch::digest`]): everything that
 /// decides how its Pi runs, apart from the per-commit extension folder (the plugin, with its
 /// own digest), the launch token, the holder's endpoint and the relay's address and token.
 /// Pi's executable is covered by its content and the `package.json` of the package it
 /// belongs to, so a Pi release whose entry point didn't change still counts as a change.
 fn program_revision(settings: &Settings) -> Result<String, String> {
-    Ok(crate::holder::digest::launch_digest(&program_facts(
+    Ok(crate::holder_launch::digest::launch_digest(&program_facts(
         &settings.hosted,
         &settings.home,
     )?))
 }
 
 fn program_facts(hosted: &HostedHeadsConfig, home: &Path) -> Result<Value, String> {
-    use crate::holder::digest::{content_digest, file_digest};
+    use crate::holder_launch::digest::{content_digest, file_digest};
     let pi = std::fs::canonicalize(&hosted.pi)
         .map_err(|error| format!("Pi's executable {}: {error}", hosted.pi.display()))?;
     let package = pi
@@ -574,7 +574,7 @@ pub(crate) fn launch_facts(
     home: &Path,
     relay: bool,
 ) -> Result<Value, String> {
-    use crate::holder::digest::file_digest;
+    use crate::holder_launch::digest::file_digest;
     let mut facts = program_facts(hosted, home)?;
     let rest = serde_json::json!({
         "kind": "pi",
@@ -606,17 +606,19 @@ pub(crate) fn head_digests(
     relay: bool,
     data: &Path,
     commit: Option<&str>,
-) -> Result<crate::holder::compat::Digests, String> {
+) -> Result<crate::holder_launch::compat::Digests, String> {
     let commit =
         commit.ok_or("this build names no commit, so no extension folder belongs to it")?;
     let extension = hosted
         .loader
         .clone()
         .unwrap_or_else(|| data.join(format!("pi-extension-{commit}")));
-    Ok(crate::holder::compat::Digests {
-        algorithm: crate::holder::digest::ALGORITHM.into(),
-        launch: crate::holder::digest::launch_digest(&launch_facts(record, hosted, home, relay)?),
-        plugin: crate::holder::digest::content_digest(&extension)
+    Ok(crate::holder_launch::compat::Digests {
+        algorithm: crate::holder_launch::digest::ALGORITHM.into(),
+        launch: crate::holder_launch::digest::launch_digest(&launch_facts(
+            record, hosted, home, relay,
+        )?),
+        plugin: crate::holder_launch::digest::content_digest(&extension)
             .map_err(|error| format!("the extension folder {}: {error}", extension.display()))?,
     })
 }
@@ -632,8 +634,8 @@ pub(crate) fn launch_digests(
     home: Option<&Path>,
     commit: Option<&str>,
     only: Option<&str>,
-) -> BTreeMap<String, crate::holder::compat::Expectation> {
-    use crate::holder::compat::Expectation;
+) -> BTreeMap<String, crate::holder_launch::compat::Expectation> {
+    use crate::holder_launch::compat::Expectation;
     let listed = || {
         read_records(&folder(root))
             .0
@@ -654,7 +656,7 @@ pub(crate) fn launch_digests(
     let mut digests = BTreeMap::new();
     for (name, record) in listed() {
         let launch = launch_facts(&record, hosted, home, true)
-            .map(|facts| crate::holder::digest::launch_digest(&facts));
+            .map(|facts| crate::holder_launch::digest::launch_digest(&facts));
         let plugin = match commit {
             None => Err("this build names no commit, so no extension folder belongs to it".into()),
             Some(commit) => {
@@ -662,7 +664,7 @@ pub(crate) fn launch_digests(
                     .loader
                     .clone()
                     .unwrap_or_else(|| root.join(format!("pi-extension-{commit}")));
-                crate::holder::digest::content_digest(&extension).map_err(|error| {
+                crate::holder_launch::digest::content_digest(&extension).map_err(|error| {
                     format!("the extension folder {}: {error}", extension.display())
                 })
             }
@@ -676,7 +678,7 @@ pub(crate) fn launch_digests(
         digests.insert(
             host_id(&name),
             Expectation {
-                algorithm: crate::holder::digest::ALGORITHM.into(),
+                algorithm: crate::holder_launch::digest::ALGORITHM.into(),
                 launch,
                 plugin,
                 replace_changed_launch: true,
@@ -694,7 +696,7 @@ pub(crate) fn host_id(name: &str) -> String {
 /// attach is answered `503 recovering` until this instance's supervisor adopts it. Call it
 /// before the attach endpoint listens.
 pub fn recovering(data: &Path, host: &PiHeadHost) {
-    let dir = crate::holder::holders_dir(data);
+    let dir = thalamus_holder::holders_dir(data);
     let sessions = session_records(&dir).0;
     for found in held_records(&dir).into_iter().chain(sessions) {
         if record::absence(&found) == Absence::Gone {
@@ -754,7 +756,7 @@ pub(crate) fn sweep_session_launches(
     // A folder named by any not-proven-gone holder must survive, including
     // holders left Unknown. An unreadable record may name any folder, so leave
     // the tree alone until the holder records can be read.
-    let (held, unreadable) = session_records(&crate::holder::holders_dir(data));
+    let (held, unreadable) = session_records(&thalamus_holder::holders_dir(data));
     if !unreadable.is_empty() {
         return;
     }
@@ -860,7 +862,7 @@ async fn supervise(
     let reserved = exclude_reserved(&settings, &mut listed);
     let (listed, _) = one_per_session_file(listed);
     let mut retiring = Vec::new();
-    let (held, unreadable) = held_pi_records(&crate::holder::holders_dir(&settings.data));
+    let (held, unreadable) = held_pi_records(&thalamus_holder::holders_dir(&settings.data));
     // A held head whose record can't be read can be neither adopted nor stopped: it may
     // still run, so it is named on health. A listed head's own task names it too, and asks
     // again.
@@ -1144,9 +1146,10 @@ async fn adopt(found: &HolderRecord, settings: &Settings) -> Result<HeldHead, St
         settings.hello_wait,
         sender,
         Some(plugin_answerer(settings, &hash, &pi.head)),
-        &settings.compat,
+        settings.compat.as_ref(),
     )
     .await?;
+
     Ok(HeldHead {
         attached: Arc::new(attached),
         hash,
@@ -1175,7 +1178,7 @@ async fn launch(record: &HeadRecord, settings: &Settings) -> Result<HeldHead, St
         &settings.data,
         settings.commit.as_deref(),
     )?;
-    let spec = crate::holder::LaunchSpec {
+    let spec = thalamus_holder::LaunchSpec {
         host_id: host_id(&record.name),
         kind: "pi".into(),
         program: held.executable,
@@ -1185,7 +1188,7 @@ async fn launch(record: &HeadRecord, settings: &Settings) -> Result<HeldHead, St
         cwd: Some(held.working_dir),
         launch_digest: digests.launch,
         digest_algorithm: Some(digests.algorithm),
-        plugin: crate::holder::record::PluginEntry {
+        plugin: thalamus_holder::record::PluginEntry {
             digest: digests.plugin,
             protocols_in_use: [crate::pi_head::open::plugin_protocol()]
                 .into_iter()
@@ -1201,13 +1204,13 @@ async fn launch(record: &HeadRecord, settings: &Settings) -> Result<HeldHead, St
         // the token the holder hands it on an inherited pipe, which it reads once and closes.
         plugin_link: Some(plugin_link()),
         control: None,
-        inventory: Some(crate::holder::process::InventorySpec {
+        inventory: Some(thalamus_holder::process::InventorySpec {
             path: held.inventory_path,
             record: held.inventory_record,
         }),
         rpc: true,
         term_grace: None,
-        stderr: Some(crate::holder::process::StderrLog {
+        stderr: Some(thalamus_holder::process::StderrLog {
             path: held.stderr_log,
             limit: held.stderr_limit,
         }),
@@ -1219,8 +1222,8 @@ async fn launch(record: &HeadRecord, settings: &Settings) -> Result<HeldHead, St
     adopt(&found, settings).await
 }
 
-fn plugin_link() -> crate::holder::plugin::PluginLink {
-    crate::holder::plugin::PluginLink {
+fn plugin_link() -> thalamus_holder::plugin::PluginLink {
+    thalamus_holder::plugin::PluginLink {
         url_variable: HOLDER_ENDPOINT_ENV.into(),
         token_variable: String::new(),
         token_fd_variable: Some(HOLDER_TOKEN_FD_ENV.into()),
@@ -1230,9 +1233,9 @@ fn plugin_link() -> crate::holder::plugin::PluginLink {
 
 async fn spawn_holder(
     settings: &Settings,
-    spec: &crate::holder::LaunchSpec,
+    spec: &thalamus_holder::LaunchSpec,
 ) -> Result<HolderRecord, String> {
-    let image = crate::holder::image().map_err(|error| error.to_string())?;
+    let image = crate::holder_launch::image().map_err(|error| error.to_string())?;
     let launched = settings
         .secrets
         .launch_with_relay(
@@ -1322,13 +1325,13 @@ async fn retire_reserved(
 ) {
     let Some(pi) = found.pi.as_ref() else { return };
     let (events, _discard) = tokio::sync::mpsc::unbounded_channel();
-    let attached = if crate::holder::client::to_replace(&settings.compat, &found).is_some() {
+    let attached = if crate::holder_launch::compat::to_replace(&settings.compat, &found).is_some() {
         Attached::attach_to_replace(
             &settings.secrets,
             &found,
             settings.generation,
             settings.hello_wait,
-            &settings.compat,
+            settings.compat.as_ref(),
         )
         .await
     } else {
@@ -1339,7 +1342,7 @@ async fn retire_reserved(
             settings.hello_wait,
             events,
             None,
-            &settings.compat,
+            settings.compat.as_ref(),
         )
         .await
     };
@@ -1533,7 +1536,7 @@ async fn replace_head(
         found,
         settings.generation,
         settings.hello_wait,
-        &settings.compat,
+        settings.compat.as_ref(),
     )
     .await
     {
@@ -1590,7 +1593,7 @@ async fn pause(delay: Duration, stop: &mut watch::Receiver<Halt>) -> bool {
 /// gone: an unreachable holder leaves the head Unknown, named on health, and asked again.
 async fn run_head(record: HeadRecord, settings: Arc<Settings>, mut stop: watch::Receiver<Halt>) {
     let name = record.name.clone();
-    let dir = crate::holder::holders_dir(&settings.data);
+    let dir = thalamus_holder::holders_dir(&settings.data);
     let path = record::record_path(&dir, &host_id(&name));
     let mut failures = 0u32;
     let mut adopted: Option<HeldHead> = None;
@@ -1626,7 +1629,7 @@ async fn run_head(record: HeadRecord, settings: Arc<Settings>, mut stop: watch::
             drain::begin(&settings, &record, found);
             if let (Absence::NotProven(_), Some(why)) = (
                 record::absence(found),
-                crate::holder::client::to_replace(&settings.compat, found),
+                crate::holder_launch::compat::to_replace(&settings.compat, found),
             ) {
                 let replaced = replace_head(
                     found,
@@ -1665,9 +1668,10 @@ async fn run_head(record: HeadRecord, settings: Arc<Settings>, mut stop: watch::
                     settings.hello_wait,
                     sender,
                     Some(plugin_answerer(&settings, &hash, &record.name)),
-                    &settings.compat,
+                    settings.compat.as_ref(),
                 )
                 .await;
+
                 if let Classification::Live(attached) = classified {
                     drain::begin(&settings, &record, &attached.record);
                     adopted = Some(HeldHead {
@@ -1937,7 +1941,7 @@ async fn run_head(record: HeadRecord, settings: Arc<Settings>, mut stop: watch::
                 // Pi isn't known to have ended: the next pass adopts its holder again, or
                 // leaves the head Unknown. No second Pi starts meanwhile.
                 tracing::warn!(target: "pi_hosted", head = %name, pid, %why, "the held Pi head's holder attachment ended");
-                use crate::holder::classify::{holder_lost, HOLDER_LOSS_BOUND};
+                use thalamus_holder::classify::{holder_lost, HOLDER_LOSS_BOUND};
                 match holder_lost(&attached.record, HOLDER_LOSS_BOUND).await {
                     // The holder and Pi are proven gone: Pi's runs end `holder_lost`.
                     Some(true) => {

@@ -20,17 +20,17 @@ struct Queued<T> {
 }
 
 #[derive(Clone)]
-pub(crate) struct Sender<T> {
+pub struct Sender<T> {
     wire: mpsc::UnboundedSender<Queued<T>>,
     pending: Arc<Mutex<Pending>>,
 }
 
-pub(crate) struct Receiver<T> {
+pub struct Receiver<T> {
     wire: mpsc::UnboundedReceiver<Queued<T>>,
     pending: Arc<Mutex<Pending>>,
 }
 
-pub(crate) fn channel<T>() -> (Sender<T>, Receiver<T>) {
+pub fn channel<T>() -> (Sender<T>, Receiver<T>) {
     let (send, read) = mpsc::unbounded_channel();
     let pending = Arc::new(Mutex::new(Pending::default()));
     (
@@ -76,7 +76,7 @@ impl<T> Sender<T> {
 }
 
 impl<T> Receiver<T> {
-    pub(crate) async fn recv(&mut self) -> Option<T> {
+    pub async fn recv(&mut self) -> Option<T> {
         let queued = self.wire.recv().await?;
         let mut pending = self.pending.lock().unwrap();
         pending.bytes -= queued.bytes;

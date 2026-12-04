@@ -4,7 +4,7 @@
 //! the holder's bearer on the inherited token pipe, separate from Pi's RPC streams.
 //!
 //! For each listed head, the module starts `pi --mode rpc --session <file>
-//! --no-extensions -e <extension> -e <anthropic-auth>` under a holder (`crate::holder`),
+//! --no-extensions -e <extension> -e <anthropic-auth>` under a holder (`thalamus_holder`),
 //! which keeps Pi running across a module restart, and keeps it running. The module
 //! controls that Pi over Pi's RPC mode ([`rpc`]), carried by its holder attachment: it
 //! reads from Pi's own events whether a turn runs, stops turns, and has Pi run each run's
@@ -610,7 +610,7 @@ pub(crate) fn launch_digests(
     _home: Option<&Path>,
     _commit: Option<&str>,
     only: Option<&str>,
-) -> BTreeMap<String, crate::holder::compat::Expectation> {
+) -> BTreeMap<String, crate::holder_launch::compat::Expectation> {
     if hosted.is_none() {
         return BTreeMap::new();
     }
@@ -622,7 +622,7 @@ pub(crate) fn launch_digests(
         .map(|id| {
             (
                 id,
-                crate::holder::compat::Expectation::unmeasurable(UNSUPPORTED.to_owned()),
+                crate::holder_launch::compat::Expectation::unmeasurable(UNSUPPORTED.to_owned()),
             )
         })
         .collect()
@@ -637,7 +637,7 @@ pub fn start(
     _host: std::sync::Arc<crate::pi_head::PiHeadHost>,
     _vault_relay: Option<crate::vault_relay::HostVault>,
     _generation: u64,
-    _compat: std::sync::Arc<crate::holder::compat::Compat>,
+    _compat: std::sync::Arc<crate::holder_launch::compat::Compat>,
     _endpoint: std::sync::Weak<crate::pi_head::open::Endpoint>,
     health: std::sync::Arc<crate::health::Health>,
     _runner: std::sync::Weak<crate::runner::Runner>,

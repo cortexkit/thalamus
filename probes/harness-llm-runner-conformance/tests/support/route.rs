@@ -110,7 +110,7 @@ fn role_answer(method: &str, body: Value) -> Result<Value, RouteFailure> {
 
 #[test]
 fn a_malformed_private_read_grant_reply_never_prints_its_capability() {
-    let token = thalamus_harness_module::holder::secret::random_hex(32);
+    let token = thalamus_holder::secret::random_hex(32);
     let failure = role_answer("harness.test_read_grant", json!({"token":token})).unwrap_err();
     assert!(!failure.message.contains(&token));
 }

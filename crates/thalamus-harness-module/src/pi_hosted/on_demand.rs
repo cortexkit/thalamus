@@ -986,7 +986,7 @@ impl Supervisor {
         if !crate::pi_hosted::sessions::is_session_holder(id) {
             return false;
         }
-        let path = record::record_path(&crate::holder::holders_dir(self.data()), id);
+        let path = record::record_path(&thalamus_holder::holders_dir(self.data()), id);
         record::read_record(&path).is_ok_and(|found| {
             found.is_none_or(|found| {
                 found.host_id == id && record::absence(&found) == record::Absence::Gone
@@ -1305,7 +1305,7 @@ impl Supervisor {
 
     async fn wait_gone(&self, found: &HolderRecord, within: Duration) -> bool {
         let path = record::record_path(
-            &crate::holder::holders_dir(&self.settings.data),
+            &thalamus_holder::holders_dir(&self.settings.data),
             &found.host_id,
         );
         let deadline = tokio::time::Instant::now() + within;
@@ -1368,7 +1368,7 @@ impl Supervisor {
             &settings.data,
             settings.commit.as_deref(),
         )?;
-        let spec = crate::holder::LaunchSpec {
+        let spec = thalamus_holder::LaunchSpec {
             host_id: request.paths.host_id.clone(),
             kind: "pi".into(),
             program: held.executable,
@@ -1378,7 +1378,7 @@ impl Supervisor {
             cwd: Some(held.working_dir),
             launch_digest: digests.launch,
             digest_algorithm: Some(digests.algorithm),
-            plugin: crate::holder::record::PluginEntry {
+            plugin: thalamus_holder::record::PluginEntry {
                 digest: digests.plugin,
                 protocols_in_use: [crate::pi_head::open::plugin_protocol()]
                     .into_iter()
@@ -1386,7 +1386,7 @@ impl Supervisor {
                 ..Default::default()
             },
             // Unlike a listed head, the name in this namespace is the runner key.
-            pi: Some(crate::holder::record::PiEntry {
+            pi: Some(thalamus_holder::record::PiEntry {
                 head: request.key.clone(),
                 session_file: held.session_file,
                 launch_token_hash: generation.hash.clone(),
@@ -1396,7 +1396,7 @@ impl Supervisor {
             inventory: None,
             rpc: true,
             term_grace: None,
-            stderr: Some(crate::holder::process::StderrLog {
+            stderr: Some(thalamus_holder::process::StderrLog {
                 path: held.stderr_log,
                 limit: held.stderr_limit,
             }),
@@ -1409,7 +1409,7 @@ impl Supervisor {
         let (send, events) = tokio::sync::mpsc::unbounded_channel();
         let answer = super::plugin_answerer(settings, generation.id(), &request.key);
         let hash = generation.hash.clone();
-        let plugin: crate::holder::attached::PluginAnswerer =
+        let plugin: thalamus_holder::attached::PluginAnswerer =
             Arc::new(move |path, headers, value| {
                 if path == crate::bridge::shim_v4::PI_OPEN
                     && !value["launch"]
@@ -1427,9 +1427,10 @@ impl Supervisor {
             self.attach_within.min(settings.hello_wait),
             send,
             Some(plugin),
-            &settings.compat,
+            settings.compat.as_ref(),
         )
         .await?;
+
         let attached = Arc::new(attached);
         self.install_rpc(generation, attached.clone(), events);
         Ok(attached)
@@ -1473,7 +1474,7 @@ impl Supervisor {
             settings.hello_wait,
             events,
             None,
-            &settings.compat,
+            settings.compat.as_ref(),
         )
         .await
         .ok()

@@ -16,7 +16,7 @@ use thalamus_harness::process_identity::read_identity;
 use tokio::io::BufReader;
 
 /// How long a new holder may take to announce its control listener.
-pub const READY_WITHIN: Duration = Duration::from_secs(10);
+pub(crate) const READY_WITHIN: Duration = Duration::from_secs(10);
 
 /// What to launch under a holder.
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -146,16 +146,9 @@ pub fn launch(
     holder_exe: &Path,
     spec: &LaunchSpec,
     secret: &str,
-) -> Result<HolderLaunch, LaunchError> {
-    launch_recording_relay(data, holder_exe, spec, secret, false)
-}
-
-pub(crate) fn launch_recording_relay(
-    data: &Path,
-    holder_exe: &Path,
-    spec: &LaunchSpec,
-    secret: &str,
+    build_identity: &str,
     relay_provisioned: bool,
+    unit_test: bool,
 ) -> Result<HolderLaunch, LaunchError> {
     super::secret::validate(secret.as_bytes())?;
     if spec.rpc && spec.term_grace.is_some() {
@@ -186,9 +179,7 @@ pub(crate) fn launch_recording_relay(
     // stderr.
     let mut command = std::process::Command::new(holder_exe);
     super::isolate_environment(&mut command);
-    command
-        .arg(super::HOLDER_ARGUMENT)
-        .arg(crate::supervisor_build_identity());
+    command.arg(super::HOLDER_ARGUMENT).arg(build_identity);
     #[cfg(unix)]
     command
         .stdin(std::process::Stdio::piped())
@@ -196,8 +187,7 @@ pub(crate) fn launch_recording_relay(
         .stderr(log);
     // A unit test's holders stop their hosts a minute after their test lets go of them,
     // so a test that fails leaves no host running for the orphan bound's quarter hour.
-    #[cfg(test)]
-    if std::env::var_os(super::overrides::VARIABLE).is_none() {
+    if unit_test && std::env::var_os(super::overrides::VARIABLE).is_none() {
         command.env(super::overrides::VARIABLE, r#"{"orphan_ms":60000}"#);
     }
     #[cfg(unix)]
@@ -322,7 +312,7 @@ pub enum ClientError {
     /// The holder answered something this build didn't expect.
     Unexpected(String),
     /// The holder speaks or runs something this build can't serve
-    /// ([`super::compat::Compat::problems`]), so this instance didn't attach.
+    /// ([`AttachPolicy`]), so this instance didn't attach.
     Skew(String),
 }
 
@@ -760,6 +750,19 @@ pub async fn hello(
     hello_inner(credentials, instance, generation, None, Purpose::Serve).await
 }
 
+/// A module's decision about attaching to a recorded host. The holder client asks the
+/// module to remeasure a host when needed and to admit or reject an attachment for serving
+/// or replacing it. The module also remembers which records did not answer at startup,
+/// handles missing relay credentials, and supplies the routes whose replay needs guarding.
+#[async_trait::async_trait]
+pub trait AttachPolicy: Sync + Send {
+    async fn measured_again(&self, record: &HolderRecord) -> Option<Box<dyn AttachPolicy>>;
+    fn admit(&self, record: &HolderRecord, replacing: bool) -> Result<(), String>;
+    fn take_silent(&self, record: &HolderRecord) -> bool;
+    fn note_missing_relay(&self, record: &HolderRecord);
+    fn execute_routes(&self) -> &'static [&'static str];
+}
+
 /// [`hello`], attaching only if this build can serve the host as the holder records it
 /// now: the holder offers its record first and changes nothing until this instance
 /// confirms. A holder this build can't serve is left as it was, its `highest_generation`
@@ -768,7 +771,7 @@ pub async fn hello_checked(
     credentials: &Credentials,
     instance: &str,
     generation: u64,
-    compat: &super::compat::Compat,
+    compat: &dyn AttachPolicy,
 ) -> Result<Attachment, ClientError> {
     hello_inner(
         credentials,
@@ -780,15 +783,15 @@ pub async fn hello_checked(
     .await
 }
 
-/// [`hello_checked`] for a host this build is to replace ([`to_replace`]), attaching only
+/// [`hello_checked`] for a host this build is to replace, attaching only
 /// to stop it: this build serves every protocol the host and its holder speak, so it can
 /// stop it through its holder, but must not serve the host's plugin. A host this build
 /// would adopt or leave is left as it was, as a host it can't serve is.
-pub async fn hello_to_replace(
+pub(crate) async fn hello_to_replace(
     credentials: &Credentials,
     instance: &str,
     generation: u64,
-    compat: &super::compat::Compat,
+    compat: &dyn AttachPolicy,
 ) -> Result<Attachment, ClientError> {
     hello_inner(
         credentials,
@@ -803,45 +806,17 @@ pub async fn hello_to_replace(
 /// What an instance attaches to a holder for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Purpose {
-    /// To serve its host: the host's record must pass [`super::compat::Compat::check`].
+    /// To serve its host: the policy must admit the host's record for serving.
     Serve,
-    /// Only to stop its host, which this build is to replace ([`to_replace`]).
+    /// Only to stop its host, which this build is to replace.
     Replace,
-}
-
-/// Why this build is to replace the host `record` names: it serves every protocol the
-/// record names, so it can attach and stop the host, but the host's plugin isn't this
-/// build's ([`super::compat::Verdict::Replace`]). `None` for a host it can't serve at
-/// all, adopts, or leaves.
-pub(crate) fn to_replace(compat: &super::compat::Compat, record: &HolderRecord) -> Option<String> {
-    if !compat.problems(record).is_empty() {
-        return None;
-    }
-    match compat.verdict(record) {
-        super::compat::Verdict::Replace(reason) => Some(reason),
-        _ => None,
-    }
-}
-
-/// Whether an instance may attach to the host `record` names for `purpose`.
-fn admits(
-    compat: &super::compat::Compat,
-    record: &HolderRecord,
-    purpose: Purpose,
-) -> Result<(), String> {
-    match purpose {
-        Purpose::Serve => compat.check(record),
-        Purpose::Replace => to_replace(compat, record)
-            .map(drop)
-            .ok_or_else(|| "not a host this build replaces".to_owned()),
-    }
 }
 
 async fn hello_inner(
     credentials: &Credentials,
     instance: &str,
     generation: u64,
-    compat: Option<&super::compat::Compat>,
+    compat: Option<&dyn AttachPolicy>,
     purpose: Purpose,
 ) -> Result<Attachment, ClientError> {
     let (mut reader, mut writer, protocol, proof) = open(credentials).await?;
@@ -868,10 +843,12 @@ async fn hello_inner(
         }
         _ => None,
     };
-    let compat = again.as_ref().or(compat);
+    let compat = again.as_deref().or(compat);
     if let (Some(compat), FromHolder::Offered { record, .. }) = (compat, &answer) {
         // Dropping the connection here leaves the holder exactly as it was.
-        admits(compat, record, purpose).map_err(ClientError::Skew)?;
+        compat
+            .admit(record, purpose == Purpose::Replace)
+            .map_err(ClientError::Skew)?;
         protocol::send(&mut writer, &ToHolder::Confirm).await?;
         answer = expect(&mut reader, credentials).await?;
     }
@@ -888,7 +865,9 @@ async fn hello_inner(
             // A holder of a build without `offered` attached at once; this instance still
             // won't serve a host it can't, though the holder has recorded its generation.
             if let Some(compat) = compat {
-                admits(compat, &record, purpose).map_err(ClientError::Skew)?;
+                compat
+                    .admit(&record, purpose == Purpose::Replace)
+                    .map_err(ClientError::Skew)?;
             }
             Ok(Attachment {
                 reader,
@@ -908,7 +887,7 @@ async fn hello_inner(
 }
 
 /// The reading half of a split [`Attachment`]: the holder's messages, in order.
-pub struct AttachmentReader {
+pub(crate) struct AttachmentReader {
     reader: Reader,
     inbox: VecDeque<FromHolder>,
     exit: Option<ExitNotice>,
@@ -929,7 +908,7 @@ impl AttachmentReader {
 
 /// The writing half of a split [`Attachment`]. Answers to its requests arrive on the
 /// reading half as `reply` or `refused` carrying the request's id.
-pub struct AttachmentWriter {
+pub(crate) struct AttachmentWriter {
     writer: Writer,
     pub generation: u64,
     next_id: u64,
@@ -950,7 +929,7 @@ impl AttachmentWriter {
         .await?;
         Ok(id)
     }
-    #[cfg(all(test, feature = "test-support", debug_assertions))]
+    #[cfg(all(feature = "test-support", debug_assertions))]
     pub(crate) async fn refuse_prompts_for_test(&mut self) -> Result<u64, ClientError> {
         let id = self.next_id;
         self.next_id += 1;
@@ -965,7 +944,7 @@ impl AttachmentWriter {
         Ok(id)
     }
 
-    #[cfg(all(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     #[cfg(unix)]
     pub(crate) async fn close_stdin_for_test(&mut self) -> Result<u64, ClientError> {
         let id = self.next_id;
@@ -1072,7 +1051,7 @@ impl AttachmentWriter {
 impl Attachment {
     /// Split into a half that reads the holder's messages and one that writes requests,
     /// so a reader task never has to stop reading to write.
-    pub fn split(self) -> (AttachmentReader, AttachmentWriter) {
+    pub(crate) fn split(self) -> (AttachmentReader, AttachmentWriter) {
         (
             AttachmentReader {
                 reader: self.reader,

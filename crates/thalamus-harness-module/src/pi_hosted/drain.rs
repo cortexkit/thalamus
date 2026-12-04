@@ -5,7 +5,7 @@ use super::{
     HolderRecord, PiRpc, RunEnd, STOP_BOUND,
 };
 use crate::{
-    holder::{compat::Verdict, record},
+    holder_launch::compat::Verdict,
     runner::{
         held_ends::{self, HeldHost},
         Runner,
@@ -15,6 +15,7 @@ use std::{
     sync::{Arc, Weak},
     time::Duration,
 };
+use thalamus_holder::record;
 use tokio::{sync::watch, time::Instant};
 
 pub(in crate::pi_hosted) struct Settings {
@@ -39,7 +40,7 @@ impl Settings {
 
 /// Install the admission hold before the supervisor task can race the first recovery pass.
 pub(super) fn begin_listed(settings: &super::Settings) {
-    let dir = crate::holder::holders_dir(&settings.data);
+    let dir = thalamus_holder::holders_dir(&settings.data);
     for listed in super::read_records(&super::folder(&settings.data))
         .0
         .values()

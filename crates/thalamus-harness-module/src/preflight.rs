@@ -24,17 +24,17 @@
 //! the preflight again every re-ask interval and goes on once it passes
 //! ([`crate::wire`]).
 
-use crate::holder::{
-    client::{self, ClientError, Credentials},
-    compat::Compat,
-    protocol::code,
-    record::{self, Absence, HolderRecord},
-};
+use crate::holder_launch::compat::Compat;
 use crate::sqlite_integer::read_u64;
 use cortexkit_store_types::StorageDescriptor;
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::Duration;
+use thalamus_holder::{
+    client::{self, ClientError, Credentials},
+    protocol::code,
+    record::{self, Absence, HolderRecord},
+};
 
 /// Why a start was refused: everything it found that this build can't serve.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -75,7 +75,7 @@ pub async fn check(
     wait: Duration,
 ) -> Result<StoreVersions, Refusal> {
     let mut problems =
-        check_holders(&crate::holder::holders_dir(data), compat, secrets, wait).await;
+        check_holders(&thalamus_holder::holders_dir(data), compat, secrets, wait).await;
     let descriptor = descriptor.clone();
     let store = tokio::task::spawn_blocking(move || check_store(&descriptor))
         .await

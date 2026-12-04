@@ -334,7 +334,7 @@ async fn real_opencode2_start_removes_only_proven_gone_sign_in_check_roots() {
         .identity
         .start
         .push_str("-previous");
-    use crate::holder::record::{absence, record_path, write_record, Absence};
+    use thalamus_holder::record::{absence, record_path, write_record, Absence};
     assert_eq!(absence(&gone), Absence::Gone);
     assert!(matches!(absence(&live), Absence::NotProven(_)));
     let dead_root = rig.root.join(format!(
@@ -346,8 +346,8 @@ async fn real_opencode2_start_removes_only_proven_gone_sign_in_check_roots() {
         crate::opencode2::message_id()
     ));
     for (root, record) in [(&dead_root, &gone), (&live_root, &live)] {
-        let holders = crate::holder::holders_dir(root);
-        crate::holder::record::private_dir(&holders).unwrap();
+        let holders = thalamus_holder::holders_dir(root);
+        thalamus_holder::record::private_dir(&holders).unwrap();
         write_record(&record_path(&holders, "opencode2"), record).unwrap();
     }
     let pid = rig.running.server_pid().await;

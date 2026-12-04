@@ -134,7 +134,7 @@ async fn pi_session_restart_does_not_launch_a_completed_worker_without_its_holde
     rig.close().await;
     assert!(!alive(pid));
     let holder = record::record_path(
-        &crate::holder::holders_dir(&rig.layout.data),
+        &thalamus_holder::holders_dir(&rig.layout.data),
         &first.request.paths.host_id,
     );
     if holder.exists() {
@@ -370,7 +370,7 @@ async fn pi_session_restart_stops_a_holder_with_a_partially_written_stdin_line()
     assert!(rpc.replay_call(op, long_stdin_line()).await.is_err());
     assert_eq!(
         rpc.replay_op(op).await.unwrap().unwrap().state,
-        crate::holder::protocol::OpState::Unknown
+        thalamus_holder::protocol::OpState::Unknown
     );
     let next = Restarted::new(&rig).await;
     let hosted = start_with(next.settings(&rig));

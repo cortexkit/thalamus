@@ -108,7 +108,7 @@ struct Rig {
 
 impl Rig {
     fn new(startup_ready: bool, attach_within: Duration) -> Self {
-        crate::holder::image().expect("holder image");
+        crate::holder_launch::image().expect("holder image");
         let layout = Layout::new("demo");
         let (home_dir, home) = home_with(json!(["../../auth/@cortexkit/pi-anthropic-auth"]));
         let mut settings = settings(&layout, &home, Some("012345678"));
@@ -231,7 +231,7 @@ impl Rig {
     }
 
     async fn process(&self, generation: &Generation) -> (HolderRecord, u32, String) {
-        let dir = crate::holder::holders_dir(&self.layout.data);
+        let dir = thalamus_holder::holders_dir(&self.layout.data);
         let path = record::record_path(&dir, &generation.request.paths.host_id);
         until(|| {
             let record = record::read_record(&path).unwrap()?;

@@ -3,9 +3,9 @@ use serde_json::{json, Value};
 use std::{collections::BTreeMap, fs, path::Path, process::Command};
 use thalamus_harness::process_identity::read_identity;
 use thalamus_harness_module::{
-    claude_code::process::PINNED_VERSION,
-    holder::{digest::ALGORITHM, record::HolderRecord},
+    claude_code::process::PINNED_VERSION, holder_launch::digest::ALGORITHM,
 };
+use thalamus_holder::record::HolderRecord;
 
 const LEGACY: &str = include_str!("fixtures/managed-settings-live-config-redacted.json");
 const DEPLOYMENT: &str = include_str!("fixtures/managed-settings-live-deployment-expected.json");
@@ -69,15 +69,15 @@ fn staging_and_digest_commands_measure_legacy_settings_without_writing() {
     let record: HolderRecord = serde_json::from_value(json!({
         "version": 1, "host_id": "opencode2",
         "holder": {"identity": identity, "exe_digest": "image", "protocol": "thalamus-holder/1"},
-        "keeper": {"identity": identity, "protocol": thalamus_harness_module::holder::KEEPER_PROTOCOL},
+        "keeper": {"identity": identity, "protocol": thalamus_holder::KEEPER_PROTOCOL},
         "host": {"identity": identity, "kind": "opencode2"},
         "control_endpoint": "127.0.0.1:1", "pin": "pinned-image",
         "launch_digest": "launch", "digest_algorithm": ALGORITHM,
         "plugin": {"digest": "old-plugin", "protocols_in_use": ["opencode2-plugin/1"]},
     }))
     .unwrap();
-    let record_path = thalamus_harness_module::holder::record::record_path(&holders, "opencode2");
-    thalamus_harness_module::holder::record::write_record(&record_path, &record).unwrap();
+    let record_path = thalamus_holder::record::record_path(&holders, "opencode2");
+    thalamus_holder::record::write_record(&record_path, &record).unwrap();
 
     let legacy = root.join("legacy");
     let converted = root.join("converted");

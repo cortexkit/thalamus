@@ -5,7 +5,7 @@
 //! Each replay page whose tool events belong to stored messages reads those messages'
 //! bodies back from the server. The counters distinguish paged reads from one
 //! `GET /api/session/<id>/message/<mid>` per message. The holder forwards each read on
-//! one of a few kept connections to the server (`holder::host_calls::HostControl::open`);
+//! one of a few connections the holder keeps open to the server;
 //! before it kept them, every forwarded call opened a new TCP connection, and each closed
 //! one held a local port in TIME_WAIT. This probe seeds a session of
 //! `SUBSCRIBE_REPLAY_MESSAGES` messages (80,000 by default, every reply carrying one tool

@@ -38,6 +38,7 @@ cortexkit-role-llm-runner = "=0.10.14"
 cortexkit-role-harness = "=0.1.0"
 cortexkit-usage-steps = "=0.2.7"
 thalamus-harness-opencode = { path = "../../crates/thalamus-harness-opencode" }
+thalamus-holder = { path = "../../crates/thalamus-holder" }
 cortexkit-test-support = "0.1.6"
 async-trait = "0.1"
 libc = "0.2"

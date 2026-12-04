@@ -191,7 +191,7 @@ pub fn previous_log_path(log: &Path) -> PathBuf {
 /// A move that fails (the file held open elsewhere, a permission) must not stop a launch:
 /// the log is then opened for append, as before, and the error is answered beside it for
 /// the caller to log.
-pub fn open_launch_log(path: &Path) -> io::Result<(std::fs::File, Option<io::Error>)> {
+pub(crate) fn open_launch_log(path: &Path) -> io::Result<(std::fs::File, Option<io::Error>)> {
     let previous = previous_log_path(path);
     let kept = match std::fs::rename(path, &previous) {
         Ok(()) => {
@@ -321,7 +321,7 @@ pub fn read_record(path: &Path) -> io::Result<Option<HolderRecord>> {
 /// [`Self::update`], which applies it to the record in memory and writes the whole record
 /// before the next change may start, so two changes made at once never lose either one.
 #[derive(Clone)]
-pub struct RecordWriter {
+pub(crate) struct RecordWriter {
     path: PathBuf,
     record: Arc<Mutex<HolderRecord>>,
 }
@@ -334,6 +334,10 @@ impl RecordWriter {
         }
     }
 
+    #[allow(
+        dead_code,
+        reason = "The writer's callers currently need no access to its path."
+    )]
     pub fn path(&self) -> &Path {
         &self.path
     }

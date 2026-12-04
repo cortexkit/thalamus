@@ -51,7 +51,7 @@ impl PrivateNode {
         let expected = std::fs::metadata(&source).unwrap();
         let actual = std::fs::metadata(&private.image.path).unwrap();
         assert_eq!(actual.len(), expected.len());
-        let digest = thalamus_harness_module::holder::digest::file_digest;
+        let digest = thalamus_harness_module::holder_launch::digest::file_digest;
         let copied_digest = digest(&private.image.path).unwrap();
         assert_eq!(copied_digest, digest(&source).unwrap());
         // The first launch can trigger macOS executable checks. Finish it before any timer.

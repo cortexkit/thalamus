@@ -1,9 +1,9 @@
 //! An in-memory, read-only grant for conformance tests. Not shipped.
 
 use super::Opencode2Host;
-use crate::holder::proxy::ProxyGrant;
 use serde::Serialize;
 use thalamus_harness::process_identity::ProcessIdentity;
+use thalamus_holder::proxy::ProxyGrant;
 
 #[derive(Serialize)]
 pub(crate) struct ReadGrant {

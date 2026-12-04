@@ -30,7 +30,7 @@ pub const STDIN_GRACE: Duration = Duration::from_secs(5);
 
 /// How a line to the host went.
 #[derive(Debug)]
-pub enum Written {
+pub(crate) enum Written {
     Done,
     /// Nothing of it reached the host.
     NotSent(String),
@@ -74,7 +74,7 @@ fn answer_id(line: &str) -> Option<serde_json::Value> {
 }
 
 /// The holder's side of the host's stdin.
-pub struct Rpc {
+pub(crate) struct Rpc {
     stdin: tokio::sync::Mutex<Option<tokio::process::ChildStdin>>,
     /// Set for good by [`Rpc::cut_off`]: a write in progress gives up, and the host's stdin
     /// is closed.
@@ -190,6 +190,10 @@ impl Rpc {
     }
 
     /// Whether the host's stdin is still open.
+    #[allow(
+        dead_code,
+        reason = "Callers know stdin is open from the outcome of a write."
+    )]
     pub async fn open(&self) -> bool {
         self.stdin.lock().await.is_some()
     }
@@ -231,7 +235,7 @@ impl Rpc {
 
 /// Read the host's stdout to its end, handing each line to `record`, cut to
 /// [`RECORD_KEEP`] bytes.
-pub async fn follow(stdout: std::process::ChildStdout, mut record: impl FnMut(String)) {
+pub(crate) async fn follow(stdout: std::process::ChildStdout, mut record: impl FnMut(String)) {
     let Ok(stdout) = tokio::process::ChildStdout::from_std(stdout) else {
         return;
     };

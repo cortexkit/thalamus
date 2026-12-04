@@ -4,7 +4,8 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::Duration;
 use thalamus_harness::process_identity::{proven_gone, windows_forward_pipe};
-use thalamus_harness_module::holder::{self, client, protocol::FromHolder, record};
+use thalamus_harness_module::holder_launch;
+use thalamus_holder::{self as holder, client, protocol::FromHolder, record};
 
 const FIXTURE: &str = "windows::test_process_fixture";
 const ROLE: &str = "THALAMUS_SUPERVISOR_TEST_ROLE";
@@ -38,7 +39,7 @@ fn test_process_fixture() {
                 }),
                 ..Default::default()
             };
-            let launch = holder::launch(&data, &image, &spec, &secret).unwrap();
+            let launch = holder_launch::launch(&data, &image, &spec, &secret).unwrap();
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()

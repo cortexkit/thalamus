@@ -280,7 +280,7 @@ async fn compatibility_candidate_module() {
         pid_file.display(), release.display()));
     let running = dir.path().join("running");
     std::fs::write(&running, "the current build").unwrap();
-    let check = crate::holder::digest::next_instance_adopts_with(
+    let check = crate::holder_launch::digest::next_instance_adopts_with(
         dir.path(),
         &candidate,
         &running,

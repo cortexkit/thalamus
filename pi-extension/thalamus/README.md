@@ -92,7 +92,7 @@ attached, so the extension also asks Pi to shut down.
 
 What an unattached Pi may still do depends on its holder's marker. Every Pi the module
 starts runs under a holder that sets `$THALAMUS_MANAGED_HEAD`
-(`MANAGED_HEAD_VARIABLE` in `crates/thalamus-harness-module/src/holder/process.rs`), and
+(`MANAGED_HEAD_VARIABLE` in `crates/thalamus-holder/src/process.rs`), and
 such a Pi runs nothing while unattached: `before_agent_start` waits for the attach to
 settle and, if the session didn't attach, aborts the run before anything goes to the
 model; the `context` hook refuses a model request with no attached session
@@ -113,7 +113,7 @@ head whose open was refused is retired and stopped.
 
 ### Attaching
 
-A head the module starts runs under a holder (`crates/thalamus-harness-module/src/holder`),
+A head the module starts runs under a holder (`crates/thalamus-holder`),
 which gives Pi the address of its plugin listener in `$THALAMUS_HOLDER_ENDPOINT` and its
 bearer token on an inherited descriptor named by `$THALAMUS_HOLDER_TOKEN_FD`. The
 extension reads the token once at load, before Pi can run a tool, and closes the

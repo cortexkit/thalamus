@@ -522,7 +522,7 @@ pub(crate) const COMMAND_ENVELOPE_BYTES: usize = 4 << 10;
 /// (each image's type and size in bytes) is at most, holder envelope included. Each
 /// image goes in that one line base64-encoded (`delivery_images`), and the text
 /// JSON-escaped. The holder takes no control line longer than
-/// [`crate::holder::protocol::MAX_LINE`], so a delivery whose line would be longer can
+/// [`thalamus_holder::protocol::MAX_LINE`], so a delivery whose line would be longer can
 /// never reach Pi.
 pub(crate) fn delivery_line_bytes<'a>(
     text: &str,
@@ -3340,11 +3340,11 @@ impl Host for PiHeadHost {
     }
 
     /// A hosted Pi takes the message and all its images in one command line, which its
-    /// holder refuses past its line limit ([`crate::holder::protocol::MAX_LINE`]). Such a
+    /// holder refuses past its line limit ([`thalamus_holder::protocol::MAX_LINE`]). Such a
     /// send could never reach Pi.
     fn delivery_too_large(&self, prompt: &str, images: &[(&str, u64)]) -> Option<(u64, u64)> {
         let bytes = delivery_line_bytes(prompt, images.iter().copied());
-        let limit = crate::holder::protocol::MAX_LINE as u64;
+        let limit = thalamus_holder::protocol::MAX_LINE as u64;
         (bytes > limit).then_some((bytes, limit))
     }
 

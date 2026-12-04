@@ -1,4 +1,4 @@
-//! Ending the runs of a host a holder keeps (`crate::holder`), from that host's own
+//! Ending the runs of a host a holder keeps (`thalamus_holder`), from that host's own
 //! evidence alone.
 //!
 //! A run on a holder-managed host ends only from the host: its own turn ending (the
@@ -14,8 +14,8 @@
 //! `host_gone_at_start`, `host_stdin_broken` and `plugin_replaced` are this runner's.
 //! A stop the holder records as requested by the module maps to `runner_shutdown`.
 use super::*;
-use crate::holder::record::ExitReason;
 use std::collections::BTreeSet;
+use thalamus_holder::record::ExitReason;
 
 /// The holder's link closed and its recorded pid and start time are proven gone, and so is
 /// the host's: the keeper stopped the host as its holder died.

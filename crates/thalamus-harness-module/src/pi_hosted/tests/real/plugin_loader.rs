@@ -162,15 +162,15 @@ async fn real_hosted_pi_plugin_loader_launches_the_fixed_entry_and_runs_a_turn()
         open_tests::attached(&rig.f, &rig.session)
     })
     .await;
-    let record = crate::holder::record::read_record(&crate::holder::record::record_path(
-        &crate::holder::holders_dir(&rig.data),
+    let record = thalamus_holder::record::read_record(&thalamus_holder::record::record_path(
+        &thalamus_holder::holders_dir(&rig.data),
         "pi-demo",
     ))
     .unwrap()
     .unwrap();
     assert_eq!(
         record.plugin.digest,
-        crate::holder::digest::content_digest(&loader).unwrap()
+        crate::holder_launch::digest::content_digest(&loader).unwrap()
     );
     let runner = open_tests::runner(&rig.f);
     let core = rig.core();

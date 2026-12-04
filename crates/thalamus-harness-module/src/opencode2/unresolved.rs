@@ -19,13 +19,13 @@
 //! later if the server's event stream shows it.
 
 use super::Opencode2Host;
-use crate::holder::protocol::{OpRecord, OpState};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::Mutex;
 use thalamus_harness_opencode::http::{input_op_id, input_session, ClientError, NotSent};
+use thalamus_holder::protocol::{OpRecord, OpState};
 
 /// How often the watcher reads the server again for inputs still unresolved.
 pub(super) const SETTLE_EVERY: std::time::Duration = std::time::Duration::from_secs(5);

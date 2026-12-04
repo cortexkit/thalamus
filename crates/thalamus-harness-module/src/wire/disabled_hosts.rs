@@ -3,9 +3,10 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use crate::holder::classify::{classify, classify_found, Classification};
-use crate::holder::{compat::Compat, record};
+use crate::holder_launch::compat::Compat;
 use crate::runner::{held_ends::HeldHost, Runner};
+use thalamus_holder::classify::{classify, classify_found, Classification};
+use thalamus_holder::record;
 
 fn private_pi(id: &str) -> bool {
     #[cfg(any(unix, windows))]
@@ -26,7 +27,7 @@ pub(crate) async fn stop(
     runner: &Runner,
     health: &crate::health::Health,
 ) {
-    let dir = crate::holder::holders_dir(root);
+    let dir = thalamus_holder::holders_dir(root);
     let mut disabled = Vec::new();
     if config.opencode2.is_none() {
         let id = crate::opencode2::held::HOST_ID;
@@ -89,7 +90,7 @@ async fn stop_one(
     runner: &Runner,
 ) -> Result<(), crate::Error> {
     let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-    let waited = crate::holder::hello_wait();
+    let waited = thalamus_holder::hello_wait();
     let classified = if let Some(id) = path
         .file_stem()
         .and_then(|id| id.to_str())
@@ -101,11 +102,11 @@ async fn stop_one(
         if found.host_id != id || found.pi.is_none() {
             return Err("not a matching Pi holder record".into());
         }
-        if crate::holder::client::to_replace(compat, &found).is_some()
+        if crate::holder_launch::compat::to_replace(compat, &found).is_some()
             && record::absence(&found) != record::Absence::Gone
         {
             Classification::Live(
-                crate::holder::attached::Attached::attach_to_replace(
+                thalamus_holder::attached::Attached::attach_to_replace(
                     secrets, &found, generation, waited, compat,
                 )
                 .await?,

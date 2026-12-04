@@ -15,7 +15,7 @@
 //!   instance its `exit` notice when the host ends. A `hello` that asks to `confirm` is
 //!   first answered `offered`, the holder's record as it stands, and the holder changes
 //!   nothing until the instance answers `confirm`: the instance checks that it can serve
-//!   the host before it attaches ([`super::compat`]), and an instance that can't simply
+//!   the host before it attaches ([`super::client::AttachPolicy`]), and an instance that can't simply
 //!   closes the connection, leaving the holder's `highest_generation` as it was.
 //! - `stop`, fenced: honoured only at the generation attached now; an earlier one is refused
 //!   `stale_generation`. A module that has not said `hello` at that generation is refused
@@ -394,7 +394,7 @@ pub mod code {
 /// earlier one is unacknowledged, and the other end delays that acknowledgement when it
 /// has nothing to send. A setting that can't be made is left as it was: the connection
 /// still works.
-pub fn send_lines_at_once(stream: &tokio::net::TcpStream) {
+pub(crate) fn send_lines_at_once(stream: &tokio::net::TcpStream) {
     let _ = stream.set_nodelay(true);
 }
 
@@ -419,7 +419,10 @@ pub async fn receive<R: tokio::io::AsyncBufRead + Unpin, M: serde::de::Deseriali
 
 /// [`receive`] with a line no longer than `limit`: no more than `limit` bytes are buffered
 /// before the line is refused.
-pub async fn receive_limited<R: tokio::io::AsyncBufRead + Unpin, M: serde::de::DeserializeOwned>(
+pub(crate) async fn receive_limited<
+    R: tokio::io::AsyncBufRead + Unpin,
+    M: serde::de::DeserializeOwned,
+>(
     reader: &mut R,
     limit: usize,
 ) -> std::io::Result<Option<M>> {
@@ -462,7 +465,7 @@ impl std::error::Error for ControlLineTooLong {}
 /// a whole one: the line is lost and its tail doesn't parse. This reader keeps those bytes
 /// until the rest of the line arrives.
 #[derive(Debug)]
-pub struct LineReader {
+pub(crate) struct LineReader {
     line: Vec<u8>,
     limit: usize,
 }

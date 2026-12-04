@@ -1,6 +1,6 @@
 //! Positive proof of an unwritten line permits one fresh keyed handover.
 use super::Replay;
-use crate::holder::protocol::{OpRecord, OpState};
+use thalamus_holder::protocol::{OpRecord, OpState};
 
 pub(super) enum Next {
     Write,

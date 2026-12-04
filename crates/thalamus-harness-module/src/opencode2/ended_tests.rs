@@ -31,13 +31,13 @@ async fn a_server_that_ended_with_no_module_attached_is_followed_by_a_new_one_in
         &root,
     ));
     // The "server" ends by itself a second after its launch, with no instance attached.
-    let spec = crate::holder::LaunchSpec {
+    let spec = thalamus_holder::LaunchSpec {
         host_id: held::HOST_ID.into(),
         kind: "test".into(),
 
         launch_digest: "sha256:launch".into(),
-        digest_algorithm: Some(crate::holder::digest::ALGORITHM.into()),
-        plugin: crate::holder::record::PluginEntry {
+        digest_algorithm: Some(crate::holder_launch::digest::ALGORITHM.into()),
+        plugin: thalamus_holder::record::PluginEntry {
             digest: "sha256:this-builds-plugin".into(),
             protocols_in_use: [plugin_protocol()].into_iter().collect(),
             ..Default::default()
@@ -47,7 +47,7 @@ async fn a_server_that_ended_with_no_module_attached_is_followed_by_a_new_one_in
     let mut launched = host
         .secrets()
         .unwrap()
-        .launch(&root, &crate::holder::image().unwrap(), &spec)
+        .launch(&root, &crate::holder_launch::image().unwrap(), &spec)
         .await
         .expect("the holder launched");
     std::thread::spawn(move || {
@@ -55,7 +55,7 @@ async fn a_server_that_ended_with_no_module_attached_is_followed_by_a_new_one_in
     });
     let record = tokio::time::timeout(Duration::from_secs(20), async {
         loop {
-            if let Ok(Some(record)) = crate::holder::record::read_record(&host.record_path()) {
+            if let Ok(Some(record)) = thalamus_holder::record::read_record(&host.record_path()) {
                 if record.host.is_some() {
                     return record;
                 }
@@ -79,11 +79,11 @@ async fn a_server_that_ended_with_no_module_attached_is_followed_by_a_new_one_in
         "the holder left before an instance learned of its server's end"
     );
 
-    let mut compat = crate::holder::compat::Compat::this_build();
+    let mut compat = crate::holder_launch::compat::Compat::this_build();
     compat.digests.insert(
         held::HOST_ID.into(),
-        crate::holder::compat::Digests {
-            algorithm: crate::holder::digest::ALGORITHM.into(),
+        crate::holder_launch::compat::Digests {
+            algorithm: crate::holder_launch::digest::ALGORITHM.into(),
             launch: "sha256:launch".into(),
             plugin: "sha256:this-builds-plugin".into(),
         }
@@ -120,7 +120,7 @@ async fn a_server_that_ended_with_no_module_attached_is_followed_by_a_new_one_in
     assert_eq!(
         *reasons.lock().unwrap(),
         [crate::runner::held_ends::reason_of(Some(
-            crate::holder::record::ExitReason::HostExited
+            thalamus_holder::record::ExitReason::HostExited
         ))],
         "the ended server's runs weren't ended once, by its holder's reason"
     );

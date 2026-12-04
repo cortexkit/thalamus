@@ -1,6 +1,7 @@
 use super::*;
-use crate::holder::{compat::Digests, record::HolderRecord};
+use crate::holder_launch::compat::Digests;
 use serde_json::json;
+use thalamus_holder::record::HolderRecord;
 
 fn fixture() -> (tempfile::TempDir, HolderRecord, Compat) {
     let dir = tempfile::tempdir().unwrap();
@@ -10,10 +11,10 @@ fn fixture() -> (tempfile::TempDir, HolderRecord, Compat) {
     let record: HolderRecord = serde_json::from_value(json!({
         "version": 1, "host_id": "opencode2",
         "holder": {"identity": identity, "exe_digest": "image", "protocol": "thalamus-holder/1"},
-        "keeper": {"identity": identity, "protocol": crate::holder::KEEPER_PROTOCOL},
+        "keeper": {"identity": identity, "protocol": thalamus_holder::KEEPER_PROTOCOL},
         "host": {"identity": identity, "kind": "opencode2"},
         "control_endpoint": "127.0.0.1:1", "pin": "pinned-image",
-        "launch_digest": "launch", "digest_algorithm": crate::holder::digest::ALGORITHM,
+        "launch_digest": "launch", "digest_algorithm": crate::holder_launch::digest::ALGORITHM,
         "plugin": {"digest": "plugin", "protocols_in_use": ["opencode2-plugin/1"]},
     }))
     .unwrap();
@@ -21,7 +22,7 @@ fn fixture() -> (tempfile::TempDir, HolderRecord, Compat) {
     compat.digests.insert(
         "opencode2".into(),
         Digests {
-            algorithm: crate::holder::digest::ALGORITHM.into(),
+            algorithm: crate::holder_launch::digest::ALGORITHM.into(),
             launch: "launch".into(),
             plugin: "plugin".into(),
         }
@@ -37,7 +38,7 @@ fn save(dir: &Path, record: &HolderRecord) {
 #[test]
 fn staging_reports_an_unmarked_relay_host_as_replaced_after_draining() {
     let (dir, mut record, mut compat) = fixture();
-    compat.source = Some(crate::holder::digest::source(
+    compat.source = Some(crate::holder_launch::digest::source(
         dir.path(),
         std::sync::Arc::new(crate::config::LaunchConfig {
             opencode2: Some(
@@ -132,7 +133,7 @@ fn staging_restarts_with_an_on_demand_pi_session_missing_from_candidate_digests(
         compat.digests.insert(
             record.host_id.clone(),
             Digests {
-                algorithm: crate::holder::digest::ALGORITHM.into(),
+                algorithm: crate::holder_launch::digest::ALGORITHM.into(),
                 launch: record.launch_digest.clone(),
                 plugin: record.plugin.digest.clone(),
             }

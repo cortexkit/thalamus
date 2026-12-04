@@ -127,7 +127,7 @@ pub(crate) fn step_render(session: &str, report: &serde_json::Value) -> Result<(
 /// `parse`: all of its building is the one part `short`. `holder_body` and
 /// `holder_forward` lie inside `headers`: what the holder in front of the module says
 /// the request spent there, receiving its body and waiting for the module's answer
-/// (`holder::plugin`).
+/// (`thalamus_holder::plugin`).
 const RENDER_PARTS: [&str; 12] = [
     "headers", "body", "parse", "head", "media", "rows", "numbers", "below", "plan", "rides",
     "notes", "tools",

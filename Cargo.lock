@@ -2417,7 +2417,6 @@ dependencies = [
  "cortexkit-usage-steps",
  "fusiform-protocol",
  "futures-util",
- "hmac",
  "http-body-util",
  "hyper",
  "hyper-rustls",
@@ -2439,12 +2438,12 @@ dependencies = [
  "subc-os",
  "subc-protocol",
  "subc-transport",
- "subtle",
  "tempfile",
  "thalamus-harness",
  "thalamus-harness-opencode",
  "thalamus-harness-pi",
  "thalamus-high-water",
+ "thalamus-holder",
  "thalamus-host-supervisor",
  "tokio",
  "tracing",
@@ -2499,6 +2498,34 @@ dependencies = [
  "serde_json",
  "sha2",
  "tempfile",
+]
+
+[[package]]
+name = "thalamus-holder"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "base64",
+ "broca-owner-only",
+ "bytes",
+ "hmac",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "libc",
+ "rand 0.8.7",
+ "rustix",
+ "serde",
+ "serde_json",
+ "sha2",
+ "subtle",
+ "tempfile",
+ "thalamus-harness",
+ "thalamus-harness-opencode",
+ "thalamus-host-supervisor",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

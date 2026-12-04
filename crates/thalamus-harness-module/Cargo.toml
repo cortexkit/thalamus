@@ -6,7 +6,7 @@ publish = false
 description = "Independent supervised harness control and durable callback process"
 
 [features]
-test-support = []
+test-support = ["thalamus-holder/test-support"]
 # Test-only: compiles the runner's named crash points (src/runner/crash_hook.rs), which
 # the llm-runner conformance probe arms through THALAMUS_RUNNER_CRASH_DIR. Shipped
 # builds never enable it, and without it nothing reads that variable.
@@ -48,6 +48,7 @@ cortexkit-role-compaction = { workspace = true }
 cortexkit-tokens = { workspace = true }
 cortexkit-compaction-view = { workspace = true }
 thalamus-host-supervisor = { path = "../thalamus-host-supervisor" }
+thalamus-holder = { path = "../thalamus-holder" }
 thalamus-high-water = { path = "../thalamus-high-water" }
 thalamus-harness = { path = "../thalamus-harness" }
 thalamus-harness-pi = { path = "../thalamus-harness-pi" }
@@ -90,10 +91,6 @@ serde = { workspace = true }
 serde_json = { workspace = true }
 serde_path_to_error = "0.1"
 sha2 = { workspace = true, features = ["compress"] }
-# The holder's control proof (HMAC-SHA256) and its constant-time comparisons of secrets
-# and bearer tokens.
-hmac = "0.12"
-subtle = "2.6"
 hyper-rustls = { workspace = true }
 rustls = { workspace = true }
 # The vault supplies subscriptions and explicitly routed gateway credentials. The
@@ -121,6 +118,7 @@ broca-owner-only = { git = "https://github.com/cortexkit/broca.git", rev = "7595
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation"] }
 
 [dev-dependencies]
+thalamus-holder = { path = "../thalamus-holder", features = ["test-support"] }
 cortexkit-role-agent-data = { workspace = true, features = ["test-vectors"] }
 # The contract's published session_ref vectors, which head-backup stream names
 # are checked against.

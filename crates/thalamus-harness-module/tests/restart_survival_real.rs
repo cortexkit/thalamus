@@ -39,11 +39,11 @@ use subc_transport::{authenticate_client, connection_file, read_frame, write_fra
 use thalamus_harness::process_identity::{
     proven_gone, read_identity, signal_child, signal_process, ProcessIdentity, KILL, TERM,
 };
-use thalamus_harness_module::holder::{
+use thalamus_harness_module::MODULE_ID;
+use thalamus_holder::{
     holders_dir,
     record::{read_record, record_path, ExitReason, HolderRecord},
 };
-use thalamus_harness_module::MODULE_ID;
 use tokio::{
     net::TcpStream,
     time::{sleep, timeout, Instant},

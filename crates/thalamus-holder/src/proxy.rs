@@ -110,7 +110,7 @@ impl std::fmt::Debug for ProxyGrant {
 type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 /// The body of every answer this listener gives.
-pub struct ProxyBody(Pin<Box<dyn Body<Data = Bytes, Error = BoxError> + Send>>);
+pub(crate) struct ProxyBody(Pin<Box<dyn Body<Data = Bytes, Error = BoxError> + Send>>);
 
 impl Body for ProxyBody {
     type Data = Bytes;

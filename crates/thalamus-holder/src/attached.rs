@@ -1,8 +1,7 @@
-//! A module instance's attachment to a holder (`crate::holder`), read by a task of its own:
+//! A module instance's attachment to a holder, read by a task of its own:
 //! the host's events, the plugin's requests, which the instance answers, the answers to the
 //! instance's own requests (a fenced `stop`, a `mutate`), and the `exit` notice when the host
-//! ends. Each held host kind builds on it: the shared OpenCode 2 server
-//! (`crate::opencode2::held`) and each hosted Pi head (`crate::pi_hosted`).
+//! ends. Each held host kind builds on it: the shared OpenCode 2 server and each hosted Pi head.
 
 use super::{
     client::{self as holders, AttachmentWriter, ClientError, Mutation},
@@ -14,9 +13,22 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+/// Secrets and relay grants for the hosts a module attaches to. The holder client asks the
+/// module to read control credentials, remove secrets for a gone holder, and restore or
+/// revoke a host's relay access. For the attachment's exit notice, the module supplies a
+/// callback that revokes the exact grant held when the attachment opened.
+#[async_trait::async_trait]
+pub trait AttachmentSecrets: Sync {
+    async fn credentials(&self, record: &HolderRecord) -> Result<holders::Credentials, String>;
+    async fn delete_holder(&self, host_id: &str) -> bool;
+    async fn restore_relay(&self, record: &HolderRecord, secret: &str) -> Option<bool>;
+    fn relay_revocation(&self, host_id: &str) -> Option<Box<dyn Fn() + Send>>;
+    fn revoke_relay(&self, host_id: &str);
+}
+
 /// What the host's subscriber takes from the holder's buffer of the host's events.
 #[derive(Clone, Debug)]
-pub(crate) enum HeldEvent {
+pub enum HeldEvent {
     /// One event's `data`.
     Event(String),
     /// Read the named session's state, or the host's state in full when no scope is
@@ -25,7 +37,7 @@ pub(crate) enum HeldEvent {
 }
 
 #[derive(Clone)]
-pub(crate) enum EventSink {
+pub enum EventSink {
     OpenCode(super::events::Sender<HeldEvent>),
     Lines(tokio::sync::mpsc::UnboundedSender<HeldEvent>),
 }
@@ -37,7 +49,7 @@ impl From<tokio::sync::mpsc::UnboundedSender<HeldEvent>> for EventSink {
 }
 
 impl EventSink {
-    pub(crate) fn send(&self, event: HeldEvent) {
+    pub fn send(&self, event: HeldEvent) {
         match self {
             Self::Lines(sender) => {
                 let _ = sender.send(event);
@@ -57,7 +69,7 @@ impl EventSink {
 
 /// Why an attachment ended.
 #[derive(Clone, Debug)]
-pub(crate) enum End {
+pub enum End {
     /// The holder reported the host's end.
     Exit(ExitNotice),
     /// The connection to the holder ended with no such report: the holder died, stopped
@@ -68,7 +80,7 @@ pub(crate) enum End {
 
 /// How the host's plugin requests are answered: by path, headers and JSON body, with
 /// the status and JSON answer. Loader reports travel in the headers, not the body.
-pub(crate) type PluginAnswerer = Arc<
+pub type PluginAnswerer = Arc<
     dyn Fn(
             String,
             Vec<(String, String)>,
@@ -89,7 +101,7 @@ struct Replies {
 }
 
 /// An attachment to a holder at one generation.
-pub(crate) struct Attached {
+pub struct Attached {
     /// The holder's record as it attached.
     pub record: HolderRecord,
     pub generation: u64,
@@ -117,7 +129,7 @@ impl Drop for Attached {
 
 impl Attached {
     #[cfg(feature = "test-support")]
-    pub(crate) async fn read_grant_for_test(&self) -> Result<ProxyGrant, String> {
+    pub async fn read_grant_for_test(&self) -> Result<ProxyGrant, String> {
         let grant = self
             .read_grant_for_test
             .get_or_try_init(|| async {
@@ -135,8 +147,8 @@ impl Attached {
             .await?;
         Ok(grant.clone())
     }
-    #[cfg(all(test, feature = "test-support", debug_assertions))]
-    pub(crate) async fn refuse_prompts_for_test(&self) -> Result<(), String> {
+    #[cfg(all(feature = "test-support", debug_assertions))]
+    pub async fn refuse_prompts_for_test(&self) -> Result<(), String> {
         let id = self
             .writer
             .lock()
@@ -155,9 +167,9 @@ impl Attached {
         }
     }
 
-    #[cfg(all(test, feature = "test-support"))]
+    #[cfg(feature = "test-support")]
     #[cfg(unix)]
-    pub(crate) async fn close_stdin_for_test(&self) {
+    pub async fn close_stdin_for_test(&self) {
         let id = self
             .writer
             .lock()
@@ -172,19 +184,19 @@ impl Attached {
         assert_eq!(answer["closed"], true);
     }
     /// Attach to the holder `record` names, reading its secret from Claustrum, as this module
-    /// instance at `generation`, waiting at most `wait` ([`crate::holder::hello_wait`]), and
+    /// instance at `generation`, waiting at most `wait` ([`crate::hello_wait`]), and
     /// subscribe to the host's events from a full catch-up. Events go to `events`, and
     /// plugin requests are answered by `plugin`. The holder's record as it stands at the
     /// `hello` must pass `compat`: a holder this build can't serve is left unattached, with
     /// its `highest_generation` as it was.
-    pub(crate) async fn attach(
-        secrets: &crate::module_secrets::Secrets,
+    pub async fn attach(
+        secrets: &dyn AttachmentSecrets,
         record: &HolderRecord,
         generation: u64,
         wait: std::time::Duration,
         events: impl Into<EventSink>,
         plugin: Option<PluginAnswerer>,
-        compat: &super::compat::Compat,
+        compat: &dyn holders::AttachPolicy,
     ) -> Result<Self, String> {
         Self::attach_for(
             secrets,
@@ -202,12 +214,12 @@ impl Attached {
     /// [`Self::attach`] to a host this build is to replace
     /// ([`super::client::to_replace`]), only to stop it: its events are dropped, and its
     /// plugin's requests are answered `503 recovering`.
-    pub(crate) async fn attach_to_replace(
-        secrets: &crate::module_secrets::Secrets,
+    pub async fn attach_to_replace(
+        secrets: &dyn AttachmentSecrets,
         record: &HolderRecord,
         generation: u64,
         wait: std::time::Duration,
-        compat: &super::compat::Compat,
+        compat: &dyn holders::AttachPolicy,
     ) -> Result<Self, String> {
         let (events, _dropped) = tokio::sync::mpsc::unbounded_channel();
         Self::attach_for(
@@ -225,13 +237,13 @@ impl Attached {
 
     #[allow(clippy::too_many_arguments)]
     async fn attach_for(
-        secrets: &crate::module_secrets::Secrets,
+        secrets: &dyn AttachmentSecrets,
         record: &HolderRecord,
         generation: u64,
         wait: std::time::Duration,
         events: EventSink,
         plugin: Option<PluginAnswerer>,
-        compat: &super::compat::Compat,
+        compat: &dyn holders::AttachPolicy,
         to_replace: bool,
     ) -> Result<Self, String> {
         let credentials = secrets
@@ -240,7 +252,7 @@ impl Attached {
             .map_err(|error| format!("the holder's secret can't be read: {error}"))?;
         // The start's preflight already waited the hello bound on this holder, which didn't
         // answer: it is Unknown now, and the re-ask sends a real `hello`.
-        if compat.silent.take(record) {
+        if compat.take_silent(record) {
             return Err(format!(
                 "holder {} didn't answer the start's compatibility check within {wait:?}",
                 record.holder.identity.pid
@@ -283,7 +295,11 @@ impl Attached {
             writer.clone(),
             replies.clone(),
             ended_sender,
-            (events, secrets.relay_grant(&record.host_id)),
+            ReadContext {
+                events,
+                revoke_relay: secrets.relay_revocation(&record.host_id),
+                execute_routes: compat.execute_routes(),
+            },
             plugin,
         ));
         Ok(Self {
@@ -301,12 +317,12 @@ impl Attached {
     }
 
     /// Why the attachment ended, once it has.
-    pub(crate) fn ended(&self) -> Option<End> {
+    pub fn ended(&self) -> Option<End> {
         self.ended.borrow().clone()
     }
 
     /// Until the attachment ends, at most `within`: why it ended.
-    pub(crate) async fn end(&self, within: std::time::Duration) -> Option<End> {
+    pub async fn end(&self, within: std::time::Duration) -> Option<End> {
         let mut ended = self.ended.clone();
         let found = tokio::time::timeout(within, ended.wait_for(Option::is_some))
             .await
@@ -318,7 +334,7 @@ impl Attached {
 
     /// Why the attachment ended, once it has, however long that takes.
     #[cfg(any(unix, windows))]
-    pub(crate) async fn wait_end(&self) -> End {
+    pub async fn wait_end(&self) -> End {
         let mut ended = self.ended.clone();
         let found = ended
             .wait_for(Option::is_some)
@@ -362,7 +378,7 @@ impl Attached {
     }
 
     /// Read an op's record only; never write to the host.
-    pub(crate) async fn op(&self, op_id: &str) -> Result<Option<OpRecord>, String> {
+    pub async fn op(&self, op_id: &str) -> Result<Option<OpRecord>, String> {
         let id = self
             .writer
             .lock()
@@ -389,11 +405,7 @@ impl Attached {
     /// done, and work the holder held back behind it may run. Answers the op's record as
     /// it stands after (an op not yet `unknown` is left as it was), or `None` when the
     /// holder holds no such op.
-    pub(crate) async fn resolve(
-        &self,
-        op_id: &str,
-        outcome: Value,
-    ) -> Result<Option<OpRecord>, String> {
+    pub async fn resolve(&self, op_id: &str, outcome: Value) -> Result<Option<OpRecord>, String> {
         let id = self
             .writer
             .lock()
@@ -418,7 +430,7 @@ impl Attached {
     /// Ask the holder to stop the host, fenced at this attachment's generation: the
     /// holder gives it its configured polite phase before the keeper's forced ladder,
     /// and the holder's `exit` notice follows.
-    pub(crate) async fn stop(&self, reason: &str) -> Result<(), String> {
+    pub async fn stop(&self, reason: &str) -> Result<(), String> {
         let mut writer = self.writer.lock().await;
         self.replies
             .lock()
@@ -438,7 +450,7 @@ impl Attached {
     /// Send `mutation` at this attachment's generation, and its op record once it is done
     /// or `unknown`, at most `within` from now. A refusal keeps the holder's code, so the
     /// caller can tell work held back behind an `unknown` op from any other failure.
-    pub(crate) async fn mutate(
+    pub async fn mutate(
         &self,
         mutation: Mutation,
         within: std::time::Duration,
@@ -467,7 +479,7 @@ impl Attached {
 
 /// Why [`Attached::mutate`] has no op record to answer.
 #[derive(Debug)]
-pub(crate) enum MutateError {
+pub enum MutateError {
     /// The holder refused the mutation, with its code.
     Refused { code: String, message: String },
     /// The mutation or its answer was lost on the way.
@@ -483,16 +495,23 @@ impl std::fmt::Display for MutateError {
     }
 }
 
+struct ReadContext {
+    events: EventSink,
+    revoke_relay: Option<Box<dyn Fn() + Send>>,
+    execute_routes: &'static [&'static str],
+}
+
 /// Read the holder's messages until the connection ends.
 async fn read(
     mut reader: holders::AttachmentReader,
     writer: Arc<tokio::sync::Mutex<AttachmentWriter>>,
     replies: Arc<Mutex<Replies>>,
     ended: tokio::sync::watch::Sender<Option<End>>,
-    (events, grant): (
-        EventSink,
-        Option<Arc<crate::vault_relay::capability::Capability>>,
-    ),
+    ReadContext {
+        events,
+        revoke_relay,
+        execute_routes,
+    }: ReadContext,
     plugin: Option<PluginAnswerer>,
 ) {
     let lost = |why: String| {
@@ -536,7 +555,7 @@ async fn read(
                 let (writer, plugin) = (writer.clone(), plugin.clone());
                 tokio::spawn(async move {
                     let (status, answer) = match resent
-                        .then(|| resent_answer(&method, &path, &body))
+                        .then(|| resent_answer(execute_routes, &method, &path, &body))
                     {
                         Some(Some(answer)) => {
                             tracing::warn!(target: "holder", %path,
@@ -559,8 +578,8 @@ async fn read(
                 message,
             })) => reply(id, Err(ClientError::Refused { code, message })),
             Ok(Some(FromHolder::Exit(notice))) => {
-                if let Some(grant) = &grant {
-                    grant.revoke();
+                if let Some(revoke) = &revoke_relay {
+                    revoke();
                 }
                 let requested = replies
                     .lock()
@@ -635,7 +654,7 @@ fn log_exit(notice: &ExitNotice, requested: Option<std::time::Instant>) {
 #[cfg(all(test, unix))]
 mod exit_log_tests {
     use super::*;
-    use crate::holder::record::ExitReason;
+    use crate::record::ExitReason;
 
     type LogEvents = Vec<(tracing::Level, HashMap<String, String>)>;
 
@@ -709,15 +728,15 @@ mod exit_log_tests {
 /// call key is held back: there is no key to look up a durable call record, so repeating
 /// the call could run it twice. It is answered as a call that may have run. Every other
 /// request uses the route's normal handling, including any replay checks there.
-fn resent_answer(method: &str, path: &str, body: &str) -> Option<(u16, Value)> {
+fn resent_answer(
+    execute_routes: &[&str],
+    method: &str,
+    path: &str,
+    body: &str,
+) -> Option<(u16, Value)> {
     use base64::Engine;
     let route = path.split('?').next().unwrap_or_default();
-    if method != "POST"
-        || !matches!(
-            route,
-            crate::opencode2::endpoint::TOOLS_EXECUTE | crate::bridge::shim_v4::PI_TOOLS_EXECUTE
-        )
-    {
+    if method != "POST" || !execute_routes.contains(&route) {
         return None;
     }
     let value = base64::engine::general_purpose::STANDARD
@@ -788,12 +807,17 @@ mod tests {
     fn only_a_resent_execute_with_no_call_key_is_held_back() {
         let keyless = body(json!({"call_id": "call_1", "tool": "bash", "args": {}}));
         let keyed = body(json!({"call_id": "call_1", "call_key": "msg_1/call_1", "tool": "bash"}));
-        for route in ["/oc2/tools/execute", "/pi/tools/execute"] {
-            let (status, answer) = resent_answer("POST", route, &keyless).expect(route);
+        let execute_routes = ["/oc2/tools/execute", "/pi/tools/execute"];
+        for route in execute_routes {
+            let (status, answer) =
+                resent_answer(&execute_routes, "POST", route, &keyless).expect(route);
             assert_eq!(status, 200);
             assert_eq!(answer["result"]["outcome"], "outcome_unknown", "{answer}");
             assert_eq!(answer["result"]["code"], "request_resent", "{answer}");
-            assert!(resent_answer("POST", route, &keyed).is_none(), "{route}");
+            assert!(
+                resent_answer(&execute_routes, "POST", route, &keyed).is_none(),
+                "{route}"
+            );
         }
         for route in [
             "/oc2/tools/wait",
@@ -802,8 +826,11 @@ mod tests {
             "/pi/step",
             "/pi/open",
         ] {
-            assert!(resent_answer("POST", route, &keyless).is_none(), "{route}");
+            assert!(
+                resent_answer(&execute_routes, "POST", route, &keyless).is_none(),
+                "{route}"
+            );
         }
-        assert!(resent_answer("GET", "/oc2/tools/execute", "").is_none());
+        assert!(resent_answer(&execute_routes, "GET", "/oc2/tools/execute", "").is_none());
     }
 }

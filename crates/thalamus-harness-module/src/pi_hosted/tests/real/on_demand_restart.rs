@@ -58,8 +58,8 @@ async fn real_pi_session_turn_survives_module_restart() {
     rig.requested(marker).await;
     let session = runner.session(&reference).unwrap().unwrap();
     let generation = session.host.as_ref().unwrap().host.id.0.clone();
-    let path = crate::holder::record::record_path(
-        &crate::holder::holders_dir(&rig.data),
+    let path = thalamus_holder::record::record_path(
+        &thalamus_holder::holders_dir(&rig.data),
         &session
             .launch
             .private_host_paths
@@ -67,7 +67,9 @@ async fn real_pi_session_turn_survives_module_restart() {
             .unwrap()
             .holder_id,
     );
-    let holder = crate::holder::record::read_record(&path).unwrap().unwrap();
+    let holder = thalamus_holder::record::read_record(&path)
+        .unwrap()
+        .unwrap();
     assert_eq!(holder.pi.as_ref().unwrap().head, session.key);
     assert_eq!(holder.pi.as_ref().unwrap().launch_token_hash, generation);
     let pi = holder.host.as_ref().unwrap().identity.clone();
@@ -94,7 +96,7 @@ async fn real_pi_session_turn_survives_module_restart() {
     assert_eq!(open_tests::listed_plan_calls(&rig.f), 0);
     assert_eq!(read_identity(pi.pid).unwrap(), Some(pi));
     assert_eq!(
-        crate::holder::record::read_record(&path)
+        thalamus_holder::record::read_record(&path)
             .unwrap()
             .unwrap()
             .holder,

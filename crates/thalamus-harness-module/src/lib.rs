@@ -31,7 +31,7 @@ pub fn supervisor_entry() -> Option<i32> {
 pub fn supervisor_entry() -> Option<i32> {
     thalamus_host_supervisor::windows_supervisor_entry(
         &supervisor_build_identity(),
-        holder::windows_keeper_entry,
+        thalamus_holder::windows_keeper_entry,
     )
 }
 
@@ -59,7 +59,7 @@ pub mod harness_move_command;
 pub(crate) mod head_tools;
 pub mod health;
 pub mod high_water;
-pub mod holder;
+pub mod holder_launch;
 pub(crate) mod host_db;
 pub mod management;
 mod module_identity;

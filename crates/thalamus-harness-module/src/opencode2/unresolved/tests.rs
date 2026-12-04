@@ -179,7 +179,7 @@ struct Rig {
     markers: PathBuf,
     ledger: crate::management::SharedLedger,
     host: Arc<Opencode2Host>,
-    record: crate::holder::record::HolderRecord,
+    record: thalamus_holder::record::HolderRecord,
 }
 
 impl Rig {
@@ -219,7 +219,7 @@ impl Rig {
         );
         #[cfg(unix)]
         let search_path = ("PATH".to_owned(), "/usr/bin:/bin".to_owned());
-        let spec = crate::holder::LaunchSpec {
+        let spec = thalamus_holder::LaunchSpec {
             host_id: held::HOST_ID.into(),
             kind: "test".into(),
             program: std::env::current_exe().unwrap(),
@@ -236,7 +236,7 @@ impl Rig {
             ]
             .into(),
             env_clear: true,
-            control: Some(crate::holder::host_calls::ControlSpec {
+            control: Some(thalamus_holder::host_calls::ControlSpec {
                 username: "opencode".into(),
                 password_variable: PASSWORD.into(),
                 events_path: None,
@@ -246,7 +246,7 @@ impl Rig {
         let mut launched = host
             .secrets()
             .unwrap()
-            .launch(&root, &crate::holder::image().unwrap(), &spec)
+            .launch(&root, &crate::holder_launch::image().unwrap(), &spec)
             .await
             .expect("the holder launched");
         std::thread::spawn(move || {
@@ -254,7 +254,8 @@ impl Rig {
         });
         let record = tokio::time::timeout(Duration::from_secs(20), async {
             loop {
-                if let Ok(Some(record)) = crate::holder::record::read_record(&host.record_path()) {
+                if let Ok(Some(record)) = thalamus_holder::record::read_record(&host.record_path())
+                {
                     if record.host.is_some() {
                         return record;
                     }
@@ -272,7 +273,7 @@ impl Rig {
             Duration::from_secs(10),
             events,
             None,
-            &crate::holder::compat::Compat::this_build(),
+            &crate::holder_launch::compat::Compat::this_build(),
         )
         .await
         .expect("attached to the holder");
@@ -344,7 +345,7 @@ impl Rig {
             Duration::from_secs(10),
             events,
             None,
-            &crate::holder::compat::Compat::this_build(),
+            &crate::holder_launch::compat::Compat::this_build(),
         )
         .await
         .unwrap();
@@ -447,7 +448,7 @@ async fn a_lost_input_is_resolved_from_the_server_and_the_sessions_inputs_go_on(
         Duration::from_secs(10),
         events,
         None,
-        &crate::holder::compat::Compat::this_build(),
+        &crate::holder_launch::compat::Compat::this_build(),
     )
     .await
     .expect("attached to the holder again");

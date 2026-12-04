@@ -506,7 +506,7 @@ pub(crate) fn open_runner(
     health: &Arc<Health>,
     connection_file_path: &std::path::Path,
     nonce: Option<&subc_os::LaunchNonce>,
-    compat: &Arc<crate::holder::compat::Compat>,
+    compat: &Arc<crate::holder_launch::compat::Compat>,
     secrets: &crate::module_secrets::Secrets,
     config: &crate::config::LaunchConfig,
     upgrade: Arc<crate::runner::daemon_upgrade::Upgrade>,
@@ -703,7 +703,7 @@ async fn start_pi(
     nonce: Option<&subc_os::LaunchNonce>,
     vault: Option<crate::vault_relay::HostVault>,
     generation: u64,
-    compat: Arc<crate::holder::compat::Compat>,
+    compat: Arc<crate::holder_launch::compat::Compat>,
     secrets: crate::module_secrets::Secrets,
 ) -> Result<Pi, Error> {
     #[cfg(test)]
@@ -764,7 +764,7 @@ async fn start_pi(
     _nonce: Option<&subc_os::LaunchNonce>,
     vault: Option<crate::vault_relay::HostVault>,
     generation: u64,
-    compat: Arc<crate::holder::compat::Compat>,
+    compat: Arc<crate::holder_launch::compat::Compat>,
     secrets: crate::module_secrets::Secrets,
 ) -> Result<Pi, Error> {
     #[cfg(test)]
@@ -790,20 +790,20 @@ async fn start_pi(
 /// What this build serves of the hosts earlier instances left under holders in the module
 /// data folder `root`, and the digests its configuration there gives each of them: a held
 /// host launched with other settings or another plugin isn't adopted
-/// ([`crate::holder::digest`]).
+/// ([`crate::holder_launch::digest`]).
 pub(crate) fn start_compat(
     root: &std::path::Path,
     config: Arc<crate::config::LaunchConfig>,
-) -> crate::holder::compat::Compat {
+) -> crate::holder_launch::compat::Compat {
     #[cfg(test)]
     if let Some(compat) = startup_compat_tests::computed(root) {
         return compat;
     }
-    let mut compat = crate::holder::compat::Compat::this_build();
+    let mut compat = crate::holder_launch::compat::Compat::this_build();
     compat.opencode2_launch =
         crate::opencode2::auth_plugins::expectation(root, config.opencode2.as_ref());
-    let source = crate::holder::digest::source(root, config);
-    compat.digests = crate::holder::digest::expectations(&source);
+    let source = crate::holder_launch::digest::source(root, config);
+    compat.digests = crate::holder_launch::digest::expectations(&source);
     compat.source = Some(source);
     compat
 }
@@ -812,9 +812,9 @@ pub(crate) fn start_compat(
 /// silent (`silent`), so adoption doesn't wait the hello bound on them a second time.
 fn held_compat(
     root: &std::path::Path,
-    silent: &crate::holder::compat::SilentHolders,
+    silent: &crate::holder_launch::compat::SilentHolders,
     config: Arc<crate::config::LaunchConfig>,
-) -> crate::holder::compat::Compat {
+) -> crate::holder_launch::compat::Compat {
     let mut compat = start_compat(root, config);
     compat.silent = silent.clone();
     compat
@@ -835,16 +835,16 @@ fn flag_held_settings(health: &Health, flagged: &std::collections::BTreeMap<Stri
 }
 
 async fn blocking_compat(
-    compute: impl FnOnce() -> crate::holder::compat::Compat + Send + 'static,
-) -> Result<crate::holder::compat::Compat, Error> {
+    compute: impl FnOnce() -> crate::holder_launch::compat::Compat + Send + 'static,
+) -> Result<crate::holder_launch::compat::Compat, Error> {
     Ok(tokio::task::spawn_blocking(compute).await?)
 }
 
 async fn prepare_compat(
     root: &std::path::Path,
-    silent: &crate::holder::compat::SilentHolders,
+    silent: &crate::holder_launch::compat::SilentHolders,
     config: Arc<crate::config::LaunchConfig>,
-) -> Result<crate::holder::compat::Compat, Error> {
+) -> Result<crate::holder_launch::compat::Compat, Error> {
     let root = root.to_owned();
     let silent = silent.clone();
     // Executable and plugin hashing must not block the task polling the control loop.
@@ -857,13 +857,13 @@ pub(crate) struct CompatibleStart {
     pub store: Arc<SqliteStore>,
     pub ledger: SharedLedger,
     pub root: PathBuf,
-    pub compat: Arc<crate::holder::compat::Compat>,
+    pub compat: Arc<crate::holder_launch::compat::Compat>,
 }
 
 /// Run the start's compatibility preflight ([`crate::preflight`]) until it passes, then open
 /// the store. While it refuses, the instance stays up and serves nothing: health names the
 /// refusal, a runner request is refused transient, and the preflight runs again every
-/// re-ask interval ([`crate::holder::reask_every`]), so the instance goes on once, say,
+/// re-ask interval ([`thalamus_holder::reask_every`]), so the instance goes on once, say,
 /// the holders it can't serve have ended. `None` when a drain notice came before the
 /// preflight passed: the instance then exits without opening the store.
 async fn open_once_compatible(
@@ -871,7 +871,7 @@ async fn open_once_compatible(
     health: &Arc<Health>,
     drain: &crate::drain::Drain,
     serving: &tokio::sync::watch::Sender<Serving>,
-    silent: &crate::holder::compat::SilentHolders,
+    silent: &crate::holder_launch::compat::SilentHolders,
     secrets: &crate::module_secrets::Snapshot,
     config: Arc<crate::config::LaunchConfig>,
 ) -> Option<Result<CompatibleStart, Error>> {
@@ -880,8 +880,8 @@ async fn open_once_compatible(
         health,
         drain,
         serving,
-        crate::holder::hello_wait(),
-        crate::holder::reask_every(),
+        thalamus_holder::hello_wait(),
+        thalamus_holder::reask_every(),
         silent,
         secrets,
         config,
@@ -900,11 +900,11 @@ pub(crate) async fn open_compatible_within(
     serving: &tokio::sync::watch::Sender<Serving>,
     wait: Duration,
     reask: Duration,
-    silent: &crate::holder::compat::SilentHolders,
+    silent: &crate::holder_launch::compat::SilentHolders,
     secrets: &crate::module_secrets::Snapshot,
     config: Arc<crate::config::LaunchConfig>,
 ) -> Option<Result<CompatibleStart, Error>> {
-    let mut prepared: Option<Arc<crate::holder::compat::Compat>> = None;
+    let mut prepared: Option<Arc<crate::holder_launch::compat::Compat>> = None;
     loop {
         if drain.notice().is_some() {
             return None;
@@ -1024,7 +1024,7 @@ mod startup_compat_tests;
 /// last recorded, which can be below a generation a later instance attached its holders
 /// at. A record that can't be read names no generation.
 pub(crate) fn attach_generation(root: &std::path::Path, epoch: u64) -> u64 {
-    let dir = crate::holder::holders_dir(root);
+    let dir = thalamus_holder::holders_dir(root);
     let highest = std::fs::read_dir(&dir)
         .into_iter()
         .flatten()
@@ -1036,7 +1036,7 @@ pub(crate) fn attach_generation(root: &std::path::Path, epoch: u64) -> u64 {
                     .file_name()
                     .is_some_and(|name| !name.to_string_lossy().starts_with('.'))
         })
-        .filter_map(|path| crate::holder::record::read_record(&path).ok().flatten())
+        .filter_map(|path| thalamus_holder::record::read_record(&path).ok().flatten())
         .map(|record| record.highest_generation)
         .max();
     match highest {
@@ -1053,13 +1053,13 @@ mod generation_tests {
     fn an_instance_attaches_above_every_holders_generation_and_its_lease_epoch() {
         let root = tempfile::tempdir().unwrap();
         assert_eq!(super::attach_generation(root.path(), 5), 5);
-        let dir = crate::holder::holders_dir(root.path());
-        crate::holder::record::private_dir(&dir).unwrap();
+        let dir = thalamus_holder::holders_dir(root.path());
+        thalamus_holder::record::private_dir(&dir).unwrap();
         let identity = thalamus_harness::process_identity::read_identity(std::process::id())
             .unwrap()
             .unwrap();
         for (host, highest) in [("opencode2", 7u64), ("pi-demo", 3)] {
-            let record: crate::holder::record::HolderRecord = serde_json::from_value(serde_json::json!({
+            let record: thalamus_holder::record::HolderRecord = serde_json::from_value(serde_json::json!({
                 "version": 1, "host_id": host,
                 "holder": {"identity": identity, "exe_digest": "image", "protocol": "thalamus-holder/1"},
                 "control_endpoint": "127.0.0.1:1", "pin": "pinned-image",
@@ -1067,8 +1067,8 @@ mod generation_tests {
                 "highest_generation": highest,
             }))
             .unwrap();
-            crate::holder::record::write_record(
-                &crate::holder::record::record_path(&dir, host),
+            thalamus_holder::record::write_record(
+                &thalamus_holder::record::record_path(&dir, host),
                 &record,
             )
             .unwrap();
@@ -1092,7 +1092,7 @@ async fn run_inner(
     );
     // The path the daemon launches this module from, before a deploy can replace it: a
     // restart's stop asks the build placed there whether it adopts the held hosts.
-    crate::holder::digest::note_placed_image();
+    crate::holder_launch::digest::note_placed_image();
     // Only the initial connection can use the inherited registration channel or nonce.
     let registered_channel = inherited.is_some();
     // Cache the fallback nonce before any child can inherit its one-read pipe.
@@ -1132,7 +1132,7 @@ async fn run_inner(
     let signal = Arc::new(crate::runner::daemon_upgrade::Upgrade::default());
     let (serving, _) = tokio::sync::watch::channel(Serving::Starting);
     // The holders the start's preflight found silent, which its adoption doesn't wait on again.
-    let silent = crate::holder::compat::SilentHolders::default();
+    let silent = crate::holder_launch::compat::SilentHolders::default();
     let root = module_data_root(&storage_descriptor(&ack)?)?;
     let deployment = crate::config::config_path(&root);
     let mut control = upgrade::Control::new(
@@ -1259,7 +1259,7 @@ async fn run_inner(
                     // Keep a pinned executable an earlier build's holder or its host's
                     // parent process (the keeper) may still be running from.
                     let in_use =
-                        crate::holder::record::pins_in_use(&crate::holder::holders_dir(&root));
+                        thalamus_holder::record::pins_in_use(&thalamus_holder::holders_dir(&root));
                     if let Err(error) = thalamus_host_supervisor::pin_self_executable(
                         &root.join("host-supervisor"),
                         &crate::supervisor_build_identity(),
@@ -1589,13 +1589,14 @@ async fn run_inner(
     };
     let row = match crate::drain::row(reason, carry_containment && !startup_failed) {
         crate::drain::Row::KeepHosts => {
-            let bound = crate::holder::digest::NEXT_BUILD_CHECK_BOUND
+            let bound = crate::holder_launch::digest::NEXT_BUILD_CHECK_BOUND
                 .min(stop_deadline.saturating_duration_since(tokio::time::Instant::now()) / 2);
             let adopts = match storage_descriptor(&ack)
                 .and_then(|descriptor| module_data_root(&descriptor))
             {
                 Ok(root) => {
-                    crate::holder::digest::next_instance_adopts(&root, bound, config.clone()).await
+                    crate::holder_launch::digest::next_instance_adopts(&root, bound, config.clone())
+                        .await
                 }
                 Err(error) => Err(format!("the module data folder isn't known: {error}")),
             };
@@ -1832,7 +1833,7 @@ pub(crate) async fn stop_held_together(
 const HOST_STOP_RESERVE: std::time::Duration =
     crate::routing::DRAIN_BUDGET.saturating_add(std::time::Duration::from_secs(5));
 const _: () = {
-    let pi = crate::holder::rpc::STDIN_GRACE
+    let pi = thalamus_holder::rpc::STDIN_GRACE
         .saturating_add(thalamus_host_supervisor::KEEPER_GRACE)
         .saturating_add(thalamus_host_supervisor::REAP_MARGIN)
         .saturating_add(thalamus_host_supervisor::NOTICE_MARGIN);
@@ -3241,7 +3242,7 @@ mod runner_wire_tests {
                     .wait_while(lock.lock().unwrap(), |open| !*open)
                     .unwrap();
                 finished.store(true, std::sync::atomic::Ordering::SeqCst);
-                crate::holder::compat::Compat::this_build()
+                crate::holder_launch::compat::Compat::this_build()
             });
             // As at startup, both futures are polled by the same task.
             let (served, prepared) = tokio::join!(

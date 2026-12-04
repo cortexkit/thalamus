@@ -494,7 +494,7 @@ async fn fleet_changed_opencode_plugin_replaces_only_the_server_and_a_pi_turn_go
     }
     assert_eq!(
         after.plugin.digest,
-        thalamus_harness_module::holder::digest::content_digest(&plugin).unwrap()
+        thalamus_harness_module::holder_launch::digest::content_digest(&plugin).unwrap()
     );
     let result = ended(&rig, "opencode2", "plugin-change", &oc_run).await;
     assert_eq!(result["state"], "interrupted", "{result}");
@@ -590,7 +590,7 @@ async fn fleet_changed_pi_extension_replaces_only_the_pi_and_an_opencode_turn_go
     }
     assert_eq!(
         after.plugin.digest,
-        thalamus_harness_module::holder::digest::content_digest(&extension).unwrap()
+        thalamus_harness_module::holder_launch::digest::content_digest(&extension).unwrap()
     );
     let result = ended(&rig, "pi", &session, &pi_run).await;
     assert_eq!(result["state"], "interrupted", "{result}");

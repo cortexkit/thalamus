@@ -1,0 +1,41 @@
+[package]
+name = "thalamus-holder"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Host holder process, control protocol and client for thalamus"
+
+[features]
+test-support = []
+
+[dependencies]
+async-trait = { workspace = true }
+base64 = "0.22"
+bytes = { workspace = true }
+# The control proof and its constant-time comparisons of secrets and bearer tokens.
+hmac = "0.12"
+http-body-util = { workspace = true }
+hyper = { workspace = true }
+hyper-util = { workspace = true }
+rand = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+subtle = "2.6"
+thalamus-harness = { path = "../thalamus-harness" }
+thalamus-harness-opencode = { path = "../thalamus-harness-opencode" }
+thalamus-host-supervisor = { path = "../thalamus-host-supervisor" }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+rustix = { version = "1", features = ["fs"] }
+
+[target.'cfg(windows)'.dependencies]
+broca-owner-only = { git = "https://github.com/cortexkit/broca.git", rev = "75959eec1d6bb3c07f22c91cb09a1244f919fda2" }
+
+[dev-dependencies]
+tempfile = { workspace = true }
+tokio = { workspace = true, features = ["test-util"] }
+tracing-subscriber = "0.3"

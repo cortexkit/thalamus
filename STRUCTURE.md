@@ -23,6 +23,7 @@ A map of the repository, where new code belongs, and the checks a change must pa
 | Crate | What it holds |
 |---|---|
 | `thalamus-harness-module` | The `ck-thalamus-harness` binary: the `thalamus-harness` module and its [operator commands](docs/module-surface.md#1-command-line). |
+| `thalamus-holder` | One holder process per OpenCode 2 server and hosted Pi head, with a control protocol, host-call and plugin listeners, and the module's attachment to it (`attached.rs`). The module binary re-executes itself to run the holder. |
 | `thalamus-harness` | Host-independent parts: shared harness types, the delivery ledger and the runner's base chain (`ledger.rs`, `schema.sql`), process identity, session-event v1 types and vectors, and compatibility with stored agent-data records. |
 | `thalamus-harness-opencode` | Prepares private OpenCode 2 servers for their holders and checks readiness (`host`); provides the OpenCode 2 API client (`v2`, over the loopback client in `http`). |
 | `thalamus-harness-pi` | Prepares Pi launches for holders and provides the read-only session journal reader (`content`). The module owns the hosted Pi RPC client. |
@@ -39,7 +40,7 @@ Inside `crates/thalamus-harness-module/src/`:
 | `runner_assembly.rs` | Constructs the runner and installs the host-backed readers and journal checks it needs even when the live host is unavailable. |
 | `neutral/`, `runner/compaction.rs`, `compaction/` | The compaction contract: per-host entry mapping, Setup, notices, rides, views, render plans. |
 | `opencode2.rs`, `opencode2/` | The OpenCode 2 host: the default server and an optional separate server for worker sessions, their message intake drivers, plugin endpoints, native content reader (`content.rs`), and fork adapter (`fork.rs`). |
-| `holder.rs`, `holder/` | Holders: one process per OpenCode 2 server and hosted Pi, with a control protocol, host-call and plugin listeners, and the module's attachment to it (`holder/attached.rs`). |
+| `holder_launch.rs`, `holder_launch/` | The module's holder launch wiring, supported host and plugin combinations, and launch digests. |
 | `pi_head.rs`, `pi_head/`, `pi_hosted.rs`, `pi_hosted/` | Pi's host and attach endpoint, journal intake (`pi_head/open/intake.rs`), and core's plan at listed-head attach. Pi uses the shared holder on Unix and Windows; on Windows the keeper runs the npm CLI via `node.exe` in a Job Object. `pi_hosted/on_demand.rs` supervises Pi processes started by a send; `pi_hosted/sessions.rs` chooses their journal paths and prepares the shared agent folder; `pi_hosted/billing.rs` maintains their folder declarations. |
 | `head_tools.rs`, `native_tools.rs`, `native_tools/` | Plan tool catalogs and on-demand calls through tool providers, with the late-results feed and handed-back call notices. Tool-route pushes are drained and dropped. |
 | `routing.rs`, `routing/` | The routing relay for account choices, its observation outbox and its record of open admissions. |

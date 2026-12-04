@@ -362,7 +362,7 @@ impl ReadGrants {
 
     /// Ask while the module is healthy, before a restart experiment takes it away.
     pub(super) async fn prepare(&self, root: &Path) -> Result<(), HarnessError> {
-        let record = thalamus_harness_module::holder::record::read_record(
+        let record = thalamus_holder::record::read_record(
             &root.join("data/cortexkit/thalamus-harness/holders/opencode2.json"),
         )
         .map_err(error)?
@@ -437,7 +437,7 @@ async fn host(
     name: &str,
     grants: &ReadGrants,
 ) -> Result<(HostClient, String), HarnessError> {
-    use thalamus_harness_module::holder::record::read_record;
+    use thalamus_holder::record::read_record;
     let folder = root.join("data/cortexkit/thalamus-harness/holders");
     let record = read_record(&folder.join("opencode2.json"))
         .map_err(error)?
@@ -1312,7 +1312,7 @@ mod read_grant_cache_tests {
             .unwrap();
         let grants = ReadGrants::default();
         let calls = AtomicUsize::new(0);
-        let token = thalamus_harness_module::holder::secret::random_hex(32);
+        let token = thalamus_holder::secret::random_hex(32);
         let runtime = || {
             tokio::runtime::Builder::new_current_thread()
                 .enable_all()
@@ -1340,7 +1340,7 @@ mod read_grant_cache_tests {
                 calls.fetch_add(1, Ordering::SeqCst);
                 Ok(
                     json!({"holder":replacement,"grant":{"endpoint":"http://127.0.0.1:2",
-                "token":thalamus_harness_module::holder::secret::random_hex(32)}}),
+                "token":thalamus_holder::secret::random_hex(32)}}),
                 )
             }))
             .unwrap();

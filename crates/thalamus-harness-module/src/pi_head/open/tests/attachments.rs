@@ -370,7 +370,7 @@ async fn upload_bytes(f: &Fixture, core: &crate::runner::Binding, bytes: &[u8]) 
 async fn a_pi_send_whose_images_exceed_one_holder_line_is_refused_at_admission() {
     let f = fixture();
     let core = adopted_head(&f, "pi-large-photos").await;
-    let limit = crate::holder::protocol::MAX_LINE as u64;
+    let limit = thalamus_holder::protocol::MAX_LINE as u64;
     // Three images whose base64 alone fills the line, then three that leave it room.
     let over = vec![7u8; (limit / 4) as usize];
     let mut ids = Vec::new();

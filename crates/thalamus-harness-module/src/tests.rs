@@ -740,7 +740,7 @@ pub(crate) use std::os::unix::fs::symlink as symlink_dir;
 pub(crate) use std::os::windows::fs::symlink_dir;
 
 /// A fixture process that lives without reading its input or contacting a remote host.
-pub(crate) fn sleeper_spec(seconds: u32) -> crate::holder::LaunchSpec {
+pub(crate) fn sleeper_spec(seconds: u32) -> thalamus_holder::LaunchSpec {
     #[cfg(unix)]
     let (program, args, env) = (
         "/bin/sleep".into(),
@@ -756,7 +756,7 @@ pub(crate) fn sleeper_spec(seconds: u32) -> crate::holder::LaunchSpec {
             [("SystemRoot".into(), root.into_string().unwrap())].into(),
         )
     };
-    crate::holder::LaunchSpec {
+    thalamus_holder::LaunchSpec {
         program,
         args,
         env,

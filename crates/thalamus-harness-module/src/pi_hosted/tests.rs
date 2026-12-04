@@ -757,7 +757,7 @@ pub(crate) mod identity {
         settings.hosted.env = module::configured_env();
         settings.vault_relay = Some(crate::vault_relay::HostVault::Relay(relay.hosted()));
         assert_eq!(layout.add("demo", &layout.session_file), 0);
-        crate::holder::image().unwrap();
+        crate::holder_launch::image().unwrap();
         let hosted = start_with(settings);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         let pid = loop {
@@ -870,11 +870,11 @@ exec /bin/cat > /dev/null
 
     /// Start a supervisor once the holder image exists. In a unit test that image is a
     /// cargo build of the module binary, run the first time any test asks for it
-    /// ([`crate::holder::image`]), and it can take more than a minute. Left to the
+    /// ([`crate::holder_launch::image`]), and it can take more than a minute. Left to the
     /// supervisor's first launch, that build would run inside the deadlines these tests
     /// wait on and fail them for a reason they don't check.
     fn start_held(settings: Settings) -> Hosted {
-        crate::holder::image().expect("the holder image");
+        crate::holder_launch::image().expect("the holder image");
         start_with(settings)
     }
 
@@ -1055,9 +1055,9 @@ done
     }
 
     /// The holder record of head `name`.
-    fn holder_of(data: &Path, name: &str) -> crate::holder::record::HolderRecord {
-        crate::holder::record::read_record(&crate::holder::record::record_path(
-            &crate::holder::holders_dir(data),
+    fn holder_of(data: &Path, name: &str) -> thalamus_holder::record::HolderRecord {
+        thalamus_holder::record::read_record(&thalamus_holder::record::record_path(
+            &thalamus_holder::holders_dir(data),
             &super::super::supervise::host_id(name),
         ))
         .unwrap()
@@ -1081,8 +1081,8 @@ done
 
         let paths = crate::pi_hosted::sessions::choose_paths(&layout.data, "runner:worker:lineage")
             .unwrap();
-        let dir = crate::holder::holders_dir(&layout.data);
-        let worker_path = crate::holder::record::record_path(&dir, &paths.host_id);
+        let dir = thalamus_holder::holders_dir(&layout.data);
+        let worker_path = thalamus_holder::record::record_path(&dir, &paths.host_id);
         // Stand in for an on-demand record in the same inventory: a listed-head scan
         // must not even read it, whether it is complete or corrupt.
         fs::write(&worker_path, "unreadable on-demand record").unwrap();
@@ -1192,11 +1192,11 @@ done
         assert_eq!(file, layout.session_file);
         assert_eq!(
             reason,
-            crate::runner::held_ends::reason_of(Some(crate::holder::record::ExitReason::Stopped))
+            crate::runner::held_ends::reason_of(Some(thalamus_holder::record::ExitReason::Stopped))
         );
         assert_eq!(
-            crate::holder::record::absence(&held),
-            crate::holder::record::Absence::Gone
+            thalamus_holder::record::absence(&held),
+            thalamus_holder::record::Absence::Gone
         );
         assert_eq!(pids(&bin), [pid], "a reserved head must not restart");
         let metrics = health.report().2;
@@ -1229,12 +1229,13 @@ done
         let hosted = start_held(settings);
         until("the head to start", || pids(&bin).len() == 1).await;
         let record = holder_of_pi(&layout.data, "demo", pids(&bin)[0]).await;
-        let report = crate::holder::digest::report_of(crate::holder::digest::expected_with(
-            &layout.data,
-            &crate::config::tests::at(&layout.data),
-            Some(&home),
-            Some("012345678"),
-        ));
+        let report =
+            crate::holder_launch::digest::report_of(crate::holder_launch::digest::expected_with(
+                &layout.data,
+                &crate::config::tests::at(&layout.data),
+                Some(&home),
+                Some("012345678"),
+            ));
         let host = &report["hosts"][super::super::supervise::host_id("demo")];
         assert_eq!(
             Some(report["algorithm"].as_str().unwrap()),
@@ -1427,8 +1428,8 @@ done
         until("both heads to start", || pids(&bin).len() == 2).await;
         until("both holders to record their Pi", || {
             ["demo", "other"].iter().all(|name| {
-                crate::holder::record::read_record(&crate::holder::record::record_path(
-                    &crate::holder::holders_dir(&layout.data),
+                thalamus_holder::record::read_record(&thalamus_holder::record::record_path(
+                    &thalamus_holder::holders_dir(&layout.data),
                     &super::super::supervise::host_id(name),
                 ))
                 .ok()
@@ -1493,14 +1494,14 @@ done
         data: &Path,
         name: &str,
         pid: u32,
-    ) -> crate::holder::record::HolderRecord {
-        let path = crate::holder::record::record_path(
-            &crate::holder::holders_dir(data),
+    ) -> thalamus_holder::record::HolderRecord {
+        let path = thalamus_holder::record::record_path(
+            &thalamus_holder::holders_dir(data),
             &super::super::supervise::host_id(name),
         );
         let mut found = None;
         until("the holder to record the Pi", || {
-            found = crate::holder::record::read_record(&path)
+            found = thalamus_holder::record::read_record(&path)
                 .ok()
                 .flatten()
                 .filter(|record| {
@@ -1628,7 +1629,7 @@ done
             let _ = signal_process(identity, libc::SIGKILL);
         }
         until("the killed holder's record to be Gone", || {
-            crate::holder::record::absence(&fifth) == crate::holder::record::Absence::Gone
+            thalamus_holder::record::absence(&fifth) == thalamus_holder::record::Absence::Gone
         })
         .await;
         let hosted = start_held(with_ends(3));
@@ -1688,16 +1689,17 @@ done
         let hosted = start_held(first);
         until("both heads to start", || pids(&bin).len() == 2).await;
         /// Head `name`'s holder record, once it records a Pi.
-        async fn recorded(data: &Path, name: &str) -> crate::holder::record::HolderRecord {
+        async fn recorded(data: &Path, name: &str) -> thalamus_holder::record::HolderRecord {
             let mut found = None;
             until("the head's holder to record its Pi", || {
-                found = crate::holder::record::read_record(&crate::holder::record::record_path(
-                    &crate::holder::holders_dir(data),
-                    &super::super::supervise::host_id(name),
-                ))
-                .ok()
-                .flatten()
-                .filter(|record| record.host.is_some());
+                found =
+                    thalamus_holder::record::read_record(&thalamus_holder::record::record_path(
+                        &thalamus_holder::holders_dir(data),
+                        &super::super::supervise::host_id(name),
+                    ))
+                    .ok()
+                    .flatten()
+                    .filter(|record| record.host.is_some());
                 found.is_some()
             })
             .await;
@@ -1717,7 +1719,7 @@ done
         // The configuration the next build's digests are measured from, as its start reads
         // it: the heads' Pi, Node and variables.
         std::fs::write(layout.data.join("config.json"), heads_config.to_string()).unwrap();
-        let expected = crate::holder::digest::expected_with(
+        let expected = crate::holder_launch::digest::expected_with(
             &layout.data,
             &crate::config::tests::at(&layout.data),
             Some(&home),
@@ -1751,7 +1753,7 @@ done
                 end_runs(file, reason)
             })
         });
-        let mut compat = crate::holder::compat::Compat::this_build();
+        let mut compat = crate::holder_launch::compat::Compat::this_build();
         compat.digests.insert(
             super::super::supervise::host_id("demo"),
             expected.clone().into(),
@@ -1801,13 +1803,13 @@ done
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_held_heads_record_from_a_later_build_is_named_and_never_started_beside() {
         let (layout, bin, _home_dir, home) = head_with(SERVING_PI);
-        let dir = crate::holder::holders_dir(&layout.data);
-        crate::holder::record::private_dir(&dir).unwrap();
+        let dir = thalamus_holder::holders_dir(&layout.data);
+        thalamus_holder::record::private_dir(&dir).unwrap();
         let identity = read_identity(std::process::id()).unwrap().unwrap();
         std::fs::write(
-            crate::holder::record::record_path(&dir, &super::super::supervise::host_id("later")),
+            thalamus_holder::record::record_path(&dir, &super::super::supervise::host_id("later")),
             json!({
-                "version": crate::holder::record::RECORD_VERSION + 1,
+                "version": thalamus_holder::record::RECORD_VERSION + 1,
                 "host_id": "pi-later",
                 "holder": {"identity": identity, "exe_digest": "image", "protocol": "thalamus-holder/2"},
                 "control_endpoint": "127.0.0.1:1", "pin": "pinned-image",
@@ -1825,7 +1827,7 @@ done
             health.host_error("pi-head:later").is_some_and(|reason| {
                 reason.contains(&format!(
                     "version {}",
-                    crate::holder::record::RECORD_VERSION + 1
+                    thalamus_holder::record::RECORD_VERSION + 1
                 ))
             })
         })
@@ -2037,16 +2039,16 @@ while :; do /bin/sleep 1; done
             "the relisted head started while its old Pi still ran"
         );
         assert_eq!(
-            crate::holder::record::absence(&old),
-            crate::holder::record::Absence::Gone
+            thalamus_holder::record::absence(&old),
+            thalamus_holder::record::Absence::Gone
         );
         let eof = std::fs::read_to_string(bin.join("eof")).unwrap_or_default();
         assert!(
             eof.lines().any(|line| line == first.to_string()),
             "the old Pi's stdin wasn't closed first"
         );
-        let ended = crate::holder::record::read_record(&crate::holder::record::record_path(
-            &crate::holder::holders_dir(&layout.data),
+        let ended = thalamus_holder::record::read_record(&thalamus_holder::record::record_path(
+            &thalamus_holder::holders_dir(&layout.data),
             "pi-demo",
         ))
         .unwrap()
@@ -2100,7 +2102,7 @@ fn a_prompt_lines_delivery_subject_is_private_to_its_holder_operation() {
 /// line longer than the holder takes is held back before the holder sees it.
 #[test]
 fn a_delivery_admitted_at_the_bound_fits_its_holder_line() {
-    use crate::holder::protocol::{ToHolder, MAX_LINE};
+    use thalamus_holder::protocol::{ToHolder, MAX_LINE};
     let (text, mime) = ("/look at these", "image/png");
     let fixed = crate::pi_head::delivery_line_bytes(text, [(mime, 0)]);
     let size = (MAX_LINE as u64 - fixed) / 4 * 3;
@@ -2151,8 +2153,8 @@ fn a_delivery_admitted_at_the_bound_fits_its_holder_line() {
 #[test]
 fn only_a_line_that_may_be_partly_written_breaks_a_held_pis_stdin() {
     use super::held_rpc::{stdin_broken, stdin_broken_at_handover};
-    use crate::holder::attached::MutateError;
-    use crate::holder::protocol::{OpRecord, OpState};
+    use thalamus_holder::attached::MutateError;
+    use thalamus_holder::protocol::{OpRecord, OpState};
     let op = |state, result: serde_json::Value| OpRecord {
         op_id: "thalamus-g1-p0-1".into(),
         fingerprint: String::new(),

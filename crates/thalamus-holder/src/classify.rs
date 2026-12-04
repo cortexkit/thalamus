@@ -14,7 +14,7 @@
 //! A holder that answers and reports its host's end, kept while no instance was attached,
 //! is [`Classification::Ended`]: the runs end through that `exit` notice.
 use super::{
-    attached::{Attached, End, PluginAnswerer},
+    attached::{Attached, AttachmentSecrets, End, PluginAnswerer},
     protocol::ExitNotice,
     record::{self, Absence, HolderRecord},
 };
@@ -23,7 +23,7 @@ use std::time::Duration;
 use thalamus_harness::process_identity::{read_identity, ProcessIdentity};
 
 /// What a start found for one host id.
-pub(crate) enum Classification {
+pub enum Classification {
     /// No holder record: no earlier instance left this host.
     Absent,
     /// Every process the record names is proven gone.
@@ -50,7 +50,7 @@ impl std::fmt::Debug for Classification {
 
 /// Whether `recorded` runs now with the same pid, start time, group and owner.
 /// An identity that can't be read is not running as far as this knows, and not gone.
-pub(crate) fn running(recorded: &ProcessIdentity) -> Result<bool, String> {
+pub fn running(recorded: &ProcessIdentity) -> Result<bool, String> {
     match read_identity(recorded.pid) {
         Ok(Some(now)) => Ok(now == *recorded),
         Ok(None) => Ok(false),
@@ -62,14 +62,14 @@ pub(crate) fn running(recorded: &ProcessIdentity) -> Result<bool, String> {
 /// this instance at `generation` when the holder answers within `wait` and its record
 /// passes `compat`. Events go to `events` and plugin requests to `plugin`, as for
 /// [`Attached::attach`].
-pub(crate) async fn classify(
-    secrets: &crate::module_secrets::Secrets,
+pub async fn classify(
+    secrets: &dyn AttachmentSecrets,
     path: &Path,
     generation: u64,
     wait: Duration,
     events: impl Into<super::attached::EventSink>,
     plugin: Option<PluginAnswerer>,
-    compat: &super::compat::Compat,
+    compat: &dyn super::client::AttachPolicy,
 ) -> Classification {
     match record::read_record(path) {
         Ok(Some(found)) => {
@@ -81,18 +81,18 @@ pub(crate) async fn classify(
 }
 
 /// [`classify`] for the holder record `found`, already read.
-pub(crate) async fn classify_found(
-    secrets: &crate::module_secrets::Secrets,
+pub async fn classify_found(
+    secrets: &dyn AttachmentSecrets,
     found: HolderRecord,
     generation: u64,
     wait: Duration,
     events: impl Into<super::attached::EventSink>,
     plugin: Option<PluginAnswerer>,
-    compat: &super::compat::Compat,
+    compat: &dyn super::client::AttachPolicy,
 ) -> Classification {
     let present = match record::absence(&found) {
         Absence::Gone => {
-            if secrets.delete_holder(&found.host_id).await.is_err() {
+            if !secrets.delete_holder(&found.host_id).await {
                 return Classification::Unknown(
                     "its secret could not be deleted from claustrum".into(),
                 );
@@ -157,7 +157,7 @@ pub(crate) async fn classify_found(
 /// How long a lost holder's host may take to be proven gone: the keeper acts on its
 /// holder's death within the notice margin, sends SIGTERM to the host, SIGKILL once its
 /// grace has passed, and the host is proven gone within the reap margin after that.
-pub(crate) const HOLDER_LOSS_BOUND: Duration = Duration::from_millis(
+pub const HOLDER_LOSS_BOUND: Duration = Duration::from_millis(
     (thalamus_host_supervisor::NOTICE_MARGIN.as_millis()
         + thalamus_host_supervisor::KEEPER_GRACE.as_millis()
         + thalamus_host_supervisor::REAP_MARGIN.as_millis()) as u64,
@@ -171,7 +171,7 @@ pub(crate) const HOLDER_LOSS_BOUND: Duration = Duration::from_millis(
 /// A holder that dies closes its link while its process is still being torn down, a moment
 /// before it reads as gone. So a link that broke is given the reap margin (at most
 /// `within`) for its holder to be proven gone before the holder counts as still there.
-pub(crate) async fn holder_lost(found: &HolderRecord, within: Duration) -> Option<bool> {
+pub async fn holder_lost(found: &HolderRecord, within: Duration) -> Option<bool> {
     use thalamus_harness::process_identity::proven_gone;
     let start = tokio::time::Instant::now();
     let holder_by = start + within.min(thalamus_host_supervisor::REAP_MARGIN);
@@ -200,7 +200,7 @@ pub(crate) async fn holder_lost(found: &HolderRecord, within: Duration) -> Optio
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::holder::record::{HolderEntry, PluginEntry, RECORD_VERSION};
+    use crate::record::{HolderEntry, PluginEntry, RECORD_VERSION};
 
     #[test]
     fn adoption_requires_every_process_identity_field() {
@@ -222,7 +222,7 @@ mod tests {
             holder: HolderEntry {
                 identity: holder,
                 exe_digest: "sha256:aa".into(),
-                protocol: crate::holder::protocol::HOLDER_PROTOCOL.into(),
+                protocol: crate::protocol::HOLDER_PROTOCOL.into(),
             },
             keeper: None,
             host: None,

@@ -51,11 +51,11 @@ pub(crate) fn record(path: &Path, ending: &Ending) -> io::Result<()> {
         return Ok(());
     }
     if let Some(dir) = path.parent() {
-        crate::holder::record::private_dir(dir)?;
+        thalamus_holder::record::private_dir(dir)?;
     }
     let mut bytes = serde_json::to_vec_pretty(ending)?;
     bytes.push(b'\n');
-    crate::holder::record::write_private_atomically(path, &bytes)
+    thalamus_holder::record::write_private_atomically(path, &bytes)
 }
 
 /// Remove the ending recorded at `path` once the runs of `holder` have ended. An ending

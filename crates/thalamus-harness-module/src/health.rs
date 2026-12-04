@@ -45,7 +45,7 @@ struct Readiness {
     /// once none is parked.
     routing_outbox: Option<String>,
     /// The held hosts this start adopted although they run settings this build wouldn't
-    /// launch them with, each with what differs (`crate::holder::compat::Verdict`). Reported
+    /// launch them with, each with what differs (`crate::holder_launch::compat::Verdict`). Reported
     /// beside the other components but kept out of the aggregate verdict: each host is
     /// served, and a degraded report could drive a restart that cuts its turns.
     held_settings: Option<String>,

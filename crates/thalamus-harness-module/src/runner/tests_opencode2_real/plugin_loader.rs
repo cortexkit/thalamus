@@ -105,7 +105,7 @@ async fn real_opencode2_plugin_loader_keeps_the_host_and_names_the_new_version()
     assert_eq!(first["state"], "completed", "{first}");
     let pid = server_api(&rig, "GET", "/api/info", None)["pid"].clone();
     assert!(pid.as_u64().unwrap() > 0);
-    let old = crate::holder::digest::content_digest(&rig.config.plugin).unwrap();
+    let old = crate::holder_launch::digest::content_digest(&rig.config.plugin).unwrap();
     let version = rig.root.join("new-version");
     std::fs::create_dir(&version).unwrap();
     std::fs::write(version.join("index.ts"), "export default {};").unwrap();
@@ -129,7 +129,7 @@ async fn real_opencode2_plugin_loader_keeps_the_host_and_names_the_new_version()
         .filter_map(|r| r["reply"]["plugin"]["version"].as_str())
         .collect();
     assert!(versions.contains(&old.as_str()), "{rows:?}");
-    let wanted = crate::holder::digest::content_digest(&version).unwrap();
+    let wanted = crate::holder_launch::digest::content_digest(&version).unwrap();
     assert_eq!(versions.last(), Some(&wanted.as_str()));
     let reports = rig.running.host().loader_report_for_test(false);
     assert!(reports.as_array().unwrap().iter().any(

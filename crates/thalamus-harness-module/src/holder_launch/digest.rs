@@ -260,7 +260,7 @@ fn opencode2_expectation(config: &crate::opencode2::Config) -> Expectation {
 /// Records proven Gone, and records that can't be read, don't count.
 pub fn not_adoptable(root: &Path) -> Vec<String> {
     let compat = super::compat::Compat::this_build();
-    let dir = super::holders_dir(root);
+    let dir = thalamus_holder::holders_dir(root);
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return Vec::new();
     };
@@ -272,10 +272,10 @@ pub fn not_adoptable(root: &Path) -> Vec<String> {
         {
             continue;
         }
-        let Ok(Some(record)) = super::record::read_record(&path) else {
+        let Ok(Some(record)) = thalamus_holder::record::read_record(&path) else {
             continue;
         };
-        if super::record::absence(&record) == super::record::Absence::Gone {
+        if thalamus_holder::record::absence(&record) == thalamus_holder::record::Absence::Gone {
             continue;
         }
         refused.extend(compat.problems(&record));
@@ -380,11 +380,11 @@ async fn next_instance_answer(
         };
     }
     let mut command = tokio::process::Command::new(placed);
-    super::isolate_environment(command.as_std_mut());
+    thalamus_holder::isolate_environment(command.as_std_mut());
     command
         .arg("stage-compatibility")
         .arg("--holders")
-        .arg(super::holders_dir(root))
+        .arg(thalamus_holder::holders_dir(root))
         .arg("--data")
         .arg(root)
         .stdin(std::process::Stdio::null())
@@ -460,10 +460,10 @@ pub(crate) fn restart_plan(
     decision: Option<&serde_json::Value>,
     config: std::sync::Arc<crate::config::LaunchConfig>,
 ) -> Vec<HostAtRestart> {
-    let Ok(entries) = std::fs::read_dir(super::holders_dir(root)) else {
+    let Ok(entries) = std::fs::read_dir(thalamus_holder::holders_dir(root)) else {
         return Vec::new();
     };
-    let mut held: Vec<super::record::HolderRecord> = Vec::new();
+    let mut held: Vec<thalamus_holder::record::HolderRecord> = Vec::new();
     let mut unaccounted = Vec::new();
     for path in entries.flatten().map(|entry| entry.path()) {
         if path.extension().is_none_or(|ext| ext != "json")
@@ -473,8 +473,11 @@ pub(crate) fn restart_plan(
         {
             continue;
         }
-        match super::record::read_record(&path) {
-            Ok(Some(record)) if super::record::absence(&record) != super::record::Absence::Gone => {
+        match thalamus_holder::record::read_record(&path) {
+            Ok(Some(record))
+                if thalamus_holder::record::absence(&record)
+                    != thalamus_holder::record::Absence::Gone =>
+            {
                 held.push(record)
             }
             Ok(_) => {}

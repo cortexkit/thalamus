@@ -96,7 +96,7 @@ fn runs(rig: &Rig, binding: &super::super::Binding) -> i64 {
 
 fn ending_recorded(rig: &Rig) -> bool {
     crate::opencode2::ending::path(
-        &crate::holder::holders_dir(&rig.root),
+        &thalamus_holder::holders_dir(&rig.root),
         crate::opencode2::held::HOST_ID,
     )
     .exists()
@@ -225,7 +225,7 @@ async fn real_opencode2_an_instance_dying_before_the_old_runs_end_leaves_them_to
     stop_ending_hosts(&rig).await;
 
     // The next instance reaches a new server, and stops before the old runs end.
-    let holders = crate::holder::holders_dir(&rig.root);
+    let holders = thalamus_holder::holders_dir(&rig.root);
     crate::opencode2::Opencode2Host::fail_endings_for_test(&holders, true);
     let (dying_runner, dying, dying_watcher) = Rig::open(
         &rig.store,
@@ -487,7 +487,7 @@ async fn real_opencode2_the_watcher_retries_an_ending_on_the_attached_replacemen
     let binding = rig.binding("ses_parked_retry");
     let (native, _, pause) = park_prompt(&rig, &binding, "Parked prompt.").await;
     stop_ending_hosts(&rig).await;
-    let holders = crate::holder::holders_dir(&rig.root);
+    let holders = thalamus_holder::holders_dir(&rig.root);
     crate::opencode2::Opencode2Host::fail_endings_for_test(&holders, true);
     rig.generation += 1;
     let (_runner, running, watcher) = Rig::open_with_watcher(

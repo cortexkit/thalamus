@@ -9,11 +9,11 @@
 //! refuse a start: each held host gets a [`Verdict`], which adopts it, adopts it flagged,
 //! or leaves it unattached and Unknown (to be replaced, or until its plugin can be
 //! measured). A holder found skewed at `hello` stays Unknown and unattached
-//! ([`super::client::hello`]).
+//! ([`thalamus_holder::client::hello`]).
 
-use super::record::HolderRecord;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
+use thalamus_holder::record::HolderRecord;
 
 /// The holders that didn't answer the start's preflight `describe` within its wait
 /// ([`crate::preflight`]), each judged from its record instead. The start's adoption then
@@ -66,7 +66,7 @@ pub fn plugin_protocols() -> Vec<String> {
 
 /// The keeper protocols this build serves: a holder of an earlier build keeps speaking its
 /// own with the keeper it already runs, so this build adopts it only if it knows that one.
-pub const KEEPER_PROTOCOLS: &[&str] = &[super::KEEPER_PROTOCOL];
+pub const KEEPER_PROTOCOLS: &[&str] = &[thalamus_holder::KEEPER_PROTOCOL];
 
 /// What this build would record for one held host: its launch and plugin digests and the
 /// algorithm that computed them.
@@ -237,24 +237,73 @@ impl Default for Compat {
     }
 }
 
+#[async_trait::async_trait]
+impl thalamus_holder::client::AttachPolicy for Compat {
+    async fn measured_again(
+        &self,
+        record: &HolderRecord,
+    ) -> Option<Box<dyn thalamus_holder::client::AttachPolicy>> {
+        self.measured_again(record)
+            .await
+            .map(|compat| Box::new(compat) as _)
+    }
+
+    fn admit(&self, record: &HolderRecord, replacing: bool) -> Result<(), String> {
+        if replacing {
+            to_replace(self, record)
+                .map(drop)
+                .ok_or_else(|| "not a host this build replaces".to_owned())
+        } else {
+            self.check(record)
+        }
+    }
+
+    fn take_silent(&self, record: &HolderRecord) -> bool {
+        self.silent.take(record)
+    }
+
+    fn note_missing_relay(&self, record: &HolderRecord) {
+        self.note_missing_relay(record);
+    }
+
+    fn execute_routes(&self) -> &'static [&'static str] {
+        &[
+            crate::opencode2::endpoint::TOOLS_EXECUTE,
+            crate::bridge::shim_v4::PI_TOOLS_EXECUTE,
+        ]
+    }
+}
+
+/// Why this build is to replace the host `record` names: it serves every protocol the
+/// record names, so it can attach and stop the host, but the host's plugin isn't this
+/// build's ([`Verdict::Replace`]). `None` for a host it can't serve at all, adopts, or leaves.
+pub(crate) fn to_replace(compat: &Compat, record: &HolderRecord) -> Option<String> {
+    if !compat.problems(record).is_empty() {
+        return None;
+    }
+    match compat.verdict(record) {
+        Verdict::Replace(reason) => Some(reason),
+        _ => None,
+    }
+}
+
 impl Compat {
     /// The protocols this build serves, with no digest expected for any host. The test-only
     /// holder override can name others, so a test can run a build that can't serve what its
     /// holders speak.
     pub fn this_build() -> Self {
-        let found = super::overrides::get();
-        let set = |overridden: &Option<Vec<String>>, values: &[&str]| -> BTreeSet<String> {
+        let [holder, keeper, plugin] = thalamus_holder::served_protocol_overrides();
+        let set = |overridden: Option<&[String]>, values: &[&str]| -> BTreeSet<String> {
             match overridden {
                 Some(values) => values.iter().cloned().collect(),
                 None => values.iter().map(|value| (*value).to_owned()).collect(),
             }
         };
         Self {
-            holder_protocols: set(&found.serves_holder_protocols, super::HOLDER_PROTOCOLS),
-            keeper_protocols: set(&found.serves_keeper_protocols, KEEPER_PROTOCOLS),
-            plugin_protocols: found
-                .serves_plugin_protocols
-                .clone()
+            holder_protocols: set(holder, thalamus_holder::HOLDER_PROTOCOLS),
+            keeper_protocols: set(keeper, KEEPER_PROTOCOLS),
+            plugin_protocols: plugin
+                .map(<[String]>::to_vec)
                 .unwrap_or_else(plugin_protocols)
                 .into_iter()
                 .collect(),
@@ -473,8 +522,8 @@ pub(crate) fn relay_drain_reason(record: &HolderRecord) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::holder::record::{HolderEntry, KeeperEntry, PluginEntry, RECORD_VERSION};
     use thalamus_harness::process_identity::ProcessIdentity;
+    use thalamus_holder::record::{HolderEntry, KeeperEntry, PluginEntry, RECORD_VERSION};
 
     fn record() -> HolderRecord {
         let identity = ProcessIdentity {
@@ -489,11 +538,11 @@ mod tests {
             holder: HolderEntry {
                 identity: identity.clone(),
                 exe_digest: String::new(),
-                protocol: crate::holder::protocol::HOLDER_PROTOCOL.into(),
+                protocol: thalamus_holder::protocol::HOLDER_PROTOCOL.into(),
             },
             keeper: Some(KeeperEntry {
                 identity,
-                protocol: crate::holder::KEEPER_PROTOCOL.into(),
+                protocol: thalamus_holder::KEEPER_PROTOCOL.into(),
             }),
             host: None,
             control_endpoint: "127.0.0.1:1".into(),

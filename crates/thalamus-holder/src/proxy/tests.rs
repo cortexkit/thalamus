@@ -5,7 +5,7 @@
 //! connection carried each request and which connections closed.
 
 use super::*;
-use crate::holder::host_calls::HostControl;
+use crate::host_calls::HostControl;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -21,7 +21,7 @@ fn only_holder_pre_forward_refusals_carry_the_no_forward_marker() {
         refused.headers().get("x-thalamus-not-forwarded").unwrap(),
         "true"
     );
-    let admission = admission_refused(crate::holder::ops::OpRefusal {
+    let admission = admission_refused(crate::ops::OpRefusal {
         code: code::OP_CONFLICT,
         message: "already held".into(),
         blocking: None,
@@ -281,7 +281,7 @@ async fn a_hundred_reads_through_the_holder_share_a_handful_of_host_connections(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_hundred_reads_at_once_wait_for_a_bounded_number_of_host_connections() {
-    let bound = crate::holder::host_calls::READ_CONNECTIONS;
+    let bound = crate::host_calls::READ_CONNECTIONS;
     let (host, seen) = stand_in_host().await;
     let holder = holder_listener(HostControl::reaching(host)).await;
     let reads: Vec<_> = (0..200)
@@ -306,7 +306,7 @@ async fn two_hundred_reads_at_once_wait_for_a_bounded_number_of_host_connections
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn event_streams_through_the_holder_leave_room_for_other_reads() {
-    let bound = crate::holder::host_calls::READ_CONNECTIONS;
+    let bound = crate::host_calls::READ_CONNECTIONS;
     let (host, _seen) = stand_in_host().await;
     let holder = holder_listener(HostControl::reaching(host)).await;
     // As many streams as there are places for reads, each kept open by its caller.

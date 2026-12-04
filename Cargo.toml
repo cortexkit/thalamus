@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/thalamus-harness", "crates/thalamus-host-supervisor", "crates/thalamus-harness-module", "crates/thalamus-harness-opencode", "crates/thalamus-harness-pi", "crates/thalamus-high-water"]
+members = ["crates/thalamus-harness", "crates/thalamus-host-supervisor", "crates/thalamus-harness-module", "crates/thalamus-harness-opencode", "crates/thalamus-harness-pi", "crates/thalamus-high-water", "crates/thalamus-holder"]
 
 # This workspace builds `ck-thalamus-harness`, the CortexKit runner for OpenCode 2, Pi and Claude Code.
 #

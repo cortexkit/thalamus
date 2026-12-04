@@ -2,7 +2,7 @@
 //! sleeping stand-in.
 
 use super::*;
-use crate::holder::compat::Compat;
+use crate::holder_launch::compat::Compat;
 use cortexkit_store::{Migration, SqliteStore};
 use cortexkit_store_types::{Isolation, StorageBackend};
 use std::path::PathBuf;
@@ -168,7 +168,11 @@ fn a_store_this_build_serves_passes_and_a_missing_one_is_left_missing() {
 
 /// A holder whose host sleeps, launched into `data`'s holders folder, recording the plugin
 /// protocols in `protocols`. Waits until it has recorded its host.
-pub(crate) fn held(data: &Path, host_id: &str, protocols: &[&str]) -> crate::holder::HolderLaunch {
+pub(crate) fn held(
+    data: &Path,
+    host_id: &str,
+    protocols: &[&str],
+) -> thalamus_holder::HolderLaunch {
     held_with(data, host_id, protocols, None)
 }
 
@@ -177,34 +181,34 @@ fn held_with(
     data: &Path,
     host_id: &str,
     protocols: &[&str],
-    digests: Option<crate::holder::compat::Digests>,
-) -> crate::holder::HolderLaunch {
+    digests: Option<crate::holder_launch::compat::Digests>,
+) -> thalamus_holder::HolderLaunch {
     let digests = digests.unwrap_or_default();
-    let spec = crate::holder::LaunchSpec {
+    let spec = thalamus_holder::LaunchSpec {
         launch_digest: digests.launch,
         digest_algorithm: Some(digests.algorithm).filter(|algorithm| !algorithm.is_empty()),
         host_id: host_id.into(),
         kind: "test".into(),
-        plugin: crate::holder::record::PluginEntry {
+        plugin: thalamus_holder::record::PluginEntry {
             protocols_in_use: protocols.iter().map(|p| (*p).to_owned()).collect(),
             digest: digests.plugin,
             ..Default::default()
         },
         ..crate::tests::sleeper_spec(600)
     };
-    let launched = crate::holder::launch(
+    let launched = crate::holder_launch::launch(
         data,
-        &crate::holder::image().unwrap(),
+        &crate::holder_launch::image().unwrap(),
         &spec,
-        &crate::holder::secret::random_hex(32),
+        &thalamus_holder::secret::random_hex(32),
     )
     .expect("launched");
-    let path = crate::holder::record::record_path(&launched.dir, host_id);
+    let path = thalamus_holder::record::record_path(&launched.dir, host_id);
     wait_until(
         Duration::from_secs(20),
         "the holder recorded its host",
         || {
-            crate::holder::record::read_record(&path)
+            thalamus_holder::record::read_record(&path)
                 .ok()
                 .flatten()
                 .is_some_and(|record| record.host.is_some())
@@ -223,13 +227,13 @@ fn wait_until(bound: Duration, what: &str, mut done: impl FnMut() -> bool) {
 
 #[tokio::test]
 async fn preflight_drains_a_relay_host_without_its_own_saved_capability() {
-    use crate::holder::compat::{Digests, Verdict};
+    use crate::holder_launch::compat::{Digests, Verdict};
     use crate::module_secrets::{holder_name, relay_name, Secrets};
     use crate::vault_relay::{capability, share::Plugin};
     let dir = tempfile::tempdir().unwrap();
     let id = crate::opencode2::held::HOST_ID;
     let digests = Digests {
-        algorithm: crate::holder::digest::ALGORITHM.into(),
+        algorithm: crate::holder_launch::digest::ALGORITHM.into(),
         launch: "same-launch".into(),
         plugin: "same-plugin".into(),
     };
@@ -246,7 +250,7 @@ async fn preflight_drains_a_relay_host_without_its_own_saved_capability() {
 
     let new_compat = || {
         let mut compat = Compat::this_build();
-        compat.source = Some(crate::holder::digest::source(
+        compat.source = Some(crate::holder_launch::digest::source(
             dir.path(),
             Arc::new(crate::config::LaunchConfig {
                 opencode2: Some(
@@ -315,20 +319,20 @@ async fn preflight_drains_a_relay_host_without_its_own_saved_capability() {
 
 /// Kill the holder `launched` started; its keeper then stops the host, and the record
 /// becomes Gone.
-fn end(launched: &mut crate::holder::HolderLaunch) {
+fn end(launched: &mut thalamus_holder::HolderLaunch) {
     let _ = launched.child.kill();
     let _ = launched.child.wait();
-    let path = crate::holder::record::record_path(&launched.dir, &launched.record.host_id);
+    let path = thalamus_holder::record::record_path(&launched.dir, &launched.record.host_id);
     wait_until(Duration::from_secs(20), "the record is Gone", || {
-        crate::holder::record::read_record(&path)
+        thalamus_holder::record::read_record(&path)
             .ok()
             .flatten()
             .is_some_and(|record| record::absence(&record) == Absence::Gone)
     });
 }
 
-fn record_bytes(launched: &crate::holder::HolderLaunch) -> Vec<u8> {
-    std::fs::read(crate::holder::record::record_path(
+fn record_bytes(launched: &thalamus_holder::HolderLaunch) -> Vec<u8> {
+    std::fs::read(thalamus_holder::record::record_path(
         &launched.dir,
         &launched.record.host_id,
     ))
@@ -444,7 +448,7 @@ async fn a_holder_silent_at_the_preflight_isnt_waited_on_again_at_adoption() {
         Vec::<String>::new()
     );
     let attach = || {
-        crate::holder::attached::Attached::attach(
+        thalamus_holder::attached::Attached::attach(
             &secrets,
             &first.record,
             1,
@@ -482,7 +486,7 @@ async fn a_refused_start_opens_no_store_until_a_later_preflight_passes() {
     let mut launched = held(data.path(), "skewed", &["pi-head/99"]);
     let store_files = || {
         let mut found = files(data.path());
-        found.retain(|path, _| !path.starts_with(crate::holder::holders_dir(data.path())));
+        found.retain(|path, _| !path.starts_with(thalamus_holder::holders_dir(data.path())));
         found
     };
     let before = store_files();
@@ -529,7 +533,7 @@ async fn a_refused_start_opens_no_store_until_a_later_preflight_passes() {
         "a refused start changed the store or its lease"
     );
     assert_eq!(
-        crate::holder::record::read_record(&crate::holder::record::record_path(
+        thalamus_holder::record::read_record(&thalamus_holder::record::record_path(
             &launched.dir,
             "skewed"
         ))
@@ -651,9 +655,9 @@ async fn of_two_instances_started_at_once_the_one_losing_the_lease_changes_nothi
     );
     let (store, _, _) = &winner;
     assert_eq!(store.epoch(), earlier + 1, "the lease rose more than once");
-    let classified = crate::holder::classify::classify(
+    let classified = thalamus_holder::classify::classify(
         &crate::module_secrets::Secrets::stand_in_for(&[&launched]),
-        &crate::holder::record::record_path(&launched.dir, "shared"),
+        &thalamus_holder::record::record_path(&launched.dir, "shared"),
         store.epoch(),
         Duration::from_secs(5),
         tokio::sync::mpsc::unbounded_channel().0,
@@ -662,11 +666,14 @@ async fn of_two_instances_started_at_once_the_one_losing_the_lease_changes_nothi
     )
     .await;
     assert!(
-        matches!(classified, crate::holder::classify::Classification::Live(_)),
+        matches!(
+            classified,
+            thalamus_holder::classify::Classification::Live(_)
+        ),
         "{classified:?}"
     );
     drop(classified);
-    let record = crate::holder::record::read_record(&crate::holder::record::record_path(
+    let record = thalamus_holder::record::read_record(&thalamus_holder::record::record_path(
         &launched.dir,
         "shared",
     ))
@@ -702,10 +709,10 @@ async fn held_digests_never_refuse_the_start_and_only_a_plugin_difference_ends_a
     )
     .unwrap();
     let expected =
-        crate::holder::digest::expected(data.path(), crate::config::tests::at(data.path()))
+        crate::holder_launch::digest::expected(data.path(), crate::config::tests::at(data.path()))
             .remove("opencode2")
             .expect("the server's digests");
-    let other_launch = crate::holder::compat::Digests {
+    let other_launch = crate::holder_launch::compat::Digests {
         launch: "sha256:launched-with-other-settings".into(),
         ..expected.clone()
     };
@@ -744,9 +751,9 @@ async fn held_digests_never_refuse_the_start_and_only_a_plugin_difference_ends_a
         ["opencode2"]
     );
     for host in ["opencode2", "second"] {
-        let classified = crate::holder::classify::classify(
+        let classified = thalamus_holder::classify::classify(
             &crate::module_secrets::Secrets::stand_in_for(&[&flagged, &same]),
-            &crate::holder::record::record_path(&dir, host),
+            &thalamus_holder::record::record_path(&dir, host),
             1,
             Duration::from_secs(5),
             tokio::sync::mpsc::unbounded_channel().0,
@@ -755,18 +762,21 @@ async fn held_digests_never_refuse_the_start_and_only_a_plugin_difference_ends_a
         )
         .await;
         assert!(
-            matches!(classified, crate::holder::classify::Classification::Live(_)),
+            matches!(
+                classified,
+                thalamus_holder::classify::Classification::Live(_)
+            ),
             "{host}: {classified:?}"
         );
     }
     assert_eq!(
-        crate::holder::digest::not_adoptable(data.path()),
+        crate::holder_launch::digest::not_adoptable(data.path()),
         Vec::<String>::new(),
         "a launch digest ended a restart"
     );
     for host in ["opencode2", "second"] {
         let record =
-            crate::holder::record::read_record(&crate::holder::record::record_path(&dir, host))
+            thalamus_holder::record::read_record(&thalamus_holder::record::record_path(&dir, host))
                 .unwrap()
                 .unwrap();
         assert!(!record.stopped, "the check stopped {host}");
@@ -779,7 +789,7 @@ async fn held_digests_never_refuse_the_start_and_only_a_plugin_difference_ends_a
     .await
     .unwrap();
 
-    let other_plugin = crate::holder::compat::Digests {
+    let other_plugin = crate::holder_launch::compat::Digests {
         plugin: "sha256:another-plugin".into(),
         ..expected
     };
@@ -796,9 +806,9 @@ async fn held_digests_never_refuse_the_start_and_only_a_plugin_difference_ends_a
         Vec::<String>::new(),
         "a plugin digest refused the start"
     );
-    let classified = crate::holder::classify::classify(
+    let classified = thalamus_holder::classify::classify(
         &crate::module_secrets::Secrets::stand_in_for(&[&replaced]),
-        &crate::holder::record::record_path(&dir, "opencode2"),
+        &thalamus_holder::record::record_path(&dir, "opencode2"),
         2,
         Duration::from_secs(5),
         tokio::sync::mpsc::unbounded_channel().0,
@@ -807,12 +817,12 @@ async fn held_digests_never_refuse_the_start_and_only_a_plugin_difference_ends_a
     )
     .await;
     assert!(
-        matches!(&classified, crate::holder::classify::Classification::Unknown(why) if why.contains("to be replaced")),
+        matches!(&classified, thalamus_holder::classify::Classification::Unknown(why) if why.contains("to be replaced")),
         "{classified:?}"
     );
     drop(classified);
     assert_eq!(
-        crate::holder::digest::not_adoptable(data.path()),
+        crate::holder_launch::digest::not_adoptable(data.path()),
         Vec::<String>::new(),
         "a plugin difference ended a restart rather than leave the host for the next start to replace"
     );

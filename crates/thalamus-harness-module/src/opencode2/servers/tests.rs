@@ -292,7 +292,7 @@ async fn each_server_prepares_its_own_holder_and_credentials() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; private held servers"]
 async fn real_opencode2_enabling_workers_keeps_the_held_heads_server() {
-    use crate::holder::compat::{Compat, Expectation};
+    use crate::holder_launch::compat::{Compat, Expectation};
     use crate::module_secrets::holder_name;
     use std::fs;
 

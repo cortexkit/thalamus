@@ -1,10 +1,10 @@
 use super::*;
-use crate::holder::record::{self, Absence, ExitReason, HolderRecord};
 use crate::opencode2::endpoint::test_steps::StepExchange;
 use futures_util::future::join_all;
 use std::path::Path;
 use std::time::{Duration, Instant};
 use subc_protocol::scope::ScopeKind;
+use thalamus_holder::record::{self, Absence, ExitReason, HolderRecord};
 
 const WORKERS: &str = "opencode2-workers";
 const BURST: usize = 20;
@@ -30,7 +30,7 @@ fn head_binding(rig: &Rig) -> super::super::Binding {
 
 fn worker_record(root: &Path) -> Option<HolderRecord> {
     record::read_record(&record::record_path(
-        &crate::holder::holders_dir(root),
+        &thalamus_holder::holders_dir(root),
         WORKERS,
     ))
     .unwrap()
@@ -300,7 +300,7 @@ async fn real_opencode2_both_held_servers_finish_their_in_flight_turns_after_res
             assert_eq!(model_requests(&captures, head_prompt), 1);
             assert_eq!(model_requests(&captures, worker_prompt), 1);
             let heads_path =
-                record::record_path(&crate::holder::holders_dir(&root), &heads_before.host_id);
+                record::record_path(&thalamus_holder::holders_dir(&root), &heads_before.host_id);
             assert_unchanged(
                 &heads_before,
                 &record::read_record(&heads_path).unwrap().unwrap(),

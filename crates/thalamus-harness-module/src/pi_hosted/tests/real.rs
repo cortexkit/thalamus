@@ -309,7 +309,7 @@ async fn rig_with_capture(commit: String, script: Option<&Path>, raw: bool) -> R
     // The holder image is built once per test process, by the first head that starts. A
     // build inside a test's wait for its head would take that wait's time, so it is
     // built before any head starts.
-    crate::holder::image().expect("the holder image");
+    crate::holder_launch::image().expect("the holder image");
     let f = open_tests::fixture();
     let dir = tempfile::tempdir().unwrap();
     let root = std::fs::canonicalize(dir.path()).unwrap();
@@ -647,7 +647,7 @@ impl Rig {
         assert!(self.secrets.get("holder.pi-demo").await.unwrap().is_some());
         assert!(!self.data.join("pi-heads.json").exists());
         assert!(!self.data.join("vault-relay/token").exists());
-        let dir = crate::holder::holders_dir(&self.data);
+        let dir = thalamus_holder::holders_dir(&self.data);
         for entry in std::fs::read_dir(dir).unwrap() {
             assert!(entry
                 .unwrap()
@@ -1205,9 +1205,9 @@ async fn real_hosted_pi_head_restarted_mid_turn_reads_pis_state_back() {
 }
 
 /// The holder record of the rig's head.
-fn head_holder(data: &std::path::Path) -> crate::holder::record::HolderRecord {
-    crate::holder::record::read_record(&crate::holder::record::record_path(
-        &crate::holder::holders_dir(data),
+fn head_holder(data: &std::path::Path) -> thalamus_holder::record::HolderRecord {
+    thalamus_holder::record::read_record(&thalamus_holder::record::record_path(
+        &thalamus_holder::holders_dir(data),
         "pi-demo",
     ))
     .unwrap()
@@ -1286,7 +1286,7 @@ async fn real_hosted_pi_head_turn_survives_a_restart_and_runs_end_by_holder_evid
             30,
             &rig.stderr,
             || {
-                crate::holder::record::absence(&record) == crate::holder::record::Absence::Gone
+                thalamus_holder::record::absence(&record) == thalamus_holder::record::Absence::Gone
                     && running_pid(&rig.data).is_none()
             },
         )
@@ -1503,7 +1503,7 @@ async fn real_hosted_pi_head_unattached_runs_no_agent() {
     settings.endpoint = Some(std::sync::Weak::new());
     // The holder image is a cargo build of the module binary the first time a test asks
     // for it, which can take more than the wait below; it is built before the head starts.
-    crate::holder::image().expect("the holder image");
+    crate::holder_launch::image().expect("the holder image");
     let hosted = start_with(settings);
     until("the head's Pi to start", 30, &rig.stderr, || {
         running_pid(&rig.data).is_some()
@@ -1549,7 +1549,7 @@ async fn real_hosted_pi_head_refused_at_attach_runs_no_agent_and_is_started_agai
     let host = open_tests::host(&rig.f);
     let mut settings = rig.settings(host.clone());
     settings.attach_within = Duration::from_secs(120);
-    crate::holder::image().expect("the holder image");
+    crate::holder_launch::image().expect("the holder image");
     let hosted = start_with(settings);
     until("the Pi's attach to be refused", 30, &rig.stderr, || {
         host.attach_states()
@@ -1595,7 +1595,7 @@ async fn real_hosted_pi_head_refused_at_attach_and_sent_nothing_is_started_again
     let host = open_tests::host(&rig.f);
     let mut settings = rig.settings(host.clone());
     settings.attach_within = Duration::from_secs(600);
-    crate::holder::image().expect("the holder image");
+    crate::holder_launch::image().expect("the holder image");
     let hosted = start_with(settings);
     until("the head's Pi to start", 30, &rig.stderr, || {
         running_pid(&rig.data).is_some()
@@ -1636,7 +1636,7 @@ async fn real_hosted_pi_head_attaches_after_an_outage_at_its_start_and_offers_th
     let mut rig = rig().await;
     // The holder image is a cargo build of the module binary the first time a test asks
     // for it; it is built before the head starts, so the Pi starts at once.
-    crate::holder::image().expect("the holder image");
+    crate::holder_launch::image().expect("the holder image");
     let mut settings = rig.settings(open_tests::host(&rig.f));
     settings.endpoint = Some(std::sync::Weak::new());
     let hosted = start_with(settings);

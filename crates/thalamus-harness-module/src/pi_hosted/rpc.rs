@@ -154,7 +154,7 @@ type RetryListener = Arc<dyn Fn(RetryEvent) + Send + Sync>;
 
 /// One Pi process's RPC pipe.
 pub struct PiRpc {
-    held: std::sync::OnceLock<Arc<crate::holder::attached::Attached>>,
+    held: std::sync::OnceLock<Arc<thalamus_holder::attached::Attached>>,
     /// The head's name, for the log.
     name: String,
     /// What each command's id starts with. A held head's commands carry the generation of
@@ -420,7 +420,7 @@ impl PiRpc {
     pub(crate) async fn replay_op(
         &self,
         key: &str,
-    ) -> Result<Option<crate::holder::protocol::OpRecord>, RpcError> {
+    ) -> Result<Option<thalamus_holder::protocol::OpRecord>, RpcError> {
         match self.held.get() {
             Some(holder) => holder.op(key).await.map_err(|_| RpcError::Closed),
             None => Ok(None),
@@ -437,7 +437,7 @@ impl PiRpc {
         key: &str,
         mut command: Value,
     ) -> Result<Value, RpcError> {
-        use crate::holder::{client::Mutation, protocol::OpState};
+        use thalamus_holder::{client::Mutation, protocol::OpState};
         let Some(holder) = self.held.get() else {
             return self.call(command, HANDOFF_DEADLINE).await;
         };
@@ -546,8 +546,8 @@ impl PiRpc {
     /// Only a new holder's zero-write marker, for the exact pending operation and
     /// delivery, proves non-delivery. Old holders and lost/partial writes prove nothing.
     #[cfg(any(unix, windows, test))]
-    pub(crate) fn not_written(&self, op: &crate::holder::protocol::OpRecord) {
-        use crate::holder::protocol::{code, OpState};
+    pub(crate) fn not_written(&self, op: &thalamus_holder::protocol::OpRecord) {
+        use thalamus_holder::protocol::{code, OpState};
         if op.state != OpState::Done
             || !op.result.as_ref().is_some_and(|result| {
                 result["error"] == code::NOT_SENT && result["not_forwarded"] == true

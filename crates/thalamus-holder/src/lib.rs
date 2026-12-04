@@ -43,6 +43,12 @@
 //! instance can adopt. A missing keeper identity means no keeper or host ran; a missing host
 //! identity means no host ran.
 
+#![forbid(unsafe_code)]
+
+#[cfg(all(test, unix))]
+#[path = "../../../tests/support/tracing.rs"]
+mod test_tracing;
+
 /// Write one line to the holder's stderr, which is its log file. A write that fails, on a
 /// full disk say, is ignored: `eprintln!` panics when its write fails, and a panic would end
 /// whatever task logged, the holder's watcher included, leaving a host nothing watches.
@@ -53,16 +59,14 @@ macro_rules! log_line {
     }};
 }
 
-pub(crate) mod attached;
-pub(crate) mod classify;
+pub mod attached;
+pub mod classify;
 pub mod client;
-pub mod compat;
-pub mod digest;
-pub(crate) mod events;
+pub mod events;
 #[cfg(all(unix, feature = "test-support", debug_assertions))]
 mod grant_witness;
 pub mod host_calls;
-pub mod host_log;
+mod host_log;
 mod limits;
 mod ops;
 mod overrides;
@@ -81,7 +85,7 @@ pub use client::{launch, HolderLaunch, LaunchError, LaunchSpec};
 mod windows;
 pub use client::HolderChild;
 #[cfg(windows)]
-pub(crate) use process::windows_keeper_entry;
+pub use process::windows_keeper_entry;
 
 /// The hidden first argument that runs this image as a holder.
 pub const HOLDER_ARGUMENT: &str = "--internal-thalamus-holder";
@@ -93,6 +97,16 @@ pub const HOLDER_PROTOCOLS: &[&str] =
 /// The keeper protocol: the host supervisor's, whose launch arguments and startup words
 /// the holder and its keeper share.
 pub const KEEPER_PROTOCOL: &str = thalamus_host_supervisor::SUPERVISOR_PROTOCOL;
+
+/// Test overrides for the protocols served by the holder, keeper and plugin, in that order.
+pub fn served_protocol_overrides() -> [Option<&'static [String]>; 3] {
+    let found = overrides::get();
+    [
+        found.serves_holder_protocols.as_deref(),
+        found.serves_keeper_protocols.as_deref(),
+        found.serves_plugin_protocols.as_deref(),
+    ]
+}
 
 /// How long a module start waits for a holder's answer, to `describe` or to `hello`, before
 /// it judges the holder from its record alone and leaves its host Unknown: degraded by name,
@@ -126,22 +140,6 @@ pub fn instance() -> &'static str {
     INSTANCE.get_or_init(|| format!("{}-{}", std::process::id(), secret::random_hex(8)))
 }
 
-/// The executable a holder runs: this module's own image, as a host supervisor launch
-/// re-executes it (`/proc/self/exe` on Linux, this build's pinned file elsewhere). A test
-/// build names it in `THALAMUS_TEST_HOLDER_IMAGE`, since a test binary can't run as a holder.
-pub fn image() -> std::io::Result<std::path::PathBuf> {
-    #[cfg(any(test, feature = "test-support"))]
-    if let Some(image) = std::env::var_os("THALAMUS_TEST_HOLDER_IMAGE") {
-        return Ok(image.into());
-    }
-    #[cfg(test)]
-    {
-        test_image()
-    }
-    #[cfg(not(test))]
-    thalamus_host_supervisor::self_executable()
-}
-
 /// Hosts, holders and compatibility probes are not daemon modules. Close-on-exec protects
 /// the adopted descriptors; stripping their names also prevents a child from
 /// mistaking a reused descriptor number for a registration or nonce handoff.
@@ -150,7 +148,7 @@ pub fn image() -> std::io::Result<std::path::PathBuf> {
 /// a value the launch sets itself is kept: the configuration's `env` for a host names the
 /// connection that host's sign-in plugins use. A `SUBC_` name is stripped even when set,
 /// since it can only name a descriptor or nonce the module was given.
-pub(crate) fn isolate_environment(command: &mut std::process::Command) {
+pub fn isolate_environment(command: &mut std::process::Command) {
     let set: Vec<_> = command
         .get_envs()
         .filter(|(_, value)| value.is_some())
@@ -190,70 +188,6 @@ mod isolate_tests {
     }
 }
 
-/// The module binary built from this tree, for a unit test with no image named: built once
-/// per test process with the cargo that runs the tests, into the same target folder.
-#[cfg(test)]
-fn test_image() -> std::io::Result<std::path::PathBuf> {
-    static BUILT: std::sync::OnceLock<Result<std::path::PathBuf, String>> =
-        std::sync::OnceLock::new();
-    BUILT
-        .get_or_init(|| {
-            let cargo = std::env::var_os("CARGO").ok_or("CARGO is not set")?;
-            let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .ancestors()
-                .nth(2)
-                .ok_or("no workspace root")?
-                .to_path_buf();
-            let mut build = std::process::Command::new(cargo);
-            build.args([
-                "build",
-                "-p",
-                "thalamus-harness-module",
-                "--bin",
-                "ck-thalamus-harness",
-            ]);
-            // The nested build publishes to the executable path the integration tests
-            // launch. Match their features so the rebuilt image keeps the test-only code
-            // those tests expect.
-            let features: &[&str] = &[
-                #[cfg(feature = "test-support")]
-                "test-support",
-                #[cfg(feature = "keeper-test-seams")]
-                "keeper-test-seams",
-                #[cfg(feature = "restart-survival-real")]
-                "restart-survival-real",
-                #[cfg(feature = "runner-crash-hooks")]
-                "runner-crash-hooks",
-            ];
-            for feature in features {
-                build.args(["--features", feature]);
-            }
-            let status = build
-                .current_dir(&root)
-                .status()
-                .map_err(|error| error.to_string())?;
-            if !status.success() {
-                return Err(format!("building the holder image failed: {status}"));
-            }
-            let target = std::env::var_os("CARGO_TARGET_DIR")
-                .map(std::path::PathBuf::from)
-                .map(|target| {
-                    if target.is_absolute() {
-                        target
-                    } else {
-                        root.join(target)
-                    }
-                })
-                .unwrap_or_else(|| root.join("target"));
-            Ok(target.join("debug").join(format!(
-                "ck-thalamus-harness{}",
-                std::env::consts::EXE_SUFFIX
-            )))
-        })
-        .clone()
-        .map_err(std::io::Error::other)
-}
-
 /// The folder of holder records and secrets inside the module's data folder.
 pub fn holders_dir(data: &std::path::Path) -> std::path::PathBuf {
     data.join("holders")
@@ -261,61 +195,21 @@ pub fn holders_dir(data: &std::path::Path) -> std::path::PathBuf {
 
 /// Run this process as a holder when its first argument asks for it. Call it in `main`
 /// right after the supervisor entry, before configuration, logging or a runtime.
-pub fn holder_entry() -> Option<i32> {
+pub fn holder_entry(build_identity: &str, secret_env: &[&str]) -> Option<i32> {
     let mut args = std::env::args_os();
     args.next();
     if args.next().as_deref() != Some(std::ffi::OsStr::new(HOLDER_ARGUMENT)) {
         return None;
     }
-    if args.next().as_deref() != Some(std::ffi::OsStr::new(&crate::supervisor_build_identity())) {
+    if args.next().as_deref() != Some(std::ffi::OsStr::new(build_identity)) {
         log_line!("holder_version_skew");
         return Some(thalamus_host_supervisor::VERSION_SKEW_EXIT_CODE);
     }
-    Some(process::run())
+    Some(process::run(secret_env))
 }
 
 #[cfg(test)]
 mod tests {
-    #[cfg(all(feature = "test-support", unix))]
-    #[tokio::test]
-    async fn a_nested_holder_build_keeps_the_test_read_grant_request() {
-        use super::{client, protocol, LaunchSpec};
-
-        let root = tempfile::tempdir().unwrap();
-        let image = cortexkit_test_support::ckdev_binary(super::test_image().unwrap());
-        let secret = super::secret::random_hex(32);
-        let spec = LaunchSpec {
-            host_id: "test-read-grant".into(),
-            kind: "test".into(),
-            program: "/bin/sleep".into(),
-            args: vec!["600".into()],
-            ..LaunchSpec::default()
-        };
-        let mut holder = client::launch(root.path(), &image, &spec, &secret).unwrap();
-        let credentials = client::Credentials::of(Some(secret.as_bytes()), &holder.record).unwrap();
-        let answer = tokio::time::timeout(super::HELLO_WAIT, async {
-            let mut module = client::hello(&credentials, "reader", 1).await?;
-            module.read_grant_for_test().await
-        })
-        .await;
-        let _ = holder.child.kill();
-        holder.child.wait().unwrap();
-
-        // A holder that recognizes the request refuses it because this host has no proxy.
-        // A holder built without test-support closes the attachment instead.
-        let error = answer
-            .unwrap()
-            .expect_err("a host without a proxy granted reads");
-        assert!(
-            matches!(
-                &error,
-                client::ClientError::Refused { code, message }
-                    if code == protocol::code::BAD_REQUEST && message == "the host has no read listener"
-            ),
-            "{error:?}"
-        );
-    }
-
     /// A start's wait on a holder and its re-ask interval keep their production values.
     #[test]
     fn the_start_waits_keep_their_production_values() {

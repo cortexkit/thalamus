@@ -362,7 +362,7 @@ struct ReplayIo<'a> {
 
 #[async_trait]
 impl ReplayLink for ReplayIo<'_> {
-    async fn lookup(&self, key: &str) -> Result<Option<crate::holder::protocol::OpRecord>, ()> {
+    async fn lookup(&self, key: &str) -> Result<Option<thalamus_holder::protocol::OpRecord>, ()> {
         self.rpc.replay_op(key).await.map_err(|_| ())
     }
 

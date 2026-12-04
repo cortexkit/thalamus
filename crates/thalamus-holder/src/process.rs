@@ -33,14 +33,14 @@ use tokio::sync::mpsc;
 #[cfg(windows)]
 mod windows;
 #[cfg(windows)]
-pub(crate) use windows::keeper_entry as windows_keeper_entry;
+pub use windows::keeper_entry as windows_keeper_entry;
 #[cfg(windows)]
 use windows::{launch_host, OwnerWatch};
 
 /// How often the holder looks at its keeper and host. A host's exit, and a keeper's, is
 /// acted on within this long of the moment it happened, well inside
 /// [`thalamus_host_supervisor::NOTICE_MARGIN`].
-pub const WATCH_POLL: Duration = Duration::from_millis(50);
+pub(crate) const WATCH_POLL: Duration = Duration::from_millis(50);
 
 /// How long after its host's end the holder waits, at most, for the copies of the host's
 /// output to finish before it exits.
@@ -59,7 +59,7 @@ pub const WATCH_POLL: Duration = Duration::from_millis(50);
 /// polls that can pass before the holder acts: one [`WATCH_POLL`] until it learns of the
 /// host's end, one [`OUTPUT_POLL`] until it sees the bound has passed. So a holder still
 /// waiting for a copy at the bound is gone within that room, not just after it.
-pub const OUTPUT_BOUND: Duration = thalamus_host_supervisor::REAP_MARGIN
+pub(crate) const OUTPUT_BOUND: Duration = thalamus_host_supervisor::REAP_MARGIN
     .saturating_add(thalamus_host_supervisor::NOTICE_MARGIN)
     .saturating_sub(WATCH_POLL)
     .saturating_sub(OUTPUT_POLL);
@@ -71,7 +71,7 @@ const OUTPUT_POLL: Duration = Duration::from_millis(10);
 /// With no module instance attached for this long, the holder stops its host and exits:
 /// the backstop for a restart whose new instance never attaches. The daemon ends the whole
 /// containment on every terminal stop, so this only matters when it doesn't.
-pub const ORPHAN_BOUND: Duration = Duration::from_secs(15 * 60);
+pub(crate) const ORPHAN_BOUND: Duration = Duration::from_secs(15 * 60);
 
 /// The largest event text of a host with a control listener the holder forwards, in UTF-8
 /// bytes (`String::len`): 1 MiB.
@@ -174,7 +174,7 @@ fn orphan_bound() -> Duration {
 
 /// At most this many host events are kept for an instance to resume from, also subject to
 /// [`EVENT_BUFFER_BYTES`]. The count bounds bookkeeping even for empty events and breaks.
-pub const EVENT_BUFFER: usize = 4096;
+pub(crate) const EVENT_BUFFER: usize = 4096;
 
 /// At most 32 MiB of event text is kept for an instance to resume from: the sum of the
 /// retained strings' UTF-8 byte lengths (`String::len`), with zero for a stream break.
@@ -183,11 +183,11 @@ pub const EVENT_BUFFER: usize = 4096;
 /// An encoded control line can be several times longer because of JSON escaping: that
 /// per-line bound is [`protocol::MAX_LINE`]'s, kept by [`EVENT_BYTES`] for control-listener
 /// events and [`super::rpc::RECORD_KEEP`] for line-record hosts.
-pub const EVENT_BUFFER_BYTES: usize = 32 << 20;
+pub(crate) const EVENT_BUFFER_BYTES: usize = 32 << 20;
 
 /// The launch spec the module hands its holder: one JSON line on the holder's stdin.
 #[derive(Clone, Serialize, Deserialize)]
-pub struct HolderSpec {
+pub(crate) struct HolderSpec {
     pub control_secret: String,
     pub host_id: String,
     /// The holders folder: the record, logs and stop report live here, never the secret.
@@ -240,7 +240,7 @@ pub struct StderrLog {
 }
 
 /// The variable naming a hosted Pi head in its own environment.
-pub const MANAGED_HEAD_VARIABLE: &str = "THALAMUS_MANAGED_HEAD";
+pub(crate) const MANAGED_HEAD_VARIABLE: &str = "THALAMUS_MANAGED_HEAD";
 
 /// A host's record in its launcher's own inventory (OpenCode 2's `hosts/` folder), which
 /// every build, earlier ones included, reads before it starts a host on the same state. The
@@ -282,18 +282,18 @@ fn inventory_record(
 
 /// The holder's announcement on its stdout once it listens.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Ready {
+pub(crate) struct Ready {
     pub control_endpoint: String,
 }
 
 /// The module's release, on the holder's stdin after the spec.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Release {
+pub(crate) struct Release {
     pub release: bool,
 }
 
-pub fn run() -> i32 {
-    match run_inner() {
+pub(crate) fn run(secret_env: &[&str]) -> i32 {
+    match run_inner(secret_env) {
         Ok(code) => code,
         Err(error) => {
             log_line!("holder_failed: {error}");
@@ -302,7 +302,7 @@ pub fn run() -> i32 {
     }
 }
 
-fn run_inner() -> io::Result<i32> {
+fn run_inner(secret_env: &[&str]) -> io::Result<i32> {
     let stdin = io::stdin();
     let mut lines = stdin.lock().lines();
     let spec: HolderSpec = match lines.next() {
@@ -374,7 +374,7 @@ fn run_inner() -> io::Result<i32> {
         Some(_) => Some(std::net::TcpListener::bind(("127.0.0.1", 0))?),
         None => None,
     };
-    let mut launched = launch_host(&spec, &writer, plugin_env)?;
+    let mut launched = launch_host(&spec, &writer, plugin_env, secret_env)?;
     overrides::pause("holder:after_start");
     let runtime = match tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
@@ -513,6 +513,7 @@ fn launch_host(
     spec: &HolderSpec,
     writer: &RecordWriter,
     plugin: Option<(String, String)>,
+    secret_env: &[&str],
 ) -> io::Result<LaunchedHost> {
     let mut command = std::process::Command::new(&spec.program);
     command.args(&spec.args);
@@ -548,6 +549,7 @@ fn launch_host(
     });
     let secrets = super::host_log::launch_masks(
         &spec.env,
+        secret_env,
         plugin.as_ref().map(|(_, token)| token.as_str()),
         spec.control
             .as_ref()
@@ -1897,8 +1899,8 @@ fn event_message(position: u64, data: Option<Event>) -> FromHolder {
     }
 }
 
-#[cfg(test)]
-pub(crate) fn forwarded_event_for_test(data: String) -> String {
+#[cfg(any(test, feature = "test-support"))]
+pub fn forwarded_event_for_test(data: String) -> String {
     let mut state = State {
         next_position: 1,
         ..State::default()

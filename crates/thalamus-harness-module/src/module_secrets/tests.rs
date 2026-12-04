@@ -1,17 +1,17 @@
 use super::*;
-use crate::holder::{
+use std::sync::atomic::Ordering;
+use thalamus_holder::{
     attached::Attached,
     classify::{classify_found, Classification},
     record,
 };
-use std::sync::atomic::Ordering;
 
 #[tokio::test]
 async fn a_lost_put_reply_is_read_back_before_any_retry() {
     let vault = Arc::new(memory::Memory::default());
     vault.lose_next_put_reply.store(true, Ordering::SeqCst);
     let secrets = Secrets::new(vault.clone());
-    let value = crate::holder::secret::random_hex(32);
+    let value = thalamus_holder::secret::random_hex(32);
     assert_eq!(
         secrets
             .put("lost-reply", value.as_bytes(), None)
@@ -42,8 +42,8 @@ fn old_or_not_yet_started_vaults_are_waits_but_not_found_is_absent() {
     assert!(!retryable(&error));
 }
 
-fn spec() -> crate::holder::LaunchSpec {
-    crate::holder::LaunchSpec {
+fn spec() -> thalamus_holder::LaunchSpec {
+    thalamus_holder::LaunchSpec {
         host_id: "vault-proof".into(),
         kind: "test".into(),
         ..crate::tests::sleeper_spec(600)
@@ -53,7 +53,7 @@ fn spec() -> crate::holder::LaunchSpec {
 fn no_secret_files(root: &Path) {
     assert!(!root.join("pi-heads.json").exists());
     assert!(!root.join("vault-relay/token").exists());
-    if let Ok(entries) = std::fs::read_dir(crate::holder::holders_dir(root)) {
+    if let Ok(entries) = std::fs::read_dir(thalamus_holder::holders_dir(root)) {
         for entry in entries {
             assert!(entry
                 .unwrap()
@@ -65,7 +65,7 @@ fn no_secret_files(root: &Path) {
 }
 
 async fn holder_record(root: &Path) -> record::HolderRecord {
-    let path = record::record_path(&crate::holder::holders_dir(root), "vault-proof");
+    let path = record::record_path(&thalamus_holder::holders_dir(root), "vault-proof");
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             if let Some(found) = record::read_record(&path).unwrap() {
@@ -80,7 +80,7 @@ async fn holder_record(root: &Path) -> record::HolderRecord {
     .unwrap()
 }
 
-async fn stop(launched: &mut crate::holder::HolderLaunch) {
+async fn stop(launched: &mut thalamus_holder::HolderLaunch) {
     let _ = launched.child.kill();
     let _ = launched.child.wait();
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -107,7 +107,11 @@ async fn a_holder_launched_with_a_vault_secret_attaches_without_secret_files() {
     let root = tempfile::tempdir().unwrap();
     let secrets = Secrets::stand_in();
     let mut launched = secrets
-        .launch(root.path(), &crate::holder::image().unwrap(), &spec())
+        .launch(
+            root.path(),
+            &crate::holder_launch::image().unwrap(),
+            &spec(),
+        )
         .await
         .unwrap();
     let found = holder_record(root.path()).await;
@@ -119,7 +123,7 @@ async fn a_holder_launched_with_a_vault_secret_attaches_without_secret_files() {
         Duration::from_secs(5),
         events,
         None,
-        &Default::default(),
+        &crate::holder_launch::compat::Compat::default(),
     )
     .await
     .unwrap();
@@ -148,7 +152,7 @@ async fn a_holder_launched_with_a_vault_secret_attaches_without_secret_files() {
         Duration::from_secs(1),
         tokio::sync::mpsc::unbounded_channel().0,
         None,
-        &Default::default(),
+        &crate::holder_launch::compat::Compat::default(),
     )
     .await;
     assert!(matches!(classified, Classification::Gone(_)));
@@ -160,7 +164,11 @@ async fn a_missing_vault_secret_is_unknown_until_every_recorded_process_is_gone(
     let root = tempfile::tempdir().unwrap();
     let secrets = Secrets::stand_in();
     let mut launched = secrets
-        .launch(root.path(), &crate::holder::image().unwrap(), &spec())
+        .launch(
+            root.path(),
+            &crate::holder_launch::image().unwrap(),
+            &spec(),
+        )
         .await
         .unwrap();
     let found = holder_record(root.path()).await;
@@ -172,15 +180,19 @@ async fn a_missing_vault_secret_is_unknown_until_every_recorded_process_is_gone(
         Duration::from_secs(1),
         tokio::sync::mpsc::unbounded_channel().0,
         None,
-        &Default::default(),
+        &crate::holder_launch::compat::Compat::default(),
     )
     .await;
     assert!(matches!(classified, Classification::Unknown(_)));
     assert!(matches!(
         secrets
-            .launch(root.path(), &crate::holder::image().unwrap(), &spec())
+            .launch(
+                root.path(),
+                &crate::holder_launch::image().unwrap(),
+                &spec()
+            )
             .await,
-        Err(crate::holder::LaunchError::Held(_))
+        Err(thalamus_holder::LaunchError::Held(_))
     ));
     stop(&mut launched).await;
     let classified = classify_found(
@@ -190,9 +202,10 @@ async fn a_missing_vault_secret_is_unknown_until_every_recorded_process_is_gone(
         Duration::from_secs(1),
         tokio::sync::mpsc::unbounded_channel().0,
         None,
-        &Default::default(),
+        &crate::holder_launch::compat::Compat::default(),
     )
     .await;
+
     assert!(matches!(classified, Classification::Gone(_)));
     no_secret_files(root.path());
 }
@@ -203,7 +216,11 @@ async fn an_away_vault_degrades_startup_until_it_can_adopt_the_existing_holder()
     let vault = Arc::new(memory::Memory::default());
     let secrets = Secrets::new(vault.clone());
     let mut launched = secrets
-        .launch(root.path(), &crate::holder::image().unwrap(), &spec())
+        .launch(
+            root.path(),
+            &crate::holder_launch::image().unwrap(),
+            &spec(),
+        )
         .await
         .unwrap();
     let found = holder_record(root.path()).await;
@@ -251,7 +268,7 @@ async fn an_away_vault_degrades_startup_until_it_can_adopt_the_existing_holder()
         Duration::from_secs(5),
         tokio::sync::mpsc::unbounded_channel().0,
         None,
-        &Default::default(),
+        &crate::holder_launch::compat::Compat::default(),
     )
     .await
     .unwrap();
@@ -265,7 +282,7 @@ async fn an_away_vault_degrades_startup_until_it_can_adopt_the_existing_holder()
 #[test]
 fn first_start_removes_only_legacy_secret_files() {
     let root = tempfile::tempdir().unwrap();
-    let holders = crate::holder::holders_dir(root.path());
+    let holders = thalamus_holder::holders_dir(root.path());
     std::fs::create_dir_all(&holders).unwrap();
     std::fs::create_dir_all(root.path().join("vault-relay")).unwrap();
     for path in [
@@ -273,7 +290,7 @@ fn first_start_removes_only_legacy_secret_files() {
         root.path().join("vault-relay/token"),
         root.path().join("pi-heads.json"),
     ] {
-        std::fs::write(path, crate::holder::secret::random_hex(32)).unwrap();
+        std::fs::write(path, thalamus_holder::secret::random_hex(32)).unwrap();
     }
     let record = holders.join("old.json");
     std::fs::write(&record, "{}").unwrap();

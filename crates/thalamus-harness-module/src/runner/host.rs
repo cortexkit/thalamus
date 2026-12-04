@@ -664,7 +664,7 @@ pub trait Host: Send + Sync {
         false
     }
     /// Whether the session the runner keeps under `content` runs on a host a holder keeps
-    /// (`crate::holder`), which outlives the module. A start adopts such a host and never
+    /// (`thalamus_holder`), which outlives the module. A start adopts such a host and never
     /// launches the session again, and its runs end only from the host's own evidence,
     /// never from what a restart's recovery infers.
     fn holder_managed(

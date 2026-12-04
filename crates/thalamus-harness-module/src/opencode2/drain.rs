@@ -1,11 +1,9 @@
 //! Planned replacement of the held OpenCode 2 server.
 
 use super::*;
-use crate::{
-    holder::{compat::Verdict, record::HolderRecord},
-    runner::held_ends,
-};
+use crate::{holder_launch::compat::Verdict, runner::held_ends};
 use std::sync::Weak;
+use thalamus_holder::record::HolderRecord;
 
 mod backup;
 
@@ -81,7 +79,7 @@ impl Opencode2Host {
         let end = attachment.end(STOP_WITHIN).await;
         let reason = match end {
             Some(held::End::Exit(notice))
-                if notice.reason != crate::holder::record::ExitReason::Stopped =>
+                if notice.reason != thalamus_holder::record::ExitReason::Stopped =>
             {
                 held_ends::reason_of(Some(notice.reason))
             }
@@ -121,17 +119,17 @@ impl Opencode2Host {
     /// Unknown, its runs open, and the watcher asks again.
     pub(super) async fn replace(
         &self,
-        found: crate::holder::record::HolderRecord,
+        found: thalamus_holder::record::HolderRecord,
         why: String,
         generation: u64,
     ) -> Result<Reached, Value> {
         let holder = found.holder.identity.clone();
-        let attached = crate::holder::attached::Attached::attach_to_replace(
+        let attached = thalamus_holder::attached::Attached::attach_to_replace(
             &self.secrets()?,
             &found,
             generation,
             self.waits().0,
-            &self.compat(),
+            self.compat().as_ref(),
         )
         .await
         .map_err(|error| {

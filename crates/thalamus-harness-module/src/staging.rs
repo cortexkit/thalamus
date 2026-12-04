@@ -18,12 +18,10 @@
 //! - a host whose plugin digest the candidate can't compute, or records that can't be
 //!   read, refuse the card: nothing could be measured to place it on.
 
-use crate::holder::{
-    compat::{Compat, Verdict},
-    record,
-};
+use crate::holder_launch::compat::{Compat, Verdict};
 use serde::Serialize;
 use std::path::Path;
+use thalamus_holder::record;
 
 /// The subcommand name, shared with the command table and dispatch.
 pub const SUBCOMMAND: &str = "stage-compatibility";
@@ -98,17 +96,18 @@ pub fn check(holders: &Path, candidate: &Compat) -> Result<Decision, String> {
         {
             decision.replaced.push(format!(
                 "{}{}",
-                crate::holder::compat::DRAIN_PREFIX,
-                crate::holder::compat::relay_drain_reason(&found),
+                crate::holder_launch::compat::DRAIN_PREFIX,
+                crate::holder_launch::compat::relay_drain_reason(&found),
             ));
             continue;
         }
         match verdict {
             Verdict::Adopt => {}
             Verdict::AdoptFlagged(reason) => decision.flagged.push(reason),
-            Verdict::Drain(reason) => decision
-                .flagged
-                .push(format!("{}{reason}", crate::holder::compat::DRAIN_PREFIX)),
+            Verdict::Drain(reason) => decision.flagged.push(format!(
+                "{}{reason}",
+                crate::holder_launch::compat::DRAIN_PREFIX
+            )),
             Verdict::Replace(reason) => decision.replaced.push(reason),
             Verdict::NotConfigured => {
                 // Startup uses the stored session, not a configured launch, to reattach

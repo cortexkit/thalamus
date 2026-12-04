@@ -1,7 +1,7 @@
 //! Preserve the last database before a different OpenCode executable can open it.
 
 use super::Opencode2Host;
-use crate::holder::{digest, record};
+use crate::holder_launch::digest;
 use serde::{Deserialize, Serialize};
 use std::{
     fs, io,
@@ -9,6 +9,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use thalamus_harness::process_identity::ProcessIdentity;
+use thalamus_holder::record;
 
 const BACKUP_PREFIX: &str = "opencode.db.before-";
 const RECEIPT: &str = "opencode.db.backup-receipt";

@@ -445,7 +445,8 @@ async fn a_missed_stop_seal_does_not_discard_a_provider_error_reply() {
 
 async fn missed_seal_with_reply(aborted_before_read: bool, error_type: &str) {
     use super::held_ends::{reason_of, HeldHost};
-    use crate::{holder::record::ExitReason, opencode2::driver::store_rows};
+    use crate::opencode2::driver::store_rows;
+    use thalamus_holder::record::ExitReason;
 
     let mut f = fixture();
     let reference = owner().session_ref().unwrap();
@@ -560,7 +561,7 @@ async fn missed_seal_with_reply(aborted_before_read: bool, error_type: &str) {
 #[test]
 fn each_recorded_holder_end_maps_to_its_run_reason() {
     use super::held_ends::{reason_of, HOST_GONE_AT_START, KEEPER_LOST};
-    use crate::holder::record::ExitReason;
+    use thalamus_holder::record::ExitReason;
     for (recorded, reason) in [
         (Some(ExitReason::HostExited), HOST_EXITED),
         (Some(ExitReason::KeeperLost), KEEPER_LOST),
@@ -845,7 +846,7 @@ async fn disabled_carried_opencode_is_stopped_and_removed_and_its_run_waits_for_
 
     let host_id = crate::opencode2::held::HOST_ID;
     let mut launched = crate::preflight::tests::held(root, host_id, &[]);
-    let path = crate::holder::record::record_path(&launched.dir, host_id);
+    let path = thalamus_holder::record::record_path(&launched.dir, host_id);
     let secrets = crate::module_secrets::Secrets::stand_in_for(&[&launched]);
     let reaper = tokio::task::spawn_blocking(move || launched.child.wait());
     std::fs::write(

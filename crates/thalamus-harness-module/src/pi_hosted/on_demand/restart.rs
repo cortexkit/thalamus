@@ -1,7 +1,7 @@
 use super::*;
-use crate::holder::classify::{classify_found, Classification};
 use crate::pi_hosted::{supervise, HeadRecord};
 use crate::runner::held_ends;
+use thalamus_holder::classify::{classify_found, Classification};
 
 impl Supervisor {
     pub(in crate::pi_hosted::supervise) async fn recover_at_start(self: &Arc<Self>) -> bool {
@@ -19,7 +19,7 @@ impl Supervisor {
                 return false;
             }
         };
-        let dir = crate::holder::holders_dir(self.data());
+        let dir = thalamus_holder::holders_dir(self.data());
         let (found, unreadable) = supervise::session_records(&dir);
         for (id, why) in unreadable {
             supervise::unknown(&self.settings, &id, Some(why));
@@ -49,7 +49,7 @@ impl Supervisor {
                 return false;
             }
         };
-        let dir = crate::holder::holders_dir(self.data());
+        let dir = thalamus_holder::holders_dir(self.data());
         let (held, unreadable) = supervise::session_records(&dir);
         let (heads, unreadable_heads) = supervise::held_pi_records(&dir);
         if unreadable.is_empty() && unreadable_heads.is_empty() {
@@ -139,14 +139,14 @@ impl Supervisor {
         };
         let (send, events) = tokio::sync::mpsc::unbounded_channel();
         let reason = if record::absence(&found) != record::Absence::Gone
-            && crate::holder::client::to_replace(&settings.compat, &found).is_some()
+            && crate::holder_launch::compat::to_replace(&settings.compat, &found).is_some()
         {
             match Attached::attach_to_replace(
                 &settings.secrets,
                 &found,
                 settings.generation,
                 settings.hello_wait,
-                &settings.compat,
+                settings.compat.as_ref(),
             )
             .await
             {
@@ -165,7 +165,7 @@ impl Supervisor {
                 settings.hello_wait,
                 send,
                 Some(plugin),
-                &settings.compat,
+                settings.compat.as_ref(),
             )
             .await
             {
@@ -214,7 +214,7 @@ impl Supervisor {
                         };
                         let current = !matches!(
                             settings.compat.verdict(&attached.record),
-                            crate::holder::compat::Verdict::Drain(_)
+                            crate::holder_launch::compat::Verdict::Drain(_)
                         ) && supervise::head_digests(
                             &record,
                             &settings.hosted,
@@ -328,7 +328,7 @@ impl Supervisor {
     /// for the key, including adoption, is handled by the room state instead.
     pub(super) fn unclaimed_holder(&self, generation: &Generation) -> bool {
         let path = record::record_path(
-            &crate::holder::holders_dir(self.data()),
+            &thalamus_holder::holders_dir(self.data()),
             &generation.request.paths.host_id,
         );
         let not_gone = match record::read_record(&path) {

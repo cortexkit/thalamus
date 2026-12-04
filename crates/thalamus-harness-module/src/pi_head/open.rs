@@ -370,7 +370,7 @@ impl Endpoint {
     }
 
     /// A request from a held Pi's extension, which reached the module through the Pi's
-    /// holder (`crate::holder`): the holder checked its own token, so the request speaks for
+    /// holder (`thalamus_holder`): the holder checked its own token, so the request speaks for
     /// that Pi, whose launch token hashes to `hash`. An attach is checked against the Pi's
     /// launch as any attach is; any other request must name a session bound to that Pi. A
     /// long poll comes as a `GET` whose question is its query, with a null body.

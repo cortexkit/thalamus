@@ -276,7 +276,7 @@ impl Rig {
             .is_some());
         assert!(!self.root.join("pi-heads.json").exists());
         assert!(!self.root.join("vault-relay/token").exists());
-        for entry in std::fs::read_dir(crate::holder::holders_dir(&self.root)).unwrap() {
+        for entry in std::fs::read_dir(thalamus_holder::holders_dir(&self.root)).unwrap() {
             assert!(entry
                 .unwrap()
                 .path()
@@ -567,8 +567,8 @@ impl Rig {
         host.set_generation(generation);
         host.set_secrets(secrets.clone());
         if config.loader.is_some() || vault.is_some() {
-            let mut compat = crate::holder::compat::Compat::this_build();
-            let mut expected: crate::holder::compat::Expectation =
+            let mut compat = crate::holder_launch::compat::Compat::this_build();
+            let mut expected: crate::holder_launch::compat::Expectation =
                 crate::opencode2::launch_digests(config, vault.is_some())
                     .unwrap()
                     .into();
@@ -581,7 +581,7 @@ impl Rig {
                 .digests
                 .insert(crate::opencode2::held::HOST_ID.into(), expected);
             if vault.is_some() {
-                compat.source = Some(crate::holder::digest::source(
+                compat.source = Some(crate::holder_launch::digest::source(
                     root,
                     Arc::new(crate::config::LaunchConfig {
                         opencode2: Some(config.clone()),
@@ -12367,8 +12367,8 @@ async fn real_opencode2_a_hung_server_is_kept_and_named_degraded() {
         .await;
     assert_eq!(status["state"], "completed", "{status}");
     let holder = |rig: &Rig| {
-        crate::holder::record::read_record(&crate::holder::record::record_path(
-            &crate::holder::holders_dir(&rig.root),
+        thalamus_holder::record::read_record(&thalamus_holder::record::record_path(
+            &thalamus_holder::holders_dir(&rig.root),
             crate::opencode2::held::HOST_ID,
         ))
         .unwrap()
@@ -12510,8 +12510,8 @@ async fn real_opencode2_a_start_adopts_the_held_server_and_starts_none_while_it_
     assert_eq!(status["state"], "completed", "{status}");
     let root = rig.root.clone();
     let record = move || {
-        crate::holder::record::read_record(&crate::holder::record::record_path(
-            &crate::holder::holders_dir(&root),
+        thalamus_holder::record::read_record(&thalamus_holder::record::record_path(
+            &thalamus_holder::holders_dir(&root),
             crate::opencode2::held::HOST_ID,
         ))
         .unwrap()
@@ -12837,9 +12837,9 @@ async fn real_opencode2_a_model_request_waits_for_its_module_across_its_absence(
 }
 
 /// The shared server's holder record now.
-fn held_record(rig: &Rig) -> crate::holder::record::HolderRecord {
-    crate::holder::record::read_record(&crate::holder::record::record_path(
-        &crate::holder::holders_dir(&rig.root),
+fn held_record(rig: &Rig) -> thalamus_holder::record::HolderRecord {
+    thalamus_holder::record::read_record(&thalamus_holder::record::record_path(
+        &thalamus_holder::holders_dir(&rig.root),
         crate::opencode2::held::HOST_ID,
     ))
     .unwrap()
@@ -12914,9 +12914,9 @@ async fn real_opencode2_a_turn_in_flight_finishes_under_its_run_id_across_a_rest
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_runs_end_by_their_holders_evidence_with_its_reason() {
-    use crate::holder::record::{absence, Absence};
     use std::time::Duration;
     use thalamus_harness::process_identity::proven_gone;
+    use thalamus_holder::record::{absence, Absence};
     let rig = Rig::start("real-opencode2-run-endings").await;
     rig.running
         .host()
@@ -13013,8 +13013,8 @@ async fn real_opencode2_runs_end_by_their_holders_evidence_with_its_reason() {
 }
 
 /// The killed holder's processes, once proven gone, by `record`'s pid and start times.
-async fn gone(record: &crate::holder::record::HolderRecord) {
-    use crate::holder::record::{absence, Absence};
+async fn gone(record: &thalamus_holder::record::HolderRecord) {
+    use thalamus_holder::record::{absence, Absence};
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
     while absence(record) != Absence::Gone {
         assert!(
@@ -13134,7 +13134,7 @@ async fn real_opencode2_a_run_the_stops_seal_missed_resumes_at_the_next_start() 
     gone(&record).await;
     assert_eq!(
         held_record(&rig).exit_reason,
-        Some(crate::holder::record::ExitReason::Stopped),
+        Some(thalamus_holder::record::ExitReason::Stopped),
         "{:?}",
         held_record(&rig)
     );
@@ -13178,8 +13178,8 @@ async fn real_opencode2_a_stop_ends_only_the_server_through_its_holder() {
         )
         .await;
     assert_eq!(status["state"], "completed", "{status}");
-    let dir = crate::holder::holders_dir(&rig.root);
-    let record = crate::holder::record::read_record(&crate::holder::record::record_path(
+    let dir = thalamus_holder::holders_dir(&rig.root);
+    let record = thalamus_holder::record::read_record(&thalamus_holder::record::record_path(
         &dir,
         crate::opencode2::held::HOST_ID,
     ))
@@ -13244,7 +13244,7 @@ async fn real_opencode2_a_stop_ends_only_the_server_through_its_holder() {
         std::thread::sleep(std::time::Duration::from_millis(50));
     };
     assert!(exit.success(), "the holder was signalled: {exit:?}");
-    let after = crate::holder::record::read_record(&crate::holder::record::record_path(
+    let after = thalamus_holder::record::read_record(&thalamus_holder::record::record_path(
         &dir,
         crate::opencode2::held::HOST_ID,
     ))
@@ -13252,7 +13252,7 @@ async fn real_opencode2_a_stop_ends_only_the_server_through_its_holder() {
     .unwrap();
     assert_eq!(
         after.exit_reason,
-        Some(crate::holder::record::ExitReason::Stopped)
+        Some(thalamus_holder::record::ExitReason::Stopped)
     );
     println!("OpenCode 2.2.3 stop: server_raw_status={:?}, request_through_holder_exit={shutdown_time:?}", after.exit_status);
     assert!(
@@ -13265,7 +13265,7 @@ async fn real_opencode2_a_stop_ends_only_the_server_through_its_holder() {
         "the server exceeded its polite phase: {shutdown_time:?}"
     );
     assert!(
-        !crate::holder::record::stop_report_path(&dir, crate::opencode2::held::HOST_ID,).exists(),
+        !thalamus_holder::record::stop_report_path(&dir, crate::opencode2::held::HOST_ID,).exists(),
         "the holder requested a forced ladder for the server"
     );
     assert!(
@@ -13286,11 +13286,13 @@ async fn real_opencode2_a_stop_ends_only_the_server_through_its_holder() {
 async fn real_opencode2_a_launch_on_a_held_state_tree_is_refused() {
     let mut rig = Rig::start("real-opencode2-held-tree").await;
     let pid = rig.running.server_pid().await.expect("a running server");
-    let path = crate::holder::record::record_path(
-        &crate::holder::holders_dir(&rig.root),
+    let path = thalamus_holder::record::record_path(
+        &thalamus_holder::holders_dir(&rig.root),
         crate::opencode2::held::HOST_ID,
     );
-    let record = crate::holder::record::read_record(&path).unwrap().unwrap();
+    let record = thalamus_holder::record::read_record(&path)
+        .unwrap()
+        .unwrap();
     std::fs::remove_file(&path).unwrap();
     let reached = rig.restart_keeping_hosts(None).await;
     assert!(
@@ -13305,7 +13307,9 @@ async fn real_opencode2_a_launch_on_a_held_state_tree_is_refused() {
     ));
     // Nothing else runs on the tree: no second holder record, no second server.
     assert!(
-        crate::holder::record::read_record(&path).unwrap().is_none(),
+        thalamus_holder::record::read_record(&path)
+            .unwrap()
+            .is_none(),
         "a second holder started"
     );
     // This rig's servers: the server's working folder is inside its state tree.
@@ -13322,7 +13326,7 @@ async fn real_opencode2_a_launch_on_a_held_state_tree_is_refused() {
     assert_eq!(servers, 1, "a second server runs");
     // Stop the first one through its holder, as the lost record's next start can't.
     let credentials = rig.secrets.credentials(&record).await.unwrap();
-    let attached = crate::holder::client::hello(&credentials, "test-cleanup", rig.generation + 1)
+    let attached = thalamus_holder::client::hello(&credentials, "test-cleanup", rig.generation + 1)
         .await
         .unwrap();
     let mut attached = attached;
@@ -18045,8 +18049,8 @@ async fn real_opencode2_the_vault_accessor_reads_and_watches_across_a_module_res
     );
     assert!(!rig.root.join("vault-relay/token").exists());
     assert!(!rig.root.join("pi-heads.json").exists());
-    assert!(!crate::holder::record::secret_path(
-        &crate::holder::holders_dir(&rig.root),
+    assert!(!thalamus_holder::record::secret_path(
+        &thalamus_holder::holders_dir(&rig.root),
         "opencode2"
     )
     .exists());

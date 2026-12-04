@@ -266,9 +266,9 @@ impl Opencode2Host {
     /// it Unknown.
     pub(super) async fn holder_lost(
         &self,
-        record: &crate::holder::record::HolderRecord,
+        record: &thalamus_holder::record::HolderRecord,
     ) -> Result<Option<Reached>, Value> {
-        use crate::holder::classify::{holder_lost, HOLDER_LOSS_BOUND};
+        use thalamus_holder::classify::{holder_lost, HOLDER_LOSS_BOUND};
         let Some(gone) = holder_lost(record, HOLDER_LOSS_BOUND).await else {
             return Ok(None);
         };

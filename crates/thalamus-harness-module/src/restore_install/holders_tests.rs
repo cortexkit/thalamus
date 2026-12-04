@@ -8,8 +8,8 @@ use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
 use subc_protocol::ModuleHelloAckBody;
 use thalamus_harness::process_identity::{read_identity, ProcessIdentity};
 
-use crate::holder::record::{self, HolderRecord};
 use crate::MODULE_ID;
+use thalamus_holder::record::{self, HolderRecord};
 
 struct Rig {
     _root: tempfile::TempDir,
@@ -106,7 +106,7 @@ fn gone() -> ProcessIdentity {
 }
 
 fn write_record(rig: &Rig, host: &str, live_role: Option<&str>) -> PathBuf {
-    let dir = crate::holder::holders_dir(&rig.live);
+    let dir = thalamus_holder::holders_dir(&rig.live);
     record::private_dir(&dir).unwrap();
     let for_role = |role| {
         if live_role == Some(role) {
@@ -243,7 +243,7 @@ fn a_holder_record_from_a_later_build_refuses_restore_and_is_named() {
 #[test]
 fn no_holders_folder_allows_restore() {
     let rig = rig();
-    assert!(!crate::holder::holders_dir(&rig.live).exists());
+    assert!(!thalamus_holder::holders_dir(&rig.live).exists());
     assert_eq!(super::run(args(&rig)), 0);
     assert!(rig.live.join("restore-undo").is_dir());
 }

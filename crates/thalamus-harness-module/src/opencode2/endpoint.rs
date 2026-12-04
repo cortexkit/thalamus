@@ -1,5 +1,5 @@
 //! The endpoint the OpenCode 2 server's plugin calls. The plugin calls the server's holder
-//! (`crate::holder`) at the address and with the 256-bit token the holder handed it at the
+//! (`thalamus_holder`) at the address and with the 256-bit token the holder handed it at the
 //! server's launch (the token through an inherited pipe, never the environment); the holder
 //! checks the token and passes each request to the attached module instance, which answers
 //! it here ([`Endpoint::exchange`]). Only sessions the module hosts on that server are
@@ -281,7 +281,7 @@ fn secret_eq(expected: &str, supplied: &str) -> bool {
 /// The most row text one page of a rows answer carries, unless its first row alone is
 /// larger. A plugin answer travels to the holder as one line, base64 over JSON-escaped
 /// texts, so at most about 2.7 times this; the holder closes the module's connection on a
-/// line over 16 MiB (`holder::protocol::MAX_LINE`).
+/// line over 16 MiB (`thalamus_holder::protocol::MAX_LINE`).
 const ROWS_PAGE_BYTES: usize = 4 << 20;
 
 /// One page of the rows kept below a compaction marker, as `page` asks for it:

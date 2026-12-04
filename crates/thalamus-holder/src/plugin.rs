@@ -22,7 +22,7 @@ use std::time::Duration;
 /// attached instance on one control line, base64-encoded (4/3 larger) beside its headers,
 /// and a line may be at most [`super::protocol::MAX_LINE`] (16 MiB): 11 MiB encodes to
 /// under 15 MiB, which leaves the headers room.
-pub const PLUGIN_BODY_BYTES: usize = 11 << 20;
+pub(crate) const PLUGIN_BODY_BYTES: usize = 11 << 20;
 const CONNECTIONS: usize = 64;
 const REQUESTS: usize = 32;
 const REQUEST_BYTES: usize = 96 << 20;
@@ -53,12 +53,12 @@ pub struct PluginLink {
 /// microseconds: receiving the request's body after its head, and waiting for the attached
 /// module instance's answer. With the time the plugin measures around the whole request
 /// and the time the module logs for its own part, they show where a slow request waited.
-pub const BODY_MICROS_HEADER: &str = "x-thalamus-holder-body-us";
-pub const FORWARD_MICROS_HEADER: &str = "x-thalamus-holder-forward-us";
+pub(crate) const BODY_MICROS_HEADER: &str = "x-thalamus-holder-body-us";
+pub(crate) const FORWARD_MICROS_HEADER: &str = "x-thalamus-holder-forward-us";
 
 /// An answer for the plugin.
 #[derive(Debug)]
-pub struct PluginAnswer {
+pub(crate) struct PluginAnswer {
     pub status: u16,
     pub headers: Vec<(String, String)>,
     pub body: Vec<u8>,

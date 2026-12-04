@@ -192,13 +192,13 @@ impl FakePi {
                     let rpc = outcomes.upgrade().unwrap();
                     let id = command["id"].as_str().unwrap();
                     let subject = rpc.calls.lock().unwrap().subjects.get(id).cloned();
-                    rpc.not_written(&crate::holder::protocol::OpRecord {
+                    rpc.not_written(&thalamus_holder::protocol::OpRecord {
                         op_id: id.into(),
                         fingerprint: "stand-in-zero-write".into(),
                         conflict: Some("stdin".into()),
                         once: true,
                         subject,
-                        state: crate::holder::protocol::OpState::Done,
+                        state: thalamus_holder::protocol::OpState::Done,
                         result: Some(json!({"error": "not_sent", "not_forwarded": marked.load(Ordering::SeqCst)})),
                     });
                     continue;
@@ -412,7 +412,7 @@ async fn a_closed_rpc_before_building_a_prompt_proves_nothing_was_written() {
 /// missing answer do not prove non-delivery. Only the matching new holder's proof does.
 #[tokio::test]
 async fn a_zero_write_answer_needs_the_new_holders_marker_and_exact_operation_and_subject() {
-    use crate::holder::protocol::{OpRecord, OpState};
+    use thalamus_holder::protocol::{OpRecord, OpState};
     let (module, pi) = tokio::io::duplex(1 << 16);
     let (stdout, stdin) = tokio::io::split(module);
     let rpc = PiRpc::spawn("test", stdout, stdin);

@@ -41,13 +41,13 @@ async fn an_unknown_server_refuses_operations_at_once_and_only_the_watcher_asks_
     let identity = thalamus_harness::process_identity::read_identity(std::process::id())
         .unwrap()
         .unwrap();
-    let record = crate::holder::record::HolderRecord {
-        version: crate::holder::record::RECORD_VERSION,
+    let record = thalamus_holder::record::HolderRecord {
+        version: thalamus_holder::record::RECORD_VERSION,
         host_id: held::HOST_ID.into(),
-        holder: crate::holder::record::HolderEntry {
+        holder: thalamus_holder::record::HolderEntry {
             identity,
             exe_digest: String::new(),
-            protocol: crate::holder::protocol::HOLDER_PROTOCOL.into(),
+            protocol: thalamus_holder::protocol::HOLDER_PROTOCOL.into(),
         },
         keeper: None,
         host: None,
@@ -55,7 +55,7 @@ async fn an_unknown_server_refuses_operations_at_once_and_only_the_watcher_asks_
         launch_digest: String::new(),
         digest_algorithm: None,
         relay_provisioned: false,
-        plugin: crate::holder::record::PluginEntry::default(),
+        plugin: thalamus_holder::record::PluginEntry::default(),
         highest_generation: 0,
         instance: None,
         pi: None,
@@ -64,13 +64,13 @@ async fn an_unknown_server_refuses_operations_at_once_and_only_the_watcher_asks_
         exit_reason: None,
         exit_status: None,
     };
-    crate::holder::record::private_dir(&host.holders_dir).unwrap();
-    crate::holder::record::write_record(&host.record_path(), &record).unwrap();
+    thalamus_holder::record::private_dir(&host.holders_dir).unwrap();
+    thalamus_holder::record::write_record(&host.record_path(), &record).unwrap();
     host.secrets()
         .unwrap()
         .put(
             &crate::module_secrets::holder_name(held::HOST_ID),
-            crate::holder::secret::random_hex(32).as_bytes(),
+            thalamus_holder::secret::random_hex(32).as_bytes(),
             None,
         )
         .await

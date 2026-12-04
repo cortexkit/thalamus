@@ -1,5 +1,5 @@
 use super::*;
-use crate::holder::windows as pipes;
+use crate::windows as pipes;
 use std::ffi::OsString;
 use std::os::windows::io::{AsHandle, OwnedHandle};
 use std::os::windows::process::ExitStatusExt;
@@ -49,7 +49,7 @@ pub(super) struct OwnerWatch {
 impl OwnerWatch {
     fn receive(&self) -> io::Result<Notice> {
         self.notices
-            .recv_timeout(crate::holder::client::READY_WITHIN)
+            .recv_timeout(crate::client::READY_WITHIN)
             .map_err(|error| io::Error::other(format!("waiting for the keeper: {error}")))?
     }
 
@@ -88,6 +88,7 @@ pub(super) fn launch_host(
     spec: &HolderSpec,
     writer: &RecordWriter,
     plugin: Option<(String, String)>,
+    secret_env: &[&str],
 ) -> io::Result<LaunchedHost> {
     let (stdin, input) = pipes::input_pipe()?;
     let (output, stdout) = pipes::output_pipe()?;
@@ -117,6 +118,7 @@ pub(super) fn launch_host(
     });
     let secrets = super::super::host_log::launch_masks(
         &spec.env,
+        secret_env,
         plugin.as_ref().map(|(_, token)| token.as_str()),
         spec.control
             .as_ref()
@@ -266,7 +268,7 @@ fn send(mut stream: impl Write, message: &impl Serialize) -> io::Result<()> {
     stream.flush()
 }
 
-pub(crate) fn keeper_entry(args: std::env::ArgsOs) -> i32 {
+pub fn keeper_entry(args: std::env::ArgsOs) -> i32 {
     match run_keeper(args.skip(3)) {
         Ok(()) => 0,
         Err(error) => {
@@ -292,7 +294,7 @@ fn run_keeper(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
     // needs EOF as soon as the keeper leaves, even if the host has descendants.
     let mut output = io::stdout().lock();
     let requests = read_lines::<Request>(input)?;
-    let request = requests.recv_timeout(crate::holder::client::READY_WITHIN);
+    let request = requests.recv_timeout(crate::client::READY_WITHIN);
     let spec = match request {
         Ok(Ok(Request::Prepare(spec))) => spec,
         Ok(Err(error)) => return Err(error),
@@ -327,7 +329,7 @@ fn run_keeper(mut args: impl Iterator<Item = OsString>) -> io::Result<()> {
     };
     let record = |identity: &ProcessIdentity| {
         send(&mut output, &Notice::Host(identity.clone()))?;
-        let start = requests.recv_timeout(crate::holder::client::READY_WITHIN);
+        let start = requests.recv_timeout(crate::client::READY_WITHIN);
         if !matches!(start, Ok(Ok(Request::Start))) || owner.has_exited()? {
             return Err(io::Error::other(
                 "holder did not release the suspended host",

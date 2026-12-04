@@ -1,10 +1,10 @@
 //! Reap abandoned private sign-in checks without touching the shared server.
 
-use crate::holder::{
+use std::{fs, io, path::Path};
+use thalamus_holder::{
     holders_dir,
     record::{self, Absence},
 };
-use std::{fs, io, path::Path};
 
 pub(super) const PREFIX: &str = "auth-plugin-check-";
 

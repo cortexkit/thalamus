@@ -43,7 +43,7 @@ impl Reports {
             desired: loader.map(|_| {
                 let entry = std::fs::canonicalize(version.join("index.ts"))
                     .map_err(|error| format!("plugin entry {}: {error}", version.display()))?;
-                let digest = crate::holder::digest::content_digest(version)
+                let digest = crate::holder_launch::digest::content_digest(version)
                     .map_err(|error| format!("plugin version {}: {error}", version.display()))?;
                 Ok(json!({"version": digest, "entry": entry}))
             }),

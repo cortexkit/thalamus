@@ -28,12 +28,12 @@ async fn a_server_running_another_plugin_is_stopped_its_runs_ended_and_started_f
         },
         &root,
     ));
-    let spec = crate::holder::LaunchSpec {
+    let spec = thalamus_holder::LaunchSpec {
         host_id: held::HOST_ID.into(),
         kind: "test".into(),
         launch_digest: "sha256:launch".into(),
-        digest_algorithm: Some(crate::holder::digest::ALGORITHM.into()),
-        plugin: crate::holder::record::PluginEntry {
+        digest_algorithm: Some(crate::holder_launch::digest::ALGORITHM.into()),
+        plugin: thalamus_holder::record::PluginEntry {
             digest: "sha256:the-earlier-plugin".into(),
             protocols_in_use: [plugin_protocol()].into_iter().collect(),
             ..Default::default()
@@ -43,7 +43,7 @@ async fn a_server_running_another_plugin_is_stopped_its_runs_ended_and_started_f
     let mut launched = host
         .secrets()
         .unwrap()
-        .launch(&root, &crate::holder::image().unwrap(), &spec)
+        .launch(&root, &crate::holder_launch::image().unwrap(), &spec)
         .await
         .expect("the holder launched");
     std::thread::spawn(move || {
@@ -51,7 +51,7 @@ async fn a_server_running_another_plugin_is_stopped_its_runs_ended_and_started_f
     });
     let record = tokio::time::timeout(Duration::from_secs(20), async {
         loop {
-            if let Ok(Some(record)) = crate::holder::record::read_record(&host.record_path()) {
+            if let Ok(Some(record)) = thalamus_holder::record::read_record(&host.record_path()) {
                 if record.host.is_some() {
                     return record;
                 }
@@ -63,11 +63,11 @@ async fn a_server_running_another_plugin_is_stopped_its_runs_ended_and_started_f
     .expect("the holder recorded its server");
 
     let expect = |plugin: &str| {
-        let mut compat = crate::holder::compat::Compat::this_build();
+        let mut compat = crate::holder_launch::compat::Compat::this_build();
         compat.digests.insert(
             held::HOST_ID.into(),
-            crate::holder::compat::Digests {
-                algorithm: crate::holder::digest::ALGORITHM.into(),
+            crate::holder_launch::compat::Digests {
+                algorithm: crate::holder_launch::digest::ALGORITHM.into(),
                 launch: "sha256:launch".into(),
                 plugin: plugin.into(),
             }
@@ -151,12 +151,12 @@ async fn a_replaced_server_whose_record_cant_be_read_is_never_started_beside() {
         },
         &root,
     ));
-    let spec = crate::holder::LaunchSpec {
+    let spec = thalamus_holder::LaunchSpec {
         host_id: held::HOST_ID.into(),
         kind: "test".into(),
         launch_digest: "sha256:launch".into(),
-        digest_algorithm: Some(crate::holder::digest::ALGORITHM.into()),
-        plugin: crate::holder::record::PluginEntry {
+        digest_algorithm: Some(crate::holder_launch::digest::ALGORITHM.into()),
+        plugin: thalamus_holder::record::PluginEntry {
             digest: "sha256:the-earlier-plugin".into(),
             protocols_in_use: [plugin_protocol()].into_iter().collect(),
             ..Default::default()
@@ -166,7 +166,7 @@ async fn a_replaced_server_whose_record_cant_be_read_is_never_started_beside() {
     let mut launched = host
         .secrets()
         .unwrap()
-        .launch(&root, &crate::holder::image().unwrap(), &spec)
+        .launch(&root, &crate::holder_launch::image().unwrap(), &spec)
         .await
         .expect("the holder launched");
     std::thread::spawn(move || {
@@ -175,7 +175,7 @@ async fn a_replaced_server_whose_record_cant_be_read_is_never_started_beside() {
     let path = host.record_path();
     let record = tokio::time::timeout(Duration::from_secs(20), async {
         loop {
-            if let Ok(Some(record)) = crate::holder::record::read_record(&path) {
+            if let Ok(Some(record)) = thalamus_holder::record::read_record(&path) {
                 if record.host.is_some() {
                     return record;
                 }
@@ -186,11 +186,11 @@ async fn a_replaced_server_whose_record_cant_be_read_is_never_started_beside() {
     .await
     .expect("the holder recorded its server");
 
-    let mut compat = crate::holder::compat::Compat::this_build();
+    let mut compat = crate::holder_launch::compat::Compat::this_build();
     compat.digests.insert(
         held::HOST_ID.into(),
-        crate::holder::compat::Digests {
-            algorithm: crate::holder::digest::ALGORITHM.into(),
+        crate::holder_launch::compat::Digests {
+            algorithm: crate::holder_launch::digest::ALGORITHM.into(),
             launch: "sha256:launch".into(),
             plugin: "sha256:this-builds-plugin".into(),
         }
@@ -223,7 +223,7 @@ async fn a_replaced_server_whose_record_cant_be_read_is_never_started_beside() {
             }
             let mut later: Value =
                 serde_json::from_slice(&std::fs::read(&unreadable).unwrap()).unwrap();
-            later["version"] = json!(crate::holder::record::RECORD_VERSION + 1);
+            later["version"] = json!(thalamus_holder::record::RECORD_VERSION + 1);
             std::fs::write(&unreadable, later.to_string()).unwrap();
         })
     }));

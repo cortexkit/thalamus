@@ -20,13 +20,14 @@ const LINE_BYTES: usize = 64 << 10;
 /// Both platform launchers use the same masks, including for a separate Pi stderr log.
 pub(super) fn launch_masks(
     env: &std::collections::BTreeMap<String, String>,
+    secret_env: &[&str],
     plugin: Option<&str>,
     basic: Option<(&str, &str)>,
 ) -> Vec<String> {
     use base64::Engine;
-    let mut masks: Vec<_> = [crate::pi_hosted::LAUNCH_ENV, crate::vault_relay::TOKEN_ENV]
-        .into_iter()
-        .filter_map(|name| env.get(name).cloned())
+    let mut masks: Vec<_> = secret_env
+        .iter()
+        .filter_map(|name| env.get(*name).cloned())
         .chain(plugin.map(str::to_owned))
         .collect();
     if let Some((username, password)) = basic {

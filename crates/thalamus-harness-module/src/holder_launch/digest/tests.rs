@@ -1,7 +1,7 @@
 //! The digest rule: what changes a host's launch or plugin digest, and what never does.
 
 use super::*;
-use crate::holder::compat::Verdict;
+use crate::holder_launch::compat::Verdict;
 use serde_json::json;
 
 /// An OpenCode 2 configuration whose executable, plugin and auth plugin are files in
@@ -287,10 +287,10 @@ fn live_opencode2_holder(
     root: &Path,
     launch: &str,
     plugin: &str,
-) -> (PathBuf, crate::holder::record::HolderRecord) {
-    use crate::holder::record::{HolderEntry, HolderRecord, PluginEntry, RECORD_VERSION};
-    let dir = crate::holder::holders_dir(root);
-    crate::holder::record::private_dir(&dir).unwrap();
+) -> (PathBuf, thalamus_holder::record::HolderRecord) {
+    use thalamus_holder::record::{HolderEntry, HolderRecord, PluginEntry, RECORD_VERSION};
+    let dir = thalamus_holder::holders_dir(root);
+    thalamus_holder::record::private_dir(&dir).unwrap();
     let identity = thalamus_harness::process_identity::read_identity(std::process::id())
         .unwrap()
         .expect("this process's identity");
@@ -300,7 +300,7 @@ fn live_opencode2_holder(
         holder: HolderEntry {
             identity,
             exe_digest: String::new(),
-            protocol: crate::holder::protocol::HOLDER_PROTOCOL.into(),
+            protocol: thalamus_holder::protocol::HOLDER_PROTOCOL.into(),
         },
         keeper: None,
         host: None,
@@ -321,8 +321,8 @@ fn live_opencode2_holder(
         exit_reason: None,
         exit_status: None,
     };
-    crate::holder::record::write_record(
-        &crate::holder::record::record_path(&dir, &record.host_id),
+    thalamus_holder::record::write_record(
+        &thalamus_holder::record::record_path(&dir, &record.host_id),
         &record,
     )
     .unwrap();
@@ -352,7 +352,7 @@ fn a_same_build_restart_predicts_a_sign_in_only_update_will_keep_the_server() {
     let original_digest = launch_digest(&facts);
     let (dir, record) = live_opencode2_holder(root, &original_digest, &plugin);
     // The previous start adopted this server and recorded its launch facts.
-    crate::holder::record::write_private_atomically(
+    thalamus_holder::record::write_private_atomically(
         &dir.join("opencode2.launch-facts"),
         &serde_json::to_vec(&json!({
             "holder": record.holder.identity,
@@ -468,8 +468,8 @@ async fn a_restart_into_the_same_build_keeps_the_hosts_unless_one_speaks_an_unse
         "a plugin difference stopped every host"
     );
     record.holder.protocol = "thalamus-holder/9".into();
-    crate::holder::record::write_record(
-        &crate::holder::record::record_path(&dir, &record.host_id),
+    thalamus_holder::record::write_record(
+        &thalamus_holder::record::record_path(&dir, &record.host_id),
         &record,
     )
     .unwrap();
@@ -527,7 +527,7 @@ async fn a_restart_into_another_build_keeps_the_hosts_only_when_it_answers_resta
         std::fs::read_to_string(&asked).unwrap().trim(),
         format!(
             "stage-compatibility --holders {} --data {}",
-            crate::holder::holders_dir(root).display(),
+            thalamus_holder::holders_dir(root).display(),
             root.display()
         )
     );
@@ -584,8 +584,11 @@ fn a_restart_names_what_becomes_of_each_held_host() {
     let (dir, record) = live_opencode2_holder(root, "sha256:launched-with-other-settings", &plugin);
     let mut pi = record.clone();
     pi.host_id = "pi-demo".into();
-    crate::holder::record::write_record(&crate::holder::record::record_path(&dir, "pi-demo"), &pi)
-        .unwrap();
+    thalamus_holder::record::write_record(
+        &thalamus_holder::record::record_path(&dir, "pi-demo"),
+        &pi,
+    )
+    .unwrap();
     let fates = |plan: Vec<HostAtRestart>| {
         plan.into_iter()
             .map(|host| (host.host, host.fate, host.why))
@@ -650,8 +653,8 @@ fn a_restart_names_what_becomes_of_each_held_host() {
     );
     let mut other = record;
     other.plugin.digest = "sha256:another".into();
-    crate::holder::record::write_record(
-        &crate::holder::record::record_path(&dir, "opencode2"),
+    thalamus_holder::record::write_record(
+        &thalamus_holder::record::record_path(&dir, "opencode2"),
         &other,
     )
     .unwrap();
@@ -668,10 +671,10 @@ fn a_restart_names_what_becomes_of_each_held_host() {
     );
     // A record a later build wrote is no host this restart can account for: it is named.
     let mut later = serde_json::to_value(&pi).unwrap();
-    later["version"] = json!(crate::holder::record::RECORD_VERSION + 1);
+    later["version"] = json!(thalamus_holder::record::RECORD_VERSION + 1);
     later["host_id"] = json!("pi-later");
     std::fs::write(
-        crate::holder::record::record_path(&dir, "pi-later"),
+        thalamus_holder::record::record_path(&dir, "pi-later"),
         later.to_string(),
     )
     .unwrap();
@@ -689,7 +692,7 @@ fn a_restart_names_what_becomes_of_each_held_host() {
     assert!(
         named.2.contains(&format!(
             "version {}",
-            crate::holder::record::RECORD_VERSION + 1
+            thalamus_holder::record::RECORD_VERSION + 1
         )),
         "{plan:?}"
     );
