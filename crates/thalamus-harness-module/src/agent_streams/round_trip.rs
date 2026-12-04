@@ -23,6 +23,7 @@ const FILE_MOVE_CUT: &str = "3ca04221932c46e1bddce3c22c15ad97";
 
 pub(crate) struct StreamMove {
     reference: String,
+    name: Option<String>,
     kind: &'static str,
     format: String,
     takeover: Arc<Takeover>,
@@ -38,7 +39,15 @@ impl StreamMove {
     fn ordinary_samples(&self) -> Samples {
         // Both tests perform the ordinary move first. Take its samples from one test
         // so the prepare and export offsets refer to the same stream.
-        Samples::new(self.kind, !self.rebuild)
+        self.samples(!self.rebuild)
+    }
+
+    fn samples(&self, record: bool) -> Samples {
+        Samples::move_refs(self.kind, record, self.name.is_some())
+    }
+
+    fn wire_ref(&self) -> &str {
+        self.name.as_deref().unwrap_or(&self.reference)
     }
 
     pub(crate) async fn receive_step(&self, runner: &Arc<Runner>, step: &str) -> Value {
@@ -67,14 +76,14 @@ impl StreamMove {
         } else {
             "release-holder"
         };
-        Samples::new(self.kind, true)
+        self.samples(true)
             .call(runner, self.release_request(archive), name)
             .await
             .unwrap()
     }
 
     pub(crate) fn held_write(&self, archive: bool, refusal: &crate::runner::Refusal) {
-        Samples::new(self.kind, true)
+        self.samples(true)
             .held_write(if archive { "archive" } else { "holder" }, refusal);
     }
 
@@ -86,7 +95,7 @@ impl StreamMove {
     ) -> Result<Value, ErrorBody> {
         let path = if self.rebuild { "advanced" } else { "exact" };
         let step = method.strip_prefix("agent_data.").unwrap();
-        let samples = Samples::new(self.kind, true);
+        let samples = self.samples(true);
         let reply = samples
             .call(
                 runner,
@@ -121,7 +130,7 @@ impl StreamMove {
         cut: &str,
     ) -> cortexkit_role_agent_data::request::Request {
         let mut params =
-            serde_json::json!({"cutId":cut,"refs":[{"ref_kind":self.kind,"ref":self.reference}]});
+            serde_json::json!({"cutId":cut,"refs":[{"ref_kind":self.kind,"ref":self.wire_ref()}]});
         if !self.rebuild && method != "agent_data.diverged" {
             params["sourceCutId"] = serde_json::json!(FILE_MOVE_CUT);
         }
@@ -158,7 +167,7 @@ impl StreamMove {
         cut: &str,
     ) -> cortexkit_role_agent_data::request::Request {
         let params =
-            serde_json::json!({"cutId":cut,"refs":[{"ref_kind":self.kind,"ref":self.reference}]});
+            serde_json::json!({"cutId":cut,"refs":[{"ref_kind":self.kind,"ref":self.wire_ref()}]});
         cortexkit_role_agent_data::request::Request::decode(operation, &params).unwrap()
     }
 
@@ -167,7 +176,7 @@ impl StreamMove {
         archive: Option<&str>,
     ) -> cortexkit_role_agent_data::request::Request {
         let mut params = serde_json::json!({"cutId":FILE_MOVE_CUT,
-            "refs":[{"ref_kind":self.kind,"ref":self.reference}]});
+            "refs":[{"ref_kind":self.kind,"ref":self.wire_ref()}]});
         if let Some(archive) = archive {
             params["archive"] = serde_json::json!(archive);
         } else {
@@ -324,12 +333,14 @@ impl StreamMove {
     pub(crate) async fn export(
         source: &Arc<Runner>,
         reference: &str,
+        name: Option<&str>,
         kind: &'static str,
         rebuild: bool,
     ) -> Self {
         Self::export_with_hosts(
             source,
             reference,
+            name,
             kind,
             Arc::new(FileHosts("unknown".into())),
             rebuild,
@@ -340,6 +351,7 @@ impl StreamMove {
     pub(crate) async fn export_with_hosts(
         source: &Arc<Runner>,
         reference: &str,
+        name: Option<&str>,
         kind: &'static str,
         hosts: Arc<dyn Hosts>,
         rebuild: bool,
@@ -368,6 +380,7 @@ impl StreamMove {
         source.set_move_cover(producer.cover.clone());
         let mut moved = Self {
             reference: reference.to_owned(),
+            name: name.map(str::to_owned),
             kind,
             format: String::new(),
             takeover,
@@ -381,12 +394,18 @@ impl StreamMove {
         let samples = moved.ordinary_samples();
         if !rebuild {
             samples
-                .busy_idle(source, busy_request(kind, reference))
+                .busy_idle(source, busy_request(kind, moved.wire_ref()))
                 .await;
         }
         let prepare = samples
             .prepare(source, moved.request("agent_data.prepare"), "prepare")
             .await;
+        assert_eq!(prepare["items"][0]["ref"], moved.wire_ref());
+        assert_eq!(prepare["items"][0]["sessionRef"], reference);
+        assert_eq!(
+            prepare["items"][0]["stream"],
+            format!("reserved:{}", crate::MODULE_ID)
+        );
         // Seal with prepare's values before export, the strictest order Entorhinal may
         // use: prepare's end already includes the runner state, so export must answer
         // the same end without writing.
@@ -398,6 +417,7 @@ impl StreamMove {
             .await
             .unwrap();
         assert_eq!(export["items"][0]["endOffset"], moved.end);
+        assert_eq!(export["items"][0]["sessionRef"], reference);
         moved.cut = moved.takeover.door.stream(reference);
         assert_eq!(
             moved.cut.0 + moved.cut.1.len() as u64,
@@ -445,7 +465,7 @@ impl StreamMove {
             )
             .with_file_hosts(pi, claude_code),
         );
-        let samples = Samples::new(self.kind, primary && !self.rebuild);
+        let samples = self.samples(primary && !self.rebuild);
         // `describe` declares only the harnesses whose hosts this receiver runs.
         let described = samples
             .call(
@@ -458,10 +478,11 @@ impl StreamMove {
         assert_eq!(described["ref_kinds"], json!([self.kind]));
         assert_eq!(described["formats"]["writes"][self.kind], self.format);
         assert_eq!(described["formats"]["reads"], json!([self.format]));
-        samples
+        let imported = samples
             .call(receiver, self.request("agent_data.import"), "import")
             .await
             .unwrap();
+        assert_eq!(imported["items"][0]["sessionRef"], self.reference);
         assert!(!target.exists(), "import touched the native host");
         samples
             .call(receiver, self.request("agent_data.activate"), "activate")
@@ -613,7 +634,11 @@ pub(crate) async fn check_running_move(
     run_id: &Value,
 ) {
     use cortexkit_role_agent_data::busy::reason_codes::RUN_ACTIVE;
-    let samples = Samples::new(kind, true);
+    let samples = Samples::move_refs(
+        kind,
+        true,
+        !cortexkit_role_agent_data::refs::is_session_ref(reference),
+    );
     let busy = samples
         .call(runner, busy_request(kind, reference), "busy-running")
         .await
@@ -633,10 +658,9 @@ pub(crate) async fn check_running_move(
         .await
         .unwrap_err();
     assert_eq!(refusal.code, RefusalCode::Busy);
-    assert_eq!(
-        refusal.detail.unwrap()["refs"][0]["reason_code"],
-        RUN_ACTIVE
-    );
+    let detail = refusal.detail.unwrap();
+    assert_eq!(detail["refs"][0]["reason_code"], RUN_ACTIVE);
+    assert_eq!(detail["refs"][0]["ref"], reference);
 }
 
 /// A stand-in for the receiver writer: continue the first cut at its exact end

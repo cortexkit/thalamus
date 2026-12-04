@@ -327,20 +327,6 @@ impl Runner {
                     .move_receiver
                     .get()
                     .ok_or_else(|| data::unsupported(request.op()))?;
-                // A new head and an incoming move must not both create the same session.
-                // Lock in ref order so concurrent moves with overlapping sets cannot deadlock.
-                let mut keys: Vec<_> = req
-                    .refs
-                    .as_slice()
-                    .iter()
-                    .map(|reference| reference.r#ref.as_str())
-                    .collect();
-                keys.sort_unstable();
-                keys.dedup();
-                let mut gates = Vec::with_capacity(keys.len());
-                for key in keys {
-                    gates.push(self.send_gate(key).await);
-                }
                 if matches!(request, Request::Import(_)) {
                     receiver.import(self, cuts, &request, req).await
                 } else {
@@ -349,16 +335,11 @@ impl Runner {
             }
             Request::Release(req) => {
                 let sessions = self.move_sessions(&req.refs)?;
-                let agents: Vec<_> = req
-                    .refs
-                    .as_slice()
+                let sessions: Vec<_> = sessions
                     .iter()
-                    .zip(&sessions)
-                    .filter_map(|(reference, session)| {
-                        Some((reference.r#ref.as_str(), session.launch.agent.as_deref()?))
-                    })
+                    .map(|(key, session)| (key.as_str(), session.launch.agent.as_deref()))
                     .collect();
-                let reply = cuts.release(&request, req, &agents, self.now())?;
+                let reply = cuts.release(&request, req, &sessions, self.now())?;
                 self.stream_discard_wake.notify_one();
                 self.stream_discard_watch_wake.notify_one();
                 Ok(reply)
@@ -367,33 +348,64 @@ impl Runner {
         }
     }
 
-    fn move_sessions(&self, refs: &Refs) -> Result<Vec<SessionRecord>, ErrorBody> {
+    pub(crate) async fn move_receive_gates<'a>(
+        &self,
+        keys: impl IntoIterator<Item = &'a str>,
+    ) -> Vec<tokio::sync::OwnedMutexGuard<()>> {
+        // Use the same keys as send admission, in order to avoid deadlocking overlapping moves.
+        let keys: std::collections::BTreeSet<_> = keys.into_iter().collect();
+        let mut gates = Vec::with_capacity(keys.len());
+        for key in keys {
+            gates.push(self.send_gate(key).await);
+        }
+        gates
+    }
+
+    fn move_sessions(&self, refs: &Refs) -> Result<Vec<(String, SessionRecord)>, ErrorBody> {
         refs.as_slice()
             .iter()
             .map(|reference| self.move_session(reference))
             .collect()
     }
 
-    fn move_session(&self, reference: &Ref) -> Result<SessionRecord, ErrorBody> {
-        let session = self
-            .store
-            .snapshot(&reference.r#ref, |tx| tx.session::<SessionRecord>())
-            .map_err(cuts::store_error)?;
-        held_session(reference, session)
+    fn move_session(&self, reference: &Ref) -> Result<(String, SessionRecord), ErrorBody> {
+        self.store
+            .snapshot("", |tx| self.read_move_session(tx.tx, reference))
+            .map_err(cuts::store_error)?
+    }
+
+    fn read_move_session(
+        &self,
+        tx: &rusqlite::Transaction<'_>,
+        reference: &Ref,
+    ) -> rusqlite::Result<Result<(String, SessionRecord), ErrorBody>> {
+        let Some(harness) = data::ref_harness(&reference.ref_kind) else {
+            return Ok(Err(unknown_ref(reference)));
+        };
+        let read = |key: &str| self.store.reading(tx, key).session::<SessionRecord>();
+        let raw = &reference.r#ref;
+        if cortexkit_role_agent_data::refs::is_session_ref(raw) {
+            if let Some(session) = read(raw)? {
+                return Ok(
+                    held_session(reference, Some(session)).map(|session| (raw.clone(), session))
+                );
+            }
+        }
+        let key = super::route_session_ref(harness, raw);
+        Ok(held_session(reference, read(&key)?).map(|session| (key, session)))
     }
 
     fn move_busy(&self, refs: &Refs) -> Result<Value, ErrorBody> {
         let cuts = &self.store.cuts;
-        self.move_sessions(refs)?;
+        let sessions = self.move_sessions(refs)?;
         let busy = cuts
             .db
             .with_read(|conn| {
-                refs.as_slice()
+                sessions
                     .iter()
-                    .map(|reference| {
-                        let (durable, run_id) = durable_reason(conn, &reference.r#ref)?;
-                        let Some((code, text)) =
-                            reason(cuts.gate.blocked(&reference.r#ref, None), durable)
+                    .map(|(key, _)| {
+                        let (durable, run_id) = durable_reason(conn, key)?;
+                        let Some((code, text)) = reason(cuts.gate.blocked(key, None), durable)
                         else {
                             return Ok(BusyEntry::new(BusyState::Idle));
                         };
@@ -418,10 +430,6 @@ impl Runner {
         let cuts = &self.store.cuts;
         let id = req.cut_id.as_str();
         let refs = req.refs.as_slice();
-        let keys: Vec<_> = refs
-            .iter()
-            .map(|reference| reference.r#ref.as_str())
-            .collect();
         #[cfg(test)]
         tests::at_gate_edge(tests::GateEdge::PrepareWaiting);
         let (heads, reservation) = cuts
@@ -431,14 +439,23 @@ impl Runner {
                 for reference in refs {
                     // This is the same snapshot that will acquire the cut, not an earlier
                     // read that might miss a writer changing the session before prepare.
-                    let session = self
-                        .store
-                        .reading(tx, &reference.r#ref)
-                        .session::<SessionRecord>()?;
-                    match held_session(reference, session) {
+                    match self.read_move_session(tx, reference)? {
                         Ok(session) => sessions.push(session),
                         Err(refusal) => return Ok(Err(refusal)),
                     };
+                }
+                let keys: Vec<_> = sessions.iter().map(|(key, _)| key.as_str()).collect();
+                if keys
+                    .iter()
+                    .copied()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len()
+                    != keys.len()
+                {
+                    return Ok(Err(ErrorBody::new(
+                        cortexkit_role_agent_data::errors::RefusalCode::InvalidRequest,
+                        "more than one ref names the same session",
+                    )));
                 }
                 let durable: Vec<_> = keys
                     .iter()
@@ -455,10 +472,9 @@ impl Runner {
                             }),
                     )));
                 }
-                let heads = refs
+                let heads = sessions
                     .iter()
-                    .zip(sessions.iter())
-                    .map(|(r, s)| producer::head_of(&r.r#ref, s))
+                    .map(|(key, session)| producer::head_of(key, session))
                     .collect::<Option<Vec<_>>>();
                 let Some(heads) = heads else {
                     return Ok(Err(data::unavailable(
@@ -484,7 +500,7 @@ impl Runner {
                     tx,
                     id,
                     &req.refs,
-                    heads.iter().zip(&sessions).map(|(head, session)| {
+                    heads.iter().zip(&sessions).map(|(head, (_, session))| {
                         (
                             head.session_ref.as_str(),
                             session.session.as_str(),
@@ -518,7 +534,7 @@ impl Runner {
         }) {
             Ok(reply) => Ok(reply),
             Err(refusal) => {
-                cuts.cancel_prepare(req.cut_id.as_str(), &req.refs)?;
+                cuts.cancel_prepare(req.cut_id.as_str())?;
                 Err(refusal)
             }
         }
@@ -533,9 +549,10 @@ impl Runner {
         let mut items = Vec::with_capacity(req.refs.len());
         let mut digests = Vec::with_capacity(req.refs.len());
         for reference in req.refs.as_slice() {
-            let proof = self.confirm_move_state(cut, reference).await?;
-            items.push(ExportedItem::new(&reference.r#ref, proof.digest.end));
-            digests.push((reference.r#ref.as_str(), proof));
+            let (key, _) = self.move_session(reference)?;
+            let proof = self.confirm_move_state(cut, reference, &key).await?;
+            items.push(ExportedItem::new(&key, proof.digest.end));
+            digests.push((key, proof));
         }
         let reply = data::value(ExportReply::new(items));
         self.store.cuts.finish_export(request, &reply, &digests)?;
@@ -547,20 +564,23 @@ impl Runner {
         let journal = Journal(self.store.cuts.db.clone());
         tokio::time::timeout(COVER_LIMIT, async {
             for reference in req.refs.as_slice() {
-                if journal
-                    .unfinished(cut, &reference.r#ref)
-                    .map_err(cuts::store_error)?
-                {
-                    // Finish any partial frame before the freeze can lift. A normal
-                    // harness write cannot follow a truncated runner-state frame.
-                    self.write_move_state(cut, reference, None)
-                        .await
-                        .map_err(|error| {
-                            data::unavailable(format!(
-                                "cannot finish a started runner-state frame: {}",
-                                error.message
-                            ))
-                        })?;
+                let Some(harness) = data::ref_harness(&reference.ref_kind) else {
+                    continue;
+                };
+                let name_key = super::route_session_ref(harness, &reference.r#ref);
+                for key in [&reference.r#ref, &name_key] {
+                    if journal.unfinished(cut, key).map_err(cuts::store_error)? {
+                        // Finish any partial frame before the freeze can lift. A normal
+                        // harness write cannot follow a truncated runner-state frame.
+                        self.write_move_state(cut, reference, key, None)
+                            .await
+                            .map_err(|error| {
+                                data::unavailable(format!(
+                                    "cannot finish a started runner-state frame: {}",
+                                    error.message
+                                ))
+                            })?;
+                    }
                 }
             }
             Ok(())
@@ -579,13 +599,15 @@ impl Runner {
         &self,
         cut: &str,
         reference: &Ref,
+        key: &str,
         base: Option<agent_streams::door::Digest>,
     ) -> Result<agent_streams::door::Digest, ErrorBody> {
         let store = self.store.clone();
         let cut_owned = cut.to_owned();
         let reference_owned = reference.clone();
+        let key = key.to_owned();
         let (head, snapshot) = tokio::task::spawn_blocking(move || {
-            snapshot_for_export(&store, &cut_owned, &reference_owned)
+            snapshot_for_export(&store, &cut_owned, &reference_owned, &key)
         })
         .await
         .map_err(cuts::store_error)??;
@@ -607,22 +629,23 @@ impl Runner {
         &self,
         cut: &str,
         reference: &Ref,
+        key: &str,
     ) -> Result<cuts::ExportProof, ErrorBody> {
         let journal = Journal(self.store.cuts.db.clone());
         let store = self.store.clone();
         let cut_owned = cut.to_owned();
         let reference_owned = reference.clone();
+        let key_owned = key.to_owned();
         let (snapshot, native, pi_header) = tokio::task::spawn_blocking(move || {
-            let (head, snapshot) = snapshot_for_export(&store, &cut_owned, &reference_owned)?;
+            let (head, snapshot) =
+                snapshot_for_export(&store, &cut_owned, &reference_owned, &key_owned)?;
             let native = cuts::NativeStamp::read(&head).map_err(cuts::store_error)?;
             let pi_header = cuts::NativeStamp::pi_header(&head).map_err(cuts::store_error)?;
             Ok::<_, ErrorBody>((snapshot, native, pi_header))
         })
         .await
         .map_err(cuts::store_error)??;
-        let Some((prefix, Some(digest))) = journal
-            .written(cut, &reference.r#ref)
-            .map_err(cuts::store_error)?
+        let Some((prefix, Some(digest))) = journal.written(cut, key).map_err(cuts::store_error)?
         else {
             return Err(data::unavailable(
                 "prepare did not record this cut's runner state; abort the cut and prepare again",
@@ -652,6 +675,7 @@ impl Runner {
             |(reference, head)| {
                 let journal = journal.clone();
                 async move {
+                    let key = head.session_ref.clone();
                     let cover = self.move_cover.get().ok_or_else(|| {
                         data::unavailable("the agent-stream producer is not running")
                     })?;
@@ -659,7 +683,7 @@ impl Runner {
                     // stream stays suspended behind it, so no harness cover can run; the
                     // frame itself is resumed or confirmed from the journal.
                     let started = journal
-                        .prefix(cut, &reference.r#ref)
+                        .prefix(cut, &key)
                         .map_err(cuts::store_error)?
                         .is_some();
                     let base = if started {
@@ -673,12 +697,12 @@ impl Runner {
                                 .map_err(|error| cover_refusal(reference, error))?,
                         )
                     };
-                    let sealed = self.write_move_state(cut, reference, base).await?;
-                    let format = self.recorded_format(reference)?;
+                    let sealed = self.write_move_state(cut, reference, &key, base).await?;
+                    let format = self.recorded_format(reference, &key)?;
                     Ok::<_, ErrorBody>(PreparedItem::new(
                         &reference.ref_kind,
                         &reference.r#ref,
-                        &reference.r#ref,
+                        key,
                         format!("reserved:{MODULE_ID}"),
                         sealed.end,
                         sealed.digest,
@@ -694,12 +718,9 @@ impl Runner {
 
     /// The prepared item's format, from the harness version the runner state just written
     /// records for the conversation ([`snapshot_for_export`]).
-    fn recorded_format(&self, reference: &Ref) -> Result<String, ErrorBody> {
-        let harness = data::REF_KINDS
-            .iter()
-            .find(|(_, kind)| *kind == reference.ref_kind)
-            .map(|(harness, _)| *harness)
-            .ok_or_else(|| unknown_ref(reference))?;
+    fn recorded_format(&self, reference: &Ref, key: &str) -> Result<String, ErrorBody> {
+        let harness =
+            data::ref_harness(&reference.ref_kind).ok_or_else(|| unknown_ref(reference))?;
         let version: String = self
             .store
             .cuts
@@ -707,7 +728,7 @@ impl Runner {
             .with_read(|conn| {
                 conn.query_row(
                     "SELECT host_version FROM harness_runner_move_stream WHERE session_ref=?1",
-                    [&reference.r#ref],
+                    [key],
                     |row| row.get(0),
                 )
             })
@@ -781,8 +802,8 @@ fn snapshot_for_export(
     store: &super::store::Store,
     cut: &str,
     reference: &Ref,
+    key: &str,
 ) -> Result<(Head, Vec<u8>), ErrorBody> {
-    let key = &reference.r#ref;
     store
         .snapshot(key, |tx| {
             let session = match held_session(reference, tx.session::<SessionRecord>()?) {

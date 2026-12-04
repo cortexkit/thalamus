@@ -45,16 +45,22 @@ async fn real_opencode2_agent_data_freeze_blocks_send_until_abort() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_moves_between_servers_and_renders_the_same_next_request() {
-    opencode_move_and_return(false).await;
+    opencode_move_and_return(false, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_move_with_registered_name_preserves_next_request() {
+    opencode_move_and_return(false, true).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_rebuilds_after_return_and_renders_the_same_next_request() {
-    opencode_move_and_return(true).await;
+    opencode_move_and_return(true, false).await;
 }
 
-async fn opencode_move_and_return(rebuild: bool) {
+async fn opencode_move_and_return(rebuild: bool, named: bool) {
     use crate::agent_data::receive::{test_root, Receiver, TestInventory};
     use crate::agent_streams::{
         cursor::Cursors,
@@ -88,6 +94,7 @@ async fn opencode_move_and_return(rebuild: bool) {
     let from = binding(&source);
     let to = binding(&receiver);
     let reference = from.session_ref().unwrap();
+    let name = named.then_some(from.identity.session.as_str());
     assert_eq!(to.session_ref().unwrap(), reference);
     let folder = to.project_root().unwrap();
     assert_ne!(from.project_root().unwrap(), folder);
@@ -133,7 +140,13 @@ async fn opencode_move_and_return(rebuild: bool) {
             })
             .await
             .expect("OpenCode did not ask the model for the held turn");
-            check_running_move(&source.runner, "opencode2-session", &reference, &run).await;
+            check_running_move(
+                &source.runner,
+                "opencode2-session",
+                name.unwrap_or(&reference),
+                &run,
+            )
+            .await;
             super::model_control(&source, "release");
             super::settle(&source.runner, &from, &run, 30).await
         } else {
@@ -148,6 +161,7 @@ async fn opencode_move_and_return(rebuild: bool) {
     let mut cut = StreamMove::export_with_hosts(
         &source.runner,
         &reference,
+        name,
         "opencode2-session",
         Arc::new(LiveHosts {
             opencode2: Some(source_host.clone()),
@@ -170,7 +184,8 @@ async fn opencode_move_and_return(rebuild: bool) {
         described["formats"]["writes"]["opencode2-session"],
         format!("opencode2/{under_test}/1")
     );
-    cut.receive_step(&receiver.runner, "import").await;
+    let imported = cut.receive_step(&receiver.runner, "import").await;
+    assert_eq!(imported["items"][0]["sessionRef"], reference);
     let client = destination_host.running_client().await.unwrap();
     assert!(
         client.session(&native).await.unwrap().is_none(),
@@ -206,6 +221,7 @@ async fn opencode_move_and_return(rebuild: bool) {
         .await;
     let adopted = receiver.runner.session(&reference).unwrap().unwrap();
     let original = source.runner.session(&reference).unwrap().unwrap();
+    assert_eq!(adopted.session, to.identity.session);
     assert_eq!(adopted.lineage, original.lineage);
     let render_seq = |rig: &Rig| {
         rig.store.with_read(|conn| conn.query_row(

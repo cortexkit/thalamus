@@ -17,7 +17,7 @@ use cortexkit_role_agent_data::{
         ParticipantFailedDetail, RefusalCode,
     },
     import::{ImportReply, ImportedItem},
-    refs::{is_session_ref, Ref},
+    refs::{is_session_ref, Ref, Refs},
     request::{CutRequest, Request},
     step::Step,
     EmptyReply,
@@ -232,33 +232,47 @@ impl Receiver {
         req: &CutRequest,
     ) -> Result<Value, ErrorBody> {
         let id = req.cut_id.as_str();
-        let refs = req.refs.as_slice();
+        let mut refs = Vec::with_capacity(req.refs.len());
+        for reference in req.refs.as_slice() {
+            let kind = check_ref(reference)?;
+            self.host(kind)?;
+            let key = import_key(cuts, &self.door, id, kind, reference).await?;
+            refs.push((reference, kind, key));
+        }
+        let _gates = runner
+            .move_receive_gates(refs.iter().map(|(_, _, key)| key.as_str()))
+            .await;
         let mut staged = Vec::with_capacity(refs.len());
         let mut items = Vec::with_capacity(refs.len());
         if !refs.is_empty() {
-            for reference in refs {
-                self.host(check_ref(reference)?)?;
-                let key = &reference.r#ref;
+            let mut keys = std::collections::BTreeSet::new();
+            for (reference, _, key) in &refs {
+                if !keys.insert(key) {
+                    return Err(ErrorBody::new(
+                        RefusalCode::InvalidRequest,
+                        "more than one ref names the same session",
+                    ));
+                }
                 let occupied = cuts
                     .db
                     .with_read(|conn| unavailable_target(conn, key))
                     .map_err(cuts::store_error)?;
                 if occupied {
-                    return Err(held(key));
+                    return Err(held(&reference.r#ref));
                 }
             }
-            for reference in refs {
-                let kind = check_ref(reference)?;
+            for (reference, kind, key) in &refs {
+                let kind = *kind;
+                let raw = &reference.r#ref;
                 let host = self.host(kind)?.connect().await?;
                 let version = host.version().await?;
-                let key = &reference.r#ref;
                 let path = self.path(id, key);
                 let closed = cuts
                     .db
                     .with_read(|conn| cuts::closed(conn, key))
                     .map_err(cuts::store_error)?;
                 let pi_paths = if kind == Kind::Pi && closed.is_some() {
-                    Some(closed_pi_paths(runner, key)?)
+                    Some(closed_pi_paths(runner, key, raw)?)
                 } else {
                     None
                 };
@@ -268,20 +282,20 @@ impl Receiver {
                         .cut_metadata(id, key)
                         .await
                         .map_err(door_refusal)?;
-                    if return_mode(key, closed, &cut)? == Return::Reopen && reopens(closed, req) {
+                    if return_mode(raw, closed, &cut)? == Return::Reopen && reopens(closed, req) {
                         let Exact {
                             pi_header,
                             source,
                             root,
                             ..
-                        } = check_exact(runner, cuts, key, closed, None).await?;
+                        } = check_exact(runner, cuts, key, raw, closed, None).await?;
                         if source.harness != kind.harness() {
-                            return Err(held(key));
+                            return Err(held(raw));
                         }
                         check_version(kind, &source.host_version, &version)?;
                         let folder = folder::find(self.registry.as_ref(), &source.agent_id).await?;
                         if folder.path != root {
-                            return Err(held(key));
+                            return Err(held(raw));
                         }
                         let pending = Pending {
                             folder,
@@ -295,14 +309,14 @@ impl Receiver {
                             pi_paths,
                         };
                         if !host.target(key, &pending)?.present().await? {
-                            return Err(held(key));
+                            return Err(held(raw));
                         }
                         items.push(ImportedItem::new(
                             key,
                             pending.digest.end,
                             &pending.digest.digest,
                         ));
-                        staged.push((key, pending));
+                        staged.push((key, raw, pending));
                         continue;
                     }
                 }
@@ -341,37 +355,37 @@ impl Receiver {
                     Some(closed) if present && closed.native == pending.native => {
                         // If the digests match but the archive names a different cut,
                         // there is no proof that this is the copy the archive closed.
-                        if return_mode(key, closed, &pending.digest)? == Return::Reopen {
-                            return Err(held(key));
+                        if return_mode(raw, closed, &pending.digest)? == Return::Reopen {
+                            return Err(held(raw));
                         }
-                        self.verify_closed_prefix(cuts, id, key, &pending, &target)
+                        self.verify_closed_prefix(cuts, id, key, raw, &pending, &target)
                             .await?;
                     }
                     None if !present => {}
-                    _ => return Err(held(key)),
+                    _ => return Err(held(raw)),
                 }
                 items.push(ImportedItem::new(
                     key,
                     pending.digest.end,
                     &pending.digest.digest,
                 ));
-                staged.push((key, pending));
+                staged.push((key, raw, pending));
             }
         }
         let reply = value(ImportReply::new(items));
         cuts.db.with_conn_fenced(|tx| {
             // Check every ref before writing any; another cut or a fresh admission may
             // have installed the same logical or native session while the door was read.
-            for (key, pending) in &staged {
+            for (key, raw, pending) in &staged {
                 if unavailable_target(tx, key)?
                     || cuts::closed(tx, key)? != pending.closed
                     || native_reserved(tx, key, &pending.native)?
                 {
-                    return Ok(Err(held(key)));
+                    return Ok(Err(held(raw)));
                 }
             }
             cuts::finish(tx, request, Step::Imported, &reply)?;
-            for (key, pending) in &staged {
+            for (key, _, pending) in &staged {
                 tx.execute(
                     "INSERT INTO runner_move_receive(session_ref,cut_id,native_session,metadata) VALUES (?1,?2,?3,?4)
                      ON CONFLICT(session_ref) DO UPDATE SET cut_id=excluded.cut_id, native_session=excluded.native_session, metadata=excluded.metadata, started=0",
@@ -391,17 +405,15 @@ impl Receiver {
         req: &CutRequest,
     ) -> Result<Value, ErrorBody> {
         let id = req.cut_id.as_str();
-        let entries = staged(cuts, id)?;
-        if entries.len() != req.refs.len() {
-            return Err(failed(
-                "staging_missing",
-                "the cut does not hold a staged copy of every requested session",
-            ));
-        }
+        let entries = activation_entries(cuts, id, req.refs.len())?;
+        let _gates = runner
+            .move_receive_gates(entries.iter().map(|(entry, _)| entry.key.as_str()))
+            .await;
         let mut snapshots = Vec::with_capacity(entries.len());
         if !entries.is_empty() {
-            self.check_files(id, &entries).await?;
-            for entry in entries {
+            self.check_files(id, entries.iter().map(|(entry, _)| entry))
+                .await?;
+            for (entry, raw) in entries {
                 let Staged {
                     key,
                     pending,
@@ -427,15 +439,17 @@ impl Receiver {
                         source,
                         root,
                         ..
-                    } = check_exact(runner, cuts, &key, closed, Some(self.root.join(id))).await?;
+                    } = check_exact(runner, cuts, &key, &raw, closed, Some(self.root.join(id)))
+                        .await?;
                     if source.agent_id != pending.agent
                         || root != pending.folder.path
                         || !host.target(&key, &pending)?.present().await?
                     {
-                        return Err(held(&key));
+                        return Err(held(&raw));
                     }
                     snapshots.push((
                         key,
+                        raw,
                         state.expect("activation spools exact return state"),
                         pending,
                         Some(Return::Reopen),
@@ -491,16 +505,16 @@ impl Receiver {
                 let mode = pending
                     .closed
                     .as_ref()
-                    .map(|closed| return_mode(&key, closed, &pending.digest))
+                    .map(|closed| return_mode(&raw, closed, &pending.digest))
                     .transpose()?;
                 let replace = match mode {
                     Some(Return::Reopen) if present => false,
-                    Some(Return::Reopen) => return Err(held(&key)),
+                    Some(Return::Reopen) => return Err(held(&raw)),
                     Some(Return::Rebuild) if present => {
                         if started && target.verify(&loaded, &pending).await.is_ok() {
                             false
                         } else {
-                            self.verify_closed_prefix(cuts, id, &key, &pending, &target)
+                            self.verify_closed_prefix(cuts, id, &key, &raw, &pending, &target)
                                 .await?;
                             runner
                                 .stop_closed_for_rebuild(&key, kind == Kind::OpenCode)
@@ -509,8 +523,8 @@ impl Receiver {
                         }
                     }
                     Some(Return::Rebuild) if started => false,
-                    Some(Return::Rebuild) => return Err(held(&key)),
-                    None if present && !started => return Err(held(&key)),
+                    Some(Return::Rebuild) => return Err(held(&raw)),
+                    None if present && !started => return Err(held(&raw)),
                     None => false,
                 };
                 if replace || !present {
@@ -518,7 +532,7 @@ impl Receiver {
                     // native copy instead of replacing it or importing it again.
                     target.rebuild(&loaded, &pending, replace, || cuts.db.with_conn_fenced(|tx| {
                         if !current_target(tx, &key, &pending)? {
-                            return Ok(Err(held(&key)));
+                            return Ok(Err(held(&raw)));
                         }
                         if tx.execute("UPDATE runner_move_receive SET started=1 WHERE cut_id=?1 AND session_ref=?2", params![id, key])? != 1 {
                             return Err(rusqlite::Error::InvalidQuery);
@@ -529,15 +543,15 @@ impl Receiver {
                 target.verify(&loaded, &pending).await?;
                 let seed =
                     handoff::prepare(&key, &pending, &loaded, &target, receiver_host).await?;
-                snapshots.push((key, loaded.stream.state, pending, mode, Some(seed)));
+                snapshots.push((key, raw, loaded.stream.state, pending, mode, Some(seed)));
             }
         }
         let reply = value(EmptyReply::new());
         let mut rejected = None;
         let written = cuts.db.with_conn_fenced(|tx| {
-            for (key, state, pending, mode, seed) in &snapshots {
+            for (key, raw, state, pending, mode, seed) in &snapshots {
                 if !current_target(tx, key, pending)? {
-                    rejected = Some(held(key));
+                    rejected = Some(held(raw));
                     return Err(rusqlite::Error::InvalidQuery);
                 }
                 if let Some(closed) = &pending.closed {
@@ -575,7 +589,7 @@ impl Receiver {
             return Err(error);
         }
         written.map_err(cuts::store_error)?;
-        for (key, _, pending, mode, _) in &snapshots {
+        for (key, _, _, pending, mode, _) in &snapshots {
             if let Some(closed) = &pending.closed {
                 runner.finish_return(key, *mode == Some(Return::Rebuild));
                 cuts.gate.thaw(&closed.cut, [key.as_str()]);
@@ -591,6 +605,7 @@ impl Receiver {
         cuts: &Cuts,
         id: &str,
         key: &str,
+        raw: &str,
         pending: &Pending,
         target: &host::Target<'_>,
     ) -> Result<(), ErrorBody> {
@@ -618,11 +633,11 @@ impl Receiver {
             .await?
         };
         if loaded.native != pending.native || loaded.source.agent_id != pending.agent {
-            return Err(held(key));
+            return Err(held(raw));
         }
         target.verify(&loaded, pending).await.map_err(|error| {
             if error.code == RefusalCode::DigestMismatch {
-                held(key)
+                held(raw)
             } else {
                 error
             }
@@ -639,9 +654,13 @@ impl Receiver {
         self.check_files(id, &entries).await
     }
 
-    async fn check_files(&self, cut: &str, entries: &[Staged]) -> Result<(), ErrorBody> {
+    async fn check_files<'a>(
+        &self,
+        cut: &str,
+        entries: impl IntoIterator<Item = &'a Staged>,
+    ) -> Result<(), ErrorBody> {
         let files: Vec<_> = entries
-            .iter()
+            .into_iter()
             .filter(|entry| !exact(&entry.pending))
             .map(|entry| (self.path(cut, &entry.key), entry.pending.digest.clone()))
             .collect();
@@ -681,19 +700,20 @@ impl Receiver {
 fn closed_pi_paths(
     runner: &crate::runner::Runner,
     key: &str,
+    raw: &str,
 ) -> Result<crate::runner::host::PrivateHostPaths, ErrorBody> {
     use crate::runner::store::harness_content::ContentLocator;
     let session = runner
         .session(key)
         .map_err(|why| unavailable(why.message))?
-        .ok_or_else(|| held(key))?;
+        .ok_or_else(|| held(raw))?;
     match (session.launch.private_host_paths, session.content) {
         (Some(paths), Some(ContentLocator::Pi { file, .. }))
             if paths.session_dir.join("session.jsonl") == file =>
         {
             Ok(paths)
         }
-        _ => Err(held(key)),
+        _ => Err(held(raw)),
     }
 }
 
@@ -715,21 +735,23 @@ async fn check_exact(
     runner: &crate::runner::Runner,
     cuts: &Cuts,
     key: &str,
+    raw: &str,
     closed: &Closed,
     stage: Option<PathBuf>,
 ) -> Result<Exact, ErrorBody> {
     let session = runner
         .session(key)
         .map_err(|why| unavailable(why.message))?
-        .ok_or_else(|| held(key))?;
+        .ok_or_else(|| held(raw))?;
     let Some(head) = crate::agent_streams::producer::head_of(key, &session) else {
-        return Err(held(key));
+        return Err(held(raw));
     };
     if session.expired_at.is_some() || head.native != closed.native {
-        return Err(held(key));
+        return Err(held(raw));
     }
     let db = cuts.db.clone();
     let key = key.to_owned();
+    let raw = raw.to_owned();
     let cut = closed.cut.clone();
     let digest = closed.digest.clone();
     tokio::task::spawn_blocking(move || {
@@ -744,7 +766,7 @@ async fn check_exact(
                  FROM runner_move_reply WHERE cut_id=?1 AND op=?2",
             )?;
             let mut rows = query.query(params![cut, format!("internal.export_proof:{key}"), runner_snapshot::MAX_MOVE_STATE as i64])?;
-            let Some(row) = rows.next()? else { return Ok(Err(held(&key))); };
+            let Some(row) = rows.next()? else { return Ok(Err(held(&raw))); };
             if !matches!(row.get_ref(4)?.as_str(), Ok("text")) {
                 return Err(rusqlite::Error::InvalidQuery);
             }
@@ -762,7 +784,7 @@ async fn check_exact(
                 params![key, session.lineage], |row| row.get(0),
             ).optional()?;
             if sealed != digest || newest != current {
-                return Ok(Err(held(&key)));
+                return Ok(Err(held(&raw)));
             }
             let pi_header = row.get::<_, Option<i64>>(3)?
                 .map(usize::try_from).transpose().map_err(|_| rusqlite::Error::InvalidQuery)?;
@@ -776,9 +798,9 @@ async fn check_exact(
             }).transpose();
             Ok(state.map(|state| (state, source, pi_header, stamp)))
         }).map_err(cuts::store_error)??;
-        let native = cuts::NativeStamp::read(&head).map_err(|_| held(&key))?;
+        let native = cuts::NativeStamp::read(&head).map_err(|_| held(&raw))?;
         if stamp != native {
-            return Err(held(&key));
+            return Err(held(&raw));
         }
         Ok(Exact { state, source, pi_header, root: head.project_root })
     }).await.map_err(cuts::store_error)?
@@ -918,6 +940,52 @@ fn staged(cuts: &Cuts, id: &str) -> Result<Vec<Staged>, ErrorBody> {
     }).map_err(cuts::store_error)
 }
 
+fn activation_entries(
+    cuts: &Cuts,
+    id: &str,
+    count: usize,
+) -> Result<Vec<(Staged, String)>, ErrorBody> {
+    let missing = || {
+        failed(
+            "staging_missing",
+            "the cut does not hold a staged copy of every requested session",
+        )
+    };
+    let entries = staged(cuts, id)?;
+    if entries.len() != count {
+        return Err(missing());
+    }
+    // Import saved its reply in request order. Keep using that ref-to-stream mapping
+    // on retries, even if a different local session has since taken a candidate key.
+    let (refs, reply): (Refs, ImportReply) = cuts
+        .db
+        .with_read(|conn| {
+            conn.query_row(
+            "SELECT c.refs, r.reply FROM runner_move_cut c JOIN runner_move_reply r USING(cut_id)
+             WHERE c.cut_id=?1 AND r.op='agent_data.import'",
+            [id],
+            |row| Ok((cuts::read_json(row, 0)?, cuts::read_json(row, 1)?)),
+        )
+        })
+        .map_err(cuts::store_error)?;
+    if refs.len() != count || reply.items.len() != count {
+        return Err(missing());
+    }
+    let mut names: BTreeMap<_, _> = reply
+        .items
+        .into_iter()
+        .zip(refs.as_slice())
+        .map(|(item, reference)| (item.session_ref, reference.r#ref.clone()))
+        .collect();
+    entries
+        .into_iter()
+        .map(|entry| {
+            let raw = names.remove(&entry.key).ok_or_else(missing)?;
+            Ok((entry, raw))
+        })
+        .collect()
+}
+
 fn runner_held(conn: &Connection, key: &str) -> rusqlite::Result<bool> {
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM harness_runner_session WHERE session_ref=?1)
@@ -1048,13 +1116,41 @@ fn check_ref(reference: &Ref) -> Result<Kind, ErrorBody> {
             ))
         }
     };
-    if !is_session_ref(&reference.r#ref) {
-        return Err(ErrorBody::new(
-            RefusalCode::InvalidRequest,
-            "the ref must be a session reference",
-        ));
-    }
     Ok(kind)
+}
+
+fn local_key(cuts: &Cuts, kind: Kind, reference: &Ref) -> Result<String, ErrorBody> {
+    let raw = &reference.r#ref;
+    if is_session_ref(raw)
+        && cuts
+            .db
+            .with_read(|conn| runner_held(conn, raw))
+            .map_err(cuts::store_error)?
+    {
+        return Ok(raw.clone());
+    }
+    Ok(crate::runner::route_session_ref(kind.harness(), raw))
+}
+
+async fn import_key(
+    cuts: &Cuts,
+    door: &Door<dyn Transport>,
+    id: &str,
+    kind: Kind,
+    reference: &Ref,
+) -> Result<String, ErrorBody> {
+    let raw = &reference.r#ref;
+    let key = local_key(cuts, kind, reference)?;
+    if !is_session_ref(raw) || key == *raw {
+        return Ok(key);
+    }
+    // On a fresh receiver a hex ref may be a name or a legacy stream identifier.
+    // Prefer the derived name and try the literal hash only if that item is absent.
+    match door.cut_metadata(id, &key).await {
+        Ok(_) => Ok(key),
+        Err(error) if error.code == "cut_item_missing" => Ok(raw.clone()),
+        Err(error) => Err(door_refusal(error)),
+    }
 }
 
 /// The Pi releases whose same-version moves passed the real move tests. Pi releases the
@@ -1156,12 +1252,12 @@ pub(crate) async fn diverged(
 ) -> Result<Value, ErrorBody> {
     let mut entries = Vec::with_capacity(req.refs.len());
     for reference in req.refs.as_slice() {
-        check_ref(reference)
+        let kind = check_ref(reference)
             .map_err(|why| ErrorBody::new(RefusalCode::InvalidRequest, why.message))?;
-        let key = &reference.r#ref;
+        let key = local_key(cuts, kind, reference)?;
         let (closed, held) = cuts
             .db
-            .with_read(|conn| Ok((cuts::closed(conn, key)?, runner_held(conn, key)?)))
+            .with_read(|conn| Ok((cuts::closed(conn, &key)?, runner_held(conn, &key)?)))
             .map_err(cuts::store_error)?;
         let state = match (closed, held) {
             (Some(closed), true) => {
@@ -1169,7 +1265,7 @@ pub(crate) async fn diverged(
                     receiver.ok_or_else(|| unavailable("the move receiver is not running"))?;
                 let incoming = receiver
                     .door
-                    .cut_metadata(req.cut_id.as_str(), key)
+                    .cut_metadata(req.cut_id.as_str(), &key)
                     .await
                     .map_err(|why| match why.code.as_str() {
                         "cut_takeover_closed" | "cut_item_missing" => {

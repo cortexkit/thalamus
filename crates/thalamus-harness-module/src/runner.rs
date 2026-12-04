@@ -1444,13 +1444,7 @@ impl Binding {
     /// same session. Pi bindings use the separate Pi module identity rather than the
     /// OpenCode module's principal.
     pub fn session_ref(&self) -> Result<String, Refusal> {
-        Ok(cortexkit_role_llm_runner::session_ref(
-            &cortexkit_role_llm_runner::SessionIdentity {
-                runner: crate::runner_module(self.harness()),
-                harness: self.harness(),
-                session: &self.identity.session,
-            },
-        ))
+        Ok(route_session_ref(self.harness(), &self.identity.session))
     }
     fn harness(&self) -> &str {
         self.identity.harness.as_str()
@@ -1470,6 +1464,10 @@ impl Binding {
             stamp.attributes.flow_id.is_some() || stamp.attributes.run_id.is_some()
         })
     }
+}
+
+pub(crate) fn route_session_ref(harness: &str, session: &str) -> String {
+    crate::move_sessions::session_ref(crate::runner_module(harness), harness, session)
 }
 
 /// The project root as the daemon spells it on every route bind (`cortexkit-paths`'s

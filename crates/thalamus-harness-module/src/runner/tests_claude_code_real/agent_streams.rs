@@ -37,16 +37,22 @@ async fn real_claude_code_agent_data_freeze_blocks_send_until_abort() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_move_preserves_next_request_except_device_id() {
-    claude_move_and_return(false).await;
+    claude_move_and_return(false, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs Claude Code 2.1.336 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_move_with_registered_name_preserves_next_request() {
+    claude_move_and_return(false, true).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_rebuilds_after_return_preserving_request_except_device_id() {
-    claude_move_and_return(true).await;
+    claude_move_and_return(true, false).await;
 }
 
-async fn claude_move_and_return(rebuild: bool) {
+async fn claude_move_and_return(rebuild: bool, named: bool) {
     use crate::agent_data::receive::FileHost;
     use crate::agent_streams::round_trip::{
         change_cwd_for_measurement, check_running_move, for_agent_move, StreamMove,
@@ -59,6 +65,7 @@ async fn claude_move_and_return(rebuild: bool) {
     let from = for_agent_move(a.binding("cc-cross-folder"));
     let to = for_agent_move(b.binding("cc-cross-folder"));
     let reference = from.session_ref().unwrap();
+    let name = named.then_some(from.identity.session.as_str());
     assert_eq!(to.session_ref().unwrap(), reference);
     let old_folder = from.project_root().unwrap();
     let new_folder = to.project_root().unwrap();
@@ -81,7 +88,13 @@ async fn claude_move_and_return(rebuild: bool) {
             params["prompt"] = json!(format!("[[script:slowfinal]] {prompt}"));
             let run = a.start_run(&from, params).await;
             a.wait_for_request(prompt).await;
-            check_running_move(&a.runner, "claude-code-session", &reference, &run).await;
+            check_running_move(
+                &a.runner,
+                "claude-code-session",
+                name.unwrap_or(&reference),
+                &run,
+            )
+            .await;
             a.release("release");
             super::settle(&a.runner, &from, &run, 120).await
         } else {
@@ -100,7 +113,8 @@ async fn claude_move_and_return(rebuild: bool) {
         new_folder,
         id,
     );
-    let mut cut = StreamMove::export(&a.runner, &reference, "claude-code-session", rebuild).await;
+    let mut cut =
+        StreamMove::export(&a.runner, &reference, name, "claude-code-session", rebuild).await;
     let original = std::fs::read(file).unwrap();
     assert!(String::from_utf8_lossy(&original).contains(old_folder.to_str().unwrap()));
     cut.receive(

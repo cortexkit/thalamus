@@ -153,16 +153,22 @@ async fn real_pi_fork_keeps_its_base_bytes_after_idle_stop() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs Pi in PI_BIN, Node and python3; loopback stand-in model"]
 async fn real_pi_moves_between_folders_and_renders_the_same_next_request() {
-    pi_move_and_return(false).await;
+    pi_move_and_return(false, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs Pi 1.7.0 in PI_BIN, Node and python3; loopback stand-in model"]
+async fn real_pi_move_with_registered_name_preserves_next_request() {
+    pi_move_and_return(false, true).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs Pi in PI_BIN, Node and python3; loopback stand-in model"]
 async fn real_pi_rebuilds_after_return_and_renders_the_same_next_request() {
-    pi_move_and_return(true).await;
+    pi_move_and_return(true, false).await;
 }
 
-async fn pi_move_and_return(rebuild: bool) {
+async fn pi_move_and_return(rebuild: bool, named: bool) {
     use crate::agent_data::receive::FileHost;
     use crate::agent_streams::round_trip::{check_running_move, for_agent_move, StreamMove};
 
@@ -173,6 +179,7 @@ async fn pi_move_and_return(rebuild: bool) {
     let (from, to) = (for_agent_move(from), for_agent_move(to));
     let (source, receiver) = (open_tests::runner(&a.f), open_tests::runner(&b.f));
     let reference = from.session_ref().unwrap();
+    let name = named.then_some(from.identity.session.as_str());
     assert_eq!(to.session_ref().unwrap(), reference);
     let old_folder = from.project_root().unwrap();
     let distinct = b.data.join("longer-move-target-project");
@@ -195,7 +202,13 @@ async fn pi_move_and_return(rebuild: bool) {
         let sent = open_tests::went_out(&source, &from, &params).await;
         if hold {
             a.requested("HOLD_TURN Start the conversation.").await;
-            check_running_move(&source, "pi-session", &reference, &sent["run_id"]).await;
+            check_running_move(
+                &source,
+                "pi-session",
+                name.unwrap_or(&reference),
+                &sent["run_id"],
+            )
+            .await;
             open_tests::release_held_reply(a.mock.1);
         }
         let end = ended(&source, &from, &sent["run_id"], 30).await;
@@ -206,7 +219,7 @@ async fn pi_move_and_return(rebuild: bool) {
     let target = crate::pi_hosted::sessions::plan_paths(&b.data, &reference)
         .unwrap()
         .session_file;
-    let mut cut = StreamMove::export(&source, &reference, "pi-session", rebuild).await;
+    let mut cut = StreamMove::export(&source, &reference, name, "pi-session", rebuild).await;
     let file = journal(&before);
     let original = std::fs::read(&file).unwrap();
     assert_eq!(

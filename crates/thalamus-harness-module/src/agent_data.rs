@@ -35,6 +35,13 @@ pub(crate) fn ref_kind(harness: &str) -> Option<&'static str> {
         .map(|(_, kind)| *kind)
 }
 
+pub(crate) fn ref_harness(ref_kind: &str) -> Option<&'static str> {
+    REF_KINDS
+        .iter()
+        .find(|(_, kind)| *kind == ref_kind)
+        .map(|(harness, _)| *harness)
+}
+
 /// The format string a move names for a conversation, both a prepared item's `format`
 /// and an entry of `describe`'s formats: `<harness>/<harness version>/<frame version>`,
 /// such as `opencode2/2.4.3/1`. The harness version is the one recorded with the

@@ -11,21 +11,31 @@ use std::{io::Write, path::PathBuf, sync::Arc, time::Duration};
 use subc_protocol::{Flags, Priority};
 
 const SAMPLE_DIR: &str = "THALAMUS_TEST_AGENT_DATA_MOVE_SAMPLES_DIR";
+const NAMED_SAMPLE_DIR: &str = "THALAMUS_TEST_AGENT_DATA_NAMED_MOVE_SAMPLES_DIR";
 
-pub(crate) struct Samples(Option<PathBuf>);
+pub(crate) struct Samples {
+    directory: Option<PathBuf>,
+    named: bool,
+}
 
 impl Samples {
     pub(crate) fn new(ref_kind: &str, record: bool) -> Self {
-        Self(
-            record
-                .then(|| std::env::var_os(SAMPLE_DIR))
+        Self::move_refs(ref_kind, record, false)
+    }
+
+    pub(crate) fn move_refs(ref_kind: &str, record: bool, named: bool) -> Self {
+        let variable = if named { NAMED_SAMPLE_DIR } else { SAMPLE_DIR };
+        Self {
+            directory: record
+                .then(|| std::env::var_os(variable))
                 .flatten()
                 .map(|directory| {
                     let harness = ref_kind.strip_suffix("-session").unwrap();
                     assert!(matches!(harness, "opencode2" | "pi" | "claude-code"));
                     PathBuf::from(directory).join(harness)
                 }),
-        )
+            named,
+        }
     }
 
     pub(crate) async fn call(
@@ -34,10 +44,11 @@ impl Samples {
         request: Request,
         name: &str,
     ) -> Result<Value, ErrorBody> {
-        // A restore from an archive file is the one place a driver's request differs from
-        // a move's, so keep the request body it sends beside the reply.
+        // Keep archive requests to show their sourceCutId, and named requests to show
+        // their original ref separately from the stream identifier in the reply.
         let restore = request.params().get("sourceCutId").is_some();
-        self.record(runner, request, name, restore).await
+        self.record(runner, request, name, restore || self.named)
+            .await
     }
 
     /// [`Self::call`], keeping the request body beside the reply whatever it carries, for
@@ -58,18 +69,24 @@ impl Samples {
         name: &str,
         with_request: bool,
     ) -> Result<Value, ErrorBody> {
-        if self.0.is_some() && with_request {
-            let body = json!({"method": request.op().method(), "params": request.params()});
-            self.write(
-                &format!("{name}-request"),
-                &serde_json::to_vec(&body).unwrap(),
-            );
+        if with_request {
+            self.write_request(name, &request);
         }
         let (reply, wire) = self.answer(runner, request).await;
         if let Some(wire) = wire {
             self.write(name, &wire.body);
         }
         reply
+    }
+
+    fn write_request(&self, name: &str, request: &Request) {
+        if self.directory.is_some() {
+            let body = json!({"method": request.op().method(), "params": request.params()});
+            self.write(
+                &format!("{name}-request"),
+                &serde_json::to_vec(&body).unwrap(),
+            );
+        }
     }
 
     /// Host activity can outlast the terminal run notification. Record the successful
@@ -80,6 +97,9 @@ impl Samples {
         request: Request,
         name: &str,
     ) -> Value {
+        if self.named {
+            self.write_request(name, &request);
+        }
         let until = tokio::time::Instant::now() + Duration::from_secs(15);
         loop {
             let (reply, wire) = self.answer(runner, request.clone()).await;
@@ -101,6 +121,9 @@ impl Samples {
     }
 
     pub(crate) async fn busy_idle(&self, runner: &Arc<Runner>, request: Request) {
+        if self.named {
+            self.write_request("busy-idle", &request);
+        }
         let until = tokio::time::Instant::now() + Duration::from_secs(15);
         loop {
             let (reply, wire) = self.answer(runner, request.clone()).await;
@@ -124,7 +147,7 @@ impl Samples {
         runner: &Arc<Runner>,
         request: Request,
     ) -> (Result<Value, ErrorBody>, Option<Frame>) {
-        if self.0.is_none() {
+        if self.directory.is_none() {
             return (runner.agent_data(request).await, None);
         }
         let (_ready, serving) = tokio::sync::watch::channel(Serving::Ready {
@@ -148,7 +171,7 @@ impl Samples {
     }
 
     pub(crate) fn held_write(&self, target: &str, refusal: &crate::runner::Refusal) {
-        if self.0.is_some() {
+        if self.directory.is_some() {
             let wire = refusal_frame(&request_frame(), refusal).unwrap();
             self.write(&format!("held-write-{target}"), &wire.body);
         }
@@ -158,7 +181,7 @@ impl Samples {
     /// short view of the payload; never write opaque row strings or blobs (they can hold
     /// conversation or credentials).
     pub(crate) fn runner_state(&self, cut: &(u64, Vec<u8>), end: u64) {
-        if self.0.is_none() {
+        if self.directory.is_none() {
             return;
         }
         // The cut's starting offset is always a frame boundary, so decoding starts there.
@@ -223,7 +246,7 @@ impl Samples {
     }
 
     fn write(&self, name: &str, body: &[u8]) {
-        let directory = self.0.as_ref().unwrap();
+        let directory = self.directory.as_ref().unwrap();
         let value: Value = serde_json::from_slice(body).unwrap();
         assert!(
             is_public(&value),

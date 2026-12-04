@@ -114,8 +114,12 @@ impl Fixture {
     }
 
     async fn with_frame(version: &str, trimmed: bool, frame: u64) -> Self {
+        Self::with_name(version, trimmed, frame, NATIVE).await
+    }
+
+    async fn with_name(version: &str, trimmed: bool, frame: u64, name: &str) -> Self {
         let local = crate::runner::stand_in::fixture();
-        let reference = crate::move_sessions::session_ref(crate::MODULE_ID, "opencode2", NATIVE);
+        let reference = crate::move_sessions::session_ref(crate::MODULE_ID, "opencode2", name);
         let mut source_db = Connection::open_in_memory().unwrap();
         for (_, chain) in crate::store_schema::CHAINS {
             for migration in chain {
@@ -123,7 +127,7 @@ impl Fixture {
             }
         }
         let source = source_db.transaction().unwrap();
-        let session = json!({"harness":"opencode2", "session":NATIVE,"lineage":"line","lineage_no":1,"last_activity":100});
+        let session = json!({"harness":"opencode2", "session":name,"lineage":"line","lineage_no":1,"last_activity":100});
         source
             .execute(
                 "INSERT INTO harness_runner_session VALUES (?1,?2,100)",
@@ -242,6 +246,15 @@ impl Fixture {
         self.local.runner.agent_data(self.request(op)).await
     }
 
+    async fn call_with_ref(&self, op: &str, reference: &str) -> Result<Value, ErrorBody> {
+        let request = Request::decode(
+            &format!("agent_data.{op}"),
+            &json!({"cutId":CUT,"refs":[{"ref_kind":"opencode2-session","ref":reference}]}),
+        )
+        .unwrap();
+        self.local.runner.agent_data(request).await
+    }
+
     fn writes(&self) -> (bool, bool) {
         self.local.store.with_read(|conn| conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM harness_runner_pending_import WHERE session_ref=?1),
@@ -257,6 +270,76 @@ impl Fixture {
             .join(CUT)
             .exists()
     }
+}
+
+#[tokio::test]
+async fn import_with_the_registered_name_stages_the_hashed_stream() {
+    let rig = Fixture::new(VERSION, false).await;
+    let imported = rig.call_with_ref("import", NATIVE).await.unwrap();
+    assert_eq!(imported["items"][0]["sessionRef"], rig.reference);
+    assert_eq!(imported["items"][0]["endOffset"], rig.end);
+    assert!(rig.stage_exists());
+}
+
+#[tokio::test]
+async fn activate_with_the_registered_name_keeps_the_same_route_identity_after_restart() {
+    let mut rig = Fixture::new(VERSION, false).await;
+    rig.call_with_ref("import", NATIVE).await.unwrap();
+    rig.local.restart();
+    rig.configure();
+    assert_eq!(
+        rig.call_with_ref("activate", NATIVE).await.unwrap(),
+        json!({})
+    );
+    assert_eq!(rig.writes(), (true, false));
+    let row: Vec<u8> = rig
+        .local
+        .store
+        .with_read(|conn| {
+            conn.query_row(
+                "SELECT snapshot FROM harness_runner_pending_import WHERE session_ref=?1",
+                [&rig.reference],
+                |row| row.get(0),
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        serde_json::from_slice::<Value>(&row).unwrap()["session"]["session"],
+        NATIVE
+    );
+}
+
+#[tokio::test]
+async fn import_prefers_the_derived_item_for_an_unheld_hex_session_name() {
+    let name = "1234567890abcdef1234567890abcdef";
+    let rig = Fixture::with_name(VERSION, false, FRAME_VERSION, name).await;
+    // Both keys exist in the cut. Only the derived item carries the requested session.
+    let legacy = Door::new(rig.door.clone())
+        .admit(name, 0, b"other item")
+        .await
+        .unwrap()
+        .durable_offset;
+    rig.door.seal_for_move(CUT, name, legacy);
+    let imported = rig.call_with_ref("import", name).await.unwrap();
+    assert_eq!(imported["items"][0]["sessionRef"], rig.reference);
+}
+
+#[tokio::test]
+async fn import_falls_back_to_the_literal_hash_only_if_the_derived_item_is_missing() {
+    let rig = Fixture::new(VERSION, false).await;
+    rig.door
+        .refuse_next("session.read", "cut_import_pending", Value::Null);
+    let before_pending = rig.door.calls("session.read");
+    assert_eq!(
+        rig.call("import").await.unwrap_err().code,
+        RefusalCode::CutNotReady
+    );
+    assert_eq!(rig.door.calls("session.read") - before_pending, 1);
+
+    let reads = rig.door.calls("session.read");
+    let imported = rig.call("import").await.unwrap();
+    assert_eq!(imported["items"][0]["sessionRef"], rig.reference);
+    assert_eq!(rig.door.calls("session.read") - reads, 2);
 }
 
 #[test]

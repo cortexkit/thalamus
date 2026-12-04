@@ -269,7 +269,7 @@ impl Cuts {
         &self,
         request: &Request,
         reply: &Value,
-        proof: &[(&str, ExportProof)],
+        proof: &[(String, ExportProof)],
     ) -> Result<(), ErrorBody> {
         self.db
             .with_conn_fenced(|tx| {
@@ -296,20 +296,20 @@ impl Cuts {
         &self,
         request: &Request,
         req: &ReleaseRequest,
-        agents: &[(&str, &str)],
+        sessions: &[(&str, Option<&str>)],
         now: u64,
     ) -> Result<Value, ErrorBody> {
         let id = req.cut_id.as_str();
         let reply = value(ReleaseReply::new(true));
         self.db.with_conn_fenced(|tx| {
             let digests = export_digests(tx, id)?;
-            for reference in req.refs.as_slice() {
-                if !digests.iter().any(|(key, _)| key == &reference.r#ref) {
+            for (reference, &(session, _)) in req.refs.as_slice().iter().zip(sessions) {
+                if !digests.iter().any(|(key, _)| key == session) {
                     return Ok(Err(unavailable(format!("the exported stream digest for {} was not recorded", reference.r#ref))));
                 }
                 let frozen = tx.query_row(
                     "SELECT EXISTS(SELECT 1 FROM runner_move_freeze WHERE session_ref=?1 AND cut_id=?2)",
-                    params![reference.r#ref, id], |r| r.get::<_, bool>(0),
+                    params![session, id], |r| r.get::<_, bool>(0),
                 )?;
                 if !frozen {
                     return Ok(Err(unavailable("the exported session no longer has its write fence")));
@@ -318,24 +318,28 @@ impl Cuts {
             finish(tx, request, Step::Released, &reply)?;
             fences::remove(tx, id)?;
             fences::install(tx, id)?;
-            for &(reference, agent) in agents {
-                crate::agent_streams::discard::enqueue_closed(tx, reference, agent, now)?;
+            for &(key, agent) in sessions {
+                if let Some(agent) = agent {
+                    crate::agent_streams::discard::enqueue_closed(tx, key, agent, now)?;
+                }
             }
             Ok(Ok(()))
         }).map_err(store_error)??;
-        self.gate
-            .close(req.refs.as_slice(), release_detail(&req.target));
+        self.gate.close(
+            sessions.iter().map(|(key, _)| *key),
+            release_detail(&req.target),
+        );
         Ok(reply)
     }
 
     pub(crate) fn finish_abort(&self, request: &Request, reply: &Value) -> Result<(), ErrorBody> {
         let id = request.cut_id().expect("abort has a cut").as_str();
-        self.finish_thaw(id, request.refs().expect("abort has refs"), |tx| {
+        self.finish_thaw(id, |tx, keys| {
             let outcome = finish_after_export(tx, request, Step::Aborted, reply)?;
             if matches!(outcome, Finish::Done) {
                 tx.execute("DELETE FROM runner_move_receive WHERE cut_id=?1", [id])?;
-                for reference in request.refs().expect("abort has refs").as_slice() {
-                    erase_export_proof(tx, id, &reference.r#ref)?;
+                for key in keys {
+                    erase_export_proof(tx, id, key)?;
                 }
             }
             Ok(outcome)
@@ -347,8 +351,8 @@ impl Cuts {
     /// finish keeps the freeze: harness bytes must never follow a partial frame, so a
     /// retry of the same prepare or an abort finishes the frame first. A finished frame
     /// may stay in the stream, because a later prepare appends a newer one.
-    pub(crate) fn cancel_prepare(&self, id: &str, refs: &Refs) -> Result<(), ErrorBody> {
-        self.finish_thaw(id, refs, |tx| {
+    pub(crate) fn cancel_prepare(&self, id: &str) -> Result<(), ErrorBody> {
+        self.finish_thaw(id, |tx, _| {
             if cut(tx, id)?.0 != Step::None {
                 return Err(rusqlite::Error::InvalidQuery);
             }
@@ -367,18 +371,21 @@ impl Cuts {
     fn finish_thaw(
         &self,
         id: &str,
-        refs: &Refs,
-        finish: impl FnOnce(&Connection) -> rusqlite::Result<Finish>,
+        finish: impl FnOnce(&Connection, &[String]) -> rusqlite::Result<Finish>,
     ) -> Result<Finish, ErrorBody> {
-        let outcome = self
+        let (outcome, keys) = self
             .db
             .with_conn_fenced(|tx| {
-                let outcome = finish(tx)?;
+                let keys = tx
+                    .prepare("SELECT session_ref FROM runner_move_freeze WHERE cut_id=?1")?
+                    .query_map([id], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                let outcome = finish(tx, &keys)?;
                 if matches!(outcome, Finish::Done) {
                     fences::remove(tx, id)?;
                     tx.execute("DELETE FROM runner_move_freeze WHERE cut_id=?1", [id])?;
                 }
-                Ok(outcome)
+                Ok((outcome, keys))
             })
             .map_err(store_error)?;
         if !matches!(outcome, Finish::Done) {
@@ -387,12 +394,7 @@ impl Cuts {
         // Keep admission closed through commit: opening before it would let external
         // work start even if SQLite rolled back the thaw. A racing writer can be refused
         // once more, but cannot slip through a freeze that is still durable.
-        self.gate.thaw(
-            id,
-            refs.as_slice()
-                .iter()
-                .map(|reference| reference.r#ref.as_str()),
-        );
+        self.gate.thaw(id, keys.iter().map(String::as_str));
         Ok(outcome)
     }
 }

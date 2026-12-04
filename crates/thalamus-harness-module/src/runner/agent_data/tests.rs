@@ -12,6 +12,7 @@ use serde_json::json;
 use std::sync::Arc;
 
 mod export_recovery;
+mod registered_names;
 
 const CUT: &str = "0123456789abcdef0123456789abcdef";
 
@@ -1075,8 +1076,7 @@ async fn an_unfinished_runner_state_frame_keeps_the_freeze_until_it_is_finished(
         })
     );
     // A refused prepare must not thaw either: harness bytes cannot follow a partial frame.
-    let refs = prepare_request(&reference).refs;
-    cuts.cancel_prepare(CUT, &refs).unwrap();
+    cuts.cancel_prepare(CUT).unwrap();
     assert_eq!(cuts.status(CUT).unwrap(), Step::None);
     assert!(journal.unfinished(CUT, &reference.r#ref).unwrap());
     assert_send_refused(&f, &binding).await;

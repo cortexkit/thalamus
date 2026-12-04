@@ -364,7 +364,14 @@ impl StandInDoor {
                 let cut = inner
                     .cuts
                     .get(&(cut.to_owned(), container))
-                    .ok_or_else(|| refusal("cut_import_pending", Value::Null))?;
+                    .ok_or_else(|| {
+                        let code = if inner.cuts.keys().any(|(id, _)| id == cut) {
+                            "cut_item_missing"
+                        } else {
+                            "cut_import_pending"
+                        };
+                        refusal(code, Value::Null)
+                    })?;
                 let from = params["fromOffset"].as_u64().unwrap();
                 let limit = params["limit"].as_u64().unwrap();
                 assert!(limit <= PAYLOAD_CAP as u64);

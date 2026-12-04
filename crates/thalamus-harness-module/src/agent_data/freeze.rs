@@ -147,14 +147,14 @@ impl Gate {
             .is_some_and(|state| state.closed.contains_key(session))
     }
 
-    pub(super) fn close(
+    pub(super) fn close<'a>(
         &self,
-        sessions: &[cortexkit_role_agent_data::refs::Ref],
+        keys: impl IntoIterator<Item = &'a str>,
         detail: SessionHeldElsewhereDetail,
     ) {
         if let Some(mut state) = self.lock() {
-            for session in sessions {
-                state.closed.insert(session.r#ref.clone(), detail.clone());
+            for key in keys {
+                state.closed.insert(key.to_owned(), detail.clone());
             }
         }
     }
