@@ -1,0 +1,9 @@
+{
+  "awaits": {
+    "party": "nobody",
+    "since_ms": 1000000
+  },
+  "reason": "error",
+  "run_id": "run_00000000000000000000000000000001",
+  "type": "run_finished"
+}

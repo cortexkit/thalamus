@@ -51,6 +51,120 @@ async fn run_status_preserves_a_stored_routing_error_with_open_detail() {
     assert_eq!(status["error"], error, "{status}");
 }
 
+#[tokio::test]
+async fn run_endings_share_stable_awaits_on_reads_and_replay() {
+    let cases = [
+        (
+            "error",
+            "account_limit_exhausted",
+            json!({"retry_after_secs": 2.5, "resets_at_ms": FAILED_AT + 60_000}),
+            Some(json!({"party":"caller", "since_ms":FAILED_AT, "next_ms":FAILED_AT + 2_500})),
+        ),
+        (
+            "error",
+            "account_selection_refused",
+            json!({"resets_at_ms": FAILED_AT + 5_000}),
+            Some(json!({"party":"caller", "since_ms":FAILED_AT, "next_ms":FAILED_AT + 5_000})),
+        ),
+        (
+            "error",
+            "account_limit_exhausted",
+            json!({"resets_at_ms": FAILED_AT - 1}),
+            Some(json!({"party":"caller", "since_ms":FAILED_AT})),
+        ),
+        (
+            "error",
+            "transient",
+            json!({"retry_after_secs": 2.5}),
+            Some(json!({"party":"caller", "since_ms":FAILED_AT})),
+        ),
+        (
+            "error",
+            "auth_required",
+            json!({}),
+            Some(json!({"party":"person", "since_ms":FAILED_AT, "person":{"action":"sign_in"}})),
+        ),
+        (
+            "error",
+            "account_selection_final",
+            json!({}),
+            Some(json!({"party":"nobody", "since_ms":FAILED_AT})),
+        ),
+        ("completed", "auth_required", json!({}), None),
+        ("cancelled", "auth_required", json!({}), None),
+    ];
+    for (state, code, mut error, expected) in cases {
+        let (f, binding, session, _) = started(false).await;
+        let id = f.runner.active_run_id(&session).unwrap();
+        // A diagnostic class does not say who acts next, and a cancelled run can
+        // still have an error from the host that handled the abort.
+        error["class"] = json!("transient");
+        error["message"] = json!("the provider refused the request");
+        error["provider_code"] = json!(code);
+        f.clock.store(FAILED_AT, SeqCst);
+        f.runner
+            .store
+            .write(&session, |tx| {
+                let mut run = tx.run::<RunRecord>(&id)?.unwrap();
+                run.state = state.into();
+                run.error = Some(error);
+                run.ended_at = Some(FAILED_AT);
+                tx.put_run_state(&id, &run)?;
+                tx.event(json!({"event": "run_ended", "run_id": id, "state": state}));
+                Ok(())
+            })
+            .unwrap();
+
+        let reads = || async {
+            let mut replies = Vec::new();
+            for method in ["run.status", "run.result", "session.head"] {
+                let params = if method == "session.head" {
+                    json!({})
+                } else {
+                    json!({"run_id":id})
+                };
+                let request = json!({"method":method, "params":params}).to_string();
+                let bytes = f
+                    .runner
+                    .dispatch(&binding, request.as_bytes())
+                    .await
+                    .unwrap();
+                let body: Value = serde_json::from_str(&bytes).unwrap();
+                let run = if method == "session.head" {
+                    &body["last_run_state"]
+                } else {
+                    &body
+                };
+                assert_eq!(run["state"], state, "{method}: {body}");
+                assert_eq!(
+                    run.get("awaits"),
+                    expected.as_ref(),
+                    "{method}: {code}: {body}"
+                );
+                replies.push(bytes);
+            }
+            let mut subscription = f
+                .runner
+                .subscribe(&binding, &json!({"from":"start"}))
+                .await
+                .unwrap();
+            let frames = f.runner.poll_later(&mut subscription).await.unwrap();
+            let frame = frames
+                .iter()
+                .find(|frame| {
+                    frame["event"]["type"] == "run_finished" && frame["event"]["run_id"] == id
+                })
+                .unwrap_or_else(|| panic!("the end of {id} is missing: {frames:?}"));
+            assert_eq!(frame["event"].get("awaits"), expected.as_ref(), "{frame}");
+            replies.push(frame.to_string());
+            replies
+        };
+        let first = reads().await;
+        f.clock.store(FAILED_AT + 90_000, SeqCst);
+        assert_eq!(reads().await, first, "{state}: {code}");
+    }
+}
+
 async fn started_with_account_reuse(
     admitted: bool,
     enable_reuse: bool,
@@ -953,7 +1067,9 @@ async fn routing_capacity_request_failure_keeps_the_wait_error() {
         status["error"].get("retry_after_secs").is_none(),
         "{status}"
     );
-    assert!(status.get("awaits").is_none(), "{status}");
+    let wait = json!({"party":"caller", "since_ms":FAILED_AT, "next_ms":reset});
+    assert_eq!(status["awaits"], wait, "{status}");
+    assert_eq!(head["last_run_state"]["awaits"], wait, "{head}");
     assert_eq!(
         head["last_run_error"]["provider_code"], "concurrency_full",
         "{head}"
@@ -963,6 +1079,7 @@ async fn routing_capacity_request_failure_keeps_the_wait_error() {
         .await
         .unwrap();
     assert_eq!(result["error"], status["error"]);
+    assert_eq!(result["awaits"], wait, "{result}");
 }
 
 /// The Claude Code gateway waits in the module. When its run is cancelled during the
@@ -1179,6 +1296,12 @@ async fn routing_silence_holds_a_first_request_with_a_backoff_until_routing_answ
             selection_wait(start, now + delay),
             "{head}"
         );
+        let result = f
+            .call(&binding, "run.result", json!({"run_id":run}))
+            .await
+            .unwrap();
+        assert_eq!(result["state"], "active", "{result}");
+        assert!(result.get("awaits").is_none(), "{result}");
         now += delay;
         f.clock.store(now, SeqCst);
     }

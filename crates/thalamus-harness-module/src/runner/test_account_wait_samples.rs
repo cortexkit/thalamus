@@ -18,6 +18,14 @@ pub(crate) enum State {
     SignInNeeded,
 }
 
+pub(crate) fn assert_sign_in_awaits(status: &Value) {
+    let wait = &status["awaits"];
+    assert_eq!(wait["party"], "person", "{status}");
+    assert_eq!(wait["person"], json!({"action":"sign_in"}), "{status}");
+    assert!(wait["since_ms"].is_u64(), "{status}");
+    assert!(wait.get("next_ms").is_none(), "{status}");
+}
+
 pub(crate) struct Recorder<'a> {
     runner: &'a Runner,
     binding: &'a Binding,
@@ -81,16 +89,18 @@ impl<'a> Recorder<'a> {
                     status["error"]["provider_code"], "auth_required",
                     "{status}"
                 );
+                assert_sign_in_awaits(&status);
                 let body = self.dispatch("run.result", run_params).await;
                 let _: RunResult = serde_json::from_str(&body).unwrap();
                 let result: Value = serde_json::from_str(&body).unwrap();
                 assert_eq!(&result["run_id"], run, "{result}");
                 assert_eq!(result["state"], "error", "{result}");
                 assert_eq!(result["error"], status["error"], "{result}");
+                assert_eq!(result["awaits"], status["awaits"], "{result}");
                 self.write("sign-in-needed", "run-result", body);
                 (
                     "sign-in-needed",
-                    json!({"type": "run_finished", "run_id": run, "reason": "error"}),
+                    json!({"type": "run_finished", "run_id": run, "reason": "error", "awaits": status["awaits"]}),
                 )
             }
         };

@@ -657,7 +657,7 @@ async fn real_opencode2_routing_silence_holds_the_first_request_until_routing_an
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_auth_required_ends_the_run_for_a_sign_in() {
-    use crate::runner::test_account_wait_samples::{Recorder, State};
+    use crate::runner::test_account_wait_samples::{assert_sign_in_awaits, Recorder, State};
     let (rig, fake, folder) = routed_rig_asking("real-opencode2-sign-in", true, false).await;
     *fake.answer.lock().unwrap() = Err(json!({"code": "auth_required"}));
     let binding = rig.binding("ses_waitsignin01");
@@ -672,6 +672,7 @@ async fn real_opencode2_auth_required_ends_the_run_for_a_sign_in() {
     );
     assert_eq!(status["error"]["class"], "auth_required", "{status}");
     assert_eq!(status["error"]["routing_code"], "auth_required", "{status}");
+    assert_sign_in_awaits(&status);
     if let Some(recorder) = recorder {
         recorder.record(State::SignInNeeded, "signin").await;
     }
@@ -687,6 +688,7 @@ async fn real_opencode2_auth_required_ends_the_run_for_a_sign_in() {
         .iter()
         .any(|request| request["body"].to_string().contains("SIGN_IN_TURN")));
     let head = rig.call(&binding, "session.head", json!({})).await;
+    assert_eq!(head["last_run_state"]["awaits"], status["awaits"], "{head}");
     assert_eq!(
         head["last_run_error"]["provider_code"], "auth_required",
         "{head}"

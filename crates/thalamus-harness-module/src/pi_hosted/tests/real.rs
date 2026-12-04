@@ -2842,7 +2842,7 @@ export default function anthropicAuthStandIn(pi) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
 async fn real_hosted_pi_head_auth_required_ends_the_run_for_a_sign_in() {
-    use crate::runner::test_account_wait_samples::{Recorder, State};
+    use crate::runner::test_account_wait_samples::{assert_sign_in_awaits, Recorder, State};
     let rig = account_wait_rig().await;
     let package = rig
         .home
@@ -2896,12 +2896,14 @@ export default function anthropicAuthStandIn(pi) {
         "{status}"
     );
     assert_eq!(status["error"]["class"], "auth_required", "{status}");
+    assert_sign_in_awaits(&status);
     if let Some(recorder) = recorder {
         recorder.record(State::SignInNeeded, "sign-in").await;
     }
     let head = open_tests::call_as(&runner, &core, "session.head", json!({}))
         .await
         .unwrap();
+    assert_eq!(head["last_run_state"]["awaits"], status["awaits"], "{head}");
     assert_eq!(
         head["last_run_error"]["provider_code"], "auth_required",
         "{head}"

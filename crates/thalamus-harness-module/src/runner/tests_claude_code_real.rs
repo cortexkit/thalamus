@@ -4630,7 +4630,7 @@ async fn real_claude_code_routing_silence_holds_the_first_request_until_routing_
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_auth_required_ends_the_run_for_a_sign_in() {
-    use super::test_account_wait_samples::{Recorder, State};
+    use super::test_account_wait_samples::{assert_sign_in_awaits, Recorder, State};
     let rig = Rig::start("cc-sign-in").await;
     let routed = rig.route_through_gateway().await;
     *routed.fake.answer.lock().unwrap() = Err(json!({"code": "auth_required"}));
@@ -4645,6 +4645,9 @@ async fn real_claude_code_auth_required_ends_the_run_for_a_sign_in() {
     assert_eq!(ended["state"], "error", "{ended}");
     assert_eq!(ended["error"]["provider_code"], "auth_required", "{ended}");
     assert_eq!(ended["error"]["class"], "auth_required", "{ended}");
+    assert_sign_in_awaits(&ended);
+    let head = rig.call(&binding, "session.head", json!({})).await;
+    assert_eq!(head["last_run_state"]["awaits"], ended["awaits"], "{head}");
     if let Some(recorder) = recorder {
         recorder.record(State::SignInNeeded, "sign-in").await;
     }

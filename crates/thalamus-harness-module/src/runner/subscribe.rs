@@ -547,7 +547,20 @@ impl Runner {
                         started
                     }
                     "run_ended" => {
-                        json!({"type":"run_finished","run_id":event["run_id"],"reason":event.get("reason").filter(|r| !r.is_null()).unwrap_or(&event["state"])})
+                        let mut finished = json!({"type":"run_finished","run_id":event["run_id"],"reason":event.get("reason").filter(|r| !r.is_null()).unwrap_or(&event["state"])});
+                        if let Some(run_id) = event["run_id"]
+                            .as_str()
+                            .filter(|_| event["state"] == "error")
+                        {
+                            // Read the same end as run.status, including errors already in the log.
+                            let run: Option<super::read::RunMeta> = self
+                                .store
+                                .snapshot(&subscription.session_ref, |tx| tx.run_summary(run_id))?;
+                            if let Some(wait) = run.and_then(|run| run.ending_awaits()) {
+                                finished["awaits"] = json!(wait);
+                            }
+                        }
+                        finished
                     }
                     "message" => json!({"type":"message_finished","mid":event["mid"]}),
                     _ => Value::Null,

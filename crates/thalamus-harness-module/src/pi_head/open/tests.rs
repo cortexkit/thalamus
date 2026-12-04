@@ -452,6 +452,14 @@ fn fixture_in(
     dir: tempfile::TempDir,
     serve: impl FnOnce(fakes::ProviderHandle) -> Arc<dyn crate::native_tools::Provider>,
 ) -> Fixture {
+    fixture_with_clock(dir, serve, Arc::new(|| crate::now().0))
+}
+
+fn fixture_with_clock(
+    dir: tempfile::TempDir,
+    serve: impl FnOnce(fakes::ProviderHandle) -> Arc<dyn crate::native_tools::Provider>,
+    clock: crate::runner::Clock,
+) -> Fixture {
     let (store, ledger) = crate::tests::open(&dir.path().join("store.db"));
     let host = Arc::new(PiHeadHost::new(ledger.clone()).unwrap());
     let pi = crate::pi_hosted::rpc::tests::FakePi::start();
@@ -462,12 +470,16 @@ fn fixture_in(
         .lock()
         .unwrap()
         .insert("prefrontal-core".into(), "Frozen Pi system".into());
-    let runner = Runner::pi_heads_with(
+    let runner = Runner::with_hosts_and_clock(
         store.clone(),
         crate::high_water::test_handle(&store),
         ledger,
-        host.clone(),
+        std::collections::BTreeMap::from([(
+            crate::pi_head::HARNESS.into(),
+            host.clone() as Arc<dyn crate::runner::host::Host>,
+        )]),
         Some(serve(fakes::ProviderHandle(provider.clone()))),
+        clock,
     )
     .unwrap();
     let source = Arc::new(Source {
@@ -1066,7 +1078,12 @@ async fn a_closed_endpoint_refuses_every_route_before_its_handler() {
 #[cfg(feature = "test-support")]
 #[tokio::test]
 async fn pi_media_step_refusal_ends_with_the_named_limit() {
-    let f = fixture();
+    // The pinned replies include the recorded end time.
+    let f = fixture_with_clock(
+        tempfile::tempdir().unwrap(),
+        |handle| Arc::new(handle),
+        Arc::new(|| 1_000_000),
+    );
     let id = "pi-media-refusal";
     let opened = open(&f, id).await;
     let token = opened["session_token"].as_str().unwrap();

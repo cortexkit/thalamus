@@ -44,7 +44,7 @@ pub(crate) async fn check(
     let stable_run = format!("run_{number:032x}");
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
     let repo = fs::canonicalize(manifest.join("../..")).unwrap();
-    let fixtures = manifest.join("test-vectors/run-media-limit-v1");
+    let fixtures = manifest.join("test-vectors/run-media-limit-v2");
     let recording = std::env::var_os(RECORD_DIR).map(|dir| repo.join(dir));
     if let Some(dir) = &recording {
         fs::create_dir_all(dir).unwrap();

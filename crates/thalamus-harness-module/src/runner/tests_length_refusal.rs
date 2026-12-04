@@ -16,7 +16,7 @@ use std::time::Duration;
 
 const VECTORS: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/test-vectors/length-refusal-v1"
+    "/test-vectors/length-refusal-v2"
 );
 
 /// The Anthropic Messages refusal body the real-host observations sent, and its message.
@@ -200,8 +200,7 @@ async fn provider_media_refusal_keeps_private_upstream_text_out_of_run_status() 
 /// provider's message as it is, and the session's compaction provider is asked once, at
 /// once, for a smaller view: `over_limit` with the provider's count, and with no count
 /// when the provider stated none. The refusal is kept in the session's stored
-/// compaction state. The calls are recorded as samples
-/// (`test-vectors/length-refusal-v1`).
+/// compaction state. The calls are recorded as samples.
 #[tokio::test(start_paused = true)]
 async fn a_length_refusal_ends_context_overflow_and_rides_once_with_the_providers_count() {
     let mut recordings = Vec::new();

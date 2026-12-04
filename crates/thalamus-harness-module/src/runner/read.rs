@@ -980,6 +980,8 @@ pub(super) struct RunMeta {
     #[serde(default)]
     pub error: Option<Value>,
     #[serde(default)]
+    ended_at: Option<u64>,
+    #[serde(default)]
     pub context_ceiling: Option<cortexkit_role_llm_runner::errors::ContextCeilingDetail>,
     #[serde(default)]
     pub steers: Vec<String>,
@@ -993,6 +995,18 @@ pub(super) struct RunMeta {
 impl RunMeta {
     pub(super) fn terminal(&self) -> bool {
         !matches!(self.state.as_str(), "pending" | "active")
+    }
+
+    fn run_error(&self) -> Option<RunError> {
+        serde_json::from_value(self.error.clone()?).ok()
+    }
+
+    pub(super) fn ending_awaits(&self) -> Option<cortexkit_role_llm_runner::awaits::RunAwaits> {
+        if self.state != "error" {
+            return None;
+        }
+        // Anchor relative delays to the stored end, so polling and replay agree.
+        Some(errors::ending_awaits(&self.run_error()?, self.ended_at?))
     }
 
     fn restart_wait(&self) -> Option<cortexkit_role_llm_runner::awaits::RunAwaits> {
@@ -1060,7 +1074,7 @@ fn last_run_error(run: &RunMeta) -> Option<cortexkit_role_llm_runner::read::Last
     if run.state != "error" {
         return None;
     }
-    let error: RunError = serde_json::from_value(run.error.clone()?).ok()?;
+    let error = run.run_error()?;
     let mut head = LastRunError::new(error.class).with_provider_code(error.provider_code);
     if let Some(secs) = error.retry_after_secs.and_then(RetryAfterSecs::new) {
         head = head.with_retry_after_secs(secs);
@@ -2538,7 +2552,7 @@ impl Runner {
             let (paused, reason, wait) = if let Some(wait) = run.restart_wait() {
                 (true, Some(super::restart::REASON.into()), Some(wait))
             } else if run.terminal() {
-                (false, run.reason.clone(), None)
+                (false, run.reason.clone(), run.ending_awaits())
             } else {
                 let (paused, wait) = self.run_wait(&session_ref, &run.run_id);
                 let reason = if paused {
@@ -2725,7 +2739,11 @@ impl Runner {
             status.state = "paused".into();
             status = status.with_reason(RunReason::from(super::restart::REASON.to_owned()));
             status = status.with_awaits(wait);
-        } else if !run.terminal() {
+        } else if run.terminal() {
+            if let Some(wait) = run.ending_awaits() {
+                status = status.with_awaits(wait);
+            }
+        } else {
             let (paused, wait) = self.run_wait(session_ref, &run.run_id);
             if paused {
                 status.state = "paused".into();
@@ -2735,11 +2753,7 @@ impl Runner {
                 status = status.with_awaits(wait);
             }
         }
-        if let Some(error) = run
-            .error
-            .clone()
-            .and_then(|e| serde_json::from_value(e).ok())
-        {
+        if let Some(error) = run.run_error() {
             status = status.with_error(error);
         }
         if run.terminal() {
@@ -2828,12 +2842,11 @@ impl Runner {
         } else if let Some(reason) = &run.reason {
             result = result.with_reason(reason);
         }
-        if let Some(error) = run
-            .error
-            .clone()
-            .and_then(|e| serde_json::from_value(e).ok())
-        {
+        if let Some(error) = run.run_error() {
             result = result.with_error(error);
+        }
+        if let Some(wait) = run.ending_awaits() {
+            result = result.with_awaits(wait);
         }
         let facts = self.run_facts(session_ref, session, &run.run_id)?;
         result = result.with_usage(facts.usage.clone());

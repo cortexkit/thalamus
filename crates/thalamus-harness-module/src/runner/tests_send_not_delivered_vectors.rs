@@ -9,7 +9,7 @@ use std::{path::Path, sync::atomic::Ordering};
 
 const VECTORS: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
-    "/test-vectors/send-not-delivered-v2"
+    "/test-vectors/send-not-delivered-v3"
 );
 
 /// What each recorded file is, so the check decodes it with the reader's own type.
