@@ -90,9 +90,10 @@ function traceLocalStepReplies() {
     try {
       const response = await fetch(input, init);
       void response.clone().json().then((reply) => record({ path, status: response.status,
-        reason: body.reason, session: body.session_id, accepted: reply.accepted,
+        reason: body.reason, detail: body.detail, session: body.session_id, accepted: reply.accepted,
+        reports: body.entries?.map(({kind, reason, detail}) => ({kind, reason, detail})),
         refusal: reply.reason ?? reply.refused ?? reply.error, abort: reply.abort,
-        plan: !!reply.plan, media_limits: reply.media_limits, controls: reply.controls,
+        plan: !!reply.plan, media_limits: reply.media_limits, controls: reply.controls, acks: reply.acks,
       })).catch((error) => record({ path, status: response.status, error: String(error) }));
       return response;
     } catch (error) {
