@@ -258,13 +258,22 @@ async fn real_claude_code_sends_photos_and_a_document_as_stdin_blocks_with_their
         ids.push(upload(&rig, &binding, mime, bytes).await);
     }
     let text = "[[script:plain]] Look at these.";
+    let named_model = "claude-opus-4-5";
     let looked = rig
         .turn(
             &binding,
-            json!({"prompt": text, "send_id": "media-2", "content": content(&ids)}),
+            json!({"prompt": text, "send_id": "media-2", "content": content(&ids),
+                "model": {"provider": "anthropic", "model": named_model}}),
         )
         .await;
     assert_eq!(looked["state"], "completed", "{looked}");
+    assert!(
+        received(&routed).iter().any(|request| {
+            request["model"] == named_model
+                && request["messages"].to_string().contains("Look at these.")
+        }),
+        "the attachment send did not use its named Claude model"
+    );
 
     // The model got the text, then each file's block with the bytes uploaded.
     let sent = sent_message(&routed, "Look at these.");

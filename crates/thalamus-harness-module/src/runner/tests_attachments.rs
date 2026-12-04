@@ -49,6 +49,126 @@ async fn upload(f: &Fixture, bytes: &[u8]) -> String {
     id
 }
 
+async fn model_fixture(harness: &'static str, initial: &str, idle: bool) -> (Fixture, Binding) {
+    let f = crate::runner::stand_in::fixture_for(harness);
+    let mut binding = owner();
+    binding.identity = subc_protocol::BindIdentity::new(harness, "s1");
+    f.host.model_inputs.lock().unwrap().extend([
+        (
+            ("test".into(), "text".into()),
+            serde_json::from_value(json!({"attachments":"no", "modalities":["text"]})).unwrap(),
+        ),
+        (
+            ("test".into(), "vision".into()),
+            serde_json::from_value(json!({"attachments":"yes", "modalities":["text","image"],
+                "mime_types":["image/png"]}))
+            .unwrap(),
+        ),
+    ]);
+    let key = binding.session_ref().unwrap();
+    f.call(
+        &binding,
+        "session.send",
+        json!({"send_id":"first", "prompt":"hello",
+        "model":{"provider":"test", "model":initial}}),
+    )
+    .await
+    .unwrap();
+    f.handover_finished(&key).await;
+    f.observe(&key).await;
+    if idle {
+        f.host.answer(&f.host.only(), "done");
+        f.observe(&key).await;
+    }
+    (f, binding)
+}
+
+async fn model_photo(f: &Fixture, binding: &Binding) -> Value {
+    let bytes = b"photo bytes";
+    let id = begin(f, binding, bytes, &sha256_hex(bytes)).await;
+    append(f, binding, &id, 0, bytes).await.unwrap();
+    commit(f, binding, &id).await.unwrap();
+    json!({"send_id":"photo", "prompt":"look", "content":[{"type":"upload", "upload_id":id}]})
+}
+
+async fn refuses_photo_without_writing(f: &Fixture, binding: &Binding, params: Value) {
+    let writes = || {
+        f.store
+            .with_conn(|db| db.query_row("SELECT total_changes()", [], |r| r.get::<_, i64>(0)))
+            .unwrap()
+    };
+    let before = writes();
+    let sent = f.call(binding, "session.send", params).await;
+    assert_eq!(
+        sent.unwrap_err(),
+        Refusal::new("media_unsupported", "media_unsupported", None)
+    );
+    assert_eq!(writes(), before, "a refused send wrote to the store");
+}
+
+const DISTINCT_INPUT_MODELS: [&str; 2] = [crate::opencode2::HARNESS, crate::pi_head::HARNESS];
+
+#[tokio::test]
+async fn an_image_send_switching_to_a_text_only_model_is_refused_without_writing() {
+    for harness in DISTINCT_INPUT_MODELS {
+        let (f, binding) = model_fixture(harness, "vision", true).await;
+        let mut photo = model_photo(&f, &binding).await;
+        photo["model"] = json!({"provider":"test", "model":"text"});
+        refuses_photo_without_writing(&f, &binding, photo).await;
+    }
+}
+
+#[tokio::test]
+async fn an_image_send_switching_from_a_text_only_model_is_accepted() {
+    for harness in DISTINCT_INPUT_MODELS {
+        let (f, binding) = model_fixture(harness, "text", true).await;
+        let mut photo = model_photo(&f, &binding).await;
+        photo["model"] = json!({"provider":"test", "model":"vision"});
+        let accepted = f.call(&binding, "session.send", photo).await.unwrap();
+        let key = binding.session_ref().unwrap();
+        let run: RunRecord = f
+            .runner
+            .store
+            .read(&key, |tx| tx.run(accepted["run_id"].as_str().unwrap()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(run.model.unwrap().model, "vision");
+        f.handover_finished(&key).await;
+    }
+}
+
+#[tokio::test]
+async fn an_image_steer_checks_the_frozen_model_after_the_session_model_changes() {
+    for harness in DISTINCT_INPUT_MODELS {
+        let (f, binding) = model_fixture(harness, "text", false).await;
+        let key = binding.session_ref().unwrap();
+        f.runner
+            .store
+            .write(&key, |tx| {
+                let mut session: SessionRecord = tx.session()?.unwrap();
+                session.host_model = Some(crate::management::OpenModel {
+                    provider: "test".into(),
+                    id: "vision".into(),
+                });
+                session
+                    .head_selection
+                    .host_switched("test", "vision", None, f.runner.now());
+                tx.put_session(&session, f.runner.now())
+            })
+            .unwrap();
+        // The stand-in journals OpenCode rows, not Pi's transcript format.
+        if harness == crate::opencode2::HARNESS {
+            let head = f.call(&binding, "session.head", json!({})).await.unwrap();
+            assert_eq!(head["input"]["attachments"], "yes", "{head}");
+        }
+        for delivery in [json!("steer"), json!(["steer", "idle_start"])] {
+            let mut photo = model_photo(&f, &binding).await;
+            photo["delivery"] = delivery;
+            refuses_photo_without_writing(&f, &binding, photo).await;
+        }
+    }
+}
+
 #[tokio::test]
 async fn upload_admission_reserves_bytes_and_count_for_each_session() {
     let f = fixture();

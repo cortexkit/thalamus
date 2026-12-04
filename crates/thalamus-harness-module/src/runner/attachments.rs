@@ -1,6 +1,7 @@
 //! Session-bound uploads and digest reads. Upload ownership is independent of
 //! content hashes: bytes become readable only through the bound session's history.
 use super::*;
+use crate::management::OpenModel;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use cortexkit_role_llm_runner::attachments as wire;
 use cortexkit_role_llm_runner::read::HeadInput;
@@ -167,8 +168,9 @@ impl Runner {
     pub(super) async fn model_input_cached(
         &self,
         session: &SessionRecord,
+        model: Option<&OpenModel>,
     ) -> Result<HeadInput, Refusal> {
-        let (Some(host), Some(model)) = (&session.host, &session.host_model) else {
+        let (Some(host), Some(model)) = (&session.host, model) else {
             return Ok(HeadInput::new("unknown"));
         };
         let key = format!(
@@ -218,8 +220,16 @@ impl Runner {
         if !has_session {
             return Err(refused(errors::UNKNOWN_UPLOAD));
         }
+        self.upload_facts(key, &ids)
+    }
+
+    pub(super) fn upload_facts(
+        &self,
+        key: &str,
+        ids: &[String],
+    ) -> Result<Vec<(String, u64)>, Refusal> {
         let mut uploads = Vec::with_capacity(ids.len());
-        for id in &ids {
+        for id in ids {
             let upload = self
                 .store
                 .snapshot(key, |tx| tx.upload(id))?
@@ -417,7 +427,7 @@ fn digest_state(
 /// lists, so such a file needs none of them. Any other `text/*` type is sent as a file.
 const OPENCODE2_TEXT_FILE: &str = "text/plain";
 
-/// Whether the session's model, as `input` describes it, can be sent an upload of type
+/// Whether the selected model, as `input` describes it, can be sent an upload of type
 /// `mime` on `harness`. Refused `media_unsupported` when it can't.
 pub(super) fn check_model(input: &HeadInput, mime: &str, harness: &str) -> Result<(), Refusal> {
     if harness == crate::opencode2::HARNESS && mime == OPENCODE2_TEXT_FILE {

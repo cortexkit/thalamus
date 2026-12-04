@@ -220,6 +220,7 @@ pub(crate) struct StandInHost {
     /// as on OpenCode 2 and Claude Code. On by default; off for a stand-in serving Pi
     /// heads, whose structured executes follow Pi's journal instead.
     pub structured_on_send: std::sync::atomic::AtomicBool,
+    pub model_inputs: Mutex<BTreeMap<(String, String), cortexkit_role_llm_runner::read::HeadInput>>,
 }
 
 impl StandInHost {
@@ -283,6 +284,7 @@ impl StandInHost {
             steer_joins_only_a_running_turn: std::sync::atomic::AtomicBool::new(false),
             steer_claimed_first: std::sync::atomic::AtomicBool::new(false),
             structured_on_send: std::sync::atomic::AtomicBool::new(true),
+            model_inputs: Mutex::default(),
         })
     }
     /// The runner whose sessions this host reports to.
@@ -598,6 +600,22 @@ impl host::Host for StandInHost {
             .to_owned(),
         ))
     }
+
+    async fn model_input(
+        &self,
+        _key: &str,
+        _session: &SessionId,
+        model: &OpenModel,
+    ) -> Result<cortexkit_role_llm_runner::read::HeadInput, crate::Error> {
+        Ok(self
+            .model_inputs
+            .lock()
+            .unwrap()
+            .get(&(model.provider.clone(), model.id.clone()))
+            .cloned()
+            .unwrap_or_else(|| cortexkit_role_llm_runner::read::HeadInput::new("unknown")))
+    }
+
     /// This host keeps no model of its own on a session, so it names none; a test can
     /// pause the read.
     async fn current_model(

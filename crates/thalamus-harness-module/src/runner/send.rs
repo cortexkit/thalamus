@@ -31,6 +31,12 @@ pub(crate) struct InterruptTarget {
     generation: thalamus_harness::process_identity::ProcessIdentity,
 }
 
+struct SendRunBoundary {
+    active: Option<RunRecord>,
+    drain: Option<super::host_drain::Phase>,
+    idle: bool,
+}
+
 /// Per-send members this runner cannot honour yet. Each is refused
 /// `invalid_params` naming it, before anything is written, so the owner strips it by
 /// capability rather than have it silently ignored. `tools`, `generation` and
@@ -1241,17 +1247,6 @@ impl Runner {
         } else {
             preflight
         };
-        if !uploads.is_empty() {
-            let session = record
-                .as_ref()
-                .ok_or_else(|| Refusal::transient("session vanished"))?;
-            let input = self
-                .session_io_host(&session_ref, &mut _guard, self.model_input_cached(session))
-                .await??;
-            for (mime, _) in &uploads {
-                super::attachments::check_model(&input, mime, &session.harness)?;
-            }
-        }
         if let Some(session) = record.as_ref() {
             // A host may take a send's text and files only up to a size of its own (a
             // hosted Pi's holder line, say). Such a send could never reach it, so it is
@@ -2665,6 +2660,68 @@ impl Runner {
         ))
     }
 
+    /// Find the run a send using `steer` delivery can join, including a pending run
+    /// whose prompt was handed off before its first model request or user row appeared.
+    fn send_run_boundary(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+    ) -> Result<SendRunBoundary, Refusal> {
+        let live: Vec<super::read::RunMeta> = self.store.read(session_ref, |tx| tx.live_runs())?;
+        let live: Vec<_> = live
+            .into_iter()
+            .filter(|run| run.lineage == session.lineage)
+            .collect();
+        let drain = self.host_drain_phase(session);
+        let boundary = |active| SendRunBoundary {
+            active,
+            drain,
+            idle: live.is_empty(),
+        };
+        if drain == Some(super::host_drain::Phase::Stopping) {
+            return Ok(boundary(None));
+        }
+        if let Some(active) = live.iter().rev().find(|run| run.state == "active") {
+            let run = self.store.read(session_ref, |tx| tx.run(&active.run_id))?;
+            return Ok(boundary(run));
+        }
+        for run in live.iter().rev().filter(|run| run.state == "pending") {
+            let deliveries = self.store.read(session_ref, |tx| {
+                // A queue entry without a handoff doesn't make a run joinable. Only
+                // the starter and any previously joined steers can prove handoff.
+                let steers = tx.run_steers(&run.run_id)?;
+                let mut deliveries = Vec::new();
+                for id in std::iter::once(&run.send_id).chain(&steers) {
+                    if let Some(send) = tx
+                        .send::<SendRecord>(id)?
+                        .filter(|send| send.lineage == run.lineage && send.run_id == run.run_id)
+                    {
+                        deliveries.push(DeliveryId(send.delivery_id));
+                    }
+                }
+                Ok(deliveries)
+            })?;
+            if deliveries.iter().any(|id| {
+                self.receipts
+                    .record(id)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|receipt| {
+                        matches!(
+                            receipt.state,
+                            ReceiptState::HandedToHost
+                                | ReceiptState::OutcomeUnknown
+                                | ReceiptState::Landed { .. }
+                        )
+                    })
+            }) {
+                let run = self.store.read(session_ref, |tx| tx.run(&run.run_id))?;
+                return Ok(boundary(run));
+            }
+        }
+        Ok(boundary(None))
+    }
+
     /// Write the send, its run and the session in one transaction, then hand the prompt
     /// to the host. The reply follows the write: a crash after it is recovered by the
     /// watcher, which hands over any accepted send that has no receipt yet.
@@ -2697,11 +2754,6 @@ impl Runner {
         let first = read.is_none();
         if first && interactive.is_none() {
             return Err(super::user_commands::missing_policy());
-        }
-        if first {
-            self.store.write(session_ref, |tx| {
-                tx.activate_setup_lifetime(&session.lineage)
-            })?;
         }
         // The host can finish between owner requests: a legacy steer is refused while the
         // run it would join is ending (`refuse_steer_while_run_ends`), then the session is
@@ -2769,68 +2821,17 @@ impl Runner {
                     "private host changed during send preparation",
                 ));
             }
-            if let Some((binding, policy)) = policy {
+            if let Some((binding, policy)) = &policy {
                 policy.check_current(binding, &current)?;
             }
         }
         // Only the history line's runs in progress can be joined: they're read through
         // their own index, and only the one joined is loaded whole.
-        let live: Vec<super::read::RunMeta> = self.store.read(session_ref, |tx| tx.live_runs())?;
-        let live: Vec<_> = live
-            .into_iter()
-            .filter(|run| run.lineage == session.lineage)
-            .collect();
-        let drain = self.host_drain_phase(&session);
-        let active_run = live.iter().rev().find(|run| run.state == "active");
-        let joined = match (drain, active_run) {
-            (Some(super::host_drain::Phase::Stopping), _) => None,
-            (_, Some(run)) => Some(run.run_id.clone()),
-            (_, None) if live.iter().any(|run| run.state == "pending") => {
-                // A native POST may be in flight before its user row or first model
-                // request is visible. Steers belong to that starting run too. An
-                // accepted queue entry with no handoff is not enough evidence to join it.
-                let mut started = None;
-                for run in live.iter().rev().filter(|run| run.state == "pending") {
-                    let deliveries = self.store.read(session_ref, |tx| {
-                        // The starter and steers joined to this run are the only sends
-                        // whose receipts can prove its startup. Both lookups are keyed.
-                        let steers = tx.run_steers(&run.run_id)?;
-                        let mut deliveries = Vec::new();
-                        for id in std::iter::once(&run.send_id).chain(&steers) {
-                            if let Some(send) = tx.send::<SendRecord>(id)?.filter(|send| {
-                                send.lineage == run.lineage && send.run_id == run.run_id
-                            }) {
-                                deliveries.push(DeliveryId(send.delivery_id));
-                            }
-                        }
-                        Ok(deliveries)
-                    })?;
-                    if deliveries.iter().any(|id| {
-                        self.receipts
-                            .record(id)
-                            .ok()
-                            .flatten()
-                            .is_some_and(|receipt| {
-                                matches!(
-                                    receipt.state,
-                                    ReceiptState::HandedToHost
-                                        | ReceiptState::OutcomeUnknown
-                                        | ReceiptState::Landed { .. }
-                                )
-                            })
-                    }) {
-                        started = Some(run.run_id.clone());
-                        break;
-                    }
-                }
-                started
-            }
-            (_, None) => None,
-        };
-        let active: Option<RunRecord> = match joined {
-            Some(run_id) => self.store.read(session_ref, |tx| tx.run(&run_id))?,
-            None => None,
-        };
+        let SendRunBoundary {
+            active,
+            drain,
+            idle,
+        } = self.send_run_boundary(session_ref, &session)?;
         let sender = serde_json::from_str::<Vec<String>>(&send_id)
             .ok()
             .and_then(|v| v.first().cloned());
@@ -2909,6 +2910,55 @@ impl Runner {
                 .as_ref()
                 .map(super::head_selection::Choice::run_model)
         });
+        if !uploads.is_empty() {
+            let model = if may_join {
+                active.as_ref().and_then(|run| run.model.as_ref())
+            } else {
+                run_model.as_ref()
+            }
+            .map(|model| OpenModel {
+                provider: model.provider.clone(),
+                id: model.model.clone(),
+            });
+            let input = self
+                .session_io_host(
+                    session_ref,
+                    guard,
+                    self.model_input_cached(
+                        &session,
+                        model.as_ref().or(session.host_model.as_ref()),
+                    ),
+                )
+                .await??;
+            if let Some(base) = &base {
+                let current = self
+                    .session(session_ref)?
+                    .ok_or_else(|| Refusal::transient("session record missing"))?;
+                let latest = self.send_run_boundary(session_ref, &current)?;
+                // The host read released the lock. A different run or head choice
+                // may now own this send; never write it using the earlier decision.
+                let target = active.as_ref().map(|run| (&run.run_id, &run.model));
+                if target != latest.active.as_ref().map(|run| (&run.run_id, &run.model))
+                    || drain != latest.drain
+                    || idle != latest.idle
+                    || current.host_model != base.host_model
+                    || current.head_selection.current != base.head_selection.current
+                {
+                    return Err((Box::new(super::io_phase::Stale) as crate::Error).into());
+                }
+                if let Some((binding, policy)) = &policy {
+                    policy.check_current(binding, &current)?;
+                }
+            }
+            for (mime, _) in self.upload_facts(session_ref, &uploads)? {
+                super::attachments::check_model(&input, &mime, &session.harness)?;
+            }
+        }
+        if first {
+            self.store.write(session_ref, |tx| {
+                tx.activate_setup_lifetime(&session.lineage)
+            })?;
+        }
         if !joins && run_model.is_some() {
             session.head_selection.asked = run_model.clone();
         }
@@ -3228,7 +3278,7 @@ impl Runner {
         super::send_clock::mark("routing");
         // Ordered sends on an idle session have no run until observation chooses
         // their mode. Their durable receipt can be answered before that pass too.
-        let idle_ordered = send.ordered.is_some() && live.is_empty() && !blocked;
+        let idle_ordered = send.ordered.is_some() && idle && !blocked;
         if idle_ordered
             || (starts_now
                 && !joins

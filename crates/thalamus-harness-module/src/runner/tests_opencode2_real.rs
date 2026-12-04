@@ -4287,6 +4287,18 @@ async fn real_opencode2_sends_an_upload_in_the_prompt_and_reads_it_back() {
         "{head}"
     );
     let id = upload(&rig, &binding, &png).await;
+    let text_override = json!({"method": "session.send", "params": {
+        "prompt": "Look at this.", "send_id": "uploads-blind-override",
+        "model": {"provider": "probe", "model": "blind"},
+        "content": [{"type": "upload", "upload_id": id}]
+    }})
+    .to_string();
+    let refused = rig
+        .runner
+        .dispatch(&binding, text_override.as_bytes())
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "media_unsupported", "{refused:?}");
     let second = rig
         .turn(
             &binding,
@@ -4380,6 +4392,22 @@ async fn real_opencode2_sends_an_upload_in_the_prompt_and_reads_it_back() {
         .await
         .expect_err("a model that takes no images was sent one");
     assert_eq!(refused.code, "media_unsupported", "{refused:?}");
+    let vision = rig
+        .turn(
+            &blind,
+            json!({"prompt": "Look at this after switching models.",
+            "send_id": "blind-vision-override", "model": model(),
+            "content": [{"type": "upload", "upload_id": id}]}),
+        )
+        .await;
+    assert_eq!(vision["state"], "completed", "{vision}");
+    assert!(
+        rig.captures().iter().any(|request| {
+            let body = request.to_string();
+            body.contains("Look at this after switching models.") && body.contains(PNG)
+        }),
+        "the image never reached the model selected by the send"
+    );
     rig.running.shutdown().await;
 }
 

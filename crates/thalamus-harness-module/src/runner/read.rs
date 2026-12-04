@@ -2448,7 +2448,9 @@ impl Runner {
             .await?
             .unwrap_or(session);
         drop(_guard.take());
-        let input = self.model_input_cached(&session).await?;
+        let input = self
+            .model_input_cached(&session, session.host_model.as_ref())
+            .await?;
         _guard = Some(self.lock(&session_ref).await);
         let Some(current) = self.readable_snapshot(&session_ref)? else {
             return Ok(

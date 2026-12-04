@@ -125,6 +125,54 @@ async fn pi_checks_the_selected_models_image_modality_before_accepting_a_send() 
 }
 
 #[tokio::test]
+async fn pi_checks_an_explicit_models_image_modality_instead_of_the_current_models() {
+    for (current_images, named_images) in [(true, false), (false, true)] {
+        let f = fixture();
+        let provider = {
+            let mut state = f.pi.state.lock().unwrap();
+            let (provider, id) = state.model.clone();
+            let current = state
+                .models
+                .iter_mut()
+                .find(|model| model["provider"] == provider && model["id"] == id)
+                .unwrap();
+            let input = |images| {
+                if images {
+                    json!(["text", "image"])
+                } else {
+                    json!(["text"])
+                }
+            };
+            current["input"] = input(current_images);
+            let mut named = crate::pi_hosted::rpc::tests::model(&provider, "named-model");
+            named["input"] = input(named_images);
+            state.models.push(named);
+            provider
+        };
+        let core = adopted_head(&f, "pi-named-model-input").await;
+        let (id, _) = upload(&f, &core).await;
+        let sent = call_as(&f.endpoint.runner, &core, "session.send", json!({
+            "send_id":"model-photo", "prompt":"look", "content":[{"type":"upload","upload_id":id}],
+            "model":{"provider":provider, "model":"named-model"}
+        })).await;
+        if named_images {
+            assert!(sent.is_ok(), "{sent:?}");
+            given_to_pi(&f, 1).await;
+            assert!(f
+                .pi
+                .commands
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|command| command["type"] == "prompt" && command["images"][0]["data"] == PNG));
+        } else {
+            assert_eq!(sent.unwrap_err().code, "media_unsupported");
+            assert!(!f.pi.kinds().iter().any(|kind| kind == "prompt"));
+        }
+    }
+}
+
+#[tokio::test]
 async fn pi_refuses_an_image_for_a_text_only_model_when_its_inventory_is_unreadable() {
     use crate::pi_hosted::rpc::{RpcError, MAX_RECORD_BYTES};
 
