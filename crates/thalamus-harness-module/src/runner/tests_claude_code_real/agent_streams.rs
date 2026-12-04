@@ -41,7 +41,7 @@ async fn real_claude_code_move_preserves_next_request_except_device_id() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs Claude Code 2.1.336 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs a move-proven Claude Code in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_move_with_registered_name_preserves_next_request() {
     claude_move_and_return(false, true).await;
 }

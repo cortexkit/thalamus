@@ -69,12 +69,14 @@ class Selection(unittest.TestCase):
             pi = write("bin/pi", "#!/bin/sh\necho 1.8.0\n", 0o755)
             opencode = write("bin/opencode", "#!/bin/sh\necho 'opencode v2.4.3'\n", 0o755)
             opencode_244 = write("bin/opencode-2.4.4", "#!/bin/sh\necho 'opencode v2.4.4'\n", 0o755)
-            claude = write("bin/claude", "#!/bin/sh\necho '2.1.336 (Claude Code)'\n", 0o755)
-            rollback = write("bin/rollback/claude", "#!/bin/sh\necho '2.1.335 (Claude Code)'\n", 0o755)
+            claude = write("bin/claude", "#!/bin/sh\necho '2.1.337 (Claude Code)'\n", 0o755)
+            rollback = write("bin/rollback/claude", "#!/bin/sh\necho '2.1.336 (Claude Code)'\n", 0o755)
+            previous = write("bin/previous/claude", "#!/bin/sh\necho '2.1.335 (Claude Code)'\n", 0o755)
             older = write("bin/older/claude", "#!/bin/sh\necho '2.1.332 (Claude Code)'\n", 0o755)
             write("probes/opencode-linux/fetch.sh", f'mkdir -p "$1"; cp "{opencode}" "$1/"\n')
             write("probes/claude-code-linux/fetch.sh", '''mkdir -p "$1"
-printf '#!/bin/sh\necho "%s (Claude Code)"\n' "${2:-2.1.336}" > "$1/claude"
+printf '%s\n' "${2:-2.1.337}" >> "$CLAUDE_FETCH_CALLS"
+printf '#!/bin/sh\necho "%s (Claude Code)"\n' "${2:-2.1.337}" > "$1/claude"
 chmod +x "$1/claude"
 ''')
             write("bin/cargo", r'''#!/bin/sh
@@ -95,19 +97,22 @@ esac
                 "opencode2_server_cost_by_concurrent_capped_sessions",
             ]
             claude_exclusions = ["real_claude_code_renders_a_view_mid_tool_loop_on_a_live_model"]
-            for host, binary, version, exclusions in [
-                ("opencode2", opencode, "2.1.336", opencode_exclusions),
-                ("opencode2", opencode_244, "2.1.336", opencode_exclusions),
-                ("claude-code", claude, "2.1.336", claude_exclusions),
-                ("claude-code", rollback, "2.1.335", claude_exclusions),
-                ("claude-code", older, "2.1.332", claude_exclusions),
+            for host, binary, version, fetched, exclusions in [
+                ("opencode2", opencode, "2.1.337", "2.1.337", opencode_exclusions),
+                ("opencode2", opencode_244, "2.1.337", "2.1.337", opencode_exclusions),
+                ("claude-code", claude, "2.1.337", "2.1.336", claude_exclusions),
+                ("claude-code", rollback, "2.1.336", "2.1.335", claude_exclusions),
+                ("claude-code", previous, "2.1.335", "2.1.332", claude_exclusions),
+                ("claude-code", older, "2.1.332", "2.1.331", claude_exclusions),
             ]:
                 with self.subTest(host=host, binary=binary.name, claude_version=version):
                     calls = root / f"{binary.name}-{version}-calls"
+                    fetch_calls = root / f"{binary.name}-{version}-claude-fetch"
                     target = root / "build"
                     environment = dict(os.environ, PATH=f"{root}/bin:{os.environ['PATH']}", KIT_HOST=host,
                                        KIT_CASES="", PI_BIN=str(pi), CARGO_TARGET_DIR=str(target),
-                                       CARGO_CALLS=str(calls), THALAMUS_TEST_HOLDER_IMAGE="",
+                                       CARGO_CALLS=str(calls), CLAUDE_FETCH_CALLS=str(fetch_calls),
+                                       THALAMUS_TEST_HOLDER_IMAGE="",
                                        LINUX_KIT_EVIDENCE=str(root / f"{binary.name}-evidence"))
                     environment.pop("TMPDIR", None)
                     result = subprocess.run(
@@ -116,6 +121,7 @@ esac
                     )
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     self.assertIn(f"Claude Code: {version} (Claude Code)", result.stdout)
+                    self.assertEqual(fetch_calls.read_text().splitlines(), [fetched])
                     records = [line.split("\t", 2) for line in calls.read_text().splitlines()]
                     build = next((i for i, (_, _, args) in enumerate(records) if "--bin ck-thalamus-harness" in args), None)
                     if build is None:

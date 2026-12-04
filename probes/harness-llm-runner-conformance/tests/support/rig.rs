@@ -521,21 +521,26 @@ fn opencode2_executable() -> PathBuf {
     opencode
 }
 
-/// The current or rollback release named by `THALAMUS_CLAUDE_CODE_BIN`.
-/// `probes/claude-code-linux/fetch.sh` stages either release.
+/// A supported release named by `THALAMUS_CLAUDE_CODE_BIN`.
+/// `probes/claude-code-linux/fetch.sh` stages these releases.
 fn claude_code_executable() -> PathBuf {
     let claude = PathBuf::from(
         std::env::var_os("THALAMUS_CLAUDE_CODE_BIN").unwrap_or_else(|| {
-            panic!("set THALAMUS_CLAUDE_CODE_BIN to Claude Code 2.1.336, 2.1.335 or 2.1.332")
+            panic!(
+                "set THALAMUS_CLAUDE_CODE_BIN to Claude Code 2.1.337, 2.1.336, 2.1.335 or 2.1.332"
+            )
         }),
     );
     let version = version_of(&claude);
     assert!(
         matches!(
             version.as_str(),
-            "2.1.336 (Claude Code)" | "2.1.335 (Claude Code)" | "2.1.332 (Claude Code)"
+            "2.1.337 (Claude Code)"
+                | "2.1.336 (Claude Code)"
+                | "2.1.335 (Claude Code)"
+                | "2.1.332 (Claude Code)"
         ),
-        "expected Claude Code 2.1.336, 2.1.335 or 2.1.332, got {version}"
+        "expected Claude Code 2.1.337, 2.1.336, 2.1.335 or 2.1.332, got {version}"
     );
     claude
 }

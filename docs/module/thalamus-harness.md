@@ -108,7 +108,7 @@ Hosted heads use Pi 1.8.0, and also accept 1.7.0, 1.6.1 and 1.6.0 for rollback.
 
 ### Claude Code
 
-Each Claude Code session runs as its own headless `claude -p` process, with a private configuration folder and no user or project settings. Every model request goes through a gateway in the module, which fetches the run's credential from the vault just before forwarding the request, so Claude Code never holds a provider credential. Sessions can use Anthropic models, through a subscription or through a company gateway account that serves Anthropic models. The default executable is Claude Code 2.1.336; 2.1.335 remains accepted for rollback.
+Each Claude Code session runs as its own headless `claude -p` process, with a private configuration folder and no user or project settings. Every model request goes through a gateway in the module, which fetches the run's credential from the vault just before forwarding the request, so Claude Code never holds a provider credential. Sessions can use Anthropic models, through a subscription or through a company gateway account that serves Anthropic models. The default executable is Claude Code 2.1.337; 2.1.336 remains accepted for rollback.
 
 Claude Code sessions stop on every module restart and start again on their session file.
 
