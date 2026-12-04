@@ -1218,7 +1218,18 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
                 }
                 return (payload, "text/event-stream");
             }
-            for chunk in chunks(turn, cut) {
+            // Pi keys step records with the provider response id when present.
+            // Reusing the fixture's placeholder id would alias distinct steps.
+            let step_response_id = (host == super::host::Host::Pi
+                && state
+                    .sessions
+                    .iter()
+                    .any(|(session, id)| session.starts_with("cf-step-events-") && id == &model))
+            .then(|| format!("chatcmpl-conformance-{}", state.requests.len()));
+            for mut chunk in chunks(turn, cut) {
+                if let Some(id) = &step_response_id {
+                    chunk["id"] = json!(id);
+                }
                 payload.push_str(&format!("data: {chunk}\n\n"));
             }
             payload.push_str("data: [DONE]\n\n");

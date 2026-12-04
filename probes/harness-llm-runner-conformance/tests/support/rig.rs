@@ -2547,9 +2547,16 @@ impl LlmRunnerSubject for Subject {
                     tokio::time::sleep(Duration::from_millis(50)).await
                 }
                 _ => {
+                    if self.host == Host::Pi {
+                        let evidence =
+                            super::pi::person_photo_evidence(&handle.root, session, marker)?;
+                        return Err(error(format!(
+                            "the person's Pi turn didn't complete: {status}; journal: {evidence}"
+                        )));
+                    }
                     return Err(error(format!(
                         "the person's turn didn't complete: {status}"
-                    )))
+                    )));
                 }
             }
         }
@@ -2577,7 +2584,12 @@ impl LlmRunnerSubject for Subject {
             return Ok(Some((mid.to_owned(), 0)));
         }
         if self.host == Host::Pi {
-            super::pi::observe_person_photo(&handle.root, session, marker)?;
+            let evidence = super::pi::person_photo_evidence(&handle.root, session, marker)?;
+            if evidence["png_present"] != true {
+                return Err(error(format!(
+                    "Pi did not journal the person's prompt with its PNG: {evidence}"
+                )));
+            }
             return Ok(None);
         }
         let stored =

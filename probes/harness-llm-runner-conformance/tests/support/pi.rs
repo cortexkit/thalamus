@@ -192,14 +192,14 @@ fn read_tool_output(
     Ok(stored_tool_output(name, &rows, arguments, call_id))
 }
 
-pub(super) fn observe_person_photo(
+pub(super) fn person_photo_evidence(
     root: &Path,
     name: &str,
     marker: &str,
-) -> Result<(), HarnessError> {
+) -> Result<Value, HarnessError> {
     let rows = journal(root, &super::native::session(root, name)?)?;
     let expected = format!("person words {marker}");
-    let has_photo = rows.iter().any(|row| {
+    let user = rows.iter().position(|row| {
         row["type"] == "message"
             && row["message"]["role"] == "user"
             && row["message"]["content"].as_array().is_some_and(|parts| {
@@ -208,17 +208,27 @@ pub(super) fn observe_person_photo(
                         && text["text"]
                             .as_str()
                             .is_some_and(|text| text.starts_with(&expected))
-                }) && parts.iter().skip(1).any(|photo| {
-                    photo["type"] == "image"
-                        && photo["mimeType"] == "image/png"
-                        && photo["data"].as_str().is_some_and(|data| !data.is_empty())
                 })
             })
     });
-    if !has_photo {
-        return Err(error("Pi did not journal the person's prompt with its PNG"));
-    }
-    Ok(())
+    let Some(user) = user else {
+        return Ok(json!({"prompt_present":false,"png_present":false}));
+    };
+    let has_photo = rows[user]["message"]["content"]
+        .as_array()
+        .is_some_and(|parts| {
+            parts.iter().skip(1).any(|photo| {
+                photo["type"] == "image"
+                    && photo["mimeType"] == "image/png"
+                    && photo["data"].as_str().is_some_and(|data| !data.is_empty())
+            })
+        });
+    let reply = rows[user + 1..]
+        .iter()
+        .find(|row| is_assistant(row))
+        .map_or(&Value::Null, |row| &row["message"]);
+    Ok(json!({"prompt_present":true,"png_present":has_photo,
+        "stop_reason":reply["stopReason"], "error":reply["errorMessage"]}))
 }
 
 fn is_assistant(row: &Value) -> bool {
