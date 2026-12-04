@@ -915,6 +915,181 @@ fn report_attach_time(rig: &Rig, session: &SessionRecord) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
+async fn real_pi_send_started_call_joins_its_journal_dispatch() {
+    use crate::runner::test_providers::{attach_to_runner, Mc};
+
+    let rig = rig_with_commit("012345678".into()).await;
+    let (hosted, owner) = start_sessions(&rig);
+    let runner = open_tests::runner(&rig.f);
+    let sqlite = open_tests::sqlite(&rig.f);
+    attach_to_runner(&runner, &sqlite, &Arc::new(Mc::default()));
+    let reference = owner.session_ref().unwrap();
+    let provider = open_tests::provider(&rig.f);
+    provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content":[{"type":"text","text":"WORKER_PROVIDER_RESULT"}]}),
+    );
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *provider.tool_gate.lock().unwrap() = Some(gate.clone());
+    let sent = open_tests::went_out(
+        &runner,
+        &owner,
+        &json!({"send_id":"tool", "prompt":"TOOL_TURN for a send-started worker",
+            "plan":open_tests::head_plan(false, false, false),
+            "model":{"provider":"probe", "model":"probe"}}),
+    )
+    .await;
+    let session = runner.session(&reference).unwrap().unwrap();
+    let dispatched = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let Some(body) =
+                provider
+                    .requests
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .find_map(|(module, body)| {
+                        (module == "aft" && body["name"] == "bash").then(|| body.clone())
+                    })
+            {
+                break body;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the held call reached its provider");
+    let header = thalamus_harness_pi::session_file::read_header(&journal(&session)).unwrap();
+    let journal_id = header["id"].as_str().unwrap();
+    assert_ne!(journal_id, owner.identity.session);
+    let rows = journal_rows(&session);
+    let (reply, call) = rows
+        .iter()
+        .find_map(|row| {
+            row["message"]["content"]
+                .as_array()?
+                .iter()
+                .find(|part| part["type"] == "toolCall")
+                .map(|part| (row, part))
+        })
+        .unwrap();
+    let mid = reply["id"].as_str().unwrap();
+    let call_id = call["id"].as_str().unwrap();
+    let served_key = format!("{}/{mid}/{call_id}", owner.identity.session);
+    let dispatch_key = format!("{journal_id}/{mid}/{call_id}");
+    let store = crate::runner::store::Store::open(sqlite).unwrap();
+    let (module, pin) = store
+        .snapshot(&reference, |tx| {
+            assert!(tx.call_dispatch(&served_key)?.is_none());
+            Ok(tx.call_dispatch(&dispatch_key)?.unwrap())
+        })
+        .unwrap();
+    assert_eq!(module, "aft");
+    assert_eq!(dispatched["schema_pin"], pin);
+    eprintln!("Pi dispatch key: {dispatch_key}; served key: {served_key}");
+    let run = &sent["run_id"];
+    let list = || open_tests::call_as(&runner, &owner, "run.tool_calls", json!({"run_id":run}));
+    assert_eq!(list().await.unwrap()["calls"][0]["call_key"], served_key);
+
+    let mut history = runner
+        .subscribe(&owner, &json!({"from":"start"}))
+        .await
+        .unwrap();
+    let started = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let frames = runner.poll(&mut history).unwrap();
+            if let Some(started) = frames.into_iter().find(|frame| {
+                frame["event"]["type"] == "tool_started" && frame["event"]["call_key"] == served_key
+            }) {
+                break started;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await;
+    let mid_step = if started.is_ok() {
+        let mut live = runner
+            .subscribe(&owner, &json!({"from":"live"}))
+            .await
+            .unwrap();
+        runner.poll(&mut live).unwrap().into_iter().find(|frame| {
+            frame["event"]["type"] == "tool_started" && frame["event"]["call_key"] == served_key
+        })
+    } else {
+        None
+    };
+    gate.add_permits(1);
+    let end = ended(&runner, &owner, run, 30).await;
+    assert_eq!(end["state"], "completed", "{end}");
+    let started = started.expect("the held call's start was not durable before its answer");
+    let mid_step = mid_step.expect("a live attach did not replay the held call's start");
+    assert_eq!(mid_step["cursor"], started["cursor"]);
+    assert_eq!(mid_step["event"], started["event"]);
+    let times = store
+        .snapshot(&reference, |tx| tx.call_times(&dispatch_key))
+        .unwrap();
+    assert_eq!(started["event"]["started_at"].as_u64(), times.dispatched_at);
+    assert!(times.dispatched_at.is_some());
+    assert_eq!(started["event"]["arguments"], call["arguments"].to_string());
+    let mut attach = runner
+        .subscribe(&owner, &json!({"from":"start"}))
+        .await
+        .unwrap();
+    let frames = runner.poll(&mut attach).unwrap();
+    let finished = frames
+        .iter()
+        .map(|frame| &frame["event"])
+        .find(|event| event["type"] == "tool_finished" && event["call_key"] == served_key)
+        .unwrap();
+    assert!(times.answered_at.is_some());
+    assert_eq!(finished["finished_at"].as_u64(), times.answered_at);
+    let listed = list().await.unwrap();
+    assert_eq!(listed["calls"][0]["call_key"], served_key);
+    assert_eq!(listed["calls"][0]["dispatched_to"], module);
+    let display = open_tests::call_as(
+        &runner,
+        &owner,
+        "session.history",
+        json!({"form":"display"}),
+    )
+    .await
+    .unwrap();
+    let row = display["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["mid"] == mid)
+        .unwrap();
+    let shown = row["row"]["parts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|part| part["call_key"] == served_key)
+        .unwrap();
+    assert_eq!(shown["schema_pin"], pin);
+    let refusal = open_tests::call_as(
+        &runner,
+        &owner,
+        "session.read",
+        json!({"tag":0,"call_key":served_key}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refusal.code, "unknown_tag", "{refusal:?}");
+    let internal = open_tests::call_as(
+        &runner,
+        &owner,
+        "session.read",
+        json!({"tag":0,"call_key":dispatch_key}),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(internal.code, "unknown_call", "{internal:?}");
+    hosted.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN), Node and python3"]
 async fn real_pi_session_starts_from_a_worker_plan() {
     let rig = rig_with_commit("012345678".into()).await;
     let (hosted, owner) = start_sessions(&rig);
@@ -942,6 +1117,31 @@ async fn real_pi_session_starts_from_a_worker_plan() {
     report_attach_time(&rig, &session);
     let end = ended(&runner, &owner, &sent["run_id"], 30).await;
     assert_eq!(end["state"], "completed", "{end}");
+    let display = open_tests::call_as(
+        &runner,
+        &owner,
+        "session.history",
+        json!({"form":"display"}),
+    )
+    .await
+    .unwrap();
+    let own_reply = journal_rows(&session)
+        .into_iter()
+        .rfind(|row| {
+            row["message"]["role"] == "assistant" && row["message"]["stopReason"] == "stop"
+        })
+        .unwrap();
+    assert_eq!(own_reply["message"]["model"], "probe");
+    let displayed = display["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["mid"] == own_reply["id"])
+        .unwrap();
+    assert_eq!(
+        displayed["row"]["model"], own_reply["message"]["model"],
+        "{displayed}"
+    );
     let state = open_tests::host(&rig.f)
         .rpc_of(&session.key)
         .unwrap()

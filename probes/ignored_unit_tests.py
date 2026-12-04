@@ -145,6 +145,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_claude_code_real::forks::real_claude_code_fork_on_a_tool_call_leaves_the_answer_out",
     "thalamus-harness-module runner::tests_claude_code_real::forks::real_claude_code_fork_held_account_refuses_the_ask",
     "thalamus-harness-module runner::tests_claude_code_real::forks::real_claude_code_fork_after_a_module_restart_has_no_base",
+    "thalamus-harness-module runner::tests_claude_code_real::forks::real_claude_code_fork_end_keeps_the_ask_waiting_on_its_model",
     "thalamus-harness-module runner::tests_claude_code_real::forks::real_claude_code_fork_uses_its_prepared_base_after_module_restart",
     "thalamus-harness-module runner::tests_claude_code_real::forks::tools_tests::real_claude_code_fork_tools_keeps_native_blocks_and_bills_each_request",
     "thalamus-harness-module runner::tests_claude_code_real::forks::tools_tests::real_claude_code_fork_tools_places_eighth_instruction_with_results",
@@ -263,6 +264,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module pi_hosted::tests::real::restart_execute::real_hosted_pi_a_cut_execute_does_not_run_before_the_resumed_step",
     "thalamus-harness-module pi_hosted::tests::real::on_demand_restart::real_pi_session_turn_survives_module_restart",
     "thalamus-harness-module pi_hosted::tests::real::on_demand_restart::real_pi_session_roots_and_payer_rows_survive_reattach",
+    "thalamus-harness-module pi_hosted::tests::real::on_demand::real_pi_send_started_call_joins_its_journal_dispatch",
     "thalamus-harness-module pi_hosted::tests::real::on_demand::real_pi_session_starts_from_a_worker_plan",
     "thalamus-harness-module pi_hosted::tests::real::on_demand::real_pi_session_tool_free_turns_survive_idle_stop",
     "thalamus-harness-module pi_hosted::tests::real::on_demand::real_pi_fork_keeps_its_base_bytes_after_idle_stop",
@@ -786,6 +788,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_fork_payer_rows_join_the_childs_stored_answers",
     # Opted-in forks need the real OpenCode model loop, a loopback model, and a stand-in
     # read-only provider (including a call held open through the ask deadline).
+    "thalamus-harness-module runner::tests_opencode2_real::tools_tests::real_opencode2_fork_end_keeps_the_ask_waiting_on_its_tool",
     "thalamus-harness-module runner::tests_opencode2_real::tools_tests::real_opencode2_fork_tools_continuation_is_isolated_and_billed",
     "thalamus-harness-module runner::tests_opencode2_real::tools_tests::real_opencode2_fork_tools_eighth_request_is_final",
     "thalamus-harness-module runner::tests_opencode2_real::tools_tests::real_opencode2_fork_tools_timeout_keeps_the_completed_request",

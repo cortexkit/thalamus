@@ -118,26 +118,28 @@ impl Runner {
         // session's history. The call's message is first numbered by the request after
         // the one that made the call; a message once numbered and now gone was removed
         // by an undo, and the call with it.
+        let (call_mid, call_id) = call_message(&session, key).ok_or_else(unknown_call)?;
         let recorded_at = self
             .store
             .snapshot(&session_ref, |tx| {
-                Ok(tx.tool_call_record(key)?.and(tx.tool_call_changed_at(key)?))
+                let keys = super::call_identity::CallKeys::of(&session);
+                let index = super::call_identity::index_of(tx);
+                let keyed = if session.harness == crate::pi_head::HARNESS {
+                    keys.pi_named(&index, call_mid, call_id)?
+                } else {
+                    keys.derived(&index, call_mid, key.to_owned())?
+                };
+                if keyed.carrier.is_some() || keyed.key != key {
+                    return Ok(None);
+                }
+                // The journal key is an internal lookup, not another accepted wire key.
+                keyed.recorded(|stored| {
+                    Ok(tx
+                        .tool_call_record(stored)?
+                        .and(tx.tool_call_changed_at(stored)?))
+                })
             })?
             .ok_or_else(unknown_call)?;
-        let (call_mid, call_id) = call_message(&session, key).ok_or_else(unknown_call)?;
-        let imported = self.store.snapshot(&session_ref, |tx| {
-            let keys = super::call_identity::CallKeys::of(&session);
-            let index = super::call_identity::index_of(tx);
-            let keyed = if session.harness == crate::pi_head::HARNESS {
-                keys.pi_named(&index, call_mid, call_id)?
-            } else {
-                keys.derived(&index, call_mid, key.to_owned())?
-            };
-            Ok(keyed.carrier.is_some() || keyed.key != key)
-        })?;
-        if imported {
-            return Err(unknown_call());
-        }
         let call_numbered_at = sessions
             .first_numbered_at(&session_ref, call_mid)
             .map_err(|error| Refusal::transient(&error))?;

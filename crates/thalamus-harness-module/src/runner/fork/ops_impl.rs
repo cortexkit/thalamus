@@ -329,8 +329,27 @@ impl Runner {
             flight: Some(flight_record.clone()),
         };
         self.store.write(&fork.session_ref, |tx| {
-            tx.put_fork_ask(&fork.fork_id, &request.ask_id, &in_flight)
-        })?;
+            // Preparing the effort hint can wait on the host. Serialize admission with
+            // fork_end here so only an ask recorded before the fork closes can carry on.
+            let Some(current) = tx
+                .fork::<ForkRecord>(&fork.fork_id)?
+                .filter(|fork| !fork.revoked)
+            else {
+                return Ok(Err(unknown_fork()));
+            };
+            if forks.now_ms() >= current.expires_at() {
+                return Ok(Err(unknown_fork()));
+            }
+            if current.ended_at_ms.is_some() {
+                return Ok(Err(Refusal::new(
+                    errors::FORK_ENDED,
+                    "the fork has ended",
+                    None,
+                )));
+            }
+            tx.put_fork_ask(&fork.fork_id, &request.ask_id, &in_flight)?;
+            Ok(Ok(()))
+        })??;
         let flight = host.flight(
             self,
             &fork,
@@ -348,9 +367,9 @@ impl Runner {
         }
         claim.fly(flight.clone());
         let outcome = if let Some(run) = flight.tool_run.get() {
-            // End or revocation may have won before the claim started flying.
-            let current = self.fork_of_caller(binding, &fork.fork_id);
-            if !matches!(current, Ok(current) if current.ended_at_ms.is_none()) {
+            // Revocation may have won before the claim started flying. An ordinary end
+            // instead leaves this admitted ask in flight.
+            if self.fork_of_caller(binding, &fork.fork_id).is_err() {
                 run.close(tools::RunClose::Stopped);
             }
             let outcome = tokio::select! {
@@ -371,9 +390,9 @@ impl Runner {
         } else if matches!(
             binding.harness(),
             crate::claude_code::HARNESS | crate::pi_head::HARNESS
-        ) && !matches!(self.fork_of_caller(binding, &fork.fork_id), Ok(current) if current.ended_at_ms.is_none())
+        ) && self.fork_of_caller(binding, &fork.fork_id).is_err()
         {
-            // An end before the claim published its flight had no stop handle to signal.
+            // A revocation before the flight was published had no stop handle to signal.
             Ok(ForkReply::failed(RunUsage::new()))
         } else {
             host.turn(self, &fork, &flight, &request.question).await
@@ -453,8 +472,8 @@ impl Runner {
         Ok(revoked)
     }
 
-    /// `session.fork_end {fork_id}`: end the fork. A question in flight finishes and its
-    /// answer is stored; a host that can stop the question's model request is told to.
+    /// `session.fork_end {fork_id}` closes admission. A question already in flight
+    /// finishes and its answer is stored, just as on idle expiry.
     pub(super) async fn fork_end(
         &self,
         binding: &Binding,
@@ -474,15 +493,6 @@ impl Runner {
             }
             Ok(())
         })?;
-        let run = host
-            .forks()
-            .flying(&fork.fork_id)
-            .and_then(|flight| flight.tool_run.get().cloned());
-        if let Some(run) = run {
-            run.close(tools::RunClose::Stopped);
-        } else {
-            host.interrupt(self, &fork).await;
-        }
         Ok(serde_json::to_value(ForkEndReply::new(request.fork_id)).expect("a reply is JSON"))
     }
 

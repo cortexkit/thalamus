@@ -42,17 +42,13 @@ pub(crate) fn pi_calls(entry: &Value) -> impl Iterator<Item = &Value> {
         .filter(|block| block["type"] == "toolCall")
 }
 
-/// The durable key this module gives a Pi tool call is `<Pi session id>/<assistant entry
-/// id>/<call id>` ([`CallKeys::pi`]). The call id is the model's, which a model may reuse
-/// in a later step, and the entry id tells the two apart, as on OpenCode 2. An entry id is
-/// only an 8-hex id unique within its own session, so the session id makes the key unique
-/// across every session this module hosts. The Pi extension sends the same key when it
-/// runs the call in the module (`callKey` in pi-extension/thalamus/head/tools.ts), so the
-/// dispatch record and every projection agree. Pi hands every call of a reply that stopped
-/// to use tools to execution once that reply is stored, so such a reply's calls have keys
-/// and any other reply's calls (cut off before Pi ran them) have none. This is the entry id
-/// of a Pi reply whose call `call` has a key: a reply that stopped to use tools, and a call
-/// with an id.
+/// The durable key this module gives a Pi tool call is `<runner session name>/<assistant
+/// entry id>/<call id>` ([`CallKeys::pi`]). The model may reuse its call id on a later step,
+/// and Pi entry ids are unique only within a session. The extension addresses dispatch
+/// with the same suffix but uses the journal session id. Pi hands every call of a reply
+/// that stopped to use tools to execution once that reply is stored, so such a reply's
+/// calls have keys and any other reply's calls (cut off before Pi ran them) have none.
+/// Return the entry id of a reply that stopped to use tools and a call with an id.
 fn pi_keyed_entry<'a>(entry: &'a Value, call: &str) -> Option<&'a str> {
     let entry_id = entry["id"].as_str().filter(|id| !id.is_empty())?;
     (entry["message"]["stopReason"] == "toolUse" && !call.is_empty()).then_some(entry_id)
@@ -100,6 +96,7 @@ pub(crate) struct Keyed {
     pub key: String,
     pub carrier: Option<String>,
     own: String,
+    pi_dispatch: Option<String>,
 }
 
 impl Keyed {
@@ -109,7 +106,40 @@ impl Keyed {
             own: key.clone(),
             key,
             carrier: None,
+            pi_dispatch: None,
         }
+    }
+
+    /// Try the keys the call may be recorded under, in its own session's transaction.
+    pub(super) fn recorded<T>(
+        &self,
+        mut lookup: impl FnMut(&str) -> rusqlite::Result<Option<T>>,
+    ) -> rusqlite::Result<Option<T>> {
+        for key in [
+            Some(self.key.as_str()),
+            (self.own != self.key).then_some(self.own.as_str()),
+            self.pi_dispatch.as_deref().filter(|key| *key != self.key),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Some(record) = lookup(key)? {
+                return Ok(Some(record));
+            }
+        }
+        Ok(None)
+    }
+
+    pub(super) fn times(
+        &self,
+        tx: &store::Tx<'_>,
+    ) -> rusqlite::Result<store::call_times::CallTimes> {
+        Ok(self
+            .recorded(|key| {
+                let times = tx.call_times(key)?;
+                Ok(times.dispatched_at.is_some().then_some(times))
+            })?
+            .unwrap_or_default())
     }
 }
 
@@ -133,22 +163,14 @@ pub(crate) fn index_of<'a>(
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CallKeys {
     session: String,
-    /// A hosted Pi worker may have its own journal id under the runner's session name.
-    pi_journal_session: Option<String>,
+    pi_names: Option<PiNames>,
     imports: Vec<ImportedCalls>,
 }
 
 impl CallKeys {
     pub(crate) fn of(session: &SessionRecord) -> Self {
         let mut keys = Self::new(session.session.clone(), session.imported_calls.clone());
-        if let Some(store::harness_content::ContentLocator::Pi {
-            session: journal, ..
-        }) = &session.content
-        {
-            if journal != &session.session {
-                keys.pi_journal_session = Some(journal.clone());
-            }
-        }
+        keys.pi_names = PiNames::new(&session.session, session.content.as_ref());
         keys
     }
 
@@ -157,7 +179,7 @@ impl CallKeys {
         Self {
             session,
             imports,
-            pi_journal_session: None,
+            pi_names: None,
         }
     }
 
@@ -166,7 +188,7 @@ impl CallKeys {
     pub(crate) fn native(session: &str) -> Self {
         Self {
             session: session.into(),
-            pi_journal_session: None,
+            pi_names: None,
             imports: Vec::new(),
         }
     }
@@ -183,9 +205,7 @@ impl CallKeys {
         let Some(entry_id) = pi_keyed_entry(entry, call) else {
             return Ok(None);
         };
-        let own = format!("{}/{entry_id}/{call}", self.session);
-        self.served(index, entry_id, own, || pi_imported_key(entry_id, call))
-            .map(Some)
+        self.pi_named(index, entry_id, call).map(Some)
     }
 
     /// [`Self::pi`], for a call named by the reply's entry id `mid` and its call id, as
@@ -197,25 +217,12 @@ impl CallKeys {
         call: &str,
     ) -> rusqlite::Result<Keyed> {
         let own = format!("{}/{mid}/{call}", self.session);
-        self.served(index, mid, own, || pi_imported_key(mid, call))
-    }
-
-    pub(super) fn pi_route_of(
-        &self,
-        tx: &store::Tx<'_>,
-        keyed: &Keyed,
-    ) -> rusqlite::Result<Option<(String, crate::native_tools::tool_routes::RecordedRoute)>> {
-        let found = route_of(tx, keyed)?;
-        // Pi's extension keys the dispatch with the journal's session id. Only look up
-        // the new optional route fact under that id; keep serving the existing call key.
-        if let (None, Some(journal), Some(suffix)) = (
-            &found,
-            &self.pi_journal_session,
-            keyed.own.strip_prefix(&self.session),
-        ) {
-            return tx.dispatched_route(&format!("{journal}{suffix}"));
-        }
-        Ok(found)
+        let mut keyed = self.served(index, mid, own, || pi_imported_key(mid, call))?;
+        keyed.pi_dispatch = self
+            .pi_names
+            .as_ref()
+            .and_then(|names| names.journal_key(&keyed.own));
+        Ok(keyed)
     }
 
     /// The served key of a call this module keys `own` in message `mid` on a harness whose
@@ -258,6 +265,7 @@ impl CallKeys {
                     key: key.clone(),
                     carrier: Some(import.carrier.clone()),
                     own,
+                    pi_dispatch: None,
                 });
             }
         }
@@ -277,6 +285,7 @@ impl CallKeys {
                 key: imported(),
                 carrier: Some(import.carrier.clone()),
                 own,
+                pi_dispatch: None,
             },
             None => Keyed::own(own),
         })
@@ -313,22 +322,61 @@ impl CallKeys {
     }
 }
 
+/// The two recorded names of a hosted Pi session when its journal has its own id.
+#[derive(Clone, Debug)]
+pub(super) struct PiNames {
+    runner: String,
+    journal: String,
+}
+
+impl PiNames {
+    fn new(runner: &str, content: Option<&store::harness_content::ContentLocator>) -> Option<Self> {
+        let Some(store::harness_content::ContentLocator::Pi {
+            session: journal, ..
+        }) = content
+        else {
+            return None;
+        };
+        (runner != journal).then(|| Self {
+            runner: runner.to_owned(),
+            journal: journal.clone(),
+        })
+    }
+
+    /// Live controls already hold their served key. Read only the identity fields needed
+    /// to match it to the dispatch, rather than decoding the session's plan as well.
+    pub(super) fn in_tx(tx: &store::Tx<'_>) -> rusqlite::Result<Option<Self>> {
+        type Identity = (String, Option<store::harness_content::ContentLocator>);
+        Ok(tx
+            .session_projection::<Identity>(&["$.session", "$.content"])?
+            .and_then(|(runner, content)| Self::new(&runner, content.as_ref())))
+    }
+
+    pub(super) fn journal_key(&self, runner_key: &str) -> Option<String> {
+        Self::rekey(runner_key, &self.runner, &self.journal)
+    }
+
+    pub(super) fn runner_key(&self, journal_key: &str) -> Option<String> {
+        Self::rekey(journal_key, &self.journal, &self.runner)
+    }
+
+    fn rekey(key: &str, from: &str, to: &str) -> Option<String> {
+        let suffix = key.strip_prefix(from)?.strip_prefix('/')?;
+        Some(format!("{to}/{suffix}"))
+    }
+}
+
 /// Where call `keyed` was dispatched and the schema pin it ran under: recorded under its
-/// served key, or under this module's own key for it. On Pi, a call an older extension ran
-/// was recorded under its call id `call` alone.
+/// served key, this module's own key, or Pi's journal key. Older Pi extensions recorded
+/// a call under its call id `call` alone.
 pub(crate) fn dispatch_of(
     tx: &store::Tx<'_>,
     keyed: &Keyed,
     call: &str,
     pi: bool,
 ) -> rusqlite::Result<Option<(String, String)>> {
-    if let Some(found) = tx.call_dispatch(&keyed.key)? {
+    if let Some(found) = keyed.recorded(|key| tx.call_dispatch(key))? {
         return Ok(Some(found));
-    }
-    if keyed.own != keyed.key {
-        if let Some(found) = tx.call_dispatch(&keyed.own)? {
-            return Ok(Some(found));
-        }
     }
     if pi {
         return tx.call_dispatch(call);
@@ -340,11 +388,7 @@ pub(super) fn route_of(
     tx: &store::Tx<'_>,
     keyed: &Keyed,
 ) -> rusqlite::Result<Option<(String, crate::native_tools::tool_routes::RecordedRoute)>> {
-    let route = tx.dispatched_route(&keyed.key)?;
-    if route.is_none() && keyed.key != keyed.own {
-        return tx.dispatched_route(&keyed.own);
-    }
-    Ok(route)
+    keyed.recorded(|key| tx.dispatched_route(key))
 }
 
 pub(super) fn attribution_for_entry(
@@ -404,7 +448,7 @@ pub(super) fn attribution(
                         // runner still holds as running has no answer yet.
                         call.indeterminate = tx.live_tool(mid, &id)?.is_some();
                     }
-                    if let Some((provider, choice)) = keys.pi_route_of(tx, &keyed)? {
+                    if let Some((provider, choice)) = route_of(tx, &keyed)? {
                         if let Some(route) = choice.remote() {
                             call.dispatched_to = Some(provider);
                             call.tool_route = Some(route.clone());
@@ -455,7 +499,12 @@ pub(super) fn display(
                 continue;
             }
             call.schema_pin = match &keyed {
-                Some(keyed) => dispatch_of(tx, keyed, &id, true)?.map(|(_, pin)| pin),
+                Some(keyed) => {
+                    let times = keyed.times(tx)?;
+                    call.started_at = times.dispatched_at;
+                    call.finished_at = times.answered_at;
+                    dispatch_of(tx, keyed, &id, true)?.map(|(_, pin)| pin)
+                }
                 None => None,
             };
             call.call_carrier = keyed.as_ref().and_then(|keyed| keyed.carrier.clone());

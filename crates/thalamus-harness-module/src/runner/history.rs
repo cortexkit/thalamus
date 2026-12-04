@@ -537,16 +537,15 @@ impl Runner {
         }
         // The lane records the times of Pi's plan calls apart from the journal rows.
         if profile == crate::compaction::PI_SERIALIZER_PROFILE && role == "assistant" {
+            // Read the model that wrote this reply, not the session's current selection.
+            if entry.run.is_some() && row.model.is_none() {
+                row.model = entry.message["message"]["model"]
+                    .as_str()
+                    .filter(|model| !model.is_empty())
+                    .map(str::to_owned);
+            }
             self.store.snapshot(reference, |tx| {
-                super::call_identity::display(tx, &keys, &entry.message, &mut row)?;
-                for call in row.tool_calls_mut() {
-                    if let Some(key) = call.call_key.as_deref() {
-                        let times = tx.call_times(key)?;
-                        call.started_at = times.dispatched_at;
-                        call.finished_at = times.answered_at;
-                    }
-                }
-                Ok(())
+                super::call_identity::display(tx, &keys, &entry.message, &mut row)
             })?;
         }
         if profile == crate::compaction::ANTHROPIC_SERIALIZER_PROFILE && role == "assistant" {

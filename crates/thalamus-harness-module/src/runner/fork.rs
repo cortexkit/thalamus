@@ -638,8 +638,7 @@ pub(crate) trait ForkHost: Send + Sync {
         claim: &mut state::Claim,
     ) -> Result<(Arc<Flight>, Result<ForkReply, Refusal>), Refusal>;
 
-    /// `session.fork_end` ended the fork: stop a model request it is making now, where the
-    /// host can.
+    /// Stop the fork's current model request if the host can interrupt it.
     async fn interrupt(&self, _runner: &Runner, _fork: &ForkRecord) {}
 
     /// Remove what the host keeps of `fork`, which is finished and has no question in

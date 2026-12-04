@@ -342,6 +342,63 @@ async fn real_claude_code_fork_held_account_refuses_the_ask() {
     assert_eq!(bodies(&routed).len(), sent, "nothing was sent");
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_fork_end_keeps_the_ask_waiting_on_its_model() {
+    let rig = Rig::start("real-claude-code-fork-end").await;
+    let routed = rig.forks_through_gateway().await;
+    let binding = rig.binding("cc-fork-end");
+    let reference = binding.session_ref().unwrap();
+    routed.answer([named_reply("msg_fork_end_head", "Head answer.")]);
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt":"say something", "send_id":"head", "model":model(), "plan":plan()}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    rig.allow_forks(&reference);
+    let caller = as_module(&binding, CALLER);
+    let fork = rig.fork_prepare(&caller).await;
+    let before = bodies(&routed).len();
+    routed.answer([named_reply("msg_fork_end_answer", "The in-flight answer.")]);
+    let [release] = routed.upstream.hold_next_stream([1]);
+    let question = "Which answer should survive?";
+    let ask = rig.fork_ask(&caller, &fork, "held", question);
+    let end_while_held = async {
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            while bodies(&routed).len() == before {
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("the model received the in-flight ask");
+        let ended = rig
+            .runner
+            .fork_call_for_test(&caller, ops::SESSION_FORK_END, json!({"fork_id":fork}))
+            .await
+            .unwrap();
+        assert_eq!(ended, json!({"fork_id":fork,"ended":true}));
+        release.notify_one();
+    };
+    let (answer, ()) = tokio::join!(ask, end_while_held);
+    let answer = answer.unwrap();
+    assert_eq!(answer["finish"], "end_turn", "{answer}");
+    assert_eq!(answer["answer"], "The in-flight answer.", "{answer}");
+    let refused = rig
+        .fork_ask(&caller, &fork, "after-end", "Another question?")
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "fork_ended", "{refused:?}");
+    assert_eq!(
+        rig.fork_ask(&caller, &fork, "held", question)
+            .await
+            .unwrap(),
+        answer
+    );
+    assert_eq!(bodies(&routed).len(), before + 1);
+}
+
 /// A prepared fork keeps the head's exact request and finished answer across a restart.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]

@@ -715,7 +715,8 @@ pub(super) fn pi_entry_time(entry: &Value) -> Option<u64> {
 /// Finds the schema pin a call ran under (the digest of the tool definition the plan
 /// froze for it), by its served key and its call id.
 type PinOf<'a> = &'a dyn Fn(&super::call_identity::Keyed, &str) -> Result<Option<String>, Refusal>;
-type TimesOf<'a> = &'a dyn Fn(&str) -> Result<store::call_times::CallTimes, Refusal>;
+type TimesOf<'a> =
+    &'a dyn Fn(&super::call_identity::Keyed) -> Result<store::call_times::CallTimes, Refusal>;
 
 /// Each tool call's times in `message`, with its key, carrier and schema pin. `served` is
 /// each call's served key, in the order the message holds its calls
@@ -775,7 +776,7 @@ fn tool_times(
             .map(|(id, served)| {
                 let mut call = ToolTime::new(id);
                 if let Some(key) = served {
-                    let times = times_of(&key.key)?;
+                    let times = times_of(key)?;
                     if let Some(at) = times.dispatched_at {
                         call = call.with_started_at(at);
                     }
@@ -2147,7 +2148,7 @@ impl Runner {
                     })?
                     .map(|(_, pin)| pin))
             },
-            &|key| Ok(self.store.snapshot(session_ref, |tx| tx.call_times(key))?),
+            &|keyed| Ok(self.store.snapshot(session_ref, |tx| keyed.times(tx))?),
         )?;
         if session.harness == crate::opencode2::HARNESS {
             self.mark_stopped(session_ref, run_id, &mut beside.tool_times)?;
@@ -3001,8 +3002,8 @@ mod loop_tests {
             "content":[{"type":"text","text":"reading"},
                 {"type":"toolCall","id":"call_0","name":"read","arguments":{}},
                 {"type":"toolCall","id":"call_1","name":"read","arguments":{}}]}});
-        let recorded = |key: &str| {
-            Ok(if key == "ses/e7/call_0" {
+        let recorded = |keyed: &super::super::call_identity::Keyed| {
+            Ok(if keyed.key == "ses/e7/call_0" {
                 store::call_times::CallTimes {
                     dispatched_at: Some(100),
                     answered_at: Some(200),

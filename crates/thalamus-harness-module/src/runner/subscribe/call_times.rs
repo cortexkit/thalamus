@@ -4,6 +4,21 @@ use super::*;
 
 const PENDING: &str = "pending_tool_starts";
 
+pub(super) fn recorded(
+    tx: &store::Tx<'_>,
+    key: &str,
+) -> rusqlite::Result<store::call_times::CallTimes> {
+    let times = tx.call_times(key)?;
+    if times.dispatched_at.is_none() {
+        if let Some(journal_key) = super::super::call_identity::PiNames::in_tx(tx)?
+            .and_then(|names| names.journal_key(key))
+        {
+            return tx.call_times(&journal_key);
+        }
+    }
+    Ok(times)
+}
+
 pub(super) fn start(
     tx: &mut store::Tx<'_>,
     state: &mut Value,
@@ -16,7 +31,7 @@ pub(super) fn start(
     if let Some(order) = order {
         control["_order"] = json!(order);
     }
-    if let Some(at) = tx.call_times(&key)?.dispatched_at {
+    if let Some(at) = recorded(tx, &key)?.dispatched_at {
         control["event"]["started_at"] = json!(at);
     } else if let Some(run) = run {
         state[PENDING][&key] = json!({"control": control, "run": run});
@@ -29,7 +44,16 @@ pub(super) fn start(
 /// Complete the handoff from the host's lifecycle to the lane's dispatch transaction.
 pub(in crate::runner) fn dispatched(tx: &mut store::Tx<'_>, key: &str) -> rusqlite::Result<()> {
     let (_, mut state) = tx.transport()?;
-    if release(tx, &mut state, key)? {
+    let mut released = release(tx, &mut state, key)?;
+    if !released && state[PENDING].is_object() {
+        // A hosted Pi dispatch names the journal; the waiting control keeps the wire key.
+        if let Some(runner_key) =
+            super::super::call_identity::PiNames::in_tx(tx)?.and_then(|names| names.runner_key(key))
+        {
+            released = release(tx, &mut state, &runner_key)?;
+        }
+    }
+    if released {
         tx.put_transport(&state)?;
     }
     Ok(())
@@ -51,7 +75,7 @@ pub(super) fn release(
         state.as_object_mut().expect("object").remove(PENDING);
     }
     let mut control = start["control"].take();
-    if let Some(at) = tx.call_times(key)?.dispatched_at {
+    if let Some(at) = recorded(tx, key)?.dispatched_at {
         control["event"]["started_at"] = json!(at);
     }
     tx.event(control);
@@ -158,6 +182,15 @@ mod tests {
 
     #[tokio::test]
     async fn pi_early_tool_start_waits_for_the_recorded_dispatch() {
+        assert_early_tool_start(None).await;
+    }
+
+    #[tokio::test]
+    async fn pi_early_tool_start_waits_for_dispatch_under_its_journal_name() {
+        assert_early_tool_start(Some("pi-journal")).await;
+    }
+
+    async fn assert_early_tool_start(journal: Option<&str>) {
         let f = stand_in::fixture();
         let owner = stand_in::owner();
         let reference = owner.session_ref().unwrap();
@@ -190,6 +223,12 @@ mod tests {
                 let mut session = tx.session::<SessionRecord>()?.unwrap();
                 session.harness = "pi".into();
                 session.session = "pi-session".into();
+                if let Some(journal) = journal {
+                    session.content = Some(store::harness_content::ContentLocator::Pi {
+                        file: "unused-test-journal.jsonl".into(),
+                        session: journal.into(),
+                    });
+                }
                 tx.put_session(&session, 1)?;
                 record_canonical(tx, "pi", &start, Some("assistant"), 1)?;
                 Ok("pi-session/e1/call_1")
@@ -200,10 +239,11 @@ mod tests {
             "an untimed start escaped before dispatch"
         );
 
+        let dispatch_key = format!("{}/e1/call_1", journal.unwrap_or("pi-session"));
         store
             .write(&reference, |tx| {
-                tx.record_timed_call_dispatch(key, "provider", "pin", 100)?;
-                tx.record_timed_call_dispatch(key, "provider", "pin", 900)?;
+                tx.record_timed_call_dispatch(&dispatch_key, "provider", "pin", 100)?;
+                tx.record_timed_call_dispatch(&dispatch_key, "provider", "pin", 900)?;
                 record_canonical(tx, "pi", &start, Some("assistant"), 2)
             })
             .unwrap();
@@ -215,8 +255,8 @@ mod tests {
 
         store
             .write(&reference, |tx| {
-                tx.record_call_answered_at(key, 200)?;
-                tx.record_call_answered_at(key, 901)?;
+                tx.record_call_answered_at(&dispatch_key, 200)?;
+                tx.record_call_answered_at(&dispatch_key, 901)?;
                 record_canonical(tx, "pi", &finish, Some("assistant"), 3)
             })
             .unwrap();

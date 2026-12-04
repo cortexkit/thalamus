@@ -478,6 +478,28 @@ async fn idle_ordered_pi_legacy_queue_answers_before_handover() {
 }
 
 #[tokio::test]
+async fn pi_queue_refuses_dedupe_key_without_delivery_list_before_writing() {
+    let f = crate::runner::stand_in::fixture_for(crate::pi_head::HARNESS);
+    let mut binding = owner();
+    binding.identity = subc_protocol::BindIdentity::new(crate::pi_head::HARNESS, "s1");
+    let reference = binding.session_ref().unwrap();
+    let cursor = f.runner.store.last_cursor(&reference).unwrap();
+    for delivery in [None, Some(json!("queue"))] {
+        let mut request = send("must not be queued", "list-only-member");
+        request["dedupe_key"] = json!("replace-me");
+        if let Some(delivery) = delivery {
+            request["delivery"] = delivery;
+        }
+        let refusal = f.runner.send(&binding, request).await.unwrap_err();
+        assert_eq!(refusal.code, "invalid_params", "{refusal:?}");
+        assert_eq!(refusal.detail.unwrap()["field"], "dedupe_key");
+        assert!(f.runner.session(&reference).unwrap().is_none());
+        assert_eq!(f.runner.store.last_cursor(&reference).unwrap(), cursor);
+        assert_eq!(prompts(&f, "must not be queued"), 0);
+    }
+}
+
+#[tokio::test]
 async fn idle_ordered_task_cut_before_handover_is_recovered_once() {
     let mut f = fixture();
     let mut request = send("ordered survives", "ordered-restart");

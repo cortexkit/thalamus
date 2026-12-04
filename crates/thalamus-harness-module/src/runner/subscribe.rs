@@ -1594,7 +1594,8 @@ fn record_canonical(
                 call_times::start(tx, &mut state, started, Some(order), run.as_deref())?;
             }
             if let (Some(key), Some(mut finished)) = (call_key.as_deref(), pi_finish) {
-                if finished["outcome"] == "error" && tx.call_times(key)?.dispatched_at.is_none() {
+                let times = call_times::recorded(tx, key)?;
+                if finished["outcome"] == "error" && times.dispatched_at.is_none() {
                     let recorded = tx.cut_cause_of(mid, call)?;
                     let cause = match recorded.as_deref() {
                         Some(cause) => Some(cause),
@@ -1611,7 +1612,7 @@ fn record_canonical(
                     }
                 }
                 call_times::release(tx, &mut state, key)?;
-                if let Some(at) = tx.call_times(key)?.answered_at {
+                if let Some(at) = times.answered_at {
                     finished["finished_at"] = json!(at);
                 }
                 control(tx, finished);

@@ -211,15 +211,17 @@ pub(super) fn sender_grant<'a>(senders: &'a [PlanSender], caller: &str) -> Optio
 }
 
 fn delivery_order(harness: &str, request: &SendRequest) -> Result<Option<DeliveryOrder>, Refusal> {
-    // Like ordered sends, Pi legacy queues must wait where Send now can move them
-    // before the adapter takes their words. The original request still keys retries.
-    let pi_queue = [Mode::IdleStart];
-    let modes = request.delivery_order.as_deref().or_else(|| {
-        (harness == crate::pi_head::HARNESS
-            && request.delivery.unwrap_or(Delivery::Queue) == Delivery::Queue)
-            .then_some(pi_queue.as_slice())
-    });
-    DeliveryOrder::decode(modes, &request.runner_params).map_err(Refusal::invalid)
+    // Validate list-only members against the caller's delivery list before supplying
+    // an internal list. Pi's legacy queue still waits where Send now can move it.
+    let order = DeliveryOrder::decode(request.delivery_order.as_deref(), &request.runner_params)
+        .map_err(Refusal::invalid)?;
+    if order.is_none()
+        && harness == crate::pi_head::HARNESS
+        && request.delivery.unwrap_or(Delivery::Queue) == Delivery::Queue
+    {
+        return Ok(Some(DeliveryOrder::new(vec![Mode::IdleStart])));
+    }
+    Ok(order)
 }
 
 fn authorize_send(

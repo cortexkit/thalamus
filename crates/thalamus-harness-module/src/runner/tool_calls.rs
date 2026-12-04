@@ -619,7 +619,7 @@ impl Runner {
                 let keyed = keys.pi(&index, message, id)?;
                 let route = keyed
                     .as_ref()
-                    .map(|keyed| keys.pi_route_of(tx, keyed))
+                    .map(|keyed| super::call_identity::route_of(tx, keyed))
                     .transpose()?
                     .flatten();
                 let dispatched_to = match &keyed {
@@ -667,7 +667,7 @@ impl Runner {
                     call.dispatched_to =
                         super::call_identity::dispatch_of(tx, &keyed, &call.tool_call_id, true)?
                             .map(|(module, _)| module);
-                    if let Some((provider, choice)) = keys.pi_route_of(tx, &keyed)? {
+                    if let Some((provider, choice)) = super::call_identity::route_of(tx, &keyed)? {
                         call.dispatched_to = Some(provider);
                         call.tool_route = choice.remote().cloned();
                         if let Some(args) = call.args.as_object_mut() {

@@ -703,7 +703,6 @@ async fn stale_attempt_one_cannot_join_cancel_or_answer_the_next_attempt_one() {
 #[derive(Clone, Copy, Debug)]
 enum Stop {
     Timeout,
-    End,
     Revoke,
     Finish,
     Cancel,
@@ -711,13 +710,7 @@ enum Stop {
 
 #[tokio::test(start_paused = true)]
 async fn every_run_boundary_rejects_late_work_and_withdraws_dispatched_calls() {
-    for stop in [
-        Stop::Timeout,
-        Stop::End,
-        Stop::Revoke,
-        Stop::Finish,
-        Stop::Cancel,
-    ] {
+    for stop in [Stop::Timeout, Stop::Revoke, Stop::Finish, Stop::Cancel] {
         let rig = Rig::new(true).await;
         let (claim, flight) =
             rig.flight("run-a", Some(vec!["read".into()]), Duration::from_secs(20));
@@ -728,12 +721,6 @@ async fn every_run_boundary_rejects_late_work_and_withdraws_dispatched_calls() {
             rig.probe.sent.notified().await;
             match stop {
                 Stop::Timeout => tokio::time::advance(Duration::from_secs(20)).await,
-                Stop::End => {
-                    rig.runner
-                        .fork_end(&rig.owner, &json!({"fork_id":rig.fork.fork_id}))
-                        .await
-                        .unwrap();
-                }
                 Stop::Revoke => rig
                     .runner
                     .fork_refreshed(&rig.owner, &json!({"fork_callers":[]})),

@@ -184,6 +184,34 @@ export default { id: "fork-billing-probe", async setup(ctx) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs THALAMUS_OPENCODE2_BIN; loopback model and read-only tool provider"]
+async fn real_opencode2_fork_end_keeps_the_ask_waiting_on_its_tool() {
+    let (rig, binding, fork, _) = tool_rig("oc2-fork-end-with-tool").await;
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    *rig.provider.tool_gate.lock().unwrap() = Some(gate.clone());
+    let question = "FORK_TOOLS_PAIR";
+    let ask = ask_tools(&rig, &binding, &fork, question);
+    let end_while_held = async {
+        waits_for(|| !provider_calls(&rig, &fork).is_empty()).await;
+        let ended = rig
+            .call(&binding, "session.fork_end", json!({"fork_id":fork}))
+            .await;
+        assert_eq!(ended, json!({"fork_id":fork,"ended":true}));
+        gate.add_permits(1);
+    };
+    let (answer, ()) = tokio::join!(ask, end_while_held);
+    assert_eq!(answer["finish"], "end_turn", "{answer}");
+    assert_eq!(answer["answer"], "PROBE_DONE", "{answer}");
+    let refused = fork_ask(&rig, &binding, &fork, "after-end", "Another question?")
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, "fork_ended", "{refused:?}");
+    assert_eq!(ask_tools(&rig, &binding, &fork, question).await, answer);
+    assert_eq!(provider_calls(&rig, &fork).len(), 1);
+    rig.running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs THALAMUS_OPENCODE2_BIN; loopback model and read-only tool provider"]
 async fn real_opencode2_fork_tools_continuation_is_isolated_and_billed() {
     let (rig, binding, fork, payer) = tool_rig("oc2-fork-tools-pair").await;
     let before = head_state(&rig, &binding).await;
