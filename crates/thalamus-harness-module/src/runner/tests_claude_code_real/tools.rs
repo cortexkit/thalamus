@@ -452,11 +452,12 @@ async fn real_claude_code_takes_an_added_tool_without_a_relaunch() {
                 .any(|text| text == CHANGED_TEXT),
             "the change's system text goes with its tools: {request}"
         );
-        // Claude Code tells the model of the added tool in a message of its own: the
-        // model reads it by the name its tool list carries.
+        // With deferred tool loading off (`ENABLE_TOOL_SEARCH=false`, set for every process
+        // so Claude Code's 400 repairs can't change a request's tools), the added tool goes
+        // straight into the tool list, and Claude Code sends no separate addition message.
         assert!(
-            request.to_string().contains("tool_addition"),
-            "no addition was told: {request}"
+            !request.to_string().contains("tool_addition"),
+            "an addition message was sent with deferred tools off: {request}"
         );
         assert!(
             !request.to_string().contains("mcp__thalamus__"),
