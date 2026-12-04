@@ -191,7 +191,18 @@ impl RunnerRoute for Route {
             eprintln!("KIT_PROMOTED_SEND_RECEIPT {reply:?}");
         }
         match reply {
-            Reply::Response(body) => Ok(Reply::Response(role_answer(method, body)?)),
+            Reply::Response(body) => {
+                let answer = role_answer(method, body)?;
+                if method == "session.fork_ask"
+                    && std::env::var_os("KIT_TRACE_PI_FORK_REPLIES").is_some()
+                {
+                    eprintln!(
+                        "KIT_PI_FORK_REPLY {}",
+                        json!({"answer":answer["answer"], "finish":answer["finish"]})
+                    );
+                }
+                Ok(Reply::Response(answer))
+            }
             refusal => Ok(refusal),
         }
     }

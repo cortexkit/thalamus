@@ -94,7 +94,9 @@ pub fn model_provider(case: &str) -> &'static str {
         "media_descriptors_stable_across_pages"
             | "media_descriptors_frame_budget"
             | "run_usage_counts_reported_steps"
-    ) {
+    ) || (case == "fork_answer_refuses_tool_call"
+        && std::env::var_os("KIT_PI_FORK_COMPARE_MESSAGES").is_some())
+    {
         MESSAGES_PROVIDER
     } else {
         "conformance"
@@ -372,10 +374,14 @@ pub fn config(pi: &Path) -> Value {
         .expect("node on PATH")
         .canonicalize()
         .unwrap();
-    json!({"format": 2, "pi": {"hosted_heads": {
+    let mut config = json!({"format": 2, "pi": {"hosted_heads": {
         "pi": pi, "node": node,
         "env": {"PI_OFFLINE":"1", "PI_SKIP_VERSION_CHECK":"1", "PI_TELEMETRY":"0"}
-    }}})
+    }}});
+    if std::env::var_os("KIT_TRACE_PI_FORK_REPLIES").is_some() {
+        config["pi"]["hosted_heads"]["env"]["KIT_TRACE_PI_FORK_REPLIES"] = json!("1");
+    }
+    config
 }
 
 pub fn stage(root: &Path, repo: &Path, address: &str) -> Result<(), HarnessError> {

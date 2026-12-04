@@ -1,5 +1,5 @@
 // Stands in for anthropic-auth's plan-note placement on Pi's scripted loopback route.
-import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 
 const routing = Symbol.for("cortexkit.routing");
 
@@ -11,7 +11,24 @@ function textOf(content) {
 
 export default function planNotesAuthStandIn(pi) {
   const reported = new Set();
-  pi.on("session_start", (_event, { sessionManager }) => {
+  const tracedRegistries = new WeakSet();
+  pi.on("session_start", (_event, { sessionManager, modelRegistry }) => {
+    if (process.env.KIT_TRACE_PI_FORK_REPLIES === "1" && !tracedRegistries.has(modelRegistry)) {
+      tracedRegistries.add(modelRegistry);
+      const streamSimple = modelRegistry.streamSimple;
+      modelRegistry.streamSimple = function (model, context, options) {
+        const stream = streamSimple.call(this, model, context, options);
+        if (options?.cortexkitFork) {
+          // Pi's session journal holds the original conversation, not the fork's
+          // reply. Observe that reply without consuming its stream events.
+          void stream.result().then(({content, stopReason}) => {
+            const log = new URL("fork-provider-replies.log", import.meta.url);
+            appendFileSync(log, `${JSON.stringify({content, stopReason})}\n`);
+          }).catch((error) => console.error("Pi fork reply trace failed:", error));
+        }
+        return stream;
+      };
+    }
     const session = sessionManager.getSessionId();
     if (!/^[A-Za-z0-9_-]+$/.test(session)) return;
     const turn = new URL(`${session}.turn`, import.meta.url);
