@@ -1180,9 +1180,7 @@ pub(super) fn record_stored_opencode2(
     let live = state["canonical_controls"]
         .as_object_mut()
         .and_then(|controls| controls.remove(mid));
-    if live.is_some() {
-        tx.put_transport(&state)?;
-    }
+    let mut changed = live.is_some();
     if live
         .as_ref()
         .is_none_or(|recorded| recorded["started"] != true)
@@ -1200,6 +1198,10 @@ pub(super) fn record_stored_opencode2(
         };
         let recorded = live.as_ref().map(|recorded| &recorded["tools"][call]);
         let key = super::call_identity::opencode2_key(message, item);
+        // A stored answer also ends a call that was refused before dispatch.
+        if let Some(key) = &key {
+            changed |= call_times::release(tx, &mut state, key)?;
+        }
         // The same times the call's tool time on `session.read` and its display row carry.
         let (ran, completed) = super::read::opencode2_tool_times(item);
         if recorded.is_none_or(|recorded| recorded["started"] != true) {
@@ -1248,6 +1250,9 @@ pub(super) fn record_stored_opencode2(
         }
         message_control(tx, finished);
     }
+    if changed {
+        tx.put_transport(&state)?;
+    }
     let assigned = tx.message_assignment(mid)?;
     let mut finished = json!({"event":{"type":"message_finished","mid":mid},"runner_event":"message",
         "mid":mid,"ordinal":assigned.map(|a| a.ordinal),
@@ -1278,6 +1283,32 @@ struct SessionGlance {
     #[serde(default)]
     imported_calls: Vec<super::call_identity::ImportedCalls>,
     content: Option<store::harness_content::ContentLocator>,
+}
+
+/// A tool start needs the lineage and the applied definitions, not the full session record.
+#[derive(serde::Deserialize)]
+struct OpenCodeToolSession {
+    lineage: String,
+    launch: OpenCodeToolLaunch,
+    #[serde(default)]
+    frozen: Shared<Map<String, Value>>,
+}
+
+#[derive(serde::Deserialize)]
+struct OpenCodeToolLaunch {
+    #[serde(default)]
+    no_tools: bool,
+}
+
+impl OpenCodeToolSession {
+    fn offers(&self, name: &str) -> bool {
+        !self.launch.no_tools
+            && self
+                .frozen
+                .get(super::session_change::HOST_TOOLS)
+                .and_then(Value::as_array)
+                .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == name))
+    }
 }
 
 /// One tool event's call name, input and call key ([`tool_sources`]). `None` for a call
@@ -1493,8 +1524,8 @@ fn record_canonical(
                 None
             };
             let position = recorded["tools"].as_object().map_or(0, |tools| tools.len()) as u32;
-            let mut pi_start = None;
-            let mut pi_finish = None;
+            let mut dispatch_start = None;
+            let mut finish = None;
             let tool = &mut recorded["tools"][call];
             if !tool.is_object() {
                 *tool = json!({});
@@ -1508,17 +1539,24 @@ fn record_canonical(
                     .rev()
                     .find(|run| run.state == "active");
                 let mut kept = false;
+                let mut plan_tool = false;
                 if let (Some(owner), Some(name)) = (owner, event["name"].as_str()) {
                     let input = event["arguments"]
                         .as_str()
                         .and_then(|text| serde_json::from_str(text).ok())
                         .unwrap_or_else(|| event["arguments"].clone());
-                    // Only the lineage is decoded: a session's record holds its whole plan,
-                    // hundreds of kilobytes for a session with many tools.
-                    let session = tx
-                        .session::<SessionGlance>()?
-                        .ok_or(rusqlite::Error::InvalidQuery)?;
-                    let ordinal = tx.entry_catalog(&session.lineage)?.end;
+                    let lineage = if opencode2 {
+                        let session = tx
+                            .session::<OpenCodeToolSession>()?
+                            .ok_or(rusqlite::Error::InvalidQuery)?;
+                        plan_tool = session.offers(name);
+                        session.lineage
+                    } else {
+                        tx.session::<SessionGlance>()?
+                            .ok_or(rusqlite::Error::InvalidQuery)?
+                            .lineage
+                    };
+                    let ordinal = tx.entry_catalog(&lineage)?.end;
                     let mut source = cortexkit_role_llm_runner::tool_calls::RunToolCall::new(
                         call,
                         name,
@@ -1558,13 +1596,16 @@ fn record_canonical(
                 if let Some(key) = &call_key {
                     started["call_key"] = json!(key);
                 }
-                if harness == crate::pi_head::HARNESS && call_key.is_some() {
-                    pi_start = Some((started, tool["run_id"].as_str().map(str::to_owned)));
+                // OpenCode's driver sends the native time, even if dispatch is later.
+                if let Some(at) = event["started_at"]
+                    .as_u64()
+                    .filter(|_| !pi || call_key.is_none())
+                {
+                    started["started_at"] = json!(at);
+                }
+                if (pi || plan_tool) && call_key.is_some() {
+                    dispatch_start = Some((started, tool["run_id"].as_str().map(str::to_owned)));
                 } else {
-                    // OpenCode 2's driver sends the time OpenCode recorded the call as run.
-                    if let Some(at) = event["started_at"].as_u64() {
-                        started["started_at"] = json!(at);
-                    }
                     control(tx, started);
                 }
                 tool["started"] = json!(true);
@@ -1585,19 +1626,24 @@ fn record_canonical(
                 if let Some(key) = &call_key {
                     finished["call_key"] = json!(key);
                 }
-                if harness == crate::pi_head::HARNESS && call_key.is_some() {
-                    pi_finish = Some(finished);
+                if (pi || opencode2) && call_key.is_some() {
+                    finish = Some(finished);
                 } else {
                     control(tx, finished);
                 }
                 tool["finished"] = json!(true);
             }
-            if let Some((started, run)) = pi_start {
-                call_times::start(tx, &mut state, started, Some(order), run.as_deref())?;
+            if let Some((started, run)) = dispatch_start {
+                if opencode2 {
+                    let run = run.as_deref().ok_or(rusqlite::Error::InvalidQuery)?;
+                    call_times::opencode2_start(tx, &mut state, started, order, run)?;
+                } else {
+                    call_times::start(tx, &mut state, started, Some(order), run.as_deref())?;
+                }
             }
-            if let (Some(key), Some(mut finished)) = (call_key.as_deref(), pi_finish) {
+            if let (Some(key), Some(mut finished)) = (call_key.as_deref(), finish) {
                 let times = call_times::recorded(tx, key)?;
-                if finished["outcome"] == "error" && times.dispatched_at.is_none() {
+                if pi && finished["outcome"] == "error" && times.dispatched_at.is_none() {
                     let recorded = tx.cut_cause_of(mid, call)?;
                     let cause = match recorded.as_deref() {
                         Some(cause) => Some(cause),
@@ -1614,8 +1660,10 @@ fn record_canonical(
                     }
                 }
                 call_times::release(tx, &mut state, key)?;
-                if let Some(at) = times.answered_at {
-                    finished["finished_at"] = json!(at);
+                if pi {
+                    if let Some(at) = times.answered_at {
+                        finished["finished_at"] = json!(at);
+                    }
                 }
                 control(tx, finished);
             }
@@ -2649,6 +2697,108 @@ mod display_state_tests {
                 assert_eq!(finished["finished_at"], 1239, "{finished}");
             }
             assert_eq!(finished["call_key"], "m_reply/call_1", "{finished}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_opencode2_plan_call_without_dispatch_starts_before_its_finish() {
+        for run_ends_first in [false, true] {
+            let f = stand_in::fixture();
+            let owner = stand_in::owner();
+            let reference = owner.session_ref().unwrap();
+            f.call(
+                &owner,
+                "session.send",
+                json!({"prompt":"hello", "send_id":"live",
+                    "model":{"provider":"anthropic","model":"claude-opus-5"}}),
+            )
+            .await
+            .unwrap();
+            f.handover_finished(&reference).await;
+            f.observe(&reference).await;
+            let mut follow = f
+                .runner
+                .subscribe(&owner, &json!({"from": "live"}))
+                .await
+                .unwrap();
+            let store = &f.runner.store;
+            let start = json!({"type":"tool_started", "mid":"reply", "tool_call_id":"call_1",
+                "name":"echo", "arguments":{"text":"hi"}, "started_at":1234});
+            let run = store
+                .write(&reference, |tx| {
+                    let mut session = tx.session::<SessionRecord>()?.unwrap();
+                    session.launch.no_tools = false;
+                    session.frozen.make_mut().insert(
+                        super::super::session_change::HOST_TOOLS.into(),
+                        json!([{"name":"echo", "description":"Echo input", "input_schema":{}}]),
+                    );
+                    tx.put_session(&session, 1)?;
+                    let run = tx
+                        .live_runs::<RunRecord>()?
+                        .into_iter()
+                        .find(|run| run.state == "active")
+                        .expect("the send's run is active");
+                    record_canonical(
+                        tx,
+                        crate::opencode2::HARNESS,
+                        &json!({"type":"message_started", "mid":"reply"}),
+                        Some("assistant"),
+                        1,
+                    )?;
+                    record_canonical(tx, crate::opencode2::HARNESS, &start, Some("assistant"), 2)?;
+                    assert_eq!(tx.live_tool_ids(&run.run_id)?.len(), 1);
+                    Ok(run.run_id)
+                })
+                .unwrap();
+            let poll_call = |follow: &mut Subscription| {
+                f.runner
+                    .poll(follow)
+                    .unwrap()
+                    .into_iter()
+                    .map(|frame| frame["event"].clone())
+                    .filter(|event| event["tool_call_id"] == "call_1")
+                    .collect::<Vec<_>>()
+            };
+            let early = poll_call(&mut follow);
+            assert!(
+                early.is_empty(),
+                "the plan call started before dispatch: {early:?}"
+            );
+
+            let mut events = Vec::new();
+            if run_ends_first {
+                store
+                    .write(&reference, |tx| {
+                        record_run_end(tx, &[json!({"run_id": run, "state":"cancelled"})])
+                    })
+                    .unwrap();
+                events = poll_call(&mut follow);
+                assert_eq!(
+                    events.len(),
+                    2,
+                    "the run ended without releasing the call: {events:?}"
+                );
+            }
+            f.host.push(json!({"id":"reply", "type":"assistant", "finish":"stop",
+                "time":{"created":1200, "completed":1300}, "content":[
+                    {"type":"tool", "id":"call_1", "name":"echo",
+                     "time":{"created":1201, "ran":1234, "completed":1299},
+                     "state":{"status":"error", "input":{"text":"hi"}, "content":[{"type":"text", "text":"refused"}]}},
+                    {"type":"text", "text":"done"}]}));
+            f.observe(&reference).await;
+            events.extend(poll_call(&mut follow));
+
+            assert_eq!(events.len(), 2, "{events:?}");
+            assert_eq!(events[0]["type"], "tool_started", "{events:?}");
+            assert_eq!(events[0]["arguments"], r#"{"text":"hi"}"#, "{events:?}");
+            assert_eq!(events[0]["started_at"], 1234, "{events:?}");
+            assert!(events[0].get("schema_pin").is_none(), "{events:?}");
+            assert_eq!(events[1]["type"], "tool_finished", "{events:?}");
+            assert_eq!(
+                events[1]["outcome"],
+                if run_ends_first { "cancelled" } else { "error" },
+                "{events:?}"
+            );
         }
     }
 

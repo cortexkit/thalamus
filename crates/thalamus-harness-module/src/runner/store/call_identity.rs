@@ -11,14 +11,14 @@ impl Tx<'_> {
         at: u64,
     ) -> rusqlite::Result<()> {
         self.record_call_dispatch(key, module, pin)?;
-        if matches!(
-            self.entry_harness()?.as_deref(),
-            Some(crate::pi_head::HARNESS | crate::claude_code::HARNESS)
-        ) {
-            self.record_call_dispatched_at(key, at)?;
-            super::super::subscribe::call_times::dispatched(self, key)?;
+        match self.entry_harness()?.as_deref() {
+            Some(crate::pi_head::HARNESS | crate::claude_code::HARNESS) => {
+                self.record_call_dispatched_at(key, at)?;
+            }
+            Some(crate::opencode2::HARNESS) => {}
+            _ => return Ok(()),
         }
-        Ok(())
+        super::super::subscribe::call_times::dispatched(self, key)
     }
 
     /// Freeze the provider definition before sending the dispatch intent. A retry

@@ -34,11 +34,36 @@ pub(super) fn start(
     if let Some(at) = recorded(tx, &key)?.dispatched_at {
         control["event"]["started_at"] = json!(at);
     } else if let Some(run) = run {
-        state[PENDING][&key] = json!({"control": control, "run": run});
+        hold(state, &key, control, run);
         return Ok(());
     }
     tx.event(control);
     Ok(())
+}
+
+/// OpenCode supplies its own start time. Only the dispatch record, not the runner's
+/// dispatch timestamp, is needed before publishing the control.
+pub(super) fn opencode2_start(
+    tx: &mut store::Tx<'_>,
+    state: &mut Value,
+    event: Value,
+    order: u64,
+    run: &str,
+) -> rusqlite::Result<()> {
+    let key = event["call_key"]
+        .as_str()
+        .ok_or(rusqlite::Error::InvalidQuery)?;
+    let control = json!({"event": event, "_order": order});
+    if tx.call_dispatch(key)?.is_some() {
+        tx.event(control);
+    } else {
+        hold(state, key, control, run);
+    }
+    Ok(())
+}
+
+fn hold(state: &mut Value, key: &str, control: Value, run: &str) {
+    state[PENDING][key] = json!({"control": control, "run": run});
 }
 
 /// Complete the handoff from the host's lifecycle to the lane's dispatch transaction.
@@ -75,8 +100,10 @@ pub(super) fn release(
         state.as_object_mut().expect("object").remove(PENDING);
     }
     let mut control = start["control"].take();
-    if let Some(at) = recorded(tx, key)?.dispatched_at {
-        control["event"]["started_at"] = json!(at);
+    if control["event"].get("started_at").is_none() {
+        if let Some(at) = recorded(tx, key)?.dispatched_at {
+            control["event"]["started_at"] = json!(at);
+        }
     }
     tx.event(control);
     Ok(true)
