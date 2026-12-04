@@ -1,5 +1,5 @@
 // Stands in for anthropic-auth's plan-note placement on Pi's scripted loopback route.
-import { appendFileSync, existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 
 const routing = Symbol.for("cortexkit.routing");
 
@@ -11,7 +11,6 @@ function textOf(content) {
 
 export default function planNotesAuthStandIn(pi) {
   const reported = new Set();
-  if (process.env.KIT_TRACE_PI_PHOTO_RUN === "1") traceLocalStepReplies();
   pi.on("session_start", (_event, { sessionManager }) => {
     const session = sessionManager.getSessionId();
     if (!/^[A-Za-z0-9_-]+$/.test(session)) return;
@@ -72,33 +71,4 @@ export default function planNotesAuthStandIn(pi) {
       return { ...payload, messages: payload.messages.flatMap((message, i) => [message, ...(after.get(i) ?? [])]) };
     }
   });
-}
-
-function traceLocalStepReplies() {
-  const record = (event) => appendFileSync(new URL("photo-step-replies.log", import.meta.url),
-    `${JSON.stringify({ at: Date.now(), ...event })}\n`);
-  const fetch = globalThis.fetch;
-  globalThis.fetch = async function (input, init) {
-    const url = new URL(input instanceof Request ? input.url : input);
-    const path = url.pathname;
-    if (url.hostname !== "127.0.0.1" || !/^\/pi\/(step|surface|outbox)(\/|$)/.test(path)) {
-      return fetch(input, init);
-    }
-    // Record replies to the extension's local step requests, not the prompt or
-    // authorization headers. Cloning keeps the original response for Pi.
-    const body = JSON.parse(init?.body ?? "{}");
-    try {
-      const response = await fetch(input, init);
-      void response.clone().json().then((reply) => record({ path, status: response.status,
-        reason: body.reason, detail: body.detail, session: body.session_id, accepted: reply.accepted,
-        reports: body.entries?.map(({kind, reason, detail}) => ({kind, reason, detail})),
-        refusal: reply.reason ?? reply.refused ?? reply.error, abort: reply.abort,
-        plan: !!reply.plan, media_limits: reply.media_limits, controls: reply.controls, acks: reply.acks,
-      })).catch((error) => record({ path, status: response.status, error: String(error) }));
-      return response;
-    } catch (error) {
-      record({ path, error: String(error) });
-      throw error;
-    }
-  };
 }

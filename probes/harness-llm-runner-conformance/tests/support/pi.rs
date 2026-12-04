@@ -383,14 +383,10 @@ pub fn config(pi: &Path) -> Value {
         .expect("node on PATH")
         .canonicalize()
         .unwrap();
-    let mut config = json!({"format": 2, "pi": {"hosted_heads": {
+    json!({"format": 2, "pi": {"hosted_heads": {
         "pi": pi, "node": node,
         "env": {"PI_OFFLINE":"1", "PI_SKIP_VERSION_CHECK":"1", "PI_TELEMETRY":"0"}
-    }}});
-    if std::env::var_os("KIT_TRACE_PI_PHOTO_RUN").is_some() {
-        config["pi"]["hosted_heads"]["env"]["KIT_TRACE_PI_PHOTO_RUN"] = json!("1");
-    }
-    config
+    }}})
 }
 
 pub fn stage(root: &Path, repo: &Path, address: &str) -> Result<(), HarnessError> {
