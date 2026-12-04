@@ -150,7 +150,7 @@ impl Runner {
     #[cfg(any(unix, windows))]
     pub(crate) fn pending_pi_move_folders(
         &self,
-        data_root: &std::path::Path,
+        journal_directory: impl Fn(&str) -> Result<std::path::PathBuf, crate::Error>,
     ) -> Result<Vec<std::path::PathBuf>, crate::Error> {
         let keys = self.store.cuts.db.with_read(|conn| {
             conn.prepare(
@@ -166,12 +166,7 @@ impl Runner {
                 if let Some(path) = retained {
                     return Ok(std::path::PathBuf::from(path));
                 }
-                let paths = crate::pi_hosted::sessions::plan_paths(data_root, &key)?;
-                Ok(paths
-                    .session_file
-                    .parent()
-                    .expect("Pi journal directory")
-                    .to_owned())
+                journal_directory(&key)
             })
             .collect()
     }

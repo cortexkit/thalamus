@@ -604,7 +604,7 @@ pub(crate) fn open_runner(
     }
     #[cfg(any(unix, windows))]
     if let Some((host, config)) = &pi {
-        let rows = runner.seed_pi_session_files(host)?;
+        let rows = runner.seed_pi_session_files(host.as_ref())?;
         runner.set_fork_tools_on(crate::pi_head::HARNESS, config.fork_tools);
         tracing::debug!(target: "pi_head", rows, "seeded held Pi session-file associations from stored session rows");
     }

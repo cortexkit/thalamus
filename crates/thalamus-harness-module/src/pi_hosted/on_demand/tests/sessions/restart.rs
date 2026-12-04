@@ -17,7 +17,7 @@ impl Restarted {
         let endpoint = open_tests::restarted(&rig.fixture);
         let (runner, host) = open_tests::parts(&endpoint);
         runner.set_carry_containment(true);
-        runner.seed_pi_session_files(&host).unwrap();
+        runner.seed_pi_session_files(host.as_ref()).unwrap();
         recovering(&rig.layout.data, &host);
         Self {
             runner,

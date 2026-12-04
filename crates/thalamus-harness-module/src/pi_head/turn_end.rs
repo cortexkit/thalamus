@@ -5,16 +5,8 @@ use crate::runner::{host::UntakenSteers, SendRecord};
 mod retry;
 use retry::{Next, ReplayLink};
 
-/// The run assignment is written before clearing Pi. A verified clear is recorded
-/// before prompting, so a restart can tell whether the clear was verified.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct Replay {
-    pub run: String,
-    pub members: Vec<String>,
-    pub cleared: bool,
-    #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
-    pub retries: std::collections::BTreeSet<String>,
-}
+// Crate split compatibility: import this from the runner once the Pi host is a crate.
+pub(crate) use crate::runner::pi_replay::Replay;
 
 impl Replay {
     fn key(&self, member: &str) -> String {

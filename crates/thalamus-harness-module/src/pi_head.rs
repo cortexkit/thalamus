@@ -20,7 +20,6 @@ use crate::{
 };
 use async_trait::async_trait;
 use base64::{engine::general_purpose::STANDARD, Engine};
-use serde::{Deserialize, Serialize};
 use serde_json::{json, value::RawValue, Value};
 use std::{
     collections::BTreeMap,
@@ -273,36 +272,38 @@ pub const PI_REFUSED_ENCODING: &str = "pi-model-refused-v1";
 /// asked for, so the runner recognises the entry as that marker.
 pub const MARKER_DETAIL: &str = "thalamus_marker";
 
-/// The model and limits reported by the extension when it attaches.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct Model {
-    #[serde(flatten)]
-    pub model: OpenModel,
-    pub context_window: u64,
-    pub max_output_tokens: Option<u64>,
-}
+// Crate split compatibility: import these from the runner once the Pi host is a crate.
+pub use crate::runner::pi_attach::{Model, OpenRequest};
 
-/// Attachment never opens the session file: the runner records it as where the
-/// session's entries live and reads them from there when it needs them. Persona
-/// selection belongs to the installation's plan source.
-#[derive(Clone, Debug, Deserialize)]
-pub struct OpenRequest {
-    pub session_id: String,
-    pub session_file: String,
-    pub cwd: String,
-    pub pi_version: String,
-    pub model: Model,
-    /// The token the module gave the Pi it started (`pi_hosted::LAUNCH_ENV`), which ties
-    /// this attach to that Pi's RPC pipe. An attach without one, or with one the module
-    /// didn't give, is refused: a Pi the module can't control never runs as a head.
-    #[serde(default)]
-    pub launch: Option<String>,
-}
+impl crate::runner::pi_attach::PiAttachment for PiHeadHost {
+    fn check_bind(&self, token: &str, key: &str) -> Result<(), &'static str> {
+        Self::check_bind(self, token, key)
+    }
 
-impl OpenRequest {
-    /// The model the attach reports Pi running, as the session records it.
-    pub fn recorded_model(&self) -> Value {
-        json!({"provider": self.model.model.provider, "model": self.model.model.id})
+    fn associate_session_file(&self, key: &str, file: PathBuf) {
+        Self::associate_session_file(self, key, file);
+    }
+
+    fn attach(
+        &self,
+        key: &str,
+        reference: &str,
+        session: SessionId,
+        model: Model,
+    ) -> Result<(), crate::Error> {
+        Self::attach(self, key, reference, session, model)
+    }
+
+    async fn recover_handed(
+        &self,
+        key: &str,
+        session: &SessionId,
+        file: PathBuf,
+        after: Option<String>,
+        shared: impl Fn(&[String]) -> Result<Option<String>, String> + Send,
+        unchanged: impl FnOnce() -> Result<(), String> + Send,
+    ) -> Result<(), String> {
+        Self::recover_handed(self, key, session, file, after, shared, unchanged).await
     }
 }
 

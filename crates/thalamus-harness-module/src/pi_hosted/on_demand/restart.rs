@@ -56,7 +56,14 @@ impl Supervisor {
             // A crash after billing declaration but before the first send commits can
             // leave the imported journal on disk without a runner session record. Keep
             // its billing declaration until the import can finish.
-            let pending = match runner.pending_pi_move_folders(self.data()) {
+            let pending = match runner.pending_pi_move_folders(|key| {
+                let paths = crate::pi_hosted::sessions::plan_paths(self.data(), key)?;
+                Ok(paths
+                    .session_file
+                    .parent()
+                    .expect("Pi journal directory")
+                    .to_owned())
+            }) {
                 Ok(folders) => folders,
                 Err(error) => {
                     supervise::unknown(

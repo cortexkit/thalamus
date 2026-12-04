@@ -1,4 +1,5 @@
 //! Private-host parking and the idle-run watchdog. Neither timer runs on a model step.
+use super::pi_attach::{Model, OpenRequest, PiAttachment};
 use super::record_patch::RecordPatch;
 use super::*;
 
@@ -110,10 +111,7 @@ impl Runner {
     }
 
     #[cfg(any(unix, windows, test))]
-    pub(crate) fn seed_pi_session_files(
-        &self,
-        host: &crate::pi_head::PiHeadHost,
-    ) -> Result<usize, Error> {
+    pub(crate) fn seed_pi_session_files(&self, host: &impl PiAttachment) -> Result<usize, Error> {
         let sessions = self.store.pi_session_files()?;
         let rows = sessions.len();
         for (key, file) in sessions {
@@ -127,7 +125,7 @@ impl Runner {
     /// the tail read.
     pub(crate) async fn recover_pi_handoffs(
         &self,
-        host: &crate::pi_head::PiHeadHost,
+        host: &Arc<impl PiAttachment>,
         reference: &str,
     ) -> Result<(), String> {
         let snapshot = || {
@@ -181,9 +179,9 @@ impl Runner {
     /// session gate spans selection and fetch, so concurrent opens cannot refetch.
     pub(crate) async fn open_pi_head(
         &self,
-        host: &crate::pi_head::PiHeadHost,
+        host: &Arc<impl PiAttachment>,
         source: &dyn plan::HeadPlanSource,
-        request: &crate::pi_head::OpenRequest,
+        request: &OpenRequest,
     ) -> Result<(String, Value), Refusal> {
         if !self.hosts.contains_key(crate::runner::host::PI) {
             return Err(Refusal::invalid("harness"));
@@ -473,13 +471,13 @@ impl Runner {
     /// its Pi reports now becomes it. A selection already recorded stays, since a Pi
     /// started again resumes the model of its last run, which may have been a send's
     /// own choice.
-    fn seed_pi_selection(&self, record: &mut SessionRecord, model: &crate::pi_head::Model) {
+    fn seed_pi_selection(&self, record: &mut SessionRecord, model: &Model) {
         if record.head_selection.current.is_none() {
             record.head_selection = pi_selection(model, self.now());
         }
     }
 
-    fn record_pi_model(&self, record: &mut SessionRecord, model: &crate::pi_head::Model) {
+    fn record_pi_model(&self, record: &mut SessionRecord, model: &Model) {
         let recorded = json!({"provider": model.model.provider, "model": model.model.id});
         if record.frozen.get("model") == Some(&recorded) {
             return;
@@ -1176,7 +1174,7 @@ impl Runner {
 /// A Pi head's selection (`head_selection`) seeded from the model its Pi reports at
 /// attach: a run whose send names no model runs under it, as a host switch would make
 /// it on OpenCode 2.
-fn pi_selection(model: &crate::pi_head::Model, now: u64) -> super::head_selection::HeadSelection {
+fn pi_selection(model: &Model, now: u64) -> super::head_selection::HeadSelection {
     let mut selection = super::head_selection::HeadSelection::default();
     selection.host_switched(&model.model.provider, &model.model.id, None, now);
     selection
@@ -1184,9 +1182,7 @@ fn pi_selection(model: &crate::pi_head::Model, now: u64) -> super::head_selectio
 
 /// Where Pi keeps an attached session's entries: the journal the extension reported, when
 /// it names an absolute file.
-fn pi_journal(
-    request: &crate::pi_head::OpenRequest,
-) -> Option<super::store::harness_content::ContentLocator> {
+fn pi_journal(request: &OpenRequest) -> Option<super::store::harness_content::ContentLocator> {
     let file = std::path::PathBuf::from(&request.session_file);
     file.is_absolute()
         .then(|| super::store::harness_content::ContentLocator::Pi {

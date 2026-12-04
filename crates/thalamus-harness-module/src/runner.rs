@@ -62,6 +62,8 @@ pub(crate) mod media_limits;
 mod notices;
 pub(crate) mod outbox;
 mod output_refs;
+pub mod pi_attach;
+pub(crate) mod pi_replay;
 pub mod plan;
 pub(crate) mod plan_notes;
 mod plan_view;
@@ -1804,7 +1806,7 @@ pub(crate) struct SendRecord {
     pub redelivered: bool,
     /// Pi's durable successor-turn intent; older builds ignore this optional member.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) pi_replay: Option<crate::pi_head::turn_end::Replay>,
+    pub(crate) pi_replay: Option<pi_replay::Replay>,
     /// The send's words provably never reached a host and can no longer reach one: it is
     /// answered `not_delivered` with this reason, so its sender may send the words again as
     /// a new send. Written in the same store write that ends the send, which also clears
@@ -2349,33 +2351,6 @@ impl Runner {
             plans,
             Self::default_clock(),
             upgrade,
-        )
-    }
-
-    /// A runner hosting Pi heads alone, on a new Pi host.
-    pub fn pi_heads(
-        store: Arc<cortexkit_store::SqliteStore>,
-        high_water: Arc<thalamus_high_water::HighWater>,
-        ledger: crate::management::SharedLedger,
-    ) -> Result<Arc<Self>, Error> {
-        let host = Arc::new(crate::pi_head::PiHeadHost::new(ledger.clone())?);
-        Self::pi_heads_with(store, high_water, ledger, host, None)
-    }
-
-    /// A runner hosting Pi heads alone, on `host`.
-    pub fn pi_heads_with(
-        store: Arc<cortexkit_store::SqliteStore>,
-        high_water: Arc<thalamus_high_water::HighWater>,
-        ledger: crate::management::SharedLedger,
-        host: Arc<crate::pi_head::PiHeadHost>,
-        plans: Option<Arc<dyn Provider>>,
-    ) -> Result<Arc<Self>, Error> {
-        Self::with_hosts(
-            store,
-            high_water,
-            ledger,
-            BTreeMap::from([(crate::runner::host::PI.into(), host as Arc<dyn host::Host>)]),
-            plans,
         )
     }
 

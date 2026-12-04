@@ -5,7 +5,7 @@ fn boot(rig: &Rig) -> Hosted {
     let runner = open_tests::runner(&rig.f);
     let host = open_tests::host(&rig.f);
     runner.set_carry_containment(true);
-    runner.seed_pi_session_files(&host).unwrap();
+    runner.seed_pi_session_files(host.as_ref()).unwrap();
     crate::pi_hosted::recovering(&rig.data, &host);
     tokio::spawn(runner.background_recovery());
     let mut settings = rig.settings(host);

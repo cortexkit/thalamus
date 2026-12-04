@@ -124,7 +124,7 @@ async fn adopted_before_reopen(f: &mut Fixture) -> (crate::runner::Binding, Valu
     // session's Pi file from the store, then adopts the Pi and recovers the session. The
     // extension hasn't opened the session again.
     host.recovering_pi(&hash, file.clone());
-    runner.seed_pi_session_files(&host).unwrap();
+    runner.seed_pi_session_files(host.as_ref()).unwrap();
     runner.expect_recovery();
     let _attach = host.host_pi_hashed(&hash, file, f.pi.rpc.clone());
     runner.recover().await.unwrap();

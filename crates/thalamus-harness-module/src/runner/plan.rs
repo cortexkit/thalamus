@@ -48,7 +48,7 @@ pub struct HeadPlan {
 
 #[async_trait::async_trait]
 pub trait HeadPlanSource: Send + Sync {
-    async fn plan(&self, request: &crate::pi_head::OpenRequest) -> Result<HeadPlan, Refusal>;
+    async fn plan(&self, request: &super::pi_attach::OpenRequest) -> Result<HeadPlan, Refusal>;
 }
 
 /// A source that refuses every attach rather than supplying empty tools or system
@@ -57,7 +57,7 @@ pub struct UnavailableHeadPlan;
 
 #[async_trait::async_trait]
 impl HeadPlanSource for UnavailableHeadPlan {
-    async fn plan(&self, _request: &crate::pi_head::OpenRequest) -> Result<HeadPlan, Refusal> {
+    async fn plan(&self, _request: &super::pi_attach::OpenRequest) -> Result<HeadPlan, Refusal> {
         Err(Refusal::new(
             errors::FETCH_UNAVAILABLE,
             "head plan source is unavailable",
