@@ -143,7 +143,7 @@ fn unavailable(message: impl Into<String>) -> Refusal {
 /// either host whose Thalamus plugin or extension leaves out the messages a restart left
 /// behind.
 pub(super) fn marks_omitted_parts(harness: &str) -> bool {
-    harness == crate::opencode2::HARNESS || harness == crate::pi_head::HARNESS
+    harness == crate::runner::host::OPENCODE2 || harness == crate::runner::host::PI
 }
 
 /// The view version and location of a host's report that it couldn't render a view
@@ -264,7 +264,7 @@ impl Runner {
         let can_start_elsewhere =
             |name: &str, host: &dyn host::Host| name != harness && host.starts_sessions();
         self.hosts
-            .get_key_value(crate::opencode2::HARNESS)
+            .get_key_value(crate::runner::host::OPENCODE2)
             .filter(|(name, host)| can_start_elsewhere(name, host.as_ref()))
             .or_else(|| {
                 self.hosts
@@ -1075,9 +1075,11 @@ impl Runner {
         let first = window.map_or(1, |base| base.ordinal + 1);
         let mapping = span("map");
         let mapped = match session.harness.as_str() {
-            crate::opencode2::HARNESS => crate::neutral::opencode2::entries(rows, first, &known),
+            crate::runner::host::OPENCODE2 => {
+                crate::neutral::opencode2::entries(rows, first, &known)
+            }
             "pi" => crate::neutral::pi::entries(rows, first, &known),
-            crate::claude_code::HARNESS => {
+            crate::runner::host::CLAUDE_CODE => {
                 crate::neutral::claude_code::entries(rows, first, &known)
             }
             other => {
@@ -1149,7 +1151,7 @@ impl Runner {
         let first = base.map_or(1, |base| base.ordinal + 1);
         let checkpoint = base.map_or(0, |base| base.checkpoint);
         let entries = match session.harness.as_str() {
-            crate::opencode2::HARNESS => mapped.entries_sized(
+            crate::runner::host::OPENCODE2 => mapped.entries_sized(
                 session_ref,
                 &scope,
                 rows,
@@ -1172,7 +1174,7 @@ impl Runner {
                     },
                 )
             }
-            crate::claude_code::HARNESS => {
+            crate::runner::host::CLAUDE_CODE => {
                 let results = crate::neutral::claude_code::results(rows);
                 mapped.entries_sized(
                     session_ref,
@@ -1221,7 +1223,7 @@ impl Runner {
                 .store
                 .read(session_ref, |tx| tx.media_sized_messages(&mids))?;
         }
-        if session.harness == crate::pi_head::HARNESS {
+        if session.harness == crate::runner::host::PI {
             let encrypted: Vec<_> = rows
                 .iter()
                 .filter(|row| crate::neutral::pi::has_encrypted_reasoning_api(row))
@@ -1326,7 +1328,7 @@ impl Runner {
         // was rendered: OpenCode 2 as the row's creation, Pi as the message's own time.
         // Claude Code's is stamped when its last row is written, once its response came.
         let replies: Vec<(String, u64)> = match session.harness.as_str() {
-            crate::opencode2::HARNESS => rows
+            crate::runner::host::OPENCODE2 => rows
                 .iter()
                 .filter(|row| row["type"] == "assistant")
                 .filter_map(|row| {
@@ -1346,7 +1348,7 @@ impl Runner {
                     ))
                 })
                 .collect(),
-            crate::claude_code::HARNESS => rows
+            crate::runner::host::CLAUDE_CODE => rows
                 .iter()
                 .filter(|row| row["type"] == "message" && row["role"] == "assistant")
                 .filter_map(|row| {
@@ -2059,7 +2061,7 @@ impl Runner {
             self.compaction_facts_with_effort(&session).await?
         };
         let Some((mut facts, effort_change_cache)) = facts else {
-            if session.harness == crate::claude_code::HARNESS {
+            if session.harness == crate::runner::host::CLAUDE_CODE {
                 return Ok(None);
             }
             // No compaction provider means a known zero view, not an unknown view.
@@ -2248,7 +2250,7 @@ impl Runner {
                 &|plan| notes.size(&entries, plan),
                 matches!(
                     session.harness.as_str(),
-                    crate::opencode2::HARNESS | crate::pi_head::HARNESS
+                    crate::runner::host::OPENCODE2 | crate::runner::host::PI
                 ),
             )
             .await;
@@ -2314,7 +2316,7 @@ impl Runner {
                             &|plan| notes.size(&entries, plan),
                             matches!(
                                 session.harness.as_str(),
-                                crate::opencode2::HARNESS | crate::pi_head::HARNESS
+                                crate::runner::host::OPENCODE2 | crate::runner::host::PI
                             ),
                         )
                         .await
@@ -3254,7 +3256,7 @@ pub(super) fn length_refusal_of(error: Option<&Value>) -> Option<Option<u64>> {
 /// steps reads its usage.
 fn step_fills(harness: &str, rows: &[Row]) -> StepFills {
     match harness {
-        crate::opencode2::HARNESS => crate::neutral::opencode2::fills(rows),
+        crate::runner::host::OPENCODE2 => crate::neutral::opencode2::fills(rows),
         _ => StepFills::default(),
     }
 }

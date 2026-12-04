@@ -653,9 +653,9 @@ impl Runner {
         // words before the message finishes (`subscribe::record_stored_opencode2`). So do
         // Claude Code's, whose answers stream through the module's gateway
         // (`subscribe::record_anthropic`).
-        let claude_code = session.harness == crate::claude_code::HARNESS;
+        let claude_code = session.harness == crate::runner::host::CLAUDE_CODE;
         let stored_order =
-            (session.harness == crate::opencode2::HARNESS || claude_code).then(|| {
+            (session.harness == crate::runner::host::OPENCODE2 || claude_code).then(|| {
                 self.live_events
                     .lock()
                     .unwrap_or_else(|p| p.into_inner())
@@ -731,7 +731,7 @@ impl Runner {
                 }
                 for (at, message) in batch.messages.iter().enumerate() {
                     if decoded[at].run_facts.errored
-                        && session.harness == crate::claude_code::HARNESS
+                        && session.harness == crate::runner::host::CLAUDE_CODE
                         && assigned.iter().any(|entry| entry.mid == message.mid)
                     {
                         if let Some(owner) = &owners[at] {
@@ -813,7 +813,7 @@ impl Runner {
                     if *fresh {
                         super::call_records::results_stored(tx, codec, &message.message, now)?;
                         super::output_refs::record(tx, &session, &message.message)?;
-                        if session.harness == crate::opencode2::HARNESS {
+                        if session.harness == crate::runner::host::OPENCODE2 {
                             super::subscribe::record_stored_opencode2(
                                 tx,
                                 &message.message,
@@ -836,7 +836,7 @@ impl Runner {
                                     .find(|facts| facts.mid == message.mid),
                             };
                             super::subscribe::record_anthropic(tx, &message.message, &entry)?;
-                        } else if session.harness == crate::pi_head::HARNESS {
+                        } else if session.harness == crate::runner::host::PI {
                             super::subscribe::call_times::pi_result(
                                 tx,
                                 &message.mid,
@@ -849,7 +849,7 @@ impl Runner {
                 super::subscribe::release_held_starts(tx)?;
                 if matches!(
                     session.harness.as_str(),
-                    crate::pi_head::HARNESS | crate::claude_code::HARNESS
+                    crate::runner::host::PI | crate::runner::host::CLAUDE_CODE
                 ) {
                     super::subscribe::call_times::observed(tx)?;
                 }
@@ -926,7 +926,7 @@ impl Runner {
                             decoded,
                         )?;
                     }
-                    if session.harness == crate::opencode2::HARNESS {
+                    if session.harness == crate::runner::host::OPENCODE2 {
                         super::structured::finish_step(tx, codec, &message.message, owner, now)?;
                     }
                 }

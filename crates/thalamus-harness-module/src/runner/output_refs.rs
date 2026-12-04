@@ -25,7 +25,7 @@ pub(super) fn record(
     session: &SessionRecord,
     message: &Value,
 ) -> rusqlite::Result<()> {
-    if session.harness == crate::opencode2::HARNESS {
+    if session.harness == crate::runner::host::OPENCODE2 {
         return owe_opencode2(tx, session, message);
     }
     Ok(())
@@ -222,7 +222,7 @@ fn empty_reply_records(
     let Some(mid) = set_id.strip_prefix(EMPTY_REPLY_SET) else {
         return Ok(None);
     };
-    if session.harness != crate::opencode2::HARNESS {
+    if session.harness != crate::runner::host::OPENCODE2 {
         return Ok(None);
     }
     let Some(entry) = tx.entry_by_mid(&session.lineage, mid)? else {
@@ -443,7 +443,7 @@ impl Runner {
         let Some(session) = self.session(session_ref)? else {
             return Ok(true);
         };
-        if session.harness != crate::opencode2::HARNESS {
+        if session.harness != crate::runner::host::OPENCODE2 {
             return Ok(true);
         }
         let owed = self

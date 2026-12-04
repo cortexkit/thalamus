@@ -745,7 +745,7 @@ fn tool_times(
         }
         Ok(call)
     };
-    if harness == crate::opencode2::HARNESS {
+    if harness == crate::runner::host::OPENCODE2 {
         return message["content"]
             .as_array()
             .into_iter()
@@ -769,7 +769,7 @@ fn tool_times(
             })
             .collect();
     }
-    if harness == crate::pi_head::HARNESS {
+    if harness == crate::runner::host::PI {
         return served
             .iter()
             .filter(|(id, _)| !id.is_empty())
@@ -1484,7 +1484,7 @@ impl Runner {
             // serve the message as stored.
             let shown = match media {
                 MediaMode::Inline | MediaMode::MediaRefs
-                    if session.harness == crate::pi_head::HARNESS =>
+                    if session.harness == crate::runner::host::PI =>
                 {
                     crate::pi_head::attachments::without_image_notes(&message, || {
                         self.store
@@ -2074,7 +2074,7 @@ impl Runner {
             beside.host_parts =
                 self.host_parts_of(session_ref, session, mid, role, message, sent)?;
         }
-        if session.harness == crate::claude_code::HARNESS {
+        if session.harness == crate::runner::host::CLAUDE_CODE {
             let facts = self.claude_display_facts(session_ref, mid)?;
             let unanswered = self.claude_unanswered(session_ref, mid, &facts)?;
             beside.completed_at = facts.completed_at_ms;
@@ -2135,7 +2135,7 @@ impl Runner {
         let served = self.store.snapshot(session_ref, |tx| {
             keys.of_message(&super::call_identity::index_of(tx), message)
         })?;
-        let pi = session.harness == crate::pi_head::HARNESS;
+        let pi = session.harness == crate::runner::host::PI;
         beside.tool_times = tool_times(
             &session.harness,
             message,
@@ -2150,7 +2150,7 @@ impl Runner {
             },
             &|keyed| Ok(self.store.snapshot(session_ref, |tx| keyed.times(tx))?),
         )?;
-        if session.harness == crate::opencode2::HARNESS {
+        if session.harness == crate::runner::host::OPENCODE2 {
             self.mark_stopped(session_ref, run_id, &mut beside.tool_times)?;
         }
         if super::declares_group(&session.harness, groups::NOTICES) {
@@ -2302,10 +2302,10 @@ impl Runner {
         let placeholder = RawValue::from_string("null".into()).expect("null is JSON");
         let role = match session.harness.as_str() {
             "pi" => crate::compaction::pi::role(base),
-            crate::opencode2::HARNESS => {
+            crate::runner::host::OPENCODE2 => {
                 crate::runner::store::entry_codec::opencode2::model_role(base)
             }
-            crate::claude_code::HARNESS => base["role"].as_str(),
+            crate::runner::host::CLAUDE_CODE => base["role"].as_str(),
             // Only these hosts' sessions have an entry codec, which this read needed.
             _ => None,
         }
@@ -2330,7 +2330,7 @@ impl Runner {
         });
         let time = match session.harness.as_str() {
             "pi" => pi_time.as_ref().unwrap_or(&Value::Null),
-            crate::opencode2::HARNESS => &base["time"],
+            crate::runner::host::OPENCODE2 => &base["time"],
             _ => &Value::Null,
         };
         let completed_at = display_facts
@@ -2863,7 +2863,7 @@ impl Runner {
         // recorded has none, and keeps the historical OpenCode 2/Pi fallback rather than
         // turn a result readers decode today into a malformed one.
         let index = facts.final_assistant.or_else(|| {
-            (session.harness != crate::claude_code::HARNESS)
+            (session.harness != crate::runner::host::CLAUDE_CODE)
                 .then_some(facts.last_entry)
                 .flatten()
         });
@@ -3052,7 +3052,7 @@ mod loop_tests {
         let pin =
             |_: &super::super::call_identity::Keyed, _: &str| Ok(Some("tp1:read:abc:1".to_owned()));
         let times = tool_times(
-            crate::opencode2::HARNESS,
+            crate::runner::host::OPENCODE2,
             &message,
             &served_in(&message),
             &pin,
@@ -3082,7 +3082,7 @@ mod loop_tests {
             failed("call_gate", crate::opencode2::endpoint::TOOL_NOT_SELECTED),
             failed("call_own", "exit status 1")]});
         let times = tool_times(
-            crate::opencode2::HARNESS,
+            crate::runner::host::OPENCODE2,
             &message,
             &served_in(&message),
             &|_, _| Ok(None),

@@ -430,7 +430,7 @@ const OPENCODE2_TEXT_FILE: &str = "text/plain";
 /// Whether the selected model, as `input` describes it, can be sent an upload of type
 /// `mime` on `harness`. Refused `media_unsupported` when it can't.
 pub(super) fn check_model(input: &HeadInput, mime: &str, harness: &str) -> Result<(), Refusal> {
-    if harness == crate::opencode2::HARNESS && mime == OPENCODE2_TEXT_FILE {
+    if harness == crate::runner::host::OPENCODE2 && mime == OPENCODE2_TEXT_FILE {
         return Ok(());
     }
     let modality = if mime.starts_with("image/") {
@@ -488,10 +488,10 @@ fn marker(attachment: &Value) -> Option<String> {
 /// `harness` is the session's: an OpenCode 2 row keeps its media elsewhere than an
 /// OpenCode 1 message ([`inline_opencode2`]).
 pub(super) fn inline(message: &Value, harness: &str) -> Option<Value> {
-    if harness == crate::opencode2::HARNESS {
+    if harness == crate::runner::host::OPENCODE2 {
         return inline_opencode2(message);
     }
-    if harness == crate::claude_code::HARNESS {
+    if harness == crate::runner::host::CLAUDE_CODE {
         return inline_anthropic(message);
     }
     let mut result = message.clone();
@@ -681,7 +681,7 @@ pub(super) fn media_refs(
     forced: &[crate::runner::descriptor::Payload],
 ) -> Result<Value, String> {
     let mut served = cortexkit_role_llm_runner::read::descriptors::media_refs(message, forced)?;
-    if harness == crate::opencode2::HARNESS {
+    if harness == crate::runner::host::OPENCODE2 {
         unrecorded_opencode2_media(message, forced, &mut served)?;
     }
     Ok(served)
@@ -775,7 +775,7 @@ mod tests {
     /// take it. Only OpenCode 2 sessions take a text file whatever their model lists.
     #[test]
     fn an_opencode2_model_takes_a_text_file_whatever_input_kinds_it_lists() {
-        let opencode2 = crate::opencode2::HARNESS;
+        let opencode2 = crate::runner::host::OPENCODE2;
         let text_only = opencode2_input(&["text"]);
         let images = opencode2_input(&["text", "image"]);
         for input in [&text_only, &images, &HeadInput::new("no")] {
@@ -799,7 +799,7 @@ mod tests {
             code(check_model(
                 &text_only,
                 "text/plain",
-                crate::pi_head::HARNESS
+                crate::runner::host::PI
             )),
             unsupported
         );

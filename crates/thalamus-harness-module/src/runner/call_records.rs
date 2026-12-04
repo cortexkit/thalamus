@@ -489,7 +489,7 @@ mod tests {
             .write("s", |tx| {
                 results_stored(
                     tx,
-                    store::entry_codec::for_harness(crate::opencode2::HARNESS)?,
+                    store::entry_codec::for_harness(crate::runner::host::OPENCODE2)?,
                     &opencode2,
                     now,
                 )?;

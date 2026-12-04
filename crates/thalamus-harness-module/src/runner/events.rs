@@ -205,7 +205,7 @@ fn runs_changed(session_ref: &str) -> Error {
 }
 
 fn is_pi_promoted_steer(session: &SessionRecord, send: &SendRecord) -> bool {
-    session.harness == crate::pi_head::HARNESS
+    session.harness == crate::runner::host::PI
         && send.delivery == "steer"
         && send.ordered.as_ref().is_some_and(|order| order.promoted)
 }
@@ -222,7 +222,7 @@ fn defer_pi_promotion(session_ref: &str, send: &mut SendRecord, now: u64, reason
 }
 
 fn pending_pi_promotions(session: &SessionRecord, sends: &[SendRecord]) -> Vec<(String, String)> {
-    if session.harness != crate::pi_head::HARNESS
+    if session.harness != crate::runner::host::PI
         || !tracing::enabled!(target: "runner", tracing::Level::DEBUG)
     {
         return Vec::new();
@@ -1169,11 +1169,11 @@ impl Runner {
             .store
             .read(session_ref, |tx| tx.live_sends_on(&session.lineage))?;
         let pi_promotions = pending_pi_promotions(&session, &sends);
-        let has_pi_promotion = session.harness == crate::pi_head::HARNESS
+        let has_pi_promotion = session.harness == crate::runner::host::PI
             && sends
                 .iter()
                 .any(|send| is_pi_promoted_steer(&session, send));
-        if session.harness == crate::pi_head::HARNESS
+        if session.harness == crate::runner::host::PI
             && sends.iter().any(|send| {
                 send.ordered
                     .as_ref()
@@ -2425,7 +2425,7 @@ impl Runner {
                 continue;
             }
             let ordered_steer = send.ordered.is_some() && send.delivery == "steer";
-            if session.harness == crate::pi_head::HARNESS
+            if session.harness == crate::runner::host::PI
                 && matches!(receipt.state, ReceiptState::Landed { .. })
             {
                 use crate::pi_head::SteerReply;
@@ -2637,7 +2637,7 @@ impl Runner {
         // On Claude Code, a run held to an output cap whose newest answer the cap cut ends
         // `completed` at the cap: Claude Code asks the model to go on with that answer,
         // which the gateway holds (`gateway::OUTPUT_LIMIT_REACHED`), and stops the turn.
-        let cut_checked = session.harness == crate::claude_code::HARNESS
+        let cut_checked = session.harness == crate::runner::host::CLAUDE_CODE
             && super::run_params::of_session(&session.frozen)
                 .max_output_tokens
                 .is_some();
@@ -2669,7 +2669,7 @@ impl Runner {
                     }
                     let mut latest_user =
                         tx.latest_native_user_mid(&session.lineage, &run.run_id)?;
-                    if latest_user.is_none() && session.harness == crate::pi_head::HARNESS {
+                    if latest_user.is_none() && session.harness == crate::runner::host::PI {
                         // The resumed turn uses the stored prompt without moving its index row.
                         latest_user = tx.pi_resume_of(run)?.map(|resume| resume.mid);
                     }
@@ -3040,7 +3040,7 @@ impl Runner {
                     // their own ending paths.
                     // Pi can stop during backoff without storing an aborted reply. Its
                     // abort report outranks the failure that led to the retry.
-                    let pi_aborted = session.harness == crate::pi_head::HARNESS
+                    let pi_aborted = session.harness == crate::runner::host::PI
                         && matches!(
                             host_endings.get(&run.run_id),
                             Some(host::TurnEnding::Interrupted)
@@ -3535,7 +3535,7 @@ impl Runner {
             // The Claude gateway already asks for a smaller view when it reads
             // the upstream refusal body.
             let media = if !super::media_limits::ENABLED
-                || session.harness == crate::claude_code::HARNESS
+                || session.harness == crate::runner::host::CLAUDE_CODE
             {
                 None
             } else {

@@ -38,13 +38,18 @@ pub(super) const MESSAGE_ID: bool = true;
 /// is closed to unknown members, so such a reader would drop the whole event.
 pub(super) const CACHE_CHAIN: bool = true;
 
+/// Whether Claude Code step events use request ids and billing roots name `owner_session`.
+/// Usage steps need both to replace a live hint with the row read from the session file.
+/// Set this to `false` for usage-steps readers older than 0.2.7.
+pub(crate) const STEP_KEY_AND_OWNER_SESSION: bool = true;
+
 /// Unpublished step events and the wire switches as they stood when the store transaction
 /// began, so every event in the transaction has the same shape.
 pub(super) struct HintQueue {
     pub pending: std::cell::RefCell<Vec<StagedHint>>,
     /// [`MESSAGE_ID`].
     pub message_id: bool,
-    /// [`crate::claude_code::billing::STEP_KEY_AND_OWNER_SESSION`].
+    /// [`STEP_KEY_AND_OWNER_SESSION`].
     pub claude_code_step_key: bool,
     /// [`CACHE_CHAIN`].
     pub cache_chain: bool,
@@ -137,7 +142,7 @@ pub(super) fn notice(
         step,
         cache,
         MESSAGE_ID,
-        crate::claude_code::billing::STEP_KEY_AND_OWNER_SESSION,
+        STEP_KEY_AND_OWNER_SESSION,
         causes::Facts::default(),
     )
 }
@@ -220,7 +225,7 @@ pub(super) fn notice_with_switches(
     }
     // Claude Code doesn't attach this billing report to its hint. An absent `cache`
     // means unknown, not a failure. The other hosts' facts already passed Report::check().
-    if session.harness != crate::claude_code::HARNESS {
+    if session.harness != crate::runner::host::CLAUDE_CODE {
         hint.cache = cache;
     }
     let events_ref = hint.session_ref.clone();
@@ -261,7 +266,7 @@ fn step_key(
     .flatten()
     .any(|count| count > 0);
     if claude_code_step_key
-        && session.harness == crate::claude_code::HARNESS
+        && session.harness == crate::runner::host::CLAUDE_CODE
         && !step.facts.errored
         && has_usage
     {
@@ -296,7 +301,7 @@ pub(super) fn harness_step_ref(
     row: &Value,
     mid: &str,
 ) -> Result<String, &'static str> {
-    if harness != crate::pi_head::HARNESS {
+    if harness != crate::runner::host::PI {
         return Ok(mid.to_owned());
     }
     let message = &row["message"];
@@ -359,7 +364,7 @@ fn host_step(harness: &str, row: &Value, facts: &EntryFacts, cancelled: bool) ->
         // OpenCode 2 stamps an assistant row when its model call starts (`time.created`)
         // and when the step ends (`time.completed`), and marks a step it stopped with
         // `error: {type: "aborted"}`.
-        crate::opencode2::HARNESS => Some(HostStep {
+        crate::runner::host::OPENCODE2 => Some(HostStep {
             started_at_ms: row["time"]["created"].as_u64()?,
             finished_at_ms: row["time"]["completed"].as_u64()?,
             terminal_status: ending(row["error"]["type"] == "aborted"),
@@ -367,12 +372,12 @@ fn host_step(harness: &str, row: &Value, facts: &EntryFacts, cancelled: bool) ->
         // Pi stamps an assistant message as its model call starts (`message.timestamp`, in
         // milliseconds) and writes its journal entry as the message ends (`timestamp`),
         // with the step's ending in `stopReason`.
-        crate::pi_head::HARNESS => Some(HostStep {
+        crate::runner::host::PI => Some(HostStep {
             started_at_ms: row["message"]["timestamp"].as_u64()?,
             finished_at_ms: super::read::pi_entry_time(row)?,
             terminal_status: ending(row["message"]["stopReason"] == "aborted"),
         }),
-        crate::claude_code::HARNESS => {
+        crate::runner::host::CLAUDE_CODE => {
             use crate::bridge::shim_v4::StepEnding;
             let timing = facts.step_timing.as_ref()?;
             Some(HostStep {
@@ -410,7 +415,7 @@ fn host_counts(
 ) -> cortexkit_role_llm_runner::run::StepUsage {
     // The caller already obtained timing from `host_step`, which recognizes only
     // OpenCode 2, Pi and Claude Code.
-    if harness != crate::opencode2::HARNESS {
+    if harness != crate::runner::host::OPENCODE2 {
         return usage;
     }
     let tokens = &row["tokens"];
@@ -450,7 +455,7 @@ fn host_counts(
 fn finish_reason(harness: &str, facts: &EntryFacts) -> Option<String> {
     // Claude Code's synthetic error row has a stop_reason of its own, not one the
     // provider reported. A failed or stopped request has no known finish reason.
-    if harness == crate::claude_code::HARNESS && facts.errored {
+    if harness == crate::runner::host::CLAUDE_CODE && facts.errored {
         return None;
     }
     let source = super::store::entry_codec::for_harness(harness)

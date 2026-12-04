@@ -881,7 +881,7 @@ impl Runner {
             .ok_or("the session's harness has no serializer")?;
         for entry in indexed {
             let row = &rows[&entry.mid];
-            let body = if session.harness == crate::claude_code::HARNESS {
+            let body = if session.harness == crate::runner::host::CLAUDE_CODE {
                 &row["message"]
             } else {
                 row
@@ -1201,7 +1201,7 @@ impl Runner {
         // Claude Code serves a message as the body a model request carried it in, not as
         // the row its compaction maps: those rows come from the session file's journal,
         // read for these messages alone.
-        if session.harness == crate::claude_code::HARNESS {
+        if session.harness == crate::runner::host::CLAUDE_CODE {
             let wanted: Vec<&str> = mids.iter().map(String::as_str).collect();
             let rows = host
                 .transcript_rows(&session.key, &handle.id, &wanted)
@@ -1287,7 +1287,7 @@ fn unanswered(
     order: &BTreeMap<u64, String>,
     rows: &HashMap<String, Value>,
 ) -> Vec<(u64, usize)> {
-    if harness != "pi" && harness != crate::claude_code::HARNESS {
+    if harness != "pi" && harness != crate::runner::host::CLAUDE_CODE {
         return Vec::new();
     }
     let read: Vec<Value> = order.values().map(|mid| rows[mid].clone()).collect();
@@ -1339,7 +1339,7 @@ impl<'a> Results<'a> {
                 }
                 Self::Pi(crate::neutral::pi::results_in_runs(runs))
             }
-            crate::claude_code::HARNESS => {
+            crate::runner::host::CLAUDE_CODE => {
                 Self::ClaudeCode(crate::neutral::claude_code::results(read))
             }
             _ => Self::Within,
@@ -1370,9 +1370,11 @@ fn map_one(
     results: &Results<'_>,
 ) -> Result<Option<Entry>, Why> {
     let mapped = match (harness, results) {
-        (crate::opencode2::HARNESS, _) => crate::neutral::opencode2::entry(0, row, ordinal, known),
+        (crate::runner::host::OPENCODE2, _) => {
+            crate::neutral::opencode2::entry(0, row, ordinal, known)
+        }
         ("pi", Results::Pi(results)) => crate::neutral::pi::entry(0, row, ordinal, known, results),
-        (crate::claude_code::HARNESS, Results::ClaudeCode(results)) => {
+        (crate::runner::host::CLAUDE_CODE, Results::ClaudeCode(results)) => {
             crate::neutral::claude_code::entry(0, row, ordinal, known, results)
         }
         _ => return Err("no entry mapping for the session's harness"),

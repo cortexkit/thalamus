@@ -101,7 +101,7 @@ pub(super) fn queue(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<usize> {
         "INSERT OR IGNORE INTO harness_runner_media_backfill(session_ref)
          SELECT session_ref FROM harness_runner_session
          WHERE json_extract(record,'$.harness')=?1 AND json_extract(record,'$.expired_at') IS NULL",
-        [crate::opencode2::HARNESS],
+        [crate::runner::host::OPENCODE2],
     )?;
     let pending: bool = tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM harness_runner_media_backfill)",
@@ -122,7 +122,7 @@ pub(super) fn queue(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<usize> {
 /// images, which an earlier start already had the pass check. A session still on the
 /// list keeps where it stands. Returns how many messages were named.
 pub(super) fn queue_part_digests(tx: &rusqlite::Transaction<'_>) -> rusqlite::Result<usize> {
-    let named = tx.execute(PART_DIGEST_CANDIDATES, [crate::opencode2::HARNESS])?;
+    let named = tx.execute(PART_DIGEST_CANDIDATES, [crate::runner::host::OPENCODE2])?;
     let queued = tx.execute(
         "INSERT OR IGNORE INTO harness_runner_media_backfill(session_ref, scanned)
          SELECT DISTINCT session_ref, 1 FROM harness_runner_media_backfill_candidate",

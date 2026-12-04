@@ -16,7 +16,7 @@ impl Runner {
         entries: &mut [Entry],
         base: Option<&WindowBase>,
     ) -> Result<bool, Refusal> {
-        let opencode = session.harness == crate::opencode2::HARNESS;
+        let opencode = session.harness == crate::runner::host::OPENCODE2;
         if !super::marks_omitted_parts(&session.harness) {
             return Ok(false);
         }

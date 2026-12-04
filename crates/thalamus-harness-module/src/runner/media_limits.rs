@@ -504,7 +504,7 @@ fn native_media<'a>(
         |block: &'a Value, field: &str| block[field].as_str().and_then(neutral::media::decode);
     let at = |content: &'a Value, at: usize| content.as_array()?.get(at);
     let (mime, bytes, view_part) = match (harness, location) {
-        (crate::opencode2::HARNESS, Location::Media(index)) => {
+        (crate::runner::host::OPENCODE2, Location::Media(index)) => {
             let (at, file) = opencode_file(row, index)?;
             (
                 file["mime"].as_str()?,
@@ -512,7 +512,7 @@ fn native_media<'a>(
                 format!("file:{at}"),
             )
         }
-        (crate::opencode2::HARNESS, Location::Call(call, index)) => {
+        (crate::runner::host::OPENCODE2, Location::Call(call, index)) => {
             let (tool_at, tool) = row["content"]
                 .as_array()?
                 .iter()
@@ -532,7 +532,7 @@ fn native_media<'a>(
                 .and_then(neutral::media::decode);
             (mime, bytes, tool_at.to_string())
         }
-        (crate::pi_head::HARNESS, location) => {
+        (crate::runner::host::PI, location) => {
             let (block, view_part) = match location {
                 Location::Media(index) => {
                     let (at, block) = row["message"]["content"]
@@ -550,7 +550,7 @@ fn native_media<'a>(
             }
             (block["mimeType"].as_str()?, data(block, "data"), view_part)
         }
-        (crate::claude_code::HARNESS, location) => {
+        (crate::runner::host::CLAUDE_CODE, location) => {
             let (block, view_part) = match location {
                 Location::Media(index) => {
                     let (at, block) =
@@ -582,8 +582,8 @@ fn claude_media(block: &Value, part: String) -> Option<(&str, Option<Content>, S
 
 fn native_calls<'a>(harness: &str, row: &'a Value) -> impl Iterator<Item = &'a str> {
     let kind = match harness {
-        crate::pi_head::HARNESS => Some("toolCall"),
-        crate::claude_code::HARNESS => Some("tool_use"),
+        crate::runner::host::PI => Some("toolCall"),
+        crate::runner::host::CLAUDE_CODE => Some("tool_use"),
         _ => None,
     };
     row["message"]["content"]
@@ -605,17 +605,17 @@ fn is_finished_reply(harness: &str, row: &Value) -> bool {
         return false;
     }
     match harness {
-        crate::opencode2::HARNESS => {
+        crate::runner::host::OPENCODE2 => {
             row["type"] == "assistant" && row["time"]["completed"].is_u64()
         }
-        crate::pi_head::HARNESS => {
+        crate::runner::host::PI => {
             row["message"]["role"] == "assistant"
                 && matches!(
                     row["message"]["stopReason"].as_str(),
                     Some("stop" | "length" | "toolUse")
                 )
         }
-        crate::claude_code::HARNESS => {
+        crate::runner::host::CLAUDE_CODE => {
             row["role"] == "assistant" && row["message"]["content"].is_array()
         }
         _ => false,
@@ -829,7 +829,7 @@ mod tests {
             json!(replacements(
                 &MediaFacts::default(),
                 &ask,
-                history.candidates(&ask, crate::opencode2::HARNESS)
+                history.candidates(&ask, crate::runner::host::OPENCODE2)
             ))
         };
         let first = run(build(1));
@@ -881,7 +881,7 @@ mod tests {
             json!(replacements(
                 &MediaFacts::default(),
                 &ask,
-                history.candidates(&ask, crate::claude_code::HARNESS)
+                history.candidates(&ask, crate::runner::host::CLAUDE_CODE)
             ))
         };
         let correct = run(ask(format!("{:x}", Sha256::digest(b"one"))));
@@ -910,7 +910,7 @@ mod tests {
         }))
         .unwrap();
         assert!(!ask.rides());
-        assert!(!history.candidates(&ask, crate::opencode2::HARNESS)[0].answered);
+        assert!(!history.candidates(&ask, crate::runner::host::OPENCODE2)[0].answered);
         for (facts, reason) in [
             (
                 MediaFacts {
@@ -937,7 +937,7 @@ mod tests {
             let result = json!(replacements(
                 &facts,
                 &ask,
-                history.candidates(&ask, crate::opencode2::HARNESS)
+                history.candidates(&ask, crate::runner::host::OPENCODE2)
             ));
             assert_eq!(result["media_replacements"][0]["reason"], reason);
         }

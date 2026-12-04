@@ -87,7 +87,7 @@ impl Runner {
         let session_ref = binding.session_ref()?;
         // Read Pi's installed order and the plan generation together with respect to
         // its install confirmation, including for readers woken by `plan_applied`.
-        let guard = if binding.harness() == crate::pi_head::HARNESS {
+        let guard = if binding.harness() == crate::runner::host::PI {
             Some(self.lock(&session_ref).await)
         } else {
             None
@@ -235,7 +235,7 @@ fn plan_tools(
         .and_then(Value::as_array)
         .map(Vec::as_slice)
         .unwrap_or_default();
-    let definitions: Vec<_> = if session.harness == crate::pi_head::HARNESS {
+    let definitions: Vec<_> = if session.harness == crate::runner::host::PI {
         let order = pi_order.ok_or_else(pi_order_unrecorded)?;
         let synthetic = cortexkit_role_llm_runner::structured_output::SUBMIT_RESULT_TOOL;
         if session.launch.private_host_paths.is_some()

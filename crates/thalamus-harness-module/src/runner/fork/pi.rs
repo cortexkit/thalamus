@@ -503,7 +503,7 @@ impl Runner {
 
     /// The Pi host's forks.
     fn pi_forks(&self) -> Option<&Arc<Forks>> {
-        self.fork_host(crate::pi_head::HARNESS)
+        self.fork_host(crate::runner::host::PI)
             .map(|host| host.forks())
     }
 
@@ -527,7 +527,7 @@ impl Runner {
     fn pi_tool_flight(&self, reference: &str, value: &Value) -> Option<Arc<Flight>> {
         let fork_id = value["fork_id"].as_str()?;
         let run_id = value["run_id"].as_str()?;
-        let flight = self.fork_run_flight(crate::pi_head::HARNESS, fork_id, run_id)?;
+        let flight = self.fork_run_flight(crate::runner::host::PI, fork_id, run_id)?;
         let run = flight.tool_run.get()?;
         (flight.session_ref == reference && run.is_live(fork_id, run_id)).then_some(flight)
     }
@@ -600,7 +600,7 @@ impl Runner {
         match self.pi_fork_admit(&flight).await {
             Ok(()) if !*flight.stop.borrow() => {
                 #[cfg(test)]
-                if let Some(host) = self.fork_host(crate::pi_head::HARNESS) {
+                if let Some(host) = self.fork_host(crate::runner::host::PI) {
                     host.forks().observe_effort_handoff(&flight.step);
                 }
                 flight.step.clone()
@@ -653,7 +653,7 @@ impl Runner {
         let Some(flight) = self.pi_tool_flight(reference, value) else {
             return json!({"refused": NOT_WAITING});
         };
-        let harness = crate::pi_head::HARNESS;
+        let harness = crate::runner::host::PI;
         let grant = self
             .fork_step_for(harness, &flight.fork_id, &flight.run_id)
             .await;
@@ -689,7 +689,7 @@ impl Runner {
         let (provider, model) = message_model(message, &fork.model);
         let payer = self.pi_fork_payer(&fork, &flight, message, provider, model);
         let recorded = self.fork_step_report(
-            crate::pi_head::HARNESS,
+            crate::runner::host::PI,
             &flight.fork_id,
             &flight.run_id,
             step,
@@ -738,7 +738,7 @@ impl Runner {
         });
         let outcome = self
             .fork_tool_execute(
-                crate::pi_head::HARNESS,
+                crate::runner::host::PI,
                 &flight.fork_id,
                 &flight.run_id,
                 step,

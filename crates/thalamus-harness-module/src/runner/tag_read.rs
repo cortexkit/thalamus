@@ -66,7 +66,7 @@ fn numbers_unknown_tag() -> Refusal {
 /// (`call_identity`). `None` for a key of any other shape, which this module never
 /// gave one of the session's calls.
 fn call_message<'a>(session: &SessionRecord, key: &'a str) -> Option<(&'a str, &'a str)> {
-    let rest = if session.harness == crate::pi_head::HARNESS {
+    let rest = if session.harness == crate::runner::host::PI {
         key.strip_prefix(session.session.as_str())?
             .strip_prefix('/')?
     } else {
@@ -124,7 +124,7 @@ impl Runner {
             .snapshot(&session_ref, |tx| {
                 let keys = super::call_identity::CallKeys::of(&session);
                 let index = super::call_identity::index_of(tx);
-                let keyed = if session.harness == crate::pi_head::HARNESS {
+                let keyed = if session.harness == crate::runner::host::PI {
                     keys.pi_named(&index, call_mid, call_id)?
                 } else {
                     keys.derived(&index, call_mid, key.to_owned())?
@@ -197,7 +197,7 @@ impl Runner {
             // Claude Code forwards unnumbered requests until a compaction provider is
             // attached. Its numbered requests record every assignment before forwarding,
             // so numbering the file later would invent a citation the call never saw.
-            None if session.harness == crate::claude_code::HARNESS => {
+            None if session.harness == crate::runner::host::CLAUDE_CODE => {
                 let stretches = self
                     .store
                     .snapshot(&session_ref, |tx| tx.numbers_unknown(&session.lineage))?;

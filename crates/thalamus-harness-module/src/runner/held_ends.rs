@@ -71,12 +71,12 @@ impl HeldHost {
         content: Option<&store::harness_content::ContentLocator>,
     ) -> bool {
         match self {
-            Self::Opencode2 => harness == crate::opencode2::HARNESS,
+            Self::Opencode2 => harness == crate::runner::host::OPENCODE2,
             Self::Opencode2Server { holder_id, root } => {
-                crate::opencode2::holder_of_session(harness, content, root) == Some(*holder_id)
+                host::holder_of_session(harness, content, root) == Some(*holder_id)
             }
             Self::PiHead(file) => {
-                harness == crate::pi_head::HARNESS
+                harness == crate::runner::host::PI
                     && matches!(
                         content,
                         Some(store::harness_content::ContentLocator::Pi { file: held, .. })

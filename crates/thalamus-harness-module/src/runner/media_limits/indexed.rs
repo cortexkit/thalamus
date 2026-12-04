@@ -97,7 +97,7 @@ fn tool_media<'a>(
     at: usize,
 ) -> Option<(&'a str, Option<Content>, String)> {
     let message = &row["message"];
-    if harness == crate::pi_head::HARNESS {
+    if harness == crate::runner::host::PI {
         if message["role"] != "toolResult" || message["toolCallId"] != call {
             return None;
         }
@@ -171,7 +171,7 @@ impl Runner {
                 is_finished_reply(&session.harness, &row.value),
             );
             let mut wants = Vec::new();
-            let external_tools = session.harness != crate::opencode2::HARNESS;
+            let external_tools = session.harness != crate::runner::host::OPENCODE2;
             let calls = external_tools
                 .then(|| native_calls(&session.harness, &row.value).collect::<HashSet<_>>());
             for &(index, item) in items {
@@ -192,7 +192,7 @@ impl Runner {
             if wants.is_empty() {
                 continue;
             }
-            let pi = session.harness == crate::pi_head::HARNESS;
+            let pi = session.harness == crate::runner::host::PI;
             let count = if pi {
                 calls.as_ref().map_or(0, HashSet::len)
             } else {

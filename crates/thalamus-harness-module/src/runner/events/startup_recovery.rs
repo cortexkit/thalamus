@@ -148,7 +148,7 @@ impl Runner {
         session = self
             .repair_restored(session_ref, session, &mut _guard)
             .await?;
-        if session.harness == crate::pi_head::HARNESS {
+        if session.harness == crate::runner::host::PI {
             self.store
                 .write(session_ref, |tx| tx.prune_stored_pi_live_calls())?;
         }
@@ -174,7 +174,7 @@ impl Runner {
             return Ok(());
         }
         if self.resume_after_restart() {
-            if session.harness == crate::claude_code::HARNESS {
+            if session.harness == crate::runner::host::CLAUDE_CODE {
                 // This host sends its requests through a gateway that died with the old
                 // module. Unlike a held host, its in-flight request cannot survive.
                 self.seal_session_restart_locked(session_ref, RUNNER_CRASH)?;

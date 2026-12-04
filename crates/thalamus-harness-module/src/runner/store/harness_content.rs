@@ -39,8 +39,8 @@ impl ContentLocator {
         match self {
             Self::Opencode { .. } => "opencode",
             Self::Pi { .. } => "pi",
-            Self::Opencode2 { .. } => crate::opencode2::HARNESS,
-            Self::ClaudeCode { .. } => crate::claude_code::HARNESS,
+            Self::Opencode2 { .. } => crate::runner::host::OPENCODE2,
+            Self::ClaudeCode { .. } => crate::runner::host::CLAUDE_CODE,
         }
     }
 

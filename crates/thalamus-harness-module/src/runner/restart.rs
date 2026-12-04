@@ -407,7 +407,7 @@ impl Runner {
                     .clone();
                 let awaiting_step = restart.awaiting_step;
                 tx.put_run_state(&run.run_id, &run)?;
-                if session.harness == crate::opencode2::HARNESS {
+                if session.harness == crate::runner::host::OPENCODE2 {
                     let mut stored = tx
                         .session::<SessionRecord>()?
                         .ok_or(rusqlite::Error::InvalidQuery)?;
@@ -573,7 +573,7 @@ pub(super) fn exclude_unrun_pi_reply(
             .is_some_and(|restart| restart.since_ms.is_some())
     }) || !tx
         .session::<SessionRecord>()?
-        .is_some_and(|session| session.harness == crate::pi_head::HARNESS)
+        .is_some_and(|session| session.harness == crate::runner::host::PI)
         || tx.has_calls_of_reply(prefix)?
     {
         return Ok(());

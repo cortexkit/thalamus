@@ -185,13 +185,13 @@ impl Runner {
         source: &dyn plan::HeadPlanSource,
         request: &crate::pi_head::OpenRequest,
     ) -> Result<(String, Value), Refusal> {
-        if !self.hosts.contains_key(crate::pi_head::HARNESS) {
+        if !self.hosts.contains_key(crate::runner::host::PI) {
             return Err(Refusal::invalid("harness"));
         }
         let reference =
             cortexkit_role_llm_runner::session_ref(&cortexkit_role_llm_runner::SessionIdentity {
                 runner: crate::MODULE_ID,
-                harness: crate::pi_head::HARNESS,
+                harness: crate::runner::host::PI,
                 session: &request.session_id,
             });
         let _gate = self.send_gate(&reference).await;
@@ -256,7 +256,7 @@ impl Runner {
                         &selected.plan,
                         self.implements_compaction_for("pi"),
                         super::GROUPS_PI,
-                        self.declares_cache_policy(crate::pi_head::HARNESS),
+                        self.declares_cache_policy(crate::runner::host::PI),
                     )?;
                     // Check the scoped plan's `yields` grants before fetching or storing
                     // the plan.
@@ -273,7 +273,7 @@ impl Runner {
                         )
                     })?;
                     let bind = crate::native_tools::SessionBind::new(
-                        crate::pi_head::HARNESS,
+                        crate::runner::host::PI,
                         &request.session_id,
                     );
                     let admitted =

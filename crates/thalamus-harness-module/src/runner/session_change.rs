@@ -2125,7 +2125,7 @@ impl Runner {
             }
             return Ok(applied);
         }
-        if session.harness == crate::pi_head::HARNESS {
+        if session.harness == crate::runner::host::PI {
             // Putting the old tool set back can change its order: Pi appends re-added names.
             self.pi_tool_orders.lock().unwrap().remove(session_ref);
         }

@@ -86,7 +86,7 @@ impl Runner {
             let actual = crate::neutral::numbered_parts(&entries[at]);
             let expected = high - low + 1;
             if actual != expected {
-                let direction = if session.harness == crate::claude_code::HARNESS {
+                let direction = if session.harness == crate::runner::host::CLAUDE_CODE {
                     "OpenCode 2 to Claude Code"
                 } else {
                     "Claude Code to OpenCode 2"

@@ -146,7 +146,7 @@ impl Runner {
         // must be recorded there ([`Self::remember_sent_request`]), never inferred from
         // this frozen-plan boundary: a step it plans may still be held, and requests it
         // never plans (one left as Claude Code wrote it) would go unrecorded.
-        if session.harness == crate::claude_code::HARNESS {
+        if session.harness == crate::runner::host::CLAUDE_CODE {
             return;
         }
         self.record_request_causes(reference, session, surface, view, |_| Ok(floor));

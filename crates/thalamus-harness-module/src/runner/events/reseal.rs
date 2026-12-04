@@ -195,7 +195,7 @@ impl Runner {
         let session = session.into();
         use std::sync::atomic::Ordering;
         use store::media_backfill::Step;
-        if session.harness != crate::opencode2::HARNESS
+        if session.harness != crate::runner::host::OPENCODE2
             || self.media_backfill_done.load(Ordering::Relaxed)
         {
             return Next::At(None);

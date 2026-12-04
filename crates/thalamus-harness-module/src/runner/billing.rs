@@ -6,9 +6,10 @@
 //! server requires Astrocyte's read watermark to reach `done_at_ms` plus the grace
 //! period. Sessions on the default shared server (the heads server) require a watermark
 //! strictly past `done_at_ms`.
+use super::host::ServerRole;
 use super::store::harness_content::ContentLocator;
 use super::*;
-use crate::{compaction::client::Transport, opencode2::ServerRole};
+use crate::compaction::client::Transport;
 use std::{
     io::Write,
     path::{Path, PathBuf},
@@ -211,7 +212,7 @@ pub(super) struct DeclaredPart {
 }
 
 pub(super) fn declared_part(session: &SessionRecord) -> DeclaredPart {
-    let shared = session.harness == crate::opencode2::HARNESS;
+    let shared = session.harness == crate::runner::host::OPENCODE2;
     DeclaredPart {
         harness: session.harness.clone(),
         native: shared
@@ -359,7 +360,7 @@ impl Billing {
             .collect();
         for (reference, record) in &sessions {
             let session = declared_part(record);
-            if session.harness == crate::opencode2::HARNESS {
+            if session.harness == crate::runner::host::OPENCODE2 {
                 let copy = copies.remove(reference);
                 let server = session
                     .server
@@ -918,7 +919,7 @@ impl Runner {
             // A shared OpenCode 2 session that was never declared done (billing isn't
             // configured, or the store isn't there) keeps its rows: they may hold calls
             // Astrocyte has never read.
-            _ if session.harness == crate::opencode2::HARNESS => Ok(false),
+            _ if session.harness == crate::runner::host::OPENCODE2 => Ok(false),
             // Legacy workers (and folders already gone) have no billing entry.
             _ => Ok(true),
         }

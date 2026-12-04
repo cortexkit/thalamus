@@ -27,12 +27,8 @@ use std::path::{Path, PathBuf};
 /// The roots file's name, in the host's folder.
 pub use billing_roots::ROOTS;
 
-/// Whether a Claude Code step event is keyed by its request id and a roots entry names
-/// `owner_session`. The two change together because the usage feed needs both to replace
-/// a live step row with the row it records from the session file. Set this to `false` to
-/// roll back to the earlier shape (steps keyed by the served message id, roots entries
-/// without the member) for a usage-feed reader older than usage-steps 0.2.7.
-pub(crate) const STEP_KEY_AND_OWNER_SESSION: bool = true;
+// Compatibility export for the crate split; remove when the hosts become crates.
+pub(crate) use crate::runner::step_events::STEP_KEY_AND_OWNER_SESSION;
 
 /// How long after a session became done its folder is kept, even once Astrocyte has
 /// acknowledged reading it.

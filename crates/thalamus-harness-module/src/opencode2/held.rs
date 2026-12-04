@@ -16,8 +16,10 @@ use std::sync::Arc;
 use thalamus_harness_opencode::{http::HolderEndpoint, v2::Client};
 
 /// The holder's host id for the shared OpenCode 2 server.
-pub(crate) const HOST_ID: &str = "opencode2";
-pub(crate) const WORKERS_HOST_ID: &str = "opencode2-workers";
+// Compatibility exports for the crate split; remove when the hosts become crates.
+pub(crate) use crate::runner::host::{
+    OPENCODE2_HOLDER as HOST_ID, OPENCODE2_WORKERS_HOLDER as WORKERS_HOST_ID,
+};
 
 /// An attachment to the shared server's holder.
 pub(crate) struct Held {

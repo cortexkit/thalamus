@@ -101,7 +101,7 @@ mod session_lock;
 pub mod signed_floor;
 mod steer_rows;
 pub(crate) mod step_asks;
-mod step_events;
+pub(crate) mod step_events;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_queue;
 pub(crate) use step_events::causes::Facts as StepCauseFacts;
@@ -1079,11 +1079,11 @@ const CLAUDE_CODE_DELIVERY_MODES: &[&str] = &["tool_result", "turn_system", "ste
 /// OpenCode 2's and Claude Code's for their sessions, and the fallback list, [`GROUPS`],
 /// for any other harness name.
 pub(crate) fn groups_for_harness(harness: &str) -> &'static [&'static str] {
-    if harness == crate::pi_head::HARNESS {
+    if harness == crate::runner::host::PI {
         GROUPS_PI
-    } else if harness == crate::opencode2::HARNESS {
+    } else if harness == crate::runner::host::OPENCODE2 {
         GROUPS_OPENCODE2
-    } else if harness == crate::claude_code::HARNESS {
+    } else if harness == crate::runner::host::CLAUDE_CODE {
         GROUPS_CLAUDE_CODE
     } else {
         GROUPS
@@ -1146,7 +1146,7 @@ fn describe_opencode2_contract(cleared: bool) -> cortexkit_role_llm_runner::desc
         )],
         env!("CARGO_PKG_VERSION"),
     )
-    .with_capabilities(host_groups(crate::opencode2::HARNESS))
+    .with_capabilities(host_groups(crate::runner::host::OPENCODE2))
     .with_max_bytes(MAX_BYTES_DEFAULT, MAX_BYTES_MAXIMUM)
     .with_session_capabilities_from(groups::source::ADMISSION)
     .with_delivery_order_modes(note_taking_delivery_modes(cleared))
@@ -1178,7 +1178,7 @@ fn describe_pi_contract(cleared: bool) -> cortexkit_role_llm_runner::describe::R
         )],
         env!("CARGO_PKG_VERSION"),
     )
-    .with_capabilities(host_groups(crate::pi_head::HARNESS))
+    .with_capabilities(host_groups(crate::runner::host::PI))
     .with_max_bytes(MAX_BYTES_DEFAULT, MAX_BYTES_MAXIMUM)
     .with_session_capabilities_from(groups::source::ADMISSION)
     .with_delivery_order_modes(note_taking_delivery_modes(cleared))
@@ -1208,7 +1208,7 @@ fn describe_claude_code_contract() -> cortexkit_role_llm_runner::describe::RoleD
         )],
         env!("CARGO_PKG_VERSION"),
     )
-    .with_capabilities(host_groups(crate::claude_code::HARNESS))
+    .with_capabilities(host_groups(crate::runner::host::CLAUDE_CODE))
     .with_max_bytes(MAX_BYTES_DEFAULT, MAX_BYTES_MAXIMUM)
     .with_session_capabilities_from(groups::source::ADMISSION)
     .with_delivery_order_modes(
@@ -1233,11 +1233,11 @@ pub(crate) fn delivery_describe_for(
     harness: &str,
     cleared: bool,
 ) -> cortexkit_role_llm_runner::describe::RoleDescribe {
-    if harness == crate::pi_head::HARNESS {
+    if harness == crate::runner::host::PI {
         describe_pi_contract(cleared)
-    } else if harness == crate::opencode2::HARNESS {
+    } else if harness == crate::runner::host::OPENCODE2 {
         describe_opencode2_contract(cleared)
-    } else if harness == crate::claude_code::HARNESS {
+    } else if harness == crate::runner::host::CLAUDE_CODE {
         describe_claude_code_contract()
     } else {
         describe_contract(host::RunLimitSupport::default())
@@ -2279,7 +2279,7 @@ impl Runner {
     /// harness's sessions are served every op this surface recognizes. Which caller may
     /// use them is decided per route at dispatch.
     pub(crate) fn serves_method(&self, harness: &str, method: &str) -> bool {
-        harness != crate::pi_head::HARNESS
+        harness != crate::runner::host::PI
             || OPS_PI.contains(&method)
             || compaction::COMPACTION_RUNNER_OPS.contains(&method)
     }
@@ -2374,7 +2374,7 @@ impl Runner {
             store,
             high_water,
             ledger,
-            BTreeMap::from([(crate::pi_head::HARNESS.into(), host as Arc<dyn host::Host>)]),
+            BTreeMap::from([(crate::runner::host::PI.into(), host as Arc<dyn host::Host>)]),
             plans,
         )
     }
@@ -2678,7 +2678,7 @@ impl Runner {
             };
             let _ = self.opencode2_fork_providers.set(ids);
         }
-        self.set_fork_tools_on(crate::opencode2::HARNESS, config.fork_tools);
+        self.set_fork_tools_on(crate::runner::host::OPENCODE2, config.fork_tools);
     }
 
     /// Host a compaction provider for sessions whose plan names one.
@@ -3308,12 +3308,12 @@ impl Runner {
                 };
                 // A Pi head's caller is told what Pi heads get, whatever other harness this
                 // module also hosts.
-                if binding.harness() == crate::pi_head::HARNESS
-                    && self.hosts.contains_key(crate::pi_head::HARNESS)
+                if binding.harness() == crate::runner::host::PI
+                    && self.hosts.contains_key(crate::runner::host::PI)
                 {
                     let mut description = describe_pi_with(self.turn_system_cleared());
                     if let Some(tools) =
-                        self.fork_tools_description(crate::pi_head::HARNESS, PI_FORK_PROVIDERS)
+                        self.fork_tools_description(crate::runner::host::PI, PI_FORK_PROVIDERS)
                     {
                         description["fork_tools"] = tools;
                         if let Some(capabilities) = description["capabilities"].as_array_mut() {
@@ -3321,17 +3321,17 @@ impl Runner {
                         }
                     }
                     return describe(
-                        self.describe_cache_policy(crate::pi_head::HARNESS, description),
+                        self.describe_cache_policy(crate::runner::host::PI, description),
                     );
                 }
                 // A Claude Code session's caller is told what Claude Code sessions get,
                 // whatever other harness this module also hosts.
-                if binding.harness() == crate::claude_code::HARNESS
-                    && self.hosts.contains_key(crate::claude_code::HARNESS)
+                if binding.harness() == crate::runner::host::CLAUDE_CODE
+                    && self.hosts.contains_key(crate::runner::host::CLAUDE_CODE)
                 {
                     let mut description = describe_claude_code();
                     if let Some(framing) = self.fork_tools_description(
-                        crate::claude_code::HARNESS,
+                        crate::runner::host::CLAUDE_CODE,
                         CLAUDE_CODE_FORK_PROVIDERS,
                     ) {
                         description["capabilities"]
@@ -3343,14 +3343,14 @@ impl Runner {
                     return describe(description);
                 }
                 // The module serving OpenCode 2 sessions describes what they get.
-                if self.hosts.contains_key(crate::opencode2::HARNESS) {
+                if self.hosts.contains_key(crate::runner::host::OPENCODE2) {
                     let mut description = describe_opencode2_with(self.turn_system_cleared());
                     let mut providers = OPENCODE2_FORK_PROVIDERS.to_vec();
                     if let Some(configured) = self.opencode2_fork_providers.get() {
                         providers.extend(configured.iter().map(String::as_str));
                     }
                     if let Some(framing) =
-                        self.fork_tools_description(crate::opencode2::HARNESS, &providers)
+                        self.fork_tools_description(crate::runner::host::OPENCODE2, &providers)
                     {
                         if let Some(capabilities) = description["capabilities"].as_array_mut() {
                             capabilities.push(json!("fork_tools"));
@@ -3358,7 +3358,7 @@ impl Runner {
                         description["fork_tools"] = framing;
                     }
                     return describe(
-                        self.describe_cache_policy(crate::opencode2::HARNESS, description),
+                        self.describe_cache_policy(crate::runner::host::OPENCODE2, description),
                     );
                 }
                 // Advertised limits must be enforced by every registered host.

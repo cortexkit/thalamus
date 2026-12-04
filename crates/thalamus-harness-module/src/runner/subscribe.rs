@@ -597,8 +597,8 @@ impl Runner {
                         event["event"]["call_key"] = json!(key);
                     }
                 }
-                let pi = harness == crate::pi_head::HARNESS;
-                let claude_code = harness == crate::claude_code::HARNESS;
+                let pi = harness == crate::runner::host::PI;
+                let claude_code = harness == crate::runner::host::CLAUDE_CODE;
                 let mid = event["event"]["mid"]
                     .as_str()
                     .unwrap_or_default()
@@ -1505,8 +1505,8 @@ fn record_canonical(
             // `schema_pin`, the digest of the tool definition the call was dispatched
             // against, and, only on a call a moved session imported, `call_carrier`, naming
             // the runner whose key the call keeps.
-            let opencode2 = harness == crate::opencode2::HARNESS;
-            let pi = harness == crate::pi_head::HARNESS;
+            let opencode2 = harness == crate::runner::host::OPENCODE2;
+            let pi = harness == crate::runner::host::PI;
             let call_key = if call.is_empty() {
                 None
             } else if pi {
@@ -2740,12 +2740,18 @@ mod display_state_tests {
                         .expect("the send's run is active");
                     record_canonical(
                         tx,
-                        crate::opencode2::HARNESS,
+                        crate::runner::host::OPENCODE2,
                         &json!({"type":"message_started", "mid":"reply"}),
                         Some("assistant"),
                         1,
                     )?;
-                    record_canonical(tx, crate::opencode2::HARNESS, &start, Some("assistant"), 2)?;
+                    record_canonical(
+                        tx,
+                        crate::runner::host::OPENCODE2,
+                        &start,
+                        Some("assistant"),
+                        2,
+                    )?;
                     assert_eq!(tx.live_tool_ids(&run.run_id)?.len(), 1);
                     Ok(run.run_id)
                 })

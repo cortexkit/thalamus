@@ -250,7 +250,7 @@ impl ForkHost for ClaudeCodeHost {
             #[cfg(feature = "test-support")]
             test_fork_id: Some(&fork.fork_id),
             effort: runner.fork_effort_hint(
-                crate::claude_code::HARNESS,
+                crate::runner::host::CLAUDE_CODE,
                 &json!({"providerID": PROVIDER, "id": base.model()}),
                 effort::level(&flight.step["effort"]),
             ),
@@ -338,7 +338,7 @@ pub(crate) struct ToolAsk<'a> {
 impl ToolAsk<'_> {
     pub(crate) fn base(&self, generation: Option<u64>) {
         self.runner.fork_tool_base(
-            crate::claude_code::HARNESS,
+            crate::runner::host::CLAUDE_CODE,
             &self.flight.fork_id,
             &self.flight.run_id,
             generation,
@@ -349,7 +349,7 @@ impl ToolAsk<'_> {
         let answer = self
             .runner
             .fork_step_for(
-                crate::claude_code::HARNESS,
+                crate::runner::host::CLAUDE_CODE,
                 &self.flight.fork_id,
                 &self.flight.run_id,
             )
@@ -366,7 +366,7 @@ impl ToolAsk<'_> {
 
     pub(crate) fn report(&self, step: u64, sent: &ForkSent) -> Result<bool, Refusal> {
         self.runner.fork_step_report(
-            crate::claude_code::HARNESS,
+            crate::runner::host::CLAUDE_CODE,
             &self.flight.fork_id,
             &self.flight.run_id,
             step,
@@ -388,7 +388,7 @@ impl ToolAsk<'_> {
     ) -> crate::native_tools::Outcome {
         self.runner
             .fork_tool_execute(
-                crate::claude_code::HARNESS,
+                crate::runner::host::CLAUDE_CODE,
                 &self.flight.fork_id,
                 &self.flight.run_id,
                 step,
@@ -455,7 +455,8 @@ fn payer_row(fork: &ForkRecord, run_id: &str, sent: &ForkSent) -> Row {
     fork_answer_row(
         fork,
         ForkBill {
-            harness: crate::payer::feed_name(crate::claude_code::HARNESS).unwrap_or("claude-code"),
+            harness: crate::payer::feed_name(crate::runner::host::CLAUDE_CODE)
+                .unwrap_or("claude-code"),
             run_id,
             provider: PROVIDER,
             model: &sent.model,

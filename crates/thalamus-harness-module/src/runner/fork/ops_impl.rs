@@ -115,7 +115,7 @@ impl Runner {
         };
         // A Claude base can still be published while prepare is waiting for its file
         // writer. Publish the claim before making the row visible to retirement.
-        let publishing = if binding.harness() == crate::claude_code::HARNESS {
+        let publishing = if binding.harness() == crate::runner::host::CLAUDE_CODE {
             let runner = self
                 .self_ref
                 .upgrade()
@@ -389,7 +389,7 @@ impl Runner {
             }
         } else if matches!(
             binding.harness(),
-            crate::claude_code::HARNESS | crate::pi_head::HARNESS
+            crate::runner::host::CLAUDE_CODE | crate::runner::host::PI
         ) && self.fork_of_caller(binding, &fork.fork_id).is_err()
         {
             // A revocation before the flight was published had no stop handle to signal.
@@ -929,7 +929,7 @@ impl Runner {
             flight.effort_sent();
         }
         #[cfg(test)]
-        if let Some(host) = self.fork_host(crate::opencode2::HARNESS) {
+        if let Some(host) = self.fork_host(crate::runner::host::OPENCODE2) {
             host.forks().observe_effort_handoff(&answer);
         }
         answer
@@ -982,7 +982,7 @@ impl Runner {
         }
         let mut surface = self.surface_in_effect(head).await?;
         surface["managed"] = json!(true);
-        if session.harness == crate::pi_head::HARNESS {
+        if session.harness == crate::runner::host::PI {
             self.answer_message_exclusions(head, &mut surface)?;
         }
         match self.plan_in_force(head).await? {
@@ -1234,7 +1234,7 @@ impl Runner {
             if let Some(flight) = host.forks().flying(fork_id) {
                 if let Some(run) = flight.tool_run.get() {
                     run.close(tools::RunClose::Stopped);
-                } else if harness == crate::pi_head::HARNESS {
+                } else if harness == crate::runner::host::PI {
                     flight.stop.send_replace(true);
                 }
             }

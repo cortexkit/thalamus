@@ -731,7 +731,7 @@ impl Runner {
         usage: StepUsage,
         payer: Option<Row>,
     ) -> Result<bool, Refusal> {
-        if harness == crate::opencode2::HARNESS && payer.is_some() {
+        if harness == crate::runner::host::OPENCODE2 && payer.is_some() {
             return Err(Refusal::invalid("payer"));
         }
         let Some(flight) = self.fork_run_flight(harness, fork_id, run_id) else {

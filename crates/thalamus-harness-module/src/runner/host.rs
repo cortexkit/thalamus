@@ -13,6 +13,52 @@ use thalamus_harness::{
     read_surface::{ReadError, Usage},
 };
 
+pub const CLAUDE_CODE: &str = "claude-code";
+pub const OPENCODE2: &str = "opencode2";
+pub const PI: &str = "pi";
+
+pub(crate) const OPENCODE2_HOLDER: &str = "opencode2";
+pub(crate) const OPENCODE2_WORKERS_HOLDER: &str = "opencode2-workers";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ServerRole {
+    Heads,
+    Workers,
+}
+
+impl ServerRole {
+    pub(crate) fn holder_id(self) -> &'static str {
+        match self {
+            Self::Heads => OPENCODE2_HOLDER,
+            Self::Workers => OPENCODE2_WORKERS_HOLDER,
+        }
+    }
+
+    // The HostHandle id and the folder name are both persisted.
+    pub(crate) fn handle_id(self) -> &'static str {
+        match self {
+            Self::Heads => "opencode2-server",
+            Self::Workers => "opencode2-worker-server",
+        }
+    }
+}
+
+pub(super) fn holder_of_session(
+    harness: &str,
+    content: Option<&super::store::harness_content::ContentLocator>,
+    root: &std::path::Path,
+) -> Option<&'static str> {
+    let Some(super::store::harness_content::ContentLocator::Opencode2 { server, .. }) =
+        content.filter(|_| harness == OPENCODE2)
+    else {
+        return None;
+    };
+    [ServerRole::Heads, ServerRole::Workers]
+        .into_iter()
+        .find(|role| server == root.join(role.handle_id()).to_string_lossy().as_ref())
+        .map(ServerRole::holder_id)
+}
+
 #[derive(Debug)]
 pub enum HandoverError {
     HostNotReady,

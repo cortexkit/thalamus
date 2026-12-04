@@ -263,7 +263,7 @@ impl Tx<'_> {
         // with no visible output and merges the prompt into an unattributed host row.
         // Its completed result still needs an assistant, not a reference to that user row.
         let observed_start =
-            session.harness == crate::claude_code::HARNESS && run.started_at.is_some();
+            session.harness == crate::runner::host::CLAUDE_CODE && run.started_at.is_some();
         if facts
             .as_ref()
             .is_some_and(|facts| facts.final_assistant.is_some())
@@ -287,17 +287,17 @@ impl Tx<'_> {
             .max(1);
         let marker = crate::runner::request_rides::RUNNER_ENTRY_KEY;
         let value = match session.harness.as_str() {
-            crate::opencode2::HARNESS => json!({
+            crate::runner::host::OPENCODE2 => json!({
                 "id":mid,"type":"assistant","time":{"created":at,"completed":at},
                 "finish":"stop","content":[],"metadata":{marker:true}
             }),
-            crate::pi_head::HARNESS => json!({
+            crate::runner::host::PI => json!({
                 "type":"message","id":mid,"parentId":null,
                 "timestamp":super::entry_codec::pi::timestamp(at),
                 "message":{"role":"assistant","content":[],"stopReason":"stop","timestamp":at},
                 marker:true
             }),
-            crate::claude_code::HARNESS => json!({
+            crate::runner::host::CLAUDE_CODE => json!({
                 "role":"assistant","content":[],marker:true
             }),
             _ => return Err(rusqlite::Error::InvalidQuery),

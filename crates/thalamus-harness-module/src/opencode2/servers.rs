@@ -7,29 +7,6 @@ use std::{path::Path, sync::atomic::AtomicU64};
 #[cfg(test)]
 mod tests;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ServerRole {
-    Heads,
-    Workers,
-}
-
-impl ServerRole {
-    pub(super) fn holder_id(self) -> &'static str {
-        match self {
-            Self::Heads => held::HOST_ID,
-            Self::Workers => held::WORKERS_HOST_ID,
-        }
-    }
-
-    // The HostHandle id and the folder name are both persisted.
-    pub(crate) fn handle_id(self) -> &'static str {
-        match self {
-            Self::Heads => "opencode2-server",
-            Self::Workers => "opencode2-worker-server",
-        }
-    }
-}
-
 pub(crate) fn expects_workers(root: &Path, config: &Config) -> bool {
     // Disabling placement must not orphan a previous workers holder or store.
     let workers = ServerRole::Workers;
@@ -43,22 +20,6 @@ pub(crate) fn expects_workers(root: &Path, config: &Config) -> bool {
 
 fn may_exist(path: &Path) -> bool {
     !std::fs::symlink_metadata(path).is_err_and(|err| err.kind() == std::io::ErrorKind::NotFound)
-}
-
-pub(crate) fn holder_of_session(
-    harness: &str,
-    content: Option<&crate::runner::store::harness_content::ContentLocator>,
-    root: &Path,
-) -> Option<&'static str> {
-    let Some(crate::runner::store::harness_content::ContentLocator::Opencode2 { server, .. }) =
-        content.filter(|_| harness == HARNESS)
-    else {
-        return None;
-    };
-    [ServerRole::Heads, ServerRole::Workers]
-        .into_iter()
-        .find(|role| server == root.join(role.handle_id()).to_string_lossy().as_ref())
-        .map(ServerRole::holder_id)
 }
 
 impl Opencode2Host {

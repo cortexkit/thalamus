@@ -565,7 +565,7 @@ impl Tx<'_> {
             return Ok(StepCache::NoReport);
         };
         let Ok(step_ref) =
-            crate::runner::step_events::harness_step_ref(crate::pi_head::HARNESS, row, mid)
+            crate::runner::step_events::harness_step_ref(crate::runner::host::PI, row, mid)
         else {
             return Ok(StepCache::NoReport);
         };

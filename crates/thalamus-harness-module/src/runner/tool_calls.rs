@@ -819,10 +819,10 @@ impl Runner {
         // A Pi run's calls are rebuilt from what Pi's journal and the runner hold at each
         // read, and a Claude Code run's from what Claude Code and the runner hold, never
         // kept with the run; only the cursors handed out are kept.
-        let rebuilt = if session.harness == crate::pi_head::HARNESS {
+        let rebuilt = if session.harness == crate::runner::host::PI {
             run.calls = self.pi_calls(&session_ref, &session, &run, guard).await?;
             true
-        } else if session.harness == crate::claude_code::HARNESS {
+        } else if session.harness == crate::runner::host::CLAUDE_CODE {
             run.calls = self
                 .anthropic_calls(&session_ref, &session, &run, guard)
                 .await?;
@@ -1024,7 +1024,7 @@ mod tests {
     /// run lists no calls, and ingesting the reply records no call result.
     #[test]
     fn a_finished_opencode2_replys_tool_items_are_its_runs_calls() {
-        let codec = store::entry_codec::for_harness(crate::opencode2::HARNESS).unwrap();
+        let codec = store::entry_codec::for_harness(crate::runner::host::OPENCODE2).unwrap();
         let reply = json!({"id": "msg_a", "type": "assistant", "finish": "tool-calls",
             "time": {"created": 1, "completed": 2}, "content": [
             {"type": "text", "text": "reading"},

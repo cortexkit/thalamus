@@ -599,17 +599,18 @@ mod legacy_queue_tests {
 
     #[tokio::test]
     async fn a_persisted_legacy_pi_queue_keeps_its_delivered_promote_answer() {
-        persisted_legacy_queue_keeps_its_delivered_promote_answer(crate::pi_head::HARNESS).await;
+        persisted_legacy_queue_keeps_its_delivered_promote_answer(crate::runner::host::PI).await;
     }
 
     #[tokio::test]
     async fn a_persisted_legacy_opencode2_queue_keeps_its_delivered_promote_answer() {
-        persisted_legacy_queue_keeps_its_delivered_promote_answer(crate::opencode2::HARNESS).await;
+        persisted_legacy_queue_keeps_its_delivered_promote_answer(crate::runner::host::OPENCODE2)
+            .await;
     }
 
     #[tokio::test]
     async fn a_persisted_legacy_claude_queue_keeps_its_delivered_promote_answer() {
-        persisted_legacy_queue_keeps_its_delivered_promote_answer(crate::claude_code::HARNESS)
+        persisted_legacy_queue_keeps_its_delivered_promote_answer(crate::runner::host::CLAUDE_CODE)
             .await;
     }
 

@@ -268,8 +268,11 @@ impl RequestSelection {
         let thinking = thinking.or_else(|| {
             // Pi's surface request doesn't carry its thinking level; the runner's
             // selection is the source of the level it gave Pi.
-            matches!(harness, crate::opencode2::HARNESS | crate::pi_head::HARNESS)
-                .then(|| super::ThinkingMode::from_level(model.variant.as_deref()))
+            matches!(
+                harness,
+                crate::runner::host::OPENCODE2 | crate::runner::host::PI
+            )
+            .then(|| super::ThinkingMode::from_level(model.variant.as_deref()))
         });
         Self { model, thinking }
     }

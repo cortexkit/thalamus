@@ -12,10 +12,10 @@ impl Tx<'_> {
     ) -> rusqlite::Result<()> {
         self.record_call_dispatch(key, module, pin)?;
         match self.entry_harness()?.as_deref() {
-            Some(crate::pi_head::HARNESS | crate::claude_code::HARNESS) => {
+            Some(crate::runner::host::PI | crate::runner::host::CLAUDE_CODE) => {
                 self.record_call_dispatched_at(key, at)?;
             }
-            Some(crate::opencode2::HARNESS) => {}
+            Some(crate::runner::host::OPENCODE2) => {}
             _ => return Ok(()),
         }
         super::super::subscribe::call_times::dispatched(self, key)

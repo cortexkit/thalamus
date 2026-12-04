@@ -1251,7 +1251,7 @@ mod tests {
         .unwrap();
         let reference = owner().session_ref().unwrap();
         let mut session = f.runner.session(&reference).unwrap().unwrap();
-        session.harness = crate::opencode2::HARNESS.into();
+        session.harness = crate::runner::host::OPENCODE2.into();
         let stored = json!({"id":"msg_a","type":"assistant","finish":"stop",
             "time":{"created":1,"completed":3},"model":{"providerID":"openai","id":"gpt-5"},
             "content":[
@@ -1320,7 +1320,7 @@ mod tests {
         .unwrap();
         let reference = owner().session_ref().unwrap();
         let mut session = f.runner.session(&reference).unwrap().unwrap();
-        session.harness = crate::opencode2::HARNESS.into();
+        session.harness = crate::runner::host::OPENCODE2.into();
         let tool = |id: &str, status: &str, time: Value| {
             json!({"type":"tool","id":id,"name":"read",
                 "state":{"status":status,"input":{"path":id},

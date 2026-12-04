@@ -277,7 +277,7 @@ fn choose_effort(
         return None;
     }
     let entry = forks
-        .effort_models(crate::opencode2::HARNESS)
+        .effort_models(crate::runner::host::OPENCODE2)
         .into_iter()
         .find(|entry| model["providerID"] == entry.provider && model["id"] == entry.model)?;
     let previous = model["variant"].as_str()?;
@@ -338,7 +338,7 @@ fn report_steps(
             runner.reconcile_stopped_step(flight, step, provider, model, usage)?;
         } else {
             runner.fork_step_report(
-                crate::opencode2::HARNESS,
+                crate::runner::host::OPENCODE2,
                 &flight.fork_id,
                 &flight.run_id,
                 step,

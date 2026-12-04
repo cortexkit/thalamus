@@ -757,7 +757,7 @@ impl Runner {
     async fn file_move_version(&self, head: &Head) -> Result<Option<String>, ErrorBody> {
         use data::receive::{self, Kind};
         let (version, kind) = match head.harness.as_str() {
-            crate::pi_head::HARNESS => (
+            crate::runner::host::PI => (
                 self.pi_move_versions
                     .lock()
                     .unwrap()
@@ -766,7 +766,7 @@ impl Runner {
                     .map(|(_, version)| version.clone()),
                 Kind::Pi,
             ),
-            crate::claude_code::HARNESS => {
+            crate::runner::host::CLAUDE_CODE => {
                 let agent_streams::sources::Source::File { path } = &head.source else {
                     unreachable!("Claude Code produces session files")
                 };
@@ -840,7 +840,7 @@ fn snapshot_for_export(
             let source = if matches!(head.source, agent_streams::sources::Source::Records { .. })
                 || matches!(
                     head.harness.as_str(),
-                    crate::pi_head::HARNESS | crate::claude_code::HARNESS
+                    crate::runner::host::PI | crate::runner::host::CLAUDE_CODE
                 ) {
                 // The producer records the frozen file host's actual version at prepare;
                 // for OpenCode the cursor already knows the stream header's version.

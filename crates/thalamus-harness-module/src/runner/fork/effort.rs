@@ -30,9 +30,9 @@ const fn recorded_models() -> [RecordedModel; 12] {
     }
     let mut models = [on("", "", false); 12];
     let hosts = [
-        crate::opencode2::HARNESS,
-        crate::pi_head::HARNESS,
-        crate::claude_code::HARNESS,
+        crate::runner::host::OPENCODE2,
+        crate::runner::host::PI,
+        crate::runner::host::CLAUDE_CODE,
     ];
     let mut at = 0;
     while at < hosts.len() {

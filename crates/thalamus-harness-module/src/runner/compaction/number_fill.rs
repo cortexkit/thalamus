@@ -601,7 +601,7 @@ impl Runner {
         let mut counts = Vec::with_capacity(entries.len());
         let known = if let Some(compaction) = self
             .compaction()
-            .filter(|_| session.harness == crate::opencode2::HARNESS)
+            .filter(|_| session.harness == crate::runner::host::OPENCODE2)
         {
             let mids: Vec<_> = entries
                 .iter()

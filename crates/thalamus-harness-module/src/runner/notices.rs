@@ -61,7 +61,7 @@ pub(super) fn served_named(
     mid: &str,
     call_key: &str,
 ) -> rusqlite::Result<super::call_identity::Keyed> {
-    if harness == crate::pi_head::HARNESS {
+    if harness == crate::runner::host::PI {
         keys.pi_named(index, mid, call_key)
     } else {
         keys.derived(index, mid, call_key.to_owned())
@@ -151,7 +151,7 @@ impl Runner {
         ordinal: u64,
         message: &Value,
     ) -> Result<Vec<NoticeFact>, Refusal> {
-        if session.harness == crate::claude_code::HARNESS {
+        if session.harness == crate::runner::host::CLAUDE_CODE {
             return self.claude_code_notices(session_ref, session, ordinal, message);
         }
         if super::call_identity::is_pi_entry(message) {
@@ -412,7 +412,7 @@ mod tests {
         .unwrap();
         let reference = owner.session_ref().unwrap();
         let mut session = f.runner.session(&reference).unwrap().unwrap();
-        session.harness = crate::opencode2::HARNESS.into();
+        session.harness = crate::runner::host::OPENCODE2.into();
         let lineage = session.lineage.clone();
         let sends = [
             ride(

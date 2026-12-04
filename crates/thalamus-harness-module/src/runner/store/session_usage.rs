@@ -175,7 +175,7 @@ impl Tx<'_> {
         // Claude Code's gateway sees the actual requests; never infer its facts here.
         if !matches!(
             session.harness.as_str(),
-            crate::opencode2::HARNESS | crate::pi_head::HARNESS
+            crate::runner::host::OPENCODE2 | crate::runner::host::PI
         ) {
             return Ok(Facts::default());
         }

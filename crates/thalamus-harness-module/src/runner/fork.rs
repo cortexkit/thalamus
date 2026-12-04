@@ -655,11 +655,11 @@ impl Runner {
     /// The host serving `fork`, by the session its records name.
     fn fork_host_of(&self, fork: &ForkRecord) -> Option<&dyn ForkHost> {
         let harness = if pi::is_fork_session(&fork.child) {
-            crate::pi_head::HARNESS
+            crate::runner::host::PI
         } else if claude_code::is_fork_session(&fork.child) {
-            crate::claude_code::HARNESS
+            crate::runner::host::CLAUDE_CODE
         } else {
-            crate::opencode2::HARNESS
+            crate::runner::host::OPENCODE2
         };
         self.fork_host(harness)
     }

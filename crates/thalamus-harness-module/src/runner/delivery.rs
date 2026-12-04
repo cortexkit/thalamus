@@ -216,7 +216,7 @@ fn delivery_order(harness: &str, request: &SendRequest) -> Result<Option<Deliver
     let order = DeliveryOrder::decode(request.delivery_order.as_deref(), &request.runner_params)
         .map_err(Refusal::invalid)?;
     if order.is_none()
-        && harness == crate::pi_head::HARNESS
+        && harness == crate::runner::host::PI
         && request.delivery.unwrap_or(Delivery::Queue) == Delivery::Queue
     {
         return Ok(Some(DeliveryOrder::new(vec![Mode::IdleStart])));
@@ -758,7 +758,7 @@ mod legacy_queue_tests {
 
     #[test]
     fn pi_legacy_queue_uses_the_idle_start_queue() {
-        legacy_queue_uses_the_idle_start_queue(crate::pi_head::HARNESS);
+        legacy_queue_uses_the_idle_start_queue(crate::runner::host::PI);
     }
 
     fn legacy_queue_uses_the_idle_start_queue(harness: &str) {

@@ -68,8 +68,9 @@ mod idle;
 mod servers;
 mod tool_step;
 pub(crate) use idle::{worker_host, CallClient};
-pub(crate) use servers::ServerRole;
-pub(crate) use servers::{expects_workers, holder_of_session};
+// Compatibility export for the crate split; remove when the hosts become crates.
+pub(crate) use crate::runner::host::ServerRole;
+pub(crate) use servers::expects_workers;
 use servers::{Module, WorkerServer};
 #[cfg(test)]
 mod missed_rows;
@@ -119,7 +120,8 @@ impl Opencode2Host {
 }
 
 /// The harness name OpenCode 2 sessions carry on the wire and in the store.
-pub const HARNESS: &str = "opencode2";
+// Compatibility export for the crate split; remove when the hosts become crates.
+pub use crate::runner::host::OPENCODE2 as HARNESS;
 
 /// The folder in the plugin directory (`opencode2-plugin/thalamus/vault-accessor`) holding
 /// the plugin that only installs the vault relay's accessor for the auth plugins, and

@@ -73,7 +73,7 @@ impl Notes {
             .filter(|(send, _)| crate::runner::turn_notes::is_note(send))
             .map(|(send, landing)| {
                 let ordered = send.ordered.as_ref().expect("a note is ordered");
-                let supported = session.harness == crate::claude_code::HARNESS
+                let supported = session.harness == crate::runner::host::CLAUDE_CODE
                     || crate::runner::turn_notes::note_mode(send)
                         != Some(cortexkit_role_llm_runner::delivery_order::Mode::TurnSystemCleared)
                     || !session.turn_notes.takes_none(Some(model));

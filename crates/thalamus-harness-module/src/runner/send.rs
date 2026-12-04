@@ -2984,7 +2984,7 @@ impl Runner {
             && (held_for_update
                 || (matches!(
                     session.harness.as_str(),
-                    crate::opencode2::HARNESS | crate::claude_code::HARNESS
+                    crate::runner::host::OPENCODE2 | crate::runner::host::CLAUDE_CODE
                 ) && delivery == "queue"
                     && queue_waits))
         {
@@ -3293,7 +3293,7 @@ impl Runner {
         match &base {
             None => self.store.write(session_ref, |tx| {
                 tx.put_session(&session, now)?;
-                if session.harness == crate::pi_head::HARNESS
+                if session.harness == crate::runner::host::PI
                     && crate::agent_data::receive::admission(tx.tx, session_ref)?.is_some()
                 {
                     crate::agent_data::receive::take_pending(tx.tx, session_ref)?;

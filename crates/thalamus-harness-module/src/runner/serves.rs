@@ -55,14 +55,17 @@ pub(crate) struct State(Mutex<Serves>);
 impl State {
     pub(super) fn new(configured: impl Fn(&str) -> bool) -> Self {
         let mut harnesses = BTreeMap::new();
-        for harness in [crate::opencode2::HARNESS, crate::claude_code::HARNESS] {
+        for harness in [
+            crate::runner::host::OPENCODE2,
+            crate::runner::host::CLAUDE_CODE,
+        ] {
             if !configured(harness) {
                 harnesses.insert(harness.to_owned(), vec![]);
             }
         }
         harnesses.insert(
-            crate::pi_head::HARNESS.to_owned(),
-            if configured(crate::pi_head::HARNESS) {
+            crate::runner::host::PI.to_owned(),
+            if configured(crate::runner::host::PI) {
                 vec![all_models("anthropic")]
             } else {
                 vec![]
@@ -133,7 +136,7 @@ impl State {
             let mut refresh = interval(CATALOG_REFRESH);
             loop {
                 let client = attachments.borrow_and_update().clone();
-                state.replace(crate::opencode2::HARNESS, None);
+                state.replace(crate::runner::host::OPENCODE2, None);
                 refresh.reset_immediately();
                 if let Some(client) = client {
                     loop {
@@ -160,7 +163,7 @@ impl State {
                         }
                         match answer {
                             Ok(list) => {
-                                state.replace(crate::opencode2::HARNESS, Some(list));
+                                state.replace(crate::runner::host::OPENCODE2, Some(list));
                                 refresh.reset();
                             }
                             Err(error) => {
@@ -194,7 +197,7 @@ impl State {
         match tokio::time::timeout(Duration::from_secs(5), resolver.list_scoped()).await {
             Ok(Ok(listing)) => {
                 if let Some(list) = claude_code_list(listing.credentials) {
-                    self.replace(crate::claude_code::HARNESS, Some(list));
+                    self.replace(crate::runner::host::CLAUDE_CODE, Some(list));
                 } else {
                     tracing::warn!("Claude Code's provider roster exceeds the serves limit");
                 }

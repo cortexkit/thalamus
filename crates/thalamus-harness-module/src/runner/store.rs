@@ -810,7 +810,7 @@ impl Tx<'_> {
         }
         // The index owns this boundary. A typed rewrite may be older than the first
         // indexed message; only a newly admitted Pi session starts at zero.
-        if next["harness"] == crate::pi_head::HARNESS {
+        if next["harness"] == crate::runner::host::PI {
             if old.is_null() {
                 next["pi_seal_boundary"] = Value::from(0);
             } else if let Some(boundary) = old.get("pi_seal_boundary") {
@@ -1586,7 +1586,7 @@ impl Store {
                 super::step_events::MESSAGE_ID,
             )),
             claude_code_step_key: Arc::new(std::sync::atomic::AtomicBool::new(
-                crate::claude_code::billing::STEP_KEY_AND_OWNER_SESSION,
+                super::step_events::STEP_KEY_AND_OWNER_SESSION,
             )),
             step_cache_chain: Arc::new(std::sync::atomic::AtomicBool::new(
                 super::step_events::CACHE_CHAIN,
@@ -2468,7 +2468,7 @@ impl Store {
         Ok(self.db.with_read(|c| {
             c.query_row(
                 "SELECT EXISTS(SELECT 1 FROM harness_runner_session WHERE CASE WHEN json_valid(record) THEN json_extract(record,'$.harness')=?1 AND json_extract(record,'$.expired_at') IS NULL AND json_extract(record,'$.content.harness')=?1 AND json_extract(record,'$.content.server')=?2 ELSE 0 END)",
-                [crate::opencode2::HARNESS, server],
+                [crate::runner::host::OPENCODE2, server],
                 |r| r.get::<_, bool>(0),
             )
         })?)
