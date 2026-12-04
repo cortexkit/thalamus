@@ -62,7 +62,7 @@ const ANSWERS_KEPT_MS: u64 = 3_600_000;
 
 /// The longest a fork's question waits for its answer before the attempt is stopped and
 /// answered `model_error`.
-const ASK_LIMIT: std::time::Duration = std::time::Duration::from_secs(600);
+pub(crate) const ASK_LIMIT: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// The step refusal of a second model request in one ask: OpenCode carrying on after a
 /// tool call, which a fork never runs.
@@ -266,11 +266,11 @@ fn unknown_fork() -> Refusal {
     )
 }
 
-fn base_unavailable(message: &str) -> Refusal {
+pub(crate) fn base_unavailable(message: &str) -> Refusal {
     Refusal::new(errors::FORK_BASE_UNAVAILABLE, message, None)
 }
 
-fn unsupported() -> Refusal {
+pub(crate) fn unsupported() -> Refusal {
     Refusal::new(
         errors::FORK_UNSUPPORTED,
         "this session's host serves no forks",
@@ -647,6 +647,10 @@ pub(crate) trait ForkHost: Send + Sync {
 }
 
 impl Runner {
+    pub(crate) fn fork_store(&self) -> &Store {
+        &self.store
+    }
+
     /// The host serving forks on sessions of `harness`, if it serves any.
     fn fork_host(&self, harness: &str) -> Option<&dyn ForkHost> {
         self.hosts.get(harness).and_then(|host| host.fork_host())
@@ -667,7 +671,7 @@ impl Runner {
     /// The fork's earlier questions and their answers, oldest first: the asks its branch
     /// lists, each with its stored answer. For a host that keeps no messages of its own for
     /// a fork, which lists its asks by their ids.
-    pub(super) fn fork_branch(&self, fork: &ForkRecord) -> Vec<(String, String)> {
+    pub(crate) fn fork_branch(&self, fork: &ForkRecord) -> Vec<(String, String)> {
         let asks: std::collections::HashMap<String, AskRecord> = self
             .store
             .read(&fork.session_ref, |tx| tx.fork_asks(&fork.fork_id))
@@ -776,7 +780,7 @@ pub(crate) fn fork_answer_row(fork: &ForkRecord, bill: ForkBill<'_>) -> crate::p
 }
 
 pub(crate) mod claude_code;
-mod opencode2;
+pub(crate) mod opencode2;
 mod ops_impl;
 pub(crate) mod pi;
 mod reconcile;

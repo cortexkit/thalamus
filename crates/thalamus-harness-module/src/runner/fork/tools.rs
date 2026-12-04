@@ -758,7 +758,7 @@ impl Runner {
     /// Records a stopped run's step from the host's own stored reply. It is for a host whose
     /// reply carries its token counts only once its calls have run or been interrupted
     /// (OpenCode 2), so no callback during the run could report them.
-    pub(super) fn reconcile_stopped_step(
+    pub(crate) fn reconcile_stopped_step(
         &self,
         flight: &Flight,
         step: u64,

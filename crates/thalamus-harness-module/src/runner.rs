@@ -182,7 +182,7 @@ mod tests_turn_notes;
 pub(crate) mod tool_calls;
 mod tool_result;
 mod turn_notes;
-mod usage;
+pub(crate) mod usage;
 mod user_commands;
 mod window;
 mod window_ingest;
@@ -1348,7 +1348,7 @@ impl Refusal {
             owner.map(|o| json!({ "owner": o.principal })),
         )
     }
-    fn transient(message: &str) -> Self {
+    pub(crate) fn transient(message: &str) -> Self {
         Self::new(errors::TRANSIENT, message, None)
     }
     fn expired(expired_at_ms: u64) -> Self {
@@ -2962,7 +2962,7 @@ impl Runner {
 
     /// One session's mutations run one at a time.
     #[track_caller]
-    fn lock(
+    pub(crate) fn lock(
         &self,
         session_ref: &str,
     ) -> impl std::future::Future<Output = session_lock::SessionGuard> + Send + 'static {

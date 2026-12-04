@@ -92,7 +92,7 @@ impl Runner {
             .is_some_and(|host_impl| !host_impl.forks().effort_models(host).is_empty())
     }
 
-    pub(super) fn fork_effort_hint(
+    pub(crate) fn fork_effort_hint(
         &self,
         host: &str,
         model: &Value,
@@ -129,18 +129,18 @@ impl Runner {
 
 /// An extension or gateway may report a changed effort only for an admitted hint,
 /// and never above it. An absent/invalid confirmation preserves the old answer bytes.
-pub(super) fn confirmed(
+pub(crate) fn confirmed(
     hint: Option<ForkEffort>,
     applied: Option<ForkEffort>,
 ) -> Option<ForkEffort> {
     applied.filter(|applied| hint.is_some_and(|hint| *applied <= hint))
 }
 
-pub(super) fn level(value: &Value) -> Option<ForkEffort> {
+pub(crate) fn level(value: &Value) -> Option<ForkEffort> {
     serde_json::from_value(value.clone()).ok()
 }
 
-pub(super) fn lower(hint: ForkEffort, previous: &str) -> Option<ForkEffort> {
+pub(crate) fn lower(hint: ForkEffort, previous: &str) -> Option<ForkEffort> {
     let previous = ["low", "medium", "high", "xhigh", "max"]
         .iter()
         .position(|level| *level == previous)?;

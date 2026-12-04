@@ -85,7 +85,7 @@ impl Runner {
                     .and_then(read_folder)
                     .map(|dir| (Kind::Pi, dir)),
                 Some(ContentLocator::ClaudeCode { file, .. }) => {
-                    crate::claude_code::process::session_folder(&file)
+                    crate::runner::store::claude_paths::session_folder(&file)
                         .and_then(|path| read_folder(&path))
                         .map(|dir| (Kind::Claude, dir))
                 }

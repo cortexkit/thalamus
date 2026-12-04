@@ -21,8 +21,9 @@ use super::{
     kept::{Assembler, Kept, KeptRequest, ReplyUsage},
     payer, scan, State,
 };
+use crate::claude_code::fork::ToolAsk;
 use crate::payer::report::names;
-use crate::runner::fork::{claude_code::ToolAsk, effort::Hint, ForkReply, ReplyFinish};
+use crate::runner::fork::{effort::Hint, ForkReply, ReplyFinish};
 use crate::{native_tools::Outcome, runner::Refusal};
 use bytes::Bytes;
 use cortexkit_role_llm_runner::fork_answer::ForkEffort;

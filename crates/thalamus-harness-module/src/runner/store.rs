@@ -241,6 +241,7 @@ impl Drop for WriteWatch {
 
 pub(crate) mod call_identity;
 pub(crate) mod call_times;
+pub(crate) mod claude_paths;
 pub(crate) mod dead_lines;
 pub(crate) mod deleted_calls;
 pub(crate) mod display_rules;

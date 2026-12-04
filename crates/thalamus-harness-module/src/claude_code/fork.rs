@@ -19,85 +19,23 @@
 //!   Without an allowlist a tool call still ends the fork. With one, the shared runner
 //!   authorizes each send and each call, and records each answered request before any tool
 //!   wait. Only the legacy single-request path bills at the end of the ask.
-use super::*;
-use crate::claude_code::gateway::{ForkAsk, ForkBase, ForkSent};
-use crate::claude_code::host::ClaudeCodeHost;
-use crate::claude_code::process;
+use super::{
+    gateway::{ForkAsk, ForkBase, ForkSent},
+    host::ClaudeCodeHost,
+};
 use crate::payer::report::{Row, Usage};
-use crate::runner::store::harness_content::ContentLocator;
-use cortexkit_role_llm_runner::usage::StepUsage;
-use std::{io, path::PathBuf};
-
-/// What a Claude Code fork's own session id starts with. The session names the fork's
-/// request to routing and to billing; no Claude Code process or session file holds it, and
-/// the billing roots file never lists it.
-pub(crate) const SESSION_PREFIX: &str = "cc-fork-";
-
-/// Whether `session` is a Claude Code fork's own session.
-pub(crate) fn is_fork_session(session: &str) -> bool {
-    session.starts_with(SESSION_PREFIX)
-}
-
-/// The provider a Claude Code head's requests go to.
-pub(crate) const PROVIDER: &str = "anthropic";
-
-fn base_path(runner: &Runner, fork: &ForkRecord) -> Result<Option<PathBuf>, crate::Error> {
-    let locator = runner.recorded_content_locator(&fork.session_ref)?;
-    let Some(ContentLocator::ClaudeCode { file, .. }) = locator else {
-        return Ok(None);
-    };
-    Ok(process::session_folder(&file)
-        .map(|folder| folder.join(format!("{}.base-v1", fork.fork_id))))
-}
-
-/// A retired fork's base goes even if Claude Code isn't configured on this module start.
-pub(super) fn erase_base(runner: &Runner, fork: &ForkRecord) -> bool {
-    match base_path(runner, fork) {
-        Ok(Some(path)) => match std::fs::remove_file(path) {
-            Ok(()) => true,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => true,
-            Err(error) => {
-                tracing::warn!(target: "runner", fork = %fork.fork_id, %error,
-                    "could not erase the Claude Code fork's saved base");
-                false
-            }
-        },
-        Ok(None) => true,
-        Err(error) => {
-            tracing::warn!(target: "runner", fork = %fork.fork_id, %error,
-                "could not locate the Claude Code fork's saved base to erase it");
-            false
-        }
-    }
-}
-
-/// The fork attempt's account: routing must admit the head's account frozen at the fork's
-/// preparation, or the attempt is refused before any request.
-///
-/// This is where routing's own fork admission will go once routing declares
-/// `account_fork_of`: `route.account_for` for the fork's session with `fork_of` naming the
-/// head's live admission and `head_turn` marked as on the parent. Until that contract is
-/// published, a Claude Code fork is admitted as OpenCode 2 and Pi forks are
-/// ([`Runner::fork_admit`]).
-async fn fork_account(runner: &Runner, flight: &Arc<Flight>) -> Result<(), Refusal> {
-    let runner = runner
-        .self_ref
-        .upgrade()
-        .ok_or_else(|| Refusal::transient("the runner is stopping"))?;
-    let flight = flight.clone();
-    // Let the routing exchange finish even when the ask stops waiting for it. Routing
-    // may already have reserved the account and a grant must get its release.
-    tokio::spawn(async move {
-        let result = runner.fork_admit(&flight).await;
-        let stopped = *flight.stop.borrow();
-        if let Some(admitted) = stopped.then(|| flight.take_admission()).flatten() {
-            runner.fork_release(&admitted.module, &admitted.admission_id, &flight.run_id);
-        }
-        result
-    })
-    .await
-    .map_err(|_| Refusal::transient("the fork's routing exchange failed"))?
-}
+use crate::runner::{
+    fork::{
+        base_unavailable,
+        claude_code::{base_path, erase_base, fork_account, PROVIDER, SESSION_PREFIX},
+        effort, state, tools, AskRecord, Flight, FlightRecord, ForkHost, ForkRecord, ForkReply,
+        Forks, ReplyFinish,
+    },
+    Refusal, Runner, SessionRecord,
+};
+use cortexkit_role_llm_runner::usage::{RunUsage, StepUsage};
+use serde_json::{json, Value};
+use std::sync::Arc;
 
 #[async_trait::async_trait]
 impl ForkHost for ClaudeCodeHost {
@@ -291,7 +229,7 @@ impl ForkHost for ClaudeCodeHost {
         let mut reply = sent_reply(&sent);
         reply.effort_applied =
             effort::confirmed(effort::level(&flight.step["effort"]), sent.effort_applied);
-        reply.payer = runner.claude_code_fork_payer(fork, flight, &sent);
+        reply.payer = claude_code_fork_payer(runner, fork, flight, &sent);
         Ok(reply)
     }
 
@@ -373,8 +311,7 @@ impl ToolAsk<'_> {
             PROVIDER,
             &sent.model,
             step_usage(sent),
-            self.runner
-                .claude_code_fork_payer(self.fork, self.flight, sent),
+            claude_code_fork_payer(self.runner, self.fork, self.flight, sent),
         )
     }
 
@@ -471,22 +408,19 @@ fn payer_row(fork: &ForkRecord, run_id: &str, sent: &ForkSent) -> Row {
     )
 }
 
-impl Runner {
-    /// The payer row of the attempt's request, when the payer store is open and the
-    /// provider answered the request. As with the gateway's own rows, a request that never
-    /// reached the provider is billed nothing.
-    fn claude_code_fork_payer(
-        &self,
-        fork: &ForkRecord,
-        flight: &Flight,
-        sent: &ForkSent,
-    ) -> Option<Row> {
-        sent.status?;
-        let payer = self.payer()?;
-        // Declared before its first row, should the prepare's declaration have failed.
-        payer.observe_fork(fork);
-        Some(payer_row(fork, &flight.run_id, sent))
-    }
+/// The payer row of the attempt's request, when the payer store is open and the
+/// provider answered the request. A request that never reached the provider is not billed.
+fn claude_code_fork_payer(
+    runner: &Runner,
+    fork: &ForkRecord,
+    flight: &Flight,
+    sent: &ForkSent,
+) -> Option<Row> {
+    sent.status?;
+    let payer = runner.payer()?;
+    // Declared before its first row, should the prepare's declaration have failed.
+    payer.observe_fork(fork);
+    Some(payer_row(fork, &flight.run_id, sent))
 }
 
 #[cfg(test)]

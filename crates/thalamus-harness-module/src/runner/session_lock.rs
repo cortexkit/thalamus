@@ -127,7 +127,7 @@ impl SessionMutex {
     }
 }
 
-pub(super) struct SessionGuard {
+pub(crate) struct SessionGuard {
     guard: Option<tokio::sync::OwnedMutexGuard<()>>,
     mutex: Arc<SessionMutex>,
     held: Held,

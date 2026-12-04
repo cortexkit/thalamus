@@ -785,7 +785,7 @@ impl Runner {
     /// request (`ForkStep` in opencode2-plugin/thalamus/wire.ts). The request's base is the
     /// plugin's own (`runner::fork`); the module names it, lists the fork's earlier
     /// questions and answers, and gives the head's output cap.
-    pub(super) fn fork_flight(
+    pub(crate) fn fork_flight(
         &self,
         fork: &ForkRecord,
         ask_id: &str,
@@ -1012,7 +1012,7 @@ impl Runner {
 
     /// Whether the head still holds, on its current history line, the message `flight`'s
     /// fork was prepared at. A head or a line that can't be read is one that doesn't.
-    pub(super) fn fork_base_stands(&self, flight: &Flight) -> bool {
+    pub(crate) fn fork_base_stands(&self, flight: &Flight) -> bool {
         let Some(at) = flight.step["at"].as_str().filter(|at| !at.is_empty()) else {
             return false;
         };
@@ -1267,7 +1267,7 @@ impl Runner {
             .is_some()
     }
 
-    pub(super) fn fork_payer_rows(&self, fork: &ForkRecord, rows: &[Value]) {
+    pub(crate) fn fork_payer_rows(&self, fork: &ForkRecord, rows: &[Value]) {
         if let Err(error) = self
             .store
             .write(&fork.child, |tx| tx.payer_on_fork_rows(rows))

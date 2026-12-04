@@ -310,6 +310,7 @@ impl crate::runner::pi_attach::PiAttachment for PiHeadHost {
 pub(crate) mod attachments;
 pub mod core_plan;
 mod export;
+mod fork;
 #[cfg(any(unix, windows))]
 mod on_demand;
 pub mod open;

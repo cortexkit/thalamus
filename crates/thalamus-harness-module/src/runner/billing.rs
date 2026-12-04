@@ -816,7 +816,7 @@ impl Runner {
         Ok(())
     }
 
-    pub(super) fn publish_billing(&self, done: Option<&str>) -> Result<Option<u64>, Error> {
+    pub(crate) fn publish_billing(&self, done: Option<&str>) -> Result<Option<u64>, Error> {
         let billing = self
             .billing
             .read()
@@ -834,7 +834,7 @@ impl Runner {
     /// item was published done, and Astrocyte's read watermark is at least that time plus
     /// the grace period. A child never declared done (billing isn't configured, or the
     /// shared store isn't there) is kept: its rows may hold calls Astrocyte never read.
-    pub(super) async fn billing_permits_fork_delete(&self, fork_id: &str) -> Result<bool, Error> {
+    pub(crate) async fn billing_permits_fork_delete(&self, fork_id: &str) -> Result<bool, Error> {
         let done_at = self.publish_billing(Some(fork_id))?;
         let billing = self
             .billing

@@ -549,7 +549,7 @@ impl Runner {
 
     /// Acquire the mutation lock so first-need crash reconciliation uses the same
     /// guarded I/O path as watcher and native-history awakening.
-    pub(super) async fn awaken(&self, reference: &str) -> Result<Option<SessionRecord>, Refusal> {
+    pub(crate) async fn awaken(&self, reference: &str) -> Result<Option<SessionRecord>, Refusal> {
         let mut guard = Some(self.lock(reference).await);
         self.awaken_guarded(reference, &mut guard).await
     }
