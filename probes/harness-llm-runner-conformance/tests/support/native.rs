@@ -229,15 +229,21 @@ fn retention_deletion_checks_the_current_receipt_and_stored_content() {
     )
     .unwrap();
     let finished = || retention_deletion_in_snapshot(&db, "s").unwrap();
-    assert!(!finished(), "an earlier incarnation's receipt is not enough");
+    assert!(
+        !finished(),
+        "an earlier incarnation's receipt is not enough"
+    );
     db.execute_batch(
         "UPDATE harness_runner_tombstone SET deleted=1;
          UPDATE harness_runner_cleanup SET host=0;",
     )
     .unwrap();
     assert!(!finished(), "the transcript projection is still present");
-    db.execute("DELETE FROM harness_runner_entry_part WHERE session_ref='s'", [])
-        .unwrap();
+    db.execute(
+        "DELETE FROM harness_runner_entry_part WHERE session_ref='s'",
+        [],
+    )
+    .unwrap();
     assert!(!finished(), "the send prompt is still present");
     db.execute("UPDATE harness_runner_send SET record='{}'", [])
         .unwrap();

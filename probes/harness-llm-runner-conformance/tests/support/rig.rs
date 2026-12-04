@@ -2723,13 +2723,17 @@ impl LlmRunnerSubject for Subject {
             .unwrap_or(Value::Null);
         let sequence = previous["sequence"].as_u64().unwrap_or(0).saturating_add(1);
         let session_ref = native::session_ref(session)?;
-        let mut timeline = previous["timeline"].as_object().cloned().unwrap_or_default();
+        let mut timeline = previous["timeline"]
+            .as_object()
+            .cloned()
+            .unwrap_or_default();
         let advances = timeline
             .entry(session_ref.clone())
             .or_insert_with(|| json!([]))
             .as_array_mut()
             .ok_or_else(|| error("retention clock timeline is not an array"))?;
-        let offset = advances.last()
+        let offset = advances
+            .last()
             .and_then(|advance| advance["offset_ms"].as_u64())
             .unwrap_or(0)
             .saturating_add(milliseconds);

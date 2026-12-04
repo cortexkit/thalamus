@@ -62,7 +62,12 @@ jobs:
         uses: taiki-e/install-action@nextest
 
       - name: Format check
-        run: cargo fmt --all -- --check
+        # Probe workspaces have their own manifests, which the root check doesn't reach.
+        run: |
+          cargo fmt --all -- --check
+          for manifest in probes/*/Cargo.toml; do
+            cargo fmt --all --manifest-path "$manifest" -- --check
+          done
 
       - name: Linux live-suite resource watchdog
         run: python3 -m unittest discover -s probes -p test_linux_resource_watchdog.py -v

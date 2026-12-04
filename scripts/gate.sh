@@ -32,6 +32,9 @@ cargo fmt --all -- --check >$T/fmt 2>&1 || fail fmt $T/fmt
 # lockfile leaves them stale, which the ignored-test check would find only after the
 # unit tests; resolving each one with --locked finds it in seconds.
 for lock in probes/*/Cargo.lock; do
+  # The root workspace's format check doesn't reach a probe workspace.
+  cargo fmt --all --manifest-path "${lock%.lock}.toml" -- --check >$T/fmt 2>&1 \
+    || fail "fmt ${lock%/Cargo.lock}" $T/fmt
   cargo tree --locked --depth 0 --manifest-path "${lock%.lock}.toml" >$T/lock 2>&1 \
     || fail "stale lockfile $lock (resolve it without --locked and commit only the added entries)" $T/lock
 done

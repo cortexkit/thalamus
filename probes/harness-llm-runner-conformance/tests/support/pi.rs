@@ -23,16 +23,23 @@ pub fn runner_commands(root: &Path, name: &str) -> Result<Vec<String>, HarnessEr
                     .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
         })
         .ok_or_else(|| error("recorded Pi session has no native id"))?;
-    let file = root.join(AUTH_FIXTURE).join(format!("{native}.commands.json"));
-    let raw = std::fs::read(&file)
-        .map_err(|why| error(format!("reading Pi command inventory {}: {why}", file.display())))?;
+    let file = root
+        .join(AUTH_FIXTURE)
+        .join(format!("{native}.commands.json"));
+    let raw = std::fs::read(&file).map_err(|why| {
+        error(format!(
+            "reading Pi command inventory {}: {why}",
+            file.display()
+        ))
+    })?;
     let menu = serde_json::from_slice(&raw).map_err(error)?;
     let baseline: Baseline = serde_json::from_value(session["baseline"].clone()).map_err(error)?;
     super::native::runner_command_names(&menu, &baseline.user_commands)
 }
 
 pub fn executable() -> PathBuf {
-    let path = PathBuf::from(std::env::var_os("PI_BIN").expect("PI_BIN names the pinned Pi binary"));
+    let path =
+        PathBuf::from(std::env::var_os("PI_BIN").expect("PI_BIN names the pinned Pi binary"));
     let path = path
         .canonicalize()
         .expect("PI_BIN resolves to the Pi binary");
