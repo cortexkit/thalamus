@@ -288,3 +288,123 @@ fn reclaim_lines_refuses_unknown_flags_before_opening_the_store() {
     assert!(!data.join("store.db-wal").exists());
     assert!(!missing.exists());
 }
+/// Checks that --help and -h work at every command level without touching files.
+#[test]
+fn help_census_covers_every_command_path() {
+    use thalamus_harness_module::cli as help_table;
+    assert!(!help_table::COMMANDS.is_empty());
+    let top = help_table::top_usage();
+    assert!(top.contains("Usage:"), "{top}");
+    assert!(top.contains("Options:"), "{top}");
+    assert!(top.contains("Commands:"), "{top}");
+    for cmd in help_table::COMMANDS {
+        assert!(top.contains(cmd.name), "top lists {}", cmd.name);
+        let usage = help_table::command_usage(cmd.name).expect("command help");
+        assert!(usage.contains("Usage:"), "{}", cmd.name);
+        assert!(usage.contains("Options:"), "{}", cmd.name);
+        if cmd.subcommands.is_empty() {
+            for opt in cmd.options {
+                let flag = opt.spec.split_whitespace().next().unwrap();
+                assert!(usage.contains(flag), "{} {}", cmd.name, opt.spec);
+            }
+        } else {
+            assert!(usage.contains("Subcommands:"), "{}", cmd.name);
+            for sub in cmd.subcommands {
+                assert!(usage.contains(sub.name), "{} {}", cmd.name, sub.name);
+                let sub_usage = help_table::subcommand_usage(cmd.name, sub.name).expect("sub help");
+                assert!(sub_usage.contains("Usage:"), "{} {}", cmd.name, sub.name);
+                for opt in sub.options {
+                    let flag = opt.spec.split_whitespace().next().unwrap();
+                    assert!(
+                        sub_usage.contains(flag),
+                        "{} {} {}",
+                        cmd.name,
+                        sub.name,
+                        opt.spec
+                    );
+                }
+            }
+        }
+    }
+    let binary = ckdev_binary(env!("CARGO_BIN_EXE_ck-thalamus-harness"));
+    let run_help = |args: &[&str]| {
+        let home = tempfile::tempdir().unwrap();
+        let mut command = Command::new(&binary);
+        command
+            .env("HOME", home.path())
+            .env("XDG_DATA_HOME", home.path().join("data"))
+            .args(args)
+            .output()
+            .map(|output| (home, output))
+            .unwrap()
+    };
+    for flag in ["--help", "-h"] {
+        let (home, output) = run_help(&[flag]);
+        assert!(output.status.success(), "top {flag}: {output:?}");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(stdout.contains("Usage:"), "top {flag}");
+        assert!(output.stderr.is_empty());
+        assert!(std::fs::read_dir(home.path()).unwrap().next().is_none());
+        let (_, output) = run_help(&["--subc", "x", flag]);
+        assert!(output.status.success());
+        let (_, output) = run_help(&["--bogus", flag]);
+        assert!(output.status.success());
+    }
+    for cmd in help_table::COMMANDS {
+        for flag in ["--help", "-h"] {
+            for args in [vec![cmd.name, flag], vec![cmd.name, "--bogus", flag]] {
+                let (home, output) = run_help(&args);
+                assert!(output.status.success(), "{} {flag}: {output:?}", cmd.name);
+                let stdout = String::from_utf8_lossy(&output.stdout);
+                assert!(stdout.contains("Usage:"), "{}", cmd.name);
+                assert!(stdout.contains(cmd.name), "{}", cmd.name);
+                assert!(output.stderr.is_empty());
+                assert!(std::fs::read_dir(home.path()).unwrap().next().is_none());
+            }
+            for sub in cmd.subcommands {
+                for args in [
+                    vec![cmd.name, sub.name, flag],
+                    vec![cmd.name, sub.name, "--bogus", flag],
+                ] {
+                    let (home, output) = run_help(&args);
+                    assert!(
+                        output.status.success(),
+                        "{} {} {flag}: {output:?}",
+                        cmd.name,
+                        sub.name
+                    );
+                    let stdout = String::from_utf8_lossy(&output.stdout);
+                    assert!(stdout.contains("Usage:"), "{} {}", cmd.name, sub.name);
+                    assert!(output.stderr.is_empty());
+                    assert!(std::fs::read_dir(home.path()).unwrap().next().is_none());
+                }
+            }
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let cases: Vec<Vec<String>> = vec![
+        vec!["--bogus".into()],
+        vec!["move-sessions".into(), "--bogus".into()],
+        vec!["pi-head".into(), "--bogus".into()],
+        vec!["pi-head".into(), "list".into(), "--bogus".into()],
+        vec!["harness-move".into(), "--bogus".into()],
+        vec!["harness-move".into(), "translate".into(), "--bogus".into()],
+        vec!["move-sessions".into(), "--json".into()],
+    ];
+    for args in cases {
+        let output = Command::new(&binary)
+            .env("HOME", dir.path())
+            .args(&args)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{args:?}");
+        let error = String::from_utf8_lossy(&output.stderr);
+        let last = args.last().unwrap();
+        assert!(error.contains(last.as_str()), "{args:?}: {error}");
+        assert!(
+            error.contains("Try 'ck-thalamus-harness"),
+            "{args:?}: {error}"
+        );
+        assert!(output.stdout.is_empty());
+    }
+}

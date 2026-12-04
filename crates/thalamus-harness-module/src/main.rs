@@ -5,23 +5,9 @@ use thalamus_harness_module::{
     wire, Error,
 };
 
-const HELP: &str = "ck-thalamus-harness --subc <connection-file> | --version | --migration-chains\n\
-    ck-thalamus-harness restore-install <restored-db> [--into <dir>] [--from-backup | --rollback-snapshot]\n\
-    ck-thalamus-harness session-rows --harness pi --file <journal> --session <id> [--head]\n\
-    ck-thalamus-harness session-rows --rows <rows.jsonl>\n\
-    Holder-backed session-rows forms are refused: offline commands cannot read the module's holder credentials.\n\
-    ck-thalamus-harness install-moved-view --data <module data folder> --session <id> --from <file>\n\
-    ck-thalamus-harness install-moved-rows --data <module data folder> --session <id> --from <rows.jsonl>\n\
-    ck-thalamus-harness pi-head add --data <module data folder> --name <head> --session-file <file>\n\
-    ck-thalamus-harness pi-head remove --data <module data folder> --name <head>\n\
-    ck-thalamus-harness pi-head list --data <module data folder>\n\
-    ck-thalamus-harness move-sessions --from <store> --to <store> --runner-from <module> --session <id>... [--harness <name>] [--dry-run]\n\
-    ck-thalamus-harness launch-digests --data <module data folder>\n\
-    ck-thalamus-harness stage-compatibility --holders <holder folder> --data <candidate configuration folder>\n\
-    ck-thalamus-harness restore-agents --connection <connection-file> [--session <session-ref>]... [--dry-run]\n\
-    ck-thalamus-harness harness-move translate --subc <connection-file> --session-ref <ref> --to claude-code|opencode2 --model <[provider/]id> [--session-name <name>] [--through-mid <mid>] [--dry-run]\n\
-    ck-thalamus-harness harness-move abort --subc <connection-file> --session-ref <ref>\n\
-    ck-thalamus-harness reclaim-lines --data <module data folder> [--dry-run]";
+fn help_text() -> String {
+    thalamus_harness_module::cli::top_usage()
+}
 
 fn main() -> Result<(), Error> {
     let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
@@ -39,7 +25,7 @@ fn main() -> Result<(), Error> {
         Command::MigrationChains => {
             println!("{}", thalamus_harness_module::cli::migration_chains())
         }
-        Command::Help => println!("{HELP}"),
+        Command::Help => println!("{}", help_text()),
         Command::RestoreInstall(args) => {
             std::process::exit(thalamus_harness_module::restore_install::run(args))
         }
@@ -101,7 +87,8 @@ fn main() -> Result<(), Error> {
 mod tests {
     #[test]
     fn move_sessions_help_lists_the_harness_option() {
-        let form = super::HELP
+        let help = super::help_text();
+        let form = help
             .lines()
             .find(|line| line.starts_with("ck-thalamus-harness move-sessions "))
             .expect("move-sessions help");
@@ -110,7 +97,8 @@ mod tests {
 
     #[test]
     fn session_rows_help_lists_only_working_offline_forms() {
-        let forms: Vec<_> = super::HELP
+        let help = super::help_text();
+        let forms: Vec<_> = help
             .lines()
             .filter_map(|line| line.strip_prefix("ck-thalamus-harness session-rows "))
             .collect();
@@ -121,8 +109,6 @@ mod tests {
                 "--rows <rows.jsonl>",
             ]
         );
-        assert!(
-            super::HELP.contains("offline commands cannot read the module's holder credentials")
-        );
+        assert!(help.contains("offline commands cannot read the module's holder credentials"));
     }
 }

@@ -448,13 +448,14 @@ struct Args {
 }
 
 fn parse(args: Vec<OsString>) -> Result<Args, String> {
+    let try_here = || crate::cli::try_help(SUBCOMMAND);
     let (mut data, mut session, mut from) = (None, None, None);
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         let mut value = |name: &str| {
             args.next()
                 .filter(|v| !v.is_empty())
-                .ok_or(format!("{name} requires a value"))
+                .ok_or(format!("{name} requires a value\n{}", try_here()))
         };
         match arg.to_str() {
             Some("--data") if data.is_none() => data = Some(PathBuf::from(value("--data")?)),
@@ -462,22 +463,37 @@ fn parse(args: Vec<OsString>) -> Result<Args, String> {
                 session = Some(
                     value("--session")?
                         .into_string()
-                        .map_err(|_| "--session must be text")?,
+                        .map_err(|_| format!("--session must be text\n{}", try_here()))?,
                 )
             }
             Some("--from") if from.is_none() => from = Some(PathBuf::from(value("--from")?)),
-            _ => return Err(format!("unknown argument: {}", arg.to_string_lossy())),
+            _ => {
+                return Err(format!(
+                    "unknown argument: {}\n{}",
+                    arg.to_string_lossy(),
+                    try_here()
+                ))
+            }
         }
     }
     Ok(Args {
-        data: data.ok_or("--data <module data folder> is required")?,
-        session: session.ok_or("--session <id> is required")?,
-        from: from.ok_or("--from <rows.jsonl> is required")?,
+        data: data.ok_or(format!(
+            "--data <module data folder> is required\n{}",
+            try_here()
+        ))?,
+        session: session.ok_or(format!("--session <id> is required\n{}", try_here()))?,
+        from: from.ok_or(format!("--from <rows.jsonl> is required\n{}", try_here()))?,
     })
 }
 
 /// Run the subcommand; answers the process exit code.
 pub fn run(args: Vec<OsString>) -> i32 {
+    if crate::cli::contains_help(&args) {
+        if let Some(usage) = crate::cli::command_usage(SUBCOMMAND) {
+            println!("{usage}");
+            return 0;
+        }
+    }
     let result =
         parse(args).and_then(|args| install(&folder(&args.data), &args.session, &args.from));
     match result {

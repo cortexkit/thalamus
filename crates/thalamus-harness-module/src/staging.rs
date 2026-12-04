@@ -25,6 +25,9 @@ use crate::holder::{
 use serde::Serialize;
 use std::path::Path;
 
+/// The subcommand name, shared with the command table and dispatch.
+pub const SUBCOMMAND: &str = "stage-compatibility";
+
 #[derive(Debug, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Placement {
@@ -146,13 +149,30 @@ fn decide(decision: Decision) -> Decision {
 /// host. Exit 1 means the candidate can't measure what it would place on, 2 that the held
 /// records can't be read; both restart and terminal decisions exit 0.
 pub fn run(args: Vec<std::ffi::OsString>, user_path: &Path) -> i32 {
+    if crate::cli::contains_help(&args) {
+        if let Some(usage) = crate::cli::command_usage(SUBCOMMAND) {
+            println!("{usage}");
+            return 0;
+        }
+    }
     let [holders_flag, holders, data_flag, data] = args.as_slice() else {
         eprintln!(
-            "usage: stage-compatibility --holders <folder> --data <candidate configuration folder>"
+            "--holders <folder> is required\n{}",
+            crate::cli::try_help(SUBCOMMAND)
         );
         return 2;
     };
     if holders_flag != "--holders" || data_flag != "--data" {
+        let unknown = if holders_flag != "--holders" {
+            holders_flag
+        } else {
+            data_flag
+        };
+        eprintln!(
+            "unknown argument: {}\n{}",
+            unknown.to_string_lossy(),
+            crate::cli::try_help(SUBCOMMAND)
+        );
         return 2;
     }
     let root = Path::new(data);

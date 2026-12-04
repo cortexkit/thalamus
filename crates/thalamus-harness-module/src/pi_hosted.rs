@@ -447,13 +447,26 @@ const USAGE: &str = "pi-head add --data <module data folder> --name <head> --ses
 
 fn parse(args: Vec<OsString>) -> Result<Action, String> {
     let mut args = args.into_iter();
-    let action = args.next().ok_or(USAGE)?;
+    let action = args
+        .next()
+        .ok_or(format!("{USAGE}\n{}", crate::cli::try_help(SUBCOMMAND)))?;
+    let sub = action.to_str().unwrap_or("").to_owned();
+    let known = matches!(sub.as_str(), "add" | "remove" | "list");
+    let try_here = || {
+        if known {
+            crate::cli::try_subcommand(SUBCOMMAND, &sub)
+        } else {
+            crate::cli::try_help(SUBCOMMAND)
+        }
+    };
     let (mut data, mut name, mut session_file) = (None, None, None);
     while let Some(arg) = args.next() {
         let mut value = |flag: &str| {
-            args.next()
-                .filter(|v| !v.is_empty())
-                .ok_or(format!("{flag} requires a value"))
+            args.next().filter(|v| !v.is_empty()).ok_or(format!(
+                "{} requires a value\n{}",
+                flag,
+                try_here()
+            ))
         };
         match arg.to_str() {
             Some("--data") if data.is_none() => data = Some(PathBuf::from(value("--data")?)),
@@ -461,40 +474,68 @@ fn parse(args: Vec<OsString>) -> Result<Action, String> {
                 name = Some(
                     value("--name")?
                         .into_string()
-                        .map_err(|_| "--name must be text")?,
+                        .map_err(|_| format!("--name must be text\n{}", try_here()))?,
                 )
             }
             Some("--session-file") if session_file.is_none() => {
                 session_file = Some(PathBuf::from(value("--session-file")?))
             }
-            _ => return Err(format!("unknown argument: {}", arg.to_string_lossy())),
+            _ => {
+                return Err(format!(
+                    "unknown argument: {}\n{}",
+                    arg.to_string_lossy(),
+                    try_here()
+                ))
+            }
         }
     }
-    let data = data.ok_or("--data <module data folder> is required")?;
+    if !known {
+        return Err(format!(
+            "unknown action {}: {USAGE}\n{}",
+            action.to_string_lossy(),
+            crate::cli::try_help(SUBCOMMAND)
+        ));
+    }
+    let data = data.ok_or(format!(
+        "--data <module data folder> is required\n{}",
+        try_here()
+    ))?;
     match action.to_str() {
         Some("add") => Ok(Action::Add {
             data,
-            name: name.ok_or("--name <head> is required")?,
-            session_file: session_file.ok_or("--session-file <file> is required")?,
+            name: name.ok_or(format!("--name <head> is required\n{}", try_here()))?,
+            session_file: session_file
+                .ok_or(format!("--session-file <file> is required\n{}", try_here()))?,
         }),
         Some("remove") if session_file.is_none() => Ok(Action::Remove {
             data,
-            name: name.ok_or("--name <head> is required")?,
+            name: name.ok_or(format!("--name <head> is required\n{}", try_here()))?,
         }),
         Some("list") if name.is_none() && session_file.is_none() => Ok(Action::List { data }),
-        Some("remove" | "list") => Err(format!(
-            "{} takes only the flags in: {USAGE}",
-            action.to_string_lossy()
-        )),
         _ => Err(format!(
-            "unknown action {}: {USAGE}",
-            action.to_string_lossy()
+            "{} takes only the flags in: {USAGE}\n{}",
+            action.to_string_lossy(),
+            try_here()
         )),
     }
 }
 
 /// Run the subcommand; answers the process exit code.
 pub fn run(args: Vec<OsString>) -> i32 {
+    if let Some(first) = args.first().and_then(|arg| arg.to_str()) {
+        if crate::cli::is_subcommand(SUBCOMMAND, first) && crate::cli::contains_help(&args[1..]) {
+            if let Some(usage) = crate::cli::subcommand_usage(SUBCOMMAND, first) {
+                println!("{usage}");
+                return 0;
+            }
+        }
+    }
+    if crate::cli::contains_help(&args) {
+        if let Some(usage) = crate::cli::command_usage(SUBCOMMAND) {
+            println!("{usage}");
+            return 0;
+        }
+    }
     let result = parse(args).and_then(|action| match action {
         Action::Add {
             data,

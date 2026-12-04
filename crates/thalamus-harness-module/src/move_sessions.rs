@@ -58,6 +58,7 @@ pub(crate) struct Args {
 }
 
 pub(crate) fn parse(args: Vec<OsString>) -> Result<Args, String> {
+    let try_here = || crate::cli::try_help(SUBCOMMAND);
     let mut args = args.into_iter();
     let (mut from, mut to, mut runner_from, mut harness) = (None, None, None, None);
     let mut sessions = Vec::new();
@@ -66,12 +67,12 @@ pub(crate) fn parse(args: Vec<OsString>) -> Result<Args, String> {
         let mut value = |flag: &str| {
             args.next()
                 .filter(|v| !v.is_empty() && !v.to_string_lossy().starts_with("--"))
-                .ok_or(format!("{flag} requires a value"))
+                .ok_or(format!("{} requires a value\n{}", flag, try_here()))
         };
         let text = |value: OsString, flag: &str| {
             value
                 .into_string()
-                .map_err(|_| format!("{flag} must be text"))
+                .map_err(|_| format!("{} must be text\n{}", flag, try_here()))
         };
         match arg.to_str() {
             Some("--from") if from.is_none() => from = Some(PathBuf::from(value("--from")?)),
@@ -86,13 +87,17 @@ pub(crate) fn parse(args: Vec<OsString>) -> Result<Args, String> {
             Some("--dry-run") if !dry_run => dry_run = true,
             _ => {
                 return Err(format!(
-                    "unknown argument: {}: {USAGE}",
-                    arg.to_string_lossy()
+                    "unknown argument: {}: {USAGE}\n{}",
+                    arg.to_string_lossy(),
+                    try_here()
                 ))
             }
         }
     }
-    let runner_from = runner_from.ok_or("--runner-from <module> is required")?;
+    let runner_from = runner_from.ok_or(format!(
+        "--runner-from <module> is required\n{}",
+        try_here()
+    ))?;
     if runner_from == crate::MODULE_ID {
         return Err(format!(
             "--runner-from names this module; sessions move into {} from another runner",
@@ -100,14 +105,17 @@ pub(crate) fn parse(args: Vec<OsString>) -> Result<Args, String> {
         ));
     }
     if sessions.is_empty() {
-        return Err(format!("at least one --session <id> is required: {USAGE}"));
+        return Err(format!(
+            "at least one --session <id> is required: {USAGE}\n{}",
+            try_here()
+        ));
     }
     if sessions.iter().collect::<BTreeSet<_>>().len() != sessions.len() {
         return Err("a session is named twice".into());
     }
     Ok(Args {
-        from: from.ok_or("--from <store> is required")?,
-        to: to.ok_or("--to <store> is required")?,
+        from: from.ok_or(format!("--from <store> is required\n{}", try_here()))?,
+        to: to.ok_or(format!("--to <store> is required\n{}", try_here()))?,
         runner_from,
         harness: harness.unwrap_or_else(|| crate::pi_head::HARNESS.into()),
         sessions,
@@ -117,6 +125,12 @@ pub(crate) fn parse(args: Vec<OsString>) -> Result<Args, String> {
 
 /// Run the subcommand; answers the process exit code.
 pub fn run(args: Vec<OsString>) -> i32 {
+    if crate::cli::contains_help(&args) {
+        if let Some(usage) = crate::cli::command_usage(SUBCOMMAND) {
+            println!("{usage}");
+            return 0;
+        }
+    }
     let result = parse(args).and_then(|args| move_sessions(&args).map_err(|e| e.to_string()));
     match result {
         Ok(report) => {

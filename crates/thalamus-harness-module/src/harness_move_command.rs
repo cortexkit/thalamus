@@ -27,11 +27,29 @@ struct Args {
 
 fn parse(args: Vec<OsString>) -> Result<Args, String> {
     let mut args = args.into_iter();
-    let translate = match args.next().as_deref().and_then(|action| action.to_str()) {
-        Some("translate") => true,
-        Some("abort") => false,
-        _ => return Err(format!("expected translate or abort\n{USAGE}")),
+    let first = args.next();
+    let (translate, sub) = match first.as_deref().and_then(|action| action.to_str()) {
+        Some("translate") => (true, "translate"),
+        Some("abort") => (false, "abort"),
+        _ => {
+            let received = first
+                .as_ref()
+                .map(|arg| arg.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            if received.is_empty() {
+                return Err(format!(
+                    "expected translate or abort\n{USAGE}\n{}",
+                    crate::cli::try_help(SUBCOMMAND)
+                ));
+            } else {
+                return Err(format!(
+                    "unknown action {received}: expected translate or abort\n{USAGE}\n{}",
+                    crate::cli::try_help(SUBCOMMAND)
+                ));
+            }
+        }
     };
+    let try_here = || crate::cli::try_subcommand(SUBCOMMAND, sub);
     let (mut connection, mut session_ref, mut to, mut model, mut through_mid) =
         (None, None, None, None, None);
     let mut session_name = None;
@@ -41,12 +59,12 @@ fn parse(args: Vec<OsString>) -> Result<Args, String> {
         let mut value = || {
             args.next()
                 .filter(|value| !value.is_empty() && !value.to_string_lossy().starts_with('-'))
-                .ok_or_else(|| format!("{flag} needs a value"))
+                .ok_or_else(|| format!("{flag} needs a value\n{}", try_here()))
         };
         let mut text = || {
             value()?
                 .into_string()
-                .map_err(|_| format!("{flag} needs a UTF-8 value"))
+                .map_err(|_| format!("{flag} needs a UTF-8 value\n{}", try_here()))
         };
         match flag.as_ref() {
             "--subc" if connection.is_none() => connection = Some(PathBuf::from(value()?)),
@@ -63,20 +81,41 @@ fn parse(args: Vec<OsString>) -> Result<Args, String> {
             }
             "--through-mid" if translate && through_mid.is_none() => through_mid = Some(text()?),
             "--dry-run" if translate && !dry_run => dry_run = true,
-            _ => return Err(format!("unexpected or duplicate argument: {flag}")),
+            _ => {
+                return Err(format!(
+                    "unexpected or duplicate argument: {flag}\n{}",
+                    try_here()
+                ))
+            }
         }
     }
-    let connection = connection.ok_or("--subc <connection-file> is required")?;
-    let session_ref = session_ref.ok_or("--session-ref <ref> is required")?;
+    let connection = connection.ok_or(format!(
+        "--subc <connection-file> is required\n{}",
+        try_here()
+    ))?;
+    let session_ref =
+        session_ref.ok_or(format!("--session-ref <ref> is required\n{}", try_here()))?;
     let body = if translate {
-        let to = to.ok_or("--to claude-code|opencode2 is required")?;
+        let to = to.ok_or(format!(
+            "--to claude-code|opencode2 is required\n{}",
+            try_here()
+        ))?;
         if !matches!(to.as_str(), "claude-code" | "opencode2") {
-            return Err("--to must be claude-code or opencode2".into());
+            return Err(format!(
+                "--to must be claude-code or opencode2\n{}",
+                try_here()
+            ));
         }
-        let model = model.ok_or("--model <[provider/]id> is required")?;
+        let model = model.ok_or(format!(
+            "--model <[provider/]id> is required\n{}",
+            try_here()
+        ))?;
         let (provider, id) = model.split_once('/').unwrap_or(("anthropic", &model));
         if provider.is_empty() || id.is_empty() {
-            return Err("--model must name a model id and, if qualified, a provider".into());
+            return Err(format!(
+                "--model must name a model id and, if qualified, a provider\n{}",
+                try_here()
+            ));
         }
         let mut params = json!({
             "session_ref": session_ref,
@@ -89,7 +128,10 @@ fn parse(args: Vec<OsString>) -> Result<Args, String> {
         if let Some(mid) = through_mid {
             params["through_mid"] = json!(mid);
         } else if !dry_run {
-            return Err("--through-mid <mid> from wrap-up is required for a real move".into());
+            return Err(format!(
+                "--through-mid <mid> from wrap-up is required for a real move\n{}",
+                try_here()
+            ));
         }
         if dry_run {
             params["dry_run"] = json!(true);
@@ -124,22 +166,32 @@ async fn request(args: Args) -> Result<Result<Vec<u8>, CallError>, String> {
 fn print_reply(reply: Result<Vec<u8>, CallError>, mut out: impl Write) -> Result<i32, String> {
     let (body, status) = match reply {
         Ok(body) => (body, 0),
-        // The client decodes error frames. Keep the entire error body, not its Display text.
-        Err(CallError::Module(body)) => (
-            serde_json::to_vec(&body).map_err(|error| error.to_string())?,
-            1,
-        ),
+        Err(CallError::Module(body)) => (serde_json::to_vec(&body).map_err(|e| e.to_string())?, 1),
         Err(error) => return Err(error.to_string()),
     };
-    out.write_all(&body).map_err(|error| error.to_string())?;
+    out.write_all(&body).map_err(|e| e.to_string())?;
     if !body.ends_with(b"\n") {
-        out.write_all(b"\n").map_err(|error| error.to_string())?;
+        out.write_all(b"\n").map_err(|e| e.to_string())?;
     }
     Ok(status)
 }
 
 /// Print the module's JSON reply to stdout. Exit 1 for a refusal or 2 for a local error.
 pub fn run(args: Vec<OsString>) -> i32 {
+    if let Some(first) = args.first().and_then(|arg| arg.to_str()) {
+        if crate::cli::is_subcommand(SUBCOMMAND, first) && crate::cli::contains_help(&args[1..]) {
+            if let Some(usage) = crate::cli::subcommand_usage(SUBCOMMAND, first) {
+                println!("{usage}");
+                return 0;
+            }
+        }
+    }
+    if crate::cli::contains_help(&args) {
+        if let Some(usage) = crate::cli::command_usage(SUBCOMMAND) {
+            println!("{usage}");
+            return 0;
+        }
+    }
     let result = parse(args).and_then(|args| {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()

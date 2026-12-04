@@ -59,10 +59,19 @@ pub fn parse(args: Vec<OsString>) -> Result<Args, String> {
 /// Run the command; the process exit code. 0: every session listed was present or was
 /// rebuilt; 1: the module refused one; 2: the command couldn't run.
 pub fn run(args: Vec<OsString>) -> i32 {
+    if crate::cli::contains_help(&args) {
+        if let Some(usage) = crate::cli::command_usage(SUBCOMMAND) {
+            println!("{usage}");
+            return 0;
+        }
+    }
     let args = match parse(args) {
         Ok(args) => args,
         Err(error) => {
             eprintln!("{error}");
+            if !error.contains("Try '") {
+                eprintln!("{}", crate::cli::try_help(SUBCOMMAND));
+            }
             return 2;
         }
     };

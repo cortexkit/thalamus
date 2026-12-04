@@ -85,6 +85,15 @@ pub(crate) fn module(default_dir: PathBuf) -> Module<'static> {
 
 /// Run `ck-thalamus-harness restore-install <args>` and return the exit code.
 pub fn run(args: impl IntoIterator<Item = OsString>) -> i32 {
+    let args: Vec<OsString> = args.into_iter().collect();
+    if crate::cli::contains_help(&args) {
+        if let Some(usage) =
+            crate::cli::command_usage(thalamus_high_water::restore_install::SUBCOMMAND)
+        {
+            println!("{usage}");
+            return 0;
+        }
+    }
     let default_dir = PathBuf::from(cortexkit_store_types::module_data_dir(MODULE_ID));
     let module = module(default_dir);
     let mut source = Source::Unspecified;
@@ -99,7 +108,7 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> i32 {
             continue;
         };
         if source != Source::Unspecified {
-            eprintln!("{BINARY} restore-install: use exactly one of --from-backup and --rollback-snapshot");
+            eprintln!("{BINARY} restore-install: use exactly one of --from-backup and --rollback-snapshot\n{}", crate::cli::try_help(thalamus_high_water::restore_install::SUBCOMMAND));
             return 2;
         }
         source = mode;
@@ -110,8 +119,6 @@ pub fn run(args: impl IntoIterator<Item = OsString>) -> i32 {
     ) {
         println!("{BINARY} restore-install: use --from-backup for an Engram restore or --rollback-snapshot for a local rollback");
     }
-    // Keep help and usage handling in the shared command, but check held hosts before
-    // it can take a lease or change the live directory: they can outlive the module.
     if let Ok(restore_install::Parsed::Install(request)) =
         restore_install::parse(shared.iter().cloned(), &module.default_dir)
     {

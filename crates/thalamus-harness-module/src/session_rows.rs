@@ -51,6 +51,7 @@ struct Args {
 }
 
 fn parse(args: Vec<OsString>) -> Result<Args, String> {
+    let try_here = || crate::cli::try_help(SUBCOMMAND);
     let mut holder = None;
     let mut file = None;
     let mut rows = None;
@@ -64,7 +65,7 @@ fn parse(args: Vec<OsString>) -> Result<Args, String> {
         let value = |name: &str, args: &mut std::vec::IntoIter<OsString>| {
             args.next()
                 .filter(|v| !v.is_empty())
-                .ok_or(format!("{name} requires a value"))
+                .ok_or(format!("{name} requires a value\n{}", try_here()))
         };
         match arg.to_str() {
             Some("--holder") if holder.is_none() => holder = Some(value("--holder", &mut args)?),
@@ -78,54 +79,68 @@ fn parse(args: Vec<OsString>) -> Result<Args, String> {
                 model = Some(
                     value("--model", &mut args)?
                         .into_string()
-                        .map_err(|_| "--model must be text")?,
+                        .map_err(|_| format!("--model must be text\n{}", try_here()))?,
                 )
             }
             Some("--directory") if directory.is_none() => {
                 directory = Some(
                     value("--directory", &mut args)?
                         .into_string()
-                        .map_err(|_| "--directory must be text")?,
+                        .map_err(|_| format!("--directory must be text\n{}", try_here()))?,
                 )
             }
             Some("--harness") if harness.is_none() => {
                 harness = Some(
                     value("--harness", &mut args)?
                         .into_string()
-                        .map_err(|_| "--harness must be text")?,
+                        .map_err(|_| format!("--harness must be text\n{}", try_here()))?,
                 )
             }
             Some("--session") if session.is_none() => {
                 session = Some(
                     value("--session", &mut args)?
                         .into_string()
-                        .map_err(|_| "--session must be text")?,
+                        .map_err(|_| format!("--session must be text\n{}", try_here()))?,
                 )
             }
             Some("--head") if !head => head = true,
-            _ => return Err(format!("unknown argument: {}", arg.to_string_lossy())),
+            _ => {
+                return Err(format!(
+                    "unknown argument: {}\n{}",
+                    arg.to_string_lossy(),
+                    try_here()
+                ))
+            }
         }
     }
     if let Some(rows) = rows {
         if harness.is_some() || file.is_some() || session.is_some() {
-            return Err(
-                "--rows reads one OpenCode 2 session's rows file: no --harness, --file or --session"
-                    .into(),
-            );
+            return Err(format!(
+                "--rows reads one OpenCode 2 session's rows file: no --harness, --file or --session\n{}",
+                try_here()
+            ));
         }
         let source = match (head, holder, model, directory) {
             (false, None, None, None) => Source::Rows(rows),
             (false, _, _, _) => {
-                return Err("plain --rows takes no other options".into());
+                return Err(format!(
+                    "plain --rows takes no other options\n{}",
+                    try_here()
+                ));
             }
             (true, Some(_), Some(model), Some(_)) => {
                 model
                     .split_once('/')
                     .filter(|(provider, model)| !provider.is_empty() && !model.is_empty())
-                    .ok_or("--model is <provider>/<id>")?;
+                    .ok_or(format!("--model is <provider>/<id>\n{}", try_here()))?;
                 Source::Holder
             }
-            (true, _, _, _) => return Err("plain --rows does not support --head".into()),
+            (true, _, _, _) => {
+                return Err(format!(
+                    "plain --rows does not support --head\n{}",
+                    try_here()
+                ))
+            }
         };
         return Ok(Args {
             source,
@@ -134,24 +149,31 @@ fn parse(args: Vec<OsString>) -> Result<Args, String> {
         });
     }
     if model.is_some() || directory.is_some() {
-        return Err("--model and --directory go only with --rows".into());
+        return Err(format!(
+            "--model and --directory go only with --rows\n{}",
+            try_here()
+        ));
     }
     let source = match (harness.as_deref(), holder, file) {
         (None | Some(crate::opencode2::HARNESS), Some(_), None) => Source::Holder,
         (Some("pi"), None, Some(file)) => Source::PiJournal(file),
         (Some("pi"), _, _) => {
-            return Err("--harness pi reads --file <journal>, not --holder".into())
+            return Err(format!(
+                "--harness pi reads --file <journal>, not --holder\n{}",
+                try_here()
+            ))
         }
         (None | Some(crate::opencode2::HARNESS), _, _) => {
-            return Err(
-                "use --rows <rows.jsonl> or --harness pi --file <journal> --session <id>".into(),
-            )
+            return Err(format!(
+                "use --rows <rows.jsonl> or --harness pi --file <journal> --session <id>\n{}",
+                try_here()
+            ))
         }
-        (Some(other), _, _) => return Err(format!("unknown harness: {other}")),
+        (Some(other), _, _) => return Err(format!("unknown harness: {other}\n{}", try_here())),
     };
     Ok(Args {
         source,
-        session: Some(session.ok_or("--session <id> is required")?),
+        session: Some(session.ok_or(format!("--session <id> is required\n{}", try_here()))?),
         head,
     })
 }
@@ -276,8 +298,13 @@ fn file_rows(
     Ok(std::iter::from_fn(move || lines.next_row().transpose()))
 }
 
-/// Run the subcommand; answers the process exit code.
 pub fn run(args: Vec<OsString>) -> i32 {
+    if crate::cli::contains_help(&args) {
+        if let Some(usage) = crate::cli::command_usage(SUBCOMMAND) {
+            println!("{usage}");
+            return 0;
+        }
+    }
     let args = match parse(args) {
         Ok(args) => args,
         Err(error) => {

@@ -607,11 +607,28 @@ pub fn report_of(digests: BTreeMap<String, Digests>) -> serde_json::Value {
 /// Run `launch-digests` with `args`, the arguments after the subcommand. Launches nothing
 /// and writes nothing.
 pub fn run(args: Vec<std::ffi::OsString>, user_path: &Path) -> i32 {
+    if crate::cli::contains_help(&args) {
+        if let Some(usage) = crate::cli::command_usage(SUBCOMMAND) {
+            println!("{usage}");
+            return 0;
+        }
+    }
     let mut args = args.into_iter();
     let root = match (args.next(), args.next(), args.next()) {
         (Some(flag), Some(root), None) if flag == "--data" => PathBuf::from(root),
+        (Some(flag), _, _) if flag.to_str().is_some_and(|s| s.starts_with('-')) => {
+            eprintln!(
+                "unknown argument: {}\n{}",
+                flag.to_string_lossy(),
+                crate::cli::try_help(SUBCOMMAND)
+            );
+            return 2;
+        }
         _ => {
-            eprintln!("usage: {SUBCOMMAND} --data <module data folder>");
+            eprintln!(
+                "--data <module data folder> is required\n{}",
+                crate::cli::try_help(SUBCOMMAND)
+            );
             return 2;
         }
     };

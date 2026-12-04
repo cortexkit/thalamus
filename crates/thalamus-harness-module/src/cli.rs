@@ -4,6 +4,276 @@ use subc_protocol::manifest::{
     build_provenance_from_source, BuildGitShaSource, GitTreeState, ManifestProvenance,
 };
 
+/// One flag a usage lists, with its one-line description.
+#[derive(Debug, Clone, Copy)]
+pub struct HelpOption {
+    pub spec: &'static str,
+    pub description: &'static str,
+}
+
+/// One subcommand a parent usage lists, with its one-line summary and options.
+#[derive(Debug, Clone, Copy)]
+pub struct HelpSubcommand {
+    pub name: &'static str,
+    pub summary: &'static str,
+    pub synopsis: &'static str,
+    pub options: &'static [HelpOption],
+}
+
+/// One top-level command: the single table both help text and dispatch read.
+#[derive(Debug, Clone, Copy)]
+pub struct HelpCommand {
+    pub name: &'static str,
+    pub summary: &'static str,
+    pub synopsis: &'static [&'static str],
+    pub options: &'static [HelpOption],
+    pub subcommands: &'static [HelpSubcommand],
+    pub make: fn(Vec<OsString>) -> Command,
+}
+
+const HELP_FLAG: HelpOption = HelpOption {
+    spec: "--help, -h",
+    description: "Print this usage and exit.",
+};
+
+fn make_restore_install(args: Vec<OsString>) -> Command {
+    Command::RestoreInstall(args)
+}
+fn make_session_rows(args: Vec<OsString>) -> Command {
+    Command::SessionRows(args)
+}
+fn make_install_moved_view(args: Vec<OsString>) -> Command {
+    Command::InstallMovedView(args)
+}
+fn make_install_moved_rows(args: Vec<OsString>) -> Command {
+    Command::InstallMovedRows(args)
+}
+fn make_pi_head(args: Vec<OsString>) -> Command {
+    Command::PiHead(args)
+}
+fn make_move_sessions(args: Vec<OsString>) -> Command {
+    Command::MoveSessions(args)
+}
+fn make_launch_digests(args: Vec<OsString>) -> Command {
+    Command::LaunchDigests(args)
+}
+fn make_stage_compatibility(args: Vec<OsString>) -> Command {
+    Command::StageCompatibility(args)
+}
+fn make_restore_agents(args: Vec<OsString>) -> Command {
+    Command::RestoreAgents(args)
+}
+fn make_harness_move(args: Vec<OsString>) -> Command {
+    Command::HarnessMove(args)
+}
+fn make_reclaim_lines(args: Vec<OsString>) -> Command {
+    Command::ReclaimLines(args)
+}
+
+/// Every operator command. Dispatch (`parse`) finds its entry here, and every usage
+/// string is built from here, so help cannot drift from what the binary accepts.
+/// A new command must add an entry with its own usage, or the help census fails.
+pub const COMMANDS: &[HelpCommand] = &[
+    HelpCommand {
+        name: thalamus_high_water::restore_install::SUBCOMMAND,
+        summary: "Place an Engram-restored store over the live store (offline).",
+        synopsis: &["restore-install <restored-db> [--into <dir>] [--from-backup | --rollback-snapshot]"],
+        options: &[
+            HelpOption { spec: "<restored-db>", description: "The Engram-restored SQLite file to place." },
+            HelpOption { spec: "--into <dir>", description: "The live data directory (defaults to the module's data directory)." },
+            HelpOption { spec: "--from-backup", description: "Mark the restore as an Engram backup restore (removes backup:false sessions)." },
+            HelpOption { spec: "--rollback-snapshot", description: "Place a local rollback snapshot (no backup marker)." },
+            HELP_FLAG,
+        ],
+        subcommands: &[],
+        make: make_restore_install,
+    },
+    HelpCommand {
+        name: crate::session_rows::SUBCOMMAND,
+        summary: "List saved session rows offline (prints JSON lines).",
+        synopsis: &[
+            "session-rows --harness pi --file <journal> --session <id> [--head]",
+            "session-rows --rows <rows.jsonl>",
+        ],
+        options: &[
+            HelpOption { spec: "--harness <name>", description: "The session's harness; 'pi' for a Pi journal." },
+            HelpOption { spec: "--file <journal>", description: "The Pi session journal to read (with --harness pi)." },
+            HelpOption { spec: "--session <id>", description: "The session to list (Pi journal form)." },
+            HelpOption { spec: "--head", description: "Print the branch head (cursor, model and rules) instead of rows." },
+            HelpOption { spec: "--rows <rows.jsonl>", description: "A moved OpenCode 2 session's rows file to list." },
+            HelpOption { spec: "--holder <file>", description: "Legacy holder-backed source (refused; read from a private copy instead)." },
+            HelpOption { spec: "--model <provider/id>", description: "Legacy holder model (only with the refused holder form)." },
+            HelpOption { spec: "--directory <dir>", description: "Legacy holder directory (only with the refused holder form)." },
+            HELP_FLAG,
+        ],
+        subcommands: &[],
+        make: make_session_rows,
+    },
+    HelpCommand {
+        name: crate::moved_view::SUBCOMMAND,
+        summary: "Install a moved session's first view (offline).",
+        synopsis: &["install-moved-view --data <module data folder> --session <id> --from <file>"],
+        options: &[
+            HelpOption { spec: "--data <module data folder>", description: "The module data folder holding moved-views/." },
+            HelpOption { spec: "--session <id>", description: "The moved session id." },
+            HelpOption { spec: "--from <file>", description: "The provider's answer file ({\"view\", \"tag_checkpoint\"})." },
+            HELP_FLAG,
+        ],
+        subcommands: &[],
+        make: make_install_moved_view,
+    },
+    HelpCommand {
+        name: crate::moved_rows::SUBCOMMAND,
+        summary: "Install a moved session's rows file (offline).",
+        synopsis: &["install-moved-rows --data <module data folder> --session <id> --from <rows.jsonl>"],
+        options: &[
+            HelpOption { spec: "--data <module data folder>", description: "The module data folder holding moved-rows/." },
+            HelpOption { spec: "--session <id>", description: "The moved session id." },
+            HelpOption { spec: "--from <rows.jsonl>", description: "The rows file to check and install." },
+            HELP_FLAG,
+        ],
+        subcommands: &[],
+        make: make_install_moved_rows,
+    },
+    HelpCommand {
+        name: crate::pi_hosted::SUBCOMMAND,
+        summary: "Manage hosted Pi heads.",
+        synopsis: &["pi-head <subcommand> [options]"],
+        options: &[],
+        subcommands: &[
+            HelpSubcommand {
+                name: "add",
+                summary: "List a Pi head.",
+                synopsis: "pi-head add --data <module data folder> --name <head> --session-file <file>",
+                options: &[
+                    HelpOption { spec: "--data <module data folder>", description: "The module data folder holding the listing." },
+                    HelpOption { spec: "--name <head>", description: "The head name (lowercase, digits, - and _, at most 40)." },
+                    HelpOption { spec: "--session-file <file>", description: "The Pi session file Pi resumes." },
+                    HELP_FLAG,
+                ],
+            },
+            HelpSubcommand {
+                name: "remove",
+                summary: "Unlist a Pi head.",
+                synopsis: "pi-head remove --data <module data folder> --name <head>",
+                options: &[
+                    HelpOption { spec: "--data <module data folder>", description: "The module data folder holding the listing." },
+                    HelpOption { spec: "--name <head>", description: "The listed head to remove." },
+                    HELP_FLAG,
+                ],
+            },
+            HelpSubcommand {
+                name: "list",
+                summary: "List hosted Pi heads (prints JSON lines).",
+                synopsis: "pi-head list --data <module data folder>",
+                options: &[
+                    HelpOption { spec: "--data <module data folder>", description: "The module data folder holding the listing." },
+                    HELP_FLAG,
+                ],
+            },
+        ],
+        make: make_pi_head,
+    },
+    HelpCommand {
+        name: crate::move_sessions::SUBCOMMAND,
+        summary: "Move sessions from another runner's store (offline, prints JSON).",
+        synopsis: &["move-sessions --from <store> --to <store> --runner-from <module> --session <id>... [--harness <name>] [--dry-run]"],
+        options: &[
+            HelpOption { spec: "--from <store>", description: "The other runner's store.db (read-only)." },
+            HelpOption { spec: "--to <store>", description: "This module's store.db (written)." },
+            HelpOption { spec: "--runner-from <module>", description: "The module id the sessions move from." },
+            HelpOption { spec: "--session <id>", description: "A host session id to move (repeatable)." },
+            HelpOption { spec: "--harness <name>", description: "The sessions' harness (default pi)." },
+            HelpOption { spec: "--dry-run", description: "Plan the copy without writing." },
+            HELP_FLAG,
+        ],
+        subcommands: &[],
+        make: make_move_sessions,
+    },
+    HelpCommand {
+        name: crate::holder::digest::SUBCOMMAND,
+        summary: "Print this build's launch and plugin digests (prints JSON).",
+        synopsis: &["launch-digests --data <module data folder>"],
+        options: &[
+            HelpOption { spec: "--data <module data folder>", description: "The module data folder whose configuration to digest." },
+            HELP_FLAG,
+        ],
+        subcommands: &[],
+        make: make_launch_digests,
+    },
+    HelpCommand {
+        name: crate::staging::SUBCOMMAND,
+        summary: "Judge held hosts against a candidate configuration (prints JSON).",
+        synopsis: &["stage-compatibility --holders <folder> --data <candidate configuration folder>"],
+        options: &[
+            HelpOption { spec: "--holders <folder>", description: "The held holder records folder." },
+            HelpOption { spec: "--data <candidate configuration folder>", description: "The candidate's module data folder." },
+            HELP_FLAG,
+        ],
+        subcommands: &[],
+        make: make_stage_compatibility,
+    },
+    HelpCommand {
+        name: crate::agent_streams::command::SUBCOMMAND,
+        summary: "Preview and rebuild agent streams (prints JSON).",
+        synopsis: &["restore-agents --connection <connection-file> [--session <session-ref>]... [--dry-run]"],
+        options: &[
+            HelpOption { spec: "--connection <connection-file>", description: "The daemon connection file." },
+            HelpOption { spec: "--session <session-ref>", description: "A session to rebuild (repeatable; all when omitted)." },
+            HelpOption { spec: "--dry-run", description: "Print the plan without rebuilding." },
+            HELP_FLAG,
+        ],
+        subcommands: &[],
+        make: make_restore_agents,
+    },
+    HelpCommand {
+        name: crate::harness_move_command::SUBCOMMAND,
+        summary: "Translate or abort a harness move via the running module (prints JSON reply).",
+        synopsis: &["harness-move <subcommand> [options]"],
+        options: &[],
+        subcommands: &[
+            HelpSubcommand {
+                name: "translate",
+                summary: "Move a session to another harness via the module.",
+                synopsis: "harness-move translate --subc <connection-file> --session-ref <ref> --to claude-code|opencode2 --model <[provider/]id> [--session-name <name>] [--through-mid <mid>] [--dry-run]",
+                options: &[
+                    HelpOption { spec: "--subc <connection-file>", description: "The daemon connection file." },
+                    HelpOption { spec: "--session-ref <ref>", description: "The session reference to move." },
+                    HelpOption { spec: "--to claude-code|opencode2", description: "The harness to move to." },
+                    HelpOption { spec: "--model <[provider/]id>", description: "The model for the moved session." },
+                    HelpOption { spec: "--session-name <name>", description: "The new session's route name for --to claude-code; refused for opencode2, which names its own." },
+                    HelpOption { spec: "--through-mid <mid>", description: "The wrap-up message id (required unless --dry-run)." },
+                    HelpOption { spec: "--dry-run", description: "Validate without moving." },
+                    HELP_FLAG,
+                ],
+            },
+            HelpSubcommand {
+                name: "abort",
+                summary: "Abort a harness move.",
+                synopsis: "harness-move abort --subc <connection-file> --session-ref <ref>",
+                options: &[
+                    HelpOption { spec: "--subc <connection-file>", description: "The daemon connection file." },
+                    HelpOption { spec: "--session-ref <ref>", description: "The session reference whose move to abort." },
+                    HELP_FLAG,
+                ],
+            },
+        ],
+        make: make_harness_move,
+    },
+    HelpCommand {
+        name: crate::reclaim_lines::SUBCOMMAND,
+        summary: "Delete dead history lines offline.",
+        synopsis: &["reclaim-lines --data <module data folder> [--dry-run]"],
+        options: &[
+            HelpOption { spec: "--data <module data folder>", description: "The module's data folder, which holds store.db." },
+            HelpOption { spec: "--dry-run", description: "Count what would be removed without writing." },
+            HELP_FLAG,
+        ],
+        subcommands: &[],
+        make: make_reclaim_lines,
+    },
+];
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum Command {
     Help,
@@ -34,107 +304,158 @@ pub enum Command {
     ReclaimLines(Vec<OsString>),
 }
 
+pub fn is_help_arg(arg: &OsString) -> bool {
+    arg.to_str().is_some_and(|s| s == "--help" || s == "-h")
+}
+
+pub fn contains_help(args: &[OsString]) -> bool {
+    args.iter().any(is_help_arg)
+}
+
+pub fn is_command(name: &str) -> bool {
+    COMMANDS.iter().any(|cmd| cmd.name == name)
+}
+
+pub fn command_entry(command: &str) -> Option<&'static HelpCommand> {
+    COMMANDS.iter().find(|cmd| cmd.name == command)
+}
+
+pub fn is_subcommand(command: &str, sub: &str) -> bool {
+    command_entry(command).is_some_and(|cmd| cmd.subcommands.iter().any(|s| s.name == sub))
+}
+
+pub fn try_top() -> String {
+    "Try 'ck-thalamus-harness --help' for usage.".to_owned()
+}
+
+pub fn try_help(command: &str) -> String {
+    format!("Try 'ck-thalamus-harness {command} --help' for usage.")
+}
+
+pub fn try_subcommand(command: &str, sub: &str) -> String {
+    format!("Try 'ck-thalamus-harness {command} {sub} --help' for usage.")
+}
+
+fn format_options(options: &[HelpOption]) -> String {
+    let mut out = String::from("Options:\n");
+    for opt in options {
+        out.push_str(&format!("  {:<40} {}\n", opt.spec, opt.description));
+    }
+    out.pop();
+    out
+}
+
+pub fn top_usage() -> String {
+    let mut out = String::from("Usage: ck-thalamus-harness --subc <connection-file> | --version | --migration-chains\nck-thalamus-harness <command> [options]\n");
+    for cmd in COMMANDS {
+        for synopsis in cmd.synopsis {
+            out.push_str(&format!("ck-thalamus-harness {synopsis}\n"));
+        }
+        for sub in cmd.subcommands {
+            out.push_str(&format!("ck-thalamus-harness {}\n", sub.synopsis));
+        }
+    }
+    out.push_str("Holder-backed session-rows forms are refused: offline commands cannot read the module's holder credentials.\n");
+    out.push_str("Options:\n");
+    out.push_str("  --subc <connection-file>             Run as a daemon module with this connection file.\n");
+    out.push_str("  --version, -V                        Print the build version and exit.\n");
+    out.push_str(
+        "  --migration-chains                   Print migration chains as JSON and exit.\n",
+    );
+    out.push_str("  --help, -h                           Print this usage and exit.\n");
+    out.push_str("Commands:\n");
+    for cmd in COMMANDS {
+        out.push_str(&format!("  {:<20} {}\n", cmd.name, cmd.summary));
+    }
+    out.pop();
+    out
+}
+
+pub fn command_usage(command: &str) -> Option<String> {
+    let cmd = command_entry(command)?;
+    let mut out = String::new();
+    if cmd.subcommands.is_empty() {
+        out.push_str(&format!(
+            "Usage: ck-thalamus-harness {}\n",
+            cmd.synopsis.first().unwrap_or(&cmd.name)
+        ));
+        for extra in cmd.synopsis.iter().skip(1) {
+            out.push_str(&format!("ck-thalamus-harness {extra}\n"));
+        }
+        out.push_str(&format_options(cmd.options));
+    } else {
+        out.push_str(&format!(
+            "Usage: ck-thalamus-harness {command} <subcommand> [options]\n"
+        ));
+        for sub in cmd.subcommands {
+            out.push_str(&format!("ck-thalamus-harness {}\n", sub.synopsis));
+        }
+        out.push_str("Subcommands:\n");
+        for sub in cmd.subcommands {
+            out.push_str(&format!("  {:<20} {}\n", sub.name, sub.summary));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        let mut merged: Vec<HelpOption> = Vec::new();
+        for sub in cmd.subcommands {
+            for opt in sub.options {
+                if seen.insert(opt.spec) {
+                    merged.push(*opt);
+                }
+            }
+        }
+        out.push_str(&format_options(&merged));
+    }
+    Some(out)
+}
+
+pub fn subcommand_usage(command: &str, subcommand: &str) -> Option<String> {
+    let cmd = command_entry(command)?;
+    let sub = cmd.subcommands.iter().find(|s| s.name == subcommand)?;
+    let mut out = format!("Usage: ck-thalamus-harness {}\n", sub.synopsis);
+    out.push_str(&format_options(sub.options));
+    Some(out)
+}
+
 pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, Error> {
-    let mut args = args.into_iter().peekable();
-    if args.peek().is_some_and(|arg| arg == "stage-compatibility") {
-        args.next();
-        return Ok(Command::StageCompatibility(args.collect()));
+    let args: Vec<OsString> = args.into_iter().collect();
+    if let Some(first) = args.first().and_then(|arg| arg.to_str()) {
+        if let Some(cmd) = COMMANDS.iter().find(|cmd| cmd.name == first) {
+            return Ok((cmd.make)(args[1..].to_vec()));
+        }
     }
-    if args
-        .peek()
-        .is_some_and(|arg| arg == thalamus_high_water::restore_install::SUBCOMMAND)
-    {
-        args.next();
-        return Ok(Command::RestoreInstall(args.collect()));
+    if args.iter().any(is_help_arg) {
+        return Ok(Command::Help);
     }
-    if args
-        .peek()
-        .is_some_and(|arg| arg == crate::session_rows::SUBCOMMAND)
-    {
-        args.next();
-        return Ok(Command::SessionRows(args.collect()));
-    }
-    if args
-        .peek()
-        .is_some_and(|arg| arg == crate::moved_view::SUBCOMMAND)
-    {
-        args.next();
-        return Ok(Command::InstallMovedView(args.collect()));
-    }
-    if args
-        .peek()
-        .is_some_and(|arg| arg == crate::moved_rows::SUBCOMMAND)
-    {
-        args.next();
-        return Ok(Command::InstallMovedRows(args.collect()));
-    }
-    if args
-        .peek()
-        .is_some_and(|arg| arg == crate::holder::digest::SUBCOMMAND)
-    {
-        args.next();
-        return Ok(Command::LaunchDigests(args.collect()));
-    }
-    if args
-        .peek()
-        .is_some_and(|arg| arg == crate::pi_hosted::SUBCOMMAND)
-    {
-        args.next();
-        return Ok(Command::PiHead(args.collect()));
-    }
-    if args
-        .peek()
-        .is_some_and(|arg| arg == crate::move_sessions::SUBCOMMAND)
-    {
-        args.next();
-        return Ok(Command::MoveSessions(args.collect()));
-    }
-    if args
-        .peek()
-        .is_some_and(|arg| arg == crate::agent_streams::command::SUBCOMMAND)
-    {
-        args.next();
-        return Ok(Command::RestoreAgents(args.collect()));
-    }
-    if args
-        .peek()
-        .is_some_and(|arg| arg == crate::harness_move_command::SUBCOMMAND)
-    {
-        args.next();
-        return Ok(Command::HarnessMove(args.collect()));
-    }
-    if args
-        .peek()
-        .is_some_and(|arg| arg == crate::reclaim_lines::SUBCOMMAND)
-    {
-        args.next();
-        return Ok(Command::ReclaimLines(args.collect()));
-    }
+    let mut iter = args.into_iter().peekable();
     let mut command = None;
-    while let Some(arg) = args.next() {
+    while let Some(arg) = iter.next() {
         let next = match arg.to_str() {
-            Some("--help" | "-h") => Command::Help,
             Some("--version" | "-V") => Command::Version,
             Some("--migration-chains") => Command::MigrationChains,
             Some("--subc") => {
-                let path = args
+                let path = iter
                     .next()
                     .filter(|p| !p.is_empty() && !p.to_string_lossy().starts_with('-'))
-                    .ok_or("--subc requires a connection-file path")?;
+                    .ok_or(format!(
+                        "--subc requires a connection-file path\n{}",
+                        try_top()
+                    ))?;
                 Command::Run(path.into())
             }
-            _ => return Err(format!("unknown argument: {}", arg.to_string_lossy()).into()),
+            _ => {
+                return Err(
+                    format!("unknown argument: {}\n{}", arg.to_string_lossy(), try_top()).into(),
+                )
+            }
         };
         if let Some(earlier) = command.replace(next) {
-            // The daemon appends `--subc <file>` itself, so a module entry that also
-            // lists it reaches here twice; name it so the entry can be fixed.
             return Err(match earlier {
-                Command::Run(_) => "--subc given more than once".into(),
-                _ => "choose exactly one command".into(),
+                Command::Run(_) => format!("--subc given more than once\n{}", try_top()).into(),
+                _ => format!("choose exactly one command\n{}", try_top()).into(),
             });
         }
     }
-    command.ok_or_else(|| "--subc <connection-file> is required".into())
+    command.ok_or_else(|| format!("--subc <connection-file> is required\n{}", try_top()).into())
 }
 
 pub fn version_line(version: &str, revision: &str, state: &str) -> String {
@@ -231,11 +552,16 @@ mod tests {
             Command::Run("x".into())
         );
         // The daemon appends `--subc` itself; a module entry that lists it too is named.
-        assert_eq!(
-            parse(["--subc", "x", "--subc", "x"].map(OsString::from))
-                .unwrap_err()
-                .to_string(),
-            "--subc given more than once"
+        let duplicate = parse(["--subc", "x", "--subc", "x"].map(OsString::from))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            duplicate.contains("--subc given more than once"),
+            "{duplicate}"
+        );
+        assert!(
+            duplicate.contains("Try 'ck-thalamus-harness --help'"),
+            "{duplicate}"
         );
         // The subcommand hands everything after it to its own closed parser.
         assert_eq!(

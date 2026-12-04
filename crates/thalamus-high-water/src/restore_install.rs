@@ -377,7 +377,14 @@ pub fn parse(
     args: impl IntoIterator<Item = OsString>,
     default_dir: &Path,
 ) -> Result<Parsed, Refusal> {
-    let mut args = args.into_iter();
+    let collected: Vec<OsString> = args.into_iter().collect();
+    if collected.iter().any(|arg| {
+        let text = arg.to_string_lossy();
+        text == "--help" || text == "-h"
+    }) {
+        return Ok(Parsed::Help);
+    }
+    let mut args = collected.into_iter();
     let mut scratch: Option<PathBuf> = None;
     let mut into: Option<PathBuf> = None;
     while let Some(arg) = args.next() {
@@ -430,6 +437,7 @@ pub fn command_with_marker(
         Err(refusal) => {
             eprintln!("{}", refusal_line(module.binary, &refusal));
             eprintln!("{}", usage(module.binary));
+            eprintln!("Try '{} {} --help' for usage.", module.binary, SUBCOMMAND);
             return 2;
         }
     };

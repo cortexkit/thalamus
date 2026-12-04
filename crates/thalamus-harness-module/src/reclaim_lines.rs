@@ -79,10 +79,19 @@ pub(crate) fn parse(args: Vec<OsString>) -> Result<Args, String> {
 
 /// Run the subcommand; answers the process exit code.
 pub fn run(args: Vec<OsString>) -> i32 {
+    if crate::cli::contains_help(&args) {
+        if let Some(usage) = crate::cli::command_usage(SUBCOMMAND) {
+            println!("{usage}");
+            return 0;
+        }
+    }
     let args = match parse(args) {
         Ok(args) => args,
         Err(error) => {
             eprintln!("{SUBCOMMAND}: {error}");
+            if !error.contains("Try '") {
+                eprintln!("{}", crate::cli::try_help(SUBCOMMAND));
+            }
             return 2;
         }
     };
