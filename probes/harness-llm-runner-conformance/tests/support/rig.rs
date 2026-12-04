@@ -2156,7 +2156,7 @@ impl LlmRunnerSubject for Subject {
         }
         result
     }
-    /// The carrying result of a notice, read from OpenCode 2's own store rather than from
+    /// The carrying result of a notice, read from the host's own store rather than from
     /// any runner reply.
     async fn notices_stored_output(
         &self,
@@ -2177,9 +2177,7 @@ impl LlmRunnerSubject for Subject {
             Host::ClaudeCode => {
                 claude_code::notices_stored_output(&handle.root, session, arguments)
             }
-            Host::Pi => Err(error(
-                "the Pi adapter has no native notice journal observer",
-            )),
+            Host::Pi => super::pi::notices_stored_output(&handle.root, session, arguments),
         }
     }
     /// The seeded call is one the session's history holds from before it moved here: the
@@ -2649,6 +2647,7 @@ impl LlmRunnerSubject for Subject {
         tool_call_id: &str,
     ) -> Option<ToolResultObservation> {
         match self.host {
+            Host::Pi => pi_not_executed_tool_result(message, tool_call_id),
             Host::ClaudeCode => claude_code_tool_result(message, tool_call_id),
             _ => opencode2_tool_result(message, tool_call_id),
         }
@@ -2658,6 +2657,9 @@ impl LlmRunnerSubject for Subject {
         message: &Value,
         tool_call_id: &str,
     ) -> Option<ToolResultLimitObservation> {
+        if self.host == Host::Pi {
+            return pi_oversized_tool_result(message, tool_call_id);
+        }
         // OpenCode 2 stores a call whose result the module discarded for size as an
         // `error` tool item. Its error message is the module's outcome as JSON:
         // `{"outcome":"provider_error","code":"tool_result_too_large","message":…,
@@ -3685,6 +3687,74 @@ fn opencode2_tool_result(message: &Value, tool_call_id: &str) -> Option<ToolResu
         ("completed" | "error", _) => Some(ToolResultObservation::new(true, "")),
         _ => None,
     }
+}
+
+fn pi_not_executed_tool_result(
+    message: &Value,
+    tool_call_id: &str,
+) -> Option<ToolResultObservation> {
+    // Pi stores both pre-dispatch refusals and tool execution failures as isError.
+    // Only the two exact refusal reasons prove that a call never ran.
+    let result = match super::pi::tool_result(message, tool_call_id)? {
+        (true, Some("not_executed_at_step_limit")) => {
+            ToolResultObservation::new(false, "max_steps")
+        }
+        (true, Some("skipped_after_submit")) => {
+            ToolResultObservation::new(false, "skipped_after_submit")
+        }
+        _ => ToolResultObservation::new(true, ""),
+    };
+    Some(result)
+}
+
+fn pi_oversized_tool_result(
+    message: &Value,
+    tool_call_id: &str,
+) -> Option<ToolResultLimitObservation> {
+    let (true, Some(text)) = super::pi::tool_result(message, tool_call_id)? else {
+        return None;
+    };
+    let outcome: Value = serde_json::from_str(text).ok()?;
+    if outcome["outcome"] != "provider_error" || outcome["code"] != "tool_result_too_large" {
+        return None;
+    }
+    let detail = &outcome["detail"];
+    Some(ToolResultLimitObservation::new(
+        detail["reason"].as_str()?,
+        detail["bytes"].as_u64()?,
+        detail["limit"].as_u64()?,
+        text,
+        true,
+    ))
+}
+
+#[test]
+fn pi_native_refusals_do_not_confuse_execution_errors_with_undispatched_calls() {
+    let mut row = json!({"type":"message","message":{"role":"toolResult",
+        "toolCallId":"sibling","isError":true,"content":[{"type":"text","text":"skipped_after_submit"}]}});
+    assert!(pi_not_executed_tool_result(&row, "another-call").is_none());
+    for (text, code) in [
+        ("skipped_after_submit", "skipped_after_submit"),
+        ("not_executed_at_step_limit", "max_steps"),
+    ] {
+        row["message"]["content"][0]["text"] = json!(text);
+        let result = pi_not_executed_tool_result(&row, "sibling").unwrap();
+        assert!(!result.executed);
+        assert_eq!(result.code, code);
+    }
+    row["message"]["content"][0]["text"] = json!("tool failed: skipped_after_submit");
+    assert!(
+        pi_not_executed_tool_result(&row, "sibling")
+            .unwrap()
+            .executed
+    );
+    row["message"]["content"][0]["text"] = json!("skipped_after_submit");
+    row["message"]["isError"] = json!(false);
+    assert!(
+        pi_not_executed_tool_result(&row, "sibling")
+            .unwrap()
+            .executed
+    );
 }
 
 #[test]

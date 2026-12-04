@@ -1037,6 +1037,7 @@ dependencies = [
  "cortexkit-role-llm-runner-conformance",
  "cortexkit-role-tool-provider",
  "cortexkit-test-support",
+ "cortexkit-usage-steps",
  "futures-util",
  "libc",
  "nkeys",

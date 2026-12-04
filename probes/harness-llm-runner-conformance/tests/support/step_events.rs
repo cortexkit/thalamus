@@ -250,7 +250,7 @@ impl Bus {
                 Err(_) => break,
             }
         }
-        let recorded = recorded(root, session)?;
+        let recorded = recorded(root, session, super::host::Host::selected())?;
         use std::io::Write;
         let mut log = std::fs::OpenOptions::new()
             .create(true)
@@ -266,7 +266,11 @@ impl Bus {
     }
 }
 
-fn recorded(root: &Path, session: &str) -> Result<Vec<RecordedStep>, HarnessError> {
+fn recorded(
+    root: &Path,
+    session: &str,
+    host: super::host::Host,
+) -> Result<Vec<RecordedStep>, HarnessError> {
     let reference = native::session_reference(session)?;
     let conn = Connection::open_with_flags(
         root.join("data/cortexkit/thalamus-harness/store.db"),
@@ -292,9 +296,18 @@ fn recorded(root: &Path, session: &str) -> Result<Vec<RecordedStep>, HarnessErro
         .map_err(error)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(error)?;
+    let journal = if host == super::host::Host::Pi && !rows.is_empty() {
+        Some(super::pi::journal(root, &native::session(root, session)?)?)
+    } else {
+        None
+    };
     let mut recorded = Vec::new();
     for (lineage, ordinal, mid, run) in rows {
         let run = run.ok_or_else(|| error("durable step has no attributed run"))?;
+        let native_key = match &journal {
+            Some(journal) => super::pi::step_ref(journal, &mid)?,
+            None => mid.clone(),
+        };
         recorded.push(
             RecordedStep::new(
                 StepRef::new("thalamus-harness", &reference, lineage, ordinal),
@@ -303,7 +316,7 @@ fn recorded(root: &Path, session: &str) -> Result<Vec<RecordedStep>, HarnessErro
                 std::num::NonZeroU64::MIN,
                 true,
             )
-            .with_harness_step_ref(mid),
+            .with_harness_step_ref(native_key),
         );
     }
     Ok(recorded)
@@ -333,7 +346,12 @@ mod tests {
             [&reference],
         )
         .unwrap();
-        let records = recorded(root.path(), "positions").unwrap();
+        let records = recorded(
+            root.path(),
+            "positions",
+            super::super::host::Host::OpenCode2,
+        )
+        .unwrap();
         assert_eq!(records.len(), 1);
         assert_eq!(
             records[0].position,
