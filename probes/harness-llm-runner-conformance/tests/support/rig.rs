@@ -158,6 +158,20 @@ fn pi_parts(row: &Value) -> Vec<(String, Value)> {
     }
 }
 
+fn pi_tool_output_pointer(row: &Value, index: usize) -> Option<String> {
+    if row["type"] != "message" || row["message"]["role"] != "toolResult" {
+        return None;
+    }
+    let content = &row["message"]["content"];
+    if content.get(index).is_some() {
+        Some(format!("/message/content/{index}"))
+    } else if index == 0 && (content.is_string() || content["type"] == "text_ref") {
+        Some("/message/content".to_owned())
+    } else {
+        None
+    }
+}
+
 /// The supervised modules that authenticate management routes: the session owner, a
 /// stranger the runner must refuse, and two sender modules. The kit's cases name the
 /// senders in the plans they send, and its sender, reader and succession cases need
@@ -791,7 +805,7 @@ impl Subject {
     }
     fn model_provider(&self, session: &str, model: &str) -> &'static str {
         if self.host == Host::Pi {
-            return self.text_provider();
+            return super::pi::model_provider(&self.current_case.lock().unwrap());
         }
         if self.host == Host::ClaudeCode {
             CLAUDE_CODE_PROVIDER
@@ -1964,8 +1978,8 @@ impl LlmRunnerSubject for Subject {
                         .unwrap()
                 );
             }
-            // A session whose script reports usage, or writes two text parts in one
-            // turn, runs on the Anthropic-protocol provider; see
+            // An OpenCode session whose script reports usage, or writes two text parts
+            // in one turn, runs on the Anthropic-protocol provider; see
             // `model::uses_anthropic_protocol`. So does a tag-read session: Anthropic
             // Messages sends each of a user message's texts as a block of its own, so the
             // number of a person's attached text file starts a block, where the requests'
@@ -2318,11 +2332,14 @@ impl LlmRunnerSubject for Subject {
     }
     /// Where a tool's output sits inside tool-result part `part_key`, so the tool-media
     /// cases compare only the output: an OpenCode 2 tool part's `state.content`, or a
-    /// Claude Code `tool_result` block's `content`. Both keys are the part's position
-    /// ([`Self::read_parts`]). A part with no stored output yet (a pending call) has no
-    /// pointer. Pi serves no part keys through this rig, so it names none.
+    /// Claude Code `tool_result` block's `content`. Pi puts the output parts in a
+    /// separate `toolResult` row. Use each part's own slot so adjacent output
+    /// blocks have distinct pointers and the kit still checks the rest of the row.
     fn media_refs_tool_output_pointer(&self, message: &Value, part_key: &str) -> Option<String> {
         let index: usize = part_key.parse().ok()?;
+        if self.host == Host::Pi {
+            return pi_tool_output_pointer(message, index);
+        }
         let part = &message["content"][index];
         match self.host {
             Host::OpenCode2 if message["type"] == "assistant" && part["type"] == "tool" => part
@@ -3416,6 +3433,29 @@ fn pi_read_parts_use_journal_order_and_ignore_nested_payloads() {
         let expected: Vec<_> = expected.iter().map(|(key, part)| (*key, part)).collect();
         assert_eq!(actual, expected, "{row}");
     }
+}
+
+#[test]
+fn pi_tool_output_pointers_cover_only_the_result_content() {
+    let text = json!({"type":"text", "text":"result"});
+    let image = json!({"type":"image", "data":"AQID", "mimeType":"image/png"});
+    let mut row = json!({"type":"message", "message":{"role":"toolResult", "toolCallId":"call-a",
+        "content":[text, image], "details":{"content":[image]}}});
+    for (index, expected) in [(0, &text), (1, &image)] {
+        let pointer = pi_tool_output_pointer(&row, index).unwrap();
+        assert_eq!(pointer, format!("/message/content/{index}"));
+        assert_eq!(row.pointer(&pointer), Some(expected));
+    }
+    assert_eq!(pi_tool_output_pointer(&row, 2), None);
+
+    row["message"]["content"] = json!("result");
+    assert_eq!(
+        pi_tool_output_pointer(&row, 0).as_deref(),
+        Some("/message/content")
+    );
+    assert_eq!(pi_tool_output_pointer(&row, 1), None);
+    row["message"]["role"] = json!("user");
+    assert_eq!(pi_tool_output_pointer(&row, 0), None);
 }
 
 #[test]

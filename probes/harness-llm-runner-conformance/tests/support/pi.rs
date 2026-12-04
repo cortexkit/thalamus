@@ -11,6 +11,17 @@ use serde_json::{json, Value};
 use super::rig::{error, json_file, private_dir};
 
 const AUTH_FIXTURE: &str = "home/auth/@cortexkit/pi-anthropic-auth";
+const MESSAGES_PROVIDER: &str = "conformance-messages";
+
+pub fn model_provider(case: &str) -> &'static str {
+    // Chat Completions joins adjacent text deltas into one part. The pagination
+    // fixture needs separate blocks to give the descriptor fallback a real tie.
+    if case == "media_descriptors_stable_across_pages" {
+        MESSAGES_PROVIDER
+    } else {
+        "conformance"
+    }
+}
 
 pub fn runner_commands(root: &Path, name: &str) -> Result<Vec<String>, HarnessError> {
     let session = super::native::session(root, name)?;
@@ -132,6 +143,13 @@ fn stage_build(root: &Path, repo: &Path, address: &str, commit: &str) -> Result<
             "compaction": {"enabled": false}, "cacheWarming": "off", "retry": {"enabled": false}
         }),
     )?;
+    let loopback_model = |id: String, input: &[&str]| {
+        // Pi's loopback requests carry the session id so the rig can distinguish
+        // a fork's request from its head's without looking at either prompt.
+        json!({"id":id, "name":id, "input":input, "reasoning":false,
+            "contextWindow":1048576, "maxTokens":32768,
+            "compat":{"sendSessionAffinityHeaders":true}})
+    };
     // The attachment cases switch the scripted request to a media or text-only twin.
     let models: Vec<_> = (0..1024)
         .flat_map(|n| {
@@ -141,21 +159,20 @@ fn stage_build(root: &Path, repo: &Path, address: &str, commit: &str) -> Result<
                 ("-text", &["text"][..]),
             ]
             .into_iter()
-            .map(move |(suffix, input)| {
-                let id = format!("script-{n}{suffix}");
-                // Pi's loopback requests carry the session id so the rig can distinguish
-                // a fork's request from its head's without looking at either prompt.
-                json!({"id":id, "name":id, "input":input, "reasoning":false,
-                    "contextWindow":1048576, "maxTokens":32768,
-                    "compat":{"sendSessionAffinityHeaders":true}})
-            })
+            .map(move |(suffix, input)| loopback_model(format!("script-{n}{suffix}"), input))
         })
+        .collect();
+    let messages_models: Vec<_> = (0..1024)
+        .map(|n| loopback_model(format!("script-{n}"), &["text"]))
         .collect();
     json_file(
         &agent.join("models.json"),
-        &json!({"providers":{"conformance":{
-            "baseUrl":format!("http://{address}/v1"), "api":"openai-completions", "apiKey":"local-test-only", "models":models
-        }}}),
+        &json!({"providers":{
+            "conformance":{"baseUrl":format!("http://{address}/v1"),
+                "api":"openai-completions", "apiKey":"local-test-only", "models":models},
+            (MESSAGES_PROVIDER):{"baseUrl":format!("http://{address}"),
+                "api":"anthropic-messages", "apiKey":"local-test-only", "models":messages_models}
+        }}),
     )
 }
 
@@ -181,6 +198,21 @@ fn pi_stages_on_demand_settings_and_no_listed_heads() {
         true
     );
     assert_eq!(settings["compaction"]["enabled"], false);
+
+    let messages = &models["providers"][model_provider("media_descriptors_stable_across_pages")];
+    assert_eq!(messages["api"], "anthropic-messages");
+    assert_eq!(messages["baseUrl"], "http://127.0.0.1:8172");
+    assert_eq!(messages["models"][38]["id"], "script-38");
+    for ordinary_case in [
+        "",
+        "media_descriptors_part_keys",
+        "media_refs_media_are_refs",
+    ] {
+        assert_eq!(
+            Some(model_provider(ordinary_case)),
+            settings["defaultProvider"].as_str()
+        );
+    }
 }
 
 #[test]
