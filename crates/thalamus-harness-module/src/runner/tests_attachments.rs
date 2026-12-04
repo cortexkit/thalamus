@@ -170,6 +170,51 @@ async fn an_image_steer_checks_the_frozen_model_after_the_session_model_changes(
 }
 
 #[tokio::test]
+async fn a_refused_image_steer_does_not_observe_a_run_with_a_held_tool_call() {
+    let (f, binding) = model_fixture(crate::opencode2::HARNESS, "text", false).await;
+    let key = binding.session_ref().unwrap();
+    f.runner.plan_call_dispatched(&key, "m0002/held");
+    assert_eq!(f.runner.plan_calls_out(&key), 1);
+    let mut photo = model_photo(&f, &binding).await;
+    photo["delivery"] = json!("steer");
+    let head = f.call(&binding, "session.head", json!({})).await.unwrap();
+    assert_eq!(head["input"]["attachments"], "no", "{head}");
+    let snapshots = || {
+        super::super::recovery_reads::LOCAL_BODIES.scope((), async {
+            let transcript = f
+                .runner
+                .read(&binding, &json!({"from_ordinal":0}))
+                .await
+                .unwrap();
+            let head = f.runner.head(&binding, &json!({})).await.unwrap();
+            (transcript, head)
+        })
+    };
+    let before = snapshots().await;
+    // A native state probe can reconcile host progress. Make that progress visible
+    // in the stored head so the snapshots detect a probe performed by the send.
+    let runner = Arc::downgrade(&f.runner);
+    *f.host.during_next_state.lock().unwrap() = Some(Box::new(move || {
+        let runner = runner.upgrade().unwrap();
+        runner
+            .store
+            .write(&key, |tx| {
+                let mut session: SessionRecord = tx.session()?.unwrap();
+                session.last_activity += 1;
+                tx.put_session(&session, runner.now())
+            })
+            .unwrap();
+    }));
+    let refusal = f.runner.send(&binding, photo).await.unwrap_err();
+    assert_eq!(refusal.code, "media_unsupported", "{refusal:?}");
+    assert_eq!(
+        snapshots().await,
+        before,
+        "a refused send changed transcript or head state"
+    );
+}
+
+#[tokio::test]
 async fn upload_admission_reserves_bytes_and_count_for_each_session() {
     let f = fixture();
     let binding = owner();

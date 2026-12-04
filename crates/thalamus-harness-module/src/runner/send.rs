@@ -37,6 +37,54 @@ struct SendRunBoundary {
     idle: bool,
 }
 
+#[derive(PartialEq)]
+struct AttachmentTarget {
+    host: Option<SessionId>,
+    joined: Option<String>,
+    model: Option<OpenModel>,
+}
+
+fn may_join(
+    active: Option<&RunRecord>,
+    delivery: &str,
+    ordered: Option<&delivery::OrderedSend>,
+) -> bool {
+    active.is_some()
+        && ordered.map_or(delivery == "steer", |order| {
+            order
+                .modes
+                .contains(&cortexkit_role_llm_runner::delivery_order::Mode::Steer)
+        })
+}
+
+fn starting_model(session: &SessionRecord, named: Option<&RunModel>) -> Option<RunModel> {
+    named.cloned().or_else(|| {
+        session
+            .head_selection
+            .current
+            .as_ref()
+            .map(super::head_selection::Choice::run_model)
+    })
+}
+
+fn attachment_target(
+    session: &SessionRecord,
+    joined: Option<&RunRecord>,
+    starting: Option<&RunModel>,
+) -> AttachmentTarget {
+    let model = joined.map_or(starting, |run| run.model.as_ref());
+    AttachmentTarget {
+        host: session.host.as_ref().map(|host| host.id.clone()),
+        joined: joined.map(|run| run.run_id.clone()),
+        model: model
+            .map(|model| OpenModel {
+                provider: model.provider.clone(),
+                id: model.model.clone(),
+            })
+            .or_else(|| session.host_model.clone()),
+    }
+}
+
 /// Per-send members this runner cannot honour yet. Each is refused
 /// `invalid_params` naming it, before anything is written, so the owner strips it by
 /// capability rather than have it silently ignored. `tools`, `generation` and
@@ -2722,6 +2770,72 @@ impl Runner {
         Ok(boundary(None))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn check_attachment_target(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        read: Option<&SessionRecord>,
+        delivery: &str,
+        ordered: Option<&delivery::OrderedSend>,
+        send_model: Option<&RunModel>,
+        policy: Option<(&Binding, &delivery::PreparedPolicy)>,
+        uploads: &[String],
+        guard: &mut Option<super::session_lock::SessionGuard>,
+    ) -> Result<AttachmentTarget, Refusal> {
+        let current = if let Some(read) = read {
+            let mut current = Box::new(
+                self.session(session_ref)?
+                    .ok_or_else(|| Refusal::transient("session record missing"))?,
+            );
+            let before = (
+                current.host_model.clone(),
+                current.head_selection.current.clone(),
+            );
+            RecordPatch::between(read, session).apply(&mut current);
+            Some((current, before))
+        } else {
+            None
+        };
+        let session = current.as_ref().map_or(session, |(current, _)| current);
+        let target = || {
+            let boundary = self.send_run_boundary(session_ref, session)?;
+            let active = boundary.active.as_ref();
+            let joined = active.filter(|_| may_join(active, delivery, ordered));
+            Ok::<_, Refusal>(attachment_target(
+                session,
+                joined,
+                starting_model(session, send_model).as_ref(),
+            ))
+        };
+        let checked = target()?;
+        let input = self
+            .session_io_host(
+                session_ref,
+                guard,
+                self.model_input_cached(session, checked.model.as_ref()),
+            )
+            .await??;
+        if let Some((_, (host_model, selection))) = &current {
+            let latest = self
+                .session(session_ref)?
+                .ok_or_else(|| Refusal::transient("session record missing"))?;
+            if &latest.host_model != host_model
+                || &latest.head_selection.current != selection
+                || target()? != checked
+            {
+                return Err((Box::new(super::io_phase::Stale) as crate::Error).into());
+            }
+            if let Some((binding, policy)) = policy {
+                policy.check_current(binding, &latest)?;
+            }
+        }
+        for (mime, _) in self.upload_facts(session_ref, uploads)? {
+            super::attachments::check_model(&input, &mime, &session.harness)?;
+        }
+        Ok(checked)
+    }
+
     /// Write the send, its run and the session in one transaction, then hand the prompt
     /// to the host. The reply follows the write: a crash after it is recovered by the
     /// watcher, which hands over any accepted send that has no receipt yet.
@@ -2755,6 +2869,30 @@ impl Runner {
         if first && interactive.is_none() {
             return Err(super::user_commands::missing_policy());
         }
+        // Observation can write pending host progress. Refuse incompatible media
+        // against the current run boundary before asking the host to settle it.
+        let checked_attachments = if uploads.is_empty() {
+            None
+        } else {
+            Some(
+                Box::pin(
+                    self.check_attachment_target(
+                        session_ref,
+                        &session,
+                        read.as_deref(),
+                        &delivery,
+                        ordered.as_ref(),
+                        send_model.as_ref(),
+                        policy
+                            .as_ref()
+                            .map(|(binding, policy)| (*binding, policy.as_ref())),
+                        &uploads,
+                        guard,
+                    ),
+                )
+                .await?,
+            )
+        };
         // The host can finish between owner requests: a legacy steer is refused while the
         // run it would join is ending (`refuse_steer_while_run_ends`), then the session is
         // observed so the steer chooses between joining and starting a run on fresh state.
@@ -2821,7 +2959,7 @@ impl Runner {
                     "private host changed during send preparation",
                 ));
             }
-            if let Some((binding, policy)) = &policy {
+            if let Some((binding, policy)) = policy {
                 policy.check_current(binding, &current)?;
             }
         }
@@ -2862,12 +3000,7 @@ impl Runner {
             delivery
         };
         let joins = delivery == "steer" && active.is_some();
-        let may_join = joins
-            || (active.is_some()
-                && ordered.as_ref().is_some_and(|o| {
-                    o.modes
-                        .contains(&cortexkit_role_llm_runner::delivery_order::Mode::Steer)
-                }));
+        let may_join = may_join(active.as_ref(), &delivery, ordered.as_ref());
         if may_join
             && directives
                 .as_ref()
@@ -2903,56 +3036,15 @@ impl Runner {
         }
         // The model a run started now runs under: the send's own, else the session's
         // selection (both only on a harness with head selection).
-        let run_model = send_model.clone().or_else(|| {
-            session
-                .head_selection
-                .current
-                .as_ref()
-                .map(super::head_selection::Choice::run_model)
-        });
-        if !uploads.is_empty() {
-            let model = if may_join {
-                active.as_ref().and_then(|run| run.model.as_ref())
-            } else {
-                run_model.as_ref()
+        let run_model = starting_model(&session, send_model.as_ref());
+        if let Some(checked) = checked_attachments {
+            let joined = active.as_ref().filter(|_| may_join);
+            // Observation can replace the host or change which run owns the send.
+            // Retry rather than accept it for a different target than we checked.
+            if checked != attachment_target(&session, joined, run_model.as_ref()) {
+                return Err((Box::new(super::io_phase::Stale) as crate::Error).into());
             }
-            .map(|model| OpenModel {
-                provider: model.provider.clone(),
-                id: model.model.clone(),
-            });
-            let input = self
-                .session_io_host(
-                    session_ref,
-                    guard,
-                    self.model_input_cached(
-                        &session,
-                        model.as_ref().or(session.host_model.as_ref()),
-                    ),
-                )
-                .await??;
-            if let Some(base) = &base {
-                let current = self
-                    .session(session_ref)?
-                    .ok_or_else(|| Refusal::transient("session record missing"))?;
-                let latest = self.send_run_boundary(session_ref, &current)?;
-                // The host read released the lock. A different run or head choice
-                // may now own this send; never write it using the earlier decision.
-                let target = active.as_ref().map(|run| (&run.run_id, &run.model));
-                if target != latest.active.as_ref().map(|run| (&run.run_id, &run.model))
-                    || drain != latest.drain
-                    || idle != latest.idle
-                    || current.host_model != base.host_model
-                    || current.head_selection.current != base.head_selection.current
-                {
-                    return Err((Box::new(super::io_phase::Stale) as crate::Error).into());
-                }
-                if let Some((binding, policy)) = &policy {
-                    policy.check_current(binding, &current)?;
-                }
-            }
-            for (mime, _) in self.upload_facts(session_ref, &uploads)? {
-                super::attachments::check_model(&input, &mime, &session.harness)?;
-            }
+            self.upload_facts(session_ref, &uploads)?;
         }
         if first {
             self.store.write(session_ref, |tx| {
