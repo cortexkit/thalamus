@@ -26,7 +26,7 @@ impl ForkHost for Opencode2Host {
 
     /// The question is a message of its own in the child session.
     fn question_entry(&self, _ask_id: &str) -> String {
-        crate::opencode2::message_id()
+        crate::runner::store::entry_codec::opencode2_protocol::message_id()
     }
 
     async fn session_model(&self, session: &SessionRecord, head: &str) -> Option<Value> {

@@ -17,13 +17,8 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
-/// What a call is refused with, unrun, when two responses made a `tool_use` with its id:
-/// which of them it belongs to can't be told.
-pub const AMBIGUOUS: &str = "thalamus: tool_use id is ambiguous; not run";
-
-/// What a call is refused with, unrun, when no response of the session holds its
-/// `tool_use` id, so it has no key to be recorded under.
-pub const NOT_FOUND: &str = "thalamus: tool_use id not found; not run";
+// Crate split compatibility: use the runner codec when Claude Code is a crate.
+pub use crate::runner::store::entry_codec::anthropic_formats::{AMBIGUOUS, NOT_FOUND};
 
 /// What a call with no record is refused with when Claude Code already stored its result:
 /// the call ran before (before its session's calls were recorded, or so long ago that its

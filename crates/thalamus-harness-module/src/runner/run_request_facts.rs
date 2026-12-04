@@ -16,7 +16,7 @@ impl Runner {
         route: &str,
         answer: &Value,
     ) -> Result<(), Error> {
-        if route != crate::opencode2::endpoint::SURFACE
+        if route != crate::runner::store::entry_codec::opencode2_protocol::SURFACE
             || answer["report"]["run_id"].as_str().is_none()
             || self.run_request_facts(reference)?.is_some()
         {

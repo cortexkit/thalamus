@@ -103,14 +103,17 @@ pub(super) fn result_text(block: &Value) -> Option<&str> {
 /// with these same constants, so the two can't drift. `None` for any other result, a
 /// tool's own error included, which says nothing about whether it ran.
 pub(crate) fn gate_refusal(block: &Value) -> Option<&'static str> {
-    use crate::claude_code::mcp::{AMBIGUOUS, NOT_FOUND, TOOL_NOT_SELECTED};
+    use store::entry_codec::{
+        anthropic_formats::{AMBIGUOUS, NOT_FOUND},
+        TOOL_NOT_SELECTED,
+    };
     if block["is_error"] != true {
         return None;
     }
     let text = result_text(block)?;
     if matches!(
         text,
-        crate::opencode2::endpoint::NOT_EXECUTED_AT_STEP_LIMIT
+        crate::runner::store::entry_codec::NOT_EXECUTED_AT_STEP_LIMIT
             | super::structured::SKIPPED
             | crate::head_tools::NEVER_EXECUTED
     ) {
@@ -243,7 +246,7 @@ pub(super) fn pi_outcome(keyed: bool, dispatched: bool, result: Option<&Value>) 
                 && matches!(
                     result_text(result),
                     Some(
-                        crate::opencode2::endpoint::NOT_EXECUTED_AT_STEP_LIMIT
+                        crate::runner::store::entry_codec::NOT_EXECUTED_AT_STEP_LIMIT
                             | crate::head_tools::NEVER_EXECUTED
                     )
                 ) =>

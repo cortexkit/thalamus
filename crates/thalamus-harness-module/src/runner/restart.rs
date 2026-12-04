@@ -403,7 +403,9 @@ impl Runner {
                 }
                 let trigger = restart
                     .trigger
-                    .get_or_insert_with(crate::opencode2::message_id)
+                    .get_or_insert_with(
+                        crate::runner::store::entry_codec::opencode2_protocol::message_id,
+                    )
                     .clone();
                 let awaiting_step = restart.awaiting_step;
                 tx.put_run_state(&run.run_id, &run)?;

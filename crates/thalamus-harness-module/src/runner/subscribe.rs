@@ -1925,8 +1925,10 @@ fn anthropic_live_outcome(
             // A settled withdrawal records its normalized outcome as well as the raw
             // withdrawal reply. Only the outcome can be rendered as a tool result.
             record.outcome.as_ref().map_or(0, |outcome| {
-                let result =
-                    crate::claude_code::mcp::outcome_result(outcome, Some(&record.provider));
+                let result = crate::runner::store::entry_codec::anthropic_formats::outcome_result(
+                    outcome,
+                    Some(&record.provider),
+                );
                 anthropic_result_content_bytes(&result["content"])
             })
         }

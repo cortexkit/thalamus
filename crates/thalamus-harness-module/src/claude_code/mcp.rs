@@ -48,12 +48,12 @@ mod reply;
 
 pub use crate::runner::structured::SubmitOrder;
 pub use lane::{CallKeys, ModuleLane, Unkeyed, AMBIGUOUS, NOT_FOUND, NO_LONGER_HELD};
-pub(crate) use reply::outcome_result;
 
 /// The text a call of a tool the session's plan doesn't name is refused with, unrun. The
 /// runner's reader of Claude Code's stored results recognises it
 /// (`runner::tool_calls::gate_refusal`).
-pub const TOOL_NOT_SELECTED: &str = "tool_not_selected";
+// Crate split compatibility: use the runner's shared refusal when Claude Code is a crate.
+pub use crate::runner::store::entry_codec::TOOL_NOT_SELECTED;
 
 /// The one path the server answers on.
 pub const PATH: &str = "/mcp";

@@ -812,12 +812,12 @@ pub(super) fn opencode2_unanswered(item: &Value) -> Option<&'static str> {
         return None;
     }
     match item["state"]["error"]["message"].as_str()? {
-        crate::opencode2::endpoint::NOT_EXECUTED_AT_STEP_LIMIT
+        crate::runner::store::entry_codec::NOT_EXECUTED_AT_STEP_LIMIT
         | "skipped_after_submit"
         | crate::head_tools::NEVER_EXECUTED => {
             Some(cortexkit_role_llm_runner::tool_calls::outcomes::NOT_EXECUTED)
         }
-        crate::opencode2::endpoint::TOOL_NOT_SELECTED => {
+        crate::runner::store::entry_codec::TOOL_NOT_SELECTED => {
             Some(cortexkit_role_llm_runner::live::tool_outcomes::DENIED)
         }
         _ => None,
@@ -3078,8 +3078,8 @@ mod loop_tests {
                 "state":{"status":"error","input":{},"error":{"type":"unknown","message":message}}})
         };
         let message = json!({"type":"assistant","content":[
-            failed("call_limit", crate::opencode2::endpoint::NOT_EXECUTED_AT_STEP_LIMIT),
-            failed("call_gate", crate::opencode2::endpoint::TOOL_NOT_SELECTED),
+            failed("call_limit", crate::runner::store::entry_codec::NOT_EXECUTED_AT_STEP_LIMIT),
+            failed("call_gate", crate::runner::store::entry_codec::TOOL_NOT_SELECTED),
             failed("call_own", "exit status 1")]});
         let times = tool_times(
             crate::runner::host::OPENCODE2,

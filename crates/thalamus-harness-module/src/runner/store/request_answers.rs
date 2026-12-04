@@ -72,9 +72,9 @@ impl Tx<'_> {
         plan: Option<&str>,
         now: u64,
     ) -> rusqlite::Result<()> {
-        if route == crate::opencode2::endpoint::SURFACE {
+        if route == crate::runner::store::entry_codec::opencode2_protocol::SURFACE {
             self.keep_run_request_facts(answer, now)?;
-        } else if route == crate::opencode2::endpoint::PRE_USER {
+        } else if route == crate::runner::store::entry_codec::opencode2_protocol::PRE_USER {
             self.clear_final_request_fact()?;
         }
         self.tx.execute(

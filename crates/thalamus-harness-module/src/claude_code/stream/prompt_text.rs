@@ -17,14 +17,11 @@
 //! the mark or with the wrapper line gets one more mark in front, so taking exactly one
 //! off always gives back the text sent, whatever it was.
 use cortexkit_role_llm_runner::attribution::host_frames::{
-    CLAUDE_CODE_MID_TURN, CLAUDE_CODE_MID_TURN_HEAD, CLAUDE_CODE_MID_TURN_TAIL,
-    CLAUDE_CODE_MID_TURN_TAIL_FOLLOWED,
+    CLAUDE_CODE_MID_TURN, CLAUDE_CODE_MID_TURN_TAIL_FOLLOWED,
 };
 use cortexkit_role_llm_runner::attribution::HostFrame;
 use serde_json::Value;
 use std::borrow::Cow;
-
-use crate::claude_code::journal::image_note::{block_of, Block};
 
 /// The escape mark put before command-like text: U+E000, the first of Unicode's
 /// private-use characters. A send that already starts with this mark gets another
@@ -32,80 +29,11 @@ use crate::claude_code::journal::image_note::{block_of, Block};
 // Crate split compatibility: use the runner's command mark when Claude Code is a crate.
 pub use crate::runner::store::entry_codec::pi_delivery::MARK;
 
-/// The line Claude Code 2.1.318 puts before a steer's text when it hands the steer to the
-/// model mid-turn, in exactly this wording. Nothing else in the release's messages starts
-/// with it. `real_claude_code_takes_a_slash_send_as_plain_user_text` proves the wording,
-/// so a Claude Code update has to pass that test again.
-pub const STEER_WRAPPER: &str = CLAUDE_CODE_MID_TURN_HEAD;
-
-/// The text Claude Code puts after a steer's words when it hands the steer to the model
-/// mid-turn. Together with [`STEER_WRAPPER`] it surrounds the words in one text part.
-/// `real_claude_code_each_senders_send_starts_a_row_naming_it` proves the wording.
-pub const STEER_TAIL: &str = CLAUDE_CODE_MID_TURN_TAIL;
-
-/// The words between the host's exact wrapper and tail, after the mark has been removed
-/// by [`restore_message`]. Only the carrier of a single mid-turn send is eligible.
-pub fn steer_words(message: &Value) -> Option<&str> {
-    steer_parts(message).map(|(_, _, words)| words)
-}
-
-fn text_of(block: &Value) -> Option<&str> {
-    match block_of(block) {
-        Block::Text(text) => Some(text),
-        _ => None,
-    }
-}
-
-fn framed_words(text: &str) -> Option<&str> {
-    let words = text.strip_prefix(STEER_WRAPPER)?.strip_suffix(STEER_TAIL)?;
-    (!words.is_empty()).then_some(words)
-}
-
-/// Claude Code 2.1.332 puts a mid-turn message into the user message that carries the
-/// step's tool results, after all of them. Skip those results
-/// without looking inside them: a tool's output is never a person's steer.
-fn after_results(blocks: &[Value]) -> Option<(usize, &[Value])> {
-    let part = blocks
-        .iter()
-        .position(|block| block["type"] != "tool_result")?;
-    (part != 0).then(|| (part, &blocks[part..]))
-}
-
-fn steer_parts(message: &Value) -> Option<(usize, &str, &str)> {
-    let (part, text) = match (message["role"].as_str(), &message["content"]) {
-        (Some("system"), Value::String(text)) => (0, text.as_str()),
-        (Some("system"), Value::Array(blocks)) if blocks.len() == 1 => (0, text_of(&blocks[0])?),
-        (Some("user"), Value::Array(blocks)) => {
-            // The host frame identifies one text part, so a batch of sends gets no frame.
-            let (part, remaining) = after_results(blocks)?;
-            let [last] = remaining else {
-                return None;
-            };
-            (part, text_of(last)?)
-        }
-        _ => return None,
-    };
-    Some((part, text, framed_words(text)?))
-}
-
-/// Multiple sends still belong to the running turn. Claude Code may add one LF at
-/// the seam between two texts.
-pub(crate) fn is_merged_steer(message: &Value) -> bool {
-    if message["role"] != "user" {
-        return false;
-    }
-    message["content"].as_array().is_some_and(|blocks| {
-        after_results(blocks).is_some_and(|(_, texts)| {
-            texts.iter().enumerate().all(|(at, block)| {
-                text_of(block).is_some_and(|text| {
-                    framed_words(text).is_some()
-                        || (at + 1 < texts.len()
-                            && text.strip_suffix('\n').and_then(framed_words).is_some())
-                })
-            })
-        })
-    })
-}
+// Crate split compatibility: use the runner codec when Claude Code is a crate.
+use crate::runner::store::entry_codec::anthropic_formats::{after_results, steer_parts, text_of};
+pub use crate::runner::store::entry_codec::anthropic_formats::{
+    steer_words, STEER_TAIL, STEER_WRAPPER,
+};
 
 /// A candidate only: the runner still has to match the send that landed here.
 pub(crate) fn steer_frame(message: &Value) -> Option<(&str, HostFrame)> {

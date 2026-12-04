@@ -164,7 +164,10 @@ impl Runner {
             .expect("a promoted send has a delivery list");
         order.pi_resume = Some(PiResume {
             mid: mid.to_owned(),
-            trigger: format!("promoted-{}", crate::opencode2::message_id()),
+            trigger: format!(
+                "promoted-{}",
+                crate::runner::store::entry_codec::opencode2_protocol::message_id()
+            ),
         });
         let run = super::events::pending_ordered_run(session, &stored);
         let delivered = serde_json::to_string(&order::EntryDelivery::new(order::Mode::IdleStart))

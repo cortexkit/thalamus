@@ -3,7 +3,7 @@
 //! extension (`toolResult` and `deadline` in opencode2-plugin/thalamus/index.ts,
 //! `piResult` and `deadline` in pi-extension/thalamus/head/tools.ts), so the model reads
 //! a plan tool's result the same way on every host.
-use crate::native_tools::{Outcome, OUTCOME_UNKNOWN_MESSAGE};
+use crate::native_tools::Outcome;
 use serde_json::{json, Value};
 use std::time::Duration;
 
@@ -38,10 +38,8 @@ pub(super) fn bound(tool: &Value, args: &Value) -> Duration {
     )
 }
 
-/// A call that ended without a result: the model reads `text` as its error.
-pub(super) fn refusal(text: &str) -> Value {
-    json!({"content": [{"type": "text", "text": text}], "isError": true})
-}
+// Crate split compatibility: use the runner codec when Claude Code is a crate.
+pub(super) use crate::runner::store::entry_codec::anthropic_formats::refusal;
 
 /// A keyed call whose outcome the server could not retrieve from the lane.
 pub(super) fn lost_lane(cause: &str) -> Value {
@@ -56,63 +54,4 @@ pub(super) fn result(answer: &Value, tool: &Value) -> Value {
     outcome_result(&answer["result"], tool["module_id"].as_str())
 }
 
-/// A settled outcome as MCP's tool result, also used to measure a recorded reply's text.
-pub(crate) fn outcome_result(outcome: &Value, provider: Option<&str>) -> Value {
-    match outcome["outcome"].as_str() {
-        Some("completed") => completed(&outcome["result"]),
-        Some("outcome_unknown") => {
-            let mut outcome = outcome.clone();
-            outcome["message"] = json!(OUTCOME_UNKNOWN_MESSAGE);
-            refusal(&outcome.to_string())
-        }
-        Some("provider_unavailable") => {
-            let provider = provider
-                .or(outcome["provider"].as_str())
-                .unwrap_or("unknown");
-            refusal(&format!("provider_unavailable: {provider}"))
-        }
-        Some(_) => refusal(&outcome.to_string()),
-        None => refusal(&json!({"outcome": "invalid_reply"}).to_string()),
-    }
-}
-
-/// A provider's result: text and images in order, and its structured content as given.
-fn completed(result: &Value) -> Value {
-    let mut answer = completed_content(result);
-    if result["isError"] == true {
-        answer["isError"] = json!(true);
-    }
-    answer
-}
-
-fn completed_content(result: &Value) -> Value {
-    if let Some(text) = result.as_str() {
-        return json!({"content": [{"type": "text", "text": text}]});
-    }
-    if let Some(text) = result["output"].as_str() {
-        return json!({"content": [{"type": "text", "text": text}]});
-    }
-    if let Some(parts) = result["content"].as_array() {
-        let content: Vec<Value> = parts
-            .iter()
-            .filter_map(|part| match part["type"].as_str() {
-                Some("text") => part["text"]
-                    .as_str()
-                    .map(|text| json!({"type": "text", "text": text})),
-                Some("image") => match (part["data"].as_str(), part["mimeType"].as_str()) {
-                    (Some(data), Some(mime)) => {
-                        Some(json!({"type": "image", "data": data, "mimeType": mime}))
-                    }
-                    _ => None,
-                },
-                _ => None,
-            })
-            .collect();
-        let mut answer = json!({"content": content});
-        if let Some(structured) = result.get("structuredContent") {
-            answer["structuredContent"] = structured.clone();
-        }
-        return answer;
-    }
-    json!({"content": [{"type": "text", "text": result.to_string()}]})
-}
+use crate::runner::store::entry_codec::anthropic_formats::outcome_result;

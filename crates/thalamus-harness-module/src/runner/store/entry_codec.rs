@@ -1,9 +1,14 @@
 //! Harness-specific extraction at the ingest boundary. Stored rows, not codecs, serve
 //! ordinary reads; the decoded facts travel with each new entry through its writers.
 mod anthropic;
+pub(crate) mod anthropic_formats;
 pub(crate) mod opencode2;
+pub(crate) mod opencode2_protocol;
 pub(crate) mod pi;
 pub(crate) mod pi_delivery;
+
+pub const TOOL_NOT_SELECTED: &str = "tool_not_selected";
+pub const NOT_EXECUTED_AT_STEP_LIMIT: &str = "not_executed_at_step_limit";
 
 use crate::runner::descriptor::Described;
 use crate::runner::{media, usage::EntryFacts, SessionRecord};

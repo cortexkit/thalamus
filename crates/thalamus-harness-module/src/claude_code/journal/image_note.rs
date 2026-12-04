@@ -64,19 +64,8 @@ pub const SINCE: u32 = 1;
 /// recorded with an earlier version keeps them there.
 pub const IN_TOOL_RESULTS_SINCE: u32 = 2;
 
-/// The members a block may have to count as a whole text block.
-pub const TEXT_MEMBERS: [&str; 3] = ["type", "text", "cache_control"];
-
-/// One block of a user message, as far as [`Notes::plan`] tells blocks apart.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Block<'a> {
-    Image,
-    Document,
-    /// A whole text block ([`TEXT_MEMBERS`]) and its text.
-    Text(&'a str),
-    /// Any other block, a text block with other members included.
-    Other,
-}
+// Crate split compatibility: use the runner codec when Claude Code is a crate.
+pub use crate::runner::store::entry_codec::anthropic_formats::{Block, TEXT_MEMBERS};
 
 /// What becomes of a note.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -277,24 +266,8 @@ impl Notes {
     }
 }
 
-/// How [`Notes::plan`] sees `block`, a block of a message read as a value.
-pub fn block_of(block: &Value) -> Block<'_> {
-    match block["type"].as_str() {
-        Some("image") => Block::Image,
-        Some("document") => Block::Document,
-        Some("text") => match (block.as_object(), block["text"].as_str()) {
-            (Some(members), Some(text))
-                if members
-                    .keys()
-                    .all(|key| TEXT_MEMBERS.contains(&key.as_str())) =>
-            {
-                Block::Text(text)
-            }
-            _ => Block::Other,
-        },
-        _ => Block::Other,
-    }
-}
+// Crate split compatibility: use the runner codec when Claude Code is a crate.
+pub use crate::runner::store::entry_codec::anthropic_formats::block_of;
 
 /// [`RESIZED`]'s text after its `[Image: `: what follows the path and `, ` in a shrunk
 /// image's note.

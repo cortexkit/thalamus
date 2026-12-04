@@ -39,13 +39,13 @@ pub(crate) fn plugin_protocol() -> String {
     format!("opencode2-plugin/{PROTOCOL_VERSION}")
 }
 
-pub const SURFACE: &str = "/oc2/surface";
+// Crate split compatibility: use these from the runner when OpenCode 2 is a crate.
+pub use crate::runner::store::entry_codec::opencode2_protocol::{PRE_USER, SURFACE};
 pub const REGISTRATIONS: &str = "/oc2/registrations";
 pub const SURFACE_CONFIRM: &str = "/oc2/surface/confirm";
 pub const TOOLS_EXECUTE: &str = "/oc2/tools/execute";
 pub const TOOLS_WAIT: &str = "/oc2/tools/wait";
 pub const TOOLS_CANCEL: &str = "/oc2/tools/cancel";
-pub const PRE_USER: &str = "/oc2/pre_user";
 pub const ROUTING: &str = "/oc2/routing";
 pub const MARKER: &str = "/oc2/marker";
 pub const ROWS: &str = "/oc2/rows";
@@ -140,7 +140,8 @@ pub const MAX_STEPS_REACHED: &str = "max_steps_reached";
 /// The module makes this refusal itself, so the plugin doesn't report it back.
 pub const OUTPUT_LIMIT_REACHED: &str = "output_limit_reached";
 /// The reason a tool call in a run's last allowed step is not run.
-pub const NOT_EXECUTED_AT_STEP_LIMIT: &str = "not_executed_at_step_limit";
+// Crate split compatibility: use the runner refusal when OpenCode 2 is a crate.
+pub use crate::runner::store::entry_codec::NOT_EXECUTED_AT_STEP_LIMIT;
 
 /// A run whose model requests a session's run limits guard ([`Endpoint::step_limits`]).
 #[derive(Clone, Debug, PartialEq)]
@@ -218,7 +219,8 @@ impl Drop for AnsweredOnDrop {
 }
 /// The error our plugin's gate gives a call to a tool the plan doesn't offer, so the tool
 /// never runs (`gate` in opencode2-plugin/thalamus/index.ts).
-pub const TOOL_NOT_SELECTED: &str = "tool_not_selected";
+// Crate split compatibility: use the runner refusal when OpenCode 2 is a crate.
+pub use crate::runner::store::entry_codec::TOOL_NOT_SELECTED;
 
 /// Whether a model request of session `reference` is the first of its run `active`: no
 /// request of that run has yet been answered to go out. A request whose run the runner

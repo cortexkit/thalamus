@@ -29,7 +29,7 @@ fn blocks(message: &Value) -> Vec<&Value> {
 /// Other mixed messages can hold a new prompt, so they keep their usual classification.
 fn is_turn(message: &Value) -> bool {
     message["role"] == "user"
-        && !crate::claude_code::stream::prompt_text::is_merged_steer(message)
+        && !super::anthropic_formats::is_merged_steer(message)
         && blocks(message)
             .iter()
             .any(|block| block.is_string() || block["type"] != "tool_result")
