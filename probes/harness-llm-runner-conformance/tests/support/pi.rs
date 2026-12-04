@@ -87,16 +87,15 @@ pub(super) fn list_native_head(
 }
 
 pub fn model_provider(case: &str) -> &'static str {
-    // Messages preserves the individual blocks used to test descriptor ordering,
-    // and carries cache writes separately from uncached input and cache reads.
+    // Messages preserves the separate text blocks used to test descriptor ordering
+    // and the text before a forbidden fork tool. It also reports cache writes.
     if matches!(
         case,
         "media_descriptors_stable_across_pages"
             | "media_descriptors_frame_budget"
             | "run_usage_counts_reported_steps"
-    ) || (case == "fork_answer_refuses_tool_call"
-        && std::env::var_os("KIT_PI_FORK_COMPARE_MESSAGES").is_some())
-    {
+            | "fork_answer_refuses_tool_call"
+    ) {
         MESSAGES_PROVIDER
     } else {
         "conformance"
@@ -388,8 +387,8 @@ pub fn config(pi: &Path) -> Value {
         "pi": pi, "node": node,
         "env": {"PI_OFFLINE":"1", "PI_SKIP_VERSION_CHECK":"1", "PI_TELEMETRY":"0"}
     }}});
-    if std::env::var_os("KIT_TRACE_PI_FORK_REPLIES").is_some() {
-        config["pi"]["hosted_heads"]["env"]["KIT_TRACE_PI_FORK_REPLIES"] = json!("1");
+    if std::env::var_os("KIT_TRACE_PI_PHOTO_RUN").is_some() {
+        config["pi"]["hosted_heads"]["env"]["KIT_TRACE_PI_PHOTO_RUN"] = json!("1");
     }
     config
 }

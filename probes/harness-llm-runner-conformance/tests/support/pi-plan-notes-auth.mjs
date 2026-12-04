@@ -11,24 +11,8 @@ function textOf(content) {
 
 export default function planNotesAuthStandIn(pi) {
   const reported = new Set();
-  const tracedRegistries = new WeakSet();
-  pi.on("session_start", (_event, { sessionManager, modelRegistry }) => {
-    if (process.env.KIT_TRACE_PI_FORK_REPLIES === "1" && !tracedRegistries.has(modelRegistry)) {
-      tracedRegistries.add(modelRegistry);
-      const streamSimple = modelRegistry.streamSimple;
-      modelRegistry.streamSimple = function (model, context, options) {
-        const stream = streamSimple.call(this, model, context, options);
-        if (options?.cortexkitFork) {
-          // Pi's session journal holds the original conversation, not the fork's
-          // reply. Observe that reply without consuming its stream events.
-          void stream.result().then(({content, stopReason}) => {
-            const log = new URL("fork-provider-replies.log", import.meta.url);
-            appendFileSync(log, `${JSON.stringify({content, stopReason})}\n`);
-          }).catch((error) => console.error("Pi fork reply trace failed:", error));
-        }
-        return stream;
-      };
-    }
+  if (process.env.KIT_TRACE_PI_PHOTO_RUN === "1") traceLocalStepReplies();
+  pi.on("session_start", (_event, { sessionManager }) => {
     const session = sessionManager.getSessionId();
     if (!/^[A-Za-z0-9_-]+$/.test(session)) return;
     const turn = new URL(`${session}.turn`, import.meta.url);
@@ -88,4 +72,32 @@ export default function planNotesAuthStandIn(pi) {
       return { ...payload, messages: payload.messages.flatMap((message, i) => [message, ...(after.get(i) ?? [])]) };
     }
   });
+}
+
+function traceLocalStepReplies() {
+  const record = (event) => appendFileSync(new URL("photo-step-replies.log", import.meta.url),
+    `${JSON.stringify({ at: Date.now(), ...event })}\n`);
+  const fetch = globalThis.fetch;
+  globalThis.fetch = async function (input, init) {
+    const url = new URL(input instanceof Request ? input.url : input);
+    const path = url.pathname;
+    if (url.hostname !== "127.0.0.1" || !/^\/pi\/(step|surface|outbox)(\/|$)/.test(path)) {
+      return fetch(input, init);
+    }
+    // Record replies to the extension's local step requests, not the prompt or
+    // authorization headers. Cloning keeps the original response for Pi.
+    const body = JSON.parse(init?.body ?? "{}");
+    try {
+      const response = await fetch(input, init);
+      void response.clone().json().then((reply) => record({ path, status: response.status,
+        reason: body.reason, session: body.session_id, accepted: reply.accepted,
+        refusal: reply.reason ?? reply.refused ?? reply.error, abort: reply.abort,
+        plan: !!reply.plan, media_limits: reply.media_limits, controls: reply.controls,
+      })).catch((error) => record({ path, status: response.status, error: String(error) }));
+      return response;
+    } catch (error) {
+      record({ path, error: String(error) });
+      throw error;
+    }
+  };
 }
