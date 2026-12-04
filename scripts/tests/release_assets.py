@@ -6,6 +6,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -68,6 +69,10 @@ print({reported!r})
     def assemble(self, *, publish_windows=False):
         assets.assemble(argparse.Namespace(directory=self.built, output=self.output, revision=self.revision,
                                            targets=assets.targets(publish_windows)))
+
+    @unittest.skipUnless(sys.platform == "linux", "requires Linux ELF build tools")
+    def test_glibc_floor_accepts_compatible_binaries_and_rejects_newer_versions(self):
+        subprocess.run(["bash", "scripts/release/test-check-glibc.sh"], cwd=assets.ROOT, check=True)
 
     def test_archive_contains_host_code_with_loaders_and_wasm_in_place(self):
         with ZipFile(self.pack()) as archive:

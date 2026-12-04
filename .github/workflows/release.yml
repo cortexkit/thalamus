@@ -118,8 +118,29 @@ jobs:
       - name: Test native workspace packages
         run: cargo test --locked --workspace --lib --bins --tests --features thalamus-harness-module/test-support
 
+      - name: Install pinned Linux release tools
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y binutils zstd
+          venv="$RUNNER_TEMP/release-venv"
+          python -m venv "$venv"
+          "$venv/bin/python" -m pip install 'cargo-zigbuild==0.23.4' 'ziglang==0.16.0'
+          tools="$RUNNER_TEMP/release-tools"
+          mkdir -p "$tools"
+          # Put the pinned Zig ahead of any Zig already on the runner.
+          ln -s "$venv/bin/python-zig" "$tools/zig"
+          printf '%s\n' "$venv/bin" "$tools" >> "$GITHUB_PATH"
+
       - name: Build and verify the shipping binary
+        id: shipping
         run: bash scripts/release/release-build.sh
+
+      - name: Check Linux glibc floor
+        if: runner.os == 'Linux'
+        env:
+          RELEASE_BUILD_DIR: ${{ steps.shipping.outputs.directory }}
+        run: bash scripts/release/check-glibc.sh "$RELEASE_BUILD_DIR"
 
       - name: Import Developer ID certificate
         if: runner.os == 'macOS'
@@ -167,7 +188,9 @@ jobs:
 
       - name: Package the native archive
         if: runner.os != 'macOS'
-        run: python scripts/release/assets.py pack target/release target/release-assets "$RELEASE_TARGET" "$RELEASE_REVISION"
+        env:
+          RELEASE_BUILD_DIR: ${{ steps.shipping.outputs.directory }}
+        run: python scripts/release/assets.py pack "$RELEASE_BUILD_DIR" target/release-assets "$RELEASE_TARGET" "$RELEASE_REVISION"
 
       - name: Verify the extracted binary and host files, then checksum the ZIP
         run: python scripts/release/assets.py verify-target target/release-assets "$RELEASE_TARGET" "$RELEASE_VERSION" "$RELEASE_REVISION"

@@ -15,12 +15,15 @@ The [Release workflow](../.github/workflows/release.yml) uses
 [`scripts/release/release-build.sh`](../scripts/release/release-build.sh) to build
 `ck-thalamus-harness` from a clean commit. The build excludes code that lets test
 rigs stop the runner or its host supervisor. Each supported target must pass its
-native tests before packaging. macOS uses Developer ID Application
-signing with the hardened runtime and no entitlements, then submits the ZIP for
-notarization. The workflow verifies the extracted executable and loads the host
-code in a fresh folder, then writes a SHA-256 sidecar for each final ZIP and
-`release-manifest.json` for the installer. It also attaches the module's page for
-the documentation site, `docs/module/thalamus-harness.md` as committed, under the
+native tests before packaging. On Linux, x86-64 and arm64 each build on their own
+architecture with pinned cargo-zigbuild and Zig, targeting glibc 2.28. Before
+packaging, the workflow rejects binaries that require a newer glibc. macOS uses
+Developer ID Application signing with the hardened runtime and no entitlements,
+then submits the ZIP for notarization. The workflow verifies the extracted
+executable and loads the host code in a fresh folder, then writes a SHA-256
+sidecar for each final ZIP and `release-manifest.json` for the installer. It also
+attaches the module's page for the documentation site,
+`docs/module/thalamus-harness.md` as committed, under the
 name `module-thalamus-harness.md` with its own SHA-256 sidecar.
 
 Each ZIP has the executable at its root alongside `opencode2-plugin/thalamus/`,
@@ -38,6 +41,9 @@ then publishes. Both Windows targets are withheld from builds and releases;
 `'true'` in the release workflow once the port is ready for both native suites.
 
 ## 1. Build
+
+This native build targets the local system. Use the GitHub release build for a
+Linux binary that must run on glibc 2.28 and newer.
 
 ```sh
 cargo build --locked --release -p thalamus-harness-module   # target/release/ck-thalamus-harness

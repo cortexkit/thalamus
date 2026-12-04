@@ -21,18 +21,32 @@ require_clean_source() {
 
 require_clean_source
 say "building at $revision"
+platform=$(uname -s)
+build_dir=target/release
 # The crate's build script reads the revision and tree state from Git itself.
-CARGO_TARGET_DIR=target cargo build --locked --release --no-default-features \
-  -p thalamus-harness-module --bin ck-thalamus-harness
+if [[ "$platform" == Linux ]]; then
+  arch=$(uname -m)
+  case "$arch" in
+    x86_64|aarch64) ;;
+    *) die "unsupported Linux architecture: $arch" ;;
+  esac
+  target="$arch-unknown-linux-gnu"
+  CARGO_TARGET_DIR=target cargo zigbuild --release --locked --target "$target.2.28" --no-default-features \
+    -p thalamus-harness-module --bin ck-thalamus-harness
+  build_dir="target/$target/release"
+else
+  CARGO_TARGET_DIR=target cargo build --locked --release --no-default-features \
+    -p thalamus-harness-module --bin ck-thalamus-harness
+fi
 require_clean_source
 
-check_release_binaries target/release
+check_release_binaries "$build_dir"
 
 suffix=
-case "$(uname -s)" in
+case "$platform" in
   MINGW*|MSYS*|CYGWIN*) suffix=.exe ;;
 esac
-built="target/release/ck-thalamus-harness$suffix"
+built="$build_dir/ck-thalamus-harness$suffix"
 # Keep production process names for installed binaries. The probe runs the
 # built bytes under a development name and exits without launching the module.
 probe_dir=$(mktemp -d)
@@ -46,3 +60,6 @@ if [[ ! "$version" =~ $pattern || "${BASH_REMATCH[2]}" != "$revision" ||
   die "unexpected --version for $revision: ${version:-<no version output>}"
 fi
 say "$version"
+if [[ -n ${GITHUB_OUTPUT:-} ]]; then
+  printf 'directory=%s\n' "$build_dir" >> "$GITHUB_OUTPUT"
+fi
