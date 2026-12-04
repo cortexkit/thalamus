@@ -2,6 +2,7 @@
 //! session waits for a write, its own time or the backstop pass, while a session with
 //! work outstanding is visited on every tick.
 use super::*;
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 /// A binding of the owner on OpenCode 2 session `s{n}` of the stand-in host.
@@ -31,6 +32,7 @@ async fn running(rig: &stand_in::Fixture, n: usize) -> String {
         .await
         .unwrap();
     let reference = owner.session_ref().unwrap();
+    rig.handover_finished(&reference).await;
     rig.observe(&reference).await;
     reference
 }
@@ -174,6 +176,119 @@ async fn the_backstop_pass_visits_every_session_once_a_minute() {
     let after = visits(&rig, &sessions);
     let more: Vec<u64> = after.iter().zip(&before).map(|(a, b)| a - b).collect();
     assert_eq!(more, [1; 5], "each session once per pass");
+}
+
+#[tokio::test(start_paused = true)]
+async fn sweep_backstop_budget_for_settled_parked_sessions() {
+    const SETTLED: usize = 120;
+    let rig = stand_in::fixture();
+    rig.runner.set_resume_after_restart(true);
+    let mut parked = Vec::new();
+    for n in 0..=SETTLED {
+        parked.push(settled(&rig, n).await);
+    }
+    rig.clock.fetch_add(61_000, Ordering::SeqCst);
+    let refs: Vec<_> = parked.iter().collect();
+    sweep_until_settled(&rig, &refs).await;
+    for reference in &parked {
+        assert!(rig.runner.session(reference).unwrap().unwrap().parked);
+    }
+
+    let due = parked.pop().unwrap();
+    let now = rig.runner.now();
+    let mut session = rig.runner.session(&due).unwrap().unwrap();
+    session.retention = Some((now - session.last_activity) / 1_000 + 30);
+    rig.runner
+        .store
+        .write(&due, |tx| tx.put_session(&session, now))
+        .unwrap();
+
+    let mut busy = Vec::new();
+    for n in SETTLED + 1..=SETTLED + 4 {
+        busy.push(running(&rig, n).await);
+    }
+    let cut = running(&rig, SETTLED + 5).await;
+    rig.host.stop_turn(&rig.host.only());
+    rig.runner
+        .seal_session_restart(&cut, "host_exited")
+        .await
+        .unwrap();
+    assert!(rig.runner.waits_for_restart(&cut).unwrap());
+    assert_eq!(rig.host.restart_offers.load(Ordering::SeqCst), 0);
+
+    let refs: Vec<_> = parked.iter().collect();
+    let before = visits(&rig, &refs);
+    tokio::time::advance(Duration::from_secs(60)).await;
+    let parked_cost =
+        super::tests_sweep_cost::measure_visits(parked.iter().cloned().collect(), async {
+            for second in 0..60 {
+                if second > 0 {
+                    tokio::time::advance(Duration::from_secs(1)).await;
+                }
+                rig.clock.store(now + second * 1_000, Ordering::SeqCst);
+                rig.runner.sweep().await;
+                if second == 0 {
+                    assert_eq!(rig.host.restart_offers.load(Ordering::SeqCst), 1);
+                    assert!(!rig.runner.waits_for_restart(&cut).unwrap());
+                    assert!(rig
+                        .runner
+                        .session(&due)
+                        .unwrap()
+                        .unwrap()
+                        .expired_at
+                        .is_none());
+                }
+            }
+        })
+        .await;
+
+    assert!(rig
+        .runner
+        .session(&due)
+        .unwrap()
+        .unwrap()
+        .expired_at
+        .is_some());
+    for (reference, (before, after)) in parked
+        .iter()
+        .zip(before.into_iter().zip(visits(&rig, &refs)))
+    {
+        assert_eq!(
+            after - before,
+            1,
+            "{reference} should only be visited by the backstop"
+        );
+        assert!(rig.runner.session(reference).unwrap().unwrap().parked);
+    }
+    {
+        let sets = rig.runner.sweep_sets.lock().unwrap();
+        assert!(parked
+            .iter()
+            .all(|reference| !sets.active.contains(reference)));
+        assert!(busy.iter().all(|reference| sets.active.contains(reference)));
+    }
+    assert_eq!(parked_cost.count_of("visited"), SETTLED);
+    let counters = [
+        parked_cost.count_of("standalone quiescence snapshot"),
+        parked_cost.count_of("standalone restart snapshot"),
+        parked_cost.work_calls("observe initial full record load"),
+        parked_cost.count_of("runner write transaction"),
+        parked_cost.count_of("host state"),
+        parked_cost.count_of("host launch"),
+        parked_cost.count_of("host stop"),
+        parked_cost.count_of("host restart offer"),
+    ];
+    assert_eq!(counters, [0; 8], "parked visit budget: quiescence, restart, observe decode, writer, state, launch, stop, offer");
+
+    let busy_cost =
+        super::tests_sweep_cost::measure_visits(busy.into_iter().collect(), rig.runner.sweep())
+            .await;
+    assert_eq!(busy_cost.work_calls("observe initial full record load"), 4);
+    assert_eq!(
+        busy_cost.count_of("standalone restart snapshot"),
+        0,
+        "observation reuses its initial read when the run isn't cut"
+    );
 }
 
 #[tokio::test(start_paused = true)]

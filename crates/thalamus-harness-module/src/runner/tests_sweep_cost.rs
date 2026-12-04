@@ -3,24 +3,79 @@
 use super::*;
 use crate::sqlite_integer::read_usize;
 use std::cell::RefCell;
+use std::collections::BTreeSet;
 use std::panic::Location;
 use std::time::Duration;
 
 #[derive(Default)]
-struct Profile {
+pub(super) struct Profile {
+    cohort: Option<BTreeSet<String>>,
+    active_visit: bool,
     counts: BTreeMap<&'static str, usize>,
     reads: BTreeMap<String, (usize, u64)>,
     decodes: BTreeMap<&'static str, (usize, usize)>,
     work: BTreeMap<&'static str, (usize, u64)>,
 }
 
+impl Profile {
+    fn measuring(&self) -> bool {
+        self.cohort.is_none() || self.active_visit
+    }
+
+    pub(super) fn count_of(&self, name: &str) -> usize {
+        self.counts.get(name).copied().unwrap_or(0)
+    }
+
+    pub(super) fn work_calls(&self, name: &str) -> usize {
+        self.work.get(name).map_or(0, |(calls, _)| *calls)
+    }
+}
+
 thread_local! {
     static PROFILE: RefCell<Option<Profile>> = const { RefCell::new(None) };
 }
 
+pub(super) async fn measure_visits(
+    sessions: BTreeSet<String>,
+    visits: impl std::future::Future<Output = ()>,
+) -> Profile {
+    PROFILE.with_borrow_mut(|slot| {
+        assert!(slot.is_none());
+        *slot = Some(Profile {
+            cohort: Some(sessions),
+            ..Profile::default()
+        });
+    });
+    visits.await;
+    PROFILE.with_borrow_mut(|slot| slot.take().unwrap())
+}
+
+pub(super) struct VisitCost;
+
+/// Count only the selected visits, not the pass's store-wide reconciliation or other cohorts.
+pub(super) fn visit_cost(session_ref: &str) -> Option<VisitCost> {
+    PROFILE.with_borrow_mut(|slot| {
+        let profile = slot.as_mut()?;
+        if !profile.cohort.as_ref()?.contains(session_ref) {
+            return None;
+        }
+        assert!(!profile.active_visit);
+        profile.active_visit = true;
+        Some(VisitCost)
+    })
+}
+
+impl Drop for VisitCost {
+    fn drop(&mut self) {
+        PROFILE.with_borrow_mut(|slot| {
+            slot.as_mut().unwrap().active_visit = false;
+        });
+    }
+}
+
 pub(super) fn count(name: &'static str, n: usize) {
     PROFILE.with_borrow_mut(|profile| {
-        if let Some(profile) = profile {
+        if let Some(profile) = profile.as_mut().filter(|profile| profile.measuring()) {
             *profile.counts.entry(name).or_default() += n;
         }
     });
@@ -28,7 +83,7 @@ pub(super) fn count(name: &'static str, n: usize) {
 
 pub(super) fn decoded(name: &'static str, bytes: usize) {
     PROFILE.with_borrow_mut(|profile| {
-        if let Some(profile) = profile {
+        if let Some(profile) = profile.as_mut().filter(|profile| profile.measuring()) {
             let entry = profile.decodes.entry(name).or_default();
             entry.0 += 1;
             entry.1 += bytes;
@@ -43,7 +98,11 @@ fn cpu_us() -> u64 {
 pub(super) struct WorkCost(&'static str, u64);
 
 pub(super) fn work(name: &'static str) -> Option<WorkCost> {
-    PROFILE.with_borrow(|slot| slot.as_ref().map(|_| WorkCost(name, cpu_us())))
+    PROFILE.with_borrow(|slot| {
+        slot.as_ref()
+            .filter(|profile| profile.measuring())
+            .map(|_| WorkCost(name, cpu_us()))
+    })
 }
 
 impl Drop for WorkCost {
@@ -66,10 +125,13 @@ pub(super) struct ReadCost {
 pub(super) fn read() -> Option<ReadCost> {
     let caller = Location::caller();
     PROFILE.with_borrow(|profile| {
-        profile.as_ref().map(|_| ReadCost {
-            caller,
-            cpu: cpu_us(),
-        })
+        profile
+            .as_ref()
+            .filter(|profile| profile.measuring())
+            .map(|_| ReadCost {
+                caller,
+                cpu: cpu_us(),
+            })
     })
 }
 

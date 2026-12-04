@@ -625,6 +625,7 @@ impl host::Host for StandInHost {
         launch: &Launch,
         _stamp: Option<&subc_protocol::scope::ScopeStamp>,
     ) -> Result<Launched, Value> {
+        super::tests_sweep_cost::count("host launch", 1);
         if let Some(refusal) = self.refuse.lock().unwrap().take() {
             return Err(refusal);
         }
@@ -705,6 +706,7 @@ impl host::Host for StandInHost {
         _trigger: &str,
         _original_delivery: Option<&str>,
     ) -> Result<bool, &'static str> {
+        super::tests_sweep_cost::count("host restart offer", 1);
         if self.keys.lock().unwrap().get(key) != Some(&session.0) {
             return Err("session_gone");
         }
@@ -958,6 +960,7 @@ impl host::Host for StandInHost {
         key: &str,
         session: &SessionId,
     ) -> Result<(HostState, Option<Usage>), ReadError> {
+        super::tests_sweep_cost::count("host state", 1);
         self.observations.fetch_add(1, Ordering::SeqCst);
         let pause = self.pause_next_state.lock().unwrap().take();
         if let Some((started, resume)) = pause {
@@ -1052,6 +1055,7 @@ impl host::Host for StandInHost {
     }
 
     async fn stop(&self, key: &str, session: &SessionId) -> Result<(), crate::Error> {
+        super::tests_sweep_cost::count("host stop", 1);
         let pause = self.pause_next_stop.lock().unwrap().take();
         if let Some((reached, resume)) = pause {
             let _ = reached.send(());

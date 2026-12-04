@@ -997,24 +997,32 @@ impl Runner {
         self.store.cuts.gate.check(session_ref)?;
         #[cfg(test)]
         let load = super::tests_sweep_cost::work("observe initial full record load");
-        let session = self
-            .store
-            .read(session_ref, |tx| tx.session::<SessionRecord>());
+        let resume = self.resume_after_restart();
+        let initial = self.store.read(session_ref, |tx| {
+            let session = tx.session::<SessionRecord>()?;
+            let waiting = match &session {
+                Some(session) if resume => tx
+                    .live_runs_on::<RunRecord>(&session.lineage)
+                    .map(|runs| runs.iter().any(RunRecord::is_waiting_for_restart)),
+                _ => Ok(false),
+            };
+            Ok((session, waiting))
+        });
         #[cfg(test)]
         drop(load);
         self.host_waiting_on(
             session_ref,
             None,
-            session
+            initial
                 .as_ref()
                 .ok()
-                .and_then(Option::as_ref)
+                .and_then(|(session, _)| session.as_ref())
                 .map(|s| s.lineage.as_str()),
         )?;
-        let Some(mut session) = session? else {
+        let (Some(mut session), waiting) = initial? else {
             return Ok(host::HostState::Unknown);
         };
-        if self.waits_for_restart(session_ref)? {
+        if waiting? {
             return Ok(host::HostState::Busy);
         }
         if session.expired_at.is_some() {
@@ -3802,6 +3810,8 @@ impl Runner {
             .is_none_or(|ends| started >= ends);
         // Each session to visit, and whether the full list of sessions named it.
         let mut visits: BTreeMap<String, bool> = BTreeMap::new();
+        let mut finished = None;
+        let mut left = BTreeSet::new();
         if starts_pass {
             self.expire_harness_move_previews();
             let Ok(refs) = self.store.session_refs() else {
@@ -3826,15 +3836,14 @@ impl Runner {
             let mut sets = self.sweep_sets.lock().unwrap_or_else(|p| p.into_inner());
             sets.active.retain(|session| listed.contains(session));
             sets.due.retain(|session, _| listed.contains(session));
-            let first = sets.pass_ends.is_none();
-            sets.pass_ends = Some(started + SWEEP_PASS);
-            // A pass that hadn't finished when the next starts visits what it has left now.
-            let left: Vec<String> = sets.backstop.drain(..).collect();
-            visits.extend(left.into_iter().map(|session| (session, true)));
-            if first {
-                visits.extend(refs.into_iter().map(|session| (session, true)));
-            } else {
+            if let Some(ends) = sets.pass_ends.replace(started + SWEEP_PASS) {
+                finished = Some((ends - SWEEP_PASS, std::mem::take(&mut sets.pass_stats)));
+                // Credit visits to the old pass if they were still on its backstop.
+                left.extend(sets.backstop.drain(..));
+                visits.extend(left.iter().cloned().map(|session| (session, true)));
                 sets.backstop = refs.into();
+            } else {
+                visits.extend(refs.into_iter().map(|session| (session, true)));
             }
         }
         let now = self.now();
@@ -3881,19 +3890,22 @@ impl Runner {
             visits.insert(request.session_ref.clone(), true);
         }
         let mut backfilled = false;
+        let mut tick = SweepPassStats::default();
         #[cfg(test)]
         super::tests_sweep_cost::count("selected", visits.len());
         for (session_ref, listed) in visits {
             // A session found other than through the full list is visited only if that
             // list would name it, as before.
-            let next = {
-                let next = self.sweep_visit(&session_ref, listed).await;
-                backfilled |= next.1;
-                next.0
+            let stats = match &mut finished {
+                Some((_, stats)) if left.contains(&session_ref) => stats,
+                _ => &mut tick,
             };
+            let (next, media) = self.sweep_visit(&session_ref, listed, stats).await;
+            backfilled |= media;
             let mut sets = self.sweep_sets.lock().unwrap_or_else(|p| p.into_inner());
             match next {
                 Next::Now => {
+                    stats.now += 1;
                     sets.due.remove(&session_ref);
                     sets.active.insert(session_ref);
                 }
@@ -3920,12 +3932,31 @@ impl Runner {
                 tracing::warn!(target: "runner", reason = %refusal.message, "retention clock acknowledgement will retry");
             }
         }
+        self.sweep_sets
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .pass_stats
+            .merge(tick);
+        if let Some((started, stats)) = finished {
+            tracing::info!(target: "runner", visited = stats.visited, observed = stats.observed,
+                observed_parked = stats.observed_parked, observed_outstanding = stats.observed_outstanding,
+                observed_unquiet = stats.observed_unquiet, now = stats.now, now_reasons = ?stats.now_reasons,
+                elapsed_ms = started.elapsed().as_millis() as u64, "runner sweep pass completed");
+        }
     }
 
     /// One session's visit by [`Self::sweep`]: what every sweep did for each session, and
     /// what the session needs next. Also answers whether a media backfill step ran, which
     /// may have finished the backfill's pass.
-    async fn sweep_visit(&self, session_ref: &str, listed: bool) -> (Next, bool) {
+    async fn sweep_visit(
+        &self,
+        session_ref: &str,
+        listed: bool,
+        stats: &mut SweepPassStats,
+    ) -> (Next, bool) {
+        stats.visited += 1;
+        #[cfg(test)]
+        let _cost = super::tests_sweep_cost::visit_cost(session_ref);
         #[cfg(test)]
         {
             super::tests_sweep_cost::count("visited", 1);
@@ -3955,8 +3986,7 @@ impl Runner {
                     "periodic sweeps have skipped this busy session for over 30 seconds");
             }
             // Whoever holds the session may leave work for the sweep: try again next tick.
-            #[cfg(test)]
-            super::tests_sweep_cost::count("now/locked", 1);
+            stats.reason("now/locked");
             return (Next::Now, false);
         };
         self.sweep_skips
@@ -3977,8 +4007,7 @@ impl Runner {
             )
             .is_err()
         {
-            #[cfg(test)]
-            super::tests_sweep_cost::count("now/held", 1);
+            stats.reason("now/held");
             return (Next::Now, false);
         }
         let mut session = match session {
@@ -4027,10 +4056,12 @@ impl Runner {
             let _gate = self.send_gate(session_ref).await;
             _guard = Some(self.lock(session_ref).await);
             let Ok(Some(session)) = self.session(session_ref) else {
+                stats.reason("now/expiry_reload");
                 return (Next::Now, false);
             };
             if session.expired_at.is_none() && self.expiry(session_ref, &session).is_none() {
                 // A send started a new lifetime meanwhile; the next tick looks at it.
+                stats.reason("now/expiry_changed");
                 return (Next::Now, false);
             }
             let lineage = session.lineage.clone();
@@ -4056,16 +4087,26 @@ impl Runner {
             return (Next::At(Some(self.now().saturating_add(UNTIMED_MS))), false);
         }
         if self.recovery_ready(session_ref).is_err() {
-            #[cfg(test)]
-            super::tests_sweep_cost::count("now/recovery", 1);
+            stats.reason("now/recovery");
             return (Next::Now, false);
         }
-        match self.try_restart_turn(session_ref, &mut _guard).await {
-            Ok(true) => return (Next::Now, false),
-            Ok(false) => {}
-            Err(error) => {
-                tracing::warn!(target: "runner", session_ref, %error, "resuming the cut step will retry");
-                return (Next::Now, false);
+        let mut state = self.sweep_work(session_ref, &session);
+        let probe_restart = self.resume_after_restart()
+            && !state.as_ref().is_ok_and(|work| !work.waiting_for_restart);
+        if probe_restart {
+            // The snapshot is only a gate. The offer still checks the durable pause
+            // under the session fence, including after releasing it to awaken a host.
+            match self.try_restart_turn(session_ref, &mut _guard).await {
+                Ok(true) => {
+                    stats.reason("now/restart");
+                    return (Next::Now, false);
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    tracing::warn!(target: "runner", session_ref, %error, "resuming the cut step will retry");
+                    stats.reason("now/restart_error");
+                    return (Next::Now, false);
+                }
             }
         }
         // Terminal user commands are deleted a day after they ended. Their time isn't
@@ -4074,26 +4115,20 @@ impl Runner {
         if let Err(error) = self.poll_sweep_user_commands(session_ref, &session).await {
             tracing::warn!(target: "runner", ?error, "user command status pull will retry");
         }
-        let state = self.store.snapshot(session_ref, |tx| {
-            let runs: Vec<RunRecord> = tx.live_runs_on(&session.lineage)?;
-            let sends: Vec<SendRecord> = tx.live_sends_on(&session.lineage)?;
-            let outstanding = !tx.deferred_interrupts()?.is_empty()
-                || runs
-                    .iter()
-                    .any(|r| r.lineage == session.lineage && !r.terminal())
-                || sends.iter().any(|s| {
-                    s.lineage == session.lineage
-                        && s.state == SendState::Accepted
-                        && (s.delivered.is_none() || s.reconcile_deadline_ms.is_some())
-                });
-            Ok((outstanding, tx.commands_pending()?))
-        });
-        let (outstanding, commands) = state.as_ref().copied().unwrap_or((false, false));
+        // A restart attempt can update run state; a command poll can settle an
+        // invocation. With neither, the session fence keeps the first read current.
+        if probe_restart || !state.as_ref().is_ok_and(|work| !work.commands) {
+            state = self.sweep_work(session_ref, &session);
+        }
+        let work = state.as_ref().copied().unwrap_or_default();
+        let (outstanding, commands) = (work.outstanding, work.commands);
         let unquiet = session.parked()
-            && !self.quiescent_with_restore(
-                session_ref,
-                Some(session.restore_recovery.unwrap_or(false)),
-            );
+            && !work.quiescent.unwrap_or_else(|| {
+                self.quiescent_with_restore(
+                    session_ref,
+                    Some(session.restore_recovery.unwrap_or(false)),
+                )
+            });
         if outstanding || unquiet {
             // A queued send is still outstanding, but only a foreground wake should
             // retry a relaunch that failed for good.
@@ -4104,15 +4139,23 @@ impl Runner {
                     .is_some_and(super::recovery::Failure::is_permanent_reason)
                 && self.awaken_guarded(session_ref, &mut _guard).await.is_err()
             {
+                stats.reason("now/awaken");
                 return (Next::Now, false);
             }
+            stats.observed += 1;
+            stats.observed_parked += usize::from(session.parked());
+            stats.observed_outstanding += usize::from(outstanding);
+            stats.observed_unquiet += usize::from(unquiet);
             self.observe_locked(session_ref, &mut _guard).await;
             // Observation releases the lock for host I/O and may change lifecycle facts.
             // Pass that fresh, narrow view to the idle check instead of rereading the full session record.
             session = match self.sweep_session(session_ref) {
                 Ok(Some(session)) => session,
                 Ok(None) => return (Next::Gone, false),
-                Err(_) => return (Next::Now, false),
+                Err(_) => {
+                    stats.reason("now/observe_reload");
+                    return (Next::Now, false);
+                }
             };
         }
         match self
@@ -4145,7 +4188,6 @@ impl Runner {
                 .unwrap_or_else(|p| p.into_inner())
                 .contains(session_ref);
         if state.is_err() || outstanding || unquiet || cut || (live && commands) || !released {
-            #[cfg(test)]
             for (reason, present) in [
                 ("now/state_error", state.is_err()),
                 ("now/outstanding", outstanding),
@@ -4154,21 +4196,24 @@ impl Runner {
                 ("now/commands", live && commands),
                 ("now/release", !released),
             ] {
-                super::tests_sweep_cost::count(reason, usize::from(present));
+                if present {
+                    stats.reason(reason);
+                }
             }
             return (Next::Now, backfill == Next::Now);
         }
         let now = self.now();
-        let mut next = backfill
-            .and(self.reseal_next(session_ref, now))
-            .and(self.change_visit(&session, now));
-        #[cfg(test)]
-        {
-            super::tests_sweep_cost::count("now/media", usize::from(backfill == Next::Now));
-            super::tests_sweep_cost::count(
-                "now/change",
-                usize::from(self.change_visit(&session, now) == Next::Now),
-            );
+        let reseal = self.reseal_next(session_ref, now);
+        let change = self.change_visit(&session, now);
+        let mut next = backfill.and(reseal).and(change);
+        for (reason, need) in [
+            ("now/media", backfill),
+            ("now/reseal", reseal),
+            ("now/change", change),
+        ] {
+            if need == Next::Now {
+                stats.reason(reason);
+            }
         }
         if let Some(deadline) = deadline {
             next = next.and(Next::At(Some(deadline.wall_due(session_ref))));
@@ -4182,22 +4227,56 @@ impl Runner {
             && session.host.is_some()
             && !self.supervises_idle_parking(&session.harness)
         {
-            #[cfg(test)]
-            super::tests_sweep_cost::count(
-                "now/idle_wait",
-                usize::from(
-                    self.idle_wait_ends(session_ref, session.last_activity)
-                        .is_none(),
-                ),
-            );
             next = next.and(
                 match self.idle_wait_ends(session_ref, session.last_activity) {
                     Some(ends) => Next::At(Some(ends)),
-                    None => Next::Now,
+                    None => {
+                        stats.reason("now/idle_wait");
+                        Next::Now
+                    }
                 },
             );
         }
         (next, backfill == Next::Now)
+    }
+
+    fn sweep_work(
+        &self,
+        session_ref: &str,
+        session: &super::sweep::SweepSession,
+    ) -> Result<SweepWork, Error> {
+        self.store.snapshot(session_ref, |tx| {
+            let runs: Vec<RunRecord> = tx.live_runs_on(&session.lineage)?;
+            let sends: Vec<SendRecord> = tx.live_sends_on(&session.lineage)?;
+            let outstanding = !tx.deferred_interrupts()?.is_empty()
+                || runs
+                    .iter()
+                    .any(|r| r.lineage == session.lineage && !r.terminal())
+                || sends.iter().any(|s| {
+                    s.lineage == session.lineage
+                        && s.state == SendState::Accepted
+                        && (s.delivered.is_none() || s.reconcile_deadline_ms.is_some())
+                });
+            let commands = tx.commands_pending()?;
+            let quiescent = if session.parked() {
+                self.cut_work_pending(session_ref).ok().and_then(|cut| {
+                    if cut {
+                        Some(false)
+                    } else {
+                        Self::quiescent_in(tx, session.restore_recovery.unwrap_or(false), commands)
+                            .ok()
+                    }
+                })
+            } else {
+                None
+            };
+            Ok(SweepWork {
+                outstanding,
+                commands,
+                quiescent,
+                waiting_for_restart: runs.iter().any(RunRecord::is_waiting_for_restart),
+            })
+        })
     }
 
     /// What a pending plan change, or a flush, needs from the sweep. A visit applies one at
@@ -4760,6 +4839,46 @@ const SWEEP_PASS: std::time::Duration = std::time::Duration::from_secs(60);
 /// When a visit can't tell when a session next has something to do, it is visited again
 /// this many milliseconds on, a backstop pass's length.
 const UNTIMED_MS: u64 = 60_000;
+
+#[derive(Clone, Copy, Default)]
+struct SweepWork {
+    outstanding: bool,
+    commands: bool,
+    quiescent: Option<bool>,
+    waiting_for_restart: bool,
+}
+
+#[derive(Default)]
+pub(super) struct SweepPassStats {
+    visited: usize,
+    observed: usize,
+    observed_parked: usize,
+    observed_outstanding: usize,
+    observed_unquiet: usize,
+    now: usize,
+    // A visit may have more than one reason to run again.
+    now_reasons: BTreeMap<&'static str, usize>,
+}
+
+impl SweepPassStats {
+    fn reason(&mut self, reason: &'static str) {
+        *self.now_reasons.entry(reason).or_default() += 1;
+        #[cfg(test)]
+        super::tests_sweep_cost::count(reason, 1);
+    }
+
+    fn merge(&mut self, tick: Self) {
+        self.visited += tick.visited;
+        self.observed += tick.observed;
+        self.observed_parked += tick.observed_parked;
+        self.observed_outstanding += tick.observed_outstanding;
+        self.observed_unquiet += tick.observed_unquiet;
+        self.now += tick.now;
+        for (reason, count) in tick.now_reasons {
+            *self.now_reasons.entry(reason).or_default() += count;
+        }
+    }
+}
 
 /// What a sweep's visit found a session to need next ([`Runner::sweep`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -790,30 +790,43 @@ impl Runner {
             if self.cut_work_pending(reference)? {
                 return Ok(false);
             }
+            #[cfg(test)]
+            super::tests_sweep_cost::count("standalone quiescence snapshot", 1);
             self.store.snapshot(reference, |tx| {
-                let (_, transport) = tx.transport()?;
                 let restored = match restored {
                     Some(restored) => restored,
                     None => tx
                         .session_projection::<(Value, Value)>(&["$.restore_recovery", "$.lineage"])?
                         .is_some_and(|(restored, _)| restored == true),
                 };
-                Ok(!restored
-                    && transport.is_object()
-                    && transport["ingest_error"].is_null()
-                    && transport["refusal"].is_null()
-                    && tx.window_is_open()?
-                    && !tx.window_session_is_legacy()?
-                    && tx.runs_settled()?
-                    && !tx.has_unsettled_sends()?
-                    && !tx.commands_pending()?
-                    && !tx.sources_in_flight()?
-                    && tx.pending_call_mids()?.is_empty()
-                    && tx.prepared_cut::<Value>()?.is_none()
-                    && transport["cut_ready"] != true)
+                Self::quiescent_in(tx, restored, tx.commands_pending()?)
             })
         };
         proven().unwrap_or(false)
+    }
+
+    /// Parking needs more than an empty set of current-lineage live runs and sends:
+    /// older lineages may still have unresolved work, and the window must be usable.
+    pub(super) fn quiescent_in(
+        tx: &store::Tx<'_>,
+        restored: bool,
+        commands_pending: bool,
+    ) -> rusqlite::Result<bool> {
+        if restored || commands_pending {
+            return Ok(false);
+        }
+        let (_, transport) = tx.transport()?;
+        Ok(transport.is_object()
+            && transport["ingest_error"].is_null()
+            && transport["refusal"].is_null()
+            && tx.window_is_open()?
+            && !tx.window_session_is_legacy()?
+            && tx.runs_settled()?
+            && !tx.has_unsettled_sends()?
+            && !tx.sources_in_flight()?
+            && tx.pending_call_mids()?.is_empty()
+            && tx.prepared_cut::<Value>()?.is_none()
+            && transport["cut_ready"] != true)
     }
 
     /// When [`Self::park_if_idle_from`] next asks whether the private host may stop:

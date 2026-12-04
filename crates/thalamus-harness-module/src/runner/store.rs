@@ -1736,6 +1736,7 @@ impl Store {
         #[cfg(test)]
         {
             self.write_transactions.fetch_add(1, Ordering::SeqCst);
+            super::tests_sweep_cost::count("runner write transaction", 1);
             crate::step_cost::add(|totals| totals.store_write_transactions += 1);
         }
         let publisher = self

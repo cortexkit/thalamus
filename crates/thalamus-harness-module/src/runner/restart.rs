@@ -77,6 +77,12 @@ impl Restart {
 }
 
 impl RunRecord {
+    pub(super) fn is_waiting_for_restart(&self) -> bool {
+        self.restart
+            .as_ref()
+            .is_some_and(|restart| restart.since_ms.is_some())
+    }
+
     pub(super) fn restart_wait(&self) -> Option<RunAwaits> {
         if self.terminal() {
             return None;
@@ -266,11 +272,13 @@ impl Runner {
         if !self.resume_after_restart() {
             return Ok(false);
         }
+        #[cfg(test)]
+        super::tests_sweep_cost::count("standalone restart snapshot", 1);
         self.store.snapshot(reference, |tx| {
             Ok(tx
                 .live_runs::<RunRecord>()?
                 .iter()
-                .any(|run| run.restart.as_ref().is_some_and(|r| r.since_ms.is_some())))
+                .any(RunRecord::is_waiting_for_restart))
         })
     }
 
@@ -385,7 +393,7 @@ impl Runner {
                 let Some(mut run) = tx
                     .live_runs::<RunRecord>()?
                     .into_iter()
-                    .find(|run| run.restart.as_ref().is_some_and(|r| r.since_ms.is_some()))
+                    .find(RunRecord::is_waiting_for_restart)
                 else {
                     return Ok(None);
                 };

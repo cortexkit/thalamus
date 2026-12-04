@@ -2154,6 +2154,7 @@ struct SweepSets {
     /// When the running backstop pass ends and the next starts; `None` until the first
     /// sweep, which visits every session at once.
     pass_ends: Option<tokio::time::Instant>,
+    pass_stats: events::SweepPassStats,
     /// How many times each session was visited, for tests that check which sessions a
     /// tick visits.
     #[cfg(test)]
