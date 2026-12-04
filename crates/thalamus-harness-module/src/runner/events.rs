@@ -1001,8 +1001,10 @@ impl Runner {
         let initial = self.store.read(session_ref, |tx| {
             let session = tx.session::<SessionRecord>()?;
             let waiting = match &session {
-                Some(session) if resume => tx
-                    .live_runs_on::<RunRecord>(&session.lineage)
+                // Any lineage, as `waits_for_restart` reads: a cut run left on an
+                // earlier history line still holds the session for its resume.
+                Some(_) if resume => tx
+                    .live_runs::<RunRecord>()
                     .map(|runs| runs.iter().any(RunRecord::is_waiting_for_restart)),
                 _ => Ok(false),
             };
@@ -4274,7 +4276,12 @@ impl Runner {
                 outstanding,
                 commands,
                 quiescent,
-                waiting_for_restart: runs.iter().any(RunRecord::is_waiting_for_restart),
+                // Any lineage, as `waits_for_restart` reads, so skipping the restart
+                // probe never misses a cut run left on an earlier history line.
+                waiting_for_restart: tx
+                    .live_runs::<RunRecord>()?
+                    .iter()
+                    .any(RunRecord::is_waiting_for_restart),
             })
         })
     }
