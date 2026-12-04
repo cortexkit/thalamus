@@ -76,11 +76,16 @@ class RunnerHostBoundary(unittest.TestCase):
             root = Path(worktree)
             runner = root / SOURCE / "runner"
             runner.mkdir(parents=True)
-            (runner.parent / "runner.rs").write_text("mod scenario_copy; mod reader;")
+            (runner.parent / "runner.rs").write_text("mod scenario_copy; mod reader; mod harness_move;")
+            moves = runner / "harness_move"
+            moves.mkdir()
+            (runner / "harness_move.rs").write_text("mod app;")
+            (moves / "app.rs").write_text("use crate::{claude_code, opencode2, pi_hosted};")
             (runner / "scenario_copy.rs").write_text("use crate::{opencode2, pi_head};")
             (runner / "reader.rs").write_text("use crate::opencode2;")
             errors, _ = scan(root)
         self.assertEqual(errors, [
+            f"{SOURCE}/runner/harness_move/app.rs:1: runner uses host module pi_hosted",
             f"{SOURCE}/runner/reader.rs:1: runner uses host module opencode2",
             f"{SOURCE}/runner/scenario_copy.rs:1: runner uses host module pi_head",
         ])

@@ -17,6 +17,7 @@ HOSTS = {"claude_code", "opencode2", "pi_head", "pi_hosted"}
 DEFERRED = {
     Path("runner/host.rs"): {"opencode2"},
     Path("runner/harness_move.rs"): {"claude_code", "opencode2"},
+    Path("runner/harness_move/app.rs"): {"claude_code", "opencode2"},
     Path("runner/harness_move/files.rs"): {"claude_code"},
     Path("runner/harness_move/mapping.rs"): {"claude_code"},
     Path("runner/harness_move/reverse.rs"): {"claude_code", "opencode2"},
