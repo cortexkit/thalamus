@@ -1,5 +1,6 @@
 use super::*;
 use crate::claude_code::gateway::ReplyUsage;
+use crate::runner::fork::{billed_by_rows, claude_code::is_fork_session};
 
 fn fork() -> ForkRecord {
     serde_json::from_value(json!({

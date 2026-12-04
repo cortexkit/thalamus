@@ -77,7 +77,7 @@ pub(crate) const NOT_ASKING: &str = "fork_not_asking";
 /// The refusals of a fork's model request an ask answers as they are. Any other refusal
 /// is the plugin failing on its own, before any model call, which the ask answers
 /// `model_error`.
-const REFUSALS: &[&str] = &[
+pub(crate) const REFUSALS: &[&str] = &[
     errors::FORK_BASE_UNAVAILABLE,
     errors::FORK_ACCOUNT_HELD,
     errors::FORK_ACCOUNT_BLOCKED,

@@ -61,7 +61,7 @@ pub(crate) struct Change {
 }
 
 impl Change {
-    pub(super) fn marker(&self) -> Value {
+    pub(crate) fn marker(&self) -> Value {
         json!({"effort": self.effort, "previous": self.previous})
     }
 }

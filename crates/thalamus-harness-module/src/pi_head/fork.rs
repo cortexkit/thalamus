@@ -26,7 +26,7 @@ use crate::runner::{
     fork::{
         pi::{remove_base, SESSION_PREFIX},
         state, unsupported, AskRecord, Flight, FlightRecord, ForkHost, ForkRecord, ForkReply,
-        Forks,
+        Forks, REFUSALS,
     },
     Refusal, Runner, SessionRecord,
 };

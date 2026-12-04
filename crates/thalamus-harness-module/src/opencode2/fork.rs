@@ -4,7 +4,7 @@ use super::Opencode2Host;
 use crate::runner::{
     fork::{
         effort, opencode2::served_through, rows_reply, rows_reply_for_steps, state, AskRecord,
-        Flight, FlightRecord, ForkHost, ForkRecord, ForkReply, Forks, ASK_LIMIT,
+        Flight, FlightRecord, ForkHost, ForkRecord, ForkReply, Forks, ASK_LIMIT, REFUSALS,
     },
     Refusal, Runner, SessionRecord,
 };
