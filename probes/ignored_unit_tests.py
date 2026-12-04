@@ -560,6 +560,7 @@ LOCAL_HOST_BINARY = {
     # The same server: a running tool call's start reaches a subscriber while the call
     # runs, before its finish, and a replay from the start taken mid-call carries it.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_running_calls_start_reaches_subscribers_while_it_runs",
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_live_call_starts_with_the_same_schema_pin_as_replay",
     # The same server: a call its run's owner stopped while its provider held it finishes
     # `cancelled` live, reads `failed` on run.tool_calls, and `unanswered: cancelled` on
     # its tool time and display row.

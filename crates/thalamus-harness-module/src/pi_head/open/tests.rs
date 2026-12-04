@@ -7325,6 +7325,10 @@ async fn real_pi_head_live_attach_mid_call_replays_the_steps_controls() {
     )
     .await
     .unwrap_or_else(|refusal| panic!("session.adopt refused: {refusal:?}"));
+    let mut before_turn = runner
+        .subscribe(&core, &json!({"from": "live"}))
+        .await
+        .unwrap_or_else(|refusal| panic!("session.subscribe refused: {refusal:?}"));
     let mark = pi.events.len();
     let before_dispatch = crate::now().0;
     call_as(
@@ -7335,6 +7339,24 @@ async fn real_pi_head_live_attach_mid_call_replays_the_steps_controls() {
     )
     .await
     .unwrap_or_else(|refusal| panic!("the turn was refused: {refusal:?}"));
+    let live_start = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            if let Some(frame) = runner
+                .poll(&mut before_turn)
+                .unwrap()
+                .into_iter()
+                .find(|frame| {
+                    frame["event"]["type"] == "tool_started" && frame["event"]["name"] == "bash"
+                })
+            {
+                break frame;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the already attached subscriber never got the running call's start");
+    println!("PI_LIVE_START {live_start}");
     let deadline = Instant::now() + Duration::from_secs(60);
     while !f
         .provider
@@ -7450,6 +7472,21 @@ async fn real_pi_head_live_attach_mid_call_replays_the_steps_controls() {
         serde_json::from_str::<Value>(replayed_start["arguments"].as_str().unwrap_or_default())
             .is_ok_and(|arguments| arguments.is_object()),
         "{replayed_start}"
+    );
+    let live_event = &live_start["event"];
+    assert_eq!(live_event["call_key"], replayed_start["call_key"]);
+    let arguments: Value = serde_json::from_str(live_event["arguments"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        arguments,
+        json!({"command": "printf PROBE_TOOL"}),
+        "{live_start}"
+    );
+    assert_eq!(live_event["arguments_truncated"], false, "{live_start}");
+    assert!(
+        live_event["schema_pin"]
+            .as_str()
+            .is_some_and(|pin| pin.starts_with("tp1:bash:")),
+        "no schema pin on the live start: {live_start}"
     );
 
     // The call returns: the live events follow the replay, the call's finish among them.

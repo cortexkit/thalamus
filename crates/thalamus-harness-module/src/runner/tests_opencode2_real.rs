@@ -7524,6 +7524,178 @@ fn typed_events(
     }
 }
 
+/// A subscriber that sees a call before its plugin can dispatch it needs the same input
+/// and identifier for the tool's schema as a subscriber that replays the start later.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_live_call_starts_with_the_same_schema_pin_as_replay() {
+    use crate::opencode2::endpoint::{ExecuteGate, EXECUTE_GATES};
+    use std::time::Duration;
+    use tokio::sync::{watch, Notify, Semaphore};
+
+    fn available_start(
+        runner: &Runner,
+        subscription: &mut super::subscribe::Subscription,
+        call_key: &str,
+    ) -> Option<Value> {
+        loop {
+            let frames = runner.poll(subscription).unwrap();
+            if frames.is_empty() {
+                return None;
+            }
+            if let Some(frame) = frames.into_iter().find(|frame| {
+                frame["event"]["type"] == "tool_started" && frame["event"]["call_key"] == call_key
+            }) {
+                return Some(frame);
+            }
+        }
+    }
+
+    async fn start_frame(
+        runner: &Runner,
+        subscription: &mut super::subscribe::Subscription,
+        call_key: &str,
+    ) -> Value {
+        tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                if let Some(frame) = available_start(runner, subscription, call_key) {
+                    break frame;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await
+        .expect("no bash start reached the subscriber while the call ran")
+    }
+
+    let rig = Rig::start("real-opencode2-live-schema-pin").await;
+    let binding = rig.binding("ses_liveschemapin");
+    let reference = binding.session_ref().unwrap();
+    rig.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content": [{"type": "text", "text": "PROBE_TOOL"}]}),
+    );
+    let tool_gate = Arc::new(Semaphore::new(0));
+    *rig.provider.tool_gate.lock().unwrap() = Some(tool_gate.clone());
+
+    let mut live = rig
+        .runner
+        .subscribe(&binding, &json!({"from": "live"}))
+        .await
+        .unwrap();
+    let (release, fate) = watch::channel(None);
+    let arrived = Arc::new(Notify::new());
+    EXECUTE_GATES.lock().unwrap().insert(
+        reference.clone(),
+        ExecuteGate {
+            arrived: arrived.clone(),
+            release: fate,
+            answered: Arc::new(Notify::new()),
+        },
+    );
+    let run_id = rig
+        .start_run_within(
+            &binding,
+            json!({"prompt": "TOOL_TURN, then answer.",
+        "send_id": "live-schema-pin", "model": model(), "plan": plan(&["aft", "prefrontal-core"])}),
+            60,
+        )
+        .await;
+    tokio::time::timeout(Duration::from_secs(60), arrived.notified())
+        .await
+        .expect("the plugin's execute never reached the module");
+    EXECUTE_GATES.lock().unwrap().remove(&reference);
+    // The unfinished-call row proves the runner took the host event. Consume any live
+    // start now, before execute can write the pin that polling looks up. A start held
+    // until dispatch will not be available yet.
+    let (mid, call_id) = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let calls = rig
+                .runner
+                .store
+                .snapshot(&reference, |tx| tx.live_tool_ids(run_id.as_str().unwrap()))
+                .unwrap();
+            if let Some(call) = calls.into_iter().next() {
+                break call;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("the runner did not take OpenCode's event for the held call");
+    let call_key = format!("{mid}/{call_id}");
+    let early_start = available_start(&rig.runner, &mut live, &call_key);
+    assert!(rig
+        .runner
+        .open_tool_calls_of(&reference)
+        .unwrap()
+        .is_empty());
+
+    // The provider now holds the dispatched call open while a second subscriber replays it.
+    release.send_replace(Some(true));
+    wait_until("the call never reached its provider", || {
+        rig.provider
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(module, body)| {
+                module == "aft" && body["name"] == "bash" && body["call_key"] == call_key
+            })
+    })
+    .await;
+    let live_frame = match early_start {
+        Some(frame) => frame,
+        None => start_frame(&rig.runner, &mut live, &call_key).await,
+    };
+    println!("OPENCODE2_LIVE_START {live_frame}");
+    let mut replay = rig
+        .runner
+        .subscribe(&binding, &json!({"from": "start"}))
+        .await
+        .unwrap();
+    let replay_frame = start_frame(&rig.runner, &mut replay, &call_key).await;
+    println!("OPENCODE2_REPLAY_START {replay_frame}");
+    assert_eq!(live_frame["cursor"], replay_frame["cursor"]);
+    let live_event = &live_frame["event"];
+    let replay_event = &replay_frame["event"];
+    assert_eq!(live_event["call_key"], replay_event["call_key"]);
+    assert!(!rig.runner.message_stored(&reference, &mid).unwrap());
+    let since_dispatch = rig.runner.poll(&mut live).unwrap();
+    assert!(
+        since_dispatch.iter().all(|frame| !matches!(
+            frame["event"]["type"].as_str(),
+            Some("tool_started" | "tool_finished")
+        )),
+        "{since_dispatch:?}"
+    );
+
+    tool_gate.add_permits(1);
+    let status = settle(&rig.runner, &binding, &run_id, 120).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    rig.running.shutdown().await;
+
+    for event in [live_event, replay_event] {
+        assert_eq!(event["name"], "bash", "{event}");
+        let arguments: Value = serde_json::from_str(event["arguments"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            arguments,
+            json!({"command": "printf PROBE_TOOL", "description": "Print a probe marker"}),
+            "{event}"
+        );
+        assert_eq!(event["arguments_truncated"], false, "{event}");
+    }
+    let replay_pin = replay_event["schema_pin"]
+        .as_str()
+        .filter(|pin| pin.starts_with("tp1:bash:"))
+        .expect("the replay start must carry the dispatched bash schema pin");
+    assert_eq!(
+        live_event["schema_pin"].as_str(),
+        Some(replay_pin),
+        "live start must carry the replay's schema pin: {live_frame}"
+    );
+}
+
 /// A tool call's start reaches subscribers while the call runs. OpenCode 2 stores a reply
 /// only once its step ends, after its calls return, so a start taken from the stored
 /// reply would reach a reader only together with the call's finish, and a long call
