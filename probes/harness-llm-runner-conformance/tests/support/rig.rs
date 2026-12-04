@@ -18,8 +18,9 @@ mod restart;
 #[path = "step_events.rs"]
 mod step_events;
 use cortexkit_role_llm_runner_conformance::{
-    Capability, LlmRunnerSubject, ModelRequestObservation, RunnerRoute as _, Script, ScriptedPart,
-    ScriptedToolOutcome, ScriptedTurn, ToolResultLimitObservation, ToolResultObservation,
+    AttachmentMimeFixture, Capability, LlmRunnerSubject, ModelRequestObservation, RunnerRoute as _,
+    Script, ScriptedPart, ScriptedToolOutcome, ScriptedTurn, ToolResultLimitObservation,
+    ToolResultObservation,
 };
 use cortexkit_test_support::ckdev_binary;
 use serde_json::{json, Map, Value};
@@ -1678,6 +1679,16 @@ impl LlmRunnerSubject for Subject {
                 .clone(),
         )
     }
+    fn attachment_model_mime_fixture(&self, _session: &str) -> Option<AttachmentMimeFixture> {
+        // Pi's image model accepts every MIME that Pi lets the case upload, including GIF.
+        // Other types are refused at upload_begin, not when sending a committed attachment.
+        // OpenCode 2 and Claude Code can stage the default GIF and refuse it at send.
+        (self.host != Host::Pi).then(AttachmentMimeFixture::default)
+    }
+    fn has_text_only_attachment_model(&self) -> bool {
+        // Every Claude Code model takes images; OpenCode 2 and Pi have scripted text-only twins.
+        self.host != Host::ClaudeCode
+    }
     fn attachment_tool_result(&self, png: &[u8]) -> Option<Value> {
         let mut result = image_result(png);
         let parts = result["conformance_mcp_result"]["content"].as_array_mut()?;
@@ -1831,6 +1842,11 @@ impl LlmRunnerSubject for Subject {
             self.text_provider(),
             self.model(session),
         ))
+    }
+    fn supports_adopt_host_sessions(&self) -> bool {
+        // OpenCode 2 can start a person's turn natively, and Pi can attach a listed
+        // native journal. The headless Claude Code fixture only starts turns via runner sends.
+        self.host != Host::ClaudeCode
     }
     /// Starts the session with `plan` and sends the person's optional turn through
     /// the native host, not through `session.send`.
@@ -2753,6 +2769,10 @@ impl LlmRunnerSubject for Subject {
     }
     fn supports_tool_argument_prefixes(&self) -> bool {
         true
+    }
+    fn runs_complete_sibling_of_cut_call(&self) -> bool {
+        // Pi fails all tool calls from a length-stopped reply, even the complete sibling.
+        self.host != Host::Pi
     }
     async fn model_invocations(&self, session: &str) -> Result<usize, HarnessError> {
         Ok(model::observations(&self.model.shared.0.lock().unwrap(), session).len())
