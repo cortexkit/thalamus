@@ -27,6 +27,43 @@ pub(super) fn native_adopt_case(case: &str) -> bool {
     )
 }
 
+pub(super) fn tag_photo_case(case: &str) -> bool {
+    matches!(
+        case,
+        "tag_read_person" | "tag_read_before_cut" | "tag_read_before_undo"
+    )
+}
+
+pub(super) fn keep_photo_models(root: &Path, model: &str) -> Result<(), HarnessError> {
+    let path = root.join("data/cortexkit/thalamus-harness/pi-sessions-agent/models.json");
+    let mut catalog: Value =
+        serde_json::from_slice(&std::fs::read(&path).map_err(error)?).map_err(error)?;
+    let base = model.trim_end_matches("-media");
+    let media = format!("{base}-media");
+    // Compaction asks Pi for the whole model inventory to find a switched model's
+    // limits. Keep just the startup model and the fixture's scripted pair so its
+    // RPC reply stays within the host's record-size limit.
+    for provider in ["conformance", MESSAGES_PROVIDER] {
+        let models = catalog["providers"][provider]["models"]
+            .as_array_mut()
+            .ok_or_else(|| {
+                error(format!(
+                    "the Pi fixture has no model catalogue for {provider}"
+                ))
+            })?;
+        models.retain(|entry| {
+            ["script-0", base, &media].contains(&entry["id"].as_str().unwrap_or(""))
+        });
+    }
+    if !catalog["providers"]["conformance"]["models"]
+        .as_array()
+        .is_some_and(|models| models.iter().any(|entry| entry["id"] == media))
+    {
+        return Err(error(format!("the Pi fixture has no media model {media}")));
+    }
+    json_file(&path, &catalog)
+}
+
 pub(super) fn head_plans(root: &Path) -> PathBuf {
     root.join("pi-head-plans")
 }
@@ -543,4 +580,29 @@ fn pi_stages_both_attachment_model_variants() {
         let model = models.iter().find(|model| model["id"] == id);
         assert_eq!(model.map(|model| &model["input"]), Some(&input), "{id}");
     }
+}
+
+#[test]
+fn pi_photo_fixture_lists_only_the_models_its_head_uses() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    stage_build(dir.path(), &repo, "127.0.0.1:8172", "012345678").unwrap();
+    keep_photo_models(dir.path(), "script-997").unwrap();
+    let file = dir
+        .path()
+        .join("data/cortexkit/thalamus-harness/pi-sessions-agent/models.json");
+    let catalog: Value = serde_json::from_slice(&std::fs::read(file).unwrap()).unwrap();
+    let ids = |provider: &str| {
+        catalog["providers"][provider]["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|model| model["id"].as_str().unwrap())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(
+        ids("conformance"),
+        ["script-0", "script-997", "script-997-media"]
+    );
+    assert_eq!(ids(MESSAGES_PROVIDER), ["script-0", "script-997"]);
 }

@@ -778,6 +778,11 @@ impl Subject {
     fn model(&self, session: &str) -> String {
         model::model_id(&mut self.model.shared.0.lock().unwrap(), session)
     }
+    fn pi_tag_photo(&self, session: &str) -> bool {
+        self.host == Host::Pi
+            && tag_read_case(session)
+            && super::pi::tag_photo_case(&self.current_case.lock().unwrap())
+    }
     /// Have the tools provider declare exactly `provides` as its module capabilities in the
     /// daemon catalog, through a `catalog.update` the provider sends, and wait until the
     /// daemon has installed them.
@@ -1764,7 +1769,11 @@ impl LlmRunnerSubject for Subject {
         session: &str,
         stamp: &RouteStamp,
     ) -> Result<route::Route, HarnessError> {
-        self.bound(handle, session, stamp).await
+        let route = self.bound(handle, session, stamp).await?;
+        if self.pi_tag_photo(session) {
+            super::pi::keep_photo_models(&handle.root, &self.model(session))?;
+        }
+        Ok(route)
     }
     /// A head's plan is the plan a first send carries. The alternate plan asks the tool
     /// provider for its tools with other params, which makes it a different plan from
@@ -2048,12 +2057,7 @@ impl LlmRunnerSubject for Subject {
             // number of a person's attached text file starts a block, where the requests'
             // numbers are read ([`shown`]); the OpenAI-compatible route joins them into
             // one string.
-            let pi_tag_photo = self.host == Host::Pi
-                && matches!(
-                    self.current_case.lock().unwrap().as_str(),
-                    "tag_read_person" | "tag_read_before_cut" | "tag_read_before_undo"
-                );
-            if pi_tag_photo {
+            if self.pi_tag_photo(session) {
                 self.attachment_model_fields(session, true)
                     .expect("the Pi tag-read session has a media model twin");
             }
