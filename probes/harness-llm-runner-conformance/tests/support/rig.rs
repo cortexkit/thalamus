@@ -1,5 +1,6 @@
 pub use super::crash::private_dir;
 use super::host::Host;
+use super::model::tag_read_case;
 use super::{claude_code, crash, model, native, route};
 #[path = "captures.rs"]
 mod capture;
@@ -228,12 +229,6 @@ fn compaction_plan(mut plan: Value, preset: &str) -> Option<Map<String, Value>> 
 /// The sender the tag-read sessions' plans mark `person: true`: the app that carries a
 /// person's own messages, which the person-message fixture sends through.
 const PERSON_SENDER: &str = "conformance-sender-b";
-
-/// Whether `session` belongs to one of the kit's tag-read cases. The kit names each
-/// session `cf-<case label>-<n>`, and those cases' labels are their names.
-fn tag_read_case(session: &str) -> bool {
-    session.starts_with("cf-tag_read_")
-}
 
 /// Whether `session` belongs to one of the kit's call-yield or notice-yield cases, whose
 /// plans offer the scripted tool as one that can hand back. The kit names each session
@@ -1257,6 +1252,12 @@ impl LlmRunnerSubject for Subject {
     fn host_survives_restart(&self) -> bool {
         self.host == Host::OpenCode2
             && std::env::var("KIT_RESTART_SURVIVAL").is_ok_and(|value| value == "1")
+    }
+
+    fn host_runs_step_tool_calls_concurrently(&self) -> bool {
+        // The probe's Claude Code MCP tools lack a read-only hint, so the first held
+        // sibling prevents the next one from reaching the provider.
+        self.host != Host::ClaudeCode
     }
 
     async fn restart_survival_observation(
@@ -2354,12 +2355,9 @@ impl LlmRunnerSubject for Subject {
     }
     /// A person's message for the tag-read cases, sent the way a person's app sends one:
     /// through the plan's `person: true` sender, with the app's own id for the message as
-    /// `client_message_id`. Its text names `marker`, and it carries an uploaded text file
-    /// naming `marker` too: OpenCode 2 stores a user message's text before its files, so
-    /// the file is the message's part 1, the nonzero part the cases cite, and the model
-    /// is shown it as text with a number of its own. The send starts a turn, which the
-    /// model answers from a turn put in the session's script for it, so the turns the
-    /// case scripted still answer the requests it made them for.
+    /// `client_message_id`. On OpenCode 2 the fixture uploads a text file after the
+    /// prompt, so the model sees the file's own number on part 1. The fixture inserts an
+    /// answer for this send so it does not consume any of the case's scripted turns.
     async fn seed_tag_read_person(
         &self,
         handle: &Instance,
@@ -2370,6 +2368,14 @@ impl LlmRunnerSubject for Subject {
         use cortexkit_role_llm_runner_conformance::Reply;
         use sha2::Digest as _;
         if !tag_read_case(session) {
+            return Ok(None);
+        }
+        let claude_code = self.host == Host::ClaudeCode;
+        // A Claude Code person send has one text part at position 0. Its image and
+        // PDF uploads don't show their own numbers to the model. The case that cites
+        // a tag assigned after a call can use the prompt; the other cases require a
+        // numbered part after it.
+        if claude_code && !session.starts_with("cf-tag_read_unknown_tag-") {
             return Ok(None);
         }
         let person = self.bound(handle, session, &stamp(PERSON_SENDER)).await?;
@@ -2388,59 +2394,53 @@ impl LlmRunnerSubject for Subject {
                 Reply::Error(body) => Err(error(format!("{method} refused: {body:?}"))),
             }
         }
-        let note = format!("attached note {marker}");
-        let sha256: String = sha2::Sha256::digest(note.as_bytes())
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
-        let begun = ask(
-            &person,
-            "session.upload_begin",
-            json!({"mime": "text/plain", "bytes": note.len(), "sha256": sha256}),
-        )
-        .await?;
-        let upload = begun["upload_id"]
-            .as_str()
-            .ok_or_else(|| error(format!("session.upload_begin named no upload: {begun}")))?
-            .to_owned();
-        ask(
-            &person,
-            "session.upload_append",
-            json!({"upload_id": upload, "offset": 0,
-                "data": base64::engine::general_purpose::STANDARD.encode(note.as_bytes())}),
-        )
-        .await?;
-        ask(
-            &person,
-            "session.upload_commit",
-            json!({"upload_id": upload}),
-        )
-        .await?;
+        let send_id = format!("person-{marker}");
+        let prompt = format!("person words {marker}");
+        let mut send = json!({"send_id": send_id, "prompt": prompt,
+            "client_message_id": marker, "delivery": ["idle_start"]});
+        if !claude_code {
+            let note = format!("attached note {marker}");
+            let sha256: String = sha2::Sha256::digest(note.as_bytes())
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            let begun = ask(
+                &person,
+                "session.upload_begin",
+                json!({"mime": "text/plain", "bytes": note.len(), "sha256": sha256}),
+            )
+            .await?;
+            let upload = begun["upload_id"]
+                .as_str()
+                .ok_or_else(|| error(format!("session.upload_begin named no upload: {begun}")))?;
+            ask(
+                &person,
+                "session.upload_append",
+                json!({"upload_id": upload, "offset": 0,
+                    "data": base64::engine::general_purpose::STANDARD.encode(note.as_bytes())}),
+            )
+            .await?;
+            ask(
+                &person,
+                "session.upload_commit",
+                json!({"upload_id": upload}),
+            )
+            .await?;
+            send["content"] = json!([{"type": "upload", "upload_id": upload}]);
+        }
         model::insert_next(
             &self.model.shared,
             session,
             ScriptedTurn::new(vec![ScriptedPart::Text("person words noted".into())]),
         );
-        let sent = ask(
-            &person,
-            "session.send",
-            json!({"send_id": format!("person-{marker}"), "prompt": format!("person words {marker}"),
-                "client_message_id": marker, "delivery": ["idle_start"],
-                "content": [{"type": "upload", "upload_id": upload}]}),
-        )
-        .await?;
+        let sent = ask(&person, "session.send", send).await?;
         // An ordered send is answered once it is saved, before it is handed over, and its
         // run is named only from then on, so the run comes from the send's status.
         let mut run = sent["run_id"].as_str().map(str::to_owned);
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         while run.is_none() && tokio::time::Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(50)).await;
-            let status = ask(
-                &person,
-                "session.send_status",
-                json!({"send_id": format!("person-{marker}")}),
-            )
-            .await?;
+            let status = ask(&person, "session.send_status", json!({"send_id": send_id})).await?;
             run = status["run_id"].as_str().map(str::to_owned);
         }
         let run = run.ok_or_else(|| error(format!("the person's send started no run: {sent}")))?;
@@ -2458,6 +2458,29 @@ impl LlmRunnerSubject for Subject {
                     )))
                 }
             }
+        }
+        if claude_code {
+            let page = ask(
+                &owner,
+                "session.read",
+                json!({"from_ordinal": 1, "include_display_facts": true}),
+            )
+            .await?;
+            let mid = page["messages"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|entry| entry["role"] == "user" && entry["client_message_id"] == marker)
+                .and_then(|entry| entry["mid"].as_str())
+                .ok_or_else(|| error("Claude Code stored no user entry for the person's app id"))?;
+            self.model
+                .shared
+                .0
+                .lock()
+                .unwrap()
+                .later_tag_targets
+                .insert(session.to_owned(), (mid.to_owned(), prompt));
+            return Ok(Some((mid.to_owned(), 0)));
         }
         let stored =
             native::stored_messages(&handle.root, session, &self.native_read_grants).await?;
@@ -2486,8 +2509,25 @@ impl LlmRunnerSubject for Subject {
     /// request shows; it is read the way the session's compaction provider learns it
     /// ([`compaction_part_tags`]).
     fn shown_part_number(&self, session: &str, mid: &str, part: &str) -> Option<u64> {
-        let root = self.captures.lock().unwrap().root_for(session).ok()?;
         let model = self.model(session);
+        if self.host == Host::ClaudeCode {
+            let state = self.model.shared.0.lock().unwrap();
+            let (target_mid, prompt) = state.later_tag_targets.get(session)?;
+            if target_mid != mid || part != "0" {
+                return None;
+            }
+            return state
+                .requests
+                .iter()
+                .rev()
+                .filter(|request| request["model"] == model.as_str())
+                .flat_map(|request| request["messages"].as_array().into_iter().flatten())
+                .filter(|message| message["role"] == "user")
+                .flat_map(shown::shown)
+                .find(|shown| shown.call.is_none() && shown.text == *prompt)
+                .map(|shown| shown.number);
+        }
+        let root = self.captures.lock().unwrap().root_for(session).ok()?;
         let requests: Vec<Value> = self
             .model
             .shared
@@ -2608,20 +2648,10 @@ impl LlmRunnerSubject for Subject {
         message: &Value,
         tool_call_id: &str,
     ) -> Option<ToolResultObservation> {
-        // OpenCode 2 stores a call the module refused before it ran (in the run's last
-        // allowed step) as an `error` tool item whose error message is the module's
-        // reason, `not_executed_at_step_limit` (the module's NOT_EXECUTED_AT_STEP_LIMIT).
-        if self.host == Host::ClaudeCode {
-            // Claude Code stores the module's refusal as an error `tool_result` whose text
-            // is the same reason.
-            let (is_error, text) = anthropic_tool_result(message, tool_call_id)?;
-            return Some(if is_error && text == "not_executed_at_step_limit" {
-                ToolResultObservation::new(false, "max_steps")
-            } else {
-                ToolResultObservation::new(true, "")
-            });
+        match self.host {
+            Host::ClaudeCode => claude_code_tool_result(message, tool_call_id),
+            _ => opencode2_tool_result(message, tool_call_id),
         }
-        opencode2_tool_result(message, tool_call_id)
     }
     fn oversized_tool_result(
         &self,
@@ -3683,14 +3713,17 @@ fn anthropic_parts(message: &Value) -> Vec<(String, Value)> {
     }
 }
 
-/// Whether the `tool_result` block answering call `tool_call_id` in Anthropic Messages
-/// message `message` is an error, and its text: a string `content`, or the text of its
-/// text blocks.
-fn anthropic_tool_result(message: &Value, tool_call_id: &str) -> Option<(bool, String)> {
-    let block = message["content"]
+fn anthropic_tool_result_block<'a>(message: &'a Value, tool_call_id: &str) -> Option<&'a Value> {
+    message["content"]
         .as_array()?
         .iter()
-        .find(|block| block["type"] == "tool_result" && block["tool_use_id"] == tool_call_id)?;
+        .find(|block| block["type"] == "tool_result" && block["tool_use_id"] == tool_call_id)
+}
+
+/// Whether the `tool_result` block answering call `tool_call_id` is an error, and its
+/// text: a string `content`, or the combined text of its blocks.
+fn anthropic_tool_result(message: &Value, tool_call_id: &str) -> Option<(bool, String)> {
+    let block = anthropic_tool_result_block(message, tool_call_id)?;
     let text = match &block["content"] {
         Value::String(text) => text.clone(),
         blocks => blocks
@@ -3701,4 +3734,59 @@ fn anthropic_tool_result(message: &Value, tool_call_id: &str) -> Option<(bool, S
             .collect(),
     };
     Some((block["is_error"] == true, text))
+}
+
+fn claude_code_tool_result(message: &Value, tool_call_id: &str) -> Option<ToolResultObservation> {
+    let block = anthropic_tool_result_block(message, tool_call_id)?;
+    // A native refusal has one reason, not arbitrary tool output that happens to
+    // contain that reason. Claude Code stores it as a string or a single text block.
+    let reason = match &block["content"] {
+        Value::Array(parts) => match parts.as_slice() {
+            [part] if part["type"] == "text" => part["text"].as_str(),
+            _ => None,
+        },
+        content => content.as_str(),
+    };
+    Some(match (block["is_error"] == true, reason) {
+        (true, Some("not_executed_at_step_limit")) => {
+            ToolResultObservation::new(false, "max_steps")
+        }
+        (true, Some("skipped_after_submit")) => {
+            ToolResultObservation::new(false, "skipped_after_submit")
+        }
+        _ => ToolResultObservation::new(true, ""),
+    })
+}
+
+#[test]
+fn claude_code_observes_only_exact_native_tool_refusals_as_never_executed() {
+    for (is_error, content, expected) in [
+        (true, json!("skipped_after_submit"), "skipped_after_submit"),
+        (
+            true,
+            json!([{"type":"text","text":"skipped_after_submit"}]),
+            "skipped_after_submit",
+        ),
+        (true, json!("not_executed_at_step_limit"), "max_steps"),
+        (false, json!("skipped_after_submit"), ""),
+        (true, json!("Tool error: skipped_after_submit"), ""),
+        (
+            true,
+            json!([{"type":"image","text":"skipped_after_submit"}]),
+            "",
+        ),
+        (
+            true,
+            json!([{"type":"text","text":"skipped_"},{"type":"text","text":"after_submit"}]),
+            "",
+        ),
+    ] {
+        let message = json!({"role":"user","content":[{
+            "type":"tool_result","tool_use_id":"sibling","is_error":is_error,"content":content
+        }]});
+        let result = claude_code_tool_result(&message, "sibling").unwrap();
+        assert_eq!(result.code, expected, "{message}");
+        assert_eq!(result.executed, expected.is_empty(), "{message}");
+        assert!(claude_code_tool_result(&message, "other-call").is_none());
+    }
 }

@@ -75,6 +75,9 @@ pub struct State {
     /// The plan each session's first send carried, so a route switch can send it again
     /// with another model (`configure_turn_system_cleared_route`).
     pub plans: BTreeMap<String, Value>,
+    /// By Claude Code session, the stored id and prompt of the person message sent after
+    /// the citing call. The upstream request contains the prompt but not its stored id.
+    pub later_tag_targets: BTreeMap<String, (String, String)>,
 }
 
 /// The clearing marker a provider route puts on a turn-scoped system message it clears
@@ -291,12 +294,31 @@ pub fn model_id(state: &mut State, session: &str) -> String {
         state.sessions.len() < 1024,
         "scripted model catalog exhausted"
     );
-    let id = script_model_id(Host::selected(), session, state.sessions.len());
+    let id = next_script_model_id(Host::selected(), session, &state.sessions);
     state.sessions.insert(session.into(), id.clone());
     if let Some(clears) = state.cleared.pending {
         state.cleared.set(&id, clears);
     }
     id
+}
+
+/// The kit names its sessions `cf-<label>-<n>`, using the case name as these labels.
+pub(super) fn tag_read_case(session: &str) -> bool {
+    session.starts_with("cf-tag_read_")
+}
+
+fn next_script_model_id(host: Host, session: &str, sessions: &BTreeMap<String, String>) -> String {
+    if host == Host::ClaudeCode && tag_read_case(session) {
+        // Compaction needs limits for the exact model id. Give each fixture a different
+        // real id so the loopback server can still select its script by model alone.
+        return thalamus_harness_module::claude_code::host::MODEL_LIMITS
+            .iter()
+            .map(|&(id, _, _)| id)
+            .find(|id| !sessions.values().any(|used| used == id))
+            .expect("Claude Code tag-read fixtures exhausted the models with compaction limits")
+            .to_owned();
+    }
+    script_model_id(host, session, sessions.len())
 }
 
 // Claude Code only takes Claude model IDs. For plan notes, OpenCode 2 needs Claude 5
@@ -327,6 +349,24 @@ fn plan_note_scripts_use_a_model_registered_for_the_host() {
         claude_id(2)
     );
     assert_eq!(script_model_id(Host::ClaudeCode, ordinary, 1), claude_id(1));
+}
+
+#[test]
+fn claude_code_tag_read_scripts_use_distinct_models_with_limits() {
+    use thalamus_harness_module::claude_code::host::MODEL_LIMITS;
+
+    let first = "cf-tag_read_non_owner-1";
+    let second = "cf-tag_read_unknown_tag-1";
+    let first_id = next_script_model_id(Host::ClaudeCode, first, &BTreeMap::new());
+    let sessions = BTreeMap::from([(first.to_owned(), first_id.clone())]);
+    let second_id = next_script_model_id(Host::ClaudeCode, second, &sessions);
+    assert_ne!(first_id, second_id);
+    for model in [first_id, second_id] {
+        assert!(MODEL_LIMITS.iter().any(|&(id, _, _)| id == model));
+    }
+    for host in [Host::OpenCode2, Host::Pi] {
+        assert_eq!(next_script_model_id(host, second, &sessions), "script-1");
+    }
 }
 
 /// The Claude 5 model id of script `n`, which the Anthropic-protocol provider lists.
