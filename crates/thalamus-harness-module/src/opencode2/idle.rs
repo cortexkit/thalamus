@@ -122,7 +122,7 @@ impl Opencode2Host {
         let Some(content) = runner.recorded_content_locator(reference)? else {
             return Ok(StandbyBind::NotHeld);
         };
-        if !super::content::read_endpoint_unpublished(content) {
+        if !super::content::read_endpoint_unpublished(&content) {
             return Ok(StandbyBind::NotHeld);
         }
         let Some(worker) = content

@@ -924,6 +924,7 @@ impl PiJournal {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
 
     #[test]
     fn the_opencode_strip_list_leaves_out_only_a_user_messages_summary() {
