@@ -144,6 +144,11 @@ enum RetryTurn {
     Settled { aborted: bool, ingested: bool },
 }
 
+enum ModelInventory {
+    CachedOnly,
+    FetchOnMiss,
+}
+
 type Listener = Arc<dyn Fn() + Send + Sync>;
 type RetryListener = Arc<dyn Fn(RetryEvent) + Send + Sync>;
 
@@ -670,39 +675,74 @@ impl PiRpc {
         provider: &str,
         id: &str,
     ) -> Result<Option<(u64, Option<u64>)>, RpcError> {
-        let limits = |model: &Value| {
+        self.model_fact(provider, id, ModelInventory::FetchOnMiss, |model| {
+            let window = model["contextWindow"].as_u64().filter(|n| *n > 0)?;
+            Some((window, model["maxTokens"].as_u64().filter(|n| *n > 0)))
+        })
+        .await
+    }
+
+    /// Input facts are also needed at send admission, which must not wait for a model
+    /// inventory download. Use the inventory only if it has already been read.
+    pub async fn model_input(
+        &self,
+        provider: &str,
+        id: &str,
+    ) -> Result<Option<Vec<String>>, RpcError> {
+        self.model_fact(provider, id, ModelInventory::CachedOnly, |model| {
+            model["input"]
+                .as_array()?
+                .iter()
+                .map(|kind| kind.as_str().map(str::to_owned))
+                .collect()
+        })
+        .await
+    }
+
+    async fn model_fact<T>(
+        &self,
+        provider: &str,
+        id: &str,
+        inventory: ModelInventory,
+        read: impl Fn(&Value) -> Option<T>,
+    ) -> Result<Option<T>, RpcError> {
+        let fact = |model: &Value| {
             if model["provider"] != provider || model["id"] != id {
                 return None;
             }
-            let window = model["contextWindow"].as_u64().filter(|n| *n > 0)?;
-            Some((window, model["maxTokens"].as_u64().filter(|n| *n > 0)))
+            read(model)
         };
-        // A run's model switch already returned its limits. If that reply and the
-        // cached inventory miss, ask for the current model via get_state. Only read
-        // the full inventory for a model none of those knows: the list can exceed
-        // the RPC answer limit even when a single model fits easily.
+        // Prefer a model switch's reply or the cached inventory. If neither has the
+        // fact, ask for the current model alone: an inventory can exceed the RPC record
+        // limit even when a single model fits easily.
         let cached = {
             let observed = self.observed.lock().unwrap();
-            if let Some(limits) = limits(&observed.selected_model) {
-                return Ok(Some(limits));
+            if let Some(found) = fact(&observed.selected_model) {
+                return Ok(Some(found));
             }
             observed
                 .models
                 .as_ref()
-                .map(|models| models.iter().find_map(&limits))
+                .map(|models| models.iter().find_map(&fact))
         };
+        let inventory_cached = cached.is_some();
         if let Some(found) = cached.flatten() {
             return Ok(Some(found));
         }
-        if let Ok(state) = self.get_state().await {
-            if let Some(found) = limits(&state["model"]) {
-                return Ok(Some(found));
+        let fetch_inventory = matches!(inventory, ModelInventory::FetchOnMiss);
+        match self.get_state().await {
+            Ok(state) => {
+                if let Some(found) = fact(&state["model"]) {
+                    return Ok(Some(found));
+                }
             }
+            Err(error) if !fetch_inventory => return Err(error),
+            Err(_) => {}
         }
-        if cached.is_some() {
+        if inventory_cached || !fetch_inventory {
             return Ok(None);
         }
-        Ok(self.available_models().await?.iter().find_map(limits))
+        Ok(self.available_models().await?.iter().find_map(fact))
     }
 
     /// The models Pi can switch to, as Pi describes them (`get_available_models`), read

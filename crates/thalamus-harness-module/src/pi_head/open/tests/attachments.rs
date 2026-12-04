@@ -124,6 +124,47 @@ async fn pi_checks_the_selected_models_image_modality_before_accepting_a_send() 
     }
 }
 
+#[tokio::test]
+async fn pi_refuses_an_image_for_a_text_only_model_when_its_inventory_is_unreadable() {
+    use crate::pi_hosted::rpc::{RpcError, MAX_RECORD_BYTES};
+
+    let f = fixture();
+    {
+        let mut state = f.pi.state.lock().unwrap();
+        let (provider, id) = state.model.clone();
+        let current = state
+            .models
+            .iter_mut()
+            .find(|model| model["provider"] == provider && model["id"] == id)
+            .unwrap();
+        current["input"] = json!(["text"]);
+        // The current model fits in get_state even when the full inventory does not.
+        let mut other = crate::pi_hosted::rpc::tests::model("test", "large-model-record");
+        other["name"] = json!("x".repeat(MAX_RECORD_BYTES));
+        other["input"] = json!(["text", "image"]);
+        state.models.push(other);
+    }
+    let core = adopted_head(&f, "pi-large-inventory-text-only").await;
+    assert_eq!(f.pi.rpc.available_models().await, Err(RpcError::Unreadable));
+    let (id, _) = upload(&f, &core).await;
+    let sent = call_as(
+        &f.endpoint.runner,
+        &core,
+        "session.send",
+        json!({
+            "send_id":"model-photo", "prompt":"look", "content":[{"type":"upload","upload_id":id}]
+        }),
+    )
+    .await;
+    assert_eq!(sent.unwrap_err().code, "media_unsupported");
+
+    let head = call_as(&f.endpoint.runner, &core, "session.head", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(head["input"]["attachments"], "no");
+    assert_eq!(head["input"]["modalities"], json!(["text"]));
+}
+
 // A host may normalize an image before journaling it. Keep the upload's original
 // digest readable as long as the message is in history, just as for OpenCode 2.
 #[tokio::test]

@@ -332,6 +332,46 @@ async fn model_limits_fall_back_to_the_inventory_for_an_unselected_model() {
     assert_eq!(commands[1]["type"], "get_available_models");
 }
 
+#[tokio::test]
+async fn model_input_prefers_the_switch_reply_to_a_cached_inventory() {
+    let pi = FakePi::start();
+    let mut vision = model("test", "photo-model");
+    vision["input"] = json!(["text", "image"]);
+    pi.state.lock().unwrap().models.push(vision);
+    pi.rpc.available_models().await.unwrap();
+    assert_eq!(
+        pi.rpc.model_input("test", "photo-model").await.unwrap(),
+        Some(vec!["text".into(), "image".into()])
+    );
+
+    pi.state.lock().unwrap().models.last_mut().unwrap()["input"] = json!(["text"]);
+    pi.rpc.set_model("test", "photo-model").await.unwrap();
+    assert_eq!(
+        pi.rpc.model_input("test", "photo-model").await.unwrap(),
+        Some(vec!["text".into()])
+    );
+    assert_eq!(pi.kinds(), ["set_model"]);
+    assert_eq!(pi.commands.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn model_input_leaves_an_uncached_unselected_model_unknown_without_fetching_inventory() {
+    let pi = FakePi::start();
+    let mut unselected = model("another-provider", "pi-model");
+    unselected["input"] = json!(["text"]);
+    pi.state.lock().unwrap().models.push(unselected);
+
+    assert_eq!(
+        pi.rpc
+            .model_input("another-provider", "pi-model")
+            .await
+            .unwrap(),
+        None
+    );
+    assert_eq!(pi.kinds(), ["get_state"]);
+    assert_eq!(pi.commands.lock().unwrap().len(), 1);
+}
+
 impl PiRpc {
     pub(crate) fn end_calls_for_test(&self) {
         self.ended();

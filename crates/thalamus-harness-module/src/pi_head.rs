@@ -3410,24 +3410,15 @@ impl Host for PiHeadHost {
         let Some((_, Some(rpc))) = self.bound(key, session) else {
             return Ok(cortexkit_role_llm_runner::read::HeadInput::new("unknown"));
         };
-        let models = rpc.available_models().await?;
-        let input = models
-            .iter()
-            .find(|found| found["provider"] == model.provider && found["id"] == model.id)
-            .and_then(|found| found["input"].as_array());
-        let images = input.map(|input| input.iter().any(|kind| kind == "image"));
-        let mut facts = json!({
-            "attachments": match images { Some(true) => "yes", Some(false) => "no", None => "unknown" },
-            "mime_types": IMAGE_MIME_TYPES,
-        });
-        if let Some(images) = images {
-            facts["modalities"] = if images {
-                json!(["text", "image"])
-            } else {
-                json!(["text"])
-            };
-        }
-        Ok(serde_json::from_value(facts)?)
+        let Some(modalities) = rpc.model_input(&model.provider, &model.id).await? else {
+            return Ok(cortexkit_role_llm_runner::read::HeadInput::new("unknown"));
+        };
+        let images = modalities.iter().any(|kind| kind == "image");
+        Ok(serde_json::from_value(json!({
+            "attachments": if images { "yes" } else { "no" },
+            "modalities": modalities,
+            "mime_types": if images { IMAGE_MIME_TYPES } else { &[] },
+        }))?)
     }
 
     /// The extension reports the attach model's limits; Pi reports other models' limits.
