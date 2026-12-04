@@ -465,6 +465,7 @@ impl Runner {
             super::call_identity::CallKeys::new(
                 session.session.clone(),
                 session.imported_calls.clone(),
+                session.content.as_ref(),
             )
         });
         // A subscription opened before the session was written follows its first
@@ -1270,12 +1271,13 @@ struct SessionGlance {
     expired_at: Option<u64>,
     #[serde(default)]
     harness: String,
-    /// The host session id and the imported calls, which a tool event's key is served
-    /// by (`call_identity::CallKeys`).
+    /// The session identities and imported calls used to serve tool keys and find each
+    /// call's recorded schema pin (`call_identity::CallKeys`).
     #[serde(default)]
     session: String,
     #[serde(default)]
     imported_calls: Vec<super::call_identity::ImportedCalls>,
+    content: Option<store::harness_content::ContentLocator>,
 }
 
 /// One tool event's call name, input and call key ([`tool_sources`]). `None` for a call

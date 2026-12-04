@@ -169,28 +169,30 @@ pub(crate) struct CallKeys {
 
 impl CallKeys {
     pub(crate) fn of(session: &SessionRecord) -> Self {
-        let mut keys = Self::new(session.session.clone(), session.imported_calls.clone());
-        keys.pi_names = PiNames::new(&session.session, session.content.as_ref());
-        keys
+        Self::new(
+            session.session.clone(),
+            session.imported_calls.clone(),
+            session.content.as_ref(),
+        )
     }
 
-    /// The keys of host session `session`, which imported `imports`.
-    pub(crate) fn new(session: String, imports: Vec<ImportedCalls>) -> Self {
+    /// The keys of a session, including the journal name needed to look up Pi dispatches.
+    pub(crate) fn new(
+        session: String,
+        imports: Vec<ImportedCalls>,
+        content: Option<&store::harness_content::ContentLocator>,
+    ) -> Self {
         Self {
+            pi_names: PiNames::new(&session, content),
             session,
             imports,
-            pi_names: None,
         }
     }
 
     /// The keys of a session that imported no calls, whose host session id is `session`.
     #[cfg(test)]
     pub(crate) fn native(session: &str) -> Self {
-        Self {
-            session: session.into(),
-            pi_names: None,
-            imports: Vec::new(),
-        }
+        Self::new(session.into(), Vec::new(), None)
     }
 
     /// The served key of Pi call `call` in reply `entry`: this module's own key, or, for a

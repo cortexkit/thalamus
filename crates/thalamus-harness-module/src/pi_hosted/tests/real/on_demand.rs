@@ -1025,6 +1025,7 @@ async fn real_pi_send_started_call_joins_its_journal_dispatch() {
     let mid_step = mid_step.expect("a live attach did not replay the held call's start");
     assert_eq!(mid_step["cursor"], started["cursor"]);
     assert_eq!(mid_step["event"], started["event"]);
+    assert_eq!(started["event"]["schema_pin"], pin);
     let times = store
         .snapshot(&reference, |tx| tx.call_times(&dispatch_key))
         .unwrap();
@@ -1043,6 +1044,7 @@ async fn real_pi_send_started_call_joins_its_journal_dispatch() {
         .unwrap();
     assert!(times.answered_at.is_some());
     assert_eq!(finished["finished_at"].as_u64(), times.answered_at);
+    assert_eq!(finished["schema_pin"], pin);
     let listed = list().await.unwrap();
     assert_eq!(listed["calls"][0]["call_key"], served_key);
     assert_eq!(listed["calls"][0]["dispatched_to"], module);
