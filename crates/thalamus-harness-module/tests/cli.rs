@@ -4,6 +4,33 @@ use std::process::{Command, Stdio};
 mod scratch;
 
 #[test]
+fn manifest_flag_prints_registration_json_without_touching_home() {
+    let home = tempfile::tempdir().unwrap();
+    let binary = ckdev_binary(env!("CARGO_BIN_EXE_ck-thalamus-harness"));
+    let output = Command::new(binary)
+        .env_clear()
+        .env("HOME", home.path())
+        .env("XDG_DATA_HOME", home.path().join("data"))
+        .env("XDG_CONFIG_HOME", home.path().join("config"))
+        .arg("--manifest")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let stdout = std::str::from_utf8(&output.stdout).unwrap();
+    let mut lines = stdout.lines();
+    let line = lines.next().expect("one manifest line");
+    assert!(lines.next().is_none(), "{stdout}");
+    let manifest: subc_protocol::manifest::ModuleManifest = serde_json::from_str(line).unwrap();
+    assert_eq!(manifest.protocol_ver, subc_protocol::PROTOCOL_VERSION);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(line).unwrap(),
+        serde_json::to_value(thalamus_harness_module::wire::manifest(None)).unwrap()
+    );
+    assert!(std::fs::read_dir(home.path()).unwrap().next().is_none());
+}
+
+#[test]
 fn unknown_flag_is_refused_before_any_io() {
     let dir = scratch::scratch("unknown-cli");
     let missing = dir.join("connection-must-not-be-read.json");

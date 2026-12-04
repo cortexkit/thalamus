@@ -75,6 +75,14 @@ fn make_reclaim_lines(args: Vec<OsString>) -> Command {
 /// A new command must add an entry with its own usage, or the help census fails.
 pub const COMMANDS: &[HelpCommand] = &[
     HelpCommand {
+        name: "--manifest",
+        summary: "Print the registration manifest as JSON (built-in defaults, no hosts started).",
+        synopsis: &["--manifest"],
+        options: &[HELP_FLAG],
+        subcommands: &[],
+        make: |_| Command::Manifest,
+    },
+    HelpCommand {
         name: thalamus_high_water::restore_install::SUBCOMMAND,
         summary: "Place an Engram-restored store over the live store (offline).",
         synopsis: &["restore-install <restored-db> [--into <dir>] [--from-backup | --rollback-snapshot]"],
@@ -279,6 +287,7 @@ pub enum Command {
     Help,
     Version,
     MigrationChains,
+    Manifest,
     Run(PathBuf),
     /// `restore-install` and the arguments after it, which its own parser reads.
     RestoreInstall(Vec<OsString>),
@@ -418,10 +427,14 @@ pub fn subcommand_usage(command: &str, subcommand: &str) -> Option<String> {
 
 pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, Error> {
     let args: Vec<OsString> = args.into_iter().collect();
-    if let Some(first) = args.first().and_then(|arg| arg.to_str()) {
-        if let Some(cmd) = COMMANDS.iter().find(|cmd| cmd.name == first) {
-            return Ok((cmd.make)(args[1..].to_vec()));
-        }
+    // Named commands parse their own arguments; standalone flags share the parser below.
+    if let Some(cmd) = args
+        .first()
+        .and_then(|arg| arg.to_str())
+        .filter(|name| !name.starts_with('-'))
+        .and_then(command_entry)
+    {
+        return Ok((cmd.make)(args[1..].to_vec()));
     }
     if args.iter().any(is_help_arg) {
         return Ok(Command::Help);
@@ -442,11 +455,13 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Command, Error>
                     ))?;
                 Command::Run(path.into())
             }
-            _ => {
-                return Err(
-                    format!("unknown argument: {}\n{}", arg.to_string_lossy(), try_top()).into(),
-                )
-            }
+            name => name
+                .filter(|name| name.starts_with('-'))
+                .and_then(command_entry)
+                .map(|cmd| (cmd.make)(Vec::new()))
+                .ok_or_else(|| {
+                    format!("unknown argument: {}\n{}", arg.to_string_lossy(), try_top())
+                })?,
         };
         if let Some(earlier) = command.replace(next) {
             return Err(match earlier {
@@ -531,6 +546,9 @@ mod tests {
         for args in [
             vec!["--version", "--bad"],
             vec!["--bad", "--version"],
+            vec!["--manifest", "--bad"],
+            vec!["--manifest", "--subc", "x"],
+            vec!["--subc", "x", "--manifest"],
             vec!["--subc", "x", "--bad"],
             vec!["--subc"],
             vec![],
@@ -543,6 +561,7 @@ mod tests {
             ("--version", Command::Version),
             ("-V", Command::Version),
             ("--migration-chains", Command::MigrationChains),
+            ("--manifest", Command::Manifest),
             ("--help", Command::Help),
         ] {
             assert_eq!(parse([OsString::from(flag)]).unwrap(), expected);

@@ -25,6 +25,7 @@ fn main() -> Result<(), Error> {
         Command::MigrationChains => {
             println!("{}", thalamus_harness_module::cli::migration_chains())
         }
+        Command::Manifest => println!("{}", serde_json::to_string(&wire::manifest(None))?),
         Command::Help => println!("{}", help_text()),
         Command::RestoreInstall(args) => {
             std::process::exit(thalamus_harness_module::restore_install::run(args))
