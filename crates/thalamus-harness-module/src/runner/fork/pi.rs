@@ -730,7 +730,7 @@ impl Runner {
             let (_, row) = reply
                 .as_ref()
                 .filter(|(reported_step, _)| *reported_step == step)?;
-            crate::pi_head::structured::tool_position(
+            store::entry_codec::pi_delivery::tool_position(
                 &format!("{}/{}", flight.run_id, step),
                 call_id,
                 row,

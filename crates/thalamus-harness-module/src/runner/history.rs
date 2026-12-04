@@ -815,7 +815,7 @@ impl Runner {
             }
             for message in messages {
                 let submit_abort = request.form() == HistoryForm::Display
-                    && crate::pi_head::structured::empty_abort(&message["message"]);
+                    && store::entry_codec::pi_delivery::empty_abort(&message["message"]);
                 let message: ReadMessage = serde_json::from_value(message)
                     .map_err(|_| Refusal::transient("history entry unavailable"))?;
                 if message.ordinal >= to {

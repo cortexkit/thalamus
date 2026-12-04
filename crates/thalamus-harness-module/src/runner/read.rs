@@ -1486,7 +1486,7 @@ impl Runner {
                 MediaMode::Inline | MediaMode::MediaRefs
                     if session.harness == crate::runner::host::PI =>
                 {
-                    crate::pi_head::attachments::without_image_notes(&message, || {
+                    store::entry_codec::pi_delivery::without_image_notes(&message, || {
                         self.store
                             .snapshot(session_ref, |tx| tx.message_send_facts(&row.id))
                             .ok()

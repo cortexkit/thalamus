@@ -1,42 +1,8 @@
 use super::*;
 use cortexkit_role_llm_runner::attachments as wire;
 
-/// A Pi user message as its sender wrote it. For a prompt with images, Pi stores its text
-/// followed by a blank line and one note per image it converted, resized or left out
-/// ([`super::stored_as`]). Those notes tell the model how the image it sees maps to the
-/// original; they aren't the person's words, so a read shows the message without them.
-/// `sent` answers the text of the delivery that wrote the message, which tells where the
-/// sender's words end: a sender's own last paragraph can look like a note, and only what
-/// Pi added after the sent text is taken off. A message whose delivery can't be found is
-/// shown as stored. `None` when the entry has nothing to take off.
-pub(crate) fn without_image_notes(
-    entry: &Value,
-    sent: impl FnOnce() -> Option<String>,
-) -> Option<Value> {
-    if entry["type"] != "message" || entry["message"]["role"] != "user" {
-        return None;
-    }
-    let blocks = entry["message"]["content"].as_array()?;
-    if !blocks.iter().any(|block| block["type"] == "image") {
-        return None;
-    }
-    let sent = sent()?;
-    let mut out = entry.clone();
-    for block in out["message"]["content"].as_array_mut()? {
-        if block["type"] != "text" {
-            continue;
-        }
-        let Some(text) = block["text"].as_str() else {
-            continue;
-        };
-        if text != sent && super::stored_as(text, &sent) {
-            block["text"] = json!(sent);
-            return Some(out);
-        }
-    }
-    None
-}
-
+#[cfg(test)]
+use crate::runner::store::entry_codec::pi_delivery::without_image_notes;
 /// Keep Pi's journal shape on ordinary reads, but show a marker instead of silently
 /// sending an image's base64 to a text reader. Descriptors and media reads use the
 /// journal's indexed payload; the model still receives Pi's original image block.

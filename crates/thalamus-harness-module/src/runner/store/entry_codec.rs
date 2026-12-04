@@ -3,6 +3,7 @@
 mod anthropic;
 pub(crate) mod opencode2;
 pub(crate) mod pi;
+pub(crate) mod pi_delivery;
 
 use crate::runner::descriptor::Described;
 use crate::runner::{media, usage::EntryFacts, SessionRecord};

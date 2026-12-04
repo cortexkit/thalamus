@@ -5,33 +5,8 @@ use cortexkit_role_llm_runner::structured_output::{SkippedSibling, SUBMIT_RESULT
 use serde_json::Value;
 use thalamus_harness_pi::content::{Found, Journal};
 
-pub(crate) fn tool_position(
-    mid: &str,
-    call: &str,
-    row: &Value,
-) -> Option<crate::runner::host::ToolPosition> {
-    use crate::runner::{
-        call_identity::pi_calls,
-        host::{ModelToolCall, ToolPosition},
-    };
-
-    if row["message"]["role"] != "assistant" {
-        return None;
-    }
-    ToolPosition::find(
-        mid,
-        call,
-        pi_calls(row)
-            .map(|block| ModelToolCall {
-                id: block["id"].as_str().unwrap_or_default().to_owned(),
-                name: block["name"].as_str().unwrap_or_default().to_owned(),
-                arguments: block["arguments"].clone(),
-                refused: false,
-            })
-            .collect(),
-    )
-}
-
+// Crate split compatibility: import from the runner when the Pi host is a crate.
+pub(crate) use crate::runner::store::entry_codec::pi_delivery::tool_position;
 #[test]
 fn pi_provider_step_includes_only_eligible_siblings() {
     use crate::native_tools::step::tests::{arguments, assert_sibling_step, CALLS};
@@ -73,13 +48,8 @@ pub(super) fn submit_arguments<'a>(path: &'a [Found], mid: &str) -> Option<&'a V
     boundary(&reply.entry)?.1.get("arguments")
 }
 
-pub(crate) fn empty_abort(entry: &Value) -> bool {
-    let message = &entry["message"];
-    message["role"] == "assistant"
-        && message["stopReason"] == "aborted"
-        && message["content"].as_array().is_some_and(Vec::is_empty)
-}
-
+// Crate split compatibility: import from the runner when the Pi host is a crate.
+pub(crate) use crate::runner::store::entry_codec::pi_delivery::empty_abort;
 pub(super) enum Order<'a> {
     Before,
     Counted(usize, &'a Value),

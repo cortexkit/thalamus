@@ -510,7 +510,8 @@ pub struct PiHeadHost {
 /// ([`unmark_entry`]): the module's reads, and the extension's render of each model
 /// request (`head/mark.ts`). A message that already starts with the mark gets one more,
 /// so taking exactly one off always gives back the text sent.
-pub(crate) const MARK: char = crate::claude_code::stream::prompt_text::MARK;
+// Crate split compatibility: use the runner's command mark when the Pi host is a crate.
+pub(crate) use crate::runner::store::entry_codec::pi_delivery::MARK;
 
 /// The text to give Pi for `text`: with one [`MARK`] in front when it starts with `/` or
 /// with the mark itself, and as sent otherwise.
@@ -548,54 +549,12 @@ pub(crate) fn delivery_line_bytes<'a>(
     escaped(&to_pi(text)) + images + COMMAND_ENVELOPE_BYTES as u64
 }
 
-/// Take the one [`MARK`] [`to_pi`] put in front off `entry`, a Pi journal entry: a user
-/// message's first text (its string content, or its first text part) loses a mark at its
-/// start. Every other entry, and every other text, is left as it is. Answers whether the
-/// entry changed.
-pub(crate) fn unmark_entry(entry: &mut Value) -> bool {
-    if entry["type"] != "message" || entry["message"]["role"] != "user" {
-        return false;
-    }
-    let text = match entry["message"].get_mut("content") {
-        Some(Value::String(text)) => text,
-        Some(Value::Array(parts)) => match parts
-            .iter_mut()
-            .find(|part| part["type"] == "text")
-            .and_then(|part| part.get_mut("text"))
-        {
-            Some(Value::String(text)) => text,
-            _ => return false,
-        },
-        _ => return false,
-    };
-    if !text.starts_with(MARK) {
-        return false;
-    }
-    text.replace_range(..MARK.len_utf8(), "");
-    true
-}
+// Crate split compatibility: import from the runner when the Pi host is a crate.
+use crate::runner::store::entry_codec::pi_delivery::stored_as;
+pub(crate) use crate::runner::store::entry_codec::pi_delivery::unmark_entry;
 
 /// The text of a Pi user message: its content when that is a string, else its text parts
 /// joined. `None` for a message with no text.
-/// Whether a user message Pi stored (or lists in its queue) with text `stored` is the
-/// message it was given as `given`. For a prompt that carries images, Pi stores its text
-/// followed by a blank line and one note per image it converted, resized or left out, each
-/// on a line of its own (`[Image: original WxH, displayed at ...]`, `[Image converted from
-/// ...]`, `[Image omitted: ...]`; `AgentSession._normalizePromptImages` in
-/// pi-coding-agent 1.6.0, for prompts and for queued messages alike).
-fn stored_as(stored: &str, given: &str) -> bool {
-    stored == given
-        || stored
-            .strip_prefix(given)
-            .and_then(|rest| rest.strip_prefix("\n\n"))
-            .is_some_and(|notes| {
-                !notes.is_empty()
-                    && notes
-                        .split('\n')
-                        .all(|line| line.starts_with("[Image") && line.ends_with(']'))
-            })
-}
-
 fn user_text(message: &Value) -> Option<String> {
     match &message["content"] {
         Value::String(text) => Some(text.clone()),

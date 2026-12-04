@@ -1262,7 +1262,7 @@ impl HarnessContent for PiJournal {
             // Served as the runner stored it: without the module's command mark, which
             // goes before any edit applies (`window_ingest::pi_served`).
             let mut entry = found.entry;
-            crate::pi_head::unmark_entry(&mut entry);
+            super::entry_codec::pi_delivery::unmark_entry(&mut entry);
             let served = pi_served_body(&entry, edit)
                 .map_err(|error| format!("Pi entry {id} unreadable: {error}"))?;
             out.insert(id, served);
@@ -1289,7 +1289,7 @@ impl PiJournal {
                 };
                 // Served as the runner stored it: without the module's command mark, which
                 // goes before any edit applies (`window_ingest::pi_served`).
-                crate::pi_head::unmark_entry(&mut entry);
+                super::entry_codec::pi_delivery::unmark_entry(&mut entry);
                 pi_served_body(&entry, edit)
                     .map_err(|error| format!("Pi entry {} unreadable: {error}", entry["id"]))?
             } else {

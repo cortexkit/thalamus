@@ -1478,7 +1478,7 @@ mod step_facts_tests {
 /// journal line, is what its parts, tags and digest describe, and what the model sees.
 /// An unedited, unmarked entry is unchanged.
 fn pi_served(message: &mut crate::bridge::shim_v4::Message) -> Result<(), &'static str> {
-    if crate::pi_head::unmark_entry(&mut message.message) {
+    if store::entry_codec::pi_delivery::unmark_entry(&mut message.message) {
         message.digest = store::transcript::digest(&message.message);
     }
     pi_edited(message)
