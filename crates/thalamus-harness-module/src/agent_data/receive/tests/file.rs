@@ -279,10 +279,12 @@ async fn file_move_refuses_mismatched_and_unproven_pairs() {
             let error = rig.call("import").await.unwrap_err();
             assert_eq!(error.code, RefusalCode::IncompatibleVersion, "{kind:?}");
             let format = |version| crate::agent_data::format(kind.harness(), version, 1);
-            let required = if kind == super::super::Kind::ClaudeCode && receiver == old {
-                "2.1.336"
-            } else {
-                pin
+            // A receiver whose own release supports no moves names the default release the
+            // module would launch instead.
+            let required = match (kind, receiver == old) {
+                (super::super::Kind::ClaudeCode, true) => "2.1.336",
+                (super::super::Kind::Pi, true) => "1.8.0",
+                _ => pin,
             };
             assert_eq!(
                 error.detail.unwrap(),
