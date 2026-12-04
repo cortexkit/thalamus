@@ -63,7 +63,7 @@ opt-level = 3
 # tree hash at the old and new revs rather than the full tree, since the consumed
 # code can be identical while docs differ.
 #
-subc-protocol = "=0.39.2"
+subc-protocol = "=0.39.3"
 subc-transport = "=0.19.0"
 subc-client-rs = ">=0.47.3, <0.48"
 subc-config = "=0.1.17"

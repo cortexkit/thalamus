@@ -154,12 +154,18 @@ pub(crate) fn manifest_with_harnesses(
         // accept, which `manifest_names_the_module_third_party_harnesses` checks.
         .display_name(Some(DISPLAY_NAME.to_owned()))
         .expect("the module's display name is valid plain text")
+        // The project's own name, which the apps show under the display name.
+        .module_name(Some(MODULE_NAME.to_owned()))
+        .expect("the module's own name is valid plain text")
         .build()
 }
 
 /// The module's name as people see it in the CortexKit apps and `ck`: what it does, since
 /// the apps hide internal module names.
 pub(crate) const DISPLAY_NAME: &str = "Third-Party Harnesses";
+
+/// The project's own name, shown under [`DISPLAY_NAME`] in the apps' Settings.
+pub(crate) const MODULE_NAME: &str = "Thalamus";
 
 /// The `(wire_api, auth_method)` pairs the shared OpenCode 2 server can drive: one per
 /// auth plugin it loads that signs in there. anthropic-auth drives Anthropic's Messages
