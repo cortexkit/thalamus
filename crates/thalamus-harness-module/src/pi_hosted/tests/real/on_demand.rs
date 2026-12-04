@@ -5,7 +5,7 @@ use std::sync::Arc;
 mod run_limits;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs Pi 1.7.0 in PI_BIN, Node and python3; loopback stand-in model"]
+#[ignore = "needs Pi in PI_BIN, Node and python3; loopback stand-in model"]
 async fn real_pi_fork_keeps_its_base_bytes_after_idle_stop() {
     use cortexkit_role_llm_runner::ops;
 
@@ -151,13 +151,13 @@ async fn real_pi_fork_keeps_its_base_bytes_after_idle_stop() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs Pi 1.7.0 in PI_BIN, Node and python3; loopback stand-in model"]
+#[ignore = "needs Pi in PI_BIN, Node and python3; loopback stand-in model"]
 async fn real_pi_moves_between_folders_and_renders_the_same_next_request() {
     pi_move_and_return(false).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs Pi 1.7.0 in PI_BIN, Node and python3; loopback stand-in model"]
+#[ignore = "needs Pi in PI_BIN, Node and python3; loopback stand-in model"]
 async fn real_pi_rebuilds_after_return_and_renders_the_same_next_request() {
     pi_move_and_return(true).await;
 }

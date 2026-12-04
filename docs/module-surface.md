@@ -265,7 +265,7 @@ attests `thalamus-harness`.
 
 Every head attaches to the module through the holder process that runs Pi; there is no
 discovery file or direct attach listener. A Pi without a connection to its holder stays
-unattached. Hosted heads use Pi 1.7.0 and also accept 1.6.1 and 1.6.0 for rollback.
+unattached. Hosted heads use Pi 1.8.0 and also accept 1.7.0, 1.6.1 and 1.6.0 for rollback.
 In all three versions, Pi's compaction and cache warming must be switched off.
 
 A Pi tool call the module keys is keyed `<Pi session id>/<assistant entry id>/<call id>`,
@@ -382,7 +382,7 @@ for a plugin that reads `AUTH_PLUGIN_STATE_DIR`:
 ```
 
 On Windows, `pi` names the installed npm package's `dist\bundle\cli.js`, and `node`
-names the folder containing `node.exe` (Node 22.19 or newer for Pi 1.7.0). The keeper
+names the folder containing `node.exe` (Node 22.19 or newer for Pi 1.8.0). The keeper
 runs the JavaScript entry directly with `node.exe`; `.cmd` and `.bat` shims are refused
 at configuration validation. For example:
 

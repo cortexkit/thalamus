@@ -8754,6 +8754,17 @@ fn the_module_and_the_extension_accept_the_same_pi_versions() {
     assert_eq!(listed, super::SUPPORTED_PI_VERSIONS);
 }
 
+#[test]
+fn the_module_default_matches_the_extension_pi_pin() {
+    let manifest: Value = serde_json::from_str(include_str!(
+        "../../../../../pi-extension/thalamus/package.json"
+    ))
+    .unwrap();
+    let pin = &manifest["devDependencies"]["@earendil-works/pi-coding-agent"];
+    assert_eq!(pin.as_str(), Some(super::DEFAULT_PI_VERSION));
+    assert!(super::SUPPORTED_PI_VERSIONS.contains(&super::DEFAULT_PI_VERSION));
+}
+
 /// A send may name its run's model, and Pi runs that model for the run. The run's steps
 /// are sized by that model's limits, which Pi lists, not by the model Pi attached with:
 /// the provider's Setup names the run's model and its window.

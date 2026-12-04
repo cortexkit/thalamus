@@ -1,6 +1,6 @@
 # Own-interface host surface measurements
 
-The commands below stage Pi 1.7.0 and OpenCode 2.4.3 and run their terminal UIs,
+The commands below stage Pi 1.8.0 and OpenCode 2.4.3 and run their terminal UIs,
 not Pi RPC or an OpenCode `serve` launch. Observations from the original OpenCode
 2.3.0 measurement are historical; the 2.4.3 commands do not reproduce that run.
 

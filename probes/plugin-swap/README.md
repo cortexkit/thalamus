@@ -41,7 +41,7 @@ a direct HTTP prompt with production-style delivery metadata. It does not run
 the Rust module or its readiness function. The ordinary swap run leaves native
 tool plugins enabled, so its native-tool count is not shipping-config parity.
 
-## Fixed-loader rehearsal (OpenCode 2.3.2 / Pi 1.7.0)
+## Fixed-loader rehearsal (OpenCode 2.3.2 / Pi 1.8.0)
 
 The loader modes use probe implementations, not the production plugin. The host
 loads the same entry file as implementation versions change. That entry registers stable tool/hook delegates and serializes calls into the active
@@ -61,8 +61,8 @@ python3 probes/plugin-swap/probe.py --opencode /tmp/oc2/opencode --opencode-load
   --pi "$PI_BIN" --pi-loader --output "$PWD/loader-results/main"
 ```
 
-The original observations are deliberately preserved: repeated import of a
-throwing version under Pi can return partially evaluated exports, and denying
+The original observations from Pi 1.7.0 are deliberately preserved: repeated import
+of a throwing version under Pi can return partially evaluated exports, and denying
 only `execute` exposes other native tools directly when the loader disappears.
 `PROBE_COMPLETED` is observational, not a safety verdict.
 

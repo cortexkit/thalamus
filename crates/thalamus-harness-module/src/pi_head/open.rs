@@ -19,11 +19,11 @@ pub(crate) fn plugin_protocol() -> String {
 /// The Pi versions a head may attach from: those whose session journal and extension
 /// surface this runner has been proven against on real Pi. The extension refuses others
 /// before it attaches (`SUPPORTED_VERSIONS` in pi-extension/thalamus/head/bootstrap.ts),
-/// and a test keeps the two lists equal. Hosted Pi is pinned to 1.7.0; accepting
-/// 1.6.1 and 1.6.0 lets the operator roll back by swapping the binary.
+/// and a test keeps the two lists equal. Accepting older releases lets the operator
+/// roll back by swapping the binary.
 pub(crate) const SUPPORTED_PI_VERSIONS: &[&str] = &["1.6.0", "1.6.1", "1.7.0", "1.8.0"];
 /// The pinned release to suggest when the installed Pi is not admitted.
-pub(crate) const DEFAULT_PI_VERSION: &str = "1.7.0";
+pub(crate) const DEFAULT_PI_VERSION: &str = "1.8.0";
 /// How the module controls an attached Pi's turns, named in the attach reply. The
 /// extension attaches only when the reply names it (`RUN_CONTROL` in
 /// pi-extension/thalamus/head/bootstrap.ts), so an extension and a module that split

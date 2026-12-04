@@ -9,7 +9,7 @@ A map of the repository, where new code belongs, and the checks a change must pa
 |---|---|
 | `crates/` | The Rust workspace (below). |
 | `opencode2-plugin/thalamus/` | The plugin the module loads into each OpenCode 2 server. TypeScript that OpenCode 2 runs as it is, with no build step; `npm run typecheck` checks it against the published plugin types (`@opencode/plugin`, pinned in its lockfile). `vendor/compaction-view/` contains the compaction view library built to WebAssembly and its JavaScript loader. |
-| `pi-extension/thalamus/` | The extension Pi heads load. TypeScript that Pi loads as it is, with no build step; `npm run typecheck` checks it against Pi 1.7.0's own declarations. `head/` is the head path: attach, step rendering, tools, markers, live events. `shim/` holds the live-event batcher and the deadline helper. The npm and Bun lockfiles pin the same dependencies for tests that use Pi itself. |
+| `pi-extension/thalamus/` | The extension Pi heads load. TypeScript that Pi loads as it is, with no build step; `npm run typecheck` checks it against Pi 1.8.0's own declarations. `head/` is the head path: attach, step rendering, tools, markers, live events. `shim/` holds the live-event batcher and the deadline helper. The npm and Bun lockfiles pin the same dependencies for tests that use Pi itself. |
 | `claude-code-plugin/thalamus/` | The plugin each Claude Code session loads: hooks that strip Claude Code's injected text, handle compaction markers, and apply the run's selected model and effort. |
 | `probes/` | Repository guards, operator checks and opt-in measurement rigs (below). |
 | `scripts/` | Serial and parallel landing checks (`gate.sh`, `gate-parallel.sh`, `gate_parallel.py`), `check-cortexkit-layout.sh`, placement and pinned-tree helpers (`stage-compatibility.sh`, `extract-pinned-tree.sh`), and `release/` (release build, Linux glibc floor check, macOS signing/notarization, ZIP asset packaging). CI checks the release assets and the glibc gate with `tests/release_assets.py` in this directory. |
@@ -125,9 +125,9 @@ stand-in model. Each needs its pinned version:
   Pass `2.4.4` explicitly to test the newest supported version, or `2.4.2` for
   rollback; `2.4.1` is still accepted, and probes that name `2.3.2` need that
   version explicitly.
-- **Pi 1.7.0:** `npm ci` in `pi-extension/thalamus`, then
+- **Pi 1.8.0:** `npm ci` in `pi-extension/thalamus`, then
   `PI_BIN=$PWD/pi-extension/thalamus/node_modules/.bin/pi`. Hosted heads still
-  accept Pi 1.6.1 and 1.6.0 for rollback.
+  accept Pi 1.7.0, 1.6.1 and 1.6.0 for rollback.
 - **Claude Code 2.1.336:** `probes/claude-code-linux/fetch.sh <folder>`; set
   `THALAMUS_CLAUDE_CODE_BIN=<folder>/claude`. To run the two-binary resume tests,
   also run `probes/claude-code-linux/fetch.sh <rollback-folder> 2.1.335` and set
