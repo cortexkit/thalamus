@@ -694,7 +694,8 @@ async fn a_policy_refused_process_stop_ends_the_run_without_restart() {
     .await
     .expect("the policy-refused run did not end");
     assert_eq!(status["state"], "error", "{status}");
-    assert!(status["awaits"].is_null(), "{status}");
+    // Ended, not paused for a restart: the only wait left is the run's ending wait.
+    assert_eq!(status["awaits"]["party"], "nobody", "{status}");
     let result = rig.call("run.result", request).await;
     assert_eq!(result["error"]["reason"], HOST_POLICY_REFUSED, "{result}");
 }

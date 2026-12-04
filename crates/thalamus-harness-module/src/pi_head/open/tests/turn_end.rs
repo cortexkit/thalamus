@@ -64,7 +64,9 @@ async fn pi_retry_exhaustion_ends_with_the_last_error() {
     let end = run_end(&runner, &handed.core, &json!(handed.run)).await;
     assert_eq!(end["state"], "error", "{end}");
     assert_eq!(end["error"]["status"], 503, "{end}");
-    assert!(end.get("awaits").is_none(), "{end}");
+    // The retry wait ended with the run: an ended run carries only its ending wait
+    // (nobody acts on a final provider failure), never Pi's retry countdown.
+    assert_eq!(end["awaits"]["party"], "nobody", "{end}");
 }
 
 #[tokio::test]
