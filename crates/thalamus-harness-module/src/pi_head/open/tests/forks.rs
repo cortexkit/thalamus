@@ -181,6 +181,28 @@ async fn answer(f: &Fixture, fork_id: &str, attempt: u64, message: Value) -> Val
         .unwrap()
 }
 
+#[tokio::test]
+async fn a_fork_ask_ends_when_pis_stdout_closes_after_the_command_reply() {
+    let f = fixture();
+    let (_, core) = head(&f, true).await;
+    let fork = prepare(&f, &core).await.unwrap();
+    let waiting = ask(&f, &core, &fork, "ask", "What is the plan?");
+    until_commands(&f, 1).await;
+    // The stand-in answers commands in order. This response proves the fork command's
+    // response has already arrived, so EOF cannot be reported by the command call.
+    f.pi.rpc.get_state().await.unwrap();
+    assert_eq!(take(&f, &fork, 1).await["question"], "What is the plan?");
+    f.pi.rpc.end_calls_for_test();
+
+    let refusal = tokio::time::timeout(std::time::Duration::from_secs(2), waiting)
+        .await
+        .expect("the fork ask should finish promptly after Pi stdout closes")
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(refusal.code, errors::TRANSIENT, "{refusal:?}");
+    assert_eq!(refusal.message, "the head's Pi is unavailable");
+}
+
 /// A prepared fork's question goes to the head's Pi as the fork command, a `prompt`
 /// without `streamingBehavior`. The extension takes the question with what the request is
 /// built from, and the answer it hands back is the ask's. The next question carries the

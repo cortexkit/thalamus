@@ -46,7 +46,7 @@ const ANSWER_POLL: std::time::Duration = std::time::Duration::from_millis(20);
 /// may ask again once it is.
 fn pi_unavailable(fork: &ForkRecord) -> Refusal {
     tracing::warn!(target: "runner", fork = %fork.fork_id,
-        "a fork's question couldn't reach its head's Pi");
+        "a fork's head Pi is unavailable");
     Refusal::transient("the head's Pi is unavailable")
 }
 
@@ -234,6 +234,11 @@ impl ForkHost for PiHeadHost {
                 tracing::warn!(target: "runner", fork = %fork.fork_id, code = %refusal.code,
                     "the extension couldn't make a fork's model request; the question fails");
                 return Ok(ForkReply::failed(RunUsage::new()));
+            }
+            // The command reply only accepted the ask. After the pipe ends, there is
+            // no point waiting for a model answer the extension hasn't handed back.
+            if rpc.is_closed() {
+                return Err(pi_unavailable(fork));
             }
             // Tool-aware runs already have a deadline that starts before the command.
             if flight.tool_run.get().is_none() && started.elapsed() > limit {

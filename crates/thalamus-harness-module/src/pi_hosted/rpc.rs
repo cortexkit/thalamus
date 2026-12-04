@@ -326,6 +326,11 @@ impl PiRpc {
         }
     }
 
+    /// Pi's output pipe, or the connection that relays it from the holder, ended.
+    pub(crate) fn is_closed(&self) -> bool {
+        self.calls.lock().unwrap().closed
+    }
+
     /// Send `command` (an object with its `type`) and wait for Pi's answer: its `data`
     /// on success, or [`RpcError::Refused`] with Pi's error.
     pub async fn call(&self, command: Value, deadline: Duration) -> Result<Value, RpcError> {
