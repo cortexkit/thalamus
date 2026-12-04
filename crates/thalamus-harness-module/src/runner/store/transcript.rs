@@ -257,12 +257,18 @@ impl Tx<'_> {
         session: &SessionRecord,
         run: &RunRecord,
     ) -> rusqlite::Result<()> {
-        let Some(facts) = self.run_facts(&run.lineage, &run.run_id)? else {
-            // A terminal record can precede intake during recovery. Its rows, including a
-            // real reply, are attributed later; that is not evidence for an empty answer.
-            return Ok(());
-        };
-        if facts.final_assistant.is_some() || (facts.start.is_none() && facts.last_entry.is_none())
+        let facts = self.run_facts(&run.lineage, &run.run_id)?;
+        // A terminal record can precede intake during recovery. But a Claude Code run
+        // that was already observed starting can finish after the host drops a reply
+        // with no visible output and merges the prompt into an unattributed host row.
+        // Its completed result still needs an assistant, not a reference to that user row.
+        let observed_start =
+            session.harness == crate::claude_code::HARNESS && run.started_at.is_some();
+        if facts
+            .as_ref()
+            .is_some_and(|facts| facts.final_assistant.is_some())
+            || (!observed_start
+                && !facts.is_some_and(|facts| facts.start.is_some() || facts.last_entry.is_some()))
         {
             return Ok(());
         }

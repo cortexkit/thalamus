@@ -253,6 +253,62 @@ async fn an_unreadable_journal_retries_without_waking_its_own_follower() {
 }
 
 #[tokio::test]
+async fn an_unreadable_journal_reports_a_terminal_failure_after_the_turn_ends() {
+    let (dir, host) = host();
+    let session = session(&host, dir.path());
+    let _runner = attach_test_runner(&host);
+    let delivery = DeliveryId("unreadable-turn".into());
+    let uuid = delivery_uuid(&delivery);
+    {
+        let mut state = session.state.lock().unwrap();
+        state.alive = true;
+        state.busy = true;
+        state.register(uuid.clone(), 1);
+        apply(
+            &mut state,
+            1,
+            Event::Prompt {
+                uuid: uuid.clone(),
+                progress: Progress::Started,
+            },
+        );
+    }
+    std::fs::create_dir(&session.file).unwrap();
+    host.sync(&session).await;
+    assert!(host
+        .turn_ending(
+            "key",
+            &session.handle(),
+            std::slice::from_ref(&delivery),
+            None
+        )
+        .await
+        .is_none());
+
+    {
+        let mut state = session.state.lock().unwrap();
+        apply(&mut state, 1, Event::TurnEnded(TurnEnding::Completed));
+        state.prompts.get_mut(&uuid).unwrap().ended_at = Some(Instant::now() - SETTLE);
+    }
+    host.sync(&session).await;
+    let ending = host
+        .turn_ending(
+            "key",
+            &session.handle(),
+            std::slice::from_ref(&delivery),
+            None,
+        )
+        .await;
+    assert!(matches!(ending, Some(TurnEnding::Failed(error))
+        if error.reason.as_deref() == Some(UNREADABLE)));
+    let pending = host
+        .ended_unsent("key", &session.handle(), &delivery, "prompt")
+        .await;
+    assert!(matches!(pending, Some(TurnEnding::Failed(error))
+        if error.reason.as_deref() == Some(UNREADABLE)));
+}
+
+#[tokio::test]
 async fn journalled_tool_use_holders_are_released_from_the_gateway_cache() {
     use crate::claude_code::gateway::GatewaySessions;
     let (dir, host) = host();
@@ -902,6 +958,34 @@ async fn a_started_head_keeps_its_id_and_starts_no_process() {
         .await
         .unwrap();
     assert_eq!(other.session.native_id.0, chosen.to_string());
+}
+
+#[tokio::test]
+async fn retrying_recovery_preserves_the_first_handoffs_launch_registration() {
+    use crate::claude_code::gateway::GatewaySessions;
+    let dir = tempfile::tempdir().unwrap();
+    let host = host_with(dir.path(), Some(repo_plugin()));
+    let id = uuid::Uuid::new_v4().to_string();
+    std::fs::create_dir_all(dir.path().join("claude-code/sessions").join(&id)).unwrap();
+    let recovered = host
+        .launch("key", &launch(dir.path(), Some(&id)), None)
+        .await
+        .unwrap();
+    let original = host.session("key").unwrap();
+    // The first delivery registers a secret before writing to stdin. A recovery retry
+    // can find the delivery in flight, before the gateway has seen the first request.
+    let secret = crate::claude_code::gateway::LaunchSecret::generate();
+    *original.launch_secret.lock().unwrap() = Some(secret.clone());
+
+    let relaunched = host
+        .launch("key", &launch(dir.path(), Some(&id)), None)
+        .await
+        .unwrap();
+    assert_eq!(relaunched.session.id, recovered.session.id);
+    let registered = GatewaySessions::session(host.as_ref(), &id)
+        .expect("the first handoff's launch must still be registered");
+    assert_eq!(registered.launch_secret.expose(), secret.expose());
+    assert!(Arc::ptr_eq(&original, &host.session("key").unwrap()));
 }
 
 /// A write blocked on a process that stopped reading its input never holds up the stop

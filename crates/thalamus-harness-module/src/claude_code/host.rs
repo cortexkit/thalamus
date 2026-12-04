@@ -249,6 +249,28 @@ impl Prompt {
         self.ending = Some((turn, ending));
         self.ended_at = Some(Instant::now());
     }
+
+    fn unreadable_ending(&self, state: &State) -> Option<TurnEnding> {
+        let (turn, _) = self.ending.as_ref()?;
+        // A failed pass cannot advance `stored_through`. Once Claude Code has stopped
+        // writing this turn and its rows had time to arrive, report the failure rather
+        // than wait for a successful pass the damaged journal may never allow.
+        (state.stuck
+            && !state.busy
+            && !self.writing
+            && *turn > state.stored_through
+            && self.ended_at.is_some_and(|at| at.elapsed() >= SETTLE))
+        .then(|| {
+            TurnEnding::Failed(Box::new(
+                cortexkit_role_llm_runner::run::RunError::new(
+                    "runner",
+                    "the session's request journal could not be read",
+                    "step_refused",
+                )
+                .with_reason(UNREADABLE),
+            ))
+        })
+    }
 }
 
 /// Where prompts Claude Code took into one turn together landed
@@ -4372,13 +4394,15 @@ impl Host for ClaudeCodeHost {
         if state.steer_open() {
             return None;
         }
-        let (turn, ending) = known
+        let prompt = known
             .into_iter()
-            .filter_map(|prompt| prompt.ending.as_ref())
-            .max_by_key(|(turn, _)| *turn)?;
+            .max_by_key(|prompt| prompt.ending.as_ref().map(|(turn, _)| *turn))?;
+        let (turn, ending) = prompt.ending.as_ref()?;
         // The run ends once the runner holds its rows: its end is published after its
         // last messages, never ahead of them ([`State::stored`]).
-        (*turn <= state.stored_through).then(|| ending.clone())
+        (*turn <= state.stored_through)
+            .then(|| ending.clone())
+            .or_else(|| prompt.unreadable_ending(&state))
     }
 
     fn untaken_steers(
@@ -4448,9 +4472,6 @@ impl Host for ClaudeCodeHost {
         delivery: &DeliveryId,
         text: &str,
     ) -> Option<TurnEnding> {
-        if text.is_empty() {
-            return None;
-        }
         let found = self.matching(key, session)?;
         let uuid = delivery_uuid(delivery);
         let ending = {
@@ -4460,6 +4481,12 @@ impl Host for ClaudeCodeHost {
             }
             let prompt = state.prompts.get(&uuid)?;
             if prompt.writing {
+                return None;
+            }
+            if let Some(failed) = prompt.unreadable_ending(&state) {
+                return Some(failed);
+            }
+            if state.stuck || text.is_empty() {
                 return None;
             }
             // A prompt taken in with others is carried by their one row, which its own
@@ -4577,7 +4604,7 @@ impl Host for ClaudeCodeHost {
             resume_continuations: AtomicU8::new(resume_continuations),
             resume_merges: Default::default(),
         });
-        let replaced = {
+        let (installed, replaced) = {
             let mut sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
             if self.closing.load(Ordering::SeqCst) {
                 return Err(refusal(
@@ -4585,7 +4612,19 @@ impl Host for ClaudeCodeHost {
                     "the Claude Code host is shutting down",
                 ));
             }
-            sessions.insert(key.to_owned(), session.clone())
+            // Recovery may retry after an observation released the session lock and
+            // handed the first prompt over. Re-registering that same host here would
+            // drop its launch secret before the process can make its first request.
+            let installed = !sessions.get(key).is_some_and(|existing| {
+                existing.id == session.id
+                    && existing.reference == session.reference
+                    && existing.project == session.project
+                    && existing.model == session.model
+            });
+            let replaced = installed
+                .then(|| sessions.insert(key.to_owned(), session.clone()))
+                .flatten();
+            (installed, replaced)
         };
         if let Some(replaced) = replaced {
             replaced.closed.store(true, Ordering::SeqCst);
@@ -4593,7 +4632,9 @@ impl Host for ClaudeCodeHost {
             self.ended(&replaced);
             Self::stop_process(&replaced).await;
         }
-        tokio::spawn(follow(self.me.clone(), session));
+        if installed {
+            tokio::spawn(follow(self.me.clone(), session));
+        }
         let handle = SessionId(id.to_string());
         Ok(Launched {
             session: SessionHandle {
@@ -4610,7 +4651,7 @@ impl Host for ClaudeCodeHost {
                 file,
                 session: id.to_string(),
             }),
-            created,
+            created: installed && created,
             private_host_paths: None,
             commit: Default::default(),
         })

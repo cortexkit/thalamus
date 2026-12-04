@@ -899,11 +899,11 @@ pub trait Host: Send + Sync {
         None
     }
     /// How the host's own turn ended for a prompt handed over as `delivery` (whose text is
-    /// `text`) that no model request carried: the turn took the prompt and ended without
-    /// asking the model, as Claude Code does with a line it runs as one of its own commands.
-    /// `None` while the prompt waits or its turn runs, once a model request carried it, and
-    /// from a host that can't tell. A run whose prompt this answers for never starts, so it
-    /// ends then, instead of waiting as `pending` with later sends queued behind it.
+    /// `text`) with no known landing. Claude Code reports commands it ran without asking
+    /// the model, or a failure if the ended turn's journal cannot be read. A journal
+    /// failure says nothing about whether the model received the prompt.
+    /// `None` while the prompt waits or its turn runs, once a request is known to have
+    /// carried it, or if the host has no ending to report.
     async fn ended_unsent(
         &self,
         _key: &str,

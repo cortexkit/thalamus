@@ -168,12 +168,11 @@ fn host_refused_error(
 /// the model ([`unsent_ending`]).
 pub(super) const PROMPT_NOT_SENT: &str = "prompt_not_sent";
 
-/// The state, and the error, a run ends with when the host's turn took its prompt and
-/// ended as `ending` without a model request carrying it (`Host::ended_unsent`). No model
-/// step ran, so a turn the host says completed gave no answer: the run ends `error`, of
-/// class `permanent` since the same prompt would end the same way again, rather than
-/// `completed` with no final message. A turn that failed ends with its error, and one that
-/// was stopped ends `interrupted`, as a started run's turn would.
+/// A pending run ends with this state and error when its host reports a turn ending
+/// without a confirmed landing (`Host::ended_unsent`). If the host completed the prompt
+/// without a model step, the run ends `error` of class `permanent` rather than `completed`
+/// with no final message. A turn that failed ends with its own error, including when its
+/// journal cannot be read; a stopped turn ends `interrupted` as a started run's turn would.
 fn unsent_ending(
     ending: host::TurnEnding,
 ) -> (
@@ -2758,9 +2757,8 @@ impl Runner {
         // storing it), never starts: it ends now with the host's error instead of waiting
         // as `pending` with later sends queued behind it.
         let mut refused_runs = BTreeMap::new();
-        // A run whose prompt the idle host's own turn took and ended without asking the
-        // model (`Host::ended_unsent`: Claude Code runs a line it takes for one of its
-        // commands that way), by how that turn ended.
+        // A pending run whose idle host reports an ended turn without a confirmed
+        // landing, such as a Claude Code command or an unreadable journal.
         let mut unsent_runs = BTreeMap::new();
         // The runs this pass ends with an error their host reported, rather than one the
         // runner made itself (a refused step, a failed relaunch): only such an error can
@@ -2788,8 +2786,8 @@ impl Runner {
                     .as_ref()
                     .map(|ids| ids.message_id.0.clone())
                 else {
-                    // A prompt the host names no message for until a model request carries
-                    // it: the host may still say its turn ended without one.
+                    // This host names no message until it confirms a landing. It can
+                    // still report that the native turn ended.
                     let ended = self
                         .session_io_host(
                             session_ref,
@@ -2803,7 +2801,7 @@ impl Runner {
                         )
                         .await?;
                     if let Some(ending) = ended {
-                        tracing::warn!(target: "runner", session = %session.session, run = %run.run_id, ?ending, "the host's turn ended without sending the run's prompt to the model; the run ends");
+                        tracing::warn!(target: "runner", session = %session.session, run = %run.run_id, ?ending, "the host's turn ended without a confirmed landing for the run's prompt; the run ends");
                         unsent_runs.insert(run.run_id.clone(), ending);
                     }
                     continue;

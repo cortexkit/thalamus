@@ -342,6 +342,41 @@ async fn the_sessions_usage_adds_every_run_since_its_first() {
     }
 }
 
+#[tokio::test]
+async fn completed_claude_run_with_no_attributed_rows_has_an_empty_assistant() {
+    let rig = Rig::new("").await;
+    let reference = rig.reference();
+    let session = rig.runner.session(&reference).unwrap().unwrap();
+    let run_id = "no-attributed-reply";
+    let mut run: RunRecord = serde_json::from_value(json!({"run_id": run_id,
+        "lineage":session.lineage, "send_id":"", "state":"active", "started_at":1_000,
+        "start_message":"prompt-before-host-rewrite"}))
+    .unwrap();
+    rig.runner
+        .store
+        .write(&reference, |tx| tx.put_run_state(run_id, &run))
+        .unwrap();
+    run.state = "completed".into();
+    run.ended_at = Some(2_000);
+    rig.runner
+        .store
+        .write(&reference, |tx| tx.put_run_state(run_id, &run))
+        .unwrap();
+
+    let result = rig.call("run.result", json!({"run_id":run_id})).await;
+    assert_eq!(result["final_message"]["text"], "", "{result}");
+    let read = rig
+        .call("session.read", json!({"from_ordinal":1,"limit":50}))
+        .await;
+    let entry = &read["messages"][0];
+    assert_eq!(result["final_message"]["mid"], entry["mid"], "{read}");
+    assert_eq!(
+        result["final_message"]["ordinal"], entry["ordinal"],
+        "{read}"
+    );
+    assert_eq!(entry["role"], "assistant", "{read}");
+}
+
 /// A terminal record written before any of its rows were taken in is not evidence that the
 /// host had no reply. Intake attributes the real reply to the run without an empty stand-in.
 #[tokio::test]
