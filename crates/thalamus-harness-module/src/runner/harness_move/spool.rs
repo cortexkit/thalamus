@@ -93,6 +93,12 @@ impl Spool {
         Ok(())
     }
 
+    pub fn message_count(&self) -> io::Result<u64> {
+        self.db
+            .query_row("SELECT count(*) FROM moves", [], |row| read_u64(row, 0))
+            .map_err(io_error)
+    }
+
     pub fn defer(&self, source: Source, merged: bool) -> io::Result<()> {
         self.db
             .prepare_cached("INSERT INTO deferred(source_entry,mid,merged) VALUES (?,?,?)")

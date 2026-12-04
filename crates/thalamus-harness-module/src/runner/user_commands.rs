@@ -569,8 +569,11 @@ impl Runner {
             next_pull_ms: now.saturating_add(PULL_MS),
             terminal_ms: None,
         };
-        let move_activity =
-            self.move_activity(&session_ref, crate::agent_data::freeze::Work::Write)?;
+        let move_activity = self
+            .store
+            .cuts
+            .gate
+            .enter_intake(&session_ref, crate::agent_data::freeze::Work::Write)?;
         self.store
             .write(&session_ref, |tx| tx.put_user_command(&record))?;
         let body = json!({"name":"user_command.invoke", "call_key":record.call_key,

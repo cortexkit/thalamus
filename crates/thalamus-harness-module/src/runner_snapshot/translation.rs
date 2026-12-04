@@ -40,6 +40,52 @@ pub(crate) fn stage_translation(tx: &Transaction<'_>, seed: Translation<'_>) -> 
     apply(tx, &serde_json::to_vec(&snapshot)?)
 }
 
+pub(crate) fn stage_moved_view(
+    tx: &Transaction<'_>,
+    destination: &str,
+    waiting: crate::moved_view::Waiting,
+) -> Result<(), Error> {
+    let bytes = tx
+        .query_row(
+            "SELECT snapshot FROM harness_runner_pending_import WHERE session_ref=?1",
+            [destination],
+            |row| row.get::<_, Vec<u8>>(0),
+        )
+        .optional()?
+        .ok_or_else(|| invalid("the translation has no pending import"))?;
+    let mut snapshot = decode(&bytes)?;
+    if snapshot.session_ref != destination || snapshot.version != TRANSLATED_SEED_VERSION {
+        return Err(invalid(
+            "the pending import does not belong to this translation",
+        ));
+    }
+    let table = snapshot
+        .tables
+        .get_mut("runner_compaction_session")
+        .ok_or_else(|| invalid("the translation has no view record"))?;
+    let i = table
+        .columns
+        .iter()
+        .position(|column| column == "views")
+        .ok_or_else(|| invalid("the translation has no views column"))?;
+    let cell = table
+        .rows
+        .first_mut()
+        .and_then(|row| row.get_mut(i))
+        .ok_or_else(|| invalid("the translation has no views column value"))?;
+    let mut views: Views = serde_json::from_str(
+        cell.text()
+            .ok_or_else(|| invalid("invalid translation views"))?,
+    )?;
+    views.waiting_moved_view = Some(waiting);
+    *cell = rows::Cell::Text(serde_json::to_string(&views)?);
+    tx.execute(
+        "UPDATE harness_runner_pending_import SET snapshot=?2 WHERE session_ref=?1",
+        params![destination, serde_json::to_vec(&snapshot)?],
+    )?;
+    Ok(())
+}
+
 fn seed_tables(
     tx: &Transaction<'_>,
     snapshot: &mut Snapshot,

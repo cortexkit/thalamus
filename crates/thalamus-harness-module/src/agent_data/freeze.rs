@@ -72,6 +72,7 @@ pub(crate) struct Gate(Option<Arc<Mutex<State>>>);
 #[derive(Default)]
 struct State {
     frozen: BTreeMap<String, String>,
+    holds: BTreeMap<String, String>,
     closed: BTreeMap<String, SessionHeldElsewhereDetail>,
     active: BTreeMap<Arc<str>, [usize; 3]>,
 }
@@ -99,6 +100,7 @@ impl State {
             || self
                 .frozen
                 .get(session)
+                .or_else(|| self.holds.get(session))
                 .is_some_and(|cut| Some(cut.as_str()) != same_cut)
         {
             Some(Blocked::Frozen)
@@ -116,13 +118,23 @@ impl State {
             Ok(())
         }
     }
+
+    fn check_intake(&self, session: &str) -> Result<(), Frozen> {
+        self.check(session)?;
+        match self.holds.get(session) {
+            Some(cut) => Err(Frozen::Moving(cut.clone())),
+            None => Ok(()),
+        }
+    }
 }
 
 impl Gate {
     pub(crate) fn load(store: &SqliteStore) -> Result<Self, Error> {
         let frozen = cuts::active_freezes(store)?;
+        let holds = store.with_read(crate::runner::harness_move::active_holds)?;
         Ok(Self(Some(Arc::new(Mutex::new(State {
             frozen,
+            holds,
             closed: cuts::closed_targets(store)?,
             active: Default::default(),
         })))))
@@ -171,15 +183,49 @@ impl Gate {
         }
     }
 
+    /// A hold closes intake, but does not stop work already accepted by the runner.
+    pub(crate) fn check_intake(&self, session: &str) -> Result<(), Frozen> {
+        match self.lock() {
+            Some(state) => state.check_intake(session),
+            None => Ok(()),
+        }
+    }
+
+    pub(crate) fn hold(&self, cut: &str, session: &str) -> Result<Reservation, Frozen> {
+        let mut state = self
+            .lock()
+            .expect("only a move-enabled runner can hold intake");
+        state.check_intake(session)?;
+        state.holds.insert(session.to_owned(), cut.to_owned());
+        Ok(Reservation {
+            gate: self.clone(),
+            added: vec![session.to_owned()],
+            cut: cut.to_owned(),
+            hold: true,
+        })
+    }
+
     /// An operation that can write outside a store transaction (for example, launch a
     /// harness run) remains visible to prepare across its awaits.
     pub(crate) fn enter(&self, session: &str, work: Work) -> Result<Activity, Frozen> {
+        self.enter_work(session, work, false)
+    }
+
+    pub(crate) fn enter_intake(&self, session: &str, work: Work) -> Result<Activity, Frozen> {
+        self.enter_work(session, work, true)
+    }
+
+    fn enter_work(&self, session: &str, work: Work, intake: bool) -> Result<Activity, Frozen> {
         let Some(state) = self.0.as_ref() else {
             return Ok(Activity(None));
         };
         let key: Arc<str> = session.into();
         let mut state = state.lock().unwrap_or_else(|p| p.into_inner());
-        state.check(session)?;
+        if intake {
+            state.check_intake(session)?;
+        } else {
+            state.check(session)?;
+        }
         state.active.entry(key.clone()).or_default()[work as usize] += 1;
         Ok(Activity(Some((self.clone(), key, work))))
     }
@@ -213,6 +259,7 @@ impl Gate {
             gate: self.clone(),
             added,
             cut: cut.to_owned(),
+            hold: false,
         })
     }
 
@@ -223,6 +270,14 @@ impl Gate {
                     state.frozen.remove(session);
                     state.closed.remove(session);
                 }
+            }
+        }
+    }
+
+    pub(crate) fn lift_hold(&self, cut: &str, session: &str) {
+        if let Some(mut state) = self.lock() {
+            if state.holds.get(session).is_some_and(|owner| owner == cut) {
+                state.holds.remove(session);
             }
         }
     }
@@ -250,6 +305,7 @@ pub(crate) struct Reservation {
     gate: Gate,
     added: Vec<String>,
     cut: String,
+    hold: bool,
 }
 
 impl Reservation {
@@ -260,7 +316,11 @@ impl Reservation {
 
 impl Drop for Reservation {
     fn drop(&mut self) {
-        if !self.added.is_empty() {
+        if self.hold {
+            for session in &self.added {
+                self.gate.lift_hold(&self.cut, session);
+            }
+        } else if !self.added.is_empty() {
             self.gate
                 .thaw(&self.cut, self.added.iter().map(String::as_str));
         }

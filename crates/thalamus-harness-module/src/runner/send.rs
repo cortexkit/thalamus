@@ -986,7 +986,7 @@ impl Runner {
         catch_up: bool,
     ) -> Result<Value, Refusal> {
         let session_ref = binding.session_ref()?;
-        self.check_move_write(&session_ref)?;
+        self.check_move_intake(&session_ref)?;
         if !provider_notice
             && !super::recovery_reads::local_only()
             && params.get("template").is_none_or(Value::is_null)
@@ -1000,6 +1000,7 @@ impl Runner {
         }
         let mut send_gate = Some(self.send_gate(&session_ref).await);
         // The send gate serializes intake even while host I/O releases the session lock.
+        self.check_move_intake(&session_ref)?;
         let mut _guard = Some(self.lock(&session_ref).await);
         let _move_activity =
             self.move_activity(&session_ref, crate::agent_data::freeze::Work::Write)?;
@@ -3618,6 +3619,7 @@ impl Runner {
         // then finds the first one's head and replays its reply, instead of launching a
         // second host session beside it.
         let mut send_gate = Some(self.send_gate(&session_ref).await);
+        self.check_move_intake(&session_ref)?;
         let mut guard = Some(self.lock(&session_ref).await);
         if binding.attested().is_none() || binding.stamp.is_none() {
             return Err(Refusal::not_owner(None));

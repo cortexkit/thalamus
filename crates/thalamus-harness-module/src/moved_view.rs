@@ -25,7 +25,7 @@ pub fn folder(root: &Path) -> PathBuf {
 
 /// A provider's answer for a moved session: its first view and the highest number it
 /// gave the moved history.
-#[derive(Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, serde::Serialize)]
 pub struct Waiting {
     pub view: View,
     pub tag_checkpoint: u64,
@@ -52,6 +52,14 @@ fn file(dir: &Path, session: &str) -> Result<PathBuf, String> {
 fn check(bytes: &[u8]) -> Result<Waiting, String> {
     let waiting: Waiting = serde_json::from_slice(bytes)
         .map_err(|error| format!("not a moved view ({{\"view\", \"tag_checkpoint\"}}): {error}"))?;
+    validate(waiting)
+}
+
+pub(crate) fn check_value(value: serde_json::Value) -> Result<Waiting, String> {
+    validate(serde_json::from_value(value).map_err(|error| error.to_string())?)
+}
+
+fn validate(waiting: Waiting) -> Result<Waiting, String> {
     if !waiting.view.verify() {
         return Err("the view's checksum doesn't hold".into());
     }

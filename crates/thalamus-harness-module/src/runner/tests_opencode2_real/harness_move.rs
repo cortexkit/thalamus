@@ -14,11 +14,18 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
+use subc_protocol::Principal;
 
 const TAIL: &str = "NEWEST-SYNTHETIC-ANSWER";
 const PROMPT: &str = "FIRST-SYNTHETIC-PROMPT";
 const SUMMARY: &str = "SYNTHETIC-MOVED-SUMMARY";
 const BACK_PROMPT: &str = "FIRST-SYNTHETIC-OPENCODE-PROMPT";
+const APP_SUMMARY: &str = "Carried summary";
+
+enum AppMove {
+    Forward,
+    Reverse,
+}
 
 async fn call(
     runner: &Runner,
@@ -36,6 +43,111 @@ async fn management(runner: &Runner, body: &Value) -> Result<Value, Refusal> {
     Box::pin(harness_move::serve(runner, body.to_string().as_bytes())).await
 }
 
+async fn app_call(
+    runner: &Runner,
+    binding: &Binding,
+    method: &'static str,
+    params: Value,
+) -> Result<Value, Refusal> {
+    let route = harness_move::admit(
+        method,
+        binding.principal.as_ref(),
+        binding.stamp.is_some(),
+        Some(binding),
+    )?;
+    let request = json!({"method": method, "params": params}).to_string();
+    Box::pin(harness_move::serve_route(runner, route, request.as_bytes())).await
+}
+
+async fn app_translate(runner: &Runner, source: &Binding, request: &Value) -> (Value, Value) {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    use sha2::{Digest, Sha256};
+
+    assert_eq!(
+        app_call(runner, source, harness_move::FREEZE, json!({}))
+            .await
+            .unwrap(),
+        json!({"frozen": true, "busy": false})
+    );
+    let mut params = request["params"].clone();
+    params.as_object_mut().unwrap().remove("session_ref");
+    let translated = app_call(runner, source, harness_move::TRANSLATE, params)
+        .await
+        .unwrap();
+    let id = &translated["list"]["id"];
+    let mut mc = source.clone();
+    mc.principal = Some(Principal::Reserved {
+        module_id: "magic-context".into(),
+    });
+    let mut raw = Vec::new();
+    let mut offset = 0;
+    loop {
+        let page = app_call(
+            runner,
+            &mc,
+            harness_move::LIST_PAGE,
+            json!({"list_id": id, "offset": offset, "limit": 257}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(page["offset"], offset);
+        assert_eq!(page["list_id"], *id);
+        raw.extend(
+            STANDARD
+                .decode(page["data_base64"].as_str().unwrap())
+                .unwrap(),
+        );
+        match page["next_offset"].as_u64() {
+            Some(next) => offset = next,
+            None => break,
+        }
+    }
+    assert_eq!(
+        raw.len(),
+        translated["list"]["bytes"].as_u64().unwrap() as usize
+    );
+    assert_eq!(
+        translated["list"]["sha256"],
+        format!("{:x}", Sha256::digest(&raw))
+    );
+    let artifacts = runner.test_move_artifacts(&source.session_ref().unwrap());
+    assert_eq!(translated["session_id_new"], artifacts["session_id_new"]);
+    assert_eq!(translated["session_ref_new"], artifacts["session_ref_new"]);
+    assert_eq!(
+        raw,
+        fs::read(artifacts["move_list"].as_str().unwrap()).unwrap()
+    );
+    let list: Value = serde_json::from_slice(&raw).unwrap();
+    assert_eq!(
+        translated["list"]["messages"],
+        list["messages"].as_array().unwrap().len()
+    );
+    (artifacts, list)
+}
+
+async fn app_install(runner: &Runner, source: &Binding, destination: &str, list: &Value) -> u64 {
+    let cut = list["newest"]["ordinal"].as_u64().unwrap() - 1;
+    let cut = list["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["entry"] == cut)
+        .unwrap();
+    let receipt = harness_move::test_moved_view_receipt(
+        destination,
+        cut["mid"].as_str().unwrap(),
+        list["tag_floor"].as_u64().unwrap(),
+    );
+    let checkpoint = receipt["tag_checkpoint"].as_u64().unwrap();
+    assert_eq!(
+        app_call(runner, source, harness_move::INSTALL_VIEW, receipt)
+            .await
+            .unwrap(),
+        json!({"installed": true})
+    );
+    checkpoint
+}
+
 fn evidence(samples: &mut BTreeMap<String, Value>, file: &str, value: &Value) {
     samples.insert(file.into(), value.clone());
 }
@@ -43,15 +155,40 @@ fn evidence(samples: &mut BTreeMap<String, Value>, file: &str, value: &Value) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.4.3 and a move-proven Claude Code release; loopback model"]
 async fn real_harness_move_opencode_to_claude_and_abort() {
-    forward_move("ses_1234567890abcdef1234567890abcdef", true).await;
-    forward_move("4c4cdc35-f155-43d8-a3a3-6dc94c5caf40", false).await;
+    forward_move("ses_1234567890abcdef1234567890abcdef", true, None).await;
+    forward_move("4c4cdc35-f155-43d8-a3a3-6dc94c5caf40", false, None).await;
 }
 
-async fn forward_move(route_name: &str, round_trip: bool) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.4.3 and Claude Code 2.1.336; loopback model"]
+async fn real_app_harness_move_opencode_to_claude() {
+    forward_move(
+        "ses_1234567890abcdef1234567890abcdef",
+        false,
+        Some(AppMove::Forward),
+    )
+    .await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.4.3 and Claude Code 2.1.336; loopback model"]
+async fn real_app_harness_move_claude_to_opencode() {
+    forward_move(
+        "ses_1234567890abcdef1234567890abcdef",
+        true,
+        Some(AppMove::Reverse),
+    )
+    .await;
+}
+
+async fn forward_move(route_name: &str, round_trip: bool, app: Option<AppMove>) {
     const ID: &str = "ses_harness_move_source";
     use super::super::tests_claude_code_real::{real_claude_version, standin};
     let claude_version = real_claude_version();
     assert!(matches!(claude_version, "2.1.336" | "2.1.335" | "2.1.332"));
+    if app.is_some() {
+        assert_eq!(claude_version, "2.1.336");
+    }
     let mc = Arc::new(super::super::test_providers::Mc::default());
     let mut rig = Rig::start_with("opencode-claude-move", Some(mc.clone())).await;
     let client = rig.running.host().running_client().await.unwrap();
@@ -305,14 +442,22 @@ async fn forward_move(route_name: &str, round_trip: bool) {
     ));
     assert!(runner.store.cuts.gate.check(&source_ref).is_ok());
 
-    let moved = management(&runner, &translate).await.unwrap();
+    let app_forward = matches!(app, Some(AppMove::Forward));
+    let (moved, list) = if app_forward {
+        let (moved, list) = app_translate(&runner, &source, &translate).await;
+        app_install(&runner, &source, route_name, &list).await;
+        (moved, list)
+    } else {
+        let moved = management(&runner, &translate).await.unwrap();
+        let list = serde_json::from_slice(&fs::read(moved["move_list"].as_str().unwrap()).unwrap())
+            .unwrap();
+        (moved, list)
+    };
     evidence(
         &mut samples,
         "wire/translate-reply.json",
         &json!({"result":moved}),
     );
-    let list: Value =
-        serde_json::from_slice(&fs::read(moved["move_list"].as_str().unwrap()).unwrap()).unwrap();
     let messages = list["messages"].as_array().unwrap();
     assert!(messages
         .iter()
@@ -369,7 +514,14 @@ async fn forward_move(route_name: &str, round_trip: bool) {
         if session == native && file == Path::new(moved["file"].as_str().unwrap()))
     );
     let committed = management(&runner, &abort).await.unwrap_err();
-    assert_eq!(committed.code, "harness_move_committed");
+    assert_eq!(
+        committed.code,
+        if app_forward {
+            "harness_move_past_no_return"
+        } else {
+            "harness_move_committed"
+        }
+    );
     evidence(
         &mut samples,
         "wire/refused-committed.json",
@@ -494,7 +646,9 @@ async fn forward_move(route_name: &str, round_trip: bool) {
         raw.len(),
         body["messages"].as_array().unwrap().len()
     );
-    install_waiting_view(&views, route_name, &list);
+    if !app_forward {
+        install_waiting_view(&views, route_name, &list);
+    }
     after_pages_below_cut(&runner, &destination, &list).await;
     let accepted = call(
         &runner,
@@ -514,7 +668,8 @@ async fn forward_move(route_name: &str, round_trip: bool) {
         "old tag not rendered: {messages}"
     );
     assert!(
-        messages.contains(SUMMARY) && messages.contains(PROMPT),
+        messages.contains(if app_forward { APP_SUMMARY } else { SUMMARY })
+            && messages.contains(PROMPT),
         "{messages}"
     );
     assert!(!views.join(format!("{route_name}.json")).exists());
@@ -524,7 +679,16 @@ async fn forward_move(route_name: &str, round_trip: bool) {
     );
     if round_trip {
         write_evidence(&samples);
-        reverse_round_trip(&rig, &runner, &destination, &source, &plan, &views, &landed).await;
+        reverse_round_trip(
+            &rig,
+            &runner,
+            &destination,
+            &source,
+            &plan,
+            (!matches!(app, Some(AppMove::Reverse))).then_some(views.as_path()),
+            &landed,
+        )
+        .await;
     }
     rig.running.shutdown().await;
 }
@@ -535,7 +699,7 @@ async fn reverse_round_trip(
     source: &Binding,
     original: &Binding,
     plan: &Value,
-    views: &Path,
+    views: Option<&Path>,
     landed: &Value,
 ) {
     let mut samples = BTreeMap::new();
@@ -610,10 +774,16 @@ async fn reverse_round_trip(
     );
     assert!(runner.store.cuts.gate.check(&source_ref).is_ok());
 
-    let first = management(runner, &translate).await.unwrap();
+    let first = if views.is_none() {
+        app_translate(runner, source, &translate).await.0
+    } else {
+        management(runner, &translate).await.unwrap()
+    };
     let first_id = first["session_id_new"].as_str().unwrap();
     let first_ref = first["session_ref_new"].as_str().unwrap();
-    assert_eq!(management(runner, &translate).await.unwrap(), first);
+    if views.is_some() {
+        assert_eq!(management(runner, &translate).await.unwrap(), first);
+    }
     assert!(pending(runner, first_ref));
     assert!(first.get("file").is_none());
     let staging = Path::new(first["move_list"].as_str().unwrap())
@@ -639,7 +809,13 @@ async fn reverse_round_trip(
     );
     fs::create_dir_all(journal.parent().unwrap()).unwrap();
     fs::write(&journal, "unrelated Claude Code file").unwrap();
-    let removed = management(runner, &abort).await.unwrap();
+    let removed = if views.is_none() {
+        app_call(runner, source, harness_move::ABORT, json!({}))
+            .await
+            .unwrap()
+    } else {
+        management(runner, &abort).await.unwrap()
+    };
     assert_eq!(removed, json!({"aborted":true}));
     assert_eq!(
         fs::read_to_string(journal).unwrap(),
@@ -655,7 +831,24 @@ async fn reverse_round_trip(
         &json!({"result":removed}),
     );
 
-    let moved = management(runner, &translate).await.unwrap();
+    let (moved, list, checkpoint) = if views.is_none() {
+        let (moved, list) = app_translate(runner, source, &translate).await;
+        let checkpoint = app_install(
+            runner,
+            source,
+            moved["session_id_new"].as_str().unwrap(),
+            &list,
+        )
+        .await;
+        (moved, list, checkpoint)
+    } else {
+        let moved = management(runner, &translate).await.unwrap();
+        let list: Value =
+            serde_json::from_slice(&fs::read(moved["move_list"].as_str().unwrap()).unwrap())
+                .unwrap();
+        let checkpoint = list["tag_floor"].as_u64().unwrap();
+        (moved, list, checkpoint)
+    };
     let native = moved["session_id_new"].as_str().unwrap();
     assert_ne!(native, first_id);
     assert_ne!(native, original.identity.session);
@@ -664,8 +857,6 @@ async fn reverse_round_trip(
         "wire/translate-reply.json",
         &json!({"result":moved}),
     );
-    let list: Value =
-        serde_json::from_slice(&fs::read(moved["move_list"].as_str().unwrap()).unwrap()).unwrap();
     evidence(&mut samples, "move-list.json", &list);
     assert_eq!(list["session"]["harness"], "opencode2");
     write_reverse_evidence(&samples);
@@ -731,7 +922,14 @@ async fn reverse_round_trip(
     assert_eq!(started["started"], true);
     assert!(!pending(runner, &destination_ref));
     let refused = management(runner, &abort).await.unwrap_err();
-    assert_eq!(refused.code, "harness_move_committed");
+    assert_eq!(
+        refused.code,
+        if views.is_none() {
+            "harness_move_past_no_return"
+        } else {
+            "harness_move_committed"
+        }
+    );
     evidence(&mut samples, "wire/refused-committed.json", &json!(refused));
     frozen_reads(runner, source, "after-host-start", &mut samples).await;
     assert!(runner
@@ -789,7 +987,9 @@ async fn reverse_round_trip(
     evidence(&mut samples, "apps/read-destination-page.json", &before);
     write_reverse_evidence(&samples);
 
-    install_waiting_view(views, native, &list);
+    if let Some(views) = views {
+        install_waiting_view(views, native, &list);
+    }
     after_pages_below_cut(runner, &destination, &list).await;
     let accepted = call(
         runner,
@@ -815,15 +1015,31 @@ async fn reverse_round_trip(
         .filter(|message| message["role"] != "system")
         .cloned()
         .collect::<Vec<_>>();
-    let first_new_tag = list["tag_floor"].as_u64().unwrap() + 1;
-    assert_eq!(
-        conversation,
-        [
-            json!({"role":"user","content":SUMMARY}),
-            json!({"role":"assistant","content":format!("§{tag}§ {answer}")}),
-            json!({"role":"user","content":format!("§{first_new_tag}§ {BACK_PROMPT}")}),
-        ]
-    );
+    let first_new_tag = checkpoint + 1;
+    let tail_and_prompt = [
+        json!({"role":"assistant","content":format!("§{tag}§ {answer}")}),
+        json!({"role":"user","content":format!("§{first_new_tag}§ {BACK_PROMPT}")}),
+    ];
+    if views.is_none() {
+        assert!(conversation.ends_with(&tail_and_prompt), "{conversation:?}");
+        let summary = &conversation[..conversation.len() - 2];
+        assert!(
+            summary
+                .iter()
+                .any(|message| message["content"].to_string().contains(APP_SUMMARY)),
+            "{summary:?}"
+        );
+        assert!(!messages.to_string().contains("SYNTHETIC-MERGED-PERSON"));
+    } else {
+        assert_eq!(
+            conversation,
+            [
+                vec![json!({"role":"user","content":SUMMARY})],
+                tail_and_prompt.into()
+            ]
+            .concat()
+        );
+    }
     evidence(
         &mut samples,
         "apps/first-opencode-request-messages.json",

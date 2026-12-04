@@ -77,6 +77,9 @@ pub struct Views {
     /// of the first view and of the source's local move record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) translated_seed: Option<TranslatedSeed>,
+    /// The provider's first view, carried by a staged harness import until its first step.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) waiting_moved_view: Option<crate::moved_view::Waiting>,
     /// Where the session's window starts: the applied view's cut, once a step has
     /// seen the entry it ends at. `None` reads the whole transcript.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -778,6 +781,7 @@ impl Views {
             through: through.clone(),
             checkpoint,
         });
+        self.waiting_moved_view = None;
         // The accepted view's cut is in `entries`, so the window starts after it, above
         // the provider's checkpoint.
         if let Some(ordinal) = ordinal {

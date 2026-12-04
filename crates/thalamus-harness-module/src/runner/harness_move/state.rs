@@ -1,9 +1,10 @@
 //! Durable switch state on the existing agent-move cut and reply tables.
 
-use super::{Direction, Files, Translate, Value, TRANSLATE};
+use super::{Direction, Files, Translate, Value, FREEZE, INSTALL_VIEW, TRANSLATE};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::json;
+use std::collections::BTreeMap;
 use uuid::Uuid;
 
 // Older builds look up only forward moves and assume their output is a Claude Code journal.
@@ -11,10 +12,56 @@ const REVERSE: &str = "harness_move.translate.opencode2";
 
 pub(crate) fn owns_cut(tx: &Connection, cut_id: &str) -> rusqlite::Result<bool> {
     tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM runner_move_reply WHERE cut_id=?1 AND op IN (?2,?3))",
-        params![cut_id, TRANSLATE, REVERSE],
+        "SELECT EXISTS(SELECT 1 FROM runner_move_reply WHERE cut_id=?1 AND op IN (?2,?3,?4))",
+        params![cut_id, TRANSLATE, REVERSE, FREEZE],
         |row| row.get(0),
     )
+}
+
+pub(crate) fn active_holds(tx: &Connection) -> rusqlite::Result<BTreeMap<String, String>> {
+    tx.prepare("SELECT request, cut_id FROM runner_move_reply WHERE op=?1")?
+        .query_map([FREEZE], |row| Ok((decode(row)?, row.get(1)?)))?
+        .collect()
+}
+
+pub(super) fn hold_at_source(tx: &Connection, source: &str) -> rusqlite::Result<Option<String>> {
+    tx.query_row(
+        "SELECT cut_id FROM runner_move_reply WHERE op=?1 AND request=?2",
+        params![FREEZE, encode(&source)?],
+        |row| row.get(0),
+    )
+    .optional()
+}
+
+pub(super) fn hold(
+    tx: &Connection,
+    cut: &str,
+    refs: &cortexkit_role_agent_data::refs::Refs,
+    source: &str,
+) -> rusqlite::Result<()> {
+    // The full write fence would prevent an accepted turn from finishing. Record
+    // only intake closure until translate can take an idle cut.
+    tx.execute(
+        "INSERT INTO runner_move_cut VALUES (?1,?2,'none')",
+        params![cut, encode(refs)?],
+    )?;
+    tx.execute(
+        "INSERT INTO runner_move_reply VALUES (?1,?2,?3,'{}')",
+        params![cut, FREEZE, encode(&source)?],
+    )?;
+    Ok(())
+}
+
+pub(super) fn demote(tx: &Connection, intent: &Intent) -> rusqlite::Result<()> {
+    tx.execute(
+        "DELETE FROM runner_move_freeze WHERE cut_id=?1",
+        [intent.cut_id()],
+    )?;
+    tx.execute(
+        "DELETE FROM runner_move_reply WHERE cut_id=?1 AND op=?2",
+        params![intent.cut_id(), intent.op()],
+    )?;
+    Ok(())
 }
 
 pub(super) fn has_staging(tx: &Connection, id: Uuid) -> rusqlite::Result<bool> {
@@ -52,12 +99,12 @@ impl Intent {
         self.id.simple().to_string()
     }
     pub(super) fn new(
+        id: Uuid,
         source: &crate::runner::SessionRecord,
         direction: Direction,
         setup: super::Setup,
         session_name: Option<String>,
     ) -> Result<Self, super::Refusal> {
-        let id = Uuid::new_v4();
         let folder = source.project_root.clone();
         let claude_project = if direction == Direction::ToClaude {
             let project =
@@ -152,6 +199,14 @@ pub(in crate::runner) struct Ready {
     pub(super) numbers: super::Numbers,
     pub(super) tag_floor: u64,
     pub(super) import_may_have_reached_host: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) list_info: Option<ListInfo>,
+}
+
+#[derive(Clone, Deserialize, Serialize)]
+pub(super) struct ListInfo {
+    pub messages: u64,
+    pub bytes: u64,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -261,18 +316,22 @@ pub(in crate::runner) fn admission(
         }
         _ => return Ok(None),
     };
-    Ok(record
-        .filter(|record| record.intent.destination == reference)
-        .map(|record| {
-            (
-                record.intent,
-                if matches!(record.phase, Phase::Pending) {
-                    record.ready
-                } else {
-                    None
-                },
-            )
-        }))
+    let Some(record) = record.filter(|record| record.intent.destination == reference) else {
+        return Ok(None);
+    };
+    let cut = record.intent.cut_id();
+    let held = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runner_move_reply WHERE cut_id=?1 AND op=?2)",
+        params![cut, FREEZE],
+        |row| row.get::<_, bool>(0),
+    )?;
+    let ready =
+        if matches!(record.phase, Phase::Pending) && (!held || has_installed_view(tx, &cut)?) {
+            record.ready
+        } else {
+            None
+        };
+    Ok(Some((record.intent, ready)))
 }
 
 pub(in crate::runner) fn seed(
@@ -307,6 +366,43 @@ pub(super) fn begin(tx: &Connection, intent: &Intent, request: &Translate) -> ru
                 ready: None
             })?,
         ],
+    )?;
+    Ok(())
+}
+
+pub(super) fn same_request(
+    tx: &Connection,
+    intent: &Intent,
+    request: &Translate,
+) -> rusqlite::Result<bool> {
+    tx.query_row(
+        "SELECT request=?3 FROM runner_move_reply WHERE cut_id=?1 AND op=?2",
+        params![intent.cut_id(), intent.op(), encode(request)?],
+        |row| row.get(0),
+    )
+}
+
+pub(super) fn installed_view(tx: &Connection, cut: &str) -> rusqlite::Result<Option<Value>> {
+    tx.query_row(
+        "SELECT request FROM runner_move_reply WHERE cut_id=?1 AND op=?2",
+        params![cut, INSTALL_VIEW],
+        decode,
+    )
+    .optional()
+}
+
+pub(super) fn has_installed_view(tx: &Connection, cut: &str) -> rusqlite::Result<bool> {
+    tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM runner_move_reply WHERE cut_id=?1 AND op=?2)",
+        params![cut, INSTALL_VIEW],
+        |row| row.get(0),
+    )
+}
+
+pub(super) fn install_view(tx: &Connection, cut: &str, receipt: &Value) -> rusqlite::Result<()> {
+    tx.execute(
+        "INSERT INTO runner_move_reply VALUES (?1,?2,?3,'{}')",
+        params![cut, INSTALL_VIEW, encode(receipt)?],
     )?;
     Ok(())
 }

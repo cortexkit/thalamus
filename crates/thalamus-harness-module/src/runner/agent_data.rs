@@ -233,6 +233,12 @@ impl Runner {
             )
         {
             let reference = binding.session_ref()?;
+            if matches!(
+                method,
+                ops::SESSION_SEND | HOST_START_EXTENSION | ops::SESSION_USER_COMMAND
+            ) {
+                return self.check_move_intake(&reference);
+            }
             if let Err(refusal) = self.check_move_write(&reference) {
                 if method != ops::SESSION_RELEASE
                     || !self.is_committed_harness_source(&reference)?
@@ -246,6 +252,14 @@ impl Runner {
 
     pub(crate) fn check_move_write(&self, reference: &str) -> Result<(), Refusal> {
         self.store.cuts.gate.check(reference).map_err(Into::into)
+    }
+
+    pub(crate) fn check_move_intake(&self, reference: &str) -> Result<(), Refusal> {
+        self.store
+            .cuts
+            .gate
+            .check_intake(reference)
+            .map_err(Into::into)
     }
 
     pub(crate) fn check_move_write_code(&self, reference: &str) -> Result<(), &'static str> {

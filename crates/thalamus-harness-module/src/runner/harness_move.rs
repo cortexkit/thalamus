@@ -1,5 +1,6 @@
 //! Translate a frozen head into a pending admission on another harness.
 
+mod app;
 mod files;
 mod mapping;
 mod move_in;
@@ -17,13 +18,16 @@ use super::{
     Refusal, Runner, SessionRecord,
 };
 use crate::{agent_data::cuts, claude_code, neutral::views::Moved, opencode2, runner_snapshot};
-use cortexkit_role_agent_data::refs::{is_session_ref, Ref};
+#[cfg(test)]
+pub(crate) use app::test_moved_view_receipt;
+pub(crate) use app::{admit, serve_route};
+use cortexkit_role_agent_data::refs::{is_session_ref, Ref, Refs};
 use files::Files;
 use move_in::{MoveIn, Setup};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-pub(crate) use state::owns_cut;
+pub(crate) use state::{active_holds, owns_cut};
 use state::{Intent, Phase};
 use std::{
     collections::{BTreeMap, HashMap},
@@ -36,6 +40,9 @@ use uuid::Uuid;
 
 pub(crate) const TRANSLATE: &str = "harness_move.translate";
 pub(crate) const ABORT: &str = "harness_move.abort";
+pub(crate) const FREEZE: &str = "harness_move.freeze";
+pub(crate) const LIST_PAGE: &str = "harness_move.list_page";
+pub(crate) const INSTALL_VIEW: &str = "harness_move.install_view";
 const SOURCE_PAGE: usize = 16;
 const SOURCE_PAGE_BYTES: usize = 64 * 1024 * 1024;
 const STAGING_BUDGET: std::time::Duration = std::time::Duration::from_secs(300);
@@ -124,25 +131,19 @@ pub(crate) fn operation(bytes: &[u8]) -> Option<&'static str> {
     match serde_json::from_slice::<Method<'_>>(bytes).ok()?.method {
         TRANSLATE => Some(TRANSLATE),
         ABORT => Some(ABORT),
+        FREEZE => Some(FREEZE),
+        LIST_PAGE => Some(LIST_PAGE),
+        INSTALL_VIEW => Some(INSTALL_VIEW),
         _ => None,
     }
 }
 
-pub(crate) fn admit(
-    method: &str,
-    principal: Option<&subc_protocol::Principal>,
-    scoped: bool,
-) -> Result<(), Refusal> {
-    if method == ABORT
-        && matches!(principal, Some(subc_protocol::Principal::Reserved { module_id }) if module_id == "prefrontal")
-    {
-        return Ok(());
-    }
-    crate::agent_streams::admit_operator(method, principal, scoped)
-        .map_err(|(code, message)| Refusal::new(code, &message, None))
+#[cfg(test)]
+pub(crate) async fn serve(runner: &Runner, bytes: &[u8]) -> Result<Value, Refusal> {
+    serve_operator(runner, bytes).await
 }
 
-pub(crate) async fn serve(runner: &Runner, bytes: &[u8]) -> Result<Value, Refusal> {
+async fn serve_operator(runner: &Runner, bytes: &[u8]) -> Result<Value, Refusal> {
     let body: Body = serde_json::from_slice(bytes).map_err(invalid)?;
     match body.method.as_str() {
         TRANSLATE => {
@@ -169,6 +170,14 @@ fn invalid_session_name(message: &str) -> Refusal {
 
 fn destination_held() -> Refusal {
     Refusal::new("held", "the destination session name is already held", None)
+}
+
+fn moving() -> Refusal {
+    Refusal::new(
+        "session_moving",
+        "Another harness move is already open for this chat.",
+        None,
+    )
 }
 
 fn unavailable(why: impl std::fmt::Display) -> Refusal {
@@ -269,6 +278,17 @@ fn source_ref(reference: &str) -> Result<(), Refusal> {
     }
 }
 
+fn source_refs(reference: &str, harness: &str) -> rusqlite::Result<Refs> {
+    let kind = crate::agent_data::REF_KINDS
+        .iter()
+        .find(|(candidate, _)| *candidate == harness)
+        .map(|(_, kind)| *kind)
+        .ok_or(rusqlite::Error::InvalidQuery)?;
+    vec![Ref::new(kind, reference)]
+        .try_into()
+        .map_err(|_| rusqlite::Error::InvalidQuery)
+}
+
 struct Head {
     session: SessionRecord,
     first: u64,
@@ -345,6 +365,16 @@ pub(in crate::runner) use state::{
 };
 
 impl Runner {
+    #[cfg(test)]
+    pub(crate) fn test_move_artifacts(&self, reference: &str) -> Value {
+        let (intent, _, _) = self
+            .store
+            .read(reference, |tx| state::at_source(tx.tx, reference))
+            .unwrap()
+            .unwrap();
+        intent.answer(&Files::new(self.move_root().unwrap(), &intent))
+    }
+
     pub(super) fn is_committed_harness_source(
         &self,
         reference: &str,
@@ -375,6 +405,7 @@ impl Runner {
             })
             .map_err(unavailable)?;
         self.store.cuts.gate.thaw(&cut, [reference]);
+        self.store.cuts.gate.lift_hold(&cut, reference);
         Ok(())
     }
 
@@ -501,6 +532,10 @@ impl Runner {
     }
 
     async fn translate(&self, request: Translate) -> Result<Value, Refusal> {
+        self.translate_for(request, false).await
+    }
+
+    async fn translate_for(&self, request: Translate, app: bool) -> Result<Value, Refusal> {
         source_ref(&request.session_ref)?;
         let direction = Direction::for_target(&request.to)?;
         let destination = match (direction, request.session_name.as_deref()) {
@@ -550,25 +585,42 @@ impl Runner {
         }
         let reference = &request.session_ref;
         let _source = self.send_gate(reference).await;
-        let (source, recorded) = self.store.read(reference, |tx| {
+        let (source, recorded, hold) = self.store.read(reference, |tx| {
             // Validate a caller-named move's source before waiting for a second
             // send gate. A Claude route cannot also be its OpenCode source.
             let source = destination
                 .as_ref()
                 .map(|_| Head::read(tx, direction))
                 .transpose()?;
-            Ok((source, state::at_source(tx.tx, reference)?.is_some()))
+            Ok((
+                source,
+                state::at_source(tx.tx, reference)?.is_some(),
+                state::hold_at_source(tx.tx, reference)?,
+            ))
         })?;
         if let Some(head) = source {
             head?;
         }
+        if app && hold.is_none() {
+            return Err(if recorded {
+                moving()
+            } else {
+                Refusal::new(
+                    "harness_move_not_frozen",
+                    "freeze the old chat before translating it",
+                    None,
+                )
+            });
+        }
+        if !app && hold.is_some() {
+            return Err(moving());
+        }
         if !recorded {
             // Observation can normally deliver queued work. Refuse work the store
             // already knows about rather than starting it while taking the cut.
-            if let Some(refusal) = self
-                .store
-                .snapshot(reference, |tx| self.busy_translation(tx.tx, reference))?
-            {
+            if let Some(refusal) = self.store.snapshot(reference, |tx| {
+                self.busy_translation(tx.tx, reference, hold.as_deref())
+            })? {
                 return Err(refusal);
             }
             let mut guard = Some(self.lock(reference).await);
@@ -581,7 +633,8 @@ impl Runner {
             Some(destination) => Some(self.send_gate(destination).await),
             None => None,
         };
-        let (head, intent, phase, ready) = self.freeze_translation(direction, &request)?;
+        let (head, intent, phase, ready) =
+            self.freeze_translation_for(direction, &request, hold.as_deref())?;
         let _destination = match named_gate {
             Some(gate) => gate,
             None => self.send_gate(&intent.destination).await,
@@ -589,6 +642,9 @@ impl Runner {
         let files = Files::new(root, &intent);
         let ready = match phase {
             Phase::Pending | Phase::Committed => {
+                if app {
+                    return app::translation_answer(&intent, ready.as_ref());
+                }
                 files.clear_staging()?;
                 return Ok(intent.answer(&files));
             }
@@ -605,16 +661,38 @@ impl Runner {
                     .await?
             }
         };
-        self.publish_translation(&head, &files, &intent, &ready)
-            .await?;
+        if let Err(refusal) = self
+            .publish_translation(&head, &files, &intent, &ready)
+            .await
+        {
+            if app && refusal.code == "harness_move_destination_not_fresh" {
+                self.remove_translation(reference, &files, &intent, Some(&ready), true)
+                    .await?;
+            }
+            return Err(refusal);
+        }
         files.clear_staging()?;
-        Ok(intent.answer(&files))
+        if app {
+            app::translation_answer(&intent, Some(&ready))
+        } else {
+            Ok(intent.answer(&files))
+        }
     }
 
+    #[cfg(test)]
     fn freeze_translation(
         &self,
         direction: Direction,
         request: &Translate,
+    ) -> Result<(Head, Intent, Phase, Option<Ready>), Refusal> {
+        self.freeze_translation_for(direction, request, None)
+    }
+
+    fn freeze_translation_for(
+        &self,
+        direction: Direction,
+        request: &Translate,
+        hold: Option<&str>,
     ) -> Result<(Head, Intent, Phase, Option<Ready>), Refusal> {
         let reference = &request.session_ref;
         let cuts = &self.store.cuts;
@@ -625,10 +703,16 @@ impl Runner {
                     Ok(head) => head,
                     Err(refusal) => return Ok(Err(refusal)),
                 };
+                let recorded = state::at_source(tx, reference)?;
+                if let Some((intent, _, _)) = &recorded {
+                    if hold.is_some() && !state::same_request(tx, intent, request)? {
+                        return Ok(Err(moving()));
+                    }
+                }
                 if let Some(refusal) = head.through_refusal(request.through_mid.as_deref()) {
                     return Ok(Err(refusal));
                 }
-                if let Some((intent, phase, ready)) = state::at_source(tx, reference)? {
+                if let Some((intent, phase, ready)) = recorded {
                     if intent.setup.model != request.model {
                         return Ok(Err(recorded_model_mismatch()));
                     }
@@ -637,7 +721,7 @@ impl Runner {
                     }
                     return Ok(Ok((head, intent, phase, ready, None)));
                 }
-                if let Some(refusal) = self.busy_translation(tx, reference)? {
+                if let Some(refusal) = self.busy_translation(tx, reference, hold)? {
                     return Ok(Err(refusal));
                 }
                 let Some(native) = &head.session.launch.native_id else {
@@ -650,6 +734,10 @@ impl Runner {
                     Err(refusal) => return Ok(Err(refusal)),
                 };
                 let intent = match Intent::new(
+                    hold.map(Uuid::parse_str)
+                        .transpose()
+                        .map_err(|_| rusqlite::Error::InvalidQuery)?
+                        .unwrap_or_else(Uuid::new_v4),
                     &head.session,
                     direction,
                     setup,
@@ -659,7 +747,11 @@ impl Runner {
                     Err(refusal) => return Ok(Err(refusal)),
                 };
                 if state::destination_held(tx, direction, &intent.destination)? {
-                    return Ok(Err(destination_held()));
+                    let mut refusal = destination_held();
+                    if hold.is_some() {
+                        refusal.code = "harness_move_destination_not_fresh".into();
+                    }
+                    return Ok(Err(refusal));
                 }
                 if intent.native() == head.session.session {
                     return Ok(Err(Refusal::new(
@@ -672,19 +764,15 @@ impl Runner {
                 let reservation = match cuts.gate.reserve(&cut, &[reference]) {
                     Ok(reservation) => reservation,
                     Err(blocked) => {
-                        let (code, text) =
+                        let (mut code, text) =
                             reason(Some(blocked[0].1), None).expect("blocked reserve has a reason");
+                        if hold.is_some() && code != "session_moving" {
+                            code = "session_busy";
+                        }
                         return Ok(Err(Refusal::new(code, text, None)));
                     }
                 };
-                let kind = crate::agent_data::REF_KINDS
-                    .iter()
-                    .find(|(harness, _)| *harness == direction.source())
-                    .map(|(_, kind)| *kind)
-                    .expect("translation source has an agent-data ref kind");
-                let refs = vec![Ref::new(kind, reference.as_str())]
-                    .try_into()
-                    .map_err(|_| rusqlite::Error::InvalidQuery)?;
+                let refs = source_refs(reference, direction.source())?;
                 cuts::begin(
                     tx,
                     &cut,
@@ -709,11 +797,17 @@ impl Runner {
         &self,
         tx: &Connection,
         reference: &str,
+        hold: Option<&str>,
     ) -> rusqlite::Result<Option<Refusal>> {
         let (durable, run) = durable_reason(tx, reference)?;
         Ok(
-            reason(self.store.cuts.gate.blocked(reference, None), durable).map(
+            reason(self.store.cuts.gate.blocked(reference, hold), durable).map(
                 |(code, message)| {
+                    let code = if hold.is_some() && code != "session_moving" {
+                        "session_busy"
+                    } else {
+                        code
+                    };
                     Refusal::new(code, message, run.map(|run_id| json!({"run_id": run_id})))
                 },
             ),
@@ -739,7 +833,7 @@ impl Runner {
                 false
             };
             let busy = if existing.is_none() {
-                self.busy_translation(tx.tx, reference)?
+                self.busy_translation(tx.tx, reference, None)?
             } else {
                 None
             };
@@ -857,13 +951,17 @@ impl Runner {
             Ok(ready) => Ok(ready),
             Err(mut refusal) => {
                 if self
-                    .remove_translation(reference, files, intent, None)
+                    .remove_translation(reference, files, intent, None, true)
                     .await
                     .is_ok()
                 {
                     refusal
                         .message
-                        .push_str("; nothing was published or sent and the source was thawed");
+                        .push_str(if self.check_move_intake(reference).is_err() {
+                            "; nothing was published or sent, and the old chat is still frozen"
+                        } else {
+                            "; nothing was published or sent and the source was thawed"
+                        });
                 } else {
                     refusal.message.push_str("; nothing was published or sent, but the source could not be thawed; retry harness_move.abort");
                 }
@@ -926,9 +1024,14 @@ impl Runner {
             .newest
             .clone()
             .expect("the translated tail was checked");
-        self.store.read(reference, |tx| {
-            translated.list.messages.collect_facts(tx.tx, reference)
+        let app_move = self.store.read(reference, |tx| {
+            translated.list.messages.collect_facts(tx.tx, reference)?;
+            Ok(state::hold_at_source(tx.tx, reference)?.is_some())
         })?;
+        let messages = app_move
+            .then(|| translated.list.messages.message_count())
+            .transpose()
+            .map_err(unavailable)?;
         let move_in = MoveIn::new(
             self,
             &head.session,
@@ -940,6 +1043,15 @@ impl Runner {
         .await;
         files::persist(file, &files.staged_file)?;
         files::write(&files.staged_list, &move_in)?;
+        let list_info = messages
+            .map(|messages| {
+                std::fs::metadata(&files.staged_list).map(|file| state::ListInfo {
+                    messages,
+                    bytes: file.len(),
+                })
+            })
+            .transpose()
+            .map_err(unavailable)?;
         drop(move_in);
         crate::private_fs::open_regular(&files.spool)
             .and_then(|file| file.sync_all())
@@ -956,6 +1068,7 @@ impl Runner {
             numbers,
             tag_floor: floor,
             import_may_have_reached_host: false,
+            list_info,
         })
     }
 
@@ -1121,19 +1234,42 @@ impl Runner {
             .map_err(unavailable)
     }
 
-    /// Abort is safe until scoped `harness.host_start` consumes the pending import.
-    /// From then on the controller rolls forward by retrying `session.adopt`.
+    /// Abort is safe only while the old chat can resume using its own memory.
     async fn abort_translation(&self, request: Abort) -> Result<Value, Refusal> {
         let reference = &request.session_ref;
         source_ref(reference)?;
         let _source = self.send_gate(reference).await;
-        let Some((intent, phase, ready)) = self
-            .store
-            .read(reference, |tx| state::at_source(tx.tx, reference))?
-        else {
+        let (recorded, hold) = self.store.read(reference, |tx| {
+            Ok((
+                state::at_source(tx.tx, reference)?,
+                state::hold_at_source(tx.tx, reference)?,
+            ))
+        })?;
+        let Some((intent, phase, ready)) = recorded else {
+            if let Some(cut) = hold {
+                self.store
+                    .cuts
+                    .db
+                    .with_conn_fenced(|tx| {
+                        tx.execute("DELETE FROM runner_move_cut WHERE cut_id=?1", [&cut])?;
+                        Ok(())
+                    })
+                    .map_err(unavailable)?;
+                self.store.cuts.gate.lift_hold(&cut, reference);
+                return Ok(json!({"aborted": true}));
+            }
             return Ok(json!({"aborted": false}));
         };
         let _destination = self.send_gate(&intent.destination).await;
+        if self.store.read(reference, |tx| {
+            state::has_installed_view(tx.tx, &intent.cut_id())
+        })? {
+            return Err(Refusal::new(
+                "harness_move_past_no_return",
+                "The chat's memory has moved. Finish setting up the new chat instead.",
+                None,
+            ));
+        }
         if matches!(phase, Phase::Committed) || self.session(&intent.destination)?.is_some() {
             return Err(Refusal::new(
                 "harness_move_committed",
@@ -1142,7 +1278,7 @@ impl Runner {
             ));
         }
         let files = Files::new(self.move_root()?, &intent);
-        self.remove_translation(reference, &files, &intent, ready.as_ref())
+        self.remove_translation(reference, &files, &intent, ready.as_ref(), false)
             .await?;
         Ok(json!({"aborted": true}))
     }
@@ -1153,6 +1289,7 @@ impl Runner {
         files: &Files,
         intent: &Intent,
         ready: Option<&Ready>,
+        preserve_hold: bool,
     ) -> Result<(), Refusal> {
         let cut = intent.cut_id();
         self.store
@@ -1182,18 +1319,27 @@ impl Runner {
             }
             tokio::task::yield_now().await;
         }
-        self.store
+        let demoted = self
+            .store
             .cuts
             .db
             .with_conn_fenced(|tx| {
                 runner_snapshot::abort(tx, &intent.destination)
                     .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
                 crate::agent_data::fences::remove(tx, &cut)?;
-                tx.execute("DELETE FROM runner_move_cut WHERE cut_id=?1", [&cut])?;
-                Ok(())
+                let keep = preserve_hold && state::hold_at_source(tx, reference)?.is_some();
+                if keep {
+                    state::demote(tx, intent)?;
+                } else {
+                    tx.execute("DELETE FROM runner_move_cut WHERE cut_id=?1", [&cut])?;
+                }
+                Ok(keep)
             })
             .map_err(unavailable)?;
         self.store.cuts.gate.thaw(&cut, [reference]);
+        if !demoted {
+            self.store.cuts.gate.lift_hold(&cut, reference);
+        }
         Ok(())
     }
 }

@@ -24,6 +24,10 @@ pub(super) struct Seal {
 }
 
 impl Seal {
+    pub fn sha256(&self) -> &str {
+        &self.digest
+    }
+
     pub fn record(path: &Path, deadline: Instant) -> Result<Self, Refusal> {
         let file = crate::private_fs::open_regular(path).map_err(unavailable)?;
         Ok(Self {

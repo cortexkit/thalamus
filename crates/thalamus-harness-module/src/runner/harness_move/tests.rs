@@ -13,6 +13,8 @@ use crate::runner::{
 };
 use std::collections::BTreeMap;
 
+mod app_flow;
+
 fn user(text: &str) -> Value {
     json!({"type":"user", "text":text, "time":{"created":1000}})
 }
@@ -418,39 +420,46 @@ fn harness_move_keeps_only_anthropic_signed_reasoning_and_writes_images_inline()
 }
 
 #[test]
-fn harness_move_management_admits_only_the_operator_and_prefrontal_abort() {
+fn harness_move_management_binds_modules_to_the_old_chat_and_keeps_the_operator_route() {
     use subc_protocol::Principal;
-    let prefrontal = Principal::Reserved {
-        module_id: "prefrontal".into(),
-    };
+    let binding = owner();
+    let prefrontal = binding.principal.as_ref().unwrap();
     let unrelated = Principal::Reserved {
         module_id: "some-module".into(),
     };
     for method in [TRANSLATE, ABORT] {
-        assert!(admit(method, Some(&Principal::Direct), false).is_ok());
+        assert!(admit(method, Some(&Principal::Direct), false, None).is_ok());
         assert_eq!(
-            admit(method, Some(&Principal::Direct), true)
+            admit(method, Some(&Principal::Direct), true, Some(&binding))
                 .unwrap_err()
                 .code,
             "caller_forbidden"
         );
         assert_eq!(
-            admit(method, Some(&unrelated), false).unwrap_err().code,
+            admit(method, Some(&unrelated), false, Some(&binding))
+                .unwrap_err()
+                .code,
             "caller_forbidden"
         );
         assert_eq!(
-            admit(method, None, false).unwrap_err().code,
+            admit(method, None, false, Some(&binding)).unwrap_err().code,
             "caller_forbidden"
         );
     }
-    assert_eq!(
-        admit(TRANSLATE, Some(&prefrontal), false).unwrap_err().code,
-        "caller_forbidden"
-    );
-    assert!(admit(ABORT, Some(&prefrontal), true).is_ok());
+    for method in [FREEZE, TRANSLATE, INSTALL_VIEW, ABORT] {
+        assert!(
+            matches!(admit(method, Some(prefrontal), true, Some(&binding)), Ok(app::Route::Session(reference)) if reference == binding.session_ref().unwrap())
+        );
+        assert_eq!(
+            admit(method, Some(prefrontal), false, None)
+                .unwrap_err()
+                .code,
+            "transient"
+        );
+    }
     record_refusal(
         "caller_forbidden",
-        &admit(TRANSLATE, Some(&prefrontal), false).unwrap_err(),
+        &admit(TRANSLATE, Some(&unrelated), false, Some(&binding)).unwrap_err(),
     );
     assert_eq!(
         operation(br#"{"method":"harness_move.abort","params":{}}"#),
@@ -687,6 +696,7 @@ async fn harness_move_abort_requires_opencode_only_after_import_may_have_reached
             numbers: None,
             tag_floor: 0,
             import_may_have_reached_host: ambiguous,
+            list_info: None,
         };
         assert_eq!(head.session.harness, HARNESS);
         f.store
@@ -826,6 +836,15 @@ async fn source(active: bool) -> (Fixture, Binding, Translate) {
 
 async fn source_in(direction: Direction, active: bool) -> (Fixture, Binding, Translate) {
     let f = crate::runner::stand_in::fixture_for(direction.source());
+    source_with_fixture(direction, active, f, true).await
+}
+
+async fn source_with_fixture(
+    direction: Direction,
+    active: bool,
+    f: Fixture,
+    compaction: bool,
+) -> (Fixture, Binding, Translate) {
     let mut binding = owner();
     binding.identity = subc_protocol::BindIdentity::new(direction.source(), "s1");
     binding.set_folder(f._dir.path().to_str().unwrap());
@@ -840,8 +859,9 @@ async fn source_in(direction: Direction, active: bool) -> (Fixture, Binding, Tra
     }
     let mut record = f.runner.session(&reference).unwrap().unwrap();
     record.launch.agent = Some("synthetic-agent".into());
-    record.compaction =
-        Some(serde_json::from_value(json!({"provider":"magic-context","preset":"head"})).unwrap());
+    if compaction {
+        record.compaction = Some(fake_compaction());
+    }
     f.runner
         .store
         .write(&reference, |tx| {
@@ -879,6 +899,10 @@ async fn source_in(direction: Direction, active: bool) -> (Fixture, Binding, Tra
             dry_run: false,
         },
     )
+}
+
+fn fake_compaction() -> crate::neutral::session::Item {
+    serde_json::from_value(json!({"provider":"magic-context","preset":"head"})).unwrap()
 }
 
 fn target_model() -> move_in::Model {
@@ -1084,7 +1108,7 @@ async fn harness_move_reverse_seeds_part_numbers_without_claiming_intake() {
     let (f, _, request) = source(false).await;
     let session = f.runner.session(&request.session_ref).unwrap().unwrap();
     let setup = Setup::source(&session, &request.model).unwrap();
-    let intent = Intent::new(&session, Direction::ToOpenCode, setup, None).unwrap();
+    let intent = Intent::new(Uuid::new_v4(), &session, Direction::ToOpenCode, setup, None).unwrap();
     let newest = "msg_still_in_the_host";
     let ready = Ready {
         journal: files::Seal::default(),
@@ -1099,6 +1123,7 @@ async fn harness_move_reverse_seeds_part_numbers_without_claiming_intake() {
         numbers: Some((19, 19)),
         tag_floor: 19,
         import_may_have_reached_host: false,
+        list_info: None,
     };
     f.runner.store.cuts.db.with_conn_fenced(|tx| {
         let args = rusqlite::params![intent.destination, newest];
@@ -1133,7 +1158,7 @@ async fn harness_move_computer_snapshot_preserves_a_viewed_translated_tail() {
         .unwrap()
         .unwrap();
     let setup = Setup::source(&session, &request.model).unwrap();
-    let intent = Intent::new(&session, Direction::ToOpenCode, setup, None).unwrap();
+    let intent = Intent::new(Uuid::new_v4(), &session, Direction::ToOpenCode, setup, None).unwrap();
     let reference = &intent.destination;
     session.session = intent.native();
     session.lineage = format!("lin_move_{}", intent.id.simple());
@@ -1153,6 +1178,7 @@ async fn harness_move_computer_snapshot_preserves_a_viewed_translated_tail() {
         numbers: Some((19, 19)),
         tag_floor: 19,
         import_may_have_reached_host: false,
+        list_info: None,
     };
     let base = WindowBase {
         through: cut.into(),

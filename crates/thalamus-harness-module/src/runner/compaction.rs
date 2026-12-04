@@ -2411,13 +2411,10 @@ impl Runner {
         Ok(Some(step))
     }
 
-    /// Install the first view of a session moved here from another host, if one waits
-    /// for it in the module's moved-views folder (`install-moved-view` puts it there):
-    /// checked as `session.apply_view` checks a view, then applied with the numbering
-    /// checkpoint its provider gave, and the waiting file removed. A session that already
-    /// holds its moved view only has a leftover file removed. A view that is refused stays
-    /// waiting, and the step is refused, so the moved history never reaches the model
-    /// uncompacted.
+    /// Apply the provider's first view and numbering checkpoint before rendering a moved
+    /// session. The view waits in the imported state, or in the operator's moved-views
+    /// folder. A refusal leaves it waiting and stops the step, so the old history never
+    /// reaches the model uncompacted.
     async fn install_moved_view(
         &self,
         session_ref: &str,
@@ -2427,18 +2424,32 @@ impl Runner {
         let compaction = self
             .compaction()
             .ok_or_else(|| unavailable("this module holds no compaction state"))?;
-        let Some(dir) = &compaction.moved_views else {
-            return Ok(());
+        let translated_views = session
+            .lineage
+            .starts_with("lin_move_")
+            .then(|| compaction.sessions.views(session_ref).map_err(unavailable))
+            .transpose()?;
+        let stored_waiting = translated_views
+            .as_ref()
+            .and_then(|views| views.waiting_moved_view.as_ref());
+        let waiting = match (stored_waiting, &compaction.moved_views) {
+            (Some(waiting), _) => waiting.clone(),
+            (None, Some(dir)) => {
+                match crate::moved_view::waiting(dir, &session.session).map_err(unavailable)? {
+                    Some(waiting) => waiting,
+                    None => return Ok(()),
+                }
+            }
+            (None, None) => return Ok(()),
         };
-        let Some(waiting) =
-            crate::moved_view::waiting(dir, &session.session).map_err(unavailable)?
-        else {
-            return Ok(());
+        let from_store = stored_waiting.is_some();
+        let views = match translated_views {
+            Some(views) => views,
+            None => compaction
+                .sessions
+                .views(session_ref)
+                .map_err(unavailable)?,
         };
-        let views = compaction
-            .sessions
-            .views(session_ref)
-            .map_err(unavailable)?;
         let translated = self.store.read(session_ref, |tx| {
             super::harness_move::seed(tx.tx, session_ref, &session.lineage)
         })?;
@@ -2544,9 +2555,13 @@ impl Runner {
             tracing::info!(target: "runner", session = %session_ref, version,
                 checkpoint = waiting.tag_checkpoint, "installed a moved session's first view");
         }
-        if let Err(error) = crate::moved_view::remove(dir, &session.session) {
-            tracing::warn!(target: "runner", session = %session_ref, %error,
-                "an installed moved view's file was not removed; removed at the next step");
+        if !from_store {
+            if let Some(dir) = &compaction.moved_views {
+                if let Err(error) = crate::moved_view::remove(dir, &session.session) {
+                    tracing::warn!(target: "runner", session = %session_ref, %error,
+                        "an installed moved view's file was not removed; removed at the next step");
+                }
+            }
         }
         Ok(())
     }

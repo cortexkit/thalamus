@@ -2355,29 +2355,42 @@ async fn serve_control<R: AsyncRead + Unpin>(
                         });
                         continue;
                     }
-                    if let Some(operation) = (frame.body.len() <= MAX_REQUEST_BYTES)
+                    if let Some(operation) = (!frame.header.flags.is_binary())
                         .then(|| crate::runner::harness_move::operation(&frame.body))
                         .flatten()
+                        .filter(|op| frame.body.len() <= MAX_REQUEST_BYTES || *op == crate::runner::harness_move::INSTALL_VIEW)
                     {
                         let principal = binding.as_ref().and_then(|(principal, ..)| principal.as_ref());
                         let scoped = binding.as_ref().is_some_and(|(_, _, stamp, _)| stamp.is_some());
-                        if let Err(refusal) = crate::runner::harness_move::admit(operation, principal, scoped) {
-                            send(tx, refusal_frame(&frame, &refusal)?).await?;
-                            continue;
-                        }
+                        let move_binding = binding.as_ref().and_then(|(principal, _, stamp, identity)| {
+                            Some(crate::runner::Binding {
+                                principal: principal.clone(),
+                                identity: identity.clone()?,
+                                stamp: stamp.clone(),
+                                role_versions: None,
+                            })
+                        });
+                        let route = match crate::runner::harness_move::admit(operation, principal, scoped, move_binding.as_ref()) {
+                            Ok(route) => route,
+                            Err(refusal) => {
+                                send(tx, refusal_frame(&frame, &refusal)?).await?;
+                                continue;
+                            }
+                        };
+                        let install = operation == crate::runner::harness_move::INSTALL_VIEW;
                         while event_jobs.try_join_next().is_some() {}
                         if event_jobs.len() >= QUEUE_CAPACITY {
-                            send(tx, error(&frame, "busy", "bounded query queue full")?).await?;
+                            send(tx, error(&frame, if install { "transient" } else { "busy" }, "bounded query queue full")?).await?;
                             continue;
                         }
                         let (runner, egress) = (serving.clone(), tx.clone());
                         event_jobs.spawn(async move {
                             let response = match served_once_started(runner).await {
-                                Ok((runner, _, _)) => match crate::runner::harness_move::serve(&runner, &frame.body).await {
+                                Ok((runner, _, _)) => match crate::runner::harness_move::serve_route(&runner, route, &frame.body).await {
                                     Ok(result) => reply(&frame, FrameType::Response, serde_json::json!({"result": result})),
                                     Err(refusal) => refusal_frame(&frame, &refusal),
                                 },
-                                Err(why) => error(&frame, "unavailable", &why),
+                                Err(why) => error(&frame, if install { "transient" } else { "unavailable" }, &why),
                             };
                             if let Ok(response) = response {
                                 let _ = send(&egress, response).await;

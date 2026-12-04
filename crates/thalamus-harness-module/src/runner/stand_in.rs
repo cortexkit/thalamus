@@ -1124,6 +1124,14 @@ pub(crate) fn fixture() -> Fixture {
 }
 
 pub(crate) fn fixture_for(harness: &'static str) -> Fixture {
+    fixture_with_hosts(harness, &[harness])
+}
+
+pub(crate) fn fixture_for_harness_move(harness: &'static str, target: &'static str) -> Fixture {
+    fixture_with_hosts(harness, &[harness, target])
+}
+
+fn fixture_with_hosts(harness: &'static str, hosts: &[&str]) -> Fixture {
     let dir = tempfile::tempdir().unwrap();
     let (store, ledger) = crate::tests::open(&dir.path().join("store.db"));
     let provider = FakeProvider::with_modules(&["aft", "prefrontal-core", "magic-context"]);
@@ -1139,7 +1147,10 @@ pub(crate) fn fixture_for(harness: &'static str) -> Fixture {
             &host,
             &provider,
             &clock,
-            BTreeMap::from([(harness.to_owned(), host.clone() as Arc<dyn host::Host>)]),
+            hosts
+                .iter()
+                .map(|&name| (name.to_owned(), host.clone() as Arc<dyn host::Host>))
+                .collect(),
         ),
         host,
         provider,
