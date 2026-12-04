@@ -222,6 +222,14 @@ jobs:
         if: ${{ !cancelled() }}
         run: python3 probes/no_duplicate_subc.py
 
+      - name: Runner does not import concrete host modules
+        if: ${{ !cancelled() }}
+        run: python3 probes/runner_host_boundary.py
+
+      - name: Runner host boundary rule tests
+        if: ${{ !cancelled() }}
+        run: python3 -m unittest probes/test_runner_host_boundary.py
+
       # The two test steps above have a gap between them exactly one thing wide: the
       # first skips ignored tests, the second runs them but only under tests/. A test
       # marked ignored inside lib or bins therefore runs in neither, and the

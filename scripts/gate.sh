@@ -132,7 +132,7 @@ echo "node suites: $(wc -l < $T/nodesuites | tr -d ' ') passed"
 }
 repository_probes() {
 # Run pin reachability separately on a networked machine: python3 probes/pin_reachability.py
-for check in ckdev_test_names ignored_unit_tests file_sizes path_lengths no_duplicate_subc no_external_path_deps; do
+for check in ckdev_test_names ignored_unit_tests file_sizes path_lengths no_duplicate_subc no_external_path_deps runner_host_boundary; do
   python3 probes/$check.py >$T/$check 2>&1 || fail $check $T/$check
 done
 scripts/check-cortexkit-layout.sh >$T/layout 2>&1 || fail "cortexkit layout" $T/layout
