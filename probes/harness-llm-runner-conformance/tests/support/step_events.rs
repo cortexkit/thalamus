@@ -250,7 +250,7 @@ impl Bus {
                 Err(_) => break,
             }
         }
-        let recorded = recorded(root, session, super::host::Host::selected())?;
+        let recorded = recorded(root, session, Host::selected())?;
         use std::io::Write;
         let mut log = std::fs::OpenOptions::new()
             .create(true)
@@ -266,11 +266,7 @@ impl Bus {
     }
 }
 
-fn recorded(
-    root: &Path,
-    session: &str,
-    host: super::host::Host,
-) -> Result<Vec<RecordedStep>, HarnessError> {
+fn recorded(root: &Path, session: &str, host: Host) -> Result<Vec<RecordedStep>, HarnessError> {
     let reference = native::session_reference(session)?;
     let conn = Connection::open_with_flags(
         root.join("data/cortexkit/thalamus-harness/store.db"),
@@ -296,8 +292,8 @@ fn recorded(
         .map_err(error)?
         .collect::<Result<Vec<_>, _>>()
         .map_err(error)?;
-    let journal = if host == super::host::Host::Pi && !rows.is_empty() {
-        Some(super::pi::journal(root, &native::session(root, session)?)?)
+    let journal = if host == Host::Pi && !rows.is_empty() {
+        Some(crate::pi::journal(root, &native::session(root, session)?)?)
     } else {
         None
     };
@@ -305,7 +301,7 @@ fn recorded(
     for (lineage, ordinal, mid, run) in rows {
         let run = run.ok_or_else(|| error("durable step has no attributed run"))?;
         let native_key = match &journal {
-            Some(journal) => super::pi::step_ref(journal, &mid)?,
+            Some(journal) => crate::pi::step_ref(journal, &mid)?,
             None => mid.clone(),
         };
         recorded.push(
@@ -346,12 +342,7 @@ mod tests {
             [&reference],
         )
         .unwrap();
-        let records = recorded(
-            root.path(),
-            "positions",
-            super::super::host::Host::OpenCode2,
-        )
-        .unwrap();
+        let records = recorded(root.path(), "positions", Host::OpenCode2).unwrap();
         assert_eq!(records.len(), 1);
         assert_eq!(
             records[0].position,
