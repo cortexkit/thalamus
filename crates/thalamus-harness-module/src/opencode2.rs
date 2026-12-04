@@ -381,9 +381,13 @@ pub async fn start(
     host.reap_abandoned_auth_checks().await;
     runner.declare_cache_policy(HARNESS, &host.config.hosts.cache_policy);
     let heads = servers::start(runner, &host).await;
+    let catalog_host = host.clone();
     let serves = runner
         .serves
-        .watch_catalog(host.clone(), host.catalog_client.subscribe());
+        .watch_catalog_with(host.catalog_client.subscribe(), move |client| {
+            let host = catalog_host.clone();
+            async move { read_catalog(&host, &client).await }
+        });
     let workers = match &host.workers {
         Some(workers) => Some(servers::start(runner, &workers.server).await),
         None => None,
@@ -394,6 +398,41 @@ pub async fn start(
         _workers: workers,
         _serves: serves,
     })
+}
+
+async fn read_catalog(
+    host: &Opencode2Host,
+    client: &Client,
+) -> Result<Vec<cortexkit_role_llm_runner::serves::ServesEntry>, String> {
+    let (directory, settings) = host.settle_served_models(client).await?;
+    let enabled = settings["enabled_providers"]
+        .as_array()
+        .ok_or("no launch enabled provider list")?
+        .iter()
+        .map(|id| id.as_str().ok_or("invalid launch provider id"))
+        .collect::<Result<std::collections::BTreeSet<_>, _>>()?;
+    crate::runner::serves::wait_for_providers(&enabled, MODEL_POLL, || client.models(directory))
+        .await
+}
+
+pub(crate) fn configure_fork_tools(runner: &crate::runner::Runner, config: &Config) {
+    let ids = config.fork_tools.then(|| {
+        let providers = &config.providers;
+        if let Some(enabled) = providers["enabled_providers"].as_array() {
+            enabled
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect()
+        } else {
+            providers["provider"]
+                .as_object()
+                .into_iter()
+                .flat_map(|items| items.keys().cloned())
+                .collect()
+        }
+    });
+    runner.set_opencode2_fork_tools(ids);
 }
 
 enum Adoption {

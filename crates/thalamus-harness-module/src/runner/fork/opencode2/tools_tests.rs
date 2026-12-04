@@ -72,7 +72,7 @@ async fn tool_rig(label: &str) -> (Rig, super::super::Binding, String, Arc<crate
     assert!(describe.get("fork_tools").is_none(), "{describe}");
     let mut config = rig.config.clone();
     config.fork_tools = true;
-    rig.runner.configure_opencode2_fork_tools(&config);
+    crate::opencode2::configure_fork_tools(&rig.runner, &config);
     let describe = rig.call(&binding, "role.describe", json!({})).await;
     assert!(
         describe["capabilities"]

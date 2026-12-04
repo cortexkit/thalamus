@@ -1,4 +1,3 @@
-use crate::opencode2::{Opencode2Host, MODEL_POLL};
 use cortexkit_claustrum_client::{CredentialResolver, ListedCredential};
 use cortexkit_role_llm_runner::{
     capabilities::SERVES,
@@ -12,7 +11,6 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use thalamus_harness_opencode::v2::Client;
 use tokio::sync::watch;
 
 const MAX_PROVIDERS: usize = 1_024;
@@ -111,18 +109,7 @@ impl State {
         snapshot.generation = next;
     }
 
-    pub(crate) fn watch_catalog(
-        self: &Arc<Self>,
-        host: Arc<Opencode2Host>,
-        attachments: watch::Receiver<Option<Arc<Client>>>,
-    ) -> RefreshTask {
-        self.watch_catalog_with(attachments, move |client| {
-            let host = host.clone();
-            async move { read_catalog(&host, &client).await }
-        })
-    }
-
-    fn watch_catalog_with<T, F>(
+    pub(crate) fn watch_catalog_with<T, F>(
         self: &Arc<Self>,
         mut attachments: watch::Receiver<Option<Arc<T>>>,
         mut catalog: impl FnMut(Arc<T>) -> F + Send + 'static,
@@ -224,17 +211,6 @@ fn interval(period: Duration) -> tokio::time::Interval {
     refresh
 }
 
-async fn read_catalog(host: &Opencode2Host, client: &Client) -> Result<Vec<ServesEntry>, String> {
-    let (directory, settings) = host.settle_served_models(client).await?;
-    let enabled = settings["enabled_providers"]
-        .as_array()
-        .ok_or("no launch enabled provider list")?
-        .iter()
-        .map(|id| id.as_str().ok_or("invalid launch provider id"))
-        .collect::<Result<BTreeSet<_>, _>>()?;
-    wait_for_providers(&enabled, || client.models(directory)).await
-}
-
 /// Providers whose every catalog model OpenCode 2 can drive here.
 const WHOLE_PROVIDERS: [&str; 6] = [
     "anthropic",
@@ -280,8 +256,12 @@ fn served(provider: &str, id: &str, driver: Option<&str>) -> bool {
     }
 }
 
-async fn wait_for_providers<E: std::fmt::Display, F: Future<Output = Result<Vec<Value>, E>>>(
+pub(crate) async fn wait_for_providers<
+    E: std::fmt::Display,
+    F: Future<Output = Result<Vec<Value>, E>>,
+>(
     enabled: &BTreeSet<&str>,
+    poll_interval: Duration,
     mut read: impl FnMut() -> F,
 ) -> Result<Vec<ServesEntry>, String> {
     let mut latest = None;
@@ -306,7 +286,7 @@ async fn wait_for_providers<E: std::fmt::Display, F: Future<Output = Result<Vec<
                 }
                 Err(error) => last_error = Some(error.to_string()),
             }
-            tokio::time::sleep(MODEL_POLL).await;
+            tokio::time::sleep(poll_interval).await;
         }
     };
     let timed_out = tokio::time::timeout(PROVIDER_WAIT, poll).await.is_err();

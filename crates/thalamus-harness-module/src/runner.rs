@@ -2634,26 +2634,13 @@ impl Runner {
     ) -> cortexkit_role_llm_runner::describe::RoleDescribe {
         delivery_describe_for(harness, self.turn_system_cleared())
     }
-    /// Advertise and admit tool-aware forks together, using the host's startup settings.
-    pub(crate) fn configure_opencode2_fork_tools(&self, config: &crate::opencode2::Config) {
-        if config.fork_tools {
-            let providers = &config.providers;
-            let ids = if let Some(enabled) = providers["enabled_providers"].as_array() {
-                enabled
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .map(str::to_owned)
-                    .collect()
-            } else {
-                providers["provider"]
-                    .as_object()
-                    .into_iter()
-                    .flat_map(|items| items.keys().cloned())
-                    .collect()
-            };
+    /// Advertise and admit tool-aware forks together. No roster means they are off.
+    pub(crate) fn set_opencode2_fork_tools(&self, providers: Option<Vec<String>>) {
+        let enabled = providers.is_some();
+        if let Some(ids) = providers {
             let _ = self.opencode2_fork_providers.set(ids);
         }
-        self.set_fork_tools_on(crate::runner::host::OPENCODE2, config.fork_tools);
+        self.set_fork_tools_on(crate::runner::host::OPENCODE2, enabled);
     }
 
     /// Host a compaction provider for sessions whose plan names one.
