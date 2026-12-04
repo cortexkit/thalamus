@@ -125,6 +125,9 @@ pub(crate) fn manifest_with_harnesses(
         .expect("harness move cancellation has a declared operation and a valid title")
         .operation_title(crate::scenario_copy::OPERATION, "Copy an OpenCode chat")
         .expect("scenario copying has a declared operation and a valid title")
+        // A Lucide icon name; the apps show a generic icon if they don't know it.
+        .icon("blocks")
+        .expect("the module icon is a valid Lucide name")
         .bindings(Some(Bindings {
             storage: StorageBinding {
                 kind: StorageKind::Sqlite,
