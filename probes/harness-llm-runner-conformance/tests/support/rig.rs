@@ -123,6 +123,41 @@ fn opencode2_parts(message: &Value) -> Vec<(String, Value)> {
     }
 }
 
+fn read_parts(host: Host, message: &Value) -> Vec<(String, Value)> {
+    match host {
+        Host::OpenCode2 => opencode2_parts(message),
+        Host::ClaudeCode => anthropic_parts(message),
+        Host::Pi => pi_parts(message),
+    }
+}
+
+/// A Pi read carries a journal row. Read its content slots independently of
+/// `part_digests` so the kit can check Thalamus's positional keys. Tool call
+/// IDs and nested payloads do not get keys of their own.
+fn pi_parts(row: &Value) -> Vec<(String, Value)> {
+    let projected;
+    let content = match (row["type"].as_str(), row["message"]["role"].as_str()) {
+        (Some("branch_summary"), _) | (Some("message"), Some("bashExecution")) => {
+            // Pi renders shell and summary text from fields outside of content.
+            projected = cortexkit_role_llm_runner::serializer_profile::pi_projected_content(row);
+            projected.as_ref().unwrap_or(&Value::Null)
+        }
+        (Some("message"), _) => &row["message"]["content"],
+        (Some("custom_message"), _) => &row["content"],
+        _ => return Vec::new(),
+    };
+    match content {
+        Value::Array(parts) => parts
+            .iter()
+            .enumerate()
+            .map(|(index, part)| (index.to_string(), part.clone()))
+            .collect(),
+        Value::String(_) => vec![("0".to_owned(), content.clone())],
+        _ if content["type"] == "text_ref" => vec![("0".to_owned(), content.clone())],
+        _ => Vec::new(),
+    }
+}
+
 /// The supervised modules that authenticate management routes: the session owner, a
 /// stranger the runner must refuse, and two sender modules. The kit's cases name the
 /// senders in the plans they send, and its sender, reader and succession cases need
@@ -2278,15 +2313,8 @@ impl LlmRunnerSubject for Subject {
             Host::Pi => None,
         }
     }
-    /// The part keys the runner serves in a read's `part_digests` for an OpenCode 2
-    /// message, in message order ([`opencode2_parts`]), or for a Claude Code session's
-    /// Anthropic Messages message ([`anthropic_parts`]).
     fn read_parts(&self, message: &Value) -> Vec<(String, Value)> {
-        match self.host {
-            Host::OpenCode2 => opencode2_parts(message),
-            Host::ClaudeCode => anthropic_parts(message),
-            Host::Pi => Vec::new(),
-        }
+        read_parts(self.host, message)
     }
     /// Where a tool's output sits inside tool-result part `part_key`, so the tool-media
     /// cases compare only the output: an OpenCode 2 tool part's `state.content`, or a
@@ -3330,6 +3358,63 @@ fn anthropic_parts_are_keyed_by_position_as_the_runner_counts_them() {
             Ok(parts.len()),
             "{row}"
         );
+    }
+}
+
+#[test]
+fn pi_read_parts_use_journal_order_and_ignore_nested_payloads() {
+    let text = json!({"type":"text", "text":"first"});
+    let thinking = json!({"type":"thinking", "thinking":"reasoning"});
+    let image = json!({"type":"image", "data":"AQID", "mimeType":"image/png"});
+    let call = json!({"type":"toolCall", "id":"call-a", "name":"echo",
+        "arguments":{"nested":image}});
+    let text_ref = json!({"type":"text_ref", "sha256":"0".repeat(64), "byte_size":300_000,
+        "head":"first"});
+    let rows = [
+        (
+            json!({"type":"message", "message":{"role":"assistant",
+                "content":[thinking, text, call]}}),
+            vec![("0", thinking), ("1", text.clone()), ("2", call)],
+        ),
+        (
+            json!({"type":"message", "message":{"role":"toolResult", "toolCallId":"call-a",
+                "content":[text, image], "details":{"content":[image]}}}),
+            vec![("0", text.clone()), ("1", image)],
+        ),
+        (
+            json!({"type":"message", "message":{"role":"user", "content":""}}),
+            vec![("0", json!(""))],
+        ),
+        (
+            json!({"type":"custom_message", "content":text_ref}),
+            vec![("0", text_ref)],
+        ),
+        (
+            json!({"type":"custom_message", "content":[text]}),
+            vec![("0", text)],
+        ),
+        (
+            json!({"type":"branch_summary", "summary":"Earlier work.\n"}),
+            vec![(
+                "0",
+                json!({"type":"text", "text":"The following is a summary of a branch that this conversation came back from:\n\n<summary>\nEarlier work.\n</summary>"}),
+            )],
+        ),
+        (json!({"type":"branch_summary", "summary":""}), vec![]),
+        (
+            json!({"type":"message", "message":{"role":"bashExecution", "command":"pwd",
+                "output":"/work", "excludeFromContext":true}}),
+            vec![],
+        ),
+    ];
+    for (row, expected) in rows {
+        let parts = read_parts(Host::Pi, &row);
+        let actual: Vec<_> = parts
+            .iter()
+            .map(|(key, part)| (key.as_str(), part))
+            .collect();
+        let expected: Vec<_> = expected.iter().map(|(key, part)| (*key, part)).collect();
+        assert_eq!(actual, expected, "{row}");
     }
 }
 
