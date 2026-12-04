@@ -72,29 +72,39 @@ pub(crate) fn manifest_with_harnesses(
                 ManagementOperation {
                     name: "events_get".into(),
                     kind: ManagementOperationKind::Query,
-                    description: None,
+                    description: Some(
+                        "Read messages, run updates, and other recorded events for a chat.".into(),
+                    ),
                 },
                 // The operator rebuilds harness data missing from disk from the agent
                 // streams in Engram (`crate::agent_streams`).
                 ManagementOperation {
                     name: crate::agent_streams::RESTORE_OPERATION.into(),
                     kind: ManagementOperationKind::Mutate,
-                    description: None,
+                    description: Some(
+                        "Used by an operator to rebuild missing OpenCode, Pi, or Claude Code data from saved chat records.".into(),
+                    ),
                 },
                 ManagementOperation {
                     name: crate::runner::harness_move::TRANSLATE.into(),
                     kind: ManagementOperationKind::Mutate,
-                    description: None,
+                    description: Some(
+                        "Used by an operator to prepare a chat's history for a move between OpenCode and Claude Code.".into(),
+                    ),
                 },
                 ManagementOperation {
                     name: crate::runner::harness_move::ABORT.into(),
                     kind: ManagementOperationKind::Mutate,
-                    description: None,
+                    description: Some(
+                        "Used by an operator or another module to cancel an unfinished chat move and resume the original chat.".into(),
+                    ),
                 },
                 ManagementOperation {
                     name: crate::scenario_copy::OPERATION.into(),
                     kind: ManagementOperationKind::Mutate,
-                    description: None,
+                    description: Some(
+                        "Used by an operator to copy an idle OpenCode chat's completed history into a new chat.".into(),
+                    ),
                 },
             ],
             config_schema: serde_json::json!({"type":"object","properties":{},"additionalProperties":false}),
@@ -102,6 +112,19 @@ pub(crate) fn manifest_with_harnesses(
             identity_scope: vec![IdentityScope::Project, IdentityScope::Session],
             concurrency: Concurrency::ModuleManaged,
         }).chain(std::iter::once(agent_data::role())).collect())
+        .operation_title("events_get", "Read chat events")
+        .expect("events_get has a declared operation and a valid title")
+        .operation_title(crate::agent_streams::RESTORE_OPERATION, "Restore chat data")
+        .expect("agent stream restore has a declared operation and a valid title")
+        .operation_title(
+            crate::runner::harness_move::TRANSLATE,
+            "Move a chat between harnesses",
+        )
+        .expect("harness translation has a declared operation and a valid title")
+        .operation_title(crate::runner::harness_move::ABORT, "Cancel a chat move")
+        .expect("harness move cancellation has a declared operation and a valid title")
+        .operation_title(crate::scenario_copy::OPERATION, "Copy an OpenCode chat")
+        .expect("scenario copying has a declared operation and a valid title")
         .bindings(Some(Bindings {
             storage: StorageBinding {
                 kind: StorageKind::Sqlite,

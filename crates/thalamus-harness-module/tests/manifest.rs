@@ -47,3 +47,70 @@ fn manifest_names_the_module_third_party_harnesses() {
         "{wire_form}"
     );
 }
+
+/// Every management operation has wording the apps can present, and all operation
+/// references point back to the operations the module actually declares.
+#[test]
+fn every_management_operation_has_a_title_description_and_valid_references() {
+    use std::collections::BTreeSet;
+    use subc_protocol::manifest::ProviderRole;
+
+    let manifest = wire::manifest(None);
+    let operations = manifest
+        .provides
+        .iter()
+        .find_map(|role| match role {
+            ProviderRole::ManagementSurface { operations, .. } => Some(operations),
+            _ => None,
+        })
+        .expect("the module declares a management surface");
+    let declared: BTreeSet<&str> = operations.iter().map(|op| op.name.as_str()).collect();
+    assert_eq!(
+        declared.len(),
+        operations.len(),
+        "operation names are unique"
+    );
+    assert_eq!(manifest.operation_titles.len(), declared.len());
+
+    for operation in operations {
+        let title = manifest
+            .operation_titles
+            .get(&operation.name)
+            .unwrap_or_else(|| panic!("{} needs a title", operation.name));
+        assert!(
+            (1..=40).contains(&title.chars().count()),
+            "{} title must contain 1 to 40 characters: {title:?}",
+            operation.name
+        );
+        let description = operation
+            .description
+            .as_deref()
+            .unwrap_or_else(|| panic!("{} needs a description", operation.name));
+        assert!(
+            !description.trim().is_empty(),
+            "{} needs a non-empty description",
+            operation.name
+        );
+    }
+
+    for (id, group) in &manifest.operation_groups {
+        for operation in &group.operations {
+            assert!(
+                declared.contains(operation.as_str()),
+                "group {id} names undeclared operation {operation}"
+            );
+        }
+    }
+    for (name, dependencies) in &manifest.operation_requires {
+        assert!(
+            declared.contains(name.as_str()),
+            "requirements use undeclared operation {name}"
+        );
+        for dependency in dependencies {
+            assert!(
+                declared.contains(dependency.as_str()),
+                "{name} requires undeclared operation {dependency}"
+            );
+        }
+    }
+}
