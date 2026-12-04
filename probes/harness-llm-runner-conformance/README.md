@@ -50,9 +50,10 @@ private test grant for writes (`tests/support/native.rs`).
 Use a clean build and `KIT_HOST=pi` with the filtered kit. It installs the extension's
 pinned Pi via `npm ci`. The fixture stages this build's extension alongside the
 private daemon's scratch store and points Pi at the kit's loopback scripted model.
-It does not add a listed head: the first `session.send` creates the worker and
-subsequent calls use the same Pi session. The preflight checks that a tool from the
-worker plan runs and that the model sees its result.
+Most cases create a worker on the first `session.send` and reuse that Pi session.
+The adoption cases instead list private native journals; when a case needs a
+person's turn before adoption, Pi starts it without a runner send. The preflight
+checks that a tool from the worker plan runs and that the model sees its result.
 
 ```sh
 KIT_HOST=pi \

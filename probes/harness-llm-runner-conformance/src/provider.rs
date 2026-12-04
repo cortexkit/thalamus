@@ -218,6 +218,27 @@ fn scripted_tool_result(result: Value) -> Value {
     json!({"content":[{"type":"text","text":text}],"isError":false})
 }
 
+fn native_pi_head_plan(session: &Value) -> Result<Value, Box<dyn std::error::Error + Send + Sync>> {
+    let name = session
+        .as_str()
+        .filter(|name| {
+            !name.is_empty()
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        })
+        .ok_or("invalid native Pi session id")?;
+    let folder = PathBuf::from(
+        std::env::var_os("CONFORMANCE_HEAD_PLANS").ok_or("no native Pi plans folder")?,
+    );
+    let plan: Value = serde_json::from_slice(&std::fs::read(folder.join(format!("{name}.json")))?)?;
+    // The test owner already admits the runner to its tool provider under this scope.
+    // Applying a plan here never adopts the head; the operation under test does that.
+    Ok(json!({"result":{"plan":plan,"scope":{"selector":{
+        "owner":{"kind":"reserved","module_id":"conformance-owner"},
+        "ref":"conformance","scope_epoch":1}}}}))
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let nonce = subc_os::launch_nonce()?.ok_or("provider must be supervised")?;
@@ -243,6 +264,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         "conformance-tools" | "conformance-route-target"
     ) {
         json!([{"role":"tool_provider","tools":[{"name":"conformance_echo","execution_mode":"pure","schema":{"type":"object"}}],"identity_scope":[],"concurrency":"module_managed","emits_push":false,"sub_supervises":false}])
+    } else if id == "prefrontal-core" {
+        json!([{"role":"management_surface","operations":[{"name":"runner_head.attach","kind":"query"}],
+            "config_schema":{"type":"object"},"observability":[],"identity_scope":[],"concurrency":"module_managed"}])
     } else {
         json!([])
     };
@@ -282,6 +306,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
             | "conformance-compaction"
             | "conformance-stop-outsider"
             | "conformance-route-target"
+            | "prefrontal-core"
     );
     if owner {
         // Under protocol 0.34 a route bind carries no project, and the runner takes a
@@ -406,6 +431,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
                 json!({"op":"route.bind"})
             } else if body["op"] == "health.check" {
                 json!({"status":"ok","reason":null,"metrics":{}})
+            } else if id == "prefrontal-core" && body["method"] == "runner_head.attach" {
+                match native_pi_head_plan(&body["params"]["session"]) {
+                    Ok(reply) => reply,
+                    Err(error) => {
+                        ty = FrameType::Error;
+                        json!({"code":"fixture_failed","message":error.to_string()})
+                    }
+                }
             } else if body["name"] == "tool.stop_session" {
                 match post(
                     "/stop-all",

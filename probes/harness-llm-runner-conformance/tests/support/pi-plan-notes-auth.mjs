@@ -1,5 +1,5 @@
 // Stands in for anthropic-auth's plan-note placement on Pi's scripted loopback route.
-import { renameSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 
 const routing = Symbol.for("cortexkit.routing");
 
@@ -11,6 +11,22 @@ function textOf(content) {
 
 export default function planNotesAuthStandIn(pi) {
   const reported = new Set();
+  pi.on("session_start", (_event, { sessionManager }) => {
+    const session = sessionManager.getSessionId();
+    if (!/^[A-Za-z0-9_-]+$/.test(session)) return;
+    const turn = new URL(`${session}.turn`, import.meta.url);
+    if (!existsSync(turn)) return;
+    // The holder runs Pi without an interactive terminal. Submit the staged prompt
+    // through Pi itself after the extension attaches and installs the plan's tools.
+    const poll = setInterval(() => {
+      if (!globalThis[routing]?.(session)) return;
+      clearInterval(poll);
+      const prompt = readFileSync(turn, "utf8");
+      unlinkSync(turn);
+      pi.sendUserMessage(prompt);
+    }, 25);
+    poll.unref();
+  });
   pi.on("before_provider_request", ({ payload }, { model, sessionManager }) => {
     if (model?.provider !== "conformance" || !/^script-\d+$/.test(model.id)) return;
     const session = sessionManager.getSessionId();

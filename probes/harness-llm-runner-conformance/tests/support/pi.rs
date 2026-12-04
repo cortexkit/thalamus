@@ -1,5 +1,5 @@
-//! Pi's on-demand host in the private-daemon kit. There are no listed heads here:
-//! the first runner send launches Pi with the case's plan and model.
+//! Pi fixtures for the private-daemon kit. Most cases use an on-demand worker;
+//! adoption lists a separate native journal before the runner has any sends.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -12,6 +12,79 @@ use super::rig::{error, json_file, private_dir};
 
 const AUTH_FIXTURE: &str = "home/auth/@cortexkit/pi-anthropic-auth";
 const MESSAGES_PROVIDER: &str = "conformance-messages";
+
+pub(super) fn native_adopt_case(case: &str) -> bool {
+    matches!(
+        case,
+        "adopt_binds_owner_without_a_run"
+            | "adopt_during_active_run"
+            | "adopt_exact_repeat_replays_reply"
+            | "adopt_other_owner_refused"
+            | "adopt_plan_drift_refused"
+            | "adopt_same_owner_readopts"
+            | "adopt_send_id_reuse_names_plan"
+            | "adopt_then_owner_sends"
+    )
+}
+
+pub(super) fn head_plans(root: &Path) -> PathBuf {
+    root.join("pi-head-plans")
+}
+
+pub(super) fn list_native_head(
+    root: &Path,
+    harness: &Path,
+    name: &str,
+    model: &str,
+    plan: &serde_json::Map<String, Value>,
+    prompt: Option<&str>,
+) -> Result<(), HarnessError> {
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        return Err(error("invalid native Pi fixture session id"));
+    }
+    let data = root.join("data/cortexkit/thalamus-harness");
+    let head = format!("adopt-{:016x}", rand::random::<u64>());
+    let agent = thalamus_harness_module::pi_hosted::agent_folder(&data, &head);
+    private_dir(&agent)?;
+    let shared = data.join("pi-sessions-agent");
+    for file in ["models.json", "auth.json"] {
+        std::fs::copy(shared.join(file), agent.join(file)).map_err(error)?;
+    }
+    json_file(&agent.join("settings.json"), &loopback_settings(model))?;
+
+    let journals = root.join("pi-native-journals");
+    private_dir(&journals)?;
+    let journal = journals.join(format!("{name}.jsonl"));
+    let header = json!({"type":"session", "version":3, "id":name,
+        "timestamp":"2026-01-01T00:00:00.000Z", "cwd":root.join("project")});
+    std::fs::write(&journal, format!("{header}\n")).map_err(error)?;
+    json_file(&head_plans(root).join(format!("{name}.json")), &json!(plan))?;
+    if let Some(prompt) = prompt {
+        // The native extension takes the prompt once Pi has attached. The kit's
+        // held provider call, not a timer, keeps the active adoption case in flight.
+        std::fs::write(root.join(AUTH_FIXTURE).join(format!("{name}.turn")), prompt)
+            .map_err(error)?;
+    }
+    let output = Command::new(harness)
+        .env_clear()
+        .args(["pi-head", "add", "--data"])
+        .arg(&data)
+        .args(["--name", &head, "--session-file"])
+        .arg(&journal)
+        .output()
+        .map_err(error)?;
+    if !output.status.success() {
+        return Err(error(format!(
+            "could not list the native Pi head: {}",
+            String::from_utf8_lossy(&output.stderr)
+        )));
+    }
+    Ok(())
+}
 
 pub fn model_provider(case: &str) -> &'static str {
     // Messages preserves the individual blocks used to test descriptor ordering,
@@ -86,12 +159,64 @@ pub(super) fn notices_stored_output(
     name: &str,
     arguments: &Value,
 ) -> Result<(String, u32, String, String), HarnessError> {
+    read_tool_output(root, name, arguments, None)?
+        .ok_or_else(|| error("Pi's journal has no unique successful result for the notice call"))
+}
+
+pub(super) fn imported_source_key(
+    root: &Path,
+    name: &str,
+    call_id: &str,
+    arguments: &Value,
+) -> Result<Option<String>, HarnessError> {
+    // Mark a call as imported only if the assistant entry and its result prove
+    // which local key to replace with the previous runner's key.
+    Ok(read_tool_output(root, name, arguments, Some(call_id))?.map(|(_, _, key, _)| key))
+}
+
+type StoredOutput = (String, u32, String, String);
+
+fn read_tool_output(
+    root: &Path,
+    name: &str,
+    arguments: &Value,
+    call_id: Option<&str>,
+) -> Result<Option<StoredOutput>, HarnessError> {
     let session = super::native::session(root, name)?;
     let name = session["session"]
         .as_str()
         .ok_or_else(|| error("recorded Pi session has no runner session name"))?;
     let rows = journal(root, &session)?;
-    stored_tool_output(name, &rows, arguments)
+    Ok(stored_tool_output(name, &rows, arguments, call_id))
+}
+
+pub(super) fn observe_person_photo(
+    root: &Path,
+    name: &str,
+    marker: &str,
+) -> Result<(), HarnessError> {
+    let rows = journal(root, &super::native::session(root, name)?)?;
+    let expected = format!("person words {marker}");
+    let has_photo = rows.iter().any(|row| {
+        row["type"] == "message"
+            && row["message"]["role"] == "user"
+            && row["message"]["content"].as_array().is_some_and(|parts| {
+                parts.first().is_some_and(|text| {
+                    text["type"] == "text"
+                        && text["text"]
+                            .as_str()
+                            .is_some_and(|text| text.starts_with(&expected))
+                }) && parts.iter().skip(1).any(|photo| {
+                    photo["type"] == "image"
+                        && photo["mimeType"] == "image/png"
+                        && photo["data"].as_str().is_some_and(|data| !data.is_empty())
+                })
+            })
+    });
+    if !has_photo {
+        return Err(error("Pi did not journal the person's prompt with its PNG"));
+    }
+    Ok(())
 }
 
 fn is_assistant(row: &Value) -> bool {
@@ -130,7 +255,8 @@ fn stored_tool_output(
     session: &str,
     rows: &[Value],
     arguments: &Value,
-) -> Result<(String, u32, String, String), HarnessError> {
+    call_id: Option<&str>,
+) -> Option<StoredOutput> {
     let mut calls = rows
         .iter()
         .enumerate()
@@ -140,16 +266,18 @@ fn stored_tool_output(
                 .as_array()
                 .into_iter()
                 .flatten()
-                .filter(|part| part["type"] == "toolCall" && part["arguments"] == *arguments)
+                .filter(|part| {
+                    part["type"] == "toolCall"
+                        && part["arguments"] == *arguments
+                        && call_id.is_none_or(|id| part["id"] == id)
+                })
                 .map(move |part| (index, row["id"].as_str(), part["id"].as_str()))
         });
-    let Some((index, Some(answer), Some(call))) = calls.next() else {
-        return Err(error(
-            "no stored Pi tool call was made with those arguments",
-        ));
+    let (index, Some(answer), Some(call)) = calls.next()? else {
+        return None;
     };
     if calls.next().is_some() {
-        return Err(error("more than one Pi tool call has those arguments"));
+        return None;
     }
 
     // Providers can reuse call ids on later steps. Only the results before the
@@ -158,17 +286,13 @@ fn stored_tool_output(
         .iter()
         .take_while(|row| !is_assistant(row))
         .filter_map(|row| Some((row["id"].as_str()?, tool_result(row, call)?)));
-    let Some((mid, (false, Some(text)))) = results.next() else {
-        return Err(error(format!(
-            "Pi stored no successful text result for {call}"
-        )));
+    let (mid, (false, Some(text))) = results.next()? else {
+        return None;
     };
     if results.next().is_some() {
-        return Err(error(format!(
-            "Pi stored more than one text result for {call}"
-        )));
+        return None;
     }
-    Ok((
+    Some((
         mid.to_owned(),
         0,
         format!("{session}/{answer}/{call}"),
@@ -196,7 +320,7 @@ fn pi_notice_result_identifies_the_call_and_exact_stored_output() {
         result("later-result", "reused-id", "later output"),
     ];
     assert_eq!(
-        stored_tool_output("runner-session", &rows, &args).unwrap(),
+        stored_tool_output("runner-session", &rows, &args, None).unwrap(),
         (
             "carrier".into(),
             0,
@@ -204,6 +328,7 @@ fn pi_notice_result_identifies_the_call_and_exact_stored_output() {
             " original output\n".into()
         ),
     );
+    assert!(stored_tool_output("runner-session", &rows, &args, Some("another-id")).is_none());
 }
 
 #[test]
@@ -310,13 +435,7 @@ fn stage_build(root: &Path, repo: &Path, address: &str, commit: &str) -> Result<
             "anthropic":{"type":"api_key","key":"common-auth-placeholder.anthropic"}
         }),
     )?;
-    json_file(
-        &agent.join("settings.json"),
-        &json!({
-            "defaultProvider": "conformance", "defaultModel": "script-0",
-            "compaction": {"enabled": false}, "cacheWarming": "off", "retry": {"enabled": false}
-        }),
-    )?;
+    json_file(&agent.join("settings.json"), &loopback_settings("script-0"))?;
     let loopback_model = |id: String, input: &[&str]| {
         // Pi's loopback requests carry the session id so the rig can distinguish
         // a fork's request from its head's without looking at either prompt.
@@ -348,6 +467,11 @@ fn stage_build(root: &Path, repo: &Path, address: &str, commit: &str) -> Result<
                 "api":"anthropic-messages", "apiKey":"local-test-only", "models":messages_models}
         }}),
     )
+}
+
+fn loopback_settings(model: &str) -> Value {
+    json!({"defaultProvider":"conformance", "defaultModel":model,
+        "compaction":{"enabled":false}, "cacheWarming":"off", "retry":{"enabled":false}})
 }
 
 #[test]

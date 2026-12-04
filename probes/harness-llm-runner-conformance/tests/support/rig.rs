@@ -994,26 +994,32 @@ impl Subject {
         } else {
             None
         };
-        json_file(
-            &root.join("config/cortexkit/subc.jsonc"),
-            &json!({"version":1,"scope_authority_owners":SCOPE_OWNERS,"storage":{"backend":"sqlite","data_home":root.join("data")},"modules":{
-                "conformance-owner":{"program":self.provider,"reserved":true,"args":[],"env":owner_env("conformance-owner")},
-                "conformance-stranger":{"program":self.provider,"reserved":true,"args":[],"env":owner_env("conformance-stranger")},
-                "conformance-sender":{"program":self.provider,"reserved":true,"args":[],"env":owner_env("conformance-sender")},
-                "conformance-sender-b":{"program":self.provider,"reserved":true,"args":[],"env":owner_env("conformance-sender-b")},
-                "conformance-tools":{"program":self.provider,"reserved":true,"args":[],"env":{"CONFORMANCE_MODEL_ADDRESS":self.model.address,"CONFORMANCE_WIRE_LOG":root.join("provider-wire.jsonl")}},
-                "conformance-compaction":{"program":self.provider,"reserved":true,"args":[],"env":{"CONFORMANCE_MODEL_ADDRESS":self.model.address,"CONFORMANCE_VIEWS":root.join("provider-views"),"CONFORMANCE_IDENTITY":root.join(format!("{COMPACTION_PROVIDER}.json"))}},
-                "conformance-stop-outsider":{"program":self.provider,"reserved":true,"args":[],"env":{"CONFORMANCE_MODEL_ADDRESS":self.model.address}},
-                "conformance-route-target":{"program":self.provider,"reserved":true,"args":[],"env":{"CONFORMANCE_MODEL_ADDRESS":self.model.address}},
-                "claustrum":{"program":self.vault,"reserved":true,"args":[],"env":{
-                    "FIXTURE_EVIDENCE":root.join("vault-metadata.json"),
-                    // A crash cut replaces the daemon as well as the runner. The replacement
-                    // vault must still hold the secrets of any hosts that survived the cut.
-                    "FIXTURE_VAULT_STATE":root.join("state/vault.json")
-                }},
-                "thalamus-harness":{"program":self.harness,"reserved":true,"registration_channel":true,"args":[],"carry_containment":self.host_survives_restart(),"env":harness_env}
-            }}),
-        )?;
+        let mut daemon_config = json!({"version":1,"scope_authority_owners":SCOPE_OWNERS,"storage":{"backend":"sqlite","data_home":root.join("data")},"modules":{
+            "conformance-owner":{"program":self.provider,"reserved":true,"args":[],"env":owner_env("conformance-owner")},
+            "conformance-stranger":{"program":self.provider,"reserved":true,"args":[],"env":owner_env("conformance-stranger")},
+            "conformance-sender":{"program":self.provider,"reserved":true,"args":[],"env":owner_env("conformance-sender")},
+            "conformance-sender-b":{"program":self.provider,"reserved":true,"args":[],"env":owner_env("conformance-sender-b")},
+            "conformance-tools":{"program":self.provider,"reserved":true,"args":[],"env":{"CONFORMANCE_MODEL_ADDRESS":self.model.address,"CONFORMANCE_WIRE_LOG":root.join("provider-wire.jsonl")}},
+            "conformance-compaction":{"program":self.provider,"reserved":true,"args":[],"env":{"CONFORMANCE_MODEL_ADDRESS":self.model.address,"CONFORMANCE_VIEWS":root.join("provider-views"),"CONFORMANCE_IDENTITY":root.join(format!("{COMPACTION_PROVIDER}.json"))}},
+            "conformance-stop-outsider":{"program":self.provider,"reserved":true,"args":[],"env":{"CONFORMANCE_MODEL_ADDRESS":self.model.address}},
+            "conformance-route-target":{"program":self.provider,"reserved":true,"args":[],"env":{"CONFORMANCE_MODEL_ADDRESS":self.model.address}},
+            "claustrum":{"program":self.vault,"reserved":true,"args":[],"env":{
+                "FIXTURE_EVIDENCE":root.join("vault-metadata.json"),
+                // A crash cut replaces the daemon as well as the runner. The replacement
+                // vault must still hold the secrets of any hosts that survived the cut.
+                "FIXTURE_VAULT_STATE":root.join("state/vault.json")
+            }},
+            "thalamus-harness":{"program":self.harness,"reserved":true,"registration_channel":true,"args":[],"carry_containment":self.host_survives_restart(),"env":harness_env}
+        }});
+        if self.host == Host::Pi {
+            let plans = super::pi::head_plans(root);
+            private_dir(&plans)?;
+            daemon_config["modules"]["prefrontal-core"] = json!({
+                "program":self.provider, "reserved":true, "args":[],
+                "env":{"CONFORMANCE_HEAD_PLANS":plans},
+            });
+        }
+        json_file(&root.join("config/cortexkit/subc.jsonc"), &daemon_config)?;
         if let Some(bus) = &bus {
             bus.configure(root)?;
         }
@@ -1778,6 +1784,11 @@ impl LlmRunnerSubject for Subject {
     }
     fn host_plan(&self, _session: &str, alternate: bool) -> Option<Map<String, Value>> {
         let mut plan = self.plan();
+        if self.host == Host::Pi && super::pi::native_adopt_case(&self.current_case.lock().unwrap())
+        {
+            // Until the kit adopts the head, its caller is a reader, not its owner.
+            plan["readers"] = json!(["conformance-owner"]);
+        }
         if alternate {
             plan["tool_items"][0]["params"] = json!({"plan_variant": "alternate"});
         }
@@ -1796,9 +1807,8 @@ impl LlmRunnerSubject for Subject {
             self.model(session),
         ))
     }
-    /// Starts the session the way core starts a head: `harness.host_start` creates it on
-    /// the shared OpenCode 2 server with `plan`, and the person's turn, if any, goes
-    /// straight to the server, not through the role.
+    /// Starts the session with `plan` and sends the person's optional turn through
+    /// the native host, not through `session.send`.
     async fn start_host_session(
         &self,
         handle: &Instance,
@@ -1808,9 +1818,39 @@ impl LlmRunnerSubject for Subject {
     ) -> Result<(), HarnessError> {
         use cortexkit_role_llm_runner_conformance::RunnerRoute as _;
         if self.host == Host::Pi {
-            return Err(error(
-                "the Pi adapter creates sessions by send, not host_start",
-            ));
+            if !super::pi::native_adopt_case(&self.current_case.lock().unwrap()) {
+                return Err(error(
+                    "the listed Pi fixture is available only for adoption",
+                ));
+            }
+            super::pi::list_native_head(
+                &handle.root,
+                &self.harness,
+                &native::bound_name(session),
+                &self.model(session),
+                plan,
+                prompt,
+            )?;
+            let route = self.bound(handle, session, &self.owner_stamp()).await?;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+            loop {
+                if let Ok(record) = native::session(&handle.root, session) {
+                    if record["awaiting_adopt"] != true || record["admission_send_id"] != "" {
+                        return Err(error("the Pi fixture did not attach as an unadopted head"));
+                    }
+                    if prompt.is_none()
+                        || session_head(&route).await?["last_run_state"]["run_id"].is_string()
+                    {
+                        return Ok(());
+                    }
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(error(
+                        "the listed Pi head did not attach and start its native turn",
+                    ));
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
         }
         let native = native::bound_name(session);
         let model = self.model(session);
@@ -1986,6 +2026,15 @@ impl LlmRunnerSubject for Subject {
             // number of a person's attached text file starts a block, where the requests'
             // numbers are read ([`shown`]); the OpenAI-compatible route joins them into
             // one string.
+            let pi_tag_photo = self.host == Host::Pi
+                && matches!(
+                    self.current_case.lock().unwrap().as_str(),
+                    "tag_read_person" | "tag_read_before_cut" | "tag_read_before_undo"
+                );
+            if pi_tag_photo {
+                self.attachment_model_fields(session, true)
+                    .expect("the Pi tag-read session has a media model twin");
+            }
             let model = self.model(session);
             let provider = self.model_provider(session, &model);
             let mut fields = json!({"model":{"provider":provider,"model":model},"plan":plan});
@@ -2235,9 +2284,22 @@ impl LlmRunnerSubject for Subject {
             }
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        let (_, _, own, _) = self
-            .notices_stored_output(handle, session, &call.arguments)
-            .await?;
+        let own = if self.host == Host::Pi {
+            let Some(own) = super::pi::imported_source_key(
+                &handle.root,
+                session,
+                &call.tool_call_id,
+                &call.arguments,
+            )?
+            else {
+                return Ok(false);
+            };
+            own
+        } else {
+            self.notices_stored_output(handle, session, &call.arguments)
+                .await?
+                .2
+        };
         native::import_call(&handle.root, session, &own, call_carrier, call_key)?;
         Ok(true)
     }
@@ -2354,8 +2416,10 @@ impl LlmRunnerSubject for Subject {
     /// A person's message for the tag-read cases, sent the way a person's app sends one:
     /// through the plan's `person: true` sender, with the app's own id for the message as
     /// `client_message_id`. On OpenCode 2 the fixture uploads a text file after the
-    /// prompt, so the model sees the file's own number on part 1. The fixture inserts an
-    /// answer for this send so it does not consume any of the case's scripted turns.
+    /// prompt, so the model sees the file's own number on part 1. Pi stores the person's
+    /// photo, but images are never numbered there, so the kit has no tag to read on it.
+    /// The fixture inserts an answer for this send so it does not consume any of the
+    /// case's scripted turns.
     async fn seed_tag_read_person(
         &self,
         handle: &Instance,
@@ -2397,15 +2461,25 @@ impl LlmRunnerSubject for Subject {
         let mut send = json!({"send_id": send_id, "prompt": prompt,
             "client_message_id": marker, "delivery": ["idle_start"]});
         if !claude_code {
+            // Pi takes the person's upload as a photo; OpenCode 2 takes a text file.
             let note = format!("attached note {marker}");
-            let sha256: String = sha2::Sha256::digest(note.as_bytes())
+            let photo;
+            let (mime, bytes) = if self.host == Host::Pi {
+                photo = base64::engine::general_purpose::STANDARD.decode(
+                    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=",
+                ).map_err(error)?;
+                ("image/png", photo.as_slice())
+            } else {
+                ("text/plain", note.as_bytes())
+            };
+            let sha256: String = sha2::Sha256::digest(bytes)
                 .iter()
                 .map(|byte| format!("{byte:02x}"))
                 .collect();
             let begun = ask(
                 &person,
                 "session.upload_begin",
-                json!({"mime": "text/plain", "bytes": note.len(), "sha256": sha256}),
+                json!({"mime": mime, "bytes": bytes.len(), "sha256": sha256}),
             )
             .await?;
             let upload = begun["upload_id"]
@@ -2415,7 +2489,7 @@ impl LlmRunnerSubject for Subject {
                 &person,
                 "session.upload_append",
                 json!({"upload_id": upload, "offset": 0,
-                    "data": base64::engine::general_purpose::STANDARD.encode(note.as_bytes())}),
+                    "data": base64::engine::general_purpose::STANDARD.encode(bytes)}),
             )
             .await?;
             ask(
@@ -2479,6 +2553,10 @@ impl LlmRunnerSubject for Subject {
                 .later_tag_targets
                 .insert(session.to_owned(), (mid.to_owned(), prompt));
             return Ok(Some((mid.to_owned(), 0)));
+        }
+        if self.host == Host::Pi {
+            super::pi::observe_person_photo(&handle.root, session, marker)?;
+            return Ok(None);
         }
         let stored =
             native::stored_messages(&handle.root, session, &self.native_read_grants).await?;
@@ -3755,6 +3833,30 @@ fn pi_native_refusals_do_not_confuse_execution_errors_with_undispatched_calls() 
             .unwrap()
             .executed
     );
+}
+
+#[test]
+fn pi_native_size_error_reports_the_stored_counts_and_text() {
+    let text = concat!(
+        r#"{"outcome":"provider_error","code":"tool_result_too_large","#,
+        r#""detail":{"reason":"tool_result_too_large","bytes":65537,"limit":65536},"#,
+        r#""message":"The tool ran, but its result was discarded. Do not repeat it."}"#
+    );
+    let mut row = json!({"type":"message","message":{"role":"toolResult","toolCallId":"large",
+        "isError":true,"content":[{"type":"text","text":text}]}});
+    assert!(pi_oversized_tool_result(&row, "another-call").is_none());
+    assert_eq!(
+        pi_oversized_tool_result(&row, "large"),
+        Some(ToolResultLimitObservation::new(
+            "tool_result_too_large",
+            65_537,
+            65_536,
+            text,
+            true,
+        ))
+    );
+    row["message"]["isError"] = json!(false);
+    assert!(pi_oversized_tool_result(&row, "large").is_none());
 }
 
 #[test]
