@@ -1697,7 +1697,12 @@ impl Runner {
             .as_ref()
             .is_some_and(|(_, pending)| pending.kind == crate::agent_data::receive::Kind::Pi);
         let translated = self.store.read(session_ref, |tx| {
-            super::harness_move::admission(tx.tx, &binding.identity.session, session_ref)
+            super::harness_move::admission(
+                tx.tx,
+                binding.harness(),
+                &binding.identity.session,
+                session_ref,
+            )
         })?;
         if let Some((intent, ready)) = &translated {
             let matches_scope = binding.stamp.as_ref().is_some_and(|stamp| {
@@ -1721,6 +1726,10 @@ impl Runner {
                 ));
             }
         }
+        let head = translated
+            .as_ref()
+            .map(|(intent, _)| NativeSessionId(intent.native()))
+            .or(head);
         let native_id = if let Some((activated, pending)) = &moving {
             let matches_scope = binding.stamp.as_ref().is_some_and(|stamp| {
                 stamp.kind == subc_protocol::scope::ScopeKind::Head
@@ -3614,7 +3623,12 @@ impl Runner {
             return Err(Refusal::not_owner(None));
         }
         if let Some((intent, _)) = self.store.read(&session_ref, |tx| {
-            super::harness_move::admission(tx.tx, &binding.identity.session, &session_ref)
+            super::harness_move::admission(
+                tx.tx,
+                binding.harness(),
+                &binding.identity.session,
+                &session_ref,
+            )
         })? {
             if !binding
                 .attested()
@@ -3706,7 +3720,12 @@ impl Runner {
             }
         }
         if let Some((intent, _)) = self.store.read(&session_ref, |tx| {
-            super::harness_move::admission(tx.tx, &binding.identity.session, &session_ref)
+            super::harness_move::admission(
+                tx.tx,
+                binding.harness(),
+                &binding.identity.session,
+                &session_ref,
+            )
         })? {
             if !binding
                 .attested()

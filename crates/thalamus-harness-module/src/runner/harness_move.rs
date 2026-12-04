@@ -12,6 +12,7 @@ mod transcript;
 
 use super::{
     agent_data::{durable_reason, reason},
+    route_session_ref,
     store::message_numbers::{Numbers, Stored},
     Refusal, Runner, SessionRecord,
 };
@@ -84,11 +85,7 @@ impl Direction {
     }
 
     fn reference(self, id: Uuid) -> String {
-        cortexkit_role_llm_runner::session_ref(&cortexkit_role_llm_runner::SessionIdentity {
-            runner: crate::runner_module(self.target()),
-            harness: self.target(),
-            session: &self.native(id),
-        })
+        route_session_ref(self.target(), &self.native(id))
     }
 }
 
@@ -98,6 +95,8 @@ struct Translate {
     session_ref: String,
     to: String,
     model: move_in::Model,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    session_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     through_mid: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -162,6 +161,14 @@ pub(crate) async fn serve(runner: &Runner, bytes: &[u8]) -> Result<Value, Refusa
 
 fn invalid(why: impl std::fmt::Display) -> Refusal {
     Refusal::new("invalid_request", &why.to_string(), None)
+}
+
+fn invalid_session_name(message: &str) -> Refusal {
+    Refusal::new("invalid_params", message, None)
+}
+
+fn destination_held() -> Refusal {
+    Refusal::new("held", "the destination session name is already held", None)
 }
 
 fn unavailable(why: impl std::fmt::Display) -> Refusal {
@@ -496,6 +503,27 @@ impl Runner {
     async fn translate(&self, request: Translate) -> Result<Value, Refusal> {
         source_ref(&request.session_ref)?;
         let direction = Direction::for_target(&request.to)?;
+        let destination = match (direction, request.session_name.as_deref()) {
+            (Direction::ToClaude, Some(name)) if crate::moved_view::valid_session_name(name) => {
+                Some(route_session_ref(direction.target(), name))
+            }
+            (Direction::ToClaude, Some(_)) => {
+                return Err(invalid_session_name(
+                    "session_name must be 1 to 128 ASCII letters, digits, underscores or hyphens",
+                ));
+            }
+            (Direction::ToClaude, None) => {
+                return Err(invalid_session_name(
+                    "Claude Code moves require session_name",
+                ));
+            }
+            (Direction::ToOpenCode, Some(_)) => {
+                return Err(invalid_session_name(
+                    "OpenCode 2 moves do not take session_name",
+                ));
+            }
+            (Direction::ToOpenCode, None) => None,
+        };
         if direction == Direction::ToClaude
             && (request.model.provider != "anthropic"
                 || claude_code::host::model_limits(&request.model.open()).is_none())
@@ -522,11 +550,19 @@ impl Runner {
         }
         let reference = &request.session_ref;
         let _source = self.send_gate(reference).await;
-        if self
-            .store
-            .read(reference, |tx| state::at_source(tx.tx, reference))?
-            .is_none()
-        {
+        let (source, recorded) = self.store.read(reference, |tx| {
+            // Validate a caller-named move's source before waiting for a second
+            // send gate. A Claude route cannot also be its OpenCode source.
+            let source = destination
+                .as_ref()
+                .map(|_| Head::read(tx, direction))
+                .transpose()?;
+            Ok((source, state::at_source(tx.tx, reference)?.is_some()))
+        })?;
+        if let Some(head) = source {
+            head?;
+        }
+        if !recorded {
             // Observation can normally deliver queued work. Refuse work the store
             // already knows about rather than starting it while taking the cut.
             if let Some(refusal) = self
@@ -539,8 +575,17 @@ impl Runner {
             self.observe_locked_at_send(reference, &mut guard).await;
             self.observed(reference)?;
         }
+        // A named destination can already have a host start in flight. Serialize
+        // with it before checking that the route is free and reserving the move.
+        let named_gate = match &destination {
+            Some(destination) => Some(self.send_gate(destination).await),
+            None => None,
+        };
         let (head, intent, phase, ready) = self.freeze_translation(direction, &request)?;
-        let _destination = self.send_gate(&intent.destination).await;
+        let _destination = match named_gate {
+            Some(gate) => gate,
+            None => self.send_gate(&intent.destination).await,
+        };
         let files = Files::new(root, &intent);
         let ready = match phase {
             Phase::Pending | Phase::Committed => {
@@ -587,6 +632,9 @@ impl Runner {
                     if intent.setup.model != request.model {
                         return Ok(Err(recorded_model_mismatch()));
                     }
+                    if let Some(refusal) = intent.name_mismatch(request.session_name.as_deref()) {
+                        return Ok(Err(refusal));
+                    }
                     return Ok(Ok((head, intent, phase, ready, None)));
                 }
                 if let Some(refusal) = self.busy_translation(tx, reference)? {
@@ -601,13 +649,24 @@ impl Runner {
                     Ok(setup) => setup,
                     Err(refusal) => return Ok(Err(refusal)),
                 };
-                let intent = match Intent::new(&head.session, direction, setup) {
+                let intent = match Intent::new(
+                    &head.session,
+                    direction,
+                    setup,
+                    request.session_name.clone(),
+                ) {
                     Ok(intent) => intent,
                     Err(refusal) => return Ok(Err(refusal)),
                 };
-                let occupied: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM harness_runner_session WHERE session_ref=?1) OR EXISTS(SELECT 1 FROM harness_runner_pending_import WHERE session_ref=?1)", [&intent.destination], |row| row.get(0))?;
-                if occupied || intent.native() == head.session.session {
-                    return Ok(Err(Refusal::new("harness_move_destination_not_fresh", "the destination must be a different, unused session", None)));
+                if state::destination_held(tx, direction, &intent.destination)? {
+                    return Ok(Err(destination_held()));
+                }
+                if intent.native() == head.session.session {
+                    return Ok(Err(Refusal::new(
+                        "harness_move_destination_not_fresh",
+                        "the destination must be a different, unused session",
+                        None,
+                    )));
                 }
                 let cut = intent.cut_id();
                 let reservation = match cuts.gate.reserve(&cut, &[reference]) {
@@ -618,7 +677,8 @@ impl Runner {
                         return Ok(Err(Refusal::new(code, text, None)));
                     }
                 };
-                let kind = crate::agent_data::REF_KINDS.iter()
+                let kind = crate::agent_data::REF_KINDS
+                    .iter()
                     .find(|(harness, _)| *harness == direction.source())
                     .map(|(_, kind)| *kind)
                     .expect("translation source has an agent-data ref kind");
@@ -667,15 +727,23 @@ impl Runner {
         request: Translate,
     ) -> Result<Value, Refusal> {
         let reference = &request.session_ref;
-        let (head, busy, existing) = self.store.snapshot(reference, |tx| {
-            let existing = state::at_source(tx.tx, reference)?
-                .map(|(intent, phase, _)| (intent.setup.model, phase));
+        let (head, busy, existing, held) = self.store.snapshot(reference, |tx| {
+            let existing = state::at_source(tx.tx, reference)?;
+            let held = if let (None, Some(name)) = (&existing, &request.session_name) {
+                state::destination_held(
+                    tx.tx,
+                    direction,
+                    &route_session_ref(direction.target(), name),
+                )?
+            } else {
+                false
+            };
             let busy = if existing.is_none() {
                 self.busy_translation(tx.tx, reference)?
             } else {
                 None
             };
-            Ok((Head::read(tx, direction)?, busy, existing))
+            Ok((Head::read(tx, direction)?, busy, existing, held))
         })?;
         let head = head?;
         let id = Uuid::new_v4();
@@ -729,16 +797,32 @@ impl Runner {
                 (!self.hosts.contains_key(direction.target())).then(|| disabled_target(direction))
             })
             .or(busy)
+            .or_else(|| held.then(destination_held))
+            .or_else(|| {
+                let (intent, _, _) = existing.as_ref()?;
+                intent.name_mismatch(request.session_name.as_deref())
+            })
             .or_else(|| match existing {
-                Some((model, _)) if model != request.model => Some(recorded_model_mismatch()),
-                Some((_, Phase::Aborting)) => Some(unavailable(
+                Some((intent, _, _)) if intent.setup.model != request.model => {
+                    Some(recorded_model_mismatch())
+                }
+                Some((_, Phase::Aborting, _)) => Some(unavailable(
                     "translation abort was interrupted; retry harness_move.abort",
                 )),
-                Some((_, Phase::Pending | Phase::Committed | Phase::Ready)) => None,
-                Some((_, Phase::Building)) | None => head.tail_refusal(&translated),
+                Some((_, Phase::Pending | Phase::Committed | Phase::Ready, _)) => None,
+                Some((_, Phase::Building, _)) | None => head.tail_refusal(&translated),
             })
             .or_else(|| numbers.err());
-        let move_in = MoveIn::new(self, &head.session, target, setup, translated.list).await;
+        let route_name = request.session_name.unwrap_or_else(|| direction.native(id));
+        let move_in = MoveIn::new(
+            self,
+            &head.session,
+            target,
+            route_name,
+            setup,
+            translated.list,
+        )
+        .await;
         files::write(&list, &move_in)?;
         let mut reply = json!({"move_list": list});
         if let Some(refusal) = refusal {
@@ -849,6 +933,7 @@ impl Runner {
             self,
             &head.session,
             target,
+            intent.route_name(),
             intent.setup.clone(),
             translated.list,
         )
@@ -1018,7 +1103,7 @@ impl Runner {
                     runner_snapshot::Translation {
                         destination: &intent.destination,
                         harness: intent.direction().target(),
-                        session: &intent.native(),
+                        session: &intent.route_name(),
                         lineage: &format!("lin_move_{}", intent.id.simple()),
                         last_activity: head.session.last_activity,
                         moved: Moved {

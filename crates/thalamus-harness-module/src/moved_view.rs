@@ -31,15 +31,17 @@ pub struct Waiting {
     pub tag_checkpoint: u64,
 }
 
-/// A session id as a file name: letters, digits, `_` and `-`, as session ids are, so the
-/// name is valid on every system and can't leave the folder.
-fn file(dir: &Path, session: &str) -> Result<PathBuf, String> {
-    let valid = !session.is_empty()
+/// Route names that can also name a waiting view on every supported system.
+pub(crate) fn valid_session_name(session: &str) -> bool {
+    !session.is_empty()
         && session.len() <= 128
         && session
             .chars()
-            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
-    if !valid {
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+fn file(dir: &Path, session: &str) -> Result<PathBuf, String> {
+    if !valid_session_name(session) {
         return Err(format!("{session:?} isn't a session id"));
     }
     Ok(dir.join(format!("{session}.json")))

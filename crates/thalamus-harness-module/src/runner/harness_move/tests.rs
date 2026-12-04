@@ -465,6 +465,7 @@ fn harness_move_resumes_partial_publication_without_replacing_an_occupied_path()
     let intent = Intent {
         id: Uuid::new_v4(),
         destination: "synthetic".into(),
+        session_name: None,
         folder: "/synthetic".into(),
         claude_project: Some("/synthetic".into()),
         project: None,
@@ -745,7 +746,7 @@ async fn harness_move_release_erases_only_the_committed_source_and_its_list() {
         .unwrap();
     let mut destination = head.session.clone();
     destination.harness = HARNESS.into();
-    destination.session = intent.native();
+    destination.session = intent.route_name();
     destination.host = None;
     f.runner
         .store
@@ -872,6 +873,8 @@ async fn source_in(direction: Direction, active: bool) -> (Fixture, Binding, Tra
             session_ref: reference,
             to: direction.target().into(),
             model: target_model(),
+            session_name: (direction == Direction::ToClaude)
+                .then(|| "ses_1234567890abcdef1234567890abcdef".into()),
             through_mid: newest,
             dry_run: false,
         },
@@ -1081,7 +1084,7 @@ async fn harness_move_reverse_seeds_part_numbers_without_claiming_intake() {
     let (f, _, request) = source(false).await;
     let session = f.runner.session(&request.session_ref).unwrap().unwrap();
     let setup = Setup::source(&session, &request.model).unwrap();
-    let intent = Intent::new(&session, Direction::ToOpenCode, setup).unwrap();
+    let intent = Intent::new(&session, Direction::ToOpenCode, setup, None).unwrap();
     let newest = "msg_still_in_the_host";
     let ready = Ready {
         journal: files::Seal::default(),
@@ -1130,7 +1133,7 @@ async fn harness_move_computer_snapshot_preserves_a_viewed_translated_tail() {
         .unwrap()
         .unwrap();
     let setup = Setup::source(&session, &request.model).unwrap();
-    let intent = Intent::new(&session, Direction::ToOpenCode, setup).unwrap();
+    let intent = Intent::new(&session, Direction::ToOpenCode, setup, None).unwrap();
     let reference = &intent.destination;
     session.session = intent.native();
     session.lineage = format!("lin_move_{}", intent.id.simple());
@@ -1549,6 +1552,150 @@ async fn harness_move_reverse_keeps_native_media_and_signed_thinking_and_names_r
 }
 
 #[tokio::test]
+async fn harness_move_stages_claude_import_under_the_given_route_name() {
+    let (f, _, mut request) = source(false).await;
+    let name = "4c4cdc35-f155-43d8-a3a3-6dc94c5caf40";
+    request.session_name = Some(name.into());
+    let reference = route_session_ref(claude_code::HARNESS, name);
+    let root = f._dir.path();
+    f.runner.set_harness_move_root(root.to_path_buf());
+    let views = crate::moved_view::folder(root);
+    std::fs::create_dir(&views).unwrap();
+    let view = views.join(format!("{name}.json"));
+    std::fs::write(&view, b"waiting view is not translation input").unwrap();
+    let old_native = root.join("claude-code/sessions").join(name);
+    std::fs::create_dir_all(&old_native).unwrap();
+    let old_file = old_native.join("untouched");
+    std::fs::write(&old_file, b"old native session folder").unwrap();
+
+    let (head, intent, _, _) = f
+        .runner
+        .freeze_translation(Direction::ToClaude, &request)
+        .unwrap();
+    let files = Files::new(root, &intent);
+    let ready = f
+        .runner
+        .stage_translation(&files, &head, &request.session_ref, &intent)
+        .await
+        .unwrap();
+    f.runner
+        .publish_translation(&head, &files, &intent, &ready)
+        .await
+        .unwrap();
+
+    let reply = intent.answer(&files);
+    assert_eq!(reply["session_id_new"], name);
+    assert_eq!(reply["session_ref_new"], reference);
+    let native = reply["native_session_id"].as_str().unwrap();
+    assert!(Uuid::parse_str(native).is_ok());
+    assert_ne!(native, name);
+    assert!(!files.file.unwrap().starts_with(&old_native));
+    let list: Value = serde_json::from_slice(&std::fs::read(files.list).unwrap()).unwrap();
+    assert_eq!(
+        list["session"],
+        json!({
+            "runner": crate::runner_module(claude_code::HARNESS), "harness": "claude-code", "session": name,
+        })
+    );
+    assert_eq!(
+        std::fs::read(view).unwrap(),
+        b"waiting view is not translation input"
+    );
+    assert_eq!(
+        std::fs::read(old_file).unwrap(),
+        b"old native session folder"
+    );
+    f.runner
+        .store
+        .read(&reference, |tx| {
+            let snapshot: Vec<u8> = tx.tx.query_row(
+                "SELECT snapshot FROM harness_runner_pending_import WHERE session_ref=?1",
+                [&reference],
+                |row| row.get(0),
+            )?;
+            let snapshot: Value = serde_json::from_slice(&snapshot).unwrap();
+            assert_eq!(snapshot["session"]["session"], name);
+            let (held, ready) =
+                state::admission(tx.tx, claude_code::HARNESS, name, &reference)?.unwrap();
+            assert_eq!(held.native(), native);
+            assert!(ready.is_some());
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[tokio::test]
+async fn harness_move_refuses_held_claude_route_names() {
+    let (f, _, request) = source(false).await;
+    let name = request.session_name.as_deref().unwrap();
+    let reference = route_session_ref(claude_code::HARNESS, name);
+    let mut record = f.runner.session(&request.session_ref).unwrap().unwrap();
+    record.harness = claude_code::HARNESS.into();
+    record.session = name.into();
+    for pending in [true, false] {
+        f.runner.store.write(&reference, |tx| {
+            if pending {
+                tx.tx.execute("INSERT INTO harness_runner_pending_import (session_ref,snapshot) VALUES (?1,X'7B7D')", [&reference])?;
+            } else {
+                tx.tx.execute("DELETE FROM harness_runner_pending_import WHERE session_ref=?1", [&reference])?;
+                tx.put_session(&record, f.runner.now())?;
+            }
+            Ok(())
+        }).unwrap();
+        let Err(refusal) = f.runner.freeze_translation(Direction::ToClaude, &request) else {
+            panic!(
+                "a destination with {} was accepted",
+                if pending { "an import" } else { "a session" }
+            );
+        };
+        assert_eq!(refusal.code, "held");
+        assert!(f.runner.store.cuts.gate.check(&request.session_ref).is_ok());
+    }
+}
+
+#[tokio::test]
+async fn harness_move_refuses_a_name_for_opencode_including_in_preview() {
+    let (f, _, mut request) = source_in(Direction::ToOpenCode, false).await;
+    request.session_name = Some("requested-name".into());
+    for dry_run in [false, true] {
+        request.dry_run = dry_run;
+        let result = serve(
+            &f.runner,
+            json!({"method": TRANSLATE, "params": request})
+                .to_string()
+                .as_bytes(),
+        )
+        .await;
+        let refusal = result.unwrap_err();
+        assert_eq!(refusal.code, "invalid_params");
+        assert_eq!(refusal.message, "OpenCode 2 moves do not take session_name");
+        assert!(refusal.detail.is_none());
+    }
+}
+
+#[tokio::test]
+async fn harness_move_requires_a_valid_claude_route_name() {
+    let (f, _, mut request) = source(false).await;
+    for name in [
+        None,
+        Some(""),
+        Some("one/two"),
+        Some("name with spaces"),
+        Some("©"),
+    ] {
+        request.session_name = name.map(str::to_owned);
+        let result = serve(
+            &f.runner,
+            json!({"method": TRANSLATE, "params": request})
+                .to_string()
+                .as_bytes(),
+        )
+        .await;
+        assert_eq!(result.unwrap_err().code, "invalid_params", "{name:?}");
+    }
+}
+
+#[tokio::test]
 async fn harness_move_request_has_magic_contexts_forward_setup_fields() {
     let (f, _, request) = source(false).await;
     let source = f.runner.session(&request.session_ref).unwrap().unwrap();
@@ -1562,7 +1709,9 @@ async fn harness_move_request_has_magic_contexts_forward_setup_fields() {
         .move_target(Direction::ToClaude, Uuid::nil(), &source, &setup, false)
         .await
         .unwrap();
-    let wire = json!(MoveIn::new(&f.runner, &source, target, setup, mapped.list).await);
+    let name = request.session_name.unwrap();
+    let wire =
+        json!(MoveIn::new(&f.runner, &source, target, name.clone(), setup, mapped.list).await);
     let forward: Value = serde_json::from_str(include_str!("forward.json")).unwrap();
     let keys = |value: &Value| {
         value
@@ -1575,6 +1724,12 @@ async fn harness_move_request_has_magic_contexts_forward_setup_fields() {
     assert_eq!(keys(&wire), keys(&forward));
     assert_eq!(keys(&wire["newest"]), keys(&forward["newest"]));
     assert_eq!(keys(&wire["rules"]), keys(&forward["rules"]));
+    assert_eq!(
+        wire["session"],
+        json!({
+            "runner": crate::runner_module(claude_code::HARNESS), "harness": "claude-code", "session": name,
+        })
+    );
     assert_eq!(
         wire["model"],
         json!({"provider":"anthropic","model":"claude-haiku-5-5"})
@@ -1650,6 +1805,7 @@ async fn harness_move_preview_reports_disabled_targets_in_both_directions() {
             request.through_mid = Some(entries.last().unwrap().mid.clone());
         }
         request.dry_run = true;
+        let name = request.session_name.clone();
         let reply = f.runner.translate(request).await.unwrap();
         assert_eq!(reply["would_refuse"], json!(disabled_target(direction)));
         let list: Value =
@@ -1657,6 +1813,9 @@ async fn harness_move_preview_reports_disabled_targets_in_both_directions() {
                 .unwrap();
         assert!(list["newest"].is_object());
         assert!(list["messages"].is_array());
+        if let Some(name) = name {
+            assert_eq!(list["session"]["session"], name);
+        }
         assert_eq!(
             list.get("context_window").is_some(),
             direction == Direction::ToClaude
@@ -1774,7 +1933,7 @@ async fn harness_move_cut_is_not_an_agent_data_cut() {
             .unwrap_or_else(|refusal| panic!("{refusal:?}"));
         let mut destination = head.session.clone();
         destination.harness = direction.target().into();
-        destination.session = intent.native();
+        destination.session = intent.route_name();
         destination.lineage = format!("lin_move_{}", intent.id.simple());
         destination.host = None;
         f.runner.store.write(&intent.destination, |tx| {
@@ -1850,6 +2009,7 @@ async fn harness_move_cut_is_not_an_agent_data_cut() {
 async fn harness_move_refuses_a_same_harness_move() {
     let (f, _, mut request) = source(false).await;
     request.to = "opencode2".into();
+    request.session_name = None;
     request.dry_run = true;
     let root = tempfile::tempdir().unwrap();
     f.runner.set_harness_move_root(root.path().to_path_buf());

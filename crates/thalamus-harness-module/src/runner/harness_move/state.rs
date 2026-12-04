@@ -38,6 +38,8 @@ pub(super) fn has_staging(tx: &Connection, id: Uuid) -> rusqlite::Result<bool> {
 pub(in crate::runner) struct Intent {
     pub id: Uuid,
     pub destination: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) session_name: Option<String>,
     pub folder: String,
     pub claude_project: Option<String>,
     pub project: Option<String>,
@@ -53,6 +55,7 @@ impl Intent {
         source: &crate::runner::SessionRecord,
         direction: Direction,
         setup: super::Setup,
+        session_name: Option<String>,
     ) -> Result<Self, super::Refusal> {
         let id = Uuid::new_v4();
         let folder = source.project_root.clone();
@@ -69,7 +72,11 @@ impl Intent {
         };
         Ok(Self {
             id,
-            destination: direction.reference(id),
+            destination: match &session_name {
+                Some(name) => super::route_session_ref(direction.target(), name),
+                None => direction.reference(id),
+            },
+            session_name,
             folder,
             claude_project,
             project: source
@@ -94,8 +101,20 @@ impl Intent {
         }
     }
 
-    pub(super) fn native(&self) -> String {
+    pub(in crate::runner) fn native(&self) -> String {
         self.direction().native(self.id)
+    }
+
+    pub(super) fn route_name(&self) -> String {
+        self.session_name.clone().unwrap_or_else(|| self.native())
+    }
+
+    pub(super) fn name_mismatch(&self, requested: Option<&str>) -> Option<super::Refusal> {
+        requested
+            .filter(|name| *name != self.route_name())
+            .map(|_| {
+                super::invalid_session_name("retry the translation with the recorded session_name")
+            })
     }
 
     fn op(&self) -> &'static str {
@@ -114,9 +133,10 @@ impl Intent {
     }
 
     pub(super) fn answer(&self, files: &Files) -> Value {
-        let mut answer = json!({"session_ref_new": self.destination, "session_id_new": self.native(), "move_list": files.list});
+        let mut answer = json!({"session_ref_new": self.destination, "session_id_new": self.route_name(), "move_list": files.list});
         if self.direction() == Direction::ToClaude {
             answer["file"] = json!(files.file);
+            answer["native_session_id"] = json!(self.native());
         }
         answer
     }
@@ -190,38 +210,69 @@ pub(in crate::runner) fn retiring_source<T>(
     Ok(result)
 }
 
-pub(in crate::runner) fn admission(
-    tx: &Connection,
-    id: &str,
-    reference: &str,
-) -> rusqlite::Result<Option<(Intent, Option<Ready>)>> {
-    let (id, op) = match id.strip_prefix("ses_") {
-        Some(id) => (id, REVERSE),
-        None => (id, TRANSLATE),
-    };
-    let Ok(id) = Uuid::parse_str(id) else {
-        return Ok(None);
-    };
+// The route ref, not the native UUID, identifies a caller-named Claude destination.
+// Older builds can decode the record but cannot adopt a pending move under the new
+// name. Abort that move before rolling back.
+fn claude_destination(tx: &Connection, reference: &str) -> rusqlite::Result<Option<Recorded>> {
     tx.query_row(
-        "SELECT reply FROM runner_move_reply WHERE cut_id=?1 AND op=?2",
-        params![id.simple().to_string(), op],
+        "SELECT reply FROM runner_move_reply WHERE op=?1 AND json_extract(reply,'$.intent.destination')=?2",
+        params![TRANSLATE, reference],
         decode::<Recorded>,
     )
     .optional()
-    .map(|record| {
-        record
-            .filter(|record| record.intent.destination == reference)
-            .map(|record| {
-                (
-                    record.intent,
-                    if matches!(record.phase, Phase::Pending) {
-                        record.ready
-                    } else {
-                        None
-                    },
-                )
-            })
-    })
+}
+
+pub(super) fn destination_held(
+    tx: &Connection,
+    direction: Direction,
+    reference: &str,
+) -> rusqlite::Result<bool> {
+    let occupied = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM harness_runner_session WHERE session_ref=?1)
+             OR EXISTS(SELECT 1 FROM harness_runner_pending_import WHERE session_ref=?1)",
+        [reference],
+        |row| row.get::<_, bool>(0),
+    )?;
+    Ok(occupied
+        || (direction == Direction::ToClaude && claude_destination(tx, reference)?.is_some()))
+}
+
+pub(in crate::runner) fn admission(
+    tx: &Connection,
+    harness: &str,
+    id: &str,
+    reference: &str,
+) -> rusqlite::Result<Option<(Intent, Option<Ready>)>> {
+    let record = match harness {
+        crate::claude_code::HARNESS => claude_destination(tx, reference)?,
+        crate::opencode2::HARNESS => {
+            let Some(id) = id
+                .strip_prefix("ses_")
+                .and_then(|id| Uuid::parse_str(id).ok())
+            else {
+                return Ok(None);
+            };
+            tx.query_row(
+                "SELECT reply FROM runner_move_reply WHERE cut_id=?1 AND op=?2",
+                params![id.simple().to_string(), REVERSE],
+                decode::<Recorded>,
+            )
+            .optional()?
+        }
+        _ => return Ok(None),
+    };
+    Ok(record
+        .filter(|record| record.intent.destination == reference)
+        .map(|record| {
+            (
+                record.intent,
+                if matches!(record.phase, Phase::Pending) {
+                    record.ready
+                } else {
+                    None
+                },
+            )
+        }))
 }
 
 pub(in crate::runner) fn seed(

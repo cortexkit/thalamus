@@ -30,7 +30,7 @@ successful reply is `{"result": ...}`; a refusal is an error frame whose body is
 | `ck-thalamus-harness launch-digests --data <module data folder>` | Print the configured held hosts' launch and plugin digests as JSON without launching or writing anything. |
 | `ck-thalamus-harness stage-compatibility --holders <holder folder> --data <candidate configuration folder>` | Report whether this build can keep the hosts during placement, without contacting or starting them. See [live host compatibility](deploy-and-rollback.md#22-the-live-hosts-compatibility). |
 | `ck-thalamus-harness restore-agents --connection <connection-file> [--session <session-ref>]... [--dry-run]` | Ask the running module to rebuild missing harness data from agent streams as an unscoped operator (§4). |
-| `ck-thalamus-harness harness-move translate --subc <connection-file> --session-ref <ref> --to <harness> --model <[provider/]id> [--through-mid <mid>] [--dry-run]` | Translate an idle head on the running module (§4). `<harness>` is `claude-code` or `opencode2`; an unqualified model id uses `anthropic`. For a real move, pass the newest source message id recorded at `/ctx-wrapup` as `--through-mid`; a preview may omit it. |
+| `ck-thalamus-harness harness-move translate --subc <connection-file> --session-ref <ref> --to <harness> --model <[provider/]id> [--session-name <name>] [--through-mid <mid>] [--dry-run]` | Translate an idle head on the running module (§4). `<harness>` is `claude-code` or `opencode2`; an unqualified model id uses `anthropic`. Pass Prefrontal's prepared `session_id` as `--session-name` for Claude Code only. For a real move, pass the newest source message id recorded at `/ctx-wrapup` as `--through-mid`; a preview may omit it. |
 | `ck-thalamus-harness harness-move abort --subc <connection-file> --session-ref <ref>` | Ask the running module to remove the pending translation and lift the source freeze (§4). |
 | `ck-thalamus-harness reclaim-lines --data <module data folder> [--dry-run]` | Delete the dead history lines of every live session in the stopped module's store, then compact the file (§3.4). |
 
@@ -502,10 +502,12 @@ target model to the controller's switch preparation and host start; for Claude C
 it must be an Anthropic model. `session_ref` is the source head's hosted reference
 and `through_mid` is its newest message at wrap-up. Translation freezes writes to
 the source (reads still work) and returns `{session_ref_new, session_id_new, move_list}`.
-For `to: "claude-code"` the reply also has `file`, the native journal. In the other
-direction OpenCode imports the history into a new session on its shared heads server;
-the original Claude Code session stays frozen. In the forward direction the original
-OpenCode 2 session stays frozen. With `dry_run: true`,
+For `to: "claude-code"` pass `session_name` (Prefrontal's prepared `session_id`).
+It becomes the destination's route name and is returned unchanged as `session_id_new`.
+The reply also has `native_session_id` (the separate Claude Code UUID) and `file`
+(the native journal). For `to: "opencode2"` omit `session_name`; OpenCode imports
+the history into a new session and its ID becomes `session_id_new`.
+In both directions the source session stays frozen. With `dry_run: true`,
 `through_mid` is optional and the reply is `{move_list, would_refuse?}`; only the
 move-list file is written. A disabled destination still produces a preview and a
 `would_refuse` explanation. With OpenCode 2 disabled there is no model catalog, so
@@ -517,8 +519,11 @@ before it without splitting a tool round or changing the answer's part numbers.
 The JSON is a complete request for Magic Context's `ck-mc move-in` command,
 including the destination's Setup facts
 and its `source_runner_entries: true`, `tag_floor`, `messages`, and
-`newest: {mid, ordinal, digest}`. A preview uses a fresh destination ID and timestamp;
-its mapped history matches a real translation of the same unchanged source.
+`newest: {mid, ordinal, digest}`. The `newest` object gives the last mapped entry's
+destination message ID, ordinal, and content digest. The destination `session` in
+the list uses the route name. A preview uses the supplied `session_name` for
+Claude Code and a fresh preview ID for OpenCode 2; its mapped history matches a
+real translation of the same unchanged source.
 Each ordered row has `source_entry` (source ordinal or
 null), `entry` (destination ordinal or null), and `mid` (destination content id, or
 the source id for a row without an entry). `source_mid` names every indexed source

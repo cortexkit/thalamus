@@ -110,13 +110,12 @@ impl MoveIn {
         runner: &Runner,
         source: &SessionRecord,
         target: super::Target,
+        route_name: String,
         setup: Setup,
         list: MoveList,
     ) -> Self {
         let super::Target {
-            direction,
-            id,
-            limits,
+            direction, limits, ..
         } = target;
         let preserved = runner
             .preserved_reasoning(&setup.model.provider, &setup.model.model)
@@ -126,7 +125,7 @@ impl MoveIn {
             session: Session {
                 runner: crate::runner_module(direction.target()),
                 harness: direction.target(),
-                session: direction.native(id),
+                session: route_name,
             },
             source_harness: source.harness.clone(),
             source_session: source.session.clone(),

@@ -43,6 +43,11 @@ fn evidence(samples: &mut BTreeMap<String, Value>, file: &str, value: &Value) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.4.3 and a move-proven Claude Code release; loopback model"]
 async fn real_harness_move_opencode_to_claude_and_abort() {
+    forward_move("ses_1234567890abcdef1234567890abcdef", true).await;
+    forward_move("4c4cdc35-f155-43d8-a3a3-6dc94c5caf40", false).await;
+}
+
+async fn forward_move(route_name: &str, round_trip: bool) {
     const ID: &str = "ses_harness_move_source";
     use super::super::tests_claude_code_real::{real_claude_version, standin};
     let claude_version = real_claude_version();
@@ -212,8 +217,21 @@ async fn real_harness_move_opencode_to_claude_and_abort() {
 
     let mut samples = BTreeMap::new();
     let target_model = json!({"provider":"anthropic","model":"claude-haiku-5-5"});
-    let translate = json!({"method":harness_move::TRANSLATE,"params":{"session_ref":source_ref,"to":"claude-code","through_mid":newest,"model":target_model}});
+    let translate = json!({"method":harness_move::TRANSLATE,"params":{"session_ref":source_ref,"to":"claude-code","session_name":route_name,"through_mid":newest,"model":target_model}});
     let abort = json!({"method":harness_move::ABORT,"params":{"session_ref":source_ref}});
+    let mut same_route = translate.clone();
+    same_route["params"]["session_ref"] = json!(super::super::route_session_ref(
+        claude_code::HARNESS,
+        route_name
+    ));
+    let refusal = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        management(&runner, &same_route),
+    )
+    .await
+    .expect("an invalid source must not wait on its own send gate")
+    .unwrap_err();
+    assert_eq!(refusal.code, "session_not_found");
     evidence(&mut samples, "wire/translate-request.json", &translate);
     evidence(&mut samples, "wire/abort-request.json", &abort);
     let absent = management(&runner, &abort).await.unwrap();
@@ -229,15 +247,24 @@ async fn real_harness_move_opencode_to_claude_and_abort() {
         let reply = management(&runner, &request).await.unwrap();
         assert!(reply.get("would_refuse").is_none(), "{reply}");
         assert!(runner.store.cuts.gate.check(&source_ref).is_ok());
-        move_in_facts(Path::new(reply["move_list"].as_str().unwrap()))
+        let path = Path::new(reply["move_list"].as_str().unwrap());
+        let list: Value = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!(list["session"]["session"], route_name);
+        move_in_facts(path)
     };
     let first = management(&runner, &translate).await.unwrap();
     assert_eq!(management(&runner, &translate).await.unwrap(), first);
+    let mut renamed = translate.clone();
+    renamed["params"]["session_name"] = json!("another-route");
+    let refusal = management(&runner, &renamed).await.unwrap_err();
+    assert_eq!(refusal.code, "invalid_params");
     assert_eq!(
         move_in_facts(Path::new(first["move_list"].as_str().unwrap())),
         preview
     );
-    let native = first["session_id_new"].as_str().unwrap();
+    assert_eq!(first["session_id_new"], route_name);
+    let native = first["native_session_id"].as_str().unwrap();
+    assert_ne!(native, route_name);
     let reference = first["session_ref_new"].as_str().unwrap();
     let expected = claude_code::process::session_file(
         &rig.root.join("claude-code/sessions").join(native),
@@ -247,7 +274,7 @@ async fn real_harness_move_opencode_to_claude_and_abort() {
     assert_eq!(Path::new(first["file"].as_str().unwrap()), expected);
     fs::remove_file(&expected).unwrap();
     let mut missing = source.clone();
-    missing.identity = BindIdentity::new(claude_code::HARNESS, native);
+    missing.identity = BindIdentity::new(claude_code::HARNESS, route_name);
     let refused = call(
         &runner,
         &missing,
@@ -295,7 +322,17 @@ async fn real_harness_move_opencode_to_claude_and_abort() {
         .filter(|row| row["source_entry"].is_number())
         .all(|row| row["source_mid"].is_string()));
     evidence(&mut samples, "move-list.json", &list);
-    let native = moved["session_id_new"].as_str().unwrap();
+    assert_eq!(moved["session_id_new"], route_name);
+    assert_eq!(
+        list["session"],
+        json!({
+            "runner": crate::runner_module(claude_code::HARNESS), "harness": "claude-code", "session": route_name,
+        })
+    );
+    let new_native = moved["native_session_id"].as_str().unwrap();
+    assert_ne!(native, new_native);
+    assert_ne!(route_name, new_native);
+    let native = new_native;
     let destination_ref = moved["session_ref_new"].as_str().unwrap();
     assert!(pending(&runner, destination_ref));
     let journal = fs::read_to_string(moved["file"].as_str().unwrap()).unwrap();
@@ -303,7 +340,7 @@ async fn real_harness_move_opencode_to_claude_and_abort() {
         assert!(journal.contains(kept), "missing {kept}");
     }
     let mut destination = source.clone();
-    destination.identity = BindIdentity::new(claude_code::HARNESS, native);
+    destination.identity = BindIdentity::new(claude_code::HARNESS, route_name);
     assert_eq!(destination.session_ref().unwrap(), destination_ref);
     frozen_reads(&runner, &source, "before-host-start", &mut samples).await;
     let mismatch = call(&runner, &destination, "harness.host_start", json!({"plan":plan,"send_id":"wrong-model","model":{"provider":"anthropic","model":"claude-opus-5"}})).await.unwrap_err();
@@ -325,6 +362,12 @@ async fn real_harness_move_opencode_to_claude_and_abort() {
     .unwrap();
     assert_eq!(started["started"], true, "{started}");
     assert!(!pending(&runner, destination_ref));
+    let record = runner.session(destination_ref).unwrap().unwrap();
+    assert_eq!(record.session, route_name);
+    assert!(
+        matches!(record.content, Some(super::super::store::harness_content::ContentLocator::ClaudeCode {file, session})
+        if session == native && file == Path::new(moved["file"].as_str().unwrap()))
+    );
     let committed = management(&runner, &abort).await.unwrap_err();
     assert_eq!(committed.code, "harness_move_committed");
     evidence(
@@ -353,7 +396,9 @@ async fn real_harness_move_opencode_to_claude_and_abort() {
         "wire/refused-preset-mismatch.json",
         &json!(mismatch),
     );
-    write_evidence(&samples);
+    if round_trip {
+        write_evidence(&samples);
+    }
     call(
         &runner,
         &destination,
@@ -449,7 +494,7 @@ async fn real_harness_move_opencode_to_claude_and_abort() {
         raw.len(),
         body["messages"].as_array().unwrap().len()
     );
-    install_waiting_view(&views, native, &list);
+    install_waiting_view(&views, route_name, &list);
     after_pages_below_cut(&runner, &destination, &list).await;
     let accepted = call(
         &runner,
@@ -472,13 +517,15 @@ async fn real_harness_move_opencode_to_claude_and_abort() {
         messages.contains(SUMMARY) && messages.contains(PROMPT),
         "{messages}"
     );
-    assert!(!views.join(format!("{native}.json")).exists());
+    assert!(!views.join(format!("{route_name}.json")).exists());
     eprintln!(
         "HARNESS_MOVE_TAGGED_REQUEST_BYTES={} newest_old_tag={tag}",
         tagged_raw.len()
     );
-    write_evidence(&samples);
-    reverse_round_trip(&rig, &runner, &destination, &source, &plan, &views, &landed).await;
+    if round_trip {
+        write_evidence(&samples);
+        reverse_round_trip(&rig, &runner, &destination, &source, &plan, &views, &landed).await;
+    }
     rig.running.shutdown().await;
 }
 

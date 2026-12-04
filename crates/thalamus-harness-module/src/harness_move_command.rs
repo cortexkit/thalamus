@@ -13,7 +13,7 @@ use crate::runner::harness_move::{ABORT, TRANSLATE};
 
 pub const SUBCOMMAND: &str = "harness-move";
 
-const USAGE: &str = "ck-thalamus-harness harness-move translate --subc <connection-file> --session-ref <ref> --to claude-code|opencode2 --model <[provider/]id> [--through-mid <mid>] [--dry-run]\n\
+const USAGE: &str = "ck-thalamus-harness harness-move translate --subc <connection-file> --session-ref <ref> --to claude-code|opencode2 --model <[provider/]id> [--session-name <name>] [--through-mid <mid>] [--dry-run]\n\
     ck-thalamus-harness harness-move abort --subc <connection-file> --session-ref <ref>";
 
 // Translations, like restores, may read a long history before answering.
@@ -34,6 +34,7 @@ fn parse(args: Vec<OsString>) -> Result<Args, String> {
     };
     let (mut connection, mut session_ref, mut to, mut model, mut through_mid) =
         (None, None, None, None, None);
+    let mut session_name = None;
     let mut dry_run = false;
     while let Some(arg) = args.next() {
         let flag = arg.to_string_lossy();
@@ -52,6 +53,14 @@ fn parse(args: Vec<OsString>) -> Result<Args, String> {
             "--session-ref" if session_ref.is_none() => session_ref = Some(text()?),
             "--to" if translate && to.is_none() => to = Some(text()?),
             "--model" if translate && model.is_none() => model = Some(text()?),
+            "--session-name" if translate && session_name.is_none() => session_name = Some(text()?),
+            _ if translate && session_name.is_none() && flag.starts_with("--session-name=") => {
+                session_name = Some(
+                    arg.to_str().ok_or("--session-name needs a UTF-8 value")?
+                        ["--session-name=".len()..]
+                        .to_owned(),
+                );
+            }
             "--through-mid" if translate && through_mid.is_none() => through_mid = Some(text()?),
             "--dry-run" if translate && !dry_run => dry_run = true,
             _ => return Err(format!("unexpected or duplicate argument: {flag}")),
@@ -74,6 +83,9 @@ fn parse(args: Vec<OsString>) -> Result<Args, String> {
             "to": to,
             "model": {"provider": provider, "model": id},
         });
+        if let Some(name) = session_name {
+            params["session_name"] = json!(name);
+        }
         if let Some(mid) = through_mid {
             params["through_mid"] = json!(mid);
         } else if !dry_run {
@@ -153,8 +165,8 @@ mod tests {
     }
 
     #[test]
-    fn real_requests_match_the_forward_and_reverse_wire_samples() {
-        for (reference, harness, model_flag, provider, model, mid) in [
+    fn real_requests_encode_the_forward_and_reverse_move_params() {
+        for (reference, harness, model_flag, provider, model, mid, session_name) in [
             (
                 "8a1f1a2e8c8df279254f201b224c6c45",
                 "claude-code",
@@ -162,6 +174,7 @@ mod tests {
                 "anthropic",
                 "claude-haiku-5-5",
                 "msg_19e7044881a000urce0000000026",
+                Some("ses_1234567890abcdef1234567890abcdef"),
             ),
             (
                 "3aa609f3ac1432148c52a5c695c991b4",
@@ -170,21 +183,24 @@ mod tests {
                 "probe",
                 "probe",
                 "msg_standin_0001",
+                None,
             ),
         ] {
-            let translate = parse(args(&format!(
+            let mut command = format!(
                 "translate --subc test.json --session-ref {reference} --to {harness} \
                  --model {model_flag} --through-mid {mid}"
-            )))
-            .unwrap();
-            assert_eq!(translate.connection, PathBuf::from("test.json"));
-            assert_eq!(
-                translate.body,
-                json!({"method": "harness_move.translate", "params": {
-                    "session_ref": reference, "to": harness, "through_mid": mid,
-                    "model": {"provider": provider, "model": model},
-                }})
             );
+            let mut expected = json!({"method": "harness_move.translate", "params": {
+                "session_ref": reference, "to": harness, "through_mid": mid,
+                "model": {"provider": provider, "model": model},
+            }});
+            if let Some(name) = session_name {
+                command.push_str(&format!(" --session-name {name}"));
+                expected["params"]["session_name"] = json!(name);
+            }
+            let translate = parse(args(&command)).unwrap();
+            assert_eq!(translate.connection, PathBuf::from("test.json"));
+            assert_eq!(translate.body, expected);
             let abort = parse(args(&format!(
                 "abort --session-ref {reference} --subc test.json"
             )))
