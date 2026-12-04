@@ -368,6 +368,16 @@ impl Forks {
             .flatten()
     }
 
+    /// At least one fork ask still needs this head's host, even between its own turns.
+    pub(crate) fn has_flight_on(&self, reference: &str) -> bool {
+        self.busy
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .values()
+            .flatten()
+            .any(|flight| flight.session_ref == reference)
+    }
+
     /// Whether fork `fork_id`'s answers are found unbilled for the first time.
     pub(crate) fn first_unbilled(&self, fork_id: &str) -> bool {
         self.unbilled

@@ -6,6 +6,88 @@ mod run_limits;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs Pi in PI_BIN, Node and python3; loopback stand-in model"]
+async fn real_pi_fork_changing_effort_finishes_before_the_head_is_parked() {
+    use crate::runner::fork::effort::RecordedModel;
+    use cortexkit_role_llm_runner::ops;
+
+    let rig = rig_with_capture("012345678".into(), None, true).await;
+    let (hosted, owner) = start_sessions(&rig);
+    let host = open_tests::host(&rig.f);
+    host.fork_flights().set_effort_models(vec![RecordedModel {
+        host: crate::pi_head::HARNESS,
+        provider: "probe",
+        model: "probe-think",
+        requires_adaptive: true,
+    }]);
+    let runner = open_tests::runner(&rig.f);
+    let sent = open_tests::went_out(
+        &runner,
+        &owner,
+        &json!({"send_id":"head", "prompt":"FORK_HEAD_MESSAGE",
+            "plan":open_tests::head_plan(false, false, false),
+            "model":{"provider":"probe", "model":"probe-think", "variant":"high"}}),
+    )
+    .await;
+    let end = ended(&runner, &owner, &sent["run_id"], 30).await;
+    assert_eq!(end["state"], "completed", "{end}");
+    let reference = owner.session_ref().unwrap();
+    open_tests::allow_head_forks(&rig.f, &reference, "prefrontal-core");
+    let fork = open_tests::call_as(&runner, &owner, ops::SESSION_FORK_PREPARE, json!({}))
+        .await
+        .unwrap();
+    let ask = |effort, question| {
+        open_tests::call_as(
+            &runner,
+            &owner,
+            ops::SESSION_FORK_ASK,
+            json!({"fork_id":fork["fork_id"], "ask_id":effort, "effort":effort, "question":question}),
+        )
+    };
+    let first = tokio::time::timeout(Duration::from_secs(30), ask("low", "FIRST_FORK_QUESTION"))
+        .await
+        .expect("the low-effort ask should finish")
+        .unwrap();
+    assert_eq!(first["finish"], "end_turn", "{first}");
+    let original_pi = pi_identity(&rig, &runner.session(&reference).unwrap().unwrap());
+
+    let question = "HOLD_TURN SECOND_FORK_QUESTION";
+    let second = ask("medium", question);
+    tokio::pin!(second);
+    tokio::select! {
+        () = rig.requested(question) => {},
+        reply = &mut second => panic!("the second ask finished without reaching the model: {reply:?}"),
+    }
+    let supervisor = host.session_supervisor().unwrap();
+    supervisor.park_idle(Duration::ZERO).await;
+    let during_ask = runner.session(&reference).unwrap().unwrap();
+    open_tests::release_held_reply(rig.mock.1);
+    assert!(!during_ask.parked, "an active fork must keep its Pi live");
+    assert_eq!(pi_identity(&rig, &during_ask), original_pi);
+    let second = tokio::time::timeout(Duration::from_secs(30), second)
+        .await
+        .expect("the medium-effort ask should finish after the model release")
+        .unwrap();
+    assert_eq!(second["finish"], "end_turn", "{second}");
+    assert_eq!(second["answer"], "PROBE_DONE", "{second}");
+    let handoffs = host.fork_flights().take_effort_handoffs();
+    assert_eq!(handoffs.len(), 2, "{handoffs:?}");
+    assert_eq!(handoffs[0]["effort"], "low");
+    assert_eq!(handoffs[1]["effort"], "medium");
+
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        supervisor.park_idle(Duration::ZERO).await;
+        if runner.session(&reference).unwrap().unwrap().parked {
+            break;
+        }
+        assert!(Instant::now() < deadline, "Pi did not park after the fork");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    hosted.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs Pi in PI_BIN, Node and python3; loopback stand-in model"]
 async fn real_pi_fork_keeps_its_base_bytes_after_idle_stop() {
     use cortexkit_role_llm_runner::ops;
 

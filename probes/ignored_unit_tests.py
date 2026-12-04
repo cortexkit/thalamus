@@ -268,6 +268,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module pi_hosted::tests::real::on_demand::real_pi_send_started_call_joins_its_journal_dispatch",
     "thalamus-harness-module pi_hosted::tests::real::on_demand::real_pi_session_starts_from_a_worker_plan",
     "thalamus-harness-module pi_hosted::tests::real::on_demand::real_pi_session_tool_free_turns_survive_idle_stop",
+    "thalamus-harness-module pi_hosted::tests::real::on_demand::real_pi_fork_changing_effort_finishes_before_the_head_is_parked",
     "thalamus-harness-module pi_hosted::tests::real::on_demand::real_pi_fork_keeps_its_base_bytes_after_idle_stop",
     "thalamus-harness-module pi_hosted::tests::real::on_demand::real_pi_structured_final_text_is_validated",
     "thalamus-harness-module pi_hosted::tests::real::on_demand::real_pi_structured_invalid_submit_does_not_end_the_turn",

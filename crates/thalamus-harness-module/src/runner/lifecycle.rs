@@ -779,15 +779,15 @@ impl Runner {
         Ok(())
     }
 
-    /// Only durable window and run metadata can authorize skipping a relaunch.
-    /// Missing or unreadable evidence keeps the ordinary eager recovery path.
+    /// A live Pi fork needs the head's host even when the head has no unsettled runs.
+    /// Otherwise, only durable window and run metadata can authorize skipping a relaunch.
     pub(super) fn quiescent(&self, reference: &str) -> bool {
         self.quiescent_with_restore(reference, None)
     }
 
     pub(super) fn quiescent_with_restore(&self, reference: &str, restored: Option<bool>) -> bool {
         let proven = || -> Result<bool, Error> {
-            if self.cut_work_pending(reference)? {
+            if self.pi_fork_in_flight(reference) || self.cut_work_pending(reference)? {
                 return Ok(false);
             }
             #[cfg(test)]

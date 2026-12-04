@@ -192,9 +192,14 @@ impl ForkHost for PiHeadHost {
         flight: &Arc<Flight>,
         _question: &str,
     ) -> Result<ForkReply, Refusal> {
-        let session = runner
-            .session(&fork.session_ref)?
-            .ok_or_else(|| pi_unavailable(fork))?;
+        let session = {
+            // The flight now keeps this head from being parked. Wait out any park that
+            // already took the session lock, so the resulting parked head is awakened.
+            let _guard = runner.lock(&fork.session_ref).await;
+            runner
+                .session(&fork.session_ref)?
+                .ok_or_else(|| pi_unavailable(fork))?
+        };
         if session.parked && session.launch.private_host_paths.is_some() {
             runner.awaken(&fork.session_ref).await?;
         }
@@ -500,6 +505,11 @@ impl Runner {
     fn pi_forks(&self) -> Option<&Arc<Forks>> {
         self.fork_host(crate::pi_head::HARNESS)
             .map(|host| host.forks())
+    }
+
+    pub(crate) fn pi_fork_in_flight(&self, reference: &str) -> bool {
+        self.pi_forks()
+            .is_some_and(|forks| forks.has_flight_on(reference))
     }
 
     /// The attempt `value` names (`fork_id`, `attempt`), when a fork of session
