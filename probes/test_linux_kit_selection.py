@@ -69,11 +69,12 @@ class Selection(unittest.TestCase):
             pi = write("bin/pi", "#!/bin/sh\necho 1.7.0\n", 0o755)
             opencode = write("bin/opencode", "#!/bin/sh\necho 'opencode v2.4.3'\n", 0o755)
             opencode_244 = write("bin/opencode-2.4.4", "#!/bin/sh\necho 'opencode v2.4.4'\n", 0o755)
-            claude = write("bin/claude", "#!/bin/sh\necho '2.1.335 (Claude Code)'\n", 0o755)
-            rollback = write("bin/rollback/claude", "#!/bin/sh\necho '2.1.332 (Claude Code)'\n", 0o755)
+            claude = write("bin/claude", "#!/bin/sh\necho '2.1.336 (Claude Code)'\n", 0o755)
+            rollback = write("bin/rollback/claude", "#!/bin/sh\necho '2.1.335 (Claude Code)'\n", 0o755)
+            older = write("bin/older/claude", "#!/bin/sh\necho '2.1.332 (Claude Code)'\n", 0o755)
             write("probes/opencode-linux/fetch.sh", f'mkdir -p "$1"; cp "{opencode}" "$1/"\n')
             write("probes/claude-code-linux/fetch.sh", '''mkdir -p "$1"
-printf '#!/bin/sh\necho "%s (Claude Code)"\n' "${2:-2.1.335}" > "$1/claude"
+printf '#!/bin/sh\necho "%s (Claude Code)"\n' "${2:-2.1.336}" > "$1/claude"
 chmod +x "$1/claude"
 ''')
             write("bin/cargo", r'''#!/bin/sh
@@ -95,10 +96,11 @@ esac
             ]
             claude_exclusions = ["real_claude_code_renders_a_view_mid_tool_loop_on_a_live_model"]
             for host, binary, version, exclusions in [
-                ("opencode2", opencode, "2.1.335", opencode_exclusions),
-                ("opencode2", opencode_244, "2.1.335", opencode_exclusions),
-                ("claude-code", claude, "2.1.335", claude_exclusions),
-                ("claude-code", rollback, "2.1.332", claude_exclusions),
+                ("opencode2", opencode, "2.1.336", opencode_exclusions),
+                ("opencode2", opencode_244, "2.1.336", opencode_exclusions),
+                ("claude-code", claude, "2.1.336", claude_exclusions),
+                ("claude-code", rollback, "2.1.335", claude_exclusions),
+                ("claude-code", older, "2.1.332", claude_exclusions),
             ]:
                 with self.subTest(host=host, binary=binary.name, claude_version=version):
                     calls = root / f"{binary.name}-{version}-calls"

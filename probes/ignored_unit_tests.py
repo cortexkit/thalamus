@@ -791,7 +791,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::tools_tests::real_opencode2_fork_tools_timeout_keeps_the_completed_request",
     "thalamus-harness-module runner::tests_opencode2_real::tool_routes::real_opencode2_tool_routes_reach_the_model_and_readers",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_gone_or_undeletable_fork_child_is_settled",
-    # THALAMUS_CLAUDE_CODE_BIN (Claude Code 2.1.335, staged by probes/claude-code-linux/
+    # THALAMUS_CLAUDE_CODE_BIN (Claude Code 2.1.336, staged by probes/claude-code-linux/
     # fetch.sh) and python3 (probes/claude-code-linux/standin.py as the model): the module
     # starts each session's headless Claude Code with a private HOME and config folder and
     # a placeholder key, runs a plan tool, takes a steer into a running turn, stops a turn,

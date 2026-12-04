@@ -1366,7 +1366,7 @@ may call it, and `session_ref` must be the route's own session.
 
 How a Claude Code session meets the parts of the runner contract where Claude Code
 does something of its own. With `KIT_HOST=claude-code`, the conformance kit runs on
-Claude Code 2.1.335 by default and also accepts 2.1.332 for rollback (see the
+Claude Code 2.1.336 by default and also accepts 2.1.335 for rollback (see the
 [conformance probe](../probes/harness-llm-runner-conformance/README.md#claude-code)).
 The observations below that explicitly name 2.1.318 were made on that earlier release.
 

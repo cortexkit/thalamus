@@ -41,12 +41,12 @@ fn evidence(samples: &mut BTreeMap<String, Value>, file: &str, value: &Value) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.4.3 and Claude Code 2.1.335 or 2.1.332; loopback model"]
+#[ignore = "needs OpenCode 2.4.3 and a move-proven Claude Code release; loopback model"]
 async fn real_harness_move_opencode_to_claude_and_abort() {
     const ID: &str = "ses_harness_move_source";
     use super::super::tests_claude_code_real::{real_claude_version, standin};
     let claude_version = real_claude_version();
-    assert!(matches!(claude_version, "2.1.335" | "2.1.332"));
+    assert!(matches!(claude_version, "2.1.336" | "2.1.335" | "2.1.332"));
     let mc = Arc::new(super::super::test_providers::Mc::default());
     let mut rig = Rig::start_with("opencode-claude-move", Some(mc.clone())).await;
     let client = rig.running.host().running_client().await.unwrap();

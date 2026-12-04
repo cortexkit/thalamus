@@ -280,7 +280,7 @@ async fn file_move_refuses_mismatched_and_unproven_pairs() {
             assert_eq!(error.code, RefusalCode::IncompatibleVersion, "{kind:?}");
             let format = |version| crate::agent_data::format(kind.harness(), version, 1);
             let required = if kind == super::super::Kind::ClaudeCode && receiver == old {
-                "2.1.335"
+                "2.1.336"
             } else {
                 pin
             };
@@ -317,7 +317,12 @@ async fn file_move_rejects_a_pi_1_7_cut_against_the_pi_1_8_receiver_format() {
 #[tokio::test]
 async fn claude_move_formats_follow_the_receiver_without_allowing_cross_version_cuts() {
     let kind = super::super::Kind::ClaudeCode;
-    for (writer, receiver) in [("2.1.335", "2.1.332"), ("2.1.332", "2.1.335")] {
+    for (writer, receiver) in [
+        ("2.1.335", "2.1.332"),
+        ("2.1.332", "2.1.335"),
+        ("2.1.336", "2.1.335"),
+        ("2.1.335", "2.1.336"),
+    ] {
         let rig = FileCut::new(kind, writer, Some(receiver), false).await;
         let description = rig
             .local
