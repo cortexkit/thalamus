@@ -149,7 +149,7 @@ class Source:
         i = start
         while i < end:
             word = self.words[i]
-            if word == ";":
+            if word in {";", ","}:
                 return i + 1
             if word == "{" and "use" not in self.words[start:i]:
                 return self.ends[i] + 1
@@ -166,6 +166,8 @@ class Source:
             j += 2
         if j - i == 2 * depth:
             return j - 1
+        if j - i == 2 * (depth - 1) and self.words[j:j + 2] == ["super", "as"]:
+            return j + 1
         return None
 
     def check_path(self, i: int, depth: int) -> None:

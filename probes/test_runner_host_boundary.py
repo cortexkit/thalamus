@@ -28,6 +28,10 @@ class RunnerHostBoundary(unittest.TestCase):
         """), {"opencode2", "pi_hosted", "claude_code"})
         self.assertEqual(hosts("mod work { use super::opencode2::Protocol; }"), set())
 
+    def test_root_aliases_cannot_hide_host_imports(self):
+        self.assertEqual(hosts("mod work { use super::super as root; }"), {"root alias"})
+        self.assertEqual(hosts("use crate::{self as root};"), {"root alias"})
+
     def test_macro_tokens_are_code_but_comments_and_strings_are_not(self):
         self.assertEqual(hosts('''
             /* an outer comment /* crate::opencode2 */ */
