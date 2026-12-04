@@ -466,7 +466,13 @@ pub trait Host: Send + Sync {
         if matches!(check, StandbyCheck::Observation)
             && runner
                 .recorded_content_locator(reference)?
-                .is_some_and(|locator| locator.read_endpoint_unpublished())
+                .is_some_and(|locator| {
+                    runner
+                        .store
+                        .content
+                        .adapters
+                        .read_endpoint_unpublished(&locator)
+                })
         {
             return Ok(StandbyBind::Unreachable);
         }

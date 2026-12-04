@@ -263,22 +263,19 @@ impl Runner {
         session_ref: &str,
         after: Option<i64>,
     ) -> Result<(), String> {
-        use crate::opencode2::stored_media;
         let locator = self
             .store
             .snapshot(session_ref, |tx| tx.content_locator())
             .map_err(|error| error.to_string())?;
         let page = match locator {
             Some(store::harness_content::ContentLocator::Opencode2 { session, server }) => {
-                let database = stored_media::database(&server);
-                tokio::task::spawn_blocking(move || {
-                    stored_media::scan(&database, &session, after, stored_media::PAGE_ROWS)
-                })
-                .await
-                .map_err(|error| error.to_string())?
-                .map_err(|error| error.to_string())?
+                self.store
+                    .content
+                    .adapters
+                    .scan_media(session, server, after)
+                    .await?
             }
-            _ => stored_media::Page {
+            _ => store::media_backfill::Page {
                 done: true,
                 ..Default::default()
             },
@@ -304,13 +301,13 @@ impl Runner {
             .snapshot(session_ref, |tx| {
                 let batch = tx.media_backfill_batch(MEDIA_BACKFILL_BATCH)?;
                 let reader = if batch.entries.iter().any(|entry| entry.held.is_none()) {
-                    if let Some(store::harness_content::ContentLocator::Opencode2 {
-                        server, ..
-                    }) = tx.content_locator()?
-                    {
-                        if crate::opencode2::server_endpoint(&server).is_none() {
-                            return Ok((batch, None));
-                        }
+                    if tx.content_locator()?.as_ref().is_some_and(|locator| {
+                        self.store
+                            .content
+                            .adapters
+                            .read_endpoint_unpublished(locator)
+                    }) {
+                        return Ok((batch, None));
                     }
                     Some(tx.content_reader()?)
                 } else {

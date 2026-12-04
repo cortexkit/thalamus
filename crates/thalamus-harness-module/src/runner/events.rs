@@ -2428,7 +2428,7 @@ impl Runner {
             if session.harness == crate::runner::host::PI
                 && matches!(receipt.state, ReceiptState::Landed { .. })
             {
-                use crate::pi_head::SteerReply;
+                use super::promote::SteerReply;
                 if let Some(order) = send.ordered.as_ref().filter(|order| order.promoted) {
                     if ordered_steer {
                         if send
@@ -2452,7 +2452,10 @@ impl Runner {
                             self.session_io(
                                 session_ref,
                                 guard,
-                                crate::pi_head::promoted_steer_reply(session.content.as_ref(), mid),
+                                self.store
+                                    .content
+                                    .adapters
+                                    .promoted_steer_reply(session.content.as_ref(), mid),
                             )
                             .await
                             .inspect_err(|error| {

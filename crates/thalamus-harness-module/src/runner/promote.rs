@@ -18,7 +18,6 @@
 //! They answer `delivered`,
 //! rather than risking a second copy of words that may already be at the host.
 use super::*;
-use crate::pi_head::{promotion_evidence, PromotionEvidence};
 use cortexkit_role_llm_runner::{
     delivery_order::{self as order, Mode},
     promote::{self as contract, PromoteReason, PromoteReply},
@@ -26,6 +25,20 @@ use cortexkit_role_llm_runner::{
 };
 
 const PROMOTION_UNCONFIRMED: &str = "promotion_unconfirmed";
+
+#[derive(Debug)]
+pub(crate) enum SteerReply {
+    NoAnswer,
+    WithoutText,
+    WithText,
+}
+
+pub(crate) enum PromotionEvidence {
+    Ready,
+    Triggered,
+    Answered,
+    Unproved,
+}
 
 /// A stored Pi user entry that will start a new turn without sending its words again.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -62,7 +75,11 @@ impl Runner {
             return Ok(false);
         };
         if !matches!(
-            promotion_evidence(session.content.as_ref(), &resume.mid, trigger).await,
+            self.store
+                .content
+                .adapters
+                .promotion_evidence(session.content.as_ref(), &resume.mid, trigger)
+                .await,
             PromotionEvidence::Ready
         ) {
             return Ok(false);
@@ -210,7 +227,13 @@ impl Runner {
         if !expired && !matches!(state, Idle | Ended) {
             return Ok(Busy);
         }
-        let proof = || promotion_evidence(session.content.as_ref(), &resume.mid, &resume.trigger);
+        let proof = || {
+            self.store.content.adapters.promotion_evidence(
+                session.content.as_ref(),
+                &resume.mid,
+                &resume.trigger,
+            )
+        };
         let evidence = self.session_io(reference, guard, proof()).await?;
         if matches!(evidence, PromotionEvidence::Answered) {
             self.confirm_pi_promotion_in(reference, session, &send.run_id, resume)?;
@@ -310,7 +333,11 @@ impl Runner {
             return Ok(());
         };
         if !matches!(
-            promotion_evidence(session.content.as_ref(), &resume.mid, &resume.trigger).await,
+            self.store
+                .content
+                .adapters
+                .promotion_evidence(session.content.as_ref(), &resume.mid, &resume.trigger)
+                .await,
             PromotionEvidence::Triggered | PromotionEvidence::Answered
         ) {
             return Ok(());

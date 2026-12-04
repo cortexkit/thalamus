@@ -1506,10 +1506,13 @@ impl Store {
     }
 
     #[track_caller]
-    pub fn open(store: Arc<SqliteStore>) -> Result<Self, Error> {
+    pub(crate) fn open_with_adapters(
+        store: Arc<SqliteStore>,
+        adapters: &'static dyn harness_content::ContentAdapters,
+    ) -> Result<Self, Error> {
         let _timing = WriterTiming::at_open();
         crate::store_schema::migrate_main(&store)?;
-        let content = Arc::new(harness_content::ContentSources::default());
+        let content = Arc::new(harness_content::ContentSources::new(adapters));
         store.with_conn(|conn| {
             let invalid: bool = conn.query_row("SELECT EXISTS(
                 SELECT 1 FROM harness_runner_lineage l LEFT JOIN harness_runner_window w USING(session_ref,lineage)

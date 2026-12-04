@@ -57,12 +57,8 @@ const IMAGE_MIME_TYPES: &[&str] = &[
 /// the Pi session entry that stored the delivery, and there is no part id.
 pub const PI_ENTRY_ENCODING: &str = "pi-entry-v1";
 
-#[derive(Debug)]
-pub(crate) enum SteerReply {
-    NoAnswer,
-    WithoutText,
-    WithText,
-}
+// Crate split compatibility: use the runner's evidence types when the Pi host is a crate.
+pub(crate) use crate::runner::promote::{PromotionEvidence, SteerReply};
 
 const PROMOTION_LOOK_ROWS: usize = 200;
 const PROMOTION_LOOK_BYTES: u64 = 4 << 20;
@@ -70,13 +66,6 @@ const PROMOTION_LOOK_BYTES: u64 = 4 << 20;
 #[cfg(test)]
 pub(crate) static LOST_PROMOTION_ACK: Mutex<std::collections::BTreeSet<String>> =
     Mutex::new(std::collections::BTreeSet::new());
-
-pub(crate) enum PromotionEvidence {
-    Ready,
-    Triggered,
-    Answered,
-    Unproved,
-}
 
 fn aborted_without_answer(message: &Value) -> bool {
     message["stopReason"] == "aborted"

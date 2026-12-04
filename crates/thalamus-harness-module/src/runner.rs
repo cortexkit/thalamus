@@ -67,7 +67,7 @@ pub(crate) mod pi_replay;
 pub mod plan;
 pub(crate) mod plan_notes;
 mod plan_view;
-mod promote;
+pub(crate) mod promote;
 pub(crate) mod provisional_reply;
 pub(crate) mod read;
 mod reattach_evidence;
@@ -2285,76 +2285,8 @@ impl Runner {
             || OPS_PI.contains(&method)
             || compaction::COMPACTION_RUNNER_OPS.contains(&method)
     }
-    /// `plans` is the tool-provider route factory plan items are fetched through; without
-    /// one, a plan is refused `fetch_unavailable`.
-    ///
-    /// The runner registers itself as `ledger`'s receipt listener, replacing any listener
-    /// before it, so the outcome of each of its deliveries wakes its watcher at once. An
-    /// outcome recorded while no runner listened (before a restart, say) is picked up
-    /// after the next start: recovery scans every stored session and the watcher's first
-    /// sweep visits every session.
-    ///
-    /// Register hosts by harness name. The registry stays fixed for this runner's lifetime.
-    pub fn with_hosts(
-        store: Arc<cortexkit_store::SqliteStore>,
-        high_water: Arc<thalamus_high_water::HighWater>,
-        ledger: crate::management::SharedLedger,
-        hosts: BTreeMap<String, Arc<dyn host::Host>>,
-        plans: Option<Arc<dyn Provider>>,
-    ) -> Result<Arc<Self>, Error> {
-        Self::with_hosts_and_clock(
-            store,
-            high_water,
-            ledger,
-            hosts,
-            plans,
-            Self::default_clock(),
-        )
-    }
-
-    fn default_clock() -> Clock {
-        Arc::new(|| crate::now().0)
-    }
-
-    pub fn with_hosts_and_clock(
-        store: Arc<cortexkit_store::SqliteStore>,
-        high_water: Arc<thalamus_high_water::HighWater>,
-        ledger: crate::management::SharedLedger,
-        hosts: BTreeMap<String, Arc<dyn host::Host>>,
-        plans: Option<Arc<dyn Provider>>,
-        clock: Clock,
-    ) -> Result<Arc<Self>, Error> {
-        Self::build(
-            store,
-            high_water,
-            ledger,
-            hosts,
-            plans,
-            clock,
-            Default::default(),
-        )
-    }
-
-    pub(crate) fn with_upgrade(
-        store: Arc<cortexkit_store::SqliteStore>,
-        high_water: Arc<thalamus_high_water::HighWater>,
-        ledger: crate::management::SharedLedger,
-        hosts: BTreeMap<String, Arc<dyn host::Host>>,
-        plans: Option<Arc<dyn Provider>>,
-        upgrade: Arc<daemon_upgrade::Upgrade>,
-    ) -> Result<Arc<Self>, Error> {
-        Self::build(
-            store,
-            high_water,
-            ledger,
-            hosts,
-            plans,
-            Self::default_clock(),
-            upgrade,
-        )
-    }
-
-    fn build(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn build(
         store: Arc<cortexkit_store::SqliteStore>,
         high_water: Arc<thalamus_high_water::HighWater>,
         ledger: crate::management::SharedLedger,
@@ -2362,11 +2294,12 @@ impl Runner {
         plans: Option<Arc<dyn Provider>>,
         clock: Clock,
         daemon_upgrade: Arc<daemon_upgrade::Upgrade>,
+        adapters: &'static dyn store::harness_content::ContentAdapters,
     ) -> Result<Arc<Self>, Error> {
         #[cfg(all(feature = "runner-crash-hooks", debug_assertions))]
         crash_hook::arm_handoff();
         let wake = Arc::new(tokio::sync::Notify::new());
-        let store = Store::open(store)?.with_high_water(high_water);
+        let store = Store::open_with_adapters(store, adapters)?.with_high_water(high_water);
         let restart_display_gaps = subscribe::restart_display_gaps(&store)?;
         // A late result of a call whose record still waits for it is kept however old it
         // gets, since the record takes it only once the module runs again.

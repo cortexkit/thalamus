@@ -20,15 +20,19 @@ pub(crate) fn database(server: &str) -> PathBuf {
     Path::new(server).join("data/opencode/opencode.db")
 }
 
-/// One page of a session's assistant rows.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub(crate) struct Page {
-    /// The ids of the page's rows with the inline-media marker, in the message or a part.
-    pub found: Vec<String>,
-    /// The `seq` of the page's last row, `None` when the page was empty.
-    pub through: Option<i64>,
-    /// True for a short page. A full page needs another read to check for more rows.
-    pub done: bool,
+// Crate split compatibility: use the runner scan result when OpenCode 2 is a crate.
+pub(crate) use crate::runner::store::media_backfill::Page;
+
+pub(crate) async fn scan_page(
+    session: String,
+    server: String,
+    after: Option<i64>,
+) -> Result<Page, String> {
+    let database = database(&server);
+    tokio::task::spawn_blocking(move || scan(&database, &session, after, PAGE_ROWS))
+        .await
+        .map_err(|error| error.to_string())?
+        .map_err(|error| error.to_string())
 }
 
 /// The page of `session`'s assistant rows after `seq` `after` (from the first when

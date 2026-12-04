@@ -653,3 +653,13 @@ mod plans {
         );
     }
 }
+/// One page of a session's assistant rows.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Page {
+    /// The ids of the page's rows with the inline-media marker, in the message or a part.
+    pub found: Vec<String>,
+    /// The `seq` of the page's last row, `None` when the page was empty.
+    pub through: Option<i64>,
+    /// True for a short page. A full page needs another read to check for more rows.
+    pub done: bool,
+}
