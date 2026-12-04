@@ -392,11 +392,25 @@ mod daemon_shutdown;
 struct InstanceState {
     daemon: Mutex<Option<Child>>,
     events: Mutex<Option<Arc<step_events::Bus>>>,
+    listed_pi_fixtures: Mutex<Vec<PathBuf>>,
     data: PathBuf,
     failures: Arc<Mutex<Vec<String>>>,
 }
 
 impl InstanceState {
+    fn remove_pi_fixture_listings(&self) {
+        // The kit reuses its main scratch root. Keep the journals for evidence,
+        // but remove the listings so the next case won't restart these Pi processes.
+        for listing in self.listed_pi_fixtures.lock().unwrap().drain(..) {
+            if let Err(error) = std::fs::remove_file(&listing) {
+                self.failures.lock().unwrap().push(format!(
+                    "removing the Pi fixture listing {}: {error}",
+                    listing.display()
+                ));
+            }
+        }
+    }
+
     fn stop(&self, planned: bool) {
         if let Some(mut daemon) = self.daemon.lock().unwrap_or_else(|p| p.into_inner()).take() {
             if let Err(error) = daemon_shutdown::stop(&mut daemon, planned) {
@@ -652,6 +666,7 @@ fn case_progress(
                 instances.lock().unwrap().retain(|instance| {
                     if let Some(instance) = instance.upgrade() {
                         instance.stop(true);
+                        instance.remove_pi_fixture_listings();
                         true
                     } else {
                         false
@@ -1059,6 +1074,7 @@ impl Subject {
             });
         }
         let state = Arc::new(InstanceState {
+            listed_pi_fixtures: Mutex::default(),
             daemon: Mutex::new(Some(command.spawn().map_err(error)?)),
             events: Mutex::new(None),
             data: root.join("data"),
@@ -1823,7 +1839,7 @@ impl LlmRunnerSubject for Subject {
                     "the listed Pi fixture is available only for adoption",
                 ));
             }
-            super::pi::list_native_head(
+            let listing = super::pi::list_native_head(
                 &handle.root,
                 &self.harness,
                 &native::bound_name(session),
@@ -1831,6 +1847,12 @@ impl LlmRunnerSubject for Subject {
                 plan,
                 prompt,
             )?;
+            handle
+                .state
+                .listed_pi_fixtures
+                .lock()
+                .unwrap()
+                .push(listing);
             let route = self.bound(handle, session, &self.owner_stamp()).await?;
             let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
             loop {
@@ -3334,7 +3356,10 @@ fn case_end_planned_shutdown_stops_retained_main_and_case_instances() {
     let states: Vec<_> = ["main", "case"]
         .into_iter()
         .map(|name| {
+            let listing = directory.path().join(format!("{name}.listing"));
+            std::fs::write(&listing, "listed").unwrap();
             Arc::new(InstanceState {
+                listed_pi_fixtures: Mutex::new(vec![listing]),
                 daemon: Mutex::new(Some(daemon_shutdown::tests::fake_daemon(
                     &directory.path().join(name),
                 ))),
@@ -3355,6 +3380,7 @@ fn case_end_planned_shutdown_stops_retained_main_and_case_instances() {
     );
     for (state, name) in states.iter().zip(["main", "case"]) {
         assert!(state.daemon.lock().unwrap().is_none());
+        assert!(!directory.path().join(format!("{name}.listing")).exists());
         assert_eq!(
             std::fs::read_to_string(directory.path().join(name)).unwrap(),
             "planned"

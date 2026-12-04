@@ -38,7 +38,7 @@ pub(super) fn list_native_head(
     model: &str,
     plan: &serde_json::Map<String, Value>,
     prompt: Option<&str>,
-) -> Result<(), HarnessError> {
+) -> Result<PathBuf, HarnessError> {
     if name.is_empty()
         || !name
             .bytes()
@@ -83,7 +83,7 @@ pub(super) fn list_native_head(
             String::from_utf8_lossy(&output.stderr)
         )));
     }
-    Ok(())
+    Ok(thalamus_harness_module::pi_hosted::folder(&data).join(format!("{head}.json")))
 }
 
 pub fn model_provider(case: &str) -> &'static str {
