@@ -572,8 +572,11 @@ async fn a_routing_hold_on_the_heads_account_refuses_the_ask_and_sends_nothing()
     );
 }
 
+/// `session.fork_end` while the ask waits on routing closes the fork to new asks, but the
+/// ask already in flight finishes and its answer is stored (the contract's
+/// `fork_answer.end`).
 #[tokio::test]
-async fn ending_a_fork_while_routing_is_pending_prevents_a_model_request() {
+async fn ending_a_fork_while_routing_is_pending_lets_the_ask_in_flight_finish() {
     let f = forked().await;
     let now = now_ms();
     f.keep(now - 2_000, now - 1_500);
@@ -627,17 +630,31 @@ async fn ending_a_fork_while_routing_is_pending_prevents_a_model_request() {
         )
         .await
         .unwrap();
-    let answer = tokio::time::timeout(std::time::Duration::from_secs(1), ask)
-        .await
-        .expect("the ended ask stops even before routing replies")
-        .unwrap();
-    release.notify_one();
+    // Routing still holds the account, so the ask can't have finished; the end must not
+    // have stopped it either.
     assert!(
-        f.received().is_empty(),
-        "an ended fork must not send a model request"
+        tokio::time::timeout(std::time::Duration::from_millis(200), &mut ask)
+            .await
+            .is_err(),
+        "the ask in flight neither finishes nor stops before routing replies"
     );
-    assert_eq!(answer["finish"], "model_error");
+    release.notify_one();
+    let answer = tokio::time::timeout(std::time::Duration::from_secs(5), ask)
+        .await
+        .expect("the ask in flight finishes once routing replies")
+        .unwrap();
+    // The rig's model answers with tool calls a fork refuses, so the finished ask reports
+    // that, not a model error.
+    assert_eq!(answer["answer"], "Calling echo and read_file.");
+    assert_eq!(answer["finish"], "tool_call_refused");
+    assert_eq!(f.received().len(), 1, "the ask in flight sends its request");
     assert_eq!(fake.observations(1).await[0]["kind"], "run_finished");
+    let refused = f.ask(&fork_id, "ask-2", "Again?").await.unwrap_err();
+    assert_eq!(
+        refused.code,
+        errors::FORK_ENDED,
+        "an ended fork takes no new ask"
+    );
 }
 
 /// The payer store's rows, as Astrocyte reads them, without the store's own sequence.
