@@ -3430,8 +3430,7 @@ impl Host for PiHeadHost {
         Ok(serde_json::from_value(facts)?)
     }
 
-    /// The attach's model's limits, as the extension reported them; another model's
-    /// as its Pi lists them.
+    /// The extension reports the attach model's limits; Pi reports other models' limits.
     async fn model_limits(
         &self,
         key: &str,
@@ -3457,16 +3456,7 @@ impl Host for PiHeadHost {
         let Some(rpc) = rpc else {
             return Ok(None);
         };
-        let models = rpc.available_models().await?;
-        Ok(models
-            .iter()
-            .find(|found| found["provider"] == model.provider && found["id"] == model.id)
-            .and_then(|found| {
-                let window = found["contextWindow"]
-                    .as_u64()
-                    .filter(|window| *window > 0)?;
-                Some((window, found["maxTokens"].as_u64().filter(|cap| *cap > 0)))
-            }))
+        Ok(rpc.model_limits(&model.provider, &model.id).await?)
     }
 
     #[cfg(any(unix, windows))]

@@ -189,6 +189,7 @@ LOCAL_HOST_BINARY = {
     # and the page and every notice carrying token counts name the tokenizer that counted
     # them (`token_family`).
     "thalamus-harness-module pi_head::open::tests::real_pi_head_pages_carry_a_steps_reasoning_estimate",
+    "thalamus-harness-module pi_head::open::tests::real_pi_head_a_large_inventory_does_not_stop_a_non_default_models_step",
     "thalamus-harness-module pi_head::open::tests::real_pi_head_sends_a_reminder_with_the_next_tool_result",
     # The same Pi: a turn of two model steps queues one step hint per step, with the
     # token counts Pi stored, ahead of the turn's end.

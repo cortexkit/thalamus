@@ -8862,6 +8862,91 @@ async fn a_runs_steps_are_sized_by_the_model_it_runs_on() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN) and python3"]
+async fn real_pi_head_a_large_inventory_does_not_stop_a_non_default_models_step() {
+    use crate::pi_hosted::rpc::RpcError;
+    use crate::runner::test_providers::{attach_to_runner, Mc};
+
+    let f = fixture();
+    f.source.compaction.store(true, Ordering::SeqCst);
+    let mc = Arc::new(Mc::default());
+    let runner = &f.endpoint.runner;
+    attach_to_runner(runner, &f.store, &mc);
+    let mut pi = start_real_pi_configured(&f, &[], None, ("probe", "probe"), false, |config| {
+        let models = config["providers"]["probe"]["models"]
+            .as_array_mut()
+            .unwrap();
+        let chosen = models
+            .iter_mut()
+            .find(|row| row["id"] == "probe-b")
+            .unwrap();
+        chosen["contextWindow"] = json!(65536);
+        chosen["maxTokens"] = json!(2048);
+        let mut extra = chosen.clone();
+        for i in 0..4096 {
+            extra["id"] = json!(format!("inventory-{i}"));
+            extra["name"] = json!(format!("Inventory model {i}: {}", "x".repeat(160)));
+            models.push(extra.clone());
+        }
+    })
+    .await;
+    assert_eq!(pi.rpc.get_state().await.unwrap()["model"]["id"], "probe");
+    assert_eq!(pi.rpc.available_models().await, Err(RpcError::Unreadable));
+
+    // Let admission use the last known folder route; this doesn't populate the Pi
+    // RPC's inventory cache, so the step itself still has to get its model's limits.
+    f.endpoint.host.models.lock().unwrap().insert(
+        pi.root.path().join("work").to_string_lossy().into_owned(),
+        vec![json!({"provider": "probe", "id": "probe-b", "api": "openai-completions"})],
+    );
+    let core = head_binding(&pi.session, "prefrontal-core");
+    let plan = head_plan(true, false, false);
+    let identity = crate::runner::plan::identity(plan.as_object().unwrap()).unwrap();
+    call_as(
+        runner,
+        &core,
+        "session.adopt",
+        json!({"send_id": format!("adopt:{identity}"), "plan": plan}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("session.adopt refused: {refusal:?}"));
+    let prompt = "OVERSIZED INVENTORY TURN";
+    call_as(
+        runner,
+        &core,
+        "session.send",
+        json!({"send_id": "other-model", "prompt": prompt,
+            "model": {"provider": "probe", "model": "probe-b"}}),
+    )
+    .await
+    .unwrap_or_else(|refusal| panic!("session.send refused: {refusal:?}"));
+    wait(
+        &mut pi.events,
+        &pi.rx,
+        |e| e["type"] == "agent_settled",
+        prompt,
+        0,
+    );
+
+    let setup = mc.calls_to("compaction.setup");
+    assert_eq!(
+        setup.len(),
+        1,
+        "no Setup for the step; Pi events: {:?}",
+        pi.events
+    );
+    assert_eq!(setup[0]["params"]["context_window"], 65536, "{setup:?}");
+    assert_eq!(setup[0]["params"]["output_reserve"], 2048, "{setup:?}");
+    let requests = captures(pi.port);
+    assert_eq!(requests.len(), 1, "{requests:?}");
+    assert_eq!(requests[0]["body"]["model"], "probe-b", "{requests:?}");
+    assert!(
+        requests[0]["body"]["messages"].to_string().contains(prompt),
+        "{requests:?}"
+    );
+}
+
 /// Pi writes an entry to its journal before the extension hands it over, so the module
 /// keeps no body for it: it records the entry's id, number and digest, and serves the
 /// body read back from the journal. A reply carrying a small cost figure is the case that

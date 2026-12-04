@@ -278,6 +278,60 @@ impl FakePi {
     }
 }
 
+#[tokio::test]
+async fn model_limits_use_the_model_switch_reply_without_another_command() {
+    let pi = FakePi::start();
+    pi.rpc.set_model("test", "other-model").await.unwrap();
+    assert_eq!(
+        pi.rpc.model_limits("test", "other-model").await.unwrap(),
+        Some((4000, Some(300)))
+    );
+    assert_eq!(pi.kinds(), ["set_model"]);
+    assert_eq!(pi.commands.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn model_limits_use_an_inventory_already_read_at_attach() {
+    let pi = FakePi::start();
+    pi.rpc.available_models().await.unwrap();
+    assert_eq!(
+        pi.rpc.model_limits("test", "other-model").await.unwrap(),
+        Some((4000, Some(300)))
+    );
+    assert!(pi.kinds().is_empty());
+    assert_eq!(pi.commands.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn model_limits_use_state_for_the_current_model_without_an_inventory() {
+    let pi = FakePi::start();
+    assert_eq!(
+        pi.rpc.model_limits("test", "pi-model").await.unwrap(),
+        Some((4000, Some(300)))
+    );
+    assert_eq!(pi.kinds(), ["get_state"]);
+    assert_eq!(pi.commands.lock().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn model_limits_fall_back_to_the_inventory_for_an_unselected_model() {
+    let pi = FakePi::start();
+    let mut unselected = model("another-provider", "pi-model");
+    unselected["contextWindow"] = json!(8000);
+    pi.state.lock().unwrap().models.push(unselected);
+    assert_eq!(
+        pi.rpc
+            .model_limits("another-provider", "pi-model")
+            .await
+            .unwrap(),
+        Some((8000, Some(300)))
+    );
+    let commands = pi.commands.lock().unwrap();
+    assert_eq!(commands.len(), 2);
+    assert_eq!(commands[0]["type"], "get_state");
+    assert_eq!(commands[1]["type"], "get_available_models");
+}
+
 impl PiRpc {
     pub(crate) fn end_calls_for_test(&self) {
         self.ended();
@@ -378,11 +432,19 @@ fn answer(command: &Value, state: &Mutex<FakeState>) -> Vec<Value> {
     };
     let mut state = state.lock().unwrap();
     match kind {
-        "get_state" => vec![ok(Some(json!({
-            "isStreaming": state.streaming, "pendingMessageCount": state.queued.len(),
-            "thinkingLevel": state.level,
-            "model": {"provider": state.model.0, "id": state.model.1},
-        })))],
+        "get_state" => {
+            let current = state
+                .models
+                .iter()
+                .find(|model| model["provider"] == state.model.0 && model["id"] == state.model.1)
+                .cloned()
+                .unwrap_or_else(|| json!({"provider": state.model.0, "id": state.model.1}));
+            vec![ok(Some(json!({
+                "isStreaming": state.streaming, "pendingMessageCount": state.queued.len(),
+                "thinkingLevel": state.level,
+                "model": current,
+            })))]
+        }
         "clear_queue" => {
             let steering = std::mem::take(&mut state.queued);
             vec![ok(Some(json!({"steering": steering, "followUp": []})))]

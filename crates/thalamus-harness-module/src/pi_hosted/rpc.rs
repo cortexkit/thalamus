@@ -129,6 +129,8 @@ struct Observed {
     /// The model Pi runs (`provider`, `id`), as `get_state` or the last `set_model`
     /// named it.
     model: Option<(String, String)>,
+    /// Pi's last successful `set_model` reply describes just the selected model.
+    selected_model: Value,
     level: Level,
     /// The models Pi can switch to, once read. Pi reads its models when it starts, so
     /// one read serves the process's life.
@@ -605,13 +607,15 @@ impl PiRpc {
     /// model, and keeps the level it runs when they give none (Pi 1.5.0
     /// `AgentSession._getThinkingLevelForModelSwitch`), so the level is unknown after.
     pub async fn set_model(&self, provider: &str, id: &str) -> Result<(), RpcError> {
-        self.call(
-            json!({"type": "set_model", "provider": provider, "modelId": id}),
-            COMMAND_DEADLINE,
-        )
-        .await?;
+        let selected = self
+            .call(
+                json!({"type": "set_model", "provider": provider, "modelId": id}),
+                COMMAND_DEADLINE,
+            )
+            .await?;
         let mut observed = self.observed.lock().unwrap();
         observed.model = Some((provider.to_owned(), id.to_owned()));
+        observed.selected_model = selected;
         observed.level = Level::Unknown;
         Ok(())
     }
@@ -659,6 +663,46 @@ impl PiRpc {
             None => Level::Unknown,
         };
         Ok(running)
+    }
+
+    pub async fn model_limits(
+        &self,
+        provider: &str,
+        id: &str,
+    ) -> Result<Option<(u64, Option<u64>)>, RpcError> {
+        let limits = |model: &Value| {
+            if model["provider"] != provider || model["id"] != id {
+                return None;
+            }
+            let window = model["contextWindow"].as_u64().filter(|n| *n > 0)?;
+            Some((window, model["maxTokens"].as_u64().filter(|n| *n > 0)))
+        };
+        // A run's model switch already returned its limits. If that reply and the
+        // cached inventory miss, ask for the current model via get_state. Only read
+        // the full inventory for a model none of those knows: the list can exceed
+        // the RPC answer limit even when a single model fits easily.
+        let cached = {
+            let observed = self.observed.lock().unwrap();
+            if let Some(limits) = limits(&observed.selected_model) {
+                return Ok(Some(limits));
+            }
+            observed
+                .models
+                .as_ref()
+                .map(|models| models.iter().find_map(&limits))
+        };
+        if let Some(found) = cached.flatten() {
+            return Ok(Some(found));
+        }
+        if let Ok(state) = self.get_state().await {
+            if let Some(found) = limits(&state["model"]) {
+                return Ok(Some(found));
+            }
+        }
+        if cached.is_some() {
+            return Ok(None);
+        }
+        Ok(self.available_models().await?.iter().find_map(limits))
     }
 
     /// The models Pi can switch to, as Pi describes them (`get_available_models`), read
