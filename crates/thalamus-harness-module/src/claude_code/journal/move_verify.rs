@@ -39,6 +39,10 @@ struct Index<'a> {
     hash: Option<Hash>,
     priming: Priming,
     run: Option<Run>,
+    /// The user rows since the newest answer, kept open across request records, as the
+    /// host's reader keeps them (`Journal::carried`): Claude Code sends adjacent user rows
+    /// as one message whatever requests fall between them.
+    carried: Option<Run>,
     no_visible_output: bool,
 }
 
@@ -72,6 +76,7 @@ impl<'a> Index<'a> {
             hash: hash_of_mid(newest),
             priming: Priming::Off,
             run: None,
+            carried: None,
             no_visible_output: false,
         })
     }
@@ -111,10 +116,13 @@ impl<'a> Index<'a> {
             Some("system") if row["subtype"] == "compact_boundary" => {
                 self.priming = Priming::Start;
                 self.run = None;
+                self.carried = None;
                 self.clear_tool_suffix()?;
             }
             Some("api-request") => {
-                self.run = None;
+                if let Some(run) = self.run.take().filter(|run| run.role == "user") {
+                    self.carried.get_or_insert(run);
+                }
                 if let Some(wanted) = self.wanted_hash {
                     // This is the one synthesized body not directly named by a blob
                     // or by the canonical digest of a run of conversation rows.
@@ -213,6 +221,7 @@ impl<'a> Index<'a> {
         let message = &row["message"];
         let (Some(role), false) = (message["role"].as_str(), message["content"].is_null()) else {
             self.run = None;
+            self.carried = None;
             self.priming = Priming::Off;
             return Ok(());
         };
@@ -251,6 +260,13 @@ impl<'a> Index<'a> {
         let hash = run.hash();
         let fingerprint = run.fingerprint();
         self.body(hash, true)?;
+        if role != "user" {
+            self.carried = None;
+        } else if let Some(carried) = &mut self.carried {
+            carried.extend(&blocks);
+            let merged = carried.hash();
+            self.body(merged, true)?;
+        }
         if self.wanted_hash.is_some() {
             self.note_tool_suffix(row, role, &blocks)?;
         }

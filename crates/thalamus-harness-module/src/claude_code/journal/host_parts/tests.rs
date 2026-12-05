@@ -863,3 +863,56 @@ fn the_image_notes_a_reader_keeps_are_marked() {
         "[Image: original 4032x3024, displayed at 1568x1176. Multiply coordinates by 2.57 to map to original image.]"
     );
 }
+
+/// A turn stopped right after a tool result: Claude Code writes the result's row, the
+/// request it went out in, the interrupt marker's row, its own `No response requested.`
+/// answer, and the next prompt (as Claude Code 2.1.336 wrote them in a conformance run).
+/// Every later request sends the result and the marker as one message, with no
+/// blob naming it: the reader names that message from the two rows on either side of the
+/// request, and so does the receiving end of a move.
+#[test]
+fn a_tool_result_and_the_interrupt_after_its_request_read_as_one_message() {
+    let dir = tempfile::tempdir().unwrap();
+    let call = json!({"type": "tool_use", "id": "toolu_1", "name": "submit", "input": {}});
+    let result = json!({"type": "tool_result", "tool_use_id": "toolu_1",
+        "content": [text("{\"answer\":\"done\"}")]});
+    let asked = user(json!("go"));
+    let called = json!({"role": "assistant", "content": [call.clone()]});
+    let returned = user(json!([result.clone()]));
+    let merged = user(json!([result.clone(), text(INTERRUPTED_MARKER)]));
+    let no_response = json!({"role": "assistant", "content": [text("No response requested.")]});
+    let next = user(json!("next"));
+    let lines = [
+        prompt("p1", "go"),
+        request("q1", &[&asked]),
+        json!({"type": "assistant", "uuid": "a1", "requestRef": "q1",
+            "message": {"id": "msg_1", "role": "assistant", "model": "claude-haiku-5-5",
+                "content": [call]}}),
+        json!({"type": "user", "uuid": "r1", "message": returned}),
+        request("q2", &[&asked, &called, &returned]),
+        interrupt("i1", INTERRUPTED_MARKER),
+        json!({"type": "assistant", "uuid": "a2", "isSidechain": false,
+            "message": {"id": "synthetic-1", "role": "assistant", "model": "<synthetic>",
+                "content": [text("No response requested.")]}}),
+        prompt("p2", "next"),
+        request("q3", &[&asked, &called, &merged, &no_response, &next]),
+    ];
+    let (_, mids) = journal(&dir, &lines, 0);
+    assert_eq!(
+        mids.len(),
+        5,
+        "every message of the newest request is named"
+    );
+    let file = crate::claude_code::process::session_file(
+        &dir.path().join("sessions").join("s"),
+        std::path::Path::new("/work/project"),
+        uuid::Uuid::nil(),
+    );
+    let verified = super::super::move_verify::verify(
+        std::fs::File::open(&file).unwrap(),
+        dir.path(),
+        Some(&mids[2]),
+    )
+    .unwrap();
+    assert!(verified, "a move's receiver finds the merged message too");
+}

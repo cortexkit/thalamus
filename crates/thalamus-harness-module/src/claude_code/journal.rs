@@ -276,6 +276,36 @@ struct OpenRun {
     visible_blocks: usize,
 }
 
+impl OpenRun {
+    /// Adds the row at `span` holding `message` and answers the hash of the run's message
+    /// through it.
+    fn take(&mut self, message: &Value, span: Span) -> Hash {
+        for block in as_blocks(&message["content"]) {
+            if !matches!(
+                block["type"].as_str(),
+                Some("thinking" | "redacted_thinking")
+            ) {
+                if self.visible_blocks > 0 {
+                    self.visible_hasher.update(b",");
+                }
+                self.visible_hasher.update(block.to_string().as_bytes());
+                self.visible_blocks += 1;
+            }
+            if self.blocks > 0 {
+                self.hasher.update(b",");
+            }
+            self.hasher.update(canonical(&block, true).as_bytes());
+            self.blocks += 1;
+        }
+        self.rows.push(span);
+        let mut finished = self.hasher.clone();
+        finished.update(b"],\"role\":");
+        finished.update(Value::String(self.role.clone()).to_string().as_bytes());
+        finished.update(b"}");
+        finished.finalize().into()
+    }
+}
+
 /// Right after a compaction boundary Claude Code re-sends a summary that no request
 /// names by its rows, so the first run after the boundary is skipped, as `reader.py` does.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -417,6 +447,13 @@ pub struct Journal {
     requests: Vec<Request>,
     by_id: HashMap<String, usize>,
     run: Option<OpenRun>,
+    /// The user rows since the newest answer, kept open across request records. A request
+    /// ends `run`, but Claude Code still sends adjacent user rows as one message: a turn
+    /// stopped right after a tool result leaves the result's row, the request it went out
+    /// in, then the interrupt marker's row, and every later request names the result and
+    /// the marker merged. Set only once a request has fallen inside the stretch, so it
+    /// always holds more rows than `run`.
+    carried: Option<OpenRun>,
     priming: Priming,
     /// The line holding each delivered prompt: a `user` row by its uuid (the uuid the
     /// stdin line carried), or a `queued_command` attachment by the uuid it came from.
@@ -917,6 +954,7 @@ impl Journal {
             requests: Vec::new(),
             by_id: HashMap::new(),
             run: None,
+            carried: None,
             priming: Priming::Off,
             deliveries: HashMap::new(),
             dequeued: HashMap::new(),
@@ -1024,6 +1062,7 @@ impl Journal {
                 self.translated_segment = false;
                 self.translated_effort.clear();
                 self.run = None;
+                self.carried = None;
                 self.last_main_refusal = None;
                 self.priming = Priming::Start;
                 self.user_stretch.clear();
@@ -1139,7 +1178,11 @@ impl Journal {
     }
 
     fn take_request(&mut self, entry: &Value, line: u64) {
-        self.run = None;
+        // An open user stretch carries on past the request (`carried`); the next row
+        // starts a new run either way.
+        if let Some(run) = self.run.take().filter(|run| run.role == "user") {
+            self.carried.get_or_insert(run);
+        }
         self.last_main_refusal = None;
         let Some(id) = entry["id"].as_str() else {
             return;
@@ -1393,6 +1436,7 @@ impl Journal {
         }
         let (Some(role), false) = (message["role"].as_str(), message["content"].is_null()) else {
             self.run = None;
+            self.carried = None;
             self.priming = Priming::Off;
             return;
         };
@@ -1466,36 +1510,17 @@ impl Journal {
             if let Some(at) = self.stretch_at {
                 self.marker_stretches[at].clone_from(&self.user_stretch);
             }
-        } else if !reasoning_alone(message) {
-            // Claude Code leaves an answer of reasoning alone out of every request, so the
-            // user rows on either side of it reach the model merged into one message.
-            self.user_stretch.clear();
-            self.stretch_at = None;
+        } else {
+            self.carried = None;
+            if !reasoning_alone(message) {
+                // Claude Code leaves an answer of reasoning alone out of every request, so
+                // the user rows on either side of it reach the model merged into one message.
+                self.user_stretch.clear();
+                self.stretch_at = None;
+            }
         }
         let run = self.run.as_mut().expect("a run was opened above");
-        for block in as_blocks(&message["content"]) {
-            if !matches!(
-                block["type"].as_str(),
-                Some("thinking" | "redacted_thinking")
-            ) {
-                if run.visible_blocks > 0 {
-                    run.visible_hasher.update(b",");
-                }
-                run.visible_hasher.update(block.to_string().as_bytes());
-                run.visible_blocks += 1;
-            }
-            if run.blocks > 0 {
-                run.hasher.update(b",");
-            }
-            run.hasher.update(canonical(&block, true).as_bytes());
-            run.blocks += 1;
-        }
-        run.rows.push(span);
-        let mut finished = run.hasher.clone();
-        finished.update(b"],\"role\":");
-        finished.update(Value::String(run.role.clone()).to_string().as_bytes());
-        finished.update(b"}");
-        let hash: Hash = finished.finalize().into();
+        let hash = run.take(message, span);
         if role == "user" && self.messages.contains_key(&hash) {
             self.ambiguous.insert(hash);
         }
@@ -1504,6 +1529,20 @@ impl Journal {
             source: Source::Rows(run.rows.clone()),
         });
         self.open_index.found(&hash);
+        // The same row as part of the stretch merged across a request, when one is open.
+        if let Some(carried) = &mut self.carried {
+            let merged = carried.take(message, span);
+            if merged != hash {
+                if self.messages.contains_key(&merged) {
+                    self.ambiguous.insert(merged);
+                }
+                self.messages.entry(merged).or_insert(Indexed {
+                    role: role.to_owned(),
+                    source: Source::Rows(carried.rows.clone()),
+                });
+                self.open_index.found(&merged);
+            }
+        }
         if role == "assistant" {
             if message["model"] != "<synthetic>" {
                 if let Some(mid) = message_id.filter(|id| id.starts_with("msg_")) {
