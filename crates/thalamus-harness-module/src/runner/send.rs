@@ -1276,7 +1276,7 @@ impl Runner {
         }
         // A shared OpenCode server can otherwise take the model from another session.
         // Leave named (even malformed) models to the send and plan decoders below.
-        if binding.harness() == crate::opencode2::HARNESS
+        if binding.harness() == crate::runner::host::OPENCODE2
             && can_start_run(preflight.2.as_ref())
             && object.get("model").is_none_or(Value::is_null)
             && !self
@@ -2024,7 +2024,7 @@ impl Runner {
             }
         };
         if head.is_none()
-            && binding.harness() == crate::opencode2::HARNESS
+            && binding.harness() == crate::runner::host::OPENCODE2
             && can_start_run(ordered.as_ref())
             && model.is_none()
             && plan_model.is_none()
@@ -3093,7 +3093,7 @@ impl Runner {
         // selection (both only on a harness with head selection).
         let run_model = starting_model(&session, send_model.as_ref());
         // The run a legacy steer could join at preflight may have ended in observation.
-        if session.harness == crate::opencode2::HARNESS
+        if session.harness == crate::runner::host::OPENCODE2
             && !joins
             && can_start_run(ordered.as_ref())
             && run_model.is_none()
