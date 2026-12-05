@@ -603,19 +603,24 @@ impl Runner {
                 .collect();
             cuts.sort();
             cuts.dedup();
+            cuts.retain(|cut| *cut != base.through);
+            // Only a cut other than the window's own is placed, so a step under its
+            // window's own view asks nothing more of the index or the host.
+            let line = if cuts.is_empty() {
+                None
+            } else {
+                Some(self.whole_line(session_ref, session).await?)
+            };
             let candidates = self
                 .store
                 .read(session_ref, |tx| {
                     cuts.iter()
-                        .filter(|cut| **cut != base.through)
                         .map(|cut| {
-                            let ordinal = match tx.entry_ordinal(&session.lineage, cut)? {
-                                Some(at) => {
-                                    let written =
-                                        tx.runner_written_through(&session.lineage, at)?;
-                                    (!written.contains(&at)).then_some(at - written.len() as u64)
-                                }
-                                None => None,
+                            // A message a restart left behind is no cut the index can
+                            // reopen a window at: it stays with the ordinary window.
+                            let ordinal = match (&line, tx.entry_ordinal(&session.lineage, cut)?) {
+                                (Some(line), Some(at)) => line.mapped(at),
+                                _ => None,
                             };
                             Ok((cut.clone(), ordinal))
                         })
@@ -850,7 +855,8 @@ impl Runner {
         through: &str,
         checkpoint: u64,
     ) -> Result<Option<(Vec<Row>, Vec<Entry>, WindowBase)>, Refusal> {
-        let ordinal = self.indexed_ordinal(session_ref, session, through)?;
+        let line = self.whole_line(session_ref, session).await?;
+        let ordinal = self.indexed_ordinal(session_ref, session, &line, through)?;
         let Some(rows) = self.host_rows(session_ref, session, Some(through)).await? else {
             return Ok(None);
         };
@@ -865,7 +871,7 @@ impl Runner {
         let entries = self
             .map_rows(session_ref, session, &rows, Some(&base))
             .await?;
-        if !self.index_agrees(session_ref, session, &entries)? {
+        if !self.index_agrees(session_ref, session, &line, &entries)? {
             return Err(self.disagreeing_refused(session_ref, through));
         }
         Ok(Some((rows, entries, base)))
@@ -884,12 +890,14 @@ impl Runner {
     }
 
     /// Whether the runner's index gives the newest of `entries`, a window's, the
-    /// ordinals the window does, less the entries the runner wrote itself before each
+    /// ordinals the window does on the session's `line`: less the entries the runner
+    /// wrote itself before each, plus the messages a restart left behind before each
     /// ([`Self::indexed_ordinal`]). A message the index doesn't hold yet isn't compared.
     fn index_agrees(
         &self,
         session_ref: &str,
         session: &SessionRecord,
+        line: &before::Line,
         entries: &[Entry],
     ) -> Result<bool, Refusal> {
         let newest: Vec<(String, u64)> = entries
@@ -900,7 +908,7 @@ impl Runner {
             .collect();
         let indexed = newest
             .iter()
-            .map(|(mid, _)| self.indexed_ordinal(session_ref, session, mid))
+            .map(|(mid, _)| self.indexed_ordinal(session_ref, session, line, mid))
             .collect::<Result<Vec<_>, Refusal>>()?;
         Ok(!newest
             .iter()
@@ -954,7 +962,8 @@ impl Runner {
         let Some(compaction) = self.compaction() else {
             return Ok(None);
         };
-        let ordinal = self.indexed_ordinal(session_ref, session, through)?;
+        let line = self.whole_line(session_ref, session).await?;
+        let ordinal = self.indexed_ordinal(session_ref, session, &line, through)?;
         let Some(rows) = self.host_rows(session_ref, session, Some(through)).await? else {
             return Ok(None);
         };
@@ -970,7 +979,7 @@ impl Runner {
             .map_rows(session_ref, session, &rows, Some(&base))
             .await?;
         // The index numbers the messages after the cut as the window does.
-        if !self.index_agrees(session_ref, session, &entries)? {
+        if !self.index_agrees(session_ref, session, &line, &entries)? {
             return Err(self.disagreeing_refused(session_ref, through));
         }
         let shown = |mid: &str| {
@@ -2524,15 +2533,17 @@ impl Runner {
                 let index =
                     crate::neutral::views::first_outside(&waiting.view, entries, Some(base))
                         .map_or(0, |(index, _)| index);
-                let refusal = self.outside_refusal(
-                    session_ref,
-                    session,
-                    &waiting.view,
-                    index,
-                    mid,
-                    entries,
-                    Some(base),
-                )?;
+                let refusal = self
+                    .outside_refusal(
+                        session_ref,
+                        session,
+                        &waiting.view,
+                        index,
+                        mid,
+                        entries,
+                        Some(base),
+                    )
+                    .await?;
                 installed = Err(crate::neutral::views::InstallRefusal::Refused(refusal));
             }
             // The entries after the move's cut, numbered as the installed view numbers them:
@@ -3032,8 +3043,9 @@ impl Runner {
         // the cut hides that entry, and checking the edit would need history before the
         // window. Its answer says which edit (`edit_before_cut`).
         if let Some(view) = view.as_ref().filter(|view| view.verify()) {
-            if let Some((index, mid)) =
-                self.edit_before_cut(&session_ref, &session, view, &entries, window.as_ref())?
+            if let Some((index, mid)) = self
+                .edit_before_cut(&session_ref, &session, view, &entries, window.as_ref())
+                .await?
             {
                 return Ok(self.view_refused_answer(
                     &session_ref,
@@ -3153,35 +3165,33 @@ impl Runner {
         // A cut before the window into history whose part numbers can't be placed cuts
         // before the newest such message: the refusal names that message, as it would
         // over the whole history (`cut_before_numbers`).
-        let before_numbers = |mid: &str| -> Result<Option<String>, Refusal> {
-            let Some(unknown) = facts.unknown_through.as_deref() else {
-                return Ok(None);
-            };
-            let at = self.indexed_ordinal(&session_ref, &session, mid)?;
-            let through = self.indexed_ordinal(&session_ref, &session, unknown)?;
-            Ok(
-                matches!((at, through), (Some(at), Some(through)) if at < through)
-                    .then(|| unknown.to_owned()),
-            )
-        };
         let outside = crate::neutral::views::first_outside(&view, &entries, window.as_ref());
-        let unknown = match &outside {
-            Some((_, mid)) if cut.as_deref() == Some(mid.as_str()) => before_numbers(mid)?,
+        let unknown = match (&outside, facts.unknown_through.as_deref()) {
+            (Some((_, mid)), Some(unknown)) if cut.as_deref() == Some(mid.as_str()) => {
+                let line = self.whole_line(&session_ref, &session).await?;
+                let at = self.indexed_ordinal(&session_ref, &session, &line, mid)?;
+                let through = self.indexed_ordinal(&session_ref, &session, &line, unknown)?;
+                matches!((at, through), (Some(at), Some(through)) if at < through)
+                    .then(|| unknown.to_owned())
+            }
             _ => None,
         };
         let refusal = match (outside, unknown) {
             (_, Some(unknown_through)) => {
                 cortexkit_role_compaction::view::ViewRefusal::CutBeforeNumbers { unknown_through }
             }
-            (Some((index, mid)), None) => self.outside_refusal(
-                &session_ref,
-                &session,
-                &view,
-                index,
-                &mid,
-                &entries,
-                window.as_ref(),
-            )?,
+            (Some((index, mid)), None) => {
+                self.outside_refusal(
+                    &session_ref,
+                    &session,
+                    &view,
+                    index,
+                    &mid,
+                    &entries,
+                    window.as_ref(),
+                )
+                .await?
+            }
             (None, None) => cortexkit_role_compaction::view::ViewRefusal::UnknownMessage {
                 mid: cut.unwrap_or_default(),
             },

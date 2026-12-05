@@ -14,24 +14,34 @@ use crate::neutral::session::Dropped;
 use crate::neutral::views::{self, Views, WindowBase};
 
 impl Runner {
+    /// The session's whole line in the runner's index ([`super::before::Line`]): what
+    /// [`Self::indexed_ordinal`] places messages on. Built once for the messages a step
+    /// places, since counting in the messages a restart left behind asks the host for
+    /// them.
+    pub(super) async fn whole_line(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+    ) -> Result<super::before::Line, Refusal> {
+        self.index_line(session_ref, session, u64::MAX)
+            .await
+            .map_err(|why| unavailable(format!("the runner's line can't be read: {why}")))
+    }
+
     /// The contract ordinal of message `mid` as the runner's index places it on the
-    /// session's line: its index ordinal less the entries the runner wrote itself before
-    /// it ([`super::before`]). `None` when the index doesn't hold it, or holds it only as
-    /// an entry the runner wrote.
+    /// session's `line`: its index ordinal less the entries the runner wrote itself before
+    /// it, plus the messages a restart left behind before it ([`super::before`]), or a
+    /// left-behind message's own. `None` when the index doesn't hold it, or holds it only
+    /// as an entry the runner wrote.
     pub(super) fn indexed_ordinal(
         &self,
         session_ref: &str,
         session: &SessionRecord,
+        line: &super::before::Line,
         mid: &str,
     ) -> Result<Option<u64>, Refusal> {
         self.store
-            .read(session_ref, |tx| {
-                let Some(at) = tx.entry_ordinal(&session.lineage, mid)? else {
-                    return Ok(None);
-                };
-                let written = tx.runner_written_through(&session.lineage, at)?;
-                Ok((!written.contains(&at)).then_some(at - written.len() as u64))
-            })
+            .read(session_ref, |tx| line.ordinal_of(tx, &session.lineage, mid))
             .map_err(|error| unavailable(format!("the runner store is unreadable: {error}")))
     }
 
@@ -66,14 +76,16 @@ impl Runner {
             .filter(|(_, cut)| *cut == gone)
             .map(|(version, _)| (version, refusal()));
         // The undo's own record says where the history changed, in index ordinals; the
-        // window gives an upper bound, its cut's contract ordinal, which is never above
-        // the cut's index ordinal.
+        // window gives an upper bound, its cut's contract ordinal less the messages a
+        // restart left behind before it, which is never above the cut's index ordinal.
         let lineage = session.lineage.clone();
         let changed = self
             .store
             .read(session_ref, |tx| tx.newest_history_change())
             .map_err(|error| unavailable(format!("the runner store is unreadable: {error}")))?;
-        let bound = match (changed, window.map(|base| base.ordinal)) {
+        let line = self.whole_line(session_ref, session).await?;
+        let window_cut = window.map(|base| line.without_left_behind(base.ordinal));
+        let bound = match (changed, window_cut) {
             (Some(changed), Some(cut)) => Some(changed.min(cut)),
             (changed, cut) => changed.or(cut),
         };
@@ -101,14 +113,14 @@ impl Runner {
             ));
         }
         let anchored = match &anchor {
-            Some(mid) => self.indexed_ordinal(session_ref, session, mid)?,
+            Some(mid) => self.indexed_ordinal(session_ref, session, &line, mid)?,
             None => Some(0),
         };
         // A moved session numbers the messages after its move's cut from above its
         // provider's checkpoint, and the moved history before it by position: a window
         // starting before that cut would number both one way.
         if let Some(moved) = &views.moved {
-            let moved_at = self.indexed_ordinal(session_ref, session, &moved.through)?;
+            let moved_at = self.indexed_ordinal(session_ref, session, &line, &moved.through)?;
             if moved_at.is_none_or(|moved_at| anchored.is_none_or(|at| at < moved_at)) {
                 return Err(unavailable(
                     "an undo reached behind a moved session's own cut, where its window can't start",
@@ -116,7 +128,7 @@ impl Runner {
             }
         }
         let from = match &kept {
-            Some(mid) => self.indexed_ordinal(session_ref, session, mid)?,
+            Some(mid) => self.indexed_ordinal(session_ref, session, &line, mid)?,
             None => Some(1),
         };
         tracing::warn!(target: "compaction", session = session_ref, gone, anchor = anchor.as_deref(),
@@ -160,26 +172,31 @@ impl Runner {
         let Some(compaction) = self.compaction() else {
             return Ok(false);
         };
-        let refused = |view: Option<&View>| -> Result<Option<(u64, ViewRefusal)>, Refusal> {
-            let Some(view) = view else {
-                return Ok(None);
+        let mut refused = Vec::with_capacity(2);
+        for view in [views.applied.as_ref(), views.pending.as_ref()] {
+            let outside = view.and_then(|view| {
+                views::first_outside(view, entries, Some(window))
+                    .map(|(index, mid)| (view, index, mid))
+            });
+            let Some((view, index, mid)) = outside else {
+                refused.push(None);
+                continue;
             };
-            let Some((index, mid)) = views::first_outside(view, entries, Some(window)) else {
-                return Ok(None);
-            };
-            let refusal = self.outside_refusal(
-                session_ref,
-                session,
-                view,
-                index,
-                &mid,
-                entries,
-                Some(window),
-            )?;
-            Ok(Some((view.version, refusal)))
-        };
-        let applied = refused(views.applied.as_ref())?;
-        let pending = refused(views.pending.as_ref())?;
+            let refusal = self
+                .outside_refusal(
+                    session_ref,
+                    session,
+                    view,
+                    index,
+                    &mid,
+                    entries,
+                    Some(window),
+                )
+                .await?;
+            refused.push(Some((view.version, refusal)));
+        }
+        let pending = refused.pop().flatten();
+        let applied = refused.pop().flatten();
         if applied.is_none() && pending.is_none() {
             return Ok(false);
         }
@@ -209,7 +226,7 @@ impl Runner {
     /// message at or before its own cut, else `unknown_message` naming `mid`. Messages
     /// are placed by the window, else by the runner's index, never by a read of the host.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn outside_refusal(
+    pub(super) async fn outside_refusal(
         &self,
         session_ref: &str,
         session: &SessionRecord,
@@ -221,8 +238,9 @@ impl Runner {
     ) -> Result<ViewRefusal, Refusal> {
         let is_cut = matches!(&view.edits[index].op, EditOp::Cut { .. });
         if !is_cut {
-            if let Some((index, mid)) =
-                self.edit_before_cut(session_ref, session, view, entries, window)?
+            if let Some((index, mid)) = self
+                .edit_before_cut(session_ref, session, view, entries, window)
+                .await?
             {
                 return Ok(views::edit_before_cut_refusal(index, &mid));
             }
@@ -234,8 +252,9 @@ impl Runner {
 
     /// The first edit of `view` naming a message at or before its own cut
     /// ([`views::edit_before_cut`]), each message placed by `entries`, the window after
-    /// `window`'s cut, or else by the runner's index.
-    pub(super) fn edit_before_cut(
+    /// `window`'s cut, or else by the runner's index. The index's line is read only when
+    /// the view names a message the window doesn't place.
+    pub(super) async fn edit_before_cut(
         &self,
         session_ref: &str,
         session: &SessionRecord,
@@ -243,15 +262,30 @@ impl Runner {
         entries: &[Entry],
         window: Option<&WindowBase>,
     ) -> Result<Option<(usize, String)>, Refusal> {
-        let mut failed = None;
-        let found = views::edit_before_cut(view, |mid| {
+        let in_window = |mid: &str| {
             if let Some(entry) = entries.iter().find(|entry| entry.mid == mid) {
                 return Some(entry.ordinal);
             }
-            if let Some(base) = window.filter(|base| base.through == mid) {
-                return Some(base.ordinal);
+            window
+                .filter(|base| base.through == mid)
+                .map(|base| base.ordinal)
+        };
+        let mut outside = false;
+        let found = views::edit_before_cut(view, |mid| {
+            let at = in_window(mid);
+            outside |= at.is_none();
+            at
+        });
+        if !outside {
+            return Ok(found);
+        }
+        let line = self.whole_line(session_ref, session).await?;
+        let mut failed = None;
+        let found = views::edit_before_cut(view, |mid| {
+            if let Some(at) = in_window(mid) {
+                return Some(at);
             }
-            match self.indexed_ordinal(session_ref, session, mid) {
+            match self.indexed_ordinal(session_ref, session, &line, mid) {
                 Ok(at) => at,
                 Err(refusal) => {
                     failed = Some(refusal);

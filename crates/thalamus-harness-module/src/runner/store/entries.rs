@@ -1744,6 +1744,40 @@ impl Tx<'_> {
         ordinals
     }
 
+    /// Where message `mid`, which the index doesn't hold on `lineage`, sits among the
+    /// entries it does hold, placed by id: OpenCode lists a session's messages in id order,
+    /// and the index takes them in the order they were listed. `Some(Some(ordinal))` when
+    /// it sits just before the entry at `ordinal`, the first whose id sorts after its own,
+    /// and `Some(None)` when no held entry's id sorts after it. `None` when the index's
+    /// order and the id order disagree there, so the message can't be placed: some entry
+    /// from that ordinal on has an id sorting before `mid`. Both counts read the `mid` and
+    /// ordinal indexes over the entries after the message alone, never the whole line.
+    pub(crate) fn placed_by_id(
+        &self,
+        lineage: &str,
+        mid: &str,
+    ) -> rusqlite::Result<Option<Option<u64>>> {
+        let (first, above): (Option<u64>, u64) = self.tx.query_row(
+            "SELECT MIN(ordinal), COUNT(*) FROM harness_runner_entry
+             WHERE session_ref=?1 AND lineage=?2 AND mid>?3",
+            params![self.session_ref, lineage, mid],
+            |row| {
+                let first: Option<i64> = row.get(0)?;
+                Ok((first.map(|first| first as u64), read_u64(row, 1)?))
+            },
+        )?;
+        let Some(first) = first else {
+            return Ok(Some(None));
+        };
+        let from: u64 = self.tx.query_row(
+            "SELECT COUNT(*) FROM harness_runner_entry
+             WHERE session_ref=?1 AND lineage=?2 AND ordinal>=?3",
+            params![self.session_ref, lineage, sql_i64(first)?],
+            |row| read_u64(row, 0),
+        )?;
+        Ok((from == above).then_some(Some(first)))
+    }
+
     /// The id and stored checksum of the entry at `ordinal`, without reading its body.
     pub(crate) fn entry_identity(
         &self,

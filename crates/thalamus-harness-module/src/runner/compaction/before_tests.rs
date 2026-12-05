@@ -12,7 +12,7 @@
 //! message beside the window the call reads anyway.
 
 use cortexkit_role_compaction::read::{Detail, Entry, ReadRequest, Select};
-use serde_json::Value;
+use serde_json::{json, Value};
 
 use super::rig::{mid, surface, Rig, Shape};
 
@@ -458,6 +458,159 @@ async fn opencode2_an_index_still_numbering_the_cut_apart_is_refused_as_a_mismat
 #[tokio::test]
 async fn pi_an_index_still_numbering_the_cut_apart_is_refused_as_a_mismatch() {
     an_index_still_numbering_the_cut_apart_is_refused_as_a_mismatch(Shape::Pi).await;
+}
+
+/// An OpenCode 2 session a module stop cut mid-step, resumed after the module's restart,
+/// and compacted again past the cut: the reply the stop cut off and the module's resume
+/// prompt are on the host's history, and the window numbers them as entries whose parts
+/// are all omitted, but intake never took them in (the session record's
+/// `excluded_message_ids`), so the index numbers every later message two below the
+/// window. A read before the later window counts them in as the window did: the cut's
+/// own message and a page from just before it, which a provider reads whenever it sets
+/// the session up, take the window's ordinals, and reads reaching the left-behind
+/// messages serve them as the whole transcript does, with no part numbers.
+#[tokio::test]
+async fn opencode2_messages_a_restart_left_behind_keep_the_windows_ordinals_before_it() {
+    use cortexkit_role_compaction::COMPACTION_OMITTED_PARTS_PROVIDES;
+    let (system, tools) = surface();
+    let shape = Shape::Opencode2;
+    let mut rig = Rig::new(shape, shape.turns(0, 6, 3, 1_000)).await;
+    rig.runner.set_resume_after_restart(true);
+    rig.mc
+        .unrecorded
+        .store(false, std::sync::atomic::Ordering::Relaxed);
+    rig.mc
+        .provides
+        .lock()
+        .unwrap()
+        .push(COMPACTION_OMITTED_PARTS_PROVIDES.into());
+    rig.index();
+    rig.set_up(&system, &tools).await;
+    assert!(rig.compaction().sessions.has_omitted_declaration(&rig.key));
+    // A first view, keeping nearly everything.
+    let kept = rig.next() - 6;
+    rig.hand_over(kept).await;
+    rig.step(&system, &tools).await;
+    // A turn the module's stop cut: the reply it cut off, with a call that never ran,
+    // then the prompt the module posted to resume the turn after its restart.
+    rig.prompt();
+    rig.step(&system, &tools).await;
+    let cut_reply = rig.next();
+    rig.push(json!({"id": mid(cut_reply), "type": "assistant",
+    "time": {"created": rig.at_ms + 1},
+    "content": [
+        {"type": "text", "text": "Checking the example."},
+        {"type": "tool", "id": "call_unrun", "name": "bash",
+            "time": {"created": rig.at_ms + 1},
+            "state": {"status": "error", "input": {},
+                "error": {"type": "aborted", "message": "Tool execution interrupted"}}},
+    ]}));
+    let resume = rig.next();
+    rig.push(json!({"id": mid(resume), "type": "user",
+        "time": {"created": rig.at_ms + 2},
+        "text": "[Thalamus resumes the interrupted turn]"}));
+    rig.rewrite(|session| {
+        session.excluded_message_ids.insert(mid(cut_reply));
+        session.excluded_message_ids.insert(mid(resume));
+    });
+    // The resumed step, which marks the left-behind messages' parts omitted, then more
+    // turns, and a second view whose cut is well past them.
+    rig.step(&system, &tools).await;
+    rig.reply();
+    for _ in 0..4 {
+        rig.prompt();
+        rig.step(&system, &tools).await;
+        rig.reply();
+        rig.step(&system, &tools).await;
+    }
+    rig.index();
+    rig.hand_over(5).await;
+    rig.step(&system, &tools).await;
+
+    let (base, cut, written) = indexed_cut(&rig);
+    assert!(written.is_empty(), "runner-written entries at {written:?}");
+    assert_eq!(
+        base.ordinal,
+        cut + 2,
+        "the window numbers the two left-behind messages the index doesn't hold"
+    );
+    let all = entries(&rig).await;
+    let entry = |n: usize| all.iter().find(|entry| entry.mid == mid(n)).unwrap();
+    for left in [cut_reply, resume] {
+        let left = entry(left);
+        assert!(
+            left.ordinal < base.ordinal - 2,
+            "{left:?} isn't before the cut"
+        );
+        assert!(
+            left.parts
+                .iter()
+                .all(|part| part.omitted && part.tag.is_none()),
+            "{left:?} has a part the window numbers"
+        );
+    }
+    let reads = [
+        (
+            "the cut message",
+            params(mids(&[&base.through]), true, None),
+        ),
+        (
+            "a page from just before the cut on",
+            params(after(Some(base.ordinal - 1), None), true, Some(512 << 10)),
+        ),
+        (
+            "a page across the left-behind messages",
+            params(
+                after(Some(entry(cut_reply).ordinal - 2), Some(5)),
+                false,
+                None,
+            ),
+        ),
+        (
+            "the left-behind messages by id",
+            params(
+                mids(&[&mid(resume), &mid(cut_reply), &mid(cut_reply + 2)]),
+                false,
+                None,
+            ),
+        ),
+    ];
+    for (label, params) in reads {
+        assert_eq!(why_whole(&rig, &params).await, None, "{label}");
+        let (answer, _) = served(&rig, &params).await;
+        same_bytes(label, &answer, &whole(&rig, &params).await);
+        let served: Vec<(&str, u64)> = answer["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| {
+                (
+                    entry["mid"].as_str().unwrap(),
+                    entry["ordinal"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        for (mid, ordinal) in &served {
+            assert_eq!(
+                Some(*ordinal),
+                all.iter()
+                    .find(|entry| entry.mid == *mid)
+                    .map(|entry| entry.ordinal),
+                "{label}: {mid} isn't at the window's ordinal"
+            );
+        }
+        if label.contains("left-behind") {
+            for left in [cut_reply, resume] {
+                assert!(
+                    served.iter().any(|(served, _)| *served == mid(left)),
+                    "{label}: {} not served: {answer}",
+                    mid(left)
+                );
+            }
+        } else {
+            assert_eq!(served[0], (base.through.as_str(), base.ordinal), "{label}");
+        }
+    }
 }
 
 /// Hand over a view whose cut is the newest model step's own row before row `before`:

@@ -710,7 +710,14 @@ impl Rig {
         let rows = self.host.rows.lock().unwrap().clone();
         let shape = self.shape;
         let profile = crate::compaction::serializer_profile(shape.harness()).unwrap();
-        let lineage = self.runner.session(&self.key).unwrap().unwrap().lineage;
+        let session = self.runner.session(&self.key).unwrap().unwrap();
+        let lineage = session.lineage;
+        // OpenCode 2's intake never takes in a message a restart left behind
+        // (`opencode2::driver::store_rows`); Pi's indexes the replies it excludes.
+        let left_behind = match shape {
+            Shape::Opencode2 => session.excluded_message_ids,
+            _ => Default::default(),
+        };
         self.runner
             .store
             .write(&self.key, |tx| {
@@ -721,7 +728,10 @@ impl Rig {
                 let mut written: Vec<(String, String, u64, &str, Option<String>)> = Vec::new();
                 for (n, row) in rows.iter().enumerate() {
                     let id = row["id"].as_str().unwrap();
-                    if !taken(shape, row) || tx.entry_ordinal(&lineage, id)?.is_some() {
+                    if !taken(shape, row)
+                        || left_behind.contains(id)
+                        || tx.entry_ordinal(&lineage, id)?.is_some()
+                    {
                         continue;
                     }
                     let (body, at, _) = indexed_body(shape, row);
