@@ -396,6 +396,9 @@ pub(crate) struct FakeVault {
     reads: Mutex<Vec<String>>,
     failures: Mutex<Vec<(String, u64, u16)>>,
     fail_auth_report: std::sync::atomic::AtomicBool,
+    /// The account id every token read names, when it differs from the listing's (the
+    /// vault rewrote the row after the gateway listed it).
+    read_account: Mutex<Option<String>>,
 }
 
 fn row(id: &str, account: &str, subscription: bool) -> ListedCredential {
@@ -443,6 +446,7 @@ impl FakeVault {
             reads: Mutex::default(),
             failures: Mutex::default(),
             fail_auth_report: false.into(),
+            read_account: Mutex::default(),
         }
     }
 }
@@ -487,7 +491,12 @@ impl CredentialResolver for FakeVault {
             };
             let mut credential =
                 ResolvedCredential::new(token.into_bytes(), version.to_string(), Some(i64::MAX));
-            credential.account_id = row.account_id.clone();
+            credential.account_id = self
+                .read_account
+                .lock()
+                .unwrap()
+                .clone()
+                .or_else(|| row.account_id.clone());
             Ok(credential)
         })
     }
@@ -2105,6 +2114,36 @@ async fn a_request_refused_before_it_is_sent_is_not_recorded_as_forwarded() {
         StatusCode::OK
     );
     assert_eq!(*rig.sessions.forwarded.lock().unwrap(), [7]);
+}
+
+/// The vault rewrites a Claude login's account id from `<account>` to
+/// `<account>:<organization>` in place, and its listing, its token reads and routing's
+/// choice each see the rewrite at their own moment. Until they agree, a request still goes
+/// out on the login routing chose. A different organization is a different account.
+#[tokio::test]
+async fn a_claude_account_id_gaining_its_organization_names_the_same_login() {
+    for (listed, read, routed, served) in [
+        ("acct-1", None, "acct-1:org-9", true),
+        ("acct-1:org-9", None, "acct-1", true),
+        ("acct-1", Some("acct-1:org-9"), "acct-1", true),
+        ("acct-1:org-9", Some("acct-1"), "acct-1:org-9", true),
+        ("acct-1:org-8", None, "acct-1:org-9", false),
+        ("acct-1", Some("acct-1:org-8"), "acct-1:org-9", false),
+        ("acct-1", Some("acct-10"), "acct-1", false),
+    ] {
+        let mut vault = FakeVault::new();
+        vault.rows = vec![row(TWO, "acct-2", true), row(ONE, listed, true)];
+        *vault.read_account.lock().unwrap() = read.map(str::to_owned);
+        let rig = rig_with_vault(vault).await;
+        rig.sessions.answer([chosen(routed, ONE)]);
+        let status = rig.send_captured(&main_requests()[0], |_| {}).await.status;
+        assert_eq!(
+            status == StatusCode::OK,
+            served,
+            "listed {listed}, read {read:?}, routed {routed}: {status}"
+        );
+        assert_eq!(rig.received(), usize::from(served));
+    }
 }
 
 /// Set `sessions` up to compact the captured request `captured`: rendered from the plan

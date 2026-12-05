@@ -279,7 +279,13 @@ impl Vault {
             .account_id
             .as_deref()
             .or_else(|| gateway.then_some(account.credential_id.as_str()));
-        if read_account != Some(account.account_id.as_str()) {
+        let same = match read_account {
+            // A company gateway's credential names its account exactly.
+            Some(read) if gateway => read == account.account_id,
+            Some(read) => same_claude_account(read, &account.account_id),
+            None => false,
+        };
+        if !same {
             return Err(Refusal::credential(if gateway {
                 "gateway_account_mismatch"
             } else {
@@ -491,6 +497,23 @@ pub(super) async fn pick(
     }
 }
 
+/// Whether two Claude subscription account ids name the same account. The vault writes a
+/// Claude login's id either as `<account>` or, once it knows the login's organization, as
+/// `<account>:<organization>`, and it rewrites a login from the first form to the second
+/// in place. Its listing, its token reads and routing's choice each pick up the rewrite
+/// at their own moment, so for a short while they can disagree on the form. The rule is
+/// the one the vault and the sign-in plugins use: the parts before the first `:` are
+/// equal, and the organization parts are equal or one side has none.
+fn same_claude_account(a: &str, b: &str) -> bool {
+    let (a_account, a_org) = a.split_once(':').map_or((a, None), |(x, y)| (x, Some(y)));
+    let (b_account, b_org) = b.split_once(':').map_or((b, None), |(x, y)| (x, Some(y)));
+    a_account == b_account
+        && match (a_org, b_org) {
+            (Some(a_org), Some(b_org)) => a_org == b_org,
+            _ => true,
+        }
+}
+
 /// The vault's account for `choice`, an account routing admitted: a company gateway's
 /// credential it names, or a Claude subscription the module can read.
 pub(super) async fn routed_account(vault: &Vault, choice: Choice) -> Result<Account, Refusal> {
@@ -501,7 +524,8 @@ pub(super) async fn routed_account(vault: &Vault, choice: Choice) -> Result<Acco
     let mut account = roster
         .iter()
         .find(|account| {
-            account.account_id == choice.account_id && account.credential_id == choice.credential_id
+            account.credential_id == choice.credential_id
+                && same_claude_account(&account.account_id, &choice.account_id)
         })
         .ok_or_else(|| {
             Refusal::credential(
@@ -509,6 +533,11 @@ pub(super) async fn routed_account(vault: &Vault, choice: Choice) -> Result<Acco
             )
         })?
         .clone();
+    // While one side still has the bare form, keep the id that names the organization, so
+    // the token read is checked against it as well.
+    if !account.account_id.contains(':') {
+        account.account_id = choice.account_id.clone();
+    }
     account.routing = Some(choice);
     Ok(account)
 }
