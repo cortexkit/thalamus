@@ -167,6 +167,14 @@ const HOST_NOT_RUNNING: Why = "the session's host isn't running";
 const HOST_UNREADABLE: Why = "the host's messages are unreadable";
 const HARNESS_STORE_UNREADABLE: Why = "the harness's store is unreadable";
 const HARNESS_STORE_STOPPED: Why = "the harness's store read stopped";
+/// A message a restart left behind was written well apart from the entries its id
+/// places it between ([`Runner::index_line`]).
+const OUT_OF_PLACE: Why =
+    "a message a restart left behind was written apart from the entries its id places it between";
+/// How far apart, in milliseconds, a left-behind message and the entries its id places it
+/// between may have been written. Messages written within milliseconds of each other can
+/// be indexed with their ids swapped; a minute apart, they can't.
+const OUT_OF_PLACE_MS: u64 = 60_000;
 
 /// Whether a read refused for `why` may be answered when it is tried again later.
 pub(super) fn passing(why: Why) -> bool {
@@ -265,8 +273,10 @@ pub(super) struct Line {
 /// intake leaves out the messages a restart left behind (the session record's
 /// `excluded_message_ids`: the reply a restart cut off and the module's resume prompt),
 /// so the index numbers every message after one of them below the window's ordinal for
-/// it. Such a message is placed by its id, as OpenCode lists a session's messages in id
-/// order ([`crate::runner::store::Tx::placed_by_id`]).
+/// it. Such a message is placed by its id, right after the newest entry whose id sorts
+/// below its own ([`crate::runner::store::Tx::placed_by_id`]): OpenCode lists a session's
+/// messages in id order, and older entries (a moved session's history, messages swapped by
+/// milliseconds) don't move it.
 #[derive(Clone, Debug, PartialEq)]
 struct LeftBehind {
     /// The index ordinal of the entry it sits just before.
@@ -591,7 +601,8 @@ impl Runner {
     /// runner-written entries at or before it, and the messages a restart left behind
     /// before it that the host still lists as entries. Pass `u64::MAX` for the whole line.
     /// `Err` when the store or the host can't be read just now, or when a left-behind
-    /// message the host holds can't be placed by its id among the entries the index holds.
+    /// message the host holds was written well apart from the entries its id places it
+    /// between ([`OUT_OF_PLACE`]).
     pub(super) async fn index_line(
         &self,
         session_ref: &str,
@@ -616,13 +627,11 @@ impl Runner {
                     if tx.entry_ordinal(&lineage, mid)?.is_some() {
                         continue;
                     }
-                    match tx.placed_by_id(&lineage, mid)? {
-                        Some(Some(before)) if before <= cut => {
-                            placed.push((Some(before), mid.clone()))
-                        }
-                        // After the cut, or after every entry the index holds yet.
-                        Some(_) => {}
-                        None => placed.push((None, mid.clone())),
+                    // One placed after the cut, or after every entry the index holds yet,
+                    // isn't on this line.
+                    let at = tx.placed_by_id(&lineage, mid)?;
+                    if at.before <= cut {
+                        placed.push((at, mid.clone()));
                     }
                 }
                 Ok((written, placed))
@@ -631,7 +640,7 @@ impl Runner {
         let mids: Vec<String> = placed.iter().map(|(_, mid)| mid.clone()).collect();
         let rows = self.listed_by_host(session, &mids).await?;
         let mut left = Vec::new();
-        for (before, mid) in placed {
+        for (at, mid) in placed {
             // A message the host doesn't hold (an undo removed it, or the resume prompt was
             // never posted) or that is no entry (a compaction marker) isn't numbered.
             let Some(row) = rows.get(&mid) else {
@@ -640,9 +649,25 @@ impl Runner {
             if crate::runner::store::entry_codec::opencode2::model_role(row).is_none() {
                 continue;
             }
-            let before =
-                before.ok_or("the index's order doesn't place a message a restart left behind")?;
-            left.push(LeftBehind { before, mid });
+            // OpenCode's ids carry the millisecond they were made, so a message its id places
+            // between two entries was written about when they were. Its neighbours written
+            // well after it (the one before) or well before it (the one after) say the
+            // index's order isn't the host's here, and the place is refused.
+            if let Some(created) = row["time"]["created"].as_u64() {
+                let previous_later = at
+                    .previous_written_at
+                    .is_some_and(|previous| previous > created.saturating_add(OUT_OF_PLACE_MS));
+                let next_earlier = at
+                    .next_written_at
+                    .is_some_and(|next| next.saturating_add(OUT_OF_PLACE_MS) < created);
+                if previous_later || next_earlier {
+                    return Err(OUT_OF_PLACE);
+                }
+            }
+            left.push(LeftBehind {
+                before: at.before,
+                mid,
+            });
         }
         left.sort_by(|a, b| (a.before, &a.mid).cmp(&(b.before, &b.mid)));
         Ok(Line { cut, written, left })

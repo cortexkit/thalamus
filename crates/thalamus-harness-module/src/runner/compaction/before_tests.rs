@@ -469,12 +469,26 @@ async fn pi_an_index_still_numbering_the_cut_apart_is_refused_as_a_mismatch() {
 /// own message and a page from just before it, which a provider reads whenever it sets
 /// the session up, take the window's ordinals, and reads reaching the left-behind
 /// messages serve them as the whole transcript does, with no part numbers.
+///
+/// The index holds the session's ids out of order where a live session's does: its
+/// oldest messages, moved in from another host, keep ids sorting above every later one,
+/// and two messages written a millisecond apart in the middle are indexed with their ids
+/// swapped. Neither moves the left-behind messages, which sit near the end, right after
+/// the newest entry whose id sorts below theirs.
 #[tokio::test]
 async fn opencode2_messages_a_restart_left_behind_keep_the_windows_ordinals_before_it() {
     use cortexkit_role_compaction::COMPACTION_OMITTED_PARTS_PROVIDES;
     let (system, tools) = surface();
     let shape = Shape::Opencode2;
-    let mut rig = Rig::new(shape, shape.turns(0, 6, 3, 1_000)).await;
+    let mut rows = shape.turns(0, 6, 3, 1_000);
+    for (n, row) in rows.iter_mut().enumerate().take(8) {
+        row["id"] = json!(format!("msg_z{n:07}"));
+    }
+    let (swapped, next) = (13, 14);
+    assert_eq!(rows[swapped]["type"], rows[next]["type"], "two steps");
+    rows[swapped]["id"] = json!(mid(next));
+    rows[next]["id"] = json!(mid(swapped));
+    let mut rig = Rig::new(shape, rows).await;
     rig.runner.set_resume_after_restart(true);
     rig.mc
         .unrecorded
@@ -611,6 +625,19 @@ async fn opencode2_messages_a_restart_left_behind_keep_the_windows_ordinals_befo
             assert_eq!(served[0], (base.through.as_str(), base.ordinal), "{label}");
         }
     }
+
+    // A left-behind message written long before the entry its id places it after says
+    // the index's order isn't the host's there: the read is refused, never served at a
+    // guessed ordinal.
+    for row in rig.host.rows.lock().unwrap().iter_mut() {
+        if row["id"] == mid(cut_reply) {
+            row["time"]["created"] = json!(1);
+        }
+    }
+    assert_eq!(
+        why_whole(&rig, &params(mids(&[&base.through]), true, None)).await,
+        Some("a message a restart left behind was written apart from the entries its id places it between")
+    );
 }
 
 /// Hand over a view whose cut is the newest model step's own row before row `before`:

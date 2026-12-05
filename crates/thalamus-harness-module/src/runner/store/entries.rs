@@ -189,6 +189,17 @@ const RUNNER_WRITTEN: &str = "SELECT ordinal FROM harness_runner_entry
     INDEXED BY harness_runner_entry_origin_order
     WHERE session_ref=?1 AND lineage=?2 AND origin='runner' AND ordinal<=?3 ORDER BY ordinal";
 
+/// Where [`Tx::placed_by_id`] places a message the index doesn't hold.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Placed {
+    /// The ordinal of the entry the message sits just before.
+    pub before: u64,
+    /// When the host wrote the entry just before the message, if there is one.
+    pub previous_written_at: Option<u64>,
+    /// When the host wrote the entry just after the message, if there is one.
+    pub next_written_at: Option<u64>,
+}
+
 #[cfg(test)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Visits {
@@ -1745,37 +1756,38 @@ impl Tx<'_> {
     }
 
     /// Where message `mid`, which the index doesn't hold on `lineage`, sits among the
-    /// entries it does hold, placed by id: OpenCode lists a session's messages in id order,
-    /// and the index takes them in the order they were listed. `Some(Some(ordinal))` when
-    /// it sits just before the entry at `ordinal`, the first whose id sorts after its own,
-    /// and `Some(None)` when no held entry's id sorts after it. `None` when the index's
-    /// order and the id order disagree there, so the message can't be placed: some entry
-    /// from that ordinal on has an id sorting before `mid`. Both counts read the `mid` and
-    /// ordinal indexes over the entries after the message alone, never the whole line.
-    pub(crate) fn placed_by_id(
-        &self,
-        lineage: &str,
-        mid: &str,
-    ) -> rusqlite::Result<Option<Option<u64>>> {
-        let (first, above): (Option<u64>, u64) = self.tx.query_row(
-            "SELECT MIN(ordinal), COUNT(*) FROM harness_runner_entry
-             WHERE session_ref=?1 AND lineage=?2 AND mid>?3",
+    /// entries it does hold, placed by id: right after the entry with the greatest ordinal
+    /// whose id sorts below `mid`, so every entry after it sorts above `mid`. Nothing is
+    /// asked of the entries before that one: a session moved in from another host keeps
+    /// older ids that sort anywhere, and messages written within milliseconds of each
+    /// other can be indexed with their ids swapped. Answers the ordinal of the entry the
+    /// message sits just before (one past the line's newest when none sorts above it),
+    /// and the write times of its neighbours, so the caller can check them against the
+    /// message's own. One query reads the `mid` index alone; the neighbours are read by
+    /// ordinal.
+    pub(crate) fn placed_by_id(&self, lineage: &str, mid: &str) -> rusqlite::Result<Placed> {
+        let below: Option<i64> = self.tx.query_row(
+            "SELECT MAX(ordinal) FROM harness_runner_entry
+             WHERE session_ref=?1 AND lineage=?2 AND mid<?3",
             params![self.session_ref, lineage, mid],
-            |row| {
-                let first: Option<i64> = row.get(0)?;
-                Ok((first.map(|first| first as u64), read_u64(row, 1)?))
-            },
+            |row| row.get(0),
         )?;
-        let Some(first) = first else {
-            return Ok(Some(None));
+        let below = below.map_or(0, |below| below as u64);
+        let written_at = |ordinal: u64| -> rusqlite::Result<Option<u64>> {
+            self.tx
+                .query_row(
+                    "SELECT written_at FROM harness_runner_entry
+                     WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3",
+                    params![self.session_ref, lineage, sql_i64(ordinal)?],
+                    |row| read_u64(row, 0),
+                )
+                .optional()
         };
-        let from: u64 = self.tx.query_row(
-            "SELECT COUNT(*) FROM harness_runner_entry
-             WHERE session_ref=?1 AND lineage=?2 AND ordinal>=?3",
-            params![self.session_ref, lineage, sql_i64(first)?],
-            |row| read_u64(row, 0),
-        )?;
-        Ok((from == above).then_some(Some(first)))
+        Ok(Placed {
+            before: below + 1,
+            previous_written_at: if below == 0 { None } else { written_at(below)? },
+            next_written_at: written_at(below + 1)?,
+        })
     }
 
     /// The id and stored checksum of the entry at `ordinal`, without reading its body.
