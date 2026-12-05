@@ -194,9 +194,12 @@ def holder_self_spawn_fields(tokens: list[tuple[str, int]], source_path: Path | 
     fields, delimiters = set(), []
     for i, (value, _) in enumerate(tokens):
         if value in {"(", "[", "{"}:
-            holder_literal = value == "{" and [t[0] for t in tokens[max(0, i - 4):i]] == [
-                "holder", ":", ":", "LaunchSpec",
-            ]
+            # A holder launch literal: `holder::LaunchSpec {` inside the module, or
+            # `thalamus_holder::LaunchSpec {` from the holder's own crate.
+            prefix = [t[0] for t in tokens[max(0, i - 4):i]]
+            holder_literal = value == "{" and prefix[1:] == [":", ":", "LaunchSpec"] and prefix[0] in {
+                "holder", "thalamus_holder",
+            }
             delimiters.append((value, holder_literal))
         elif value in {")", "]", "}"}:
             if delimiters:
@@ -356,6 +359,10 @@ def planted_controls_are_refused() -> bool:
                 'let spec = crate::holder::LaunchSpec { program: std::env::current_exe().unwrap(), ..Default::default() };',
                 0,
             ),
+            "crates/sample/src/holder_crate_self_spawn.rs": (
+                'let spec = thalamus_holder::LaunchSpec { program: std::env::current_exe().unwrap(), ..Default::default() };',
+                0,
+            ),
             "crates/sample/src/daemon_config.rs": (
                 'let spec = DaemonConfig { program: std::env::current_exe().unwrap() };',
                 1,
@@ -390,7 +397,7 @@ def planted_controls_are_refused() -> bool:
         expected.update(path for path, (_, count) in holder_controls.items() if count)
         passed = checked == 3 + len(fixtures) + len(holder_controls) and names == expected and len(violations) == expected_count
         if passed:
-            print(f"controls: {len(violations)} planted violations refused; 2 staged/ordinary child controls allowed")
+            print(f"controls: {len(violations)} planted violations refused; 3 staged/ordinary child controls allowed")
             for path, (_, refused) in holder_controls.items():
                 print(f"control: {path}: {'refused' if refused else 'allowed'}")
         return passed
