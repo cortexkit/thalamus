@@ -241,7 +241,7 @@ impl Runner {
             }
             if let Err(refusal) = self.check_move_write(&reference) {
                 if method != ops::SESSION_RELEASE
-                    || !self.is_committed_harness_source(&reference)?
+                    || !self.is_releasable_harness_source(&reference)?
                 {
                     return Err(refusal);
                 }

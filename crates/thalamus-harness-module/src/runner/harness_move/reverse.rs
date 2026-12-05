@@ -113,6 +113,7 @@ pub(super) struct Transcript<'a, W> {
     list: MoveList,
     pending: Option<Pending>,
     wrote_row: bool,
+    broca: bool,
 }
 
 struct Pending {
@@ -157,7 +158,13 @@ impl<'a, W: Write> Transcript<'a, W> {
             list,
             pending: None,
             wrote_row: false,
+            broca: false,
         })
+    }
+
+    pub fn for_broca(mut self) -> Self {
+        self.broca = true;
+        self
     }
 
     pub fn push(&mut self, source: Source, row: Option<&Value>) -> io::Result<()> {
@@ -269,6 +276,9 @@ impl<'a, W: Write> Transcript<'a, W> {
         if self.pending.is_some() {
             self.list.messages.defer(source, merged)?;
         } else {
+            if self.broca {
+                write_dropped_row(&mut self.out, &mut self.wrote_row, &source.mid)?;
+            }
             self.list.missing(source, None)?;
         }
         Ok(())
@@ -283,7 +293,7 @@ impl<'a, W: Write> Transcript<'a, W> {
         at: u64,
     ) -> io::Result<()> {
         if let Some(previous) = self.number_pending()? {
-            self.write_row(&previous.row)?;
+            self.write_pending(&previous.row)?;
         }
         row["time"] = match role {
             Role::User => json!({"created":at}),
@@ -325,17 +335,18 @@ impl<'a, W: Write> Transcript<'a, W> {
         pending.row["id"] = json!(id);
         pending.row["sessionID"] = json!(self.native);
         self.cut = self.list.entry(Some(&pending.source), id)?;
-        let ordinal = self.list.newest.as_ref().expect("just numbered").ordinal;
-        self.list.messages.flush_deferred(Some(ordinal))?;
         Ok(Some(pending))
     }
 
-    fn write_row(&mut self, row: &Value) -> io::Result<()> {
-        if std::mem::replace(&mut self.wrote_row, true) {
-            self.out.write_all(b",")?;
+    fn write_pending(&mut self, row: &Value) -> io::Result<()> {
+        write_row(&mut self.out, &mut self.wrote_row, row)?;
+        if self.broca {
+            self.list
+                .messages
+                .deferred_drops(|mid| write_dropped_row(&mut self.out, &mut self.wrote_row, mid))?;
         }
-        super::transcript::bounded_json(&mut self.out, row, super::SOURCE_PAGE_BYTES)?;
-        Ok(())
+        let ordinal = self.list.newest.as_ref().expect("just numbered").ordinal;
+        self.list.messages.flush_deferred(Some(ordinal))
     }
 
     pub fn finish(mut self, numbers: Numbers) -> io::Result<Finished> {
@@ -356,7 +367,7 @@ impl<'a, W: Write> Transcript<'a, W> {
             let checkpoint = numbers.map_or(self.list.tag_floor, |(low, _)| low.saturating_sub(1));
             crate::neutral::number(checkpoint, &mut mapped);
             newest.digest = Some(mapped[0].digest.clone());
-            if let Some(cut) = &self.cut {
+            if let Some(cut) = self.cut.as_ref().filter(|_| !self.broca) {
                 let id = marker_id(&self.native);
                 let floor = self.list.tag_floor;
                 let marker = json!({"id":id,"sessionID":self.native,"type":"compaction",
@@ -366,11 +377,16 @@ impl<'a, W: Write> Transcript<'a, W> {
                 "metadata":{"cortexkit_checkpoint":{
                     "checkpoint":floor,"session":self.native,"through":cut.mid
                 }}});
-                self.write_row(&marker)?;
+                write_row(&mut self.out, &mut self.wrote_row, &marker)?;
             }
-            self.write_row(&pending.row)?;
+            self.write_pending(&pending.row)?;
             tail_source = Some(pending.source);
-            tail_role = Some(pending.role);
+            if !self.broca
+                || pending.role != Role::Assistant
+                || super::broca::has_text(blocks(&pending.row["content"]))
+            {
+                tail_role = Some(pending.role);
+            }
             tail_has_tools = pending.has_tools;
         }
         self.out.write_all(b"],\"location\":")?;
@@ -388,6 +404,22 @@ impl<'a, W: Write> Transcript<'a, W> {
             tail_has_tools,
         })
     }
+}
+
+fn write_row(out: &mut impl Write, wrote_row: &mut bool, row: &Value) -> io::Result<()> {
+    if std::mem::replace(wrote_row, true) {
+        out.write_all(b",")?;
+    }
+    super::transcript::bounded_json(out, row, super::SOURCE_PAGE_BYTES)?;
+    Ok(())
+}
+
+fn write_dropped_row(out: &mut impl Write, wrote_row: &mut bool, mid: &str) -> io::Result<()> {
+    write_row(
+        out,
+        wrote_row,
+        &json!({"type":"idle","id":super::broca::dropped_id(mid)}),
+    )
 }
 
 pub(super) fn marker_id(native: &str) -> String {

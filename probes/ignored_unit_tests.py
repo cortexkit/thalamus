@@ -676,6 +676,8 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::harness_move::real_harness_move_opencode_to_claude_and_abort",
     "thalamus-harness-module runner::tests_opencode2_real::harness_move::real_app_harness_move_opencode_to_claude",
     "thalamus-harness-module runner::tests_opencode2_real::harness_move::real_app_harness_move_claude_to_opencode",
+    "thalamus-harness-module runner::tests_opencode2_real::harness_move::real_harness_move_broca_from_claude",
+    "thalamus-harness-module runner::tests_opencode2_real::harness_move::real_harness_move_broca_from_opencode",
     "thalamus-harness-module runner::tests_opencode2_real::host_rows::real_opencode2_continuation_host_rows_and_model_request_bytes",
     "thalamus-harness-module runner::tests_opencode2_real::host_rows::real_opencode2_output_limit_stores_a_coded_host_row_before_the_guard",
     "thalamus-harness-module runner::tests_claude_code_real::compaction::host_rows::real_claude_code_interrupt_compaction_facts_and_model_request_bytes",

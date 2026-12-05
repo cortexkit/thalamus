@@ -399,7 +399,7 @@ impl Runner {
     ) -> Result<(), Error> {
         let harness_release = session.released.is_some()
             && self.store.cuts.gate.check(session_ref).is_err()
-            && self.is_committed_harness_source(session_ref)?;
+            && self.is_releasable_harness_source(session_ref)?;
         let _move_activity = if harness_release {
             None
         } else {
@@ -481,7 +481,7 @@ impl Runner {
         if session.released.is_none() {
             let now = self.now();
             session.released = Some(Released::new(now, now.max(session.last_activity)));
-            let harness_release = self.is_committed_harness_source(&session_ref)?;
+            let harness_release = self.is_releasable_harness_source(&session_ref)?;
             let agent = session
                 .launch
                 .agent
@@ -585,7 +585,7 @@ impl Runner {
         let now = self.now();
         let harness_release = !closed
             && session.released.is_some()
-            && self.is_committed_harness_source(session_ref)?;
+            && self.is_releasable_harness_source(session_ref)?;
         self.dispatched_calls.forget(session_ref);
         self.forget_cache_facts(session_ref);
         // A restored copy with the lifetime still in it replays the journaled removal.
@@ -699,7 +699,7 @@ impl Runner {
             })?;
             Ok(())
         } else if self.store.cuts.gate.check(key).is_err()
-            && self.is_committed_harness_source(key)?
+            && self.is_releasable_harness_source(key)?
         {
             self.store.write_harness_release(key, |tx| write(tx))
         } else {
@@ -763,7 +763,7 @@ impl Runner {
             // whether Astrocyte committed a read covering that publication.
             let permitted = if closed
                 || session.has_session_retention()
-                || (session.released.is_some() && self.is_committed_harness_source(session_ref)?)
+                || (session.released.is_some() && self.is_releasable_harness_source(session_ref)?)
             {
                 self.retirement_reader_ready(session_ref, session, guard)
                     .await?

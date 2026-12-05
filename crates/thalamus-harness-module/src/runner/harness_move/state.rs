@@ -252,13 +252,21 @@ pub(in crate::runner) fn committed_source(
     })
 }
 
+pub(super) fn release_cut(tx: &Connection, reference: &str) -> rusqlite::Result<Option<String>> {
+    if let Some((intent, _)) = committed_source(tx, reference)? {
+        return Ok(Some(intent.cut_id()));
+    }
+    Ok(super::broca::at_source(tx, reference)?
+        .filter(super::broca::Record::published)
+        .map(|record| record.cut))
+}
+
 pub(in crate::runner) fn retiring_source<T>(
     tx: &Connection,
     reference: &str,
     work: impl FnOnce() -> rusqlite::Result<T>,
 ) -> rusqlite::Result<T> {
-    let (intent, _) = committed_source(tx, reference)?.ok_or(rusqlite::Error::InvalidQuery)?;
-    let cut = intent.cut_id();
+    let cut = release_cut(tx, reference)?.ok_or(rusqlite::Error::InvalidQuery)?;
     crate::agent_data::fences::remove(tx, &cut)?;
     let result = work()?;
     crate::agent_data::fences::install(tx, &cut)?;
@@ -467,12 +475,12 @@ pub(super) fn unclaim_open_code_tail(
     Ok(())
 }
 
-fn encode(value: &impl Serialize) -> rusqlite::Result<String> {
+pub(super) fn encode(value: &impl Serialize) -> rusqlite::Result<String> {
     serde_json::to_string(value)
         .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
 }
 
-fn decode<T: DeserializeOwned>(row: &rusqlite::Row<'_>) -> rusqlite::Result<T> {
+pub(super) fn decode<T: DeserializeOwned>(row: &rusqlite::Row<'_>) -> rusqlite::Result<T> {
     serde_json::from_str(row.get_ref(0)?.as_str()?).map_err(|error| {
         rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error))
     })

@@ -1,6 +1,7 @@
 use super::*;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use sha2::{Digest, Sha256};
+use std::{path::Path, sync::atomic::Ordering};
 use subc_protocol::Principal;
 
 const MC: &str = "magic-context";
@@ -196,6 +197,269 @@ async fn app_harness_move_freeze_drains_already_accepted_sends() {
     let mut translate = params(&request);
     translate["through_mid"] = json!(newest);
     call(&f, &owner, TRANSLATE, translate, "").await.unwrap();
+}
+
+#[tokio::test]
+async fn app_harness_move_broca_seals_and_aborts_across_restart() {
+    let (mut f, owner, mut request) = app_source(false).await;
+    request.to = broca::HARNESS.into();
+    request.session_name = None;
+    let translate = params(&request);
+    let refusal = call(&f, &owner, TRANSLATE, translate.clone(), "broca-not-frozen")
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.code, "harness_move_not_frozen");
+    freeze(&f, &owner, false, "").await;
+
+    let mut wrong_cut = translate.clone();
+    wrong_cut["through_mid"] = json!("stale-mid");
+    let refusal = call(&f, &owner, TRANSLATE, wrong_cut, "broca-newer-message")
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.code, "harness_move_newer_message");
+    let mut named = translate.clone();
+    named["session_name"] = json!("ses_unused");
+    let refusal = call(&f, &owner, TRANSLATE, named, "broca-session-name")
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.code, "invalid_params");
+
+    let answer = call(&f, &owner, TRANSLATE, translate.clone(), "broca-translate")
+        .await
+        .unwrap();
+    let export = Path::new(answer["source"]["path"].as_str().unwrap());
+    let map = Path::new(answer["source_map"]["path"].as_str().unwrap());
+    assert_eq!(
+        export.parent(),
+        Some(crate::runner::export::test_folder::shared().as_path())
+    );
+    let bytes = std::fs::read(export).unwrap();
+    let map_bytes = std::fs::read(map).unwrap();
+    let native: Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        answer,
+        json!({
+            "source": {"harness":"opencode2", "session":native["info"]["id"],
+                "path":export, "sha256":format!("{:x}", Sha256::digest(&bytes))},
+            "source_map": {"path":map, "sha256":format!("{:x}", Sha256::digest(&map_bytes))},
+            "tag_floor":f.runner.tag_floor(&request.session_ref, &f.runner.session(&request.session_ref).unwrap().unwrap()).unwrap(),
+        })
+    );
+    record_broca_file("broca-opencode2-export.json", &bytes);
+    record_broca_file("broca-source-map.json", &map_bytes);
+
+    let mc = caller(&owner, MC);
+    let list_page = json!({"list_id":"sealed-at-destination","offset":0,"limit":100});
+    let refusal = call(&f, &mc, LIST_PAGE, list_page, "broca-list-page")
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.code, "harness_move_served_by_destination");
+    let view = json!({"session_id_new":"ses_broca","view":{},"tag_checkpoint":1});
+    let refusal = call(&f, &owner, INSTALL_VIEW, view, "broca-install-view")
+        .await
+        .unwrap_err();
+    assert_eq!(refusal.code, "harness_move_served_by_destination");
+    let refusal = call(
+        &f,
+        &owner,
+        TRANSLATE,
+        json!({"to":"claude-code", "model":translate["model"],
+        "through_mid":translate["through_mid"], "session_name":"ses_broca"}),
+        "broca-other-move",
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refusal.code, "session_moving");
+
+    restart(&mut f);
+    assert!(f
+        .runner
+        .store
+        .cuts
+        .gate
+        .check(&request.session_ref)
+        .is_err());
+    reject_repeat_writes(&f);
+    assert_eq!(
+        call(&f, &owner, TRANSLATE, translate, "broca-repeat")
+            .await
+            .unwrap(),
+        answer
+    );
+    assert_eq!(std::fs::read(export).unwrap(), bytes);
+    assert_eq!(std::fs::read(map).unwrap(), map_bytes);
+    allow_move_updates(&f);
+    assert_eq!(
+        call(&f, &owner, ABORT, json!({}), "broca-abort")
+            .await
+            .unwrap(),
+        json!({"aborted":true})
+    );
+    assert!(!export.exists() && !map.exists());
+    assert!(f.runner.store.cuts.gate.check(&request.session_ref).is_ok());
+    assert!(f.runner.check_move_intake(&request.session_ref).is_ok());
+    assert_eq!(
+        call(&f, &owner, ABORT, json!({}), "").await.unwrap(),
+        json!({"aborted":false})
+    );
+}
+
+fn record_broca_file(name: &str, bytes: &[u8]) {
+    if let Some(dir) = std::env::var_os("THALAMUS_SWITCH_OPS_SAMPLES") {
+        let dir = PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(name), bytes).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn app_harness_move_broca_release_retires_the_source_and_removes_the_files() {
+    let (f, owner, mut request) = app_source(false).await;
+    request.to = broca::HARNESS.into();
+    request.session_name = None;
+    freeze(&f, &owner, false, "").await;
+    let reply = call(&f, &owner, TRANSLATE, params(&request), "")
+        .await
+        .unwrap();
+    let export = Path::new(reply["source"]["path"].as_str().unwrap());
+    let map = Path::new(reply["source_map"]["path"].as_str().unwrap());
+    f.host
+        .retirement_reader_ready
+        .store(false, Ordering::SeqCst);
+    let release = f.call(&owner, "session.release", json!({})).await.unwrap();
+    assert_eq!(release["state"], "pending");
+    assert!(export.exists() && map.exists());
+    let abort = call(&f, &owner, ABORT, json!({}), "broca-abort-released")
+        .await
+        .unwrap_err();
+    assert_eq!(abort.code, "harness_move_committed");
+
+    f.host.retirement_reader_ready.store(true, Ordering::SeqCst);
+    let release = f.call(&owner, "session.release", json!({})).await.unwrap();
+    assert_eq!(release["state"], "deleted");
+    assert!(!export.exists() && !map.exists());
+    assert!(f.runner.store.cuts.gate.check(&request.session_ref).is_ok());
+    assert!(f.runner.check_move_intake(&request.session_ref).is_ok());
+}
+
+#[tokio::test]
+async fn app_harness_move_broca_source_map_matches_fold_and_drop_sample() {
+    let (f, _, request) = app_source(false).await;
+    let mut source = f.runner.session(&request.session_ref).unwrap().unwrap();
+    source.harness = "claude-code".into();
+    source.session = "synthetic-old-session".into();
+    let mut export = Vec::new();
+    let mut transcript = reverse::Transcript::new(
+        &mut export,
+        "claude-code:synthetic-old-session",
+        Uuid::nil(),
+        &source,
+        &request.model,
+        MoveList::new(40, spool::Spool::memory()),
+    )
+    .unwrap()
+    .for_broca();
+    // The sample's first assistant carries a folded tool result. The indexed
+    // row after the result has no conversation content of its own.
+    let fixture = [
+        ("old_msg_u1", json!({"role":"user","content":"Look."})),
+        (
+            "old_msg_a1",
+            json!({"role":"assistant","content":[
+                {"type":"text","text":"Reading the file."},
+                {"type":"tool_use","id":"call_1","name":"read","input":{"path":"a"}}
+            ]}),
+        ),
+        (
+            "old_folded",
+            json!({"role":"user","content":[
+                {"type":"tool_result","tool_use_id":"call_1","content":"contents"}
+            ]}),
+        ),
+        (
+            "old_msg_idle",
+            json!({"role":"system","content":"no conversation"}),
+        ),
+        ("old_msg_a2", json!({"role":"assistant","content":"Done."})),
+    ];
+    for (sequence, (mid, message)) in fixture.into_iter().enumerate() {
+        transcript
+            .push(
+                mapping::Source {
+                    mid: mid.into(),
+                    ordinal: sequence as u64 + 1,
+                },
+                Some(&json!({"type":"message","message":message})),
+            )
+            .unwrap();
+    }
+    let translated = transcript.finish(None).unwrap();
+    let identity = json!({"harness":"claude-code","session":"synthetic-old-session"});
+    let mut map = Vec::new();
+    translated
+        .list
+        .messages
+        .write_source_map(&mut map, &identity)
+        .unwrap();
+    let exported: Value = serde_json::from_slice(&export).unwrap();
+    let mapped: Value = serde_json::from_slice(&map).unwrap();
+    let messages = exported["messages"].as_array().unwrap();
+    assert_eq!(
+        messages
+            .iter()
+            .map(|message| message["type"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["user", "assistant", "idle", "assistant"]
+    );
+    assert_eq!(
+        messages[1]["content"][1]["state"],
+        json!({"status":"completed", "input":{"path":"a"},"content":[{"text":"contents","type":"text"}]})
+    );
+    assert_eq!(
+        messages[2]["id"],
+        format!("msg_move_dropped_{:x}", Sha256::digest(b"old_msg_idle"))
+    );
+    assert_eq!(
+        mapped,
+        json!({"source":identity,"rows":[
+            {"id":messages[0]["id"], "source_entry":1, "source_mid":"old_msg_u1"},
+            {"id":messages[1]["id"], "source_entry":2, "source_mid":"old_msg_a1"},
+            {"id":null, "merged_into":messages[1]["id"], "source_entry":3, "source_mid":"old_folded"},
+            {"id":messages[2]["id"], "source_entry":4, "source_mid":"old_msg_idle"},
+            {"id":messages[3]["id"], "source_entry":5, "source_mid":"old_msg_a2"}
+        ]})
+    );
+    record_broca_file("fold-and-drop-opencode2-export.json", &export);
+    record_broca_file("fold-and-drop-source-map.json", &map);
+}
+
+#[tokio::test]
+async fn app_harness_move_broca_refuses_a_user_tail_without_releasing_the_hold() {
+    let (f, owner, mut request) = app_source(false).await;
+    f.host.push(
+        json!({"id":"m_next_user","type":"user","time":{"created":1000},"text":"Unanswered"}),
+    );
+    f.observe(&request.session_ref).await;
+    request.through_mid = Some("m_next_user".into());
+    request.to = broca::HARNESS.into();
+    request.session_name = None;
+    freeze(&f, &owner, false, "").await;
+    let refusal = call(
+        &f,
+        &owner,
+        TRANSLATE,
+        params(&request),
+        "broca-not-standalone",
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(refusal.code, "harness_move_newest_not_standalone");
+    assert!(f.runner.store.cuts.gate.check(&request.session_ref).is_ok());
+    assert!(f.runner.check_move_intake(&request.session_ref).is_err());
+    assert_eq!(
+        call(&f, &owner, ABORT, json!({}), "").await.unwrap(),
+        json!({"aborted":true})
+    );
 }
 
 #[tokio::test]

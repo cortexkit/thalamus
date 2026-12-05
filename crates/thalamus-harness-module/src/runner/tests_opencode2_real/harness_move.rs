@@ -25,6 +25,7 @@ const APP_SUMMARY: &str = "Carried summary";
 enum AppMove {
     Forward,
     Reverse,
+    BrocaFromClaude,
 }
 
 async fn call(
@@ -150,6 +151,170 @@ async fn app_install(runner: &Runner, source: &Binding, destination: &str, list:
 
 fn evidence(samples: &mut BTreeMap<String, Value>, file: &str, value: &Value) {
     samples.insert(file.into(), value.clone());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.4.3; loopback model"]
+async fn real_harness_move_broca_from_opencode() {
+    const ID: &str = "ses_broca_move_source";
+    let mc = Arc::new(super::super::test_providers::Mc::default());
+    let rig = Rig::start_with("opencode-broca-move", Some(mc)).await;
+    let client = rig.running.host().running_client().await.unwrap();
+    assert_eq!(
+        crate::agent_streams::server::client_version(&client)
+            .await
+            .unwrap(),
+        "2.4.3"
+    );
+    let mut source = rig.binding(ID);
+    let stamp = source.stamp.as_mut().unwrap();
+    stamp.kind = subc_protocol::scope::ScopeKind::Head;
+    stamp.owner_authorized = true;
+    stamp.attributes.agent_id = Some("synthetic-agent".into());
+    stamp.project_id = Some("synthetic-project".into());
+    let mut plan = plan(&["prefrontal-core"]);
+    plan["compaction_item"] = json!({"provider":"magic-context","preset":"head"});
+    let accepted = rig.call(&source, "session.send", json!({
+        "prompt":"First turn for Model Runner", "send_id":"broca-first", "model":model(), "plan":plan,
+    })).await;
+    let finished = settle(&rig.runner, &source, &accepted["run_id"], 60).await;
+    assert_eq!(finished["state"], "completed", "{finished}");
+    rig.runner.set_harness_move_root(rig.root.clone());
+    let native_id = rig
+        .runner
+        .session(&source.session_ref().unwrap())
+        .unwrap()
+        .unwrap()
+        .host
+        .unwrap()
+        .id;
+    let native: Value =
+        serde_json::from_slice(&client.session_export(&native_id.0).await.unwrap().unwrap())
+            .unwrap();
+    assert_broca_export(&rig.runner, &source, Some(&native)).await;
+    rig.running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.336 and OpenCode 2.4.3 to seed the chat; loopback model"]
+async fn real_harness_move_broca_from_claude() {
+    forward_move(
+        "ses_1234567890abcdef1234567890abcdef",
+        false,
+        Some(AppMove::BrocaFromClaude),
+    )
+    .await;
+}
+
+async fn assert_broca_export(runner: &Runner, source: &Binding, native: Option<&Value>) {
+    use sha2::{Digest, Sha256};
+
+    let reference = source.session_ref().unwrap();
+    let session = runner.session(&reference).unwrap().unwrap();
+    let entries = runner
+        .store
+        .read(&reference, |tx| {
+            let catalog = tx.entry_catalog(&session.lineage)?;
+            let entries = tx
+                .entry_page_index(
+                    &session.lineage,
+                    catalog.first_ordinal,
+                    256,
+                    64 * 1024 * 1024,
+                )?
+                .entries;
+            assert_eq!(
+                entries.last().map(|row| row.mid.as_str()),
+                catalog.last_mid.as_deref()
+            );
+            Ok(entries)
+        })
+        .unwrap();
+    let newest = &entries.last().unwrap().mid;
+    assert_eq!(
+        app_call(runner, source, harness_move::FREEZE, json!({}))
+            .await
+            .unwrap(),
+        json!({"frozen":true,"busy":false})
+    );
+    let params = json!({"to":"broca","model":model(),"through_mid":newest});
+    let reply = app_call(runner, source, harness_move::TRANSLATE, params.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        app_call(runner, source, harness_move::TRANSLATE, params)
+            .await
+            .unwrap(),
+        reply
+    );
+    let read = |file: &Value| {
+        let raw = fs::read(file["path"].as_str().unwrap()).unwrap();
+        assert_eq!(file["sha256"], format!("{:x}", Sha256::digest(&raw)));
+        serde_json::from_slice::<Value>(&raw).unwrap()
+    };
+    let export = read(&reply["source"]);
+    let map = read(&reply["source_map"]);
+    assert_eq!(reply["source"]["harness"], "opencode2");
+    assert_eq!(reply["source"]["session"], export["info"]["id"]);
+    assert_eq!(
+        map["source"],
+        json!({"harness":session.harness,"session":session.session})
+    );
+    let messages = export["messages"].as_array().unwrap();
+    let rows = map["rows"].as_array().unwrap();
+    assert_eq!(rows.len(), entries.len());
+    let mut exported = messages.iter();
+    let mut already_mapped = Vec::new();
+    for (row, indexed) in rows.iter().zip(&entries) {
+        assert_eq!(row["source_mid"], indexed.mid);
+        assert_eq!(row["source_entry"], indexed.ordinal);
+        if row["id"].is_null() {
+            assert!(already_mapped.contains(&&row["merged_into"]), "{row}");
+        } else {
+            let message = exported.next().unwrap();
+            assert_eq!(row["id"], message["id"]);
+            if message["type"] != "idle" {
+                already_mapped.push(&row["id"]);
+            }
+        }
+    }
+    assert!(exported.next().is_none());
+    let tail = messages.last().unwrap();
+    assert_eq!(rows.last().unwrap()["id"], tail["id"]);
+    assert_eq!(tail["type"], "assistant");
+    let parts = tail["content"].as_array().unwrap();
+    assert!(parts
+        .iter()
+        .any(|part| part["type"] == "text" && !part["text"].as_str().unwrap().trim().is_empty()));
+    assert!(!parts.iter().any(|part| part["type"] == "tool"));
+    if let Some(native) = native {
+        let (kept, dropped): (Vec<_>, Vec<_>) = native["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .partition(|message| rows.iter().any(|row| row["source_mid"] == message["id"]));
+        assert_eq!(kept, messages.iter().collect::<Vec<_>>());
+        eprintln!(
+            "Model Runner OpenCode export omitted unindexed kinds: {:?}",
+            dropped
+                .iter()
+                .map(|row| row["type"].as_str())
+                .collect::<Vec<_>>()
+        );
+    } else {
+        assert!(!messages.iter().any(|row| row["type"] == "compaction"));
+        eprintln!("Model Runner Claude conversion omitted the destination-only compaction marker; {} idle placeholders, {} folded rows",
+            messages.iter().filter(|row| row["type"] == "idle").count(),
+            rows.iter().filter(|row| row["id"].is_null()).count());
+    }
+    assert_eq!(
+        app_call(runner, source, harness_move::ABORT, json!({}))
+            .await
+            .unwrap(),
+        json!({"aborted":true})
+    );
+    assert!(!Path::new(reply["source"]["path"].as_str().unwrap()).exists());
+    assert!(!Path::new(reply["source_map"]["path"].as_str().unwrap()).exists());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -663,6 +828,11 @@ async fn forward_move(route_name: &str, round_trip: bool, app: Option<AppMove>) 
     .unwrap();
     let finished = settle(&runner, &destination, &accepted["run_id"], 60).await;
     assert_eq!(finished["state"], "completed", "{finished}");
+    if matches!(app, Some(AppMove::BrocaFromClaude)) {
+        assert_broca_export(&runner, &destination, None).await;
+        rig.running.shutdown().await;
+        return;
+    }
     let tagged_raw = first_request(&capture);
     let tagged: Value = serde_json::from_str(&tagged_raw).unwrap();
     let messages = tagged["messages"].to_string();

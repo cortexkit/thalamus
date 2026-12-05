@@ -7,7 +7,11 @@ use super::{
 use crate::sqlite_integer::{optional_sql_i64, read_optional_u64, read_u64, sql_i64};
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::{ser::SerializeSeq, Serialize, Serializer};
-use std::{io, path::Path, time::Instant};
+use std::{
+    io::{self, Write},
+    path::Path,
+    time::Instant,
+};
 
 pub(super) struct Spool {
     db: Connection,
@@ -125,6 +129,70 @@ impl Spool {
             .execute("DELETE FROM deferred", [])
             .map_err(io_error)?;
         Ok(())
+    }
+
+    pub fn deferred_drops(&self, mut write: impl FnMut(&str) -> io::Result<()>) -> io::Result<()> {
+        let mut statement = self
+            .db
+            .prepare_cached("SELECT mid FROM deferred WHERE NOT merged ORDER BY seq")
+            .map_err(io_error)?;
+        let mut rows = statement.query([]).map_err(io_error)?;
+        while let Some(row) = rows.next().map_err(io_error)? {
+            let mid: String = row.get(0).map_err(io_error)?;
+            write(&mid)?;
+        }
+        Ok(())
+    }
+
+    pub fn write_source_map(
+        &self,
+        mut out: impl Write,
+        source: &serde_json::Value,
+    ) -> io::Result<()> {
+        out.write_all(b"{\"source\":")?;
+        serde_json::to_writer(&mut out, source)?;
+        out.write_all(b",\"rows\":[")?;
+        let mut statement = self
+            .db
+            .prepare(
+                "SELECT row.source_entry, row.source_mid, row.entry, row.mid, carrier.mid
+             FROM moves AS row LEFT JOIN moves AS carrier ON carrier.entry=row.merged_into
+             WHERE row.source_entry IS NOT NULL ORDER BY row.seq",
+            )
+            .map_err(io_error)?;
+        let mut rows = statement.query([]).map_err(io_error)?;
+        let mut first = true;
+        while let Some(row) = rows.next().map_err(io_error)? {
+            self.check_deadline()?;
+            let source_entry = read_u64(row, 0).map_err(io_error)?;
+            let source_mid: String = row.get(1).map_err(io_error)?;
+            let entry = read_optional_u64(row, 2).map_err(io_error)?;
+            let mid: String = row.get(3).map_err(io_error)?;
+            let merged_into: Option<String> = row.get(4).map_err(io_error)?;
+            let dropped;
+            let id = if entry.is_some() {
+                Some(mid.as_str())
+            } else if merged_into.is_none() {
+                dropped = super::broca::dropped_id(&source_mid);
+                Some(dropped.as_str())
+            } else {
+                None
+            };
+            if !std::mem::replace(&mut first, false) {
+                out.write_all(b",")?;
+            }
+            serde_json::to_writer(
+                &mut out,
+                &super::broca::MapRow {
+                    id,
+                    source_mid: &source_mid,
+                    source_entry,
+                    merged_into: merged_into.as_deref(),
+                },
+            )?;
+        }
+        out.write_all(b"]}")?;
+        out.flush()
     }
 
     pub fn identify(&self, hash: &str) -> io::Result<String> {

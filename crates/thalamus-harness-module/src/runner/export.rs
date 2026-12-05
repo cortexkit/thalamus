@@ -55,7 +55,7 @@ pub(crate) const UNSUPPORTED: &str = "unsupported";
 /// The folder Broca imports sources from, under the data home every CortexKit store
 /// resolves (`XDG_DATA_HOME`, else the platform's data folder), so it is the same folder
 /// on every platform Broca reads it on.
-fn import_folder() -> Result<PathBuf, String> {
+pub(super) fn import_folder() -> Result<PathBuf, String> {
     #[cfg(test)]
     return Ok(test_folder::shared());
     #[cfg(not(test))]
@@ -79,7 +79,7 @@ fn import_folder_in(home: &str) -> Result<PathBuf, String> {
 /// The import folder, created owner-only when missing. A folder that exists is Broca's
 /// and is left as it is.
 #[cfg(unix)]
-fn ensure_folder(folder: &Path) -> Result<(), String> {
+pub(super) fn ensure_folder(folder: &Path) -> Result<(), String> {
     if folder.is_dir() {
         return Ok(());
     }
@@ -96,7 +96,7 @@ fn ensure_folder(folder: &Path) -> Result<(), String> {
 }
 
 #[cfg(windows)]
-fn ensure_folder(folder: &Path) -> Result<(), String> {
+pub(super) fn ensure_folder(folder: &Path) -> Result<(), String> {
     if folder.is_dir() {
         return Ok(());
     }
@@ -160,7 +160,7 @@ pub struct ExportFile {
 }
 
 impl ExportFile {
-    fn stage(folder: &Path, name: &str) -> std::io::Result<Self> {
+    pub(super) fn stage(folder: &Path, name: &str) -> std::io::Result<Self> {
         let staged = folder.join(format!(".{name}.{}.tmp", uuid::Uuid::new_v4().simple()));
         #[cfg(unix)]
         let mut options = std::fs::OpenOptions::new();
@@ -195,7 +195,7 @@ impl ExportFile {
     }
 
     /// Flush the file to disk and answer its digest, as lowercase hex, and size.
-    fn finish(&mut self) -> std::io::Result<(String, u64)> {
+    pub(super) fn finish(&mut self) -> std::io::Result<(String, u64)> {
         if let Some(file) = self.file.take() {
             file.sync_all()?;
         }
@@ -204,10 +204,14 @@ impl ExportFile {
     }
 
     /// Rename the finished file to `to`, after which dropping it removes nothing.
-    fn publish(mut self, to: &Path) -> std::io::Result<()> {
+    pub(super) fn publish(mut self, to: &Path) -> std::io::Result<()> {
         std::fs::rename(&self.staged, to)?;
         self.staged = PathBuf::new();
         Ok(())
+    }
+
+    pub(super) fn reopen(&self) -> std::io::Result<std::fs::File> {
+        crate::private_fs::open_regular(&self.staged)
     }
 }
 
@@ -237,7 +241,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 /// Make the folder's entries durable: a rename is only on disk once its folder is.
-fn sync_folder(folder: &Path) {
+pub(super) fn sync_folder(folder: &Path) {
     #[cfg(unix)]
     if let Ok(folder) = std::fs::File::open(folder) {
         let _ = folder.sync_all();
@@ -847,7 +851,7 @@ impl Runner {
 
     /// Refused unless the host reports the session idle. A host that can't say is taken
     /// as busy: an export taken while a turn may be writing could miss its end.
-    async fn require_idle(
+    pub(super) async fn require_idle(
         &self,
         host: &Arc<dyn host::Host>,
         key: &str,
@@ -865,7 +869,7 @@ impl Runner {
     }
 }
 
-fn export_refusal(error: ExportError) -> Refusal {
+pub(super) fn export_refusal(error: ExportError) -> Refusal {
     match error {
         ExportError::Unsupported => Refusal::new(
             UNSUPPORTED,

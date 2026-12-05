@@ -1,6 +1,7 @@
 //! Translate a frozen head into a pending admission on another harness.
 
 mod app;
+mod broca;
 mod files;
 mod mapping;
 mod move_in;
@@ -301,6 +302,13 @@ impl Head {
         tx: &super::store::Tx<'_>,
         direction: Direction,
     ) -> rusqlite::Result<Result<Self, Refusal>> {
+        Self::read_source(tx, Some(direction.source()))
+    }
+
+    fn read_source(
+        tx: &super::store::Tx<'_>,
+        harness: Option<&str>,
+    ) -> rusqlite::Result<Result<Self, Refusal>> {
         let session = tx.session::<SessionRecord>()?;
         let Some(session) = session.filter(crate::agent_streams::is_agent_head) else {
             return Ok(Err(Refusal::new(
@@ -309,10 +317,9 @@ impl Head {
                 None,
             )));
         };
-        if session.harness != direction.source() {
+        if let Some(harness) = harness.filter(|harness| session.harness != *harness) {
             return Ok(Err(unsupported(&format!(
-                "this translation requires a {} source",
-                direction.source()
+                "this translation requires a {harness} source"
             ))));
         }
         let entries = tx.entry_catalog(&session.lineage)?;
@@ -375,16 +382,22 @@ impl Runner {
         intent.answer(&Files::new(self.move_root().unwrap(), &intent))
     }
 
-    pub(super) fn is_committed_harness_source(
+    pub(super) fn is_releasable_harness_source(
         &self,
         reference: &str,
     ) -> Result<bool, super::Error> {
         self.store.read(reference, |tx| {
-            Ok(committed_source(tx.tx, reference)?.is_some())
+            Ok(state::release_cut(tx.tx, reference)?.is_some())
         })
     }
 
     pub(super) fn cleanup_released_harness_source(&self, reference: &str) -> Result<(), Refusal> {
+        if let Some(record) = self
+            .store
+            .read(reference, |tx| broca::at_source(tx.tx, reference))?
+        {
+            return self.remove_broca_translation(reference, &record, false);
+        }
         let Some((intent, ready)) = self
             .store
             .read(reference, |tx| committed_source(tx.tx, reference))?
@@ -537,6 +550,15 @@ impl Runner {
 
     async fn translate_for(&self, request: Translate, app: bool) -> Result<Value, Refusal> {
         source_ref(&request.session_ref)?;
+        if request.to == broca::HARNESS {
+            return if app {
+                self.translate_broca(request).await
+            } else {
+                Err(unsupported(
+                    "Model Runner moves require the app's frozen session route",
+                ))
+            };
+        }
         let direction = Direction::for_target(&request.to)?;
         let destination = match (direction, request.session_name.as_deref()) {
             (Direction::ToClaude, Some(name)) if crate::moved_view::valid_session_name(name) => {
@@ -585,7 +607,7 @@ impl Runner {
         }
         let reference = &request.session_ref;
         let _source = self.send_gate(reference).await;
-        let (source, recorded, hold) = self.store.read(reference, |tx| {
+        let (source, recorded, hold, broca_move) = self.store.read(reference, |tx| {
             // Validate a caller-named move's source before waiting for a second
             // send gate. A Claude route cannot also be its OpenCode source.
             let source = destination
@@ -596,8 +618,12 @@ impl Runner {
                 source,
                 state::at_source(tx.tx, reference)?.is_some(),
                 state::hold_at_source(tx.tx, reference)?,
+                broca::at_source(tx.tx, reference)?.is_some(),
             ))
         })?;
+        if broca_move {
+            return Err(moving());
+        }
         if let Some(head) = source {
             head?;
         }
@@ -1235,10 +1261,29 @@ impl Runner {
     }
 
     /// Abort is safe only while the old chat can resume using its own memory.
+    /// Model Runner owns the import and first view, so Prefrontal must not call
+    /// abort after Magic Context moves the memory; Thalamus sees neither operation.
     async fn abort_translation(&self, request: Abort) -> Result<Value, Refusal> {
         let reference = &request.session_ref;
         source_ref(reference)?;
         let _source = self.send_gate(reference).await;
+        if let Some(record) = self
+            .store
+            .read(reference, |tx| broca::at_source(tx.tx, reference))?
+        {
+            if self
+                .session(reference)?
+                .is_some_and(|session| session.released.is_some())
+            {
+                return Err(Refusal::new(
+                    "harness_move_committed",
+                    "the old chat has already been released",
+                    None,
+                ));
+            }
+            self.remove_broca_translation(reference, &record, false)?;
+            return Ok(json!({"aborted": true}));
+        }
         let (recorded, hold) = self.store.read(reference, |tx| {
             Ok((
                 state::at_source(tx.tx, reference)?,

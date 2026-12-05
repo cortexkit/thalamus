@@ -205,9 +205,12 @@ impl Runner {
         if page.limit == 0 {
             return Err(Refusal::invalid("limit"));
         }
-        let record = self
-            .store
-            .read(reference, |tx| state::at_source(tx.tx, reference))?;
+        let record = self.store.read(reference, |tx| {
+            if super::broca::at_source(tx.tx, reference)?.is_some() {
+                return Ok(Err(super::broca::served_by_destination()));
+            }
+            state::at_source(tx.tx, reference).map(Ok)
+        })??;
         let Some((intent, Phase::Pending, Some(ready))) = record else {
             return Err(list_gone());
         };
@@ -229,9 +232,16 @@ impl Runner {
         reference: &str,
         request: InstallView,
     ) -> Result<Value, Refusal> {
+        let _source = self.send_gate(reference).await;
+        if self
+            .store
+            .read(reference, |tx| super::broca::at_source(tx.tx, reference))?
+            .is_some()
+        {
+            return Err(super::broca::served_by_destination());
+        }
         let receipt = json!({"view": request.view, "tag_checkpoint": request.tag_checkpoint});
         let waiting = moved_view::check_value(receipt.clone()).map_err(defect)?;
-        let _source = self.send_gate(reference).await;
         self.store
             .cuts
             .db

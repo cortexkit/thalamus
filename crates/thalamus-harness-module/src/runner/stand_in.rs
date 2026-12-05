@@ -973,6 +973,34 @@ impl host::Host for StandInHost {
             .find(|row| row["id"] == mid)
             .map(|row| RawValue::from_string(row.to_string()).unwrap()))
     }
+    async fn export(
+        &self,
+        _key: &str,
+        session: &SessionId,
+        _content: Option<&crate::runner::store::harness_content::ContentLocator>,
+        _newest: Option<&str>,
+        mut file: super::export::ExportFile,
+    ) -> Result<(super::export::ExportFile, host::HostExport), host::ExportError> {
+        let sessions = self.sessions.lock().unwrap();
+        let rows = &sessions
+            .get(&session.0)
+            .ok_or(host::ExportError::Gone)?
+            .rows;
+        file.write_all(
+            json!({"info":{"id":session.0},"messages":rows})
+                .to_string()
+                .as_bytes(),
+        )
+        .map_err(|error| host::ExportError::Unavailable(error.to_string()))?;
+        Ok((
+            file,
+            host::HostExport {
+                extension: "json",
+                count: host::ExportCount::Messages(rows.len() as u64),
+            },
+        ))
+    }
+
     async fn state(
         &self,
         key: &str,
