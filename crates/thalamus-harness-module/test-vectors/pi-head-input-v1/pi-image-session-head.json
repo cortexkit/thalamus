@@ -1,0 +1,34 @@
+{
+  "first_ordinal": 1,
+  "history_version": 0,
+  "incarnation": "inc_pi_head_input_image",
+  "input": {
+    "attachments": "yes",
+    "mime_types": [
+      "image/png",
+      "image/jpeg",
+      "image/jpg",
+      "image/gif",
+      "image/webp"
+    ],
+    "modalities": [
+      "text",
+      "image"
+    ]
+  },
+  "model": {
+    "model": "vision-model",
+    "provider": "test"
+  },
+  "sender": {
+    "interrupt": true,
+    "modes": [
+      "tool_result",
+      "turn_system_cleared",
+      "steer",
+      "idle_start"
+    ],
+    "owner": true
+  },
+  "updated_at": 1000000
+}

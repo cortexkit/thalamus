@@ -1,0 +1,23 @@
+{
+  "first_ordinal": 1,
+  "history_version": 0,
+  "incarnation": "inc_pi_head_input_unknown",
+  "input": {
+    "attachments": "unknown"
+  },
+  "model": {
+    "model": "mystery-model",
+    "provider": "test"
+  },
+  "sender": {
+    "interrupt": true,
+    "modes": [
+      "tool_result",
+      "turn_system_cleared",
+      "steer",
+      "idle_start"
+    ],
+    "owner": true
+  },
+  "updated_at": 1000000
+}

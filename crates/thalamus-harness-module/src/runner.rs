@@ -164,6 +164,8 @@ mod tests_notices;
 #[cfg(test)]
 mod tests_opencode2_real;
 #[cfg(test)]
+mod tests_pi_head_input;
+#[cfg(test)]
 mod tests_pi_history;
 #[cfg(test)]
 mod tests_pi_identity;
