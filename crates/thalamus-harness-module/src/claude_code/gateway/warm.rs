@@ -33,7 +33,7 @@ use super::{
     GatewaySessions,
 };
 use bytes::Bytes;
-use cortexkit_role_llm_runner::cache::{Cache, Hours, KeepWarm, Ttl};
+use cortexkit_role_llm_runner::cache::{Cache, Hours, KeepWarm};
 use http_body_util::{BodyExt, Limited};
 use hyper::header::{HeaderValue, ACCEPT_ENCODING};
 use serde_json::{json, Value};
@@ -64,9 +64,8 @@ const COUNT_CAP: u32 = 24;
 const READ: u64 = 10;
 const WRITE_SHORT: u64 = 125;
 const WRITE_LONG: u64 = 200;
-/// The two lifetimes the gateway's cache markers ask for.
+/// Claude Code's own marker lifetime; anything longer is the hour `ttl: long` asks for.
 const SHORT_MS: u64 = 300_000;
-const LONG_MS: u64 = 3_600_000;
 /// The most of a warm's response read, for its usage. An answer with no output is small.
 const RESPONSE_LIMIT: usize = 1 << 20;
 /// A session's saved state is written at most this often.
@@ -81,17 +80,6 @@ pub(super) mod reasons {
     pub const OUTSIDE_HOURS: &str = "outside-hours";
     pub const SESSION_ENDED: &str = "session-ended";
     pub const UNSUPPORTED: &str = "unsupported";
-}
-
-/// The lifetime the gateway gives a request's cache markers under the session's cache
-/// request `cache`: an hour for `ttl: long`, Claude Code's own 5 minutes otherwise, and
-/// none for `ttl: none`.
-pub(crate) fn lifetime_ms(cache: Option<&Cache>) -> Option<u64> {
-    match cache.and_then(|cache| cache.ttl.as_ref()) {
-        Some(Ttl::Long) => Some(LONG_MS),
-        Some(Ttl::None) => None,
-        _ => Some(SHORT_MS),
-    }
 }
 
 /// Where a warming session's cache stands, kept with its last real request and saved
@@ -199,7 +187,9 @@ impl Warmer {
         let warming = policy
             .as_ref()
             .is_some_and(|cache| cache.keep_warm() != KeepWarm::Off);
-        let Some(ttl_ms) = lifetime_ms(policy.as_ref()).filter(|_| warming) else {
+        let lifetime =
+            crate::claude_code::host::cache_ttl_ms(policy.as_ref().and_then(|cache| cache.ttl));
+        let Some(ttl_ms) = lifetime.filter(|_| warming) else {
             // The session stopped asking for warming: its caller knows, so no report.
             self.stop(session_ref, None, None);
             return;

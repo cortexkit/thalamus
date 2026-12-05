@@ -277,6 +277,11 @@ A Pi head runs the same runner with a different host:
   conversation prefix once. An agent-data move exports the session journal with the
   version that wrote it. A destination can import a Claude Code 2.1.332, 2.1.335,
   2.1.336 or 2.1.337 journal only if it runs that exact release.
+- **Keep-warm.** When a session's cache request asks for warming, the gateway keeps its
+  prompt cache alive between turns, as anthropic-auth does on the other hosts. It
+  resends the last real request with no answer requested, on the same account, before the
+  cache would expire. It saves that request in the session's folder, so warming survives
+  a module restart (see [session cache policy](docs/harness-llm-runner.md#session-cache-policy-cache_policy)).
 - **Billing.** Each session's folder is listed for Astrocyte in `claude-code/roots.json`
   before Claude Code first starts, and a finished session's folder is deleted only after
   Astrocyte has read it.

@@ -808,6 +808,19 @@ reports from the plugin or gateway.
   `plan.cache` and a send's top-level `cache` naming `cache`, as before the group existed.
   Claude Code declares it for Anthropic whenever its host runs: the gateway applies
   the run's policy directly.
+- **Claude Code warming.** The gateway warms the way anthropic-auth does on the other
+  hosts. A warm resends the session's last real request unchanged up to its last cache
+  marker. It sets `max_tokens` to 0, drops `stream`, drops a fixed thinking budget, and
+  drops an `output_config` that asks for a `format`. It goes out on the same account,
+  `min(5 min, ttl/2)` before the cache would expire. A failed warm is tried again 20, 40
+  and 60 s later, never in the last 5 s. `auto` stops before its warms since the last
+  real request cost as much as writing the cache once, at Anthropic's price ratios.
+  `always` and `hours` stop after 24 warms. Each warm is a `keep_warm` payer row and a
+  `warm` cache touch. A warm that reads no cache, or an account the vault no longer
+  serves, stops warming (`unsupported`). Each warming session's last request, account
+  and counts are saved owner-only in its session folder (`keep-warm-v1`). A module
+  start resumes warming from that file while the cache is still alive. The file is
+  deleted when warming stops.
 - **Where it goes.** A plan carries it as `plan.cache`. A session without a plan may carry
   it as a top-level `cache` on its creating send only: any later send carrying `cache` is
   refused naming `cache`, even with the same value, and so is a send carrying both a plan

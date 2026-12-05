@@ -1013,6 +1013,8 @@ async fn captured_requests_reach_the_provider_renamed_and_otherwise_unchanged() 
         );
         assert_eq!(report["provider_request_id"], "req_standin_1", "{report}");
         assert!(report.get("charge_basis").is_none(), "{report}");
+        // Astrocyte refuses a main report that carries cache facts; the step hint has them.
+        assert!(report.get("cache").is_none(), "{report}");
     }
     let mut attempts: Vec<&str> = billed
         .iter()

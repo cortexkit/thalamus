@@ -5,7 +5,10 @@ use crate::claude_code::gateway::{
     Admission, AdmittedRun, HostedSession,
 };
 use async_trait::async_trait;
-use cortexkit_role_llm_runner::cache::Hours;
+use cortexkit_role_llm_runner::cache::{Hours, Ttl};
+
+/// The hour `ttl: long` gives the gateway's cache markers.
+const LONG_MS: u64 = 3_600_000;
 use hyper::HeaderMap;
 use std::{
     path::PathBuf,
