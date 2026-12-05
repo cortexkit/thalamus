@@ -14,6 +14,7 @@
 mod attachments;
 mod billing;
 mod cache_policy;
+pub(crate) use cache_policy::claude_code_marker_ttl_ms;
 pub(crate) mod effort_catalog;
 pub(crate) use crate::neutral::rides::ThinkingMode;
 pub(crate) mod compaction;

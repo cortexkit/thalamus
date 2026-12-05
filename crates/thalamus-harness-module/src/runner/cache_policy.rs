@@ -40,10 +40,22 @@
 //!   writes each request itself, applies the run's lifetime to the request's cache markers
 //!   and reports the touches (`claude_code::gateway::render::apply_cache_ttl`).
 use super::*;
-use cortexkit_role_llm_runner::cache::{self, Cache, ErrorBody, KeepWarm, Report, Warming};
+use cortexkit_role_llm_runner::cache::{self, Cache, ErrorBody, KeepWarm, Report, Ttl, Warming};
 
 /// The send member and the frozen session member holding the latest accepted request.
 pub(crate) const FIELD: &str = "cache";
+
+/// The lifetime the Claude Code gateway gives a request's cache markers under the run's
+/// cache request `ttl`: an hour for `long`, none for `none`, and Claude Code's own
+/// 5 minutes for `short`, no request, or a lifetime this build doesn't know. The step
+/// hint reports it and the gateway's warming schedules by it, so both read it here.
+pub(crate) fn claude_code_marker_ttl_ms(ttl: Option<Ttl>) -> Option<u64> {
+    match ttl {
+        Some(Ttl::Long) => Some(3_600_000),
+        Some(Ttl::None) => None,
+        _ => Some(300_000),
+    }
+}
 
 /// The report kinds the auth plugin sends about the session's prompt cache.
 pub(crate) mod kinds {
@@ -102,10 +114,9 @@ impl State {
         session_ref: &str,
         request: Option<&Cache>,
     ) -> Option<Report> {
-        let mut report =
-            crate::claude_code::host::cache_ttl_ms(request.and_then(|cache| cache.ttl))
-                .map(Report::explicit)
-                .unwrap_or_default();
+        let mut report = claude_code_marker_ttl_ms(request.and_then(|cache| cache.ttl))
+            .map(Report::explicit)
+            .unwrap_or_default();
         if request.is_some_and(|cache| cache.keep_warm() != KeepWarm::Off) {
             let sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
             report.warming = Some(

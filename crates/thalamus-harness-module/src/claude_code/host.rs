@@ -33,7 +33,6 @@ use crate::runner::host::{
 use crate::runner::store::harness_content::ContentLocator;
 use crate::runner::Runner;
 use async_trait::async_trait;
-use cortexkit_role_llm_runner::cache::Ttl;
 use serde_json::{json, value::RawValue, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -105,14 +104,7 @@ const UNREADABLE: &str = "transcript_unreadable";
 const PROVIDER: &str = "anthropic";
 
 /// Lifetime the gateway applies to Claude Code's cache markers.
-pub(crate) fn cache_ttl_ms(ttl: Option<Ttl>) -> Option<u64> {
-    match ttl {
-        Some(Ttl::Long) => Some(3_600_000),
-        Some(Ttl::None) => None,
-        // `short`, no policy, or an unknown lifetime keeps Claude Code's own markers.
-        _ => Some(300_000),
-    }
-}
+pub(crate) use crate::runner::claude_code_marker_ttl_ms as cache_ttl_ms;
 
 /// How many of a session's newest responses keep the reasoning count the gateway saw them
 /// report ([`Session::reasoning`]): far more than a session's file can hold unread.
