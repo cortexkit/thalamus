@@ -12,12 +12,13 @@ check_release_binaries() (
   binary="$build_dir/ck-thalamus-harness$suffix"
 
   string_table=$("$reader" "$binary") || die "cannot inspect $binary"
-  for needle in THALAMUS_RUNNER_CRASH_DIR runner-model-inputs.jsonl runner-close-control.trigger \
-    THALAMUS_TEST_EXIT_BEFORE_EXEC_ACK; do
+  # The test-only strings staging and the landing gate also refuse, one per line.
+  while IFS='|' read -r needle name; do
+    case "$needle" in ''|'#'*) continue ;; esac
     case "$string_table" in
-      *"$needle"*) die "$binary contains a test hook ($needle)" ;;
+      *"$needle"*) die "$binary contains test-only code: $name ($needle)" ;;
     esac
-  done
+  done < scripts/test-only-markers.txt
   say 'test hooks: 0 markers in ck-thalamus-harness'
 
   if [ "$platform" = Darwin ]; then

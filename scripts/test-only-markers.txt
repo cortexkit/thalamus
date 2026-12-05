@@ -1,0 +1,18 @@
+# Strings that only test-only code puts into ck-thalamus-harness. Staging
+# (stage_refuse_test_hooks in scripts/stage-compatibility.sh), the landing gate and the
+# release build (scripts/release/check-release-binaries.sh) refuse a binary holding any
+# of them. The first three exist only in builds with debug assertions; the rest are
+# what a release build keeps when it was built with a test feature, or when test code
+# isn't compiled out.
+# One marker per line: <marker>|<what it belongs to>
+restart-survival-handoff-barrier/v1|send handoff barrier
+restart-survival-host-audit/v1|holder host-call recorder
+restart-survival-grant-witness/v1|instance grant witness
+THALAMUS_TEST_HOLDER_OVERRIDE|holder test override
+read_grant_for_test|holder read-grant command
+harness.test_read_grant|private read-grant query
+THALAMUS_RUNNER_CRASH_DIR|runner crash points
+THALAMUS_RESTART_HANDOFF_DIR|runner handoff barrier folder
+runner-model-inputs.jsonl|runner model-input capture
+runner-close-control.trigger|runner close-control trigger
+THALAMUS_TEST_EXIT_BEFORE_EXEC_ACK|keeper exit before its start acknowledgement

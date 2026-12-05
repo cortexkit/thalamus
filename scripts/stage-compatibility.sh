@@ -9,28 +9,17 @@ stage_boundary() {
 }
 
 # Refuse a staged executable that holds test-only code, by strings only that code holds.
-# The first three exist only in a build with debug assertions, which the shipping (release)
-# image never is, so they can't be present there; they stay as a guard against a debug
-# build staged by mistake. The rest are what a release build leaves behind when it was
-# built with a test feature: `test-support` reads THALAMUS_TEST_HOLDER_OVERRIDE (test
-# settings for the processes that keep hosts across a restart) and exposes the
-# private read-only grant for conformance tests. The
-# `runner-crash-hooks` feature (a compile error without debug assertions, so this is a
-# second guard) reads its crash and handoff folders and writes its model-input capture.
+# The list, with what each string belongs to, is scripts/test-only-markers.txt, which the
+# landing gate and the release build check too.
 stage_refuse_test_hooks() {
-  python3 - "$1" <<'PY'
+  python3 - "$1" "$(dirname "${BASH_SOURCE[0]}")/test-only-markers.txt" <<'PY'
 import pathlib, sys
 image = pathlib.Path(sys.argv[1]).read_bytes()
-for marker, name in [(b"restart-survival-handoff-barrier/v1", "send handoff barrier"),
-                     (b"restart-survival-host-audit/v1", "holder host-call recorder"),
-                     (b"restart-survival-grant-witness/v1", "instance grant witness"),
-                     (b"THALAMUS_TEST_HOLDER_OVERRIDE", "holder test override"),
-                     (b"read_grant_for_test", "holder read-grant command"),
-                     (b"harness.test_read_grant", "private read-grant query"),
-                     (b"THALAMUS_RUNNER_CRASH_DIR", "runner crash points"),
-                     (b"THALAMUS_RESTART_HANDOFF_DIR", "runner handoff barrier folder"),
-                     (b"runner-model-inputs.jsonl", "runner model-input capture")]:
-    if marker in image:
+for line in pathlib.Path(sys.argv[2]).read_text().splitlines():
+    if not line.strip() or line.startswith("#"):
+        continue
+    marker, name = line.split("|", 1)
+    if marker.encode() in image:
         raise SystemExit("refusing: the staged executable contains the test-only " + name)
 PY
 }
