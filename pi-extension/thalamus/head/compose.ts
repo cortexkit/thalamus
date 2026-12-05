@@ -12,6 +12,7 @@ import { createRecorder } from "./record.ts";
 import type { Recorder } from "./record.ts";
 import { createKeptRequests, modelRoute, registerForks } from "./forks.ts";
 import type { MediaLimits } from "./media.ts";
+import { capPayload } from "./output-cap.ts";
 import { copyCachePolicy, installRouting, validCachePolicy, validOutputCap, validTurnNotes } from "./routing.ts";
 import { createStep, loadPiHelpers, renderRestored } from "./step.ts";
 import type { Clean, PiHelpers } from "./step.ts";
@@ -205,6 +206,13 @@ export function registerManagedHead(pi: ExtensionAPI, {
   pi.on("tool_call", (_event, ctx) => {
     if (!marked() || managed.session(ctx?.sessionManager?.getSessionId?.())) return undefined;
     return { block: true, reason: "thalamus_head_unattached" };
+  });
+  // A capped run's output limit on each of its model requests (head/output-cap.ts). An
+  // uncapped run, or a session this composition doesn't manage, keeps Pi's request as it is.
+  pi.on("before_provider_request", (event, ctx) => {
+    const id = ctx?.sessionManager?.getSessionId?.();
+    const cap = managed.session(id) ? outputCaps.get(id!) : undefined;
+    return cap === undefined ? undefined : capPayload(event.payload, cap);
   });
 
   function create(session: HeadSession & { sessionID: string }) {
