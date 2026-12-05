@@ -11,8 +11,9 @@ use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
 };
-use thalamus_harness_module::{holder::proxy::ProxyGrant, process_identity::ProcessIdentity};
+use thalamus_harness_module::process_identity::ProcessIdentity;
 use thalamus_harness_opencode::v2::Client;
+use thalamus_holder::proxy::ProxyGrant;
 
 fn error(e: impl std::fmt::Display) -> HarnessError {
     HarnessError::new(e.to_string())
@@ -389,9 +390,8 @@ impl HostClient {
         if method == "GET" || method == "HEAD" {
             return self.client.request(method, path, body).await.map_err(error);
         }
-        use thalamus_harness_module::{
-            holder::record::read_record, process_identity::read_identity,
-        };
+        use thalamus_harness_module::process_identity::read_identity;
+        use thalamus_holder::record::read_record;
         let record = read_record(
             &self
                 .root

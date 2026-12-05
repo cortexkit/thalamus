@@ -5,10 +5,8 @@ use cortexkit_role_llm_runner::run::RunResult;
 use cortexkit_role_llm_runner_conformance::{
     Reply, RestartMode, RestartPoint, RestartSurvivalObservation, SubscribeOutcome,
 };
-use thalamus_harness_module::{
-    holder::record::{read_record, HolderRecord},
-    process_identity::{read_identity, signal_process, ProcessIdentity},
-};
+use thalamus_harness_module::process_identity::{read_identity, signal_process, ProcessIdentity};
+use thalamus_holder::record::{read_record, HolderRecord};
 
 fn route_failure(failure: cortexkit_role_llm_runner_conformance::RouteFailure) -> HarnessError {
     error(format!("{failure:?}"))

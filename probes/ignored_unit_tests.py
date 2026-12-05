@@ -1315,7 +1315,8 @@ def listed_in(run_ignored: str, selection: list[str]) -> set[str]:
         text=True,
     )
     if result.returncode != 0:
-        print(f"cargo nextest list failed:\n{result.stderr.strip()[:400]}", file=sys.stderr)
+        # The cause comes after the compile progress lines, so the tail says what failed.
+        print(f"cargo nextest list failed:\n{result.stderr.strip()[-4000:]}", file=sys.stderr)
         sys.exit(2)
     # One fully qualified name per line, already in the form a filter accepts.
     return {
