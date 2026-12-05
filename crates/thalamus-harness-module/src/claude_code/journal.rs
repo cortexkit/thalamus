@@ -2957,15 +2957,12 @@ impl Journal {
                     .rev()
                     .find(|request| self.replies.get(&request.id) == Some(&hash))
             });
-        // Request and response rows survive a module restart, unlike the gateway's
-        // observations. Only a finished normal answer or an API error is a step;
-        // a partial answer still needs the gateway to tell how it was stopped.
+        // A finished normal answer proves a model step even after a restart. Claude Code
+        // also writes API-error rows for requests the gateway never forwarded, so only
+        // a gateway observation can supply timing for an API error or a partial answer.
         use crate::bridge::shim_v4::{RowKind, StepEnding, StepTiming};
-        let ending = match facts.row_kind {
-            Some(RowKind::Normal) if facts.finish_reason.is_some() => Some(StepEnding::Completed),
-            Some(RowKind::ApiError) => Some(StepEnding::Failed),
-            _ => None,
-        };
+        let ending = (facts.row_kind == Some(RowKind::Normal) && facts.finish_reason.is_some())
+            .then_some(StepEnding::Completed);
         if let (Some(started_at_ms), Some(finished_at_ms), Some(ending)) = (
             request.and_then(|request| request.started_at_ms),
             facts.completed_at_ms,

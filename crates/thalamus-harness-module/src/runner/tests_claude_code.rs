@@ -2976,6 +2976,95 @@ async fn one_provider_id_with_a_new_body_rewrites_once_and_keeps_call_keys_and_u
 }
 
 #[tokio::test]
+async fn claude_code_api_error_counts_only_an_observed_upstream_step() {
+    use crate::bridge::shim_v4::{RowKind, StepEnding, StepTiming};
+    use crate::claude_code::gateway::GatewaySessions as _;
+
+    for (error, upstream) in [
+        (
+            "API Error: 400 thalamus gateway: compaction_unavailable",
+            false,
+        ),
+        ("API Error: 500 upstream unavailable", true),
+    ] {
+        let user = says("user", "try this request");
+        let mut request_row: Value =
+            serde_json::from_str(&request("request-error", None, 0, &[&user])).unwrap();
+        request_row["timestamp"] = json!("2026-01-01T00:00:00.000Z");
+        request_row["params"] = json!({"model": "claude-haiku-5-5"});
+        let row = json!({"type":"assistant", "timestamp":"2026-01-01T00:00:01.000Z",
+            "isSidechain":false, "isApiErrorMessage":true,
+            "message":{"id":"error-row","role":"assistant","model":"<synthetic>",
+            "content":[{"type":"text","text":error}], "stop_reason":"stop_sequence",
+            "usage":{"input_tokens":0,"output_tokens":0}}});
+        let text = format!(
+            "{}\n{request_row}\n{row}\n",
+            json!({"type":"user", "message":user})
+        );
+        let rig = Rig::new(&text).await;
+        own_fact_turn(&rig, &user);
+        let reference = rig.reference();
+        if upstream {
+            rig.host.model_step(
+                &reference,
+                None,
+                "claude-haiku-5-5",
+                StepTiming {
+                    started_at_ms: 1_767_225_600_100,
+                    finished_at_ms: 1_767_225_600_900,
+                    ending: StepEnding::Failed,
+                },
+            );
+        }
+        rig.catch_up().await;
+
+        let entries = rig.journal_entries();
+        let entry = &entries[1];
+        assert_eq!(entry.role, "assistant");
+        assert_eq!(entry.mid, entry.hash_mid);
+        assert_eq!(
+            rig.runner.entry_runs(&reference).last(),
+            Some(&(entry.mid.clone(), Some("facts-run".into()))),
+        );
+        let mut journal = Journal::new(&rig.file);
+        journal.refresh().unwrap();
+        assert_eq!(
+            journal.entry_facts(&entry.mid).unwrap().row_kind,
+            Some(RowKind::ApiError)
+        );
+
+        let stored_steps: i64 = rig
+            ._f
+            .store
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM harness_runner_usage_step WHERE session_ref=?1 AND mid=?2",
+                    rusqlite::params![reference, entry.mid],
+                    |row| row.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(stored_steps, i64::from(upstream), "{error}");
+        let lineage = rig.runner.session(&reference).unwrap().unwrap().lineage;
+        rig.runner
+            .store
+            .snapshot(&reference, |tx| {
+                let session_usage = tx.session_usage()?;
+                let facts = tx.run_facts(&lineage, "facts-run")?.unwrap();
+                assert_eq!(session_usage.is_some(), upstream, "{error}");
+                assert_eq!(facts.usage.steps, u64::from(upstream), "{error}");
+                assert_eq!(facts.completed_steps, 0, "{error}");
+                assert_eq!(
+                    super::cut_steps::decision(tx, &lineage, "facts-run")?,
+                    (false, false)
+                );
+                Ok(())
+            })
+            .unwrap();
+    }
+}
+
+#[tokio::test]
 async fn synthetic_rows_are_not_steps_or_final_replies_and_only_api_errors_set_error() {
     for api_error in [false, true] {
         let user = says("user", "synthetic please");
