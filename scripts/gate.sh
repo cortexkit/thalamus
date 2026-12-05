@@ -4,14 +4,15 @@
 # separately with `python3 probes/pin_reachability.py` on a networked machine.
 # Run this script from a clean checkout of exactly the commit:
 #   scripts/gate.sh <full sha> <path to a subconscious checkout> [part]
-# Parts: lint, tests (including Cargo-list probes), start-gap, daemon, plugins.
+# Parts: lint, tests (including Cargo-list probes), start-gap (with the release-binary
+# check), daemon, plugins.
 # Without a part it retains the serial order and LINUX_GATE_OK marker. A selected
 # part prints only GATE_PART_OK <part> <sha>, never the whole-gate marker.
 # Pass the path to a subconscious checkout containing the daemon revision pinned in
 # Cargo.toml, under [workspace.metadata.subc-test-daemon].
 # Formatting, lockfile and lint checks come first, then the Windows check, workspace
-# tests, a test of holder exit before it acknowledges startup, real-daemon tests,
-# plugin checks and repository probes.
+# tests, a test of holder exit before it acknowledges startup, a release build checked
+# for test-only code, real-daemon tests, plugin checks and repository probes.
 # The last line, LINUX_GATE_OK <sha>, marks success for the serial gate.
 set -u
 SHA=${1:?usage: scripts/gate.sh <full sha> <subconscious repository>}
@@ -71,6 +72,16 @@ cargo test --locked -p thalamus-harness-module --features keeper-test-seams --te
   || { grep -E '^---- |panicked at' $T/seam | head; fail "holder start-gap case" $T/seam; }
 grep -q '^test result: ok. 1 passed' $T/seam || fail "holder start-gap case did not run" $T/seam
 step "holder start-gap case passed"
+}
+release_markers() {
+# Build the shipping binary and refuse it if it holds test-only code, with the same check
+# staging runs. Only a release build shows this: test and lint builds have debug
+# assertions, which compile that code in on purpose.
+cargo build --locked --release -p thalamus-harness-module --bin ck-thalamus-harness >$T/release 2>&1 \
+  || fail "release build" $T/release
+(source scripts/stage-compatibility.sh && stage_refuse_test_hooks target/release/ck-thalamus-harness) >$T/markers 2>&1 \
+  || fail "test-only code in the release binary" $T/markers
+step "release binary holds no test-only code"
 }
 daemon() {
 # The real-daemon suite: every integration test, ignored ones included, of each crate with
@@ -152,6 +163,7 @@ all)
   lint
   unit_tests
   start_gap
+  release_markers
   daemon
   plugins
   repository_probes
@@ -161,7 +173,7 @@ all)
   ;;
 lint) lint ;;
 tests) unit_tests; repository_probes; step "repository probes passed" ;;
-start-gap) start_gap ;;
+start-gap) start_gap; release_markers ;;
 daemon) daemon ;;
 plugins) plugins; probe_unit_tests; step "plugin suites and probe unit tests passed" ;;
 esac

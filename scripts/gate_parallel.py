@@ -16,10 +16,11 @@ import time
 # Keep Cargo-list probes with the workspace tests whose executables they inspect.
 # The two networked parts fetch the daemon's crates or exact-pinned npm packages.
 # Memory is GiB: measured 8-vCPU Rust jobs peak below 9, so reserve only that much.
+# start-gap also builds and checks the release binary, so it gets a full Rust job's share.
 PARTS = (
     ("lint", 8, 9, False),
     ("tests", 8, 9, False),
-    ("start-gap", 4, 6, False),
+    ("start-gap", 8, 9, False),
     ("daemon", 8, 9, True),
     ("plugins", 2, 3, True),
 )

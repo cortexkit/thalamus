@@ -93,7 +93,8 @@ checks serially on a 16-core Linux machine (or one named part) from a clean chec
 `cargo fmt`, `cargo tree --locked` on `probes/*/Cargo.lock`, Clippy (`--all-targets` and
 `thalamus-harness-module` with `--features restart-survival-real`), Windows check on
 `thalamus-high-water`, workspace tests, the `keeper-test-seams` `host_supervisor`
-start-gap test, `cargo nextest` on `real_daemon_e2e` with `THALAMUS_SUBCONSCIOUS_ROOT`,
+start-gap test, a release build of `ck-thalamus-harness` refused if it holds test-only code
+(the staging check in `scripts/stage-compatibility.sh`), `cargo nextest` on `real_daemon_e2e` with `THALAMUS_SUBCONSCIOUS_ROOT`,
 npm typechecks and `node --test` suites, repository probes (`ckdev_test_names.py`,
 `ignored_unit_tests.py`, `file_sizes.py`, `path_lengths.py`, `no_duplicate_subc.py`,
 `no_external_path_deps.py`, `runner_host_boundary.py`), the `.cortexkit/` layout check, and the Python unit
