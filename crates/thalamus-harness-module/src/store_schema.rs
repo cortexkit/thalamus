@@ -19,6 +19,10 @@ const STREAM_DISCARD_MIGRATIONS: &[Migration] = &[Migration {
     version: 1,
     statements: include_str!("agent_streams/discard.sql"),
 }];
+const LEGACY_DISCARD_MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    statements: include_str!("agent_streams/discard/legacy.sql"),
+}];
 const MEDIA_BOUNDARY_MIGRATIONS: &[Migration] = &[Migration {
     version: 1,
     statements: include_str!("runner/store/media_boundary.sql"),
@@ -41,7 +45,7 @@ const AGENT_DATA_MIGRATIONS: &[Migration] = &[Migration {
 
 pub(crate) const LEGACY_LEDGER: &str = "harness_ledger";
 
-pub(crate) const CHAINS: [(&str, &[Migration]); 7] = [
+pub(crate) const CHAINS: [(&str, &[Migration]); 8] = [
     (
         thalamus_high_water::NAMESPACE,
         thalamus_high_water::MIGRATIONS,
@@ -55,6 +59,7 @@ pub(crate) const CHAINS: [(&str, &[Migration]); 7] = [
     ("thalamus_agent_data", AGENT_DATA_MIGRATIONS),
     ("thalamus_stream_discard", STREAM_DISCARD_MIGRATIONS),
     ("thalamus_media_boundary", MEDIA_BOUNDARY_MIGRATIONS),
+    ("thalamus_legacy_discard", LEGACY_DISCARD_MIGRATIONS),
 ];
 
 pub(crate) fn migrate(store: &SqliteStore) -> Result<(), VerifyError> {

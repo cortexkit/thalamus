@@ -17,6 +17,7 @@ use std::{
 };
 use tokio::sync::Notify;
 
+mod legacy;
 mod watch;
 
 const CONFIRM_MS: u64 = 60_000;
@@ -24,6 +25,15 @@ const CLOSED_POLL_MS: u64 = 3_600_000;
 const MAX_FAILURES: u32 = 12;
 const FIRST_BACKOFF_MS: u64 = 5_000;
 const MAX_BACKOFF_MS: u64 = 300_000;
+
+fn retry_delay(failures: u32, stop: bool) -> Option<u64> {
+    (!stop && failures < MAX_FAILURES)
+        .then(|| (FIRST_BACKOFF_MS << (failures - 1)).min(MAX_BACKOFF_MS))
+}
+
+fn discard_stops(error: &DoorError) -> bool {
+    refusals::next("session.discard", &error.code) == Next::Stop
+}
 
 pub(crate) fn enqueue(
     tx: &Connection,
@@ -202,7 +212,10 @@ impl Pending {
 
     fn refused(&mut self, now: u64, op: &str, error: &DoorError, stop: bool) {
         self.failures += 1;
-        if stop || self.failures >= MAX_FAILURES {
+        if let Some(delay) = retry_delay(self.failures, stop) {
+            self.due = Some(now.saturating_add(delay));
+            tracing::info!(target: "agent_streams", session = %self.session, op, code = %error.code, delay, "stream discard will retry");
+        } else {
             let reason = if stop {
                 "refused"
             } else {
@@ -222,10 +235,6 @@ impl Pending {
             } else {
                 self.due = None;
             }
-        } else {
-            let delay = (FIRST_BACKOFF_MS << (self.failures - 1)).min(MAX_BACKOFF_MS);
-            self.due = Some(now.saturating_add(delay));
-            tracing::info!(target: "agent_streams", session = %self.session, op, code = %error.code, delay, "stream discard will retry");
         }
     }
 
@@ -294,7 +303,7 @@ struct Worker {
 impl Worker {
     async fn run(&self, wake: &Notify) {
         loop {
-            let result = match self.one().await {
+            let result = match self.step(crate::agent_data::STREAM_NAMING).await {
                 Ok(delay) => self.refresh_warning().map(|()| delay),
                 Err(error) => Err(error),
             };
@@ -322,7 +331,16 @@ impl Worker {
         }
     }
 
-    /// Run one due action; return the delay until another action can be taken.
+    async fn step(&self, naming: ContainerNaming) -> Result<Option<u64>, crate::Error> {
+        let retire = self.one().await?;
+        if retire == Some(0) || naming != ContainerNaming::SessionRef {
+            return Ok(retire);
+        }
+        let legacy = self.one_legacy().await?;
+        Ok(Some(retire.map_or(legacy, |delay| delay.min(legacy))))
+    }
+
+    /// Run one due retirement action; return the delay until another can be taken.
     async fn one(&self) -> Result<Option<u64>, crate::Error> {
         let Some(mut pending) = Pending::next(&self.store)? else {
             return Ok(None);
@@ -354,7 +372,7 @@ impl Worker {
                     }
                 }
             }
-            self.discard(&mut pending).await;
+            self.discard(&mut pending).await?;
         } else {
             match self.resolver.resolve(&pending.agent).await {
                 Ok(Resolution::Deleted) => {
@@ -412,12 +430,18 @@ impl Worker {
         Ok(Some(0))
     }
 
-    async fn discard(&self, pending: &mut Pending) {
+    async fn discard(&self, pending: &mut Pending) -> Result<(), crate::Error> {
         let container = pending
             .active
             .as_ref()
             .or(pending.legacy.as_ref())
             .expect("only a remaining container has scheduled work");
+        if pending.active.is_none()
+            && legacy::was_discarded(&self.store, &pending.session, container)?
+        {
+            pending.finish_container((self.clock)());
+            return Ok(());
+        }
         let result = match self.cover.quiesce(&pending.session).await {
             Ok(true) => self.door.discard(container).await,
             Ok(false) => Err(DoorError::new(
@@ -433,10 +457,10 @@ impl Worker {
                 pending.finish_container(now);
             }
             Err(error) => {
-                let stop = refusals::next("session.discard", &error.code) == Next::Stop;
-                pending.refused(now, "session.discard", &error, stop);
+                pending.refused(now, "session.discard", &error, discard_stops(&error));
             }
         }
+        Ok(())
     }
 
     fn refresh_warning(&self) -> Result<(), crate::Error> {

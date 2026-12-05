@@ -29,7 +29,8 @@ fn old_rows(conn: &Connection) -> Vec<(String, u32, i64)> {
         "SELECT namespace, version, applied_at_unix FROM cortexkit_schema_version
          WHERE namespace NOT IN ('thalamus', 'thalamus_ledger', 'thalamus_high_water',
                                   'thalamus_routing_admissions', 'thalamus_agent_data',
-                                  'thalamus_stream_discard', 'thalamus_media_boundary')
+                                  'thalamus_stream_discard', 'thalamus_media_boundary',
+                                  'thalamus_legacy_discard')
          ORDER BY namespace, version",
     )
     .unwrap()
@@ -93,6 +94,7 @@ fn new_chains() -> BTreeMap<String, u32> {
         ("thalamus_agent_data".into(), 1),
         ("thalamus_stream_discard".into(), 1),
         ("thalamus_media_boundary".into(), 1),
+        ("thalamus_legacy_discard".into(), 1),
     ])
 }
 
@@ -121,6 +123,7 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
         .into_iter()
         .partition(|(_, name, _)| {
             name.contains("harness_runner_routing_admissions")
+                || name.starts_with("harness_runner_legacy_discard")
                 || name.starts_with("harness_runner_stream_discard")
                 || name.starts_with("runner_move_")
                 || matches!(
@@ -140,6 +143,7 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
             .map(|(_, name, _)| name.as_str())
             .collect::<Vec<_>>(),
         [
+            "harness_runner_legacy_discard_attempted",
             "harness_runner_routing_admissions_session",
             "harness_runner_stream_discard_confirmed",
             "harness_runner_stream_discard_due",
@@ -148,6 +152,7 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
             "runner_move_receive_cut",
             "harness_runner_imported_display",
             "harness_runner_imported_media",
+            "harness_runner_legacy_discard",
             "harness_runner_media_boundary",
             "harness_runner_move_stream",
             "harness_runner_move_stream_id",

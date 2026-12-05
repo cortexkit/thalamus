@@ -6,6 +6,8 @@ use crate::runner::stand_in::{self, Fixture};
 use serde_json::json;
 use std::{collections::VecDeque, sync::atomic::Ordering::SeqCst};
 
+mod legacy;
+
 const AGENT: &str = "agent_retired_head";
 const FIRST_CHAT: &[u8] = b"{\"first\":\"chat\"}\n";
 
@@ -51,7 +53,8 @@ impl producer::Heads for Heads {
 
 struct RecordingDoor {
     door: StandInDoor,
-    discards: Mutex<Vec<String>>,
+    checks_and_discards: Mutex<Vec<(&'static str, String)>>,
+    offsets_started: Notify,
     cover_started: Notify,
     cover_finished: Notify,
     finish_cover: Option<Notify>,
@@ -60,10 +63,19 @@ struct RecordingDoor {
 #[async_trait::async_trait]
 impl Transport for RecordingDoor {
     async fn call(&self, method: &str, params: Value) -> Result<Value, DoorError> {
-        if method == "session.discard" {
+        if matches!(method, "session.offsets" | "session.discard") {
             let container = params["sessionRef"].as_str().unwrap();
             assert_eq!(params, json!({"sessionRef": container}));
-            self.discards.lock().unwrap().push(container.to_owned());
+            let action = if method == "session.offsets" {
+                self.offsets_started.notify_one();
+                "offsets"
+            } else {
+                "discard"
+            };
+            self.checks_and_discards
+                .lock()
+                .unwrap()
+                .push((action, container.to_owned()));
         }
         if method == "session.cover" {
             self.cover_started.notify_one();
@@ -147,10 +159,7 @@ async fn fleet_removed_wakes_closed_copy_retirement_only_after_two_deleted_answe
         .unwrap()
         .expired_at
         .is_some());
-    assert_eq!(
-        rig.door.discards.lock().unwrap().as_slice(),
-        [rig.session.as_str()]
-    );
+    assert_eq!(rig.discards(), [rig.session.clone()]);
     let token: String = rig
         .runner
         .store
@@ -197,7 +206,8 @@ impl Rig {
             session,
             door: Arc::new(RecordingDoor {
                 door: StandInDoor::uploading(),
-                discards: Mutex::default(),
+                checks_and_discards: Mutex::default(),
+                offsets_started: Notify::new(),
                 cover_started: Notify::new(),
                 cover_finished: Notify::new(),
                 finish_cover: stall_cover.then(Notify::new),
@@ -269,7 +279,13 @@ impl Rig {
     }
 
     fn discards(&self) -> Vec<String> {
-        self.door.discards.lock().unwrap().clone()
+        self.door
+            .checks_and_discards
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|(action, container)| (*action == "discard").then_some(container.clone()))
+            .collect()
     }
 
     async fn cover_started(&self) {

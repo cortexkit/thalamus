@@ -3,7 +3,7 @@ use crate::{
     agent_data::{
         self as data, cuts,
         export::Journal,
-        freeze::{Activity, Blocked, Work},
+        freeze::{Activity, Blocked, Frozen, Work},
     },
     agent_streams::{
         self,
@@ -368,6 +368,10 @@ impl Runner {
             gates.push(self.send_gate(key).await);
         }
         gates
+    }
+
+    pub(crate) fn enter_legacy_discard(&self, session: &str) -> Result<Activity, Frozen> {
+        self.store.cuts.gate.enter_intake(session, Work::Write)
     }
 
     fn move_sessions(&self, refs: &Refs) -> Result<Vec<(String, SessionRecord)>, ErrorBody> {
