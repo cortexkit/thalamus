@@ -951,6 +951,42 @@ test("a request renders by its view's render epoch, and by the earliest without 
   assert.deepEqual(await failed({}), unnumbered);
 });
 
+// OpenCode's own notes (here a new day's date note, from its `system` row msg_s) go out
+// under a view first served before the host-notes epoch, and never after it, nor in a
+// session without a compaction plan.
+test("OpenCode's own notes go out only under a view served before the host-notes epoch", async () => {
+  const note = { role: "system", content: [{ type: "text", text: "Today's date is now: Sat Dec 05 2026" }] };
+  const effort = { role: "system", content: [{ type: "effort", effort: "high", previous: "low" }] };
+  const rows = [
+    { id: "msg_u", type: "user", text: "go" },
+    { id: "msg_s", type: "system", text: "Today's date is now: Sat Dec 05 2026" },
+    { id: "msg_m", type: "model-switched" },
+    { id: "msg_u2", type: "user", text: "more" },
+  ];
+  const viewPlan = { items: [
+    { item: "entry", mid: "msg_u", parts: [{ id: "text", prefix: true, tag: 1 }] },
+    { item: "entry", mid: "msg_s", parts: [{ id: "text" }] },
+    { item: "entry", mid: "msg_u2", parts: [{ id: "text", prefix: true, tag: 2 }] },
+  ], drop: {}, through: "msg_u2", last_tag: 2 };
+  const sent = async (surface: object) => {
+    const endpoint = module({ "/oc2/surface": { ...plan, ...surface }, "/oc2/step/rendered": {} });
+    const thalamus = createThalamus({ call: endpoint.call, clean: async () => (text: string) => text });
+    const ctx = context();
+    ctx.rows = rows;
+    const event = request({ sessionID: "ses_notes", tools: { board: {} }, messages: [
+      { id: "msg_u", role: "user", content: [{ type: "text", text: "go" }] },
+      note,
+      effort,
+      { id: "msg_u2", role: "user", content: [{ type: "text", text: "more" }] },
+    ] });
+    await thalamus.context(ctx, event);
+    return event.messages.map((message) => message.id ?? (message.content as { type: string }[])[0]!.type);
+  };
+  assert.deepEqual(await sent({ plan: viewPlan, view_version: 3, render_epoch: 5 }), ["msg_u", "text", "effort", "msg_u2"]);
+  assert.deepEqual(await sent({ plan: viewPlan, view_version: 3, render_epoch: 6 }), ["msg_u", "effort", "msg_u2"]);
+  assert.deepEqual(await sent({}), ["msg_u", "effort", "msg_u2"]);
+});
+
 test("a view edit the request can't render is reported, and the request is rendered again under the plan the module then serves", async () => {
   const rows = [{ id: "msg_u", type: "user", text: "hi" }];
   const messages = [{ id: "msg_u", role: "user", content: [{ type: "text", text: "hi" }] }];

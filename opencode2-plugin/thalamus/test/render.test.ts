@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import type { StoredRow } from "../host.ts";
-import { RENDER_EPOCH_EFFORT_MARKERS, RENDER_EPOCH_ERROR_RESULTS, renderWithPlan, trace, UNRECORDED_RENDER_EPOCH, withoutMessages, withoutParts, withoutUnsignedReasoning, withRides } from "../render.ts";
+import { leavesOutHostNotes, RENDER_EPOCH_EFFORT_MARKERS, RENDER_EPOCH_ERROR_RESULTS, RENDER_EPOCH_HOST_NOTES, renderWithPlan, trace, UNRECORDED_RENDER_EPOCH, withoutHostNotes, withoutMessages, withoutParts, withoutUnsignedReasoning, withRides } from "../render.ts";
 import type { Message, Part, ResultValue } from "../render.ts";
 import { load } from "../vendor/compaction-view/index.mjs";
 import type { HostPlan, PlanItem, PlanPart, Ride } from "../wire.ts";
@@ -73,6 +73,28 @@ test("messages a restart left behind are left out, with the cut reply's tool res
   assert.equal(withoutMessages(messages, undefined), messages);
   assert.equal(withoutMessages(messages, new Set()), messages);
   assert.deepEqual(withoutMessages(messages, new Set(["gone"])), messages);
+});
+
+test("OpenCode's own notes are left out; effort markers and stored messages stay", () => {
+  const note = { role: "system", content: [{ type: "text", text: "The Code Mode tool catalog has changed." }] };
+  const effort = { role: "system", content: [{ type: "effort", effort: "high", previous: "low" }] };
+  const messages = fake<Message[]>([
+    { id: "u1", role: "user", content: [{ type: "text", text: "hi" }] },
+    effort,
+    note,
+    { id: "u2", role: "user", content: [{ type: "text", text: "again" }] },
+  ]);
+  assert.deepEqual(withoutHostNotes(messages), [messages[0], effort, messages[3]]);
+  const clean = withoutHostNotes(messages);
+  assert.equal(withoutHostNotes(clean), clean);
+});
+
+test("notes are left out from the host-notes epoch on, and always without a compaction plan", () => {
+  assert.equal(leavesOutHostNotes(true, RENDER_EPOCH_EFFORT_MARKERS), false);
+  assert.equal(leavesOutHostNotes(true, UNRECORDED_RENDER_EPOCH), false);
+  assert.equal(leavesOutHostNotes(true, RENDER_EPOCH_HOST_NOTES), true);
+  assert.equal(leavesOutHostNotes(true, RENDER_EPOCH_HOST_NOTES + 1), true);
+  assert.equal(leavesOutHostNotes(false, UNRECORDED_RENDER_EPOCH), true);
 });
 
 test("a signed floor's drop takes only the named parts out of OpenCode's own messages", () => {

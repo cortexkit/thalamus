@@ -210,7 +210,7 @@ pub struct FallbackMove {
 pub const UNRECORDED_PLAN_VERSION: u32 = 2;
 
 /// The newest host render epoch, used for a view applied now.
-pub const RENDER_EPOCH: u32 = 5;
+pub const RENDER_EPOCH: u32 = 6;
 
 /// The epoch from which a view's output and attachment edits of one tool result apply
 /// together to the stored result, on all three hosts.
@@ -235,6 +235,15 @@ pub const RENDER_EPOCH_CUT_REPLIES: u32 = 4;
 /// (`opencode2-plugin/thalamus/render.ts`). Pi and the Claude Code gateway don't read this
 /// epoch.
 pub const RENDER_EPOCH_EFFORT_MARKERS: u32 = 5;
+
+/// The epoch from which OpenCode 2 leaves its own notes out of every request: the system
+/// messages OpenCode writes itself, such as a new day's date or OpenCode 2.4.5's note
+/// that its Code Mode tool catalog changed. The session's plan gives its system text and
+/// tools, so these notes describe a harness the model doesn't run. Before it, they go out
+/// as OpenCode built them (`opencode2-plugin/thalamus/render.ts`). Their rows stay
+/// entries of the session's compaction history, so no session's entry numbers change. Pi
+/// and the Claude Code gateway don't read this epoch.
+pub const RENDER_EPOCH_HOST_NOTES: u32 = 6;
 
 /// The host lowering rules of a view applied by a build that didn't record them, and of
 /// a session with no applied view: the rules every request was served under before

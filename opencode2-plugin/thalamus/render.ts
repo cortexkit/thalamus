@@ -77,6 +77,9 @@ export const RENDER_EPOCH_CUT_REPLIES = 4;
 // request rendered from a plan that covers the switch leaves it out: the model then runs
 // that turn at the session's earlier effort.
 export const RENDER_EPOCH_EFFORT_MARKERS = 5;
+// From this epoch on, OpenCode's own notes never go out (`withoutHostNotes`). A session
+// without a compaction plan leaves them out under every epoch (`leavesOutHostNotes`).
+export const RENDER_EPOCH_HOST_NOTES = 6;
 
 // restore.ts also marks a restored failed call's result part `resultType: "error"`.
 export type ResultPart = Omit<ToolResultPart, "result"> & { readonly result: ResultValue; readonly resultType?: "error" };
@@ -192,6 +195,31 @@ function assistantIds(row: AssistantRow, message: Message) {
 // An effort marker: a system message whose only item is an effort change.
 function isEffortChange(message: Message) {
   return Array.isArray(message.content) && message.content.length === 1 && message.content[0]?.type === "effort";
+}
+
+// One of OpenCode's own notes: a system message without an id that is no effort marker.
+// OpenCode builds these from its `system` rows, for example a new day's "Today's date is
+// now ...", or OpenCode 2.4.5's note that its Code Mode tool catalog changed, written when
+// a session first runs on a new OpenCode version.
+const isHostNote = (message: Message) =>
+  message.role === "system" && typeof message.id !== "string" && !isEffortChange(message);
+
+// Whether a request leaves out OpenCode's own notes. A session with a compaction plan
+// leaves them out from its view's render epoch `RENDER_EPOCH_HOST_NOTES` on, so a view
+// that already went out with a note keeps it. A session without a compaction plan always
+// leaves them out: it has no view to wait for. Such a session that already sent a note
+// before this rule reached it pays one prompt-cache rewrite from that note on. These are
+// short worker and sidekick sessions, and few of them get a note.
+export function leavesOutHostNotes(planned: boolean, epoch: number): boolean {
+  return !planned || epoch >= RENDER_EPOCH_HOST_NOTES;
+}
+
+// `messages` without OpenCode's own notes (`isHostNote`). A session here takes its system
+// text and tools from its plan, so these notes describe a harness its model doesn't run.
+// An effort marker stays: it is the session's own effort change.
+export function withoutHostNotes(messages: readonly Message[]): readonly Message[] {
+  if (!Array.isArray(messages) || !messages.some(isHostNote)) return messages;
+  return messages.filter((message) => !isHostNote(message));
 }
 
 // Where each tool call of a stored assistant row sits: its row's id and the call's

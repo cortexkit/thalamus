@@ -36,7 +36,7 @@ import type { Appended, Head, Held, Prepared, RenderedUnder } from "./stitch.ts"
 import type { Gathered, Recorder } from "./record.ts";
 import { compareWithPlan } from "./number.ts";
 import type { NumbersCompared } from "./number.ts";
-import { carriesRides, placePlanNotes, renderWithPlan, trace, UNRECORDED_RENDER_EPOCH, withoutMessages, withoutParts, withoutUnsignedReasoning, withRides, withRidesByCall } from "./render.ts";
+import { carriesRides, leavesOutHostNotes, placePlanNotes, renderWithPlan, trace, UNRECORDED_RENDER_EPOCH, withoutHostNotes, withoutMessages, withoutParts, withoutUnsignedReasoning, withRides, withRidesByCall } from "./render.ts";
 import type { FailedEdit, Message } from "./render.ts";
 import { conversionFor, restoreRow } from "./restore.ts";
 import type { Conversion } from "./restore.ts";
@@ -1310,6 +1310,7 @@ export function createThalamus({
     // The lowering rules the plan's view renders by. A session without a view's epoch
     // renders by the rules every request was rendered by before epochs were recorded.
     const epoch = Number.isSafeInteger(surface.render_epoch) ? surface.render_epoch! : UNRECORDED_RENDER_EPOCH;
+    const notesOut = leavesOutHostNotes(Boolean(surface.plan), epoch);
     // The session's live turn notes, which the auth plugin reads through the routing
     // accessor's `turn_notes()` when it writes this request. The module has already taken
     // them out of the plan's rides, so none is appended to its tool result here.
@@ -1361,9 +1362,11 @@ export function createThalamus({
         rows = [...below.rows, ...rows];
       }
       lap("below");
+      if (notesOut) messages = withoutHostNotes(messages);
       event.messages = asRequestMessages(renderWithPlan(messages, rows, surface.plan, await clean(), epoch));
       lap("plan");
     }
+    if (!surface.plan && notesOut) event.messages = asRequestMessages(withoutHostNotes(event.messages));
     // A session without a compaction plan leaves out the signed reasoning its signed floor
     // retired (a changed tool set makes the model provider refuse it): the parts the
     // rides-only plan's `drop` names, on this request and every later one.
@@ -1440,7 +1443,7 @@ export function createThalamus({
       throw failure("thalamus_plan_tools_unregistered");
     }
     let missing: string[] = [];
-    const messages = prepared.render(await clean(), appendedFrom(answer.tail, surface.plan_notes, under.epoch, event.model?.providerID, (anchors) => { missing = anchors; }, answered));
+    const messages = prepared.render(await clean(), appendedFrom(answer.tail, surface.plan_notes, under, event.model?.providerID, (anchors) => { missing = anchors; }, answered));
     event.system = head!.system as SessionContext["system"];
     event.tools = kept;
     event.messages = asRequestMessages(messages);
@@ -1463,13 +1466,16 @@ export function createThalamus({
   // result, which the plan lists on the tool part, found here by the part's number, or
   // which the tool calls' answers listed (`answered`, by call id); and
   // the plan notes that follow a prompt among them. `missing` is told the notes whose
-  // message isn't among the appended ones.
-  function appendedFrom(tail: readonly PlanItem[], notes: Surface["plan_notes"], epoch: number, provider: string | undefined,
+  // message isn't among the appended ones. `under` is what the kept request was rendered
+  // under, which the appended messages follow too.
+  function appendedFrom(tail: readonly PlanItem[], notes: Surface["plan_notes"], under: RenderedUnder, provider: string | undefined,
     missing?: (anchors: string[]) => void, answered?: ReadonlyMap<string, readonly Ride[]>): Appended {
+    const epoch = under.epoch;
     return {
       finish(appended, calls) {
         // The kept request's own messages passed through here when they were first sent.
-        const messages = withoutUnsignedReasoning(appended, provider);
+        const shown = leavesOutHostNotes(under.numbered, epoch) ? withoutHostNotes(appended) : appended;
+        const messages = withoutUnsignedReasoning(shown, provider);
         const byNumber = new Map<number, Ride[]>();
         for (const item of tail) {
           if (item.item !== "entry") continue;
@@ -1649,7 +1655,7 @@ export function createThalamus({
     const prepared = stitcher.after(request, finished ? restoreRow(answer!, event.model, undefined, "handed", "2.3.0") : []);
     if ("not" in prepared) throw gone(`the head's answer can't be joined to its request (${prepared.not})`);
     if (!prepared.head) throw gone("the head's request went out without a kept system text and tools");
-    const messages = prepared.render(await clean(), appendedFrom([], undefined, request.under.epoch, event.model?.providerID));
+    const messages = prepared.render(await clean(), appendedFrom([], undefined, request.under, event.model?.providerID));
     const generation = run_id === undefined ? undefined : request.under.generation ?? undefined;
     return { head: prepared.head, messages, notes: request.beside as readonly unknown[] | undefined, generation };
   }
@@ -1700,6 +1706,7 @@ export function createThalamus({
       messages = [...(await restoredBelow(below.rows, event.model, conversionFor(epoch))), ...messages];
       rows = [...below.rows, ...rows];
     }
+    if (leavesOutHostNotes(Boolean(base.plan), epoch)) messages = withoutHostNotes(messages);
     if (base.plan) messages = renderWithPlan(messages, rows, base.plan, await clean(), epoch);
     else messages = withoutParts(messages, rows, base.ride_plan?.drop);
     const items = base.plan?.items ?? base.ride_plan?.items;
