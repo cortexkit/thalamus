@@ -1,3 +1,5 @@
+mod move_hosts;
+
 use crate::{
     management::SharedLedger,
     pi_head::{PiHeadHost, HARNESS},
@@ -15,6 +17,12 @@ use std::{collections::BTreeMap, sync::Arc};
 
 struct Adapters;
 static ADAPTERS: Adapters = Adapters;
+
+#[cfg(test)]
+pub(crate) fn test_move_hosts() -> &'static dyn crate::runner::move_hosts::MoveHosts {
+    static MOVE_HOSTS: move_hosts::Adapters = move_hosts::Adapters::without_opencode2();
+    &MOVE_HOSTS
+}
 
 #[async_trait::async_trait]
 impl ContentAdapters for Adapters {
@@ -116,6 +124,7 @@ impl crate::runner::Runner {
         plans: Option<Arc<dyn crate::native_tools::Provider>>,
         clock: crate::runner::Clock,
     ) -> Result<Arc<Self>, crate::Error> {
+        let move_hosts = Box::new(move_hosts::Adapters::from_hosts(&hosts));
         Self::build(
             store,
             high_water,
@@ -125,6 +134,7 @@ impl crate::runner::Runner {
             clock,
             Default::default(),
             &ADAPTERS,
+            move_hosts,
         )
     }
 
@@ -136,6 +146,7 @@ impl crate::runner::Runner {
         plans: Option<Arc<dyn crate::native_tools::Provider>>,
         upgrade: Arc<crate::runner::daemon_upgrade::Upgrade>,
     ) -> Result<Arc<Self>, crate::Error> {
+        let move_hosts = Box::new(move_hosts::Adapters::from_hosts(&hosts));
         Self::build(
             store,
             high_water,
@@ -145,6 +156,7 @@ impl crate::runner::Runner {
             Self::default_clock(),
             upgrade,
             &ADAPTERS,
+            move_hosts,
         )
     }
 

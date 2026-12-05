@@ -71,7 +71,7 @@ class RunnerHostBoundary(unittest.TestCase):
         self.assertEqual(count, 2)
         self.assertEqual(errors, [f"{SOURCE}/runner/tests_but_shipped.rs:1: runner uses host module pi_hosted"])
 
-    def test_move_exceptions_allow_only_the_listed_host_in_the_listed_file(self):
+    def test_move_and_copy_have_no_host_exceptions(self):
         with tempfile.TemporaryDirectory() as worktree:
             root = Path(worktree)
             runner = root / SOURCE / "runner"
@@ -85,8 +85,11 @@ class RunnerHostBoundary(unittest.TestCase):
             (runner / "reader.rs").write_text("use crate::opencode2;")
             errors, _ = scan(root)
         self.assertEqual(errors, [
+            f"{SOURCE}/runner/harness_move/app.rs:1: runner uses host module claude_code",
+            f"{SOURCE}/runner/harness_move/app.rs:1: runner uses host module opencode2",
             f"{SOURCE}/runner/harness_move/app.rs:1: runner uses host module pi_hosted",
             f"{SOURCE}/runner/reader.rs:1: runner uses host module opencode2",
+            f"{SOURCE}/runner/scenario_copy.rs:1: runner uses host module opencode2",
             f"{SOURCE}/runner/scenario_copy.rs:1: runner uses host module pi_head",
         ])
 

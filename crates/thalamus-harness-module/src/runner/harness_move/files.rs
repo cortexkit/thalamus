@@ -1,4 +1,4 @@
-use super::{unavailable, Direction, Intent, Refusal};
+use super::{move_hosts::MoveHosts, unavailable, Direction, Intent, Refusal};
 use crate::agent_data::receive::stage::{mkdir, sync_directory};
 use sha2::{Digest, Sha256};
 use std::{
@@ -111,7 +111,7 @@ fn children(dir: &Path) -> io::Result<impl Iterator<Item = io::Result<fs::DirEnt
 }
 
 impl Files {
-    pub fn new(root: &Path, intent: &Intent) -> Self {
+    pub fn new(root: &Path, intent: &Intent, hosts: &dyn MoveHosts) -> Self {
         if intent.direction() == Direction::ToOpenCode {
             let session = root.join("harness-moves").join(intent.native());
             return Self {
@@ -125,7 +125,7 @@ impl Files {
         let session = root
             .join("claude-code/sessions")
             .join(intent.id.to_string());
-        let file = crate::claude_code::process::session_file(
+        let file = hosts.claude_session_file(
             &session,
             Path::new(
                 intent

@@ -1,6 +1,7 @@
 use super::{
     durable_reason, invalid, source_ref, state, unavailable, Body, Files, Intent, Phase, Ready,
-    Refusal, Runner, SessionRecord, Value, ABORT, FREEZE, INSTALL_VIEW, LIST_PAGE, TRANSLATE,
+    Refusal, Runner, SessionRecord, Value, ABORT, CLAUDE_CODE, FREEZE, INSTALL_VIEW, LIST_PAGE,
+    OPENCODE2, TRANSLATE,
 };
 use crate::{moved_view, runner::Binding};
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -166,10 +167,7 @@ impl Runner {
                         None,
                     )));
                 };
-                if !matches!(
-                    session.harness.as_str(),
-                    crate::claude_code::HARNESS | crate::opencode2::HARNESS
-                ) {
+                if !matches!(session.harness.as_str(), CLAUDE_CODE | OPENCODE2) {
                     return Ok(Err(super::unsupported(
                         "only OpenCode 2 and Claude Code heads can be moved",
                     )));
@@ -230,7 +228,7 @@ impl Runner {
         if page.offset > total {
             return Err(Refusal::invalid("offset"));
         }
-        let files = Files::new(self.move_root()?, &intent);
+        let files = Files::new(self.move_root()?, &intent, self.move_hosts.as_ref());
         tokio::task::spawn_blocking(move || read_page(ready.list.open(&files.list)?, page, total))
             .await
             .map_err(unavailable)?

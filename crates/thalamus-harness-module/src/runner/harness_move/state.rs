@@ -1,6 +1,8 @@
 //! Durable switch state on the existing agent-move cut and reply tables.
 
-use super::{Direction, Files, Translate, Value, FREEZE, INSTALL_VIEW, TRANSLATE};
+use super::{
+    Direction, Files, Translate, Value, CLAUDE_CODE, FREEZE, INSTALL_VIEW, OPENCODE2, TRANSLATE,
+};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::json;
@@ -307,8 +309,8 @@ pub(in crate::runner) fn admission(
     reference: &str,
 ) -> rusqlite::Result<Option<(Intent, Option<Ready>)>> {
     let record = match harness {
-        crate::claude_code::HARNESS => claude_destination(tx, reference)?,
-        crate::opencode2::HARNESS => {
+        CLAUDE_CODE => claude_destination(tx, reference)?,
+        OPENCODE2 => {
             let Some(id) = id
                 .strip_prefix("ses_")
                 .and_then(|id| Uuid::parse_str(id).ok())

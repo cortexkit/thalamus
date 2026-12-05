@@ -1,10 +1,13 @@
-use super::{store::harness_content::ContentLocator, store::scenario_copies::Copy, Runner};
+use super::{
+    host::OPENCODE2, move_hosts::ScenarioCopy, store::harness_content::ContentLocator,
+    store::scenario_copies::Copy, Runner,
+};
 use serde_json::{json, Value};
 
 fn copy_reference(native: &str) -> String {
     cortexkit_role_llm_runner::session_ref(&cortexkit_role_llm_runner::SessionIdentity {
-        runner: crate::runner_module(crate::opencode2::HARNESS),
-        harness: crate::opencode2::HARNESS,
+        runner: crate::runner_module(OPENCODE2),
+        harness: OPENCODE2,
         session: native,
     })
 }
@@ -25,18 +28,23 @@ impl Runner {
                 "scenario copying needs billing publication".into(),
             ));
         }
-        let host = self
-            .host_for_harness(crate::opencode2::HARNESS)
-            .map_err(|error| unavailable(error.message))?
-            .opencode2()
-            .ok_or_else(|| unavailable("OpenCode 2 is unavailable".into()))?;
+        self.host_for_harness(OPENCODE2)
+            .map_err(|error| unavailable(error.message))?;
+        if !self.move_hosts.has_opencode2() {
+            return Err(unavailable("OpenCode 2 is unavailable".into()));
+        }
         let source = self
             .scenario_copy_source(native)
             .map_err(|error| unavailable(error.to_string()))?;
-        let server = host
-            .server_for_content(source.as_ref())
-            .map_err(|error| unavailable(error.to_string()))?;
-        let (id, messages, through) = server.copy_scenario(native).await?;
+        let ScenarioCopy {
+            id,
+            messages,
+            through,
+            content,
+        } = self
+            .move_hosts
+            .copy_opencode_scenario(source.as_ref(), native)
+            .await?;
         let reference = copy_reference(&id);
         let copy = Copy {
             native: id.clone(),
@@ -44,7 +52,7 @@ impl Runner {
             imported_through_seq: through,
             copied_at_ms: self.now(),
             caller_principal: subc_protocol::Principal::Direct,
-            content: server.scenario_copy_locator(&id),
+            content,
         };
         self.store
             .write(&reference, |tx| tx.put_scenario_copy(&copy))
@@ -55,10 +63,7 @@ impl Runner {
     }
 
     fn scenario_copy_source(&self, native: &str) -> Result<Option<ContentLocator>, crate::Error> {
-        if let Some(reference) = self
-            .store
-            .live_native_session(crate::opencode2::HARNESS, native)
-        {
+        if let Some(reference) = self.store.live_native_session(OPENCODE2, native) {
             return Ok(self
                 .session(&reference)
                 .map_err(|refusal| refusal.message)?

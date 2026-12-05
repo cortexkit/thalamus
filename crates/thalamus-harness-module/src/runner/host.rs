@@ -431,7 +431,7 @@ impl ToolPosition {
 }
 
 #[async_trait]
-pub trait Host: Send + Sync {
+pub trait Host: std::any::Any + Send + Sync {
     /// The assistant message and lower tool-call positions the host knows for `key`.
     /// An older host that cannot identify the message or position returns nothing.
     async fn tool_position(
@@ -502,11 +502,6 @@ pub trait Host: Send + Sync {
         false
     }
 
-    /// The shared OpenCode 2 server's host, which serves fork answers for its sessions
-    /// (`runner::fork`); `None` from every other host.
-    fn opencode2(&self) -> Option<&crate::opencode2::Opencode2Host> {
-        None
-    }
     /// What serves fork answers on this host's sessions (`runner::fork`); `None` from a
     /// host that serves none.
     #[allow(private_interfaces)]

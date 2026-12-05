@@ -3430,9 +3430,6 @@ impl Host for Opencode2Host {
     fn starts_sessions(&self) -> bool {
         Self::STARTS_SESSIONS
     }
-    fn opencode2(&self) -> Option<&Opencode2Host> {
-        Some(self)
-    }
     #[allow(private_interfaces)]
     fn fork_host(&self) -> Option<&dyn crate::runner::fork::ForkHost> {
         Some(self)

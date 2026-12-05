@@ -12,19 +12,6 @@ from typing import NamedTuple
 
 SOURCE = Path("crates/thalamus-harness-module/src")
 HOSTS = {"claude_code", "opencode2", "pi_head", "pi_hosted"}
-# Remove this allowlist when session moves and scenario copies
-# no longer use the concrete OpenCode adapter.
-DEFERRED = {
-    Path("runner/host.rs"): {"opencode2"},
-    Path("runner/harness_move.rs"): {"claude_code", "opencode2"},
-    Path("runner/harness_move/app.rs"): {"claude_code", "opencode2"},
-    Path("runner/harness_move/files.rs"): {"claude_code"},
-    Path("runner/harness_move/mapping.rs"): {"claude_code"},
-    Path("runner/harness_move/reverse.rs"): {"claude_code", "opencode2"},
-    Path("runner/harness_move/state.rs"): {"claude_code", "opencode2"},
-    Path("runner/harness_move/transcript.rs"): {"claude_code"},
-    Path("runner/scenario_copy.rs"): {"opencode2"},
-}
 LEX = re.compile(
     r'\s+|//[^\n]*|/\*|(?:b|c)?r(?P<hash>#{0,255})".*?"(?P=hash)'
     r'|(?:b|c)?"(?:\\.|[^"\\])*"|b?\'(?:\\u\{[^}]*\}|\\x..|\\.|[^\'\\\n])\''
@@ -242,9 +229,8 @@ def scan(root: Path) -> tuple[list[str], int]:
         source = Source(file.read_text(encoding="utf-8"))
         source.walk(0, len(source.tokens), depth, file, mod_dir)
         pending.extend(source.modules)
-        allowed = DEFERRED.get(relative, set())
         errors.extend(f"{SOURCE / relative}:{line}: runner uses host module {host}"
-                      for line, host in source.violations if host not in allowed)
+                      for line, host in source.violations)
     return sorted(set(errors)), len(seen)
 
 

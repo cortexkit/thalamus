@@ -2,15 +2,13 @@
 
 use super::{
     mapping::{Entry, Role, Row, Source},
+    move_hosts::{ClaudeJournalFormat, MoveHosts},
     spool::{self, Spool},
 };
-use crate::claude_code::journal::{marker, message_hash};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{io, io::Write};
 use uuid::Uuid;
-
-const VERSION: &str = crate::claude_code::process::PINNED_VERSION;
 
 pub(super) fn bounded_json<W: Write>(
     out: W,
@@ -131,6 +129,8 @@ pub(super) struct Finished {
 
 pub(super) struct Transcript<'a, W> {
     out: W,
+    hosts: &'a dyn MoveHosts,
+    format: ClaudeJournalFormat,
     id: Uuid,
     cwd: &'a str,
     parent: Option<Uuid>,
@@ -151,9 +151,11 @@ impl<'a, W: Write> Transcript<'a, W> {
         &self.list.messages
     }
 
-    pub fn new(out: W, id: Uuid, cwd: &'a str, list: MoveList) -> Self {
+    pub fn new(out: W, id: Uuid, cwd: &'a str, list: MoveList, hosts: &'a dyn MoveHosts) -> Self {
         Self {
             out,
+            hosts,
+            format: hosts.claude_journal_format(),
             id,
             cwd,
             parent: None,
@@ -195,13 +197,13 @@ impl<'a, W: Write> Transcript<'a, W> {
                         // its rows, so the first request must name a blob for it.
                         self.blob(&pending)?;
                     }
-                    if self.prefix_count == (crate::claude_code::journal::LINE_LIMIT - 4096) / 67 {
+                    if self.prefix_count == (self.format.line_limit - 4096) / 67 {
                         return Err(io::Error::other("Claude Code's translated request record exceeds the journal line limit"));
                     }
                     self.list.messages.push_hash(&pending.hash)?;
                     self.prefix_count += 1;
                 }
-                let hash = message_hash(&entry.message());
+                let hash = self.hosts.claude_message_hash(&entry.message());
                 let mid = self.list.messages.identify(&hash)?;
                 self.cut = self.list.entry(entry.source.as_ref(), mid)?;
                 self.pending = Some(Pending { entry, hash });
@@ -222,6 +224,7 @@ impl<'a, W: Write> Transcript<'a, W> {
                     self.id,
                     at,
                     &spool::Prefix(&self.list.messages),
+                    &self.format,
                 )?;
             }
             self.write_boundary(at)?;
@@ -229,13 +232,13 @@ impl<'a, W: Write> Transcript<'a, W> {
             // A user tail can share a physical row run with the marker records, so
             // its standalone body needn't have a matching conversation-row hash.
             self.blob(&pending)?;
-            Self::request(&mut self.out, self.id, at, &[pending.hash])?;
+            Self::request(&mut self.out, self.id, at, &[pending.hash], &self.format)?;
             let newest = self
                 .list
                 .newest
                 .as_mut()
                 .expect("only a numbered entry can be pending");
-            let row = crate::claude_code::journal::transcript_message(
+            let row = self.hosts.claude_transcript_message(
                 &newest.mid,
                 pending.entry.role.as_str(),
                 &pending.entry.message(),
@@ -272,11 +275,7 @@ impl<'a, W: Write> Transcript<'a, W> {
     }
 
     fn line(&mut self, row: &Value) -> io::Result<()> {
-        bounded_json(
-            &mut self.out,
-            row,
-            crate::claude_code::journal::LINE_LIMIT - 1,
-        )?;
+        bounded_json(&mut self.out, row, self.format.line_limit - 1)?;
         self.out.write_all(b"\n")
     }
 
@@ -285,7 +284,7 @@ impl<'a, W: Write> Transcript<'a, W> {
         let parent = self.parent.replace(uuid);
         json!({
             "type": kind, "uuid": uuid, "parentUuid": parent, "sessionId": self.id,
-            "cwd": self.cwd, "version": VERSION, "timestamp": timestamp(time_ms),
+            "cwd": self.cwd, "version": self.format.version, "timestamp": timestamp(time_ms),
             "isSidechain": false,
         })
     }
@@ -295,7 +294,13 @@ impl<'a, W: Write> Transcript<'a, W> {
             "hash": pending.hash, "message": pending.entry.message()}))
     }
 
-    fn request(out: &mut W, session: Uuid, at: u64, tail: &impl Serialize) -> io::Result<()> {
+    fn request(
+        out: &mut W,
+        session: Uuid,
+        at: u64,
+        tail: &impl Serialize,
+        format: &ClaudeJournalFormat,
+    ) -> io::Result<()> {
         #[derive(Serialize)]
         #[serde(rename_all = "camelCase")]
         struct Request<'a, T> {
@@ -313,15 +318,15 @@ impl<'a, W: Write> Transcript<'a, W> {
         let row = Request {
             kind: "api-request",
             session_id: session,
-            version: VERSION,
+            version: format.version,
             id: Uuid::new_v4(),
             timestamp: timestamp(at),
-            query_source: crate::claude_code::journal::MOVE_IN_REQUEST_SOURCE,
+            query_source: format.move_in_request_source,
             base: None,
             keep: 0,
             tail,
         };
-        bounded_json(&mut *out, &row, crate::claude_code::journal::LINE_LIMIT - 1)?;
+        bounded_json(&mut *out, &row, format.line_limit - 1)?;
         out.write_all(b"\n")
     }
 
@@ -374,16 +379,13 @@ impl<'a, W: Write> Transcript<'a, W> {
         self.line(&row)?;
 
         let id = self.parent.expect("the boundary has a UUID").to_string();
-        let marker = marker::text(&id, self.list.tag_floor);
+        let marker = self.hosts.claude_marker_text(&id, self.list.tag_floor);
         let prompt = Uuid::new_v4();
-        for (i, text) in [
-            marker.clone(),
-            marker::CAVEAT.into(),
-            marker::command_record(&marker),
-            marker::COMPACTED.into(),
-        ]
-        .into_iter()
-        .enumerate()
+        for (i, text) in self
+            .hosts
+            .claude_boundary_rows(marker)
+            .into_iter()
+            .enumerate()
         {
             let mut row = self.base("user", time_ms);
             row["promptId"] = json!(prompt);

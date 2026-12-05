@@ -16828,14 +16828,7 @@ async fn real_opencode2_fork_children_are_billed_before_they_go() {
     assert!(held(&rig), "deleted before Astrocyte read it");
 
     // An hour on, when the fork's own records may go, its child still waits for Astrocyte.
-    let forks = rig
-        .runner
-        .hosts
-        .get(crate::opencode2::HARNESS)
-        .and_then(|host| host.opencode2())
-        .unwrap()
-        .forks()
-        .clone();
+    let forks = rig.running.host().forks().clone();
     forks.set_test_now_ms(forks.now_ms() + 3_600_000 + 1);
     rig.runner.sweep().await;
     assert!(
@@ -16977,14 +16970,7 @@ async fn real_opencode2_a_gone_or_undeletable_fork_child_is_settled() {
     assert_eq!(status["state"], "completed", "{status}");
     // Only this test's own sweeps run the fork retention pass, so it counts attempts.
     rig._watcher.abort();
-    let forks = rig
-        .runner
-        .hosts
-        .get(crate::opencode2::HARNESS)
-        .and_then(|host| host.opencode2())
-        .unwrap()
-        .forks()
-        .clone();
+    let forks = rig.running.host().forks().clone();
     let start = forks.now_ms();
     forks.set_test_now_ms(start);
     let declared = |fork: &str| -> bool {

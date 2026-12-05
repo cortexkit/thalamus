@@ -360,6 +360,7 @@ async fn app_harness_move_broca_source_map_matches_fold_and_drop_sample() {
         &source,
         &request.model,
         MoveList::new(40, spool::Spool::memory()),
+        hosts(),
     )
     .unwrap()
     .for_broca();
@@ -507,7 +508,7 @@ async fn app_harness_move_list_and_first_view_survive_restart() {
         .unwrap();
     assert!(matches!(phase, Phase::Pending));
     let ready = ready.unwrap();
-    let files = Files::new(f._dir.path(), &intent);
+    let files = Files::new(f._dir.path(), &intent, hosts());
     let original = std::fs::read(&files.list).unwrap();
 
     restart(&mut f);

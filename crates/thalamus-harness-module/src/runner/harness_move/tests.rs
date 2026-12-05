@@ -3,6 +3,7 @@ use super::{
     *,
 };
 use crate::claude_code::{
+    self,
     journal::{marker, Journal},
     HARNESS,
 };
@@ -11,6 +12,7 @@ use crate::runner::{
     tests::send,
     Binding, SendRecord, SendState,
 };
+use crate::runner_assembly::test_move_hosts as hosts;
 use std::collections::BTreeMap;
 
 mod app_flow;
@@ -44,8 +46,9 @@ fn map_with_rides(
         Uuid::nil(),
         "/synthetic",
         MoveList::new(42, spool::Spool::memory()),
+        hosts(),
     );
-    let mut mapping = Mapping::default();
+    let mut mapping = Mapping::new(hosts().claude_journal_format().line_limit);
     for (i, row) in rows.iter().enumerate() {
         let source = Source {
             mid: format!("oc-{}", i + 1),
@@ -484,7 +487,7 @@ fn harness_move_resumes_partial_publication_without_replacing_an_occupied_path()
             model: target_model(),
         },
     };
-    let files = Files::new(&root, &intent);
+    let files = Files::new(&root, &intent, hosts());
     files.prepare().unwrap();
     files::write(&files.staged_file, &json!({"synthetic":"journal"})).unwrap();
     files::write(&files.staged_list, &json!({"synthetic":"move list"})).unwrap();
@@ -536,7 +539,7 @@ async fn harness_move_claude_attachment_uses_canonical_folder_and_requires_its_j
         .runner
         .freeze_translation(Direction::ToClaude, &request)
         .unwrap();
-    let files = Files::new(root, &intent);
+    let files = Files::new(root, &intent, hosts());
     let ready = f
         .runner
         .stage_translation(&files, &head, &request.session_ref, &intent)
@@ -589,7 +592,7 @@ async fn harness_move_refuses_modified_staging_before_the_first_link() {
         .runner
         .freeze_translation(Direction::ToClaude, &request)
         .unwrap();
-    let files = Files::new(f._dir.path(), &intent);
+    let files = Files::new(f._dir.path(), &intent, hosts());
     let ready = f
         .runner
         .stage_translation(&files, &head, &request.session_ref, &intent)
@@ -643,7 +646,7 @@ async fn harness_move_unpublished_staging_failure_thaws_in_the_same_call() {
             .runner
             .freeze_translation(Direction::ToClaude, &request)
             .unwrap();
-        let files = Files::new(f._dir.path(), &intent);
+        let files = Files::new(f._dir.path(), &intent, hosts());
         if disk {
             let parent = files.staged_file.parent().unwrap();
             std::fs::create_dir_all(parent.parent().unwrap()).unwrap();
@@ -744,7 +747,7 @@ async fn harness_move_release_erases_only_the_committed_source_and_its_list() {
         .runner
         .freeze_translation(Direction::ToClaude, &request)
         .unwrap();
-    let files = Files::new(f._dir.path(), &intent);
+    let files = Files::new(f._dir.path(), &intent, hosts());
     let ready = f
         .runner
         .stage_translation(&files, &head, &request.session_ref, &intent)
@@ -928,6 +931,7 @@ async fn map_reverse(rows: &[Option<Value>]) -> (Value, Value) {
         &source,
         &request.model,
         MoveList::new(42, spool::Spool::memory()),
+        hosts(),
     )
     .unwrap();
     for (i, body) in rows.iter().enumerate() {
@@ -1065,7 +1069,7 @@ async fn harness_move_display_pages_leave_the_writer_available_to_other_heads() 
 #[test]
 fn harness_move_refuses_a_merged_claude_row_before_it_exceeds_the_line_limit() {
     let list = MoveList::new(0, spool::Spool::memory());
-    let mut mapping = Mapping::default();
+    let mut mapping = Mapping::new(hosts().claude_journal_format().line_limit);
     let chunk = user(&"a".repeat(1024 * 1024));
     for ordinal in 1..128 {
         let rows = mapping
@@ -1208,7 +1212,7 @@ async fn harness_move_computer_snapshot_preserves_a_viewed_translated_tail() {
                 tx.tx,
                 runner_snapshot::Translation {
                     destination: reference,
-                    harness: opencode2::HARNESS,
+                    harness: OPENCODE2,
                     session: &session.session,
                     lineage: &session.lineage,
                     last_activity: session.last_activity,
@@ -1598,7 +1602,7 @@ async fn harness_move_stages_claude_import_under_the_given_route_name() {
         .runner
         .freeze_translation(Direction::ToClaude, &request)
         .unwrap();
-    let files = Files::new(root, &intent);
+    let files = Files::new(root, &intent, hosts());
     let ready = f
         .runner
         .stage_translation(&files, &head, &request.session_ref, &intent)

@@ -2,108 +2,19 @@
 
 use super::{
     mapping::{Role, Source},
+    move_hosts::MoveHosts,
     move_in::Model,
     transcript::{Finished, MoveList, Position},
-    unavailable, Direction, Intent, Numbers, Ready, Refusal, SessionRecord,
+    Direction, Numbers, SessionRecord,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{io, io::Write};
 use uuid::Uuid;
 
-type Client = thalamus_harness_opencode::v2::Client;
-
-fn occupied() -> Refusal {
-    Refusal::new(
-        "harness_move_destination_not_fresh",
-        "the OpenCode 2 destination id already belongs to another session",
-        None,
-    )
-}
-
-pub(super) async fn import(
-    host: &crate::opencode2::Opencode2Host,
-    file: std::fs::File,
-    intent: &Intent,
-    ready: &Ready,
-    before_send: impl FnOnce() -> Result<(), Refusal>,
-) -> Result<(), Refusal> {
-    let client = host.client().await.map_err(unavailable)?;
-    let native = intent.native();
-    if let Some(info) = client.session(&native).await.map_err(unavailable)? {
-        // The import HTTP call may have succeeded before the pending runner
-        // snapshot was committed. Do not retry it over an existing session.
-        if !ready.import_may_have_reached_host || !owns(&client, intent, ready, &info).await? {
-            return Err(occupied());
-        }
-        return check_tail(&client, intent, ready).await;
-    }
-    let len = file.metadata().map_err(unavailable)?.len();
-    before_send()?;
-    let info = client
-        .session_import_file(file, len)
-        .await
-        .map_err(unavailable)?;
-    if !owns(&client, intent, ready, &info).await? {
-        return Err(unavailable(
-            "OpenCode 2 did not publish the translated session",
-        ));
-    }
-    check_tail(&client, intent, ready).await
-}
-
-async fn check_tail(client: &Client, intent: &Intent, ready: &Ready) -> Result<(), Refusal> {
-    if client
-        .message(&intent.native(), &ready.tail.mid)
-        .await
-        .map_err(unavailable)?
-        .is_none_or(|row| row["id"] != ready.tail.mid)
-    {
-        return Err(unavailable("the imported OpenCode 2 session does not hold the recorded tail; abort is still available"));
-    }
-    Ok(())
-}
-
-pub(super) async fn abort(
-    host: &crate::opencode2::Opencode2Host,
-    intent: &Intent,
-    ready: &Ready,
-) -> Result<(), Refusal> {
-    let client = host.client().await.map_err(unavailable)?;
-    let native = intent.native();
-    if let Some(info) = client.session(&native).await.map_err(unavailable)? {
-        if owns(&client, intent, ready, &info).await? {
-            client.remove(&native).await.map_err(unavailable)?;
-        }
-    }
-    Ok(())
-}
-
-async fn owns(
-    client: &Client,
-    intent: &Intent,
-    ready: &Ready,
-    info: &Value,
-) -> Result<bool, Refusal> {
-    let native = intent.native();
-    if info["id"] != native || info["location"]["directory"] != intent.folder {
-        return Ok(false);
-    }
-    let id = marker_id(&native);
-    let Some(row) = client.message(&native, &id).await.map_err(unavailable)? else {
-        return Ok(false);
-    };
-    let checkpoint = &row["metadata"]["cortexkit_checkpoint"];
-    Ok(row["id"] == id
-        && row["type"] == "compaction"
-        && row["status"] == "completed"
-        && checkpoint["session"] == native
-        && checkpoint["through"] == ready.cut
-        && checkpoint["checkpoint"] == ready.tag_floor)
-}
-
 pub(super) struct Transcript<'a, W> {
     out: W,
+    hosts: &'a dyn MoveHosts,
     source_ref: &'a str,
     native: String,
     folder: &'a str,
@@ -132,6 +43,7 @@ impl<'a, W: Write> Transcript<'a, W> {
         source: &'a SessionRecord,
         target: &Model,
         list: MoveList,
+        hosts: &'a dyn MoveHosts,
     ) -> io::Result<Self> {
         let native = Direction::ToOpenCode.native(id);
         let folder = &source.project_root;
@@ -142,13 +54,14 @@ impl<'a, W: Write> Transcript<'a, W> {
         );
         let at = source.last_activity;
         let info = json!({"id":native,"projectID":"global","location":{"directory":folder},
-            "agent":crate::opencode2::DEFAULT_AGENT,"model":model,"time":{"created":at,"updated":at},
+            "agent":hosts.opencode_default_agent(),"model":model,"time":{"created":at,"updated":at},
             "tokens":zero_tokens(),"cost":0});
         out.write_all(b"{\"info\":")?;
         serde_json::to_writer(&mut out, &info)?;
         out.write_all(b",\"messages\":[")?;
         Ok(Self {
             out,
+            hosts,
             source_ref,
             native,
             folder,
@@ -177,7 +90,7 @@ impl<'a, W: Write> Transcript<'a, W> {
         let content = &message["content"];
         match message["role"].as_str() {
             Some("assistant") => {
-                let parts = assistant_parts(content, at)?;
+                let parts = assistant_parts(content, at, self.hosts)?;
                 if parts.is_empty() {
                     self.missing(source, false)?;
                     return Ok(());
@@ -192,7 +105,7 @@ impl<'a, W: Write> Transcript<'a, W> {
                         |model| json!({"providerID":"anthropic","id":model}),
                     );
                 let row = json!({"type":"assistant","model":model,
-                    "agent":crate::opencode2::DEFAULT_AGENT,
+                    "agent":self.hosts.opencode_default_agent(),
                     "finish":finish,"tokens":zero_tokens(),"cost":0,"content":parts});
                 self.entry(source, Role::Assistant, has_tools, row, at)
             }
@@ -373,7 +286,7 @@ impl<'a, W: Write> Transcript<'a, W> {
                 let marker = json!({"id":id,"sessionID":self.native,"type":"compaction",
                 "time":{"created":pending.row["time"]["created"]},"status":"completed",
                 "reason":"manual","model":self.model,
-                "summary":crate::claude_code::journal::marker::text(&id, floor),
+                "summary":self.hosts.claude_marker_text(&id, floor),
                 "metadata":{"cortexkit_checkpoint":{
                     "checkpoint":floor,"session":self.native,"through":cut.mid
                 }}});
@@ -447,7 +360,7 @@ fn required<'a>(value: &'a Value, message: &'static str) -> io::Result<&'a str> 
         .ok_or_else(|| io::Error::other(message))
 }
 
-fn assistant_parts(content: &Value, at: u64) -> io::Result<Vec<Value>> {
+fn assistant_parts(content: &Value, at: u64, hosts: &dyn MoveHosts) -> io::Result<Vec<Value>> {
     let mut parts = Vec::new();
     for block in blocks(content) {
         match block["type"].as_str() {
@@ -476,7 +389,7 @@ fn assistant_parts(content: &Value, at: u64) -> io::Result<Vec<Value>> {
             Some("tool_use") => {
                 let id = required(&block["id"], "tool call has no id")?;
                 let name = required(&block["name"], "tool call has no name")?;
-                let name = crate::claude_code::tool_names::model_name(name).unwrap_or(name);
+                let name = hosts.claude_model_tool_name(name).unwrap_or(name);
                 parts.push(
                     json!({"type":"tool","id":id,"name":name,"executed":false,"time":{"created":at},
                     "state":{"status":"streaming","input":block["input"].to_string()}}),

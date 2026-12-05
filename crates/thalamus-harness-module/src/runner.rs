@@ -59,6 +59,7 @@ mod lifecycle;
 mod lineage;
 pub(crate) mod media;
 pub(crate) mod media_limits;
+pub(crate) mod move_hosts;
 mod notices;
 pub(crate) mod outbox;
 mod output_refs;
@@ -1995,6 +1996,7 @@ pub struct Runner {
     move_cover: std::sync::OnceLock<crate::agent_streams::producer::Cover>,
     move_receiver: std::sync::OnceLock<crate::agent_data::receive::Receiver>,
     harness_move_root: std::sync::OnceLock<std::path::PathBuf>,
+    move_hosts: Box<dyn move_hosts::MoveHosts>,
     pi_move_versions: Mutex<BTreeMap<String, (String, String)>>,
     /// Sessions whose recorded scope moved since their tool lane was frozen
     /// ([`Runner::rescoped`]).
@@ -2295,6 +2297,7 @@ impl Runner {
         clock: Clock,
         daemon_upgrade: Arc<daemon_upgrade::Upgrade>,
         adapters: &'static dyn store::harness_content::ContentAdapters,
+        move_hosts: Box<dyn move_hosts::MoveHosts>,
     ) -> Result<Arc<Self>, Error> {
         #[cfg(all(feature = "runner-crash-hooks", debug_assertions))]
         crash_hook::arm_handoff();
@@ -2375,6 +2378,7 @@ impl Runner {
             move_cover: Default::default(),
             move_receiver: Default::default(),
             harness_move_root: Default::default(),
+            move_hosts,
             pi_move_versions: Default::default(),
             rescoped: Default::default(),
             cache: Default::default(),

@@ -1,0 +1,77 @@
+//! Host operations and native record formats used by the runner's harness moves.
+
+use super::{host::ModelsUnknown, store::harness_content::ContentLocator, Refusal};
+use crate::management::OpenModel;
+use serde_json::Value;
+use std::{
+    fs::File,
+    path::{Path, PathBuf},
+};
+use uuid::Uuid;
+
+pub(crate) struct OpenCodeMove<'a> {
+    pub native: String,
+    pub folder: &'a str,
+    pub marker: String,
+    pub cut: &'a str,
+    pub tail: &'a str,
+    pub tag_floor: u64,
+    pub import_may_have_reached_host: bool,
+}
+
+pub(crate) type BeforeImport<'a> = Box<dyn FnOnce() -> Result<(), Refusal> + Send + 'a>;
+
+pub(crate) struct ScenarioCopy {
+    pub id: String,
+    pub messages: u64,
+    pub through: u64,
+    pub content: Option<ContentLocator>,
+}
+
+pub(crate) struct ClaudeJournalFormat {
+    pub version: &'static str,
+    pub line_limit: usize,
+    pub move_in_request_source: &'static str,
+}
+
+#[async_trait::async_trait]
+pub(crate) trait MoveHosts: Send + Sync {
+    fn has_opencode2(&self) -> bool;
+
+    async fn opencode_limits(
+        &self,
+        model: &OpenModel,
+        directory: &str,
+    ) -> Result<Option<(u64, u64)>, ModelsUnknown>;
+
+    async fn import_opencode(
+        &self,
+        file: File,
+        target: &OpenCodeMove<'_>,
+        before_send: BeforeImport<'_>,
+    ) -> Result<(), Refusal>;
+
+    async fn abort_opencode(&self, target: &OpenCodeMove<'_>) -> Result<(), Refusal>;
+
+    async fn copy_opencode_scenario(
+        &self,
+        source: Option<&ContentLocator>,
+        native: &str,
+    ) -> Result<ScenarioCopy, (&'static str, String)>;
+
+    fn opencode_default_agent(&self) -> &'static str;
+    fn claude_limits(&self, model: &OpenModel) -> Option<(u64, u64)>;
+    fn claude_session_file(&self, folder: &Path, project: &Path, session: Uuid) -> PathBuf;
+    fn claude_journal_format(&self) -> ClaudeJournalFormat;
+    fn claude_message_hash(&self, message: &Value) -> String;
+    fn claude_transcript_message(
+        &self,
+        mid: &str,
+        role: &str,
+        message: &Value,
+        created: Option<u64>,
+    ) -> Value;
+    fn claude_marker_text(&self, id: &str, checkpoint: u64) -> String;
+    fn claude_boundary_rows(&self, marker: String) -> [String; 4];
+    fn claude_model_tool_name<'a>(&self, name: &'a str) -> Option<&'a str>;
+}

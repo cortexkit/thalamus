@@ -1,0 +1,218 @@
+use crate::{
+    claude_code::{self, journal, process},
+    management::OpenModel,
+    opencode2::{self, Opencode2Host},
+    runner::{
+        host::{Host, ModelsUnknown, OPENCODE2},
+        move_hosts::{BeforeImport, ClaudeJournalFormat, MoveHosts, OpenCodeMove, ScenarioCopy},
+        store::harness_content::ContentLocator,
+        Refusal,
+    },
+};
+use serde_json::Value;
+use std::{
+    any::Any,
+    collections::BTreeMap,
+    fs::File,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+use thalamus_harness_opencode::v2::Client;
+use uuid::Uuid;
+
+pub(super) struct Adapters {
+    opencode2: Option<Arc<Opencode2Host>>,
+}
+
+impl Adapters {
+    #[cfg(test)]
+    pub(super) const fn without_opencode2() -> Self {
+        Self { opencode2: None }
+    }
+
+    pub(super) fn from_hosts(hosts: &BTreeMap<String, Arc<dyn Host>>) -> Self {
+        let opencode2 = hosts.get(OPENCODE2).and_then(|host| {
+            let host: Arc<dyn Any + Send + Sync> = host.clone();
+            host.downcast().ok()
+        });
+        Self { opencode2 }
+    }
+
+    fn opencode2(&self) -> &Opencode2Host {
+        self.opencode2
+            .as_deref()
+            .expect("caller checked OpenCode availability")
+    }
+}
+
+#[async_trait::async_trait]
+impl MoveHosts for Adapters {
+    fn has_opencode2(&self) -> bool {
+        self.opencode2.is_some()
+    }
+
+    async fn opencode_limits(
+        &self,
+        model: &OpenModel,
+        directory: &str,
+    ) -> Result<Option<(u64, u64)>, ModelsUnknown> {
+        self.opencode2().listed_limits(model, directory).await
+    }
+
+    async fn import_opencode(
+        &self,
+        file: File,
+        target: &OpenCodeMove<'_>,
+        before_send: BeforeImport<'_>,
+    ) -> Result<(), Refusal> {
+        let client = self.opencode2().client().await.map_err(unavailable)?;
+        let native = &target.native;
+        if let Some(info) = client.session(native).await.map_err(unavailable)? {
+            // The import HTTP call may have succeeded before the runner recorded the result.
+            // Do not retry it over an existing session.
+            if !target.import_may_have_reached_host || !owns(&client, target, &info).await? {
+                return Err(occupied());
+            }
+            return check_tail(&client, target).await;
+        }
+        let len = file.metadata().map_err(unavailable)?.len();
+        before_send()?;
+        let info = client
+            .session_import_file(file, len)
+            .await
+            .map_err(unavailable)?;
+        if !owns(&client, target, &info).await? {
+            return Err(unavailable(
+                "OpenCode 2 did not publish the translated session",
+            ));
+        }
+        check_tail(&client, target).await
+    }
+
+    async fn abort_opencode(&self, target: &OpenCodeMove<'_>) -> Result<(), Refusal> {
+        let client = self.opencode2().client().await.map_err(unavailable)?;
+        let native = &target.native;
+        if let Some(info) = client.session(native).await.map_err(unavailable)? {
+            if owns(&client, target, &info).await? {
+                client.remove(native).await.map_err(unavailable)?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn copy_opencode_scenario(
+        &self,
+        source: Option<&ContentLocator>,
+        native: &str,
+    ) -> Result<ScenarioCopy, (&'static str, String)> {
+        let server = self
+            .opencode2()
+            .server_for_content(source)
+            .map_err(|error| ("unavailable", error.to_string()))?;
+        let (id, messages, through) = server.copy_scenario(native).await?;
+        let content = server.scenario_copy_locator(&id);
+        Ok(ScenarioCopy {
+            id,
+            messages,
+            through,
+            content,
+        })
+    }
+
+    fn opencode_default_agent(&self) -> &'static str {
+        opencode2::DEFAULT_AGENT
+    }
+
+    fn claude_limits(&self, model: &OpenModel) -> Option<(u64, u64)> {
+        claude_code::host::model_limits(model)
+    }
+
+    fn claude_session_file(&self, folder: &Path, project: &Path, session: Uuid) -> PathBuf {
+        process::session_file(folder, project, session)
+    }
+
+    fn claude_journal_format(&self) -> ClaudeJournalFormat {
+        ClaudeJournalFormat {
+            version: process::PINNED_VERSION,
+            line_limit: journal::LINE_LIMIT,
+            move_in_request_source: journal::MOVE_IN_REQUEST_SOURCE,
+        }
+    }
+
+    fn claude_message_hash(&self, message: &Value) -> String {
+        journal::message_hash(message)
+    }
+
+    fn claude_transcript_message(
+        &self,
+        mid: &str,
+        role: &str,
+        message: &Value,
+        created: Option<u64>,
+    ) -> Value {
+        journal::transcript_message(mid, role, message, created)
+    }
+
+    fn claude_marker_text(&self, id: &str, checkpoint: u64) -> String {
+        journal::marker::text(id, checkpoint)
+    }
+
+    fn claude_boundary_rows(&self, marker: String) -> [String; 4] {
+        let command = journal::marker::command_record(&marker);
+        [
+            marker,
+            journal::marker::CAVEAT.into(),
+            command,
+            journal::marker::COMPACTED.into(),
+        ]
+    }
+
+    fn claude_model_tool_name<'a>(&self, name: &'a str) -> Option<&'a str> {
+        claude_code::tool_names::model_name(name)
+    }
+}
+
+fn occupied() -> Refusal {
+    Refusal::new(
+        "harness_move_destination_not_fresh",
+        "the OpenCode 2 destination id already belongs to another session",
+        None,
+    )
+}
+
+fn unavailable(error: impl std::fmt::Display) -> Refusal {
+    Refusal::new("unavailable", &error.to_string(), None)
+}
+
+async fn check_tail(client: &Client, target: &OpenCodeMove<'_>) -> Result<(), Refusal> {
+    if client
+        .message(&target.native, target.tail)
+        .await
+        .map_err(unavailable)?
+        .is_none_or(|row| row["id"] != target.tail)
+    {
+        return Err(unavailable("the imported OpenCode 2 session does not hold the recorded tail; abort is still available"));
+    }
+    Ok(())
+}
+
+async fn owns(client: &Client, target: &OpenCodeMove<'_>, info: &Value) -> Result<bool, Refusal> {
+    let native = &target.native;
+    if info["id"] != native.as_str() || info["location"]["directory"] != target.folder {
+        return Ok(false);
+    }
+    let Some(row) = client
+        .message(native, &target.marker)
+        .await
+        .map_err(unavailable)?
+    else {
+        return Ok(false);
+    };
+    let checkpoint = &row["metadata"]["cortexkit_checkpoint"];
+    Ok(row["id"] == target.marker
+        && row["type"] == "compaction"
+        && row["status"] == "completed"
+        && checkpoint["session"] == native.as_str()
+        && checkpoint["through"] == target.cut
+        && checkpoint["checkpoint"] == target.tag_floor)
+}

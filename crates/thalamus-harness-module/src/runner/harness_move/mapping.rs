@@ -56,17 +56,24 @@ pub(super) enum Row {
 
 /// A pending user entry can absorb the next user message. Only that entry's body
 /// survives between pushes; intervening discarded rows carry ids and ordinals only.
-#[derive(Default)]
 pub(super) struct Mapping {
     user: Option<Entry>,
     user_bytes: usize,
+    line_limit: usize,
 }
 
 impl Mapping {
+    pub fn new(line_limit: usize) -> Self {
+        Self {
+            user: None,
+            user_bytes: 0,
+            line_limit,
+        }
+    }
+
     fn add_user_bytes(&mut self, blocks: &[Value]) -> Result<(), String> {
         // Leave the native envelope room for the workdir, IDs, and framing.
-        let remaining =
-            (crate::claude_code::journal::LINE_LIMIT - 4096).saturating_sub(self.user_bytes);
+        let remaining = (self.line_limit - 4096).saturating_sub(self.user_bytes);
         let size =
             super::transcript::bounded_json(std::io::sink(), &blocks, remaining).map_err(|_| {
                 "merged Claude Code user row would exceed the journal line limit".to_owned()

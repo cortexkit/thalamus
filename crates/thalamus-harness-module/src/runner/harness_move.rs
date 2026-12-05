@@ -14,11 +14,13 @@ mod transcript;
 
 use super::{
     agent_data::{durable_reason, reason},
+    host::{CLAUDE_CODE, OPENCODE2},
+    move_hosts::{self, MoveHosts, OpenCodeMove},
     route_session_ref,
     store::message_numbers::{Numbers, Stored},
     Refusal, Runner, SessionRecord,
 };
-use crate::{agent_data::cuts, claude_code, neutral::views::Moved, opencode2, runner_snapshot};
+use crate::{agent_data::cuts, neutral::views::Moved, runner_snapshot};
 #[cfg(test)]
 pub(crate) use app::test_moved_view_receipt;
 pub(crate) use app::{admit, serve_route};
@@ -63,8 +65,8 @@ struct Target {
 impl Direction {
     fn for_target(harness: &str) -> Result<Self, Refusal> {
         match harness {
-            claude_code::HARNESS => Ok(Self::ToClaude),
-            opencode2::HARNESS => Ok(Self::ToOpenCode),
+            CLAUDE_CODE => Ok(Self::ToClaude),
+            OPENCODE2 => Ok(Self::ToOpenCode),
             _ => Err(unsupported(
                 "only OpenCode 2 and Claude Code heads can be translated",
             )),
@@ -73,15 +75,15 @@ impl Direction {
 
     fn target(self) -> &'static str {
         match self {
-            Self::ToClaude => claude_code::HARNESS,
-            Self::ToOpenCode => opencode2::HARNESS,
+            Self::ToClaude => CLAUDE_CODE,
+            Self::ToOpenCode => OPENCODE2,
         }
     }
 
     fn source(self) -> &'static str {
         match self {
-            Self::ToClaude => opencode2::HARNESS,
-            Self::ToOpenCode => claude_code::HARNESS,
+            Self::ToClaude => OPENCODE2,
+            Self::ToOpenCode => CLAUDE_CODE,
         }
     }
 
@@ -203,6 +205,7 @@ enum Destination<'a, W> {
 }
 
 impl<'a, W: Write> Destination<'a, W> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         out: W,
         reference: &'a str,
@@ -211,15 +214,24 @@ impl<'a, W: Write> Destination<'a, W> {
         setup: &Setup,
         list: MoveList,
         claude_cwd: &'a str,
+        hosts: &'a dyn MoveHosts,
     ) -> Result<Self, Refusal> {
         match target.direction {
             Direction::ToClaude => Ok(Self::Claude(
-                mapping::Mapping::default(),
-                Transcript::new(out, target.id, claude_cwd, list),
+                mapping::Mapping::new(hosts.claude_journal_format().line_limit),
+                Transcript::new(out, target.id, claude_cwd, list, hosts),
             )),
             Direction::ToOpenCode => Ok(Self::OpenCode(
-                reverse::Transcript::new(out, reference, target.id, source, &setup.model, list)
-                    .map_err(unavailable)?,
+                reverse::Transcript::new(
+                    out,
+                    reference,
+                    target.id,
+                    source,
+                    &setup.model,
+                    list,
+                    hosts,
+                )
+                .map_err(unavailable)?,
             )),
         }
     }
@@ -379,7 +391,11 @@ impl Runner {
             .read(reference, |tx| state::at_source(tx.tx, reference))
             .unwrap()
             .unwrap();
-        intent.answer(&Files::new(self.move_root().unwrap(), &intent))
+        intent.answer(&Files::new(
+            self.move_root().unwrap(),
+            &intent,
+            self.move_hosts.as_ref(),
+        ))
     }
 
     pub(super) fn is_releasable_harness_source(
@@ -404,7 +420,7 @@ impl Runner {
         else {
             return Ok(());
         };
-        let files = Files::new(self.move_root()?, &intent);
+        let files = Files::new(self.move_root()?, &intent, self.move_hosts.as_ref());
         files.remove_list(&ready.list)?;
         files.clear_staging()?;
         let cut = intent.cut_id();
@@ -474,7 +490,7 @@ impl Runner {
         if intent.direction() != Direction::ToClaude {
             return Ok(());
         }
-        let files = Files::new(self.move_root()?, intent);
+        let files = Files::new(self.move_root()?, intent, self.move_hosts.as_ref());
         let expected = files.file.expect("Claude moves publish a journal");
         if !matches!(content, Some(ContentLocator::ClaudeCode {file, session})
             if *file == expected && *session == intent.native())
@@ -496,10 +512,10 @@ impl Runner {
         Ok(())
     }
 
-    fn move_opencode(&self) -> Result<&opencode2::Opencode2Host, Refusal> {
-        self.hosts
-            .get(opencode2::HARNESS)
-            .and_then(|host| host.opencode2())
+    fn move_opencode(&self) -> Result<&dyn MoveHosts, Refusal> {
+        self.move_hosts
+            .has_opencode2()
+            .then_some(self.move_hosts.as_ref())
             .ok_or_else(|| disabled_target(Direction::ToOpenCode))
     }
 
@@ -523,10 +539,10 @@ impl Runner {
             });
         }
         let limits = match direction {
-            Direction::ToClaude => claude_code::host::model_limits(&model),
+            Direction::ToClaude => self.move_hosts.claude_limits(&model),
             Direction::ToOpenCode => self
                 .move_opencode()?
-                .listed_limits(&model, &source.project_root)
+                .opencode_limits(&model, &source.project_root)
                 .await
                 .map_err(|_| unavailable("the OpenCode 2 model catalog is not available"))?,
         }
@@ -583,7 +599,10 @@ impl Runner {
         };
         if direction == Direction::ToClaude
             && (request.model.provider != "anthropic"
-                || claude_code::host::model_limits(&request.model.open()).is_none())
+                || self
+                    .move_hosts
+                    .claude_limits(&request.model.open())
+                    .is_none())
         {
             return Err(Refusal::new(
                 "invalid_params",
@@ -665,7 +684,7 @@ impl Runner {
             Some(gate) => gate,
             None => self.send_gate(&intent.destination).await,
         };
-        let files = Files::new(root, &intent);
+        let files = Files::new(root, &intent, self.move_hosts.as_ref());
         let ready = match phase {
             Phase::Pending | Phase::Committed => {
                 if app {
@@ -891,6 +910,7 @@ impl Runner {
                     &setup,
                     MoveList::new(floor, messages),
                     &head.session.project_root,
+                    self.move_hosts.as_ref(),
                 )?,
                 numbers.as_ref().copied().unwrap_or(None),
             )
@@ -1037,6 +1057,7 @@ impl Runner {
                     &intent.setup,
                     MoveList::new(floor, messages),
                     intent.claude_project.as_deref().unwrap_or(&intent.folder),
+                    self.move_hosts.as_ref(),
                 )?,
                 numbers.as_ref().copied().unwrap_or(None),
             )
@@ -1210,16 +1231,21 @@ impl Runner {
         if intent.direction() == Direction::ToOpenCode {
             let import = ready.journal.open(&files.staged_file)?;
             published.import_may_have_reached_host = true;
-            reverse::import(self.move_opencode()?, import, intent, ready, || {
-                self.store
-                    .cuts
-                    .db
-                    .with_conn_fenced(|tx| {
-                        state::stage(tx, intent, Phase::Ready, Some(published.clone()))
-                    })
-                    .map_err(unavailable)
-            })
-            .await?;
+            self.move_opencode()?
+                .import_opencode(
+                    import,
+                    &opencode_move(intent, ready),
+                    Box::new(|| {
+                        self.store
+                            .cuts
+                            .db
+                            .with_conn_fenced(|tx| {
+                                state::stage(tx, intent, Phase::Ready, Some(published.clone()))
+                            })
+                            .map_err(unavailable)
+                    }),
+                )
+                .await?;
             #[cfg(test)]
             if std::fs::remove_file(self.move_root()?.join(".test-lose-harness-import-reply"))
                 .is_ok()
@@ -1322,7 +1348,7 @@ impl Runner {
                 None,
             ));
         }
-        let files = Files::new(self.move_root()?, &intent);
+        let files = Files::new(self.move_root()?, &intent, self.move_hosts.as_ref());
         self.remove_translation(reference, &files, &intent, ready.as_ref(), false)
             .await?;
         Ok(json!({"aborted": true}))
@@ -1345,7 +1371,9 @@ impl Runner {
         if let Some(ready) = ready.filter(|ready| {
             ready.import_may_have_reached_host && intent.direction() == Direction::ToOpenCode
         }) {
-            reverse::abort(self.move_opencode()?, intent, ready).await?;
+            self.move_opencode()?
+                .abort_opencode(&opencode_move(intent, ready))
+                .await?;
         }
         let staged_cleanup = files.discard(ready.map(|ready| (&ready.journal, &ready.list)));
         if ready.is_some() {
@@ -1386,6 +1414,19 @@ impl Runner {
             self.store.cuts.gate.lift_hold(&cut, reference);
         }
         Ok(())
+    }
+}
+
+fn opencode_move<'a>(intent: &'a Intent, ready: &'a Ready) -> OpenCodeMove<'a> {
+    let native = intent.native();
+    OpenCodeMove {
+        marker: reverse::marker_id(&native),
+        native,
+        folder: &intent.folder,
+        cut: &ready.cut,
+        tail: &ready.tail.mid,
+        tag_floor: ready.tag_floor,
+        import_may_have_reached_host: ready.import_may_have_reached_host,
     }
 }
 

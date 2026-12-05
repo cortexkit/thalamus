@@ -229,10 +229,7 @@ impl Runner {
                     Ok(head) => head,
                     Err(refusal) => return Ok(Err(refusal)),
                 };
-                if !matches!(
-                    head.session.harness.as_str(),
-                    opencode2::HARNESS | claude_code::HARNESS
-                ) {
+                if !matches!(head.session.harness.as_str(), OPENCODE2 | CLAUDE_CODE) {
                     return Ok(Err(unsupported(
                         "Model Runner moves require an OpenCode 2 or Claude Code source",
                     )));
@@ -300,7 +297,7 @@ impl Runner {
         let mut map_file =
             ExportFile::stage(&record.folder, &record.name()).map_err(unavailable)?;
         let source = source_identity(&head.session);
-        let session = if head.session.harness == opencode2::HARNESS {
+        let session = if head.session.harness == OPENCODE2 {
             let host = self.host_for(&head.session).map_err(unavailable)?;
             let native = if let Some(handle) = &head.session.host {
                 self.require_idle(host, &head.session.key, &handle.id)
@@ -349,6 +346,7 @@ impl Runner {
                 &head.session,
                 &request.model,
                 MoveList::new(floor.unwrap_or(0), spool),
+                self.move_hosts.as_ref(),
             )
             .map_err(unavailable)?
             .for_broca();
@@ -374,7 +372,7 @@ impl Runner {
         export_file.publish(&path).map_err(unavailable)?;
         export::sync_folder(&record.folder);
         Ok(json!({
-            "source": {"harness": opencode2::HARNESS, "session": session, "path": path, "sha256": sha256},
+            "source": {"harness": OPENCODE2, "session": session, "path": path, "sha256": sha256},
             "source_map": {"path": map_path, "sha256": map_sha256},
             "tag_floor": floor,
         }))
