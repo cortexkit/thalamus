@@ -136,6 +136,11 @@ impl Runner {
     /// each host call and checking the records again when it returns.
     pub(super) async fn recover_session_once(&self, session_ref: &str) -> Result<(), Error> {
         let mut _guard = Some(self.lock(session_ref).await);
+        // The destination now owns the chat. Leave the source session frozen for
+        // rollback instead of trying to resume it on its former host.
+        if self.is_committed_move_freeze(session_ref)? {
+            return Ok(());
+        }
         self.host_waiting(session_ref, None)?;
         let Some(mut session) = self
             .store

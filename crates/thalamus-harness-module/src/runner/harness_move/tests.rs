@@ -746,6 +746,85 @@ async fn harness_move_abort_requires_opencode_only_after_import_may_have_reached
 }
 
 #[tokio::test]
+async fn harness_move_recovery_retries_a_pending_source_but_leaves_a_committed_source_frozen() {
+    let (mut f, _, request) = source(false).await;
+    let reference = &request.session_ref;
+    f.runner.set_harness_move_root(f._dir.path().to_path_buf());
+    let (head, intent, _, _) = f
+        .runner
+        .freeze_translation(Direction::ToClaude, &request)
+        .unwrap();
+    let files = Files::new(f._dir.path(), &intent, hosts());
+    let ready = f
+        .runner
+        .stage_translation(&files, &head, reference, &intent)
+        .await
+        .unwrap();
+    f.runner
+        .publish_translation(&head, &files, &intent, &ready)
+        .await
+        .unwrap();
+
+    f.restart();
+    f.runner.recover().await.unwrap();
+    let status = f.runner.recovery_status();
+    let retry = status["pending"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|entry| entry["session_ref"] == *reference)
+        .expect("a pending move's frozen source still retries");
+    assert_eq!(retry["attempts"], 1);
+    assert_eq!(retry["last_error"], "recovery_failed");
+
+    let mut destination = head.session.clone();
+    destination.harness = HARNESS.into();
+    destination.session = intent.route_name();
+    destination.lineage = format!("lin_move_{}", intent.id.simple());
+    destination.host = None;
+    f.runner
+        .store
+        .write(&intent.destination, |tx| {
+            tx.put_session(&destination, f.runner.now())?;
+            assert!(runner_snapshot::take_pending(tx.tx, &intent.destination).unwrap());
+            state::commit(tx.tx, &intent)
+        })
+        .unwrap();
+
+    f.restart();
+    let frozen_source = || {
+        assert!(matches!(
+            f.runner.store.cuts.gate.check(reference),
+            Err(crate::agent_data::freeze::Frozen::Moving(cut)) if cut == intent.cut_id()
+        ));
+        f.runner
+            .store
+            .read(reference, |tx| {
+                let record = tx.session::<Value>()?.expect("the source still exists");
+                let events: i64 = tx.tx.query_row(
+                    "SELECT count(*) FROM harness_runner_event WHERE session_ref=?1",
+                    [reference],
+                    |row| row.get(0),
+                )?;
+                Ok((record, events))
+            })
+            .unwrap()
+    };
+    let before = frozen_source();
+    f.runner.recover().await.unwrap();
+    let status = f.runner.recovery_status();
+    assert!(
+        status["pending"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|entry| entry["session_ref"] != *reference),
+        "a committed move's source must not be retried: {status}"
+    );
+    assert_eq!(frozen_source(), before);
+}
+
+#[tokio::test]
 async fn harness_move_release_erases_only_the_committed_source_and_its_list() {
     use std::sync::atomic::Ordering;
 

@@ -1423,6 +1423,18 @@ impl Runner {
         }
         Ok(())
     }
+
+    pub(super) fn is_committed_move_freeze(&self, reference: &str) -> Result<bool, super::Error> {
+        let Err(crate::agent_data::freeze::Frozen::Moving(cut)) =
+            self.store.cuts.gate.check(reference)
+        else {
+            return Ok(false);
+        };
+        self.store.read(reference, |tx| {
+            Ok(committed_source(tx.tx, reference)?
+                .is_some_and(|(intent, _)| intent.cut_id() == cut))
+        })
+    }
 }
 
 fn opencode_move<'a>(intent: &'a Intent, ready: &'a Ready) -> OpenCodeMove<'a> {
