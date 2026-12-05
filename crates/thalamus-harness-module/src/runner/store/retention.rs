@@ -172,6 +172,9 @@ const CONTENT_TABLES: &[&str] = &[
     // (`Tx::payer_retire`), so erasing them loses no payer row.
     "harness_runner_payer_report",
     "harness_runner_payer_awaiting",
+];
+
+const STREAM_TABLES: &[&str] = &[
     "harness_runner_agent_stream",
     "harness_runner_agent_stream_id",
     "harness_runner_move_stream",
@@ -355,7 +358,9 @@ impl Tx<'_> {
                 |row| row.get::<_, bool>(0),
             )
         };
-        self.erase_content()?;
+        // The new native file still backs up under the same session ref. Keep
+        // its cursor and index so the producer can append a replacing snapshot.
+        self.erase_session_tables_with(&[])?;
         self.erase_held_inbox(native)?;
         for table in [
             "harness_runner_send",
@@ -425,12 +430,16 @@ impl Tx<'_> {
     }
 
     pub fn erase_session_tables(&self) -> rusqlite::Result<()> {
+        self.erase_session_tables_with(STREAM_TABLES)
+    }
+
+    fn erase_session_tables_with(&self, stream_tables: &[&str]) -> rusqlite::Result<()> {
         let began = std::time::Instant::now();
         self.payer_retire()?;
         let payer_ms = began.elapsed().as_millis();
         // Each table's rows deleted and time taken, for the warning below.
         let mut deletes: Vec<(&str, usize, u128)> = Vec::new();
-        for table in CONTENT_TABLES {
+        for table in CONTENT_TABLES.iter().chain(stream_tables) {
             // The removals journal replays this erase onto restored copies of the store,
             // before migrations run; a copy older than a table has nothing in it.
             let exists: bool = self.tx.query_row(
@@ -483,7 +492,12 @@ impl Tx<'_> {
             ("runner_tag_part", "session_id"),
             ("harness_runner_send", "session_ref"),
         ];
-        tables.extend(CONTENT_TABLES.iter().map(|table| (*table, "session_ref")));
+        tables.extend(
+            CONTENT_TABLES
+                .iter()
+                .chain(STREAM_TABLES)
+                .map(|table| (*table, "session_ref")),
+        );
         for (table, key) in tables {
             let exists: bool = self.tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",

@@ -1,10 +1,10 @@
 //! Reading a stream back from Engram: to check a cursor after our store was restored, and
 //! to rebuild a session's missing harness data (`agent_streams.restore`).
-use super::cursor::{Cursor, Cursors, Position, Put, Unconfirmed, WINDOW};
+use super::cursor::{Cursor, Cursors, Partial, Position, Put, Unconfirmed, WINDOW};
 use super::door::{Door, DoorError, Transport, PAYLOAD_CAP};
-use super::frame::{Decoder, Frame, Kind};
+use super::frame::{self, Decoder, Frame, Kind};
 use super::hash;
-use super::sources::Source;
+use super::sources::{Source, SourceError};
 use super::writer::{Outcome, Writer};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -26,14 +26,29 @@ pub(crate) struct ReadBack {
 pub(crate) async fn read_stream<T: Transport + ?Sized>(
     door: &Door<T>,
     container: &str,
-    mut sink: impl FnMut(Frame) -> Result<(), String>,
+    sink: impl FnMut(Frame) -> Result<(), String>,
 ) -> Result<ReadBack, Outcome> {
+    let (read, decoder, _) = read_frames(door, container, sink).await?;
+    decoder
+        .finish()
+        .map_err(|error| Outcome::stop(error.code(), error.to_string()))?;
+    Ok(read)
+}
+
+/// Verify all durable bytes, retaining the incomplete tail and the hash state just
+/// before it. Only cursor recovery may use an incomplete frame.
+async fn read_frames<T: Transport + ?Sized>(
+    door: &Door<T>,
+    container: &str,
+    mut sink: impl FnMut(Frame) -> Result<(), String>,
+) -> Result<(ReadBack, Decoder, hash::State), Outcome> {
     let digest = door
         .digest(container, None)
         .await
         .map_err(|error| Outcome::refused("session.digest", error))?;
     let mut state = hash::from_midstate(&digest.midstate, digest.floor)
         .map_err(|error| Outcome::stop("agent_stream_midstate_invalid", error.to_string()))?;
+    let mut boundary_state = state.clone();
     let mut decoder = Decoder::new(digest.floor);
     let mut from = digest.floor;
     while from < digest.end {
@@ -48,13 +63,20 @@ pub(crate) async fn read_stream<T: Transport + ?Sized>(
                 "a read page made no progress",
             )));
         }
-        state.update(&page.bytes);
         for frame in decoder
             .feed(&page.bytes)
             .map_err(|error| Outcome::stop(error.code(), error.to_string()))?
         {
             sink(frame).map_err(|why| Outcome::stop("agent_stream_replay_refused", why))?;
         }
+        // A newly completed frame ends in this page. Keep a hash there in case
+        // Engram later loses the following, incomplete frame.
+        let boundary = decoder.offset().saturating_sub(from) as usize;
+        if boundary != 0 {
+            state.update(&page.bytes[..boundary]);
+            boundary_state = state.clone();
+        }
+        state.update(&page.bytes[boundary..]);
         from = page.end_offset;
     }
     if state.hex() != digest.digest {
@@ -66,14 +88,15 @@ pub(crate) async fn read_stream<T: Transport + ?Sized>(
             ),
         ));
     }
-    decoder
-        .finish()
-        .map_err(|error| Outcome::stop(error.code(), error.to_string()))?;
-    Ok(ReadBack {
-        end: digest.end,
-        floor: digest.floor,
-        state,
-    })
+    Ok((
+        ReadBack {
+            end: digest.end,
+            floor: digest.floor,
+            state,
+        },
+        decoder,
+        boundary_state,
+    ))
 }
 
 /// What a stream's frames rebuild.
@@ -235,9 +258,8 @@ pub(crate) async fn verify<T: Transport + ?Sized>(
     }
 }
 
-/// Stand the cursor at Engram's end after reading the stream back and verifying it: the
-/// producer's position is rebuilt from the frames, so the next pass sends only what the
-/// harness data holds beyond them.
+/// Stand the cursor at Engram's verified end. Rebuild the producer's position from
+/// complete frames, and recover a partial file frame only if the source still matches.
 pub(crate) async fn reread<T: Transport + ?Sized>(
     writer: &Writer<T>,
     cursor: &mut Cursor,
@@ -248,11 +270,11 @@ pub(crate) async fn reread<T: Transport + ?Sized>(
         Err(error) => return Outcome::refused("session.offsets", error),
     };
     let mut replay = Replay::default();
-    let read = match read_stream(&writer.door, &cursor.container, |frame| replay.apply(frame)).await
-    {
-        Ok(read) => read,
-        Err(outcome) => return outcome,
-    };
+    let (read, decoder, boundary_state) =
+        match read_frames(&writer.door, &cursor.container, |frame| replay.apply(frame)).await {
+            Ok(read) => read,
+            Err(outcome) => return outcome,
+        };
     let since_snapshot = read.end - replay.snapshot_at.unwrap_or(read.floor);
     let (position, puts) = match source {
         Source::File { .. } => {
@@ -294,18 +316,23 @@ pub(crate) async fn reread<T: Transport + ?Sized>(
             )
         }
     };
+    let boundary = decoder.offset();
+    let partial = match recover_partial(source, &position, cursor.partial.as_ref(), decoder).await {
+        Ok(partial) => partial,
+        Err(outcome) => return outcome,
+    };
     let mut next = cursor.clone();
     next.end = read.end;
     next.hash = hash::save(&read.state);
     next.position = position.clone();
     next.unconfirmed = vec![Unconfirmed {
-        end: read.end,
-        hash: next.hash.clone(),
+        end: boundary,
+        hash: hash::save(&boundary_state),
         position,
     }];
     next.cloud = offsets.covered().min(read.end);
     next.forget_uncovered_fill();
-    next.partial = None;
+    next.partial = partial;
     next.retention = None;
     if let Err(error) = writer.cursors.reset(&next, &puts) {
         return Outcome::Retry(DoorError::new(
@@ -317,6 +344,56 @@ pub(crate) async fn reread<T: Transport + ?Sized>(
         "a stream's cursor now stands at Engram's end, read back and verified");
     *cursor = next;
     Outcome::Done
+}
+
+async fn recover_partial(
+    source: &Source,
+    position: &Position,
+    known: Option<&Partial>,
+    decoder: Decoder,
+) -> Result<Option<Partial>, Outcome> {
+    let Err(truncated) = decoder.finish() else {
+        return Ok(None);
+    };
+    let Source::File { path } = source else {
+        return Err(Outcome::stop(truncated.code(), truncated.to_string()));
+    };
+    if decoder.tail().len() < frame::HEADER_LEN {
+        return Err(Outcome::stop(truncated.code(), truncated.to_string()));
+    }
+    let start = decoder.offset();
+    let (kind, len) = frame::parse_header(decoder.tail(), start)
+        .map_err(|error| Outcome::stop(error.code(), error.to_string()))?;
+    if !matches!(kind, Kind::FileAppend | Kind::FileSnapshot) {
+        return Err(Outcome::stop(truncated.code(), truncated.to_string()));
+    }
+    let path = path.clone();
+    let position = position.clone();
+    let partial = tokio::task::spawn_blocking(move || {
+        super::files::recover_partial(
+            &path,
+            &position,
+            start,
+            kind,
+            len,
+            &decoder.tail()[frame::HEADER_LEN..],
+        )
+    })
+    .await
+    .map_err(|error| Outcome::Retry(DoorError::new("unavailable", error.to_string())))?;
+    let partial = partial.and_then(|partial| {
+        if known.is_some_and(|known| known.start == start && known != &partial) {
+            Err(super::files::partial_changed(start))
+        } else {
+            Ok(partial)
+        }
+    });
+    match partial {
+        Ok(partial) => Ok(Some(partial)),
+        Err(SourceError::Busy(why)) => Err(Outcome::Retry(DoorError::new("unavailable", why))),
+        Err(SourceError::Unsupported { code, message }) => Err(Outcome::stop(code, message)),
+        Err(SourceError::MoveFileMissing) => unreachable!("partial recovery does not cover moves"),
+    }
 }
 
 /// Recover the sizes and digests of the versions held at a verified rewind end.

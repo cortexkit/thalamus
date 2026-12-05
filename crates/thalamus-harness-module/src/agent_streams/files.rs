@@ -116,13 +116,7 @@ pub(crate) fn produce(input: Input<'_>) -> Result<Produced, SourceError> {
                 });
             }
         }
-        return Err(SourceError::Unsupported {
-            code: "agent_stream_partial_frame_changed",
-            message: format!(
-                "the file no longer gives the frame partly admitted at {}",
-                partial.start
-            ),
-        });
+        return Err(partial_changed(partial.start));
     }
     if rewritten {
         tracing::warn!(target: "agent_streams", path = %input.path.display(), offset, len,
@@ -181,6 +175,75 @@ pub(crate) fn produce(input: Input<'_>) -> Result<Produced, SourceError> {
         }],
         caught_up,
     })
+}
+
+/// Recover a missing partial marker from the verified bytes Engram already holds.
+/// The frame's header fixes the file range even if new lines have since been appended.
+pub(crate) fn recover_partial(
+    path: &Path,
+    position: &Position,
+    frame_start: u64,
+    kind: Kind,
+    len: u64,
+    admitted: &[u8],
+) -> Result<Partial, SourceError> {
+    let changed = || partial_changed(frame_start);
+    let busy = |error: std::io::Error| SourceError::Busy(error.to_string());
+    let mut file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Err(changed()),
+        Err(error) => return Err(busy(error)),
+    };
+    let start = match (kind, position) {
+        (Kind::FileSnapshot, _) => 0,
+        (Kind::FileAppend, Position::File { offset, prefix, .. }) => {
+            let prefix =
+                hash::load(prefix).map_err(|error| SourceError::Busy(error.to_string()))?;
+            if *offset > file.metadata().map_err(busy)?.len()
+                || whole_digest(&mut file, *offset).map_err(busy)? != prefix.hex()
+            {
+                return Err(changed());
+            }
+            *offset
+        }
+        _ => return Err(changed()),
+    };
+    let Some(end) = start.checked_add(len) else {
+        return Err(changed());
+    };
+    if end > file.metadata().map_err(busy)?.len() || len <= admitted.len() as u64 {
+        return Err(changed());
+    }
+    let mut state = hash::State::default();
+    state.update(&frame::header(kind, len));
+    file.seek(SeekFrom::Start(start)).map_err(busy)?;
+    let mut buffer = vec![0; super::door::PAYLOAD_CAP];
+    let mut left = len;
+    let mut prefix = admitted;
+    while left != 0 {
+        let n = left.min(buffer.len() as u64) as usize;
+        let bytes = &mut buffer[..n];
+        file.read_exact(bytes).map_err(busy)?;
+        let compare = n.min(prefix.len());
+        if bytes[..compare] != prefix[..compare] || (left == n as u64 && bytes[n - 1] != b'\n') {
+            return Err(changed());
+        }
+        prefix = &prefix[compare..];
+        state.update(bytes);
+        left -= n as u64;
+    }
+    Ok(Partial {
+        start: frame_start,
+        len: state.len(),
+        sha256: state.hex(),
+    })
+}
+
+pub(crate) fn partial_changed(start: u64) -> SourceError {
+    SourceError::Unsupported {
+        code: "agent_stream_partial_frame_changed",
+        message: format!("the file no longer gives the frame partly admitted at {start}"),
+    }
 }
 
 fn append_position(

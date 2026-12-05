@@ -258,32 +258,42 @@ impl Cursors {
 
     /// Record a new stream, before its first admit.
     pub(crate) fn create(&self, cursor: &Cursor) -> Result<(), Error> {
-        self.store.with_conn_fenced(|tx| {
-            tx.execute(
-                &format!(
-                    "INSERT INTO {}({COLUMNS}, updated_at_ms)
+        self.store.with_conn_fenced(|tx| self.insert(tx, cursor))?;
+        Ok(())
+    }
+
+    fn insert(&self, tx: &rusqlite::Connection, cursor: &Cursor) -> rusqlite::Result<()> {
+        tx.execute(
+            &format!(
+                "INSERT INTO {}({COLUMNS}, updated_at_ms)
                      VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
-                    self.streams
-                ),
-                params![
-                    cursor.session_ref,
-                    cursor.container,
-                    cursor.harness,
-                    cursor.native_session,
-                    cursor.host_version,
-                    cursor.end as i64,
-                    cursor.hash,
-                    encode(&cursor.position),
-                    encode(&cursor.unconfirmed),
-                    cursor.cloud as i64,
-                    cursor.covered,
-                    cursor.partial.as_ref().map(encode),
-                    cursor.retention.as_ref().map(encode),
-                    crate::now().0 as i64
-                ],
-            )?;
-            Ok(())
-        })?;
+                self.streams
+            ),
+            params![
+                cursor.session_ref,
+                cursor.container,
+                cursor.harness,
+                cursor.native_session,
+                cursor.host_version,
+                cursor.end as i64,
+                cursor.hash,
+                encode(&cursor.position),
+                encode(&cursor.unconfirmed),
+                cursor.cloud as i64,
+                cursor.covered,
+                cursor.partial.as_ref().map(encode),
+                cursor.retention.as_ref().map(encode),
+                crate::now().0 as i64
+            ],
+        )?;
+        if self.fill_end != "NULL" {
+            if let Some(end) = cursor.first_fill_end {
+                tx.execute(
+                    "UPDATE harness_runner_move_stream SET first_fill_end = ?2 WHERE session_ref = ?1",
+                    params![cursor.session_ref, end as i64],
+                )?;
+            }
+        }
         Ok(())
     }
 
@@ -522,7 +532,7 @@ impl Cursors {
             .lock()
             .unwrap_or_else(|p| p.into_inner());
         self.store.with_conn_fenced(|tx| {
-            tx.execute(
+            let updated = tx.execute(
                 &format!(
                     "UPDATE {}
                  SET stream_end = ?2, hash_state = ?3, position = ?4, unconfirmed = ?5,
@@ -544,6 +554,12 @@ impl Cursors {
                     cursor.retention.as_ref().map(encode)
                 ],
             )?;
+            // A runner reset on an older build could remove the row while the
+            // producer still held it in memory. Persist the verified cursor before
+            // the next admit, even if there is no longer a row to update.
+            if updated == 0 {
+                self.insert(tx, cursor)?;
+            }
             tx.execute(
                 &format!("DELETE FROM {} WHERE session_ref = ?1", self.ids),
                 [&cursor.session_ref],

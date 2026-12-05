@@ -328,6 +328,121 @@ async fn harness_move_reset_reopens_an_aborted_destination_and_installs_its_firs
 }
 
 #[tokio::test]
+async fn harness_move_reset_preserves_head_backup_cursor_and_index() {
+    use crate::agent_streams::{
+        cursor::{Cursors, IdChanges, Put},
+        door::Door,
+        producer::{Driver, Head, Heads, LiveHosts, Parts},
+        sources::Source,
+        stand_in::StandInDoor,
+        ContainerNaming, Pacing,
+    };
+    use std::{sync::Mutex, time::Duration};
+
+    struct Destination(Mutex<Head>);
+    #[async_trait::async_trait]
+    impl Heads for Destination {
+        async fn heads(&self) -> Result<Vec<Head>, crate::Error> {
+            Ok(vec![self.0.lock().unwrap().clone()])
+        }
+    }
+
+    let rig = ResetRig::new().await;
+    let (_, _, old_folder) = rig.stage_abort_adopt().await;
+    let old = old_folder.join("keep");
+    fs::write(&old, b"{\"user\":\"before reset\"}\n").unwrap();
+    let heads = Arc::new(Destination(Mutex::new(Head {
+        session_ref: rig.reference.clone(),
+        harness: HARNESS.into(),
+        native: rig.destination.identity.session.clone(),
+        source: Source::File { path: old.clone() },
+        project_root: rig.f._dir.path().display().to_string(),
+        last_activity: 1,
+    })));
+    let door = Arc::new(StandInDoor::uploading());
+    let mut driver = Driver::new(Parts {
+        store: rig.f.store.clone(),
+        door: door.clone(),
+        heads: heads.clone(),
+        hosts: Arc::new(LiveHosts {
+            opencode2: None,
+            claude_code_version: None,
+        }),
+        pacing: Pacing {
+            sweep: Duration::ZERO,
+            ..Pacing::default()
+        },
+        restored: false,
+        naming: ContainerNaming::SessionRef,
+        stops: Arc::new(|_| {}),
+    })
+    .unwrap();
+    driver.settle().await;
+    let before = driver.cursors().load(&rig.reference).unwrap().unwrap();
+    assert!(before.end > 0);
+    let id = "backup-index-entry";
+    for naming in [ContainerNaming::SessionRef, ContainerNaming::Legacy] {
+        let cursors = Cursors::for_naming(rig.f.store.clone(), naming).unwrap();
+        let mut cursor = before.clone();
+        if naming == ContainerNaming::Legacy {
+            cursor.container = crate::agent_streams::container_ref(&rig.reference);
+            cursors.create(&cursor).unwrap();
+        }
+        cursors
+            .admitted(
+                before.end,
+                &cursor,
+                &IdChanges {
+                    put: vec![Put {
+                        id: id.into(),
+                        bytes: 1,
+                        digest: "indexed-digest".into(),
+                    }],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+
+    assert_eq!(rig.reset().await.unwrap()["reset"], true);
+    assert!(!old.exists());
+    for naming in [ContainerNaming::SessionRef, ContainerNaming::Legacy] {
+        let cursors = Cursors::for_naming(rig.f.store.clone(), naming).unwrap();
+        let saved = cursors
+            .load(&rig.reference)
+            .unwrap()
+            .expect("reset removed the backup cursor");
+        assert_eq!(saved.end, before.end);
+        assert_eq!(saved.hash, before.hash);
+        assert!(cursors.ids(&rig.reference).unwrap().contains(id));
+    }
+
+    rig.translate().await.unwrap();
+    rig.adopt().await;
+    let native = Uuid::new_v4().to_string();
+    let new = rig.f._dir.path().join(format!("{native}.jsonl"));
+    let replacement = b"{\"user\":\"after reset!\"}\n";
+    assert_eq!(replacement.len(), b"{\"user\":\"before reset\"}\n".len());
+    fs::write(&new, replacement).unwrap();
+    {
+        let mut head = heads.0.lock().unwrap();
+        head.native = native;
+        head.source = Source::File { path: new };
+    }
+    driver.settle().await;
+    assert_eq!(driver.stopped(&rig.reference), None);
+    let (floor, _) = door.stream(&rig.reference);
+    assert_eq!(floor, before.end);
+    let mut replay = crate::agent_streams::restore::Replay::default();
+    crate::agent_streams::restore::read_stream(&Door::new(door), &rig.reference, |frame| {
+        replay.apply(frame)
+    })
+    .await
+    .unwrap();
+    assert_eq!(replay.file, replacement);
+}
+
+#[tokio::test]
 async fn harness_move_reset_refuses_unproven_or_used_destinations() {
     let rig = ResetRig::new().await;
     let runner = &rig.f.runner;

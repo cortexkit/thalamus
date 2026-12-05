@@ -243,6 +243,11 @@ impl Decoder {
         self.offset
     }
 
+    /// Bytes after the last complete frame, including a partial frame's header.
+    pub(crate) fn tail(&self) -> &[u8] {
+        &self.pending
+    }
+
     /// Confirm the stream ended on a frame boundary.
     pub fn finish(&self) -> Result<(), DecodeError> {
         if self.pending.is_empty() {

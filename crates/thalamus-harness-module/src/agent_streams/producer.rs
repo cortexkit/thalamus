@@ -926,6 +926,12 @@ impl Task {
             }
             match self.streams.get_mut(&head.session_ref) {
                 Some(stream) => {
+                    if matches!((&stream.head.source, &head.source),
+                        (Source::File { path: old }, Source::File { path: new }) if old != new)
+                    {
+                        stream.dirty = true;
+                        stream.full_scan = true;
+                    }
                     stream.head.last_activity = head.last_activity;
                     stream.head.source = head.source;
                 }
@@ -1592,9 +1598,6 @@ impl Task {
                 // Our cursor is behind Engram: verify the stream from Engram's bytes before
                 // anything is admitted. Run on the next round so this one stays short.
                 stream.retry_at = None;
-                if let Some(cursor) = stream.cursor.as_mut() {
-                    cursor.partial = None;
-                }
                 let key = key.to_owned();
                 self.recheck.insert(key.clone());
                 tracing::warn!(target: "agent_streams", session = %key, "Engram holds more of the stream than our store records; reading it back");

@@ -1713,6 +1713,136 @@ async fn a_file_append_resumes_after_restart_even_if_more_lines_arrive() {
 }
 
 #[tokio::test]
+async fn replacement_snapshot_recovers_an_acknowledged_chunk_whose_cursor_write_failed() {
+    check_replacement_after_lost_cursor(AfterLostCursor::Continue).await;
+}
+
+#[tokio::test]
+async fn replacement_snapshot_recovers_an_acknowledged_chunk_after_restart_at_zero() {
+    check_replacement_after_lost_cursor(AfterLostCursor::Restart).await;
+}
+
+#[tokio::test]
+async fn replacement_snapshot_refuses_when_the_partly_admitted_bytes_no_longer_match() {
+    check_replacement_after_lost_cursor(AfterLostCursor::Rewrite).await;
+}
+
+enum AfterLostCursor {
+    Continue,
+    Restart,
+    Rewrite,
+}
+
+async fn check_replacement_after_lost_cursor(after: AfterLostCursor) {
+    struct DropCursorAtAck {
+        door: Arc<StandInDoor>,
+        store: Arc<cortexkit_store::SqliteStore>,
+        enabled: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait::async_trait]
+    impl Transport for DropCursorAtAck {
+        async fn call(&self, method: &str, params: Value) -> Result<Value, DoorError> {
+            let drop_cursor = method == "session.admit"
+                && params["sessionRef"] == MOVE_HEAD
+                && params["bytes"].as_str().unwrap().len() == 2 * door::PAYLOAD_CAP;
+            let ack = self.door.call(method, params).await?;
+            if drop_cursor
+                && self
+                    .enabled
+                    .swap(false, std::sync::atomic::Ordering::SeqCst)
+            {
+                // Older resets could erase the cursor row while the writer still held
+                // it in memory. Commit the bytes, but make recording the new end fail.
+                self.store
+                    .with_conn_fenced(|tx| {
+                        tx.execute(
+                            "DELETE FROM harness_runner_move_stream WHERE session_ref = ?1",
+                            [MOVE_HEAD],
+                        )
+                    })
+                    .unwrap();
+            }
+            Ok(ack)
+        }
+    }
+
+    let rig = rig(StandInDoor::uploading());
+    let old = rig.file_head(MOVE_HEAD, "old.jsonl", 1);
+    append(&old, &[r#"{"message":"superseded"}"#]);
+    let fault = Arc::new(DropCursorAtAck {
+        door: rig.door.clone(),
+        store: rig.store.clone(),
+        enabled: false.into(),
+    });
+    let open =
+        |transport| rig.driver_with_naming(transport, pacing(), false, ContainerNaming::SessionRef);
+    let mut driver = open(fault.clone());
+    driver.settle().await;
+    let before = driver.cursors().load(MOVE_HEAD).unwrap().unwrap();
+    assert_eq!(before.first_fill_end, Some(before.end));
+
+    std::fs::rename(&old, rig.dir.path().join("archived.jsonl")).unwrap();
+    rig.heads.0.lock().unwrap().clear();
+    let new = rig.file_head(MOVE_HEAD, "replacement.jsonl", 2);
+    let line = format!("{{\"message\":\"{}\"}}", "n".repeat(door::PAYLOAD_CAP));
+    append(&new, &[&line, r#"{"replacement_tail":true}"#]);
+    let snapshot = frame::encode(Kind::FileSnapshot, &std::fs::read(&new).unwrap());
+    fault
+        .enabled
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    driver.round().await;
+    assert!(driver.cursors().load(MOVE_HEAD).unwrap().is_none());
+    assert_eq!(driver.cursor(MOVE_HEAD).unwrap().end, before.end);
+    let durable = before.end + door::PAYLOAD_CAP as u64;
+    assert_eq!(
+        rig.door.records(MOVE_HEAD).last(),
+        Some(&(before.end, durable))
+    );
+    let prefix = rig.door.stream(MOVE_HEAD);
+    assert_eq!(
+        &prefix.1[before.end as usize..],
+        &snapshot[..door::PAYLOAD_CAP]
+    );
+
+    if matches!(after, AfterLostCursor::Rewrite) {
+        let changed = line.replacen('n', "z", 1);
+        std::fs::write(&new, format!("{changed}\n{{\"replacement_tail\":true}}\n")).unwrap();
+        driver.settle().await;
+        assert_eq!(
+            driver.stopped(MOVE_HEAD).unwrap().0,
+            "agent_stream_partial_frame_changed"
+        );
+        assert_eq!(rig.door.stream(MOVE_HEAD), prefix);
+        return;
+    }
+
+    if matches!(after, AfterLostCursor::Restart) {
+        drop(driver);
+        driver = open(rig.door.clone());
+    }
+    let later = b"{\"next_turn\":true}\n";
+    append(&new, &[r#"{"next_turn":true}"#]);
+    driver.settle().await;
+    assert_eq!(driver.stopped(MOVE_HEAD), None);
+    let snapshot_end = before.end + snapshot.len() as u64;
+    assert_eq!(
+        rig.door.checkpoints(MOVE_HEAD).get(&before.end),
+        Some(&snapshot_end)
+    );
+    assert!(rig
+        .door
+        .records(MOVE_HEAD)
+        .contains(&(durable, snapshot_end)));
+    let mut expected = snapshot;
+    expected.extend(frame::encode(Kind::FileAppend, later));
+    let saved = driver.cursors().load(MOVE_HEAD).unwrap().unwrap();
+    assert_eq!(saved.end, before.end + expected.len() as u64);
+    assert!(saved.partial.is_none());
+    assert!(rig.door.stream(MOVE_HEAD) == (before.end, expected));
+}
+
+#[tokio::test]
 async fn a_lost_unconfirmed_edit_is_resent_after_engram_rewinds() {
     let session = "record-edit-rewind";
     let (rig, db) = record_rig_with(StandInDoor::new(), session);
