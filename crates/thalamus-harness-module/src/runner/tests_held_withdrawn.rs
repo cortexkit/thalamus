@@ -7,7 +7,7 @@
 //! its inbox the shared inbox.
 use super::{fixture, owner, send, Fixture};
 use crate::runner::{
-    held_ends::{HeldHost, NextHost},
+    held_ends::{HeldHost, NextHost, PromptDisposition},
     stand_in::StandInHost,
     RunRecord, SendRecord,
 };
@@ -15,8 +15,8 @@ use cortexkit_role_llm_runner::run::interrupt_reasons::RUNNER_SHUTDOWN;
 use serde_json::{json, Value};
 use std::sync::{atomic::Ordering, Arc};
 use thalamus_harness::{
-    contract::DeliveryId,
-    ledger::{not_forwarded_causes, NotSentReason, Receipt, ReceiptState},
+    contract::{DeliveryId, LandedVia},
+    ledger::{not_forwarded_causes, LandedEvidence, NotSentReason, Receipt, ReceiptState},
 };
 
 fn key() -> String {
@@ -68,19 +68,23 @@ struct NextServer {
 
 #[async_trait::async_trait]
 impl NextHost for NextServer {
-    async fn withdraw_unstored(&self, session: &str, message: &str) -> Result<bool, String> {
+    async fn withdraw_unstored(
+        &self,
+        session: &str,
+        message: &str,
+    ) -> Result<PromptDisposition, String> {
         if self.fails {
             return Err("the next server didn't answer".into());
         }
         let mut sessions = self.host.sessions.lock().unwrap();
         let Some(session) = sessions.get_mut(session) else {
-            return Ok(false);
+            return Ok(PromptDisposition::Unknown);
         };
         if session.rows.iter().any(|row| row["id"] == message) {
-            return Ok(false);
+            return Ok(PromptDisposition::Stored);
         }
         session.inbox.retain(|(_, id, _)| id != message);
-        Ok(true)
+        Ok(PromptDisposition::Withdrawn)
     }
 }
 
@@ -253,28 +257,99 @@ async fn held_ends_a_parked_prompt_the_stops_sweep_made_unknown_is_withdrawn() {
     assert_eq!(status(&f, "swept").await["delivered"]["as"], "turn");
 }
 
-/// A prompt the ended server had already stored isn't withdrawn: it settles as before,
-/// an unknown outcome, its run ended with the server's.
+/// A prompt the ended server stored before its receipt landed is replayed under the
+/// same run, not handed to the replacement a second time.
 #[tokio::test]
-async fn held_ends_a_stored_prompt_is_not_withdrawn_and_settles_unknown() {
+async fn held_ends_a_stored_prompt_lands_and_resumes_its_original_run() {
+    for swept in [false, true] {
+        let f = held_fixture();
+        *f.host.hold_next_handoff.lock().unwrap() = true;
+        f.call(&owner(), "session.send", send("stored prompt", "stored"))
+            .await
+            .unwrap();
+        let reference = key();
+        f.handover_finished(&reference).await;
+        let stored = stored_send(&f, "stored");
+        let handed = receipt_of(&f, &stored.delivery_id);
+        assert_eq!(handed.state, ReceiptState::HandedToHost);
+        assert_eq!(held_by_host(&f, "stored prompt"), (1, 0));
+        assert_eq!(run(&f, &stored.run_id).state, "pending");
+        if swept {
+            crate::wire::sweep_in_flight(&f.ledger, &Default::default()).unwrap();
+            assert_eq!(
+                receipt_of(&f, &stored.delivery_id).state,
+                ReceiptState::OutcomeUnknown
+            );
+        }
+
+        let ended = end_through(&f, false).await;
+        assert!(ended.is_empty(), "the stored prompt's run ended: {ended:?}");
+        let landed = receipt_of(&f, &stored.delivery_id);
+        assert_eq!(landed.host_metadata, handed.host_metadata);
+        let message = handed.host_metadata.unwrap().message_id;
+        assert_eq!(
+            landed.state,
+            ReceiptState::Landed {
+                via: LandedVia::Native,
+                evidence: LandedEvidence::HostHistory {
+                    message_id: message.clone(),
+                },
+            }
+        );
+        crate::opencode2::land(&f.ledger, &stored.delivery_id, &message.0).unwrap();
+        let after_intake = receipt_of(&f, &stored.delivery_id);
+        assert_eq!(after_intake.state, landed.state);
+        assert_eq!(after_intake.updated_at, landed.updated_at);
+        let cut = run(&f, &stored.run_id);
+        assert_eq!(cut.state, "active");
+        assert!(
+            cut.restart_wait().is_some(),
+            "the run does not await replay"
+        );
+
+        f.host.stop_turn(&f.host.only());
+        let mut guard = Some(f.runner.lock(&reference).await);
+        assert!(!f
+            .runner
+            .try_restart_turn(&reference, &mut guard)
+            .await
+            .unwrap());
+        drop(guard);
+        assert_eq!(f.host.restart_offers.load(Ordering::SeqCst), 1);
+        assert!(run(&f, &stored.run_id).restart_wait().is_none());
+        f.observe(&reference).await;
+        f.host.answer(&f.host.only(), "resumed");
+        f.observe(&reference).await;
+        assert_eq!(run(&f, &stored.run_id).state, "completed");
+        let after = stored_send(&f, "stored");
+        assert_eq!(after.delivery_id, stored.delivery_id);
+        assert_eq!(after.run_id, stored.run_id);
+        assert!(!after.redelivered);
+        assert_eq!(held_by_host(&f, "stored prompt"), (1, 0));
+    }
+}
+
+#[tokio::test]
+async fn held_ends_an_unknown_session_leaves_the_delivery_outcome_unknown() {
     let f = held_fixture();
-    *f.host.hold_next_handoff.lock().unwrap() = true;
-    f.call(&owner(), "session.send", send("stored prompt", "stored"))
-        .await
-        .unwrap();
-    f.handover_finished(&key()).await;
-    let stored = stored_send(&f, "stored");
+    let handed = park_prompt(&f, "unconfirmed prompt", "unconfirmed").await;
+    let session = f.host.only();
+    assert!(f.host.sessions.lock().unwrap().remove(&session).is_some());
+
     let ended = end_through(&f, false).await;
-    assert_eq!(ended, vec![stored.run_id.clone()]);
+    assert_eq!(ended, vec![handed.run_id.clone()]);
     assert_eq!(
-        receipt_of(&f, &stored.delivery_id).state,
+        receipt_of(&f, &handed.delivery_id).state,
         ReceiptState::OutcomeUnknown
     );
-    let after = stored_send(&f, "stored");
-    assert_eq!(after.delivery_id, stored.delivery_id);
+    let after = stored_send(&f, "unconfirmed");
+    assert_eq!(after.delivery_id, handed.delivery_id);
     assert_eq!(after.delivered.unwrap().r#as, "unknown");
-    assert_eq!(run(&f, &stored.run_id).state, "interrupted");
-    assert_eq!(held_by_host(&f, "stored prompt"), (1, 0));
+    assert!(!after.redelivered);
+    let ended = run(&f, &handed.run_id);
+    assert_eq!(ended.state, "interrupted");
+    assert_eq!(ended.reason.as_deref(), Some(RUNNER_SHUTDOWN));
+    assert!(ended.restart.is_none());
 }
 
 /// A next server that can't say whether it holds the prompt proves nothing: the delivery

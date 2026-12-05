@@ -3790,9 +3790,10 @@ impl Host for Opencode2Host {
         if !refused {
             return None;
         }
-        if !ended_runs::withdraw_unstored(&client, &session.0, message)
+        if ended_runs::withdraw_unstored(&client, &session.0, message)
             .await
             .ok()?
+            != crate::runner::held_ends::PromptDisposition::Withdrawn
         {
             return None;
         }
@@ -3809,7 +3810,9 @@ impl Host for Opencode2Host {
             .filter(|attached| attached == session)
             .ok_or("session_not_held")?;
         let client = self.client().await.map_err(|error| error.to_string())?;
-        if !ended_runs::withdraw_unstored(&client, &session.0, message).await? {
+        if ended_runs::withdraw_unstored(&client, &session.0, message).await?
+            != crate::runner::held_ends::PromptDisposition::Withdrawn
+        {
             return Err("prompt_withdrawal_unproven".into());
         }
         Ok(())

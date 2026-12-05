@@ -161,7 +161,8 @@ impl Runner {
     ///   message that comes after its turn's end does;
     /// - a steer joining a run still waiting to start is handed over again, joining it.
     ///
-    /// Only the deliveries this can't prove get the unknown outcome above. Withdrawing
+    /// A stored prompt lands its receipt before the run is considered for replay. Only
+    /// deliveries the next host can't account for get the unknown outcome above. Checking
     /// comes first because a send told `unknown` stays so.
     pub(crate) async fn end_held_runs_through(
         &self,
@@ -180,7 +181,7 @@ impl Runner {
             };
             let _guard = self.lock(&session_ref).await;
             let withdrawn = match next {
-                Some(next) => self.withdraw_unstored(&session_ref, &read, next).await?,
+                Some(next) => self.settle_on_next_host(&session_ref, &read, next).await?,
                 None => BTreeSet::new(),
             };
             ended.extend(self.end_held_session(
@@ -384,11 +385,9 @@ impl Runner {
         Ok(Vec::new())
     }
 
-    /// The deliveries of `session_ref`'s sends still handed to the ended host, or given an
-    /// unknown outcome since it ended, that `next` proves never reached the model
-    /// ([`NextHost::withdraw_unstored`]). A delivery it can't tell about is left out, and
-    /// settles as unknown.
-    async fn withdraw_unstored(
+    /// Land prompts found in the replacement's history and return the deliveries it
+    /// proves never reached the model. Leave unproven deliveries for `settle_handed`.
+    async fn settle_on_next_host(
         &self,
         session_ref: &str,
         session: &SessionRecord,
@@ -401,10 +400,8 @@ impl Runner {
         };
         let sends: Vec<SendRecord> = self.store.snapshot(session_ref, |tx| tx.sends())?;
         for send in sends {
-            let Some(receipt) = self
-                .receipts
-                .record(&DeliveryId(send.delivery_id.clone()))?
-            else {
+            let id = DeliveryId(send.delivery_id.clone());
+            let Some(receipt) = self.receipts.record(&id)? else {
                 continue;
             };
             let Some(ids) = receipt.host_metadata.filter(|_| {
@@ -418,12 +415,17 @@ impl Runner {
                 continue;
             };
             match next.withdraw_unstored(&native, &ids.message_id.0).await {
-                Ok(true) => {
+                Ok(PromptDisposition::Withdrawn) => {
                     tracing::info!(target: "runner", session_ref, send = %send.send_id,
                         "a prompt the ended host never took in was withdrawn; its send is handed over again");
                     withdrawn.insert(send.delivery_id);
                 }
-                Ok(false) => {}
+                Ok(PromptDisposition::Stored) => {
+                    tracing::info!(target: "runner", session_ref, send = %send.send_id,
+                        "the next host holds a prompt the ended host was handed; its receipt lands");
+                    self.land_from_history(&id, ids)?;
+                }
+                Ok(PromptDisposition::Unknown) => {}
                 Err(error) => {
                     tracing::warn!(target: "runner", session_ref, send = %send.send_id, %error,
                         "whether the ended host took a prompt in can't be told; its outcome is unknown");
@@ -431,6 +433,47 @@ impl Runner {
             }
         }
         Ok(withdrawn)
+    }
+
+    /// Land delivery `id`'s receipt because the next host holds its prompt as the message
+    /// `ids` names, recording what the host's own history intake records when it reads
+    /// that message. A receipt already landed, by that intake or earlier, stays as it is,
+    /// so a later read of the same message changes nothing.
+    fn land_from_history(
+        &self,
+        id: &thalamus_harness::contract::DeliveryId,
+        ids: thalamus_harness::ledger::HostDeliveryMetadata,
+    ) -> Result<(), Error> {
+        use thalamus_harness::{
+            contract::LandedVia,
+            ledger::{LandedEvidence, ReceiptState, Timestamp},
+        };
+        let mut ledger = self.ledger.lock().map_err(|_| "ledger mutex poisoned")?;
+        let Some(receipt) = ledger.record(id)? else {
+            return Ok(());
+        };
+        let now = Timestamp(self.now());
+        match receipt.state {
+            ReceiptState::HandedToHost => {
+                ledger.land_named(id, ids, now)?;
+            }
+            ReceiptState::OutcomeUnknown => {
+                ledger.transition(
+                    id,
+                    ReceiptState::Landed {
+                        via: LandedVia::Native,
+                        evidence: LandedEvidence::HostHistory {
+                            message_id: ids.message_id,
+                        },
+                    },
+                    now,
+                )?;
+            }
+            // Landed by the history intake while the next host was asked, or settled
+            // otherwise: receipts only move forward.
+            _ => {}
+        }
+        Ok(())
     }
 
     /// Every delivery of `session_ref`'s sends that is still in flight to a host that has
@@ -472,15 +515,26 @@ impl Runner {
     }
 }
 
-/// What the host that follows an ended one over the same sessions says of a prompt the
-/// ended one was handed ([`Runner::end_held_runs_through`]).
+/// What the replacement host can prove about a prompt handed to the ended host.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum PromptDisposition {
+    /// The prompt was never stored and cannot run later: it was withdrawn or never queued.
+    Withdrawn,
+    /// The host has the prompt under its recorded message ID.
+    Stored,
+    /// The host cannot prove either outcome, for example because it doesn't hold the session.
+    Unknown,
+}
+
+/// The host that follows an ended one over the same sessions.
 #[async_trait::async_trait]
 pub(crate) trait NextHost: Send + Sync {
-    /// Whether message `message` of native session `session` provably never reached the
-    /// model: the host holds no stored message of it, and holds it nowhere to run later
-    /// either, having withdrawn it from where it waited (or never having had it there).
-    /// `false` when the host stored it. An error when that can't be told.
-    async fn withdraw_unstored(&self, session: &str, message: &str) -> Result<bool, String>;
+    /// Probe history and, if the prompt still waits in the inbox, withdraw it.
+    async fn withdraw_unstored(
+        &self,
+        session: &str,
+        message: &str,
+    ) -> Result<PromptDisposition, String>;
 }
 
 /// In the write that ends the runs of an ended host, give `send`, whose delivery

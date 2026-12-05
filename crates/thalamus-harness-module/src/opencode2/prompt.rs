@@ -1,4 +1,5 @@
 use super::*;
+use crate::runner::held_ends::PromptDisposition;
 use thalamus_harness_opencode::http::{ClientError, NotSent};
 
 impl Opencode2Host {
@@ -44,14 +45,14 @@ impl Opencode2Host {
             // Headers settle the POST, but not whether it stored the prompt. Only the
             // shared double-read/withdrawal proof permits retrying without a late run.
             match ended_runs::withdraw_unstored(client, session, message).await {
-                Ok(true) => {
+                Ok(PromptDisposition::Withdrawn) => {
                     return Err(ClientError::NotSent(NotSent {
                         cause: thalamus_harness::ledger::not_forwarded_causes::NOT_FORWARDED,
                         blocking: None,
                         message: Some(error.to_string()),
                     }));
                 }
-                Ok(false) => {}
+                Ok(PromptDisposition::Stored | PromptDisposition::Unknown) => {}
                 Err(proof_error) => {
                     tracing::warn!(target: "opencode2", session, message_id = message, %proof_error,
                         "an answered prompt error could not be proven unforwarded");

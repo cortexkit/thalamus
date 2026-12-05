@@ -2,6 +2,7 @@
 //! and recording that they are still to end ([`super::ending`]).
 
 use super::*;
+use crate::runner::held_ends::{NextHost, PromptDisposition};
 
 /// Withdraw message `message` from the inbox of session `session` on `client`'s server,
 /// where OpenCode 2 keeps a handed prompt until a run takes it, if it waits there.
@@ -60,18 +61,22 @@ pub(super) async fn waits_parked(
 struct NextServer(Arc<Client>);
 
 #[async_trait::async_trait]
-impl crate::runner::held_ends::NextHost for NextServer {
-    async fn withdraw_unstored(&self, session: &str, message: &str) -> Result<bool, String> {
+impl NextHost for NextServer {
+    async fn withdraw_unstored(
+        &self,
+        session: &str,
+        message: &str,
+    ) -> Result<PromptDisposition, String> {
         withdraw_unstored(&self.0, session, message).await
     }
 }
 
-/// Prove a prompt is neither stored nor waiting to run before reporting it not sent.
+/// Find the prompt in history or prove it is neither stored nor waiting to run.
 pub(super) async fn withdraw_unstored(
     client: &Client,
     session: &str,
     message: &str,
-) -> Result<bool, String> {
+) -> Result<PromptDisposition, String> {
     let stored = || async {
         client
             .message(session, message)
@@ -80,22 +85,24 @@ pub(super) async fn withdraw_unstored(
             .map_err(|error| error.to_string())
     };
     if stored().await? {
-        return Ok(false);
+        return Ok(PromptDisposition::Stored);
     }
     // An unknown session cannot prove that the server never stored the prompt.
     let Some(parked) = withdraw_parked(client, session, message)
         .await
         .map_err(|error| error.to_string())?
     else {
-        return Ok(false);
+        return Ok(PromptDisposition::Unknown);
     };
     // Read again once it is withdrawn: anything that woke the session in between,
     // such as a person's attached terminal, would have run the prompt and stored it.
-    let absent = !stored().await?;
-    if absent && parked {
+    if stored().await? {
+        return Ok(PromptDisposition::Stored);
+    }
+    if parked {
         tracing::info!(target: "opencode2", %session, message_id = %message, "withdrew a handed prompt the server never ran");
     }
-    Ok(absent)
+    Ok(PromptDisposition::Withdrawn)
 }
 
 /// The holders folders of the module instances whose endings fail
