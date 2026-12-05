@@ -14,6 +14,7 @@
 //! `host_gone_at_start`, `host_stdin_broken` and `plugin_replaced` are this runner's.
 //! A stop the holder records as requested by the module maps to `runner_shutdown`.
 use super::*;
+use crate::agent_data::freeze::{Frozen, Work};
 use std::collections::BTreeSet;
 use thalamus_holder::record::ExitReason;
 
@@ -180,6 +181,32 @@ impl Runner {
                 continue;
             };
             let _guard = self.lock(&session_ref).await;
+            let _activity = match host {
+                HeldHost::Opencode2 | HeldHost::Opencode2Server { .. } => {
+                    // A move cannot start while we withdraw prompts through the next
+                    // server. If the source is already frozen, leave it unchanged.
+                    match self.store.cuts.gate.enter(&session_ref, Work::Write) {
+                        Ok(activity) => Some(activity),
+                        Err(Frozen::Moving(cut)) => {
+                            let can_withdraw = next.is_some() && read.host.is_some();
+                            match self.frozen_ending_work(&session_ref, can_withdraw) {
+                                Ok(false) => {}
+                                Ok(true) => {
+                                    tracing::warn!(target: "runner", session_ref, session = %read.session, %cut, reason,
+                                    "a frozen session may still have ended-server work; leaving it untouched")
+                                }
+                                Err(error) => {
+                                    tracing::warn!(target: "runner", session_ref, session = %read.session, %cut, reason, %error,
+                                    "could not check a frozen session for ended-server work")
+                                }
+                            }
+                            continue;
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+                HeldHost::PiHead(_) => None,
+            };
             let withdrawn = match next {
                 Some(next) => self.settle_on_next_host(&session_ref, &read, next).await?,
                 None => BTreeSet::new(),
@@ -194,6 +221,31 @@ impl Runner {
             )?);
         }
         Ok(ended)
+    }
+
+    // A move requires no active or pending runs and no undelivered sends. An old
+    // outcome-unknown receipt can still have host metadata after its send settled.
+    fn frozen_ending_work(&self, session_ref: &str, can_withdraw: bool) -> Result<bool, Error> {
+        use thalamus_harness::ledger::ReceiptState;
+        self.store.snapshot(session_ref, |tx| {
+            if !tx.live_runs::<RunRecord>()?.is_empty() {
+                return Ok(true);
+            }
+            for send in tx.sends::<SendRecord>()? {
+                if tx
+                    .delivery_receipt(&send.delivery_id)?
+                    .is_some_and(|receipt| {
+                        receipt.state == ReceiptState::HandedToHost
+                            || (can_withdraw
+                                && receipt.state == ReceiptState::OutcomeUnknown
+                                && receipt.host_metadata.is_some())
+                    })
+                {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        })
     }
 
     /// The holder has proved its private host gone. Unlike a requested park, this

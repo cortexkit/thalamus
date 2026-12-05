@@ -109,6 +109,93 @@ async fn stop_ending_hosts(rig: &Rig) {
     crate::wire::sweep_in_flight(&rig.ledger, &Default::default()).unwrap();
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs OpenCode 2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[cfg(unix)]
+async fn real_opencode2_replaces_a_server_while_an_idle_head_is_frozen() {
+    use std::time::Duration;
+
+    let recording = crate::opencode2::retry_observation::start().await;
+    let rig = Rig::start("opencode2-frozen-head-replacement").await;
+    rig.runner.set_resume_after_restart(false);
+    let mut frozen = rig.binding("ses_frozen");
+    let stamp = frozen.stamp.as_mut().unwrap();
+    stamp.kind = subc_protocol::scope::ScopeKind::Head;
+    stamp.owner_authorized = true;
+    stamp.attributes.agent_id = Some("frozen-head".into());
+    stamp.project_id = Some("frozen-project".into());
+    let first = rig
+        .turn(
+            &frozen,
+            json!({"prompt":"Finish before the move", "send_id":"idle",
+            "model":model(), "plan":plan(&["prefrontal-core"])}),
+        )
+        .await;
+    assert_eq!(first["state"], "completed", "{first}");
+    let frozen_ref = frozen.session_ref().unwrap();
+    crate::runner::agent_data::tests::freeze_opencode2_head(&rig.runner, &frozen_ref);
+    let frozen_events = rig.runner.event_log(&frozen_ref);
+
+    let running = rig.binding("ses_running");
+    let run = started(
+        &rig,
+        &running,
+        json!({"prompt":"SLOW_STREAM before server replacement", "send_id":"running",
+            "model":model(), "plan":plan(&["prefrontal-core"])}),
+    )
+    .await;
+    let native = native_of(&rig, &running);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !recording
+            .rows(&native)
+            .iter()
+            .any(|row| row["event"]["type"] == "session.text.delta")
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the running turn never streamed text");
+    let pid = rig.running.server_pid().await.unwrap();
+    assert!(std::process::Command::new("kill")
+        .args(["-KILL", &pid.to_string()])
+        .status()
+        .unwrap()
+        .success());
+
+    tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            if rig.running.reach_server().await
+                && rig.running.server_pid().await.is_some_and(|new| new != pid)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+    })
+    .await
+    .expect("the replacement server was never handed out");
+    assert!(!ending_recorded(&rig));
+    let status = rig
+        .call(&running, "run.status", json!({"run_id": run}))
+        .await;
+    assert_eq!(status["state"], "interrupted", "{status}");
+    assert_eq!(rig.runner.event_log(&frozen_ref), frozen_events);
+    assert_eq!(
+        rig.runner.check_move_write(&frozen_ref).unwrap_err().code,
+        "session_moving"
+    );
+
+    let next = rig
+        .turn(
+            &running,
+            json!({"prompt":"Answer after replacement", "send_id":"next"}),
+        )
+        .await;
+    assert_eq!(next["state"], "completed", "{next}");
+    rig.running.shutdown().await;
+}
+
 /// A session whose first turn ran, then a prompt the server takes into the inbox without
 /// running it: the session is put on an agent the server doesn't have, so OpenCode leaves
 /// the prompt there, and the runner's pass that would withdraw it is held. Answers the

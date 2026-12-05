@@ -125,6 +125,55 @@ fn prepare_request(reference: &Ref) -> CutRequest {
     request
 }
 
+pub(in crate::runner) fn freeze_opencode2_head(runner: &Runner, session_ref: &str) {
+    runner
+        .freeze_move_sessions(&prepare_request(&Ref::new(
+            "opencode2-session",
+            session_ref,
+        )))
+        .unwrap();
+}
+
+#[tokio::test]
+async fn an_idle_frozen_session_does_not_block_ending_the_shared_server() {
+    use crate::runner::held_ends::{HeldHost, PLUGIN_REPLACED};
+
+    let (f, _, frozen) = idle().await;
+    f.runner.set_resume_after_restart(false);
+    freeze_opencode2_head(&f.runner, &frozen.r#ref);
+    let mut running = owner();
+    running.identity.session = "other-head".into();
+    let reference = running.session_ref().unwrap();
+    assert_ne!(reference, frozen.r#ref);
+    let sent = f
+        .call(&running, ops::SESSION_SEND, send("Keep running", "running"))
+        .await
+        .unwrap();
+    f.handover_finished(&reference).await;
+    f.observe(&reference).await;
+    let run_id = sent["run_id"].as_str().unwrap();
+    let status = async || {
+        f.call(&running, ops::RUN_STATUS, json!({"run_id": run_id}))
+            .await
+            .unwrap()
+    };
+    assert_eq!(status().await["state"], "active");
+
+    let ended = f
+        .runner
+        .end_held_runs(&HeldHost::Opencode2, PLUGIN_REPLACED)
+        .await
+        .unwrap_or_else(|error| panic!("the shared server hand-off failed: {error}"));
+    assert_eq!(ended, [run_id]);
+    let ended_status = status().await;
+    assert_eq!(ended_status["state"], "interrupted");
+    assert_eq!(ended_status["reason"], PLUGIN_REPLACED);
+    assert_eq!(
+        f.runner.check_move_write(&frozen.r#ref).unwrap_err().code,
+        "session_moving"
+    );
+}
+
 #[tokio::test]
 async fn writer_first_prepare_sees_committed_work_and_other_activity_stays_open() {
     let (f, _, reference) = idle().await;

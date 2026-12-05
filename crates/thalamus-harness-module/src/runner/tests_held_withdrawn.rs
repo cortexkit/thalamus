@@ -369,6 +369,39 @@ async fn held_ends_a_withdrawal_the_next_server_cant_answer_settles_unknown() {
     assert_eq!(run(&f, &parked.run_id).state, "interrupted");
 }
 
+#[tokio::test]
+async fn held_ends_does_not_withdraw_a_frozen_heads_old_unknown_receipt() {
+    use crate::runner::store::harness_content::ContentLocator;
+
+    let f = held_fixture();
+    let parked = park_prompt(&f, "unknown prompt", "unknown").await;
+    assert_eq!(end_through(&f, true).await, [parked.run_id.clone()]);
+    assert_eq!(
+        stored_send(&f, "unknown").delivered.unwrap().r#as,
+        "unknown"
+    );
+
+    let reference = key();
+    let mut head = f.runner.session(&reference).unwrap().unwrap();
+    head.launch.agent = Some("frozen-head".into());
+    head.content = Some(ContentLocator::Opencode2 {
+        session: f.host.only(),
+        server: "stand-in-server".into(),
+    });
+    f.runner
+        .store
+        .write(&reference, |tx| tx.put_session(&head, f.runner.now()))
+        .unwrap();
+    super::agent_data::tests::freeze_opencode2_head(&f.runner, &reference);
+
+    assert!(end_through(&f, false).await.is_empty());
+    assert_eq!(held_by_host(&f, "unknown prompt"), (0, 1));
+    assert_eq!(
+        receipt_of(&f, &parked.delivery_id).state,
+        ReceiptState::OutcomeUnknown
+    );
+}
+
 /// A prompt withdrawn after it was already handed over again reads `not_delivered`: a send
 /// goes again once.
 #[tokio::test]
