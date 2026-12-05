@@ -801,15 +801,20 @@ function signedReasoning(part: Part, provider: string): boolean {
   return (typeof state?.signature === "string" && state.signature.trim() !== "") || typeof state?.redactedData === "string";
 }
 
-// Whether reasoning part `part` is a thinking block `provider` ended without a signature
-// (a failed or cut reply), recorded under the request's own provider key with an
-// explicitly empty one. OpenCode 2.4.4 left such a block out of every later request;
-// 2.4.5 sends it back as thinking with an empty signature on every provider id served
-// through its Anthropic adapter, not only `anthropic`.
-function emptySignature(part: Part, provider: string): boolean {
-  const state = (part as { providerMetadata?: Record<string, Record<string, unknown> | undefined> })
-    .providerMetadata?.[provider];
-  return typeof state?.signature === "string" && state.signature.trim() === "" && !signedReasoning(part, provider);
+// Whether reasoning part `part` is a thinking block that ended without a signature (a
+// failed or cut reply), recorded with an explicitly empty one. OpenCode keys that record
+// by its API's metadata key, not by the request's provider id: a custom provider id
+// served through its Anthropic adapter records it under `anthropic`. OpenCode 2.4.4 left
+// such a block out of every later request; 2.4.5 sends it back as thinking with an empty
+// signature on every provider id served through that adapter. A part signed, redacted or
+// encrypted under any key is never this.
+function emptySignature(part: Part): boolean {
+  const reasoning = part as { encrypted?: unknown; providerMetadata?: Record<string, Record<string, unknown> | undefined> };
+  if (typeof reasoning.encrypted === "string" && reasoning.encrypted !== "") return false;
+  const states = Object.values(reasoning.providerMetadata ?? {});
+  const signed = states.some((state) =>
+    (typeof state?.signature === "string" && state.signature.trim() !== "") || typeof state?.redactedData === "string");
+  return !signed && states.some((state) => typeof state?.signature === "string" && state.signature.trim() === "");
 }
 
 /**
@@ -822,11 +827,11 @@ function emptySignature(part: Part, provider: string): boolean {
  * it anyway. An assistant message left with nothing is left out with it. Reasoning takes
  * no part number, so numbering is unchanged.
  *
- * A request to any other provider leaves out only the reasoning that provider recorded
- * with an explicitly empty signature: a provider id served through OpenCode's Anthropic
- * adapter (a company gateway, say) would otherwise get it back as unsigned thinking from
- * OpenCode 2.4.5 on, and leaving it out keeps the bytes 2.4.4 sent. Every other part,
- * including another model's reasoning, keeps OpenCode's own handling.
+ * A request to any other provider leaves out only reasoning recorded with an explicitly
+ * empty signature: a provider id served through OpenCode's Anthropic adapter (a company
+ * gateway, say) would otherwise get it back as unsigned thinking from OpenCode 2.4.5 on,
+ * and leaving it out keeps the bytes 2.4.4 sent. Every other part, including another
+ * model's signed or unsigned reasoning, keeps OpenCode's own handling.
  *
  * Applied to every message a request renders: the whole request when it is rendered in
  * full, and only the appended tail when it is joined to a kept one, whose own messages
@@ -836,7 +841,7 @@ export function withoutUnsignedReasoning(messages: readonly Message[], provider:
   if (provider === undefined) return messages;
   const keep = provider === "anthropic"
     ? (part: Part) => part.type !== "reasoning" || signedReasoning(part, provider)
-    : (part: Part) => part.type !== "reasoning" || !emptySignature(part, provider);
+    : (part: Part) => part.type !== "reasoning" || !emptySignature(part);
   let changed = false;
   const out: Message[] = [];
   for (const message of messages) {

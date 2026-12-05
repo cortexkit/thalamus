@@ -591,32 +591,44 @@ test("an Anthropic request carries only reasoning Anthropic signed", () => {
     { id: "msg_a", role: "assistant", content: [signed, redacted, { type: "text", text: "ok" }] },
     { role: "user", content: [{ type: "text", text: "again" }] },
   ]);
-  // Other providers keep OpenCode's own handling, and nothing to leave out returns the same array.
-  assert.equal(withoutUnsignedReasoning(messages, "openai"), messages);
+  // Other providers keep OpenCode's own handling, apart from reasoning recorded with an
+  // empty signature; nothing to leave out returns the same array.
+  assert.deepEqual(JSON.parse(JSON.stringify(withoutUnsignedReasoning(messages, "openai"))), [
+    { role: "user", content: [{ type: "text", text: "hi" }] },
+    { id: "msg_a", role: "assistant", content: [signed, redacted, foreign, { type: "text", text: "ok" }] },
+    { id: "msg_b", role: "assistant", content: [foreign] },
+    { role: "user", content: [{ type: "text", text: "again" }] },
+  ]);
+  const forOpenai = withoutUnsignedReasoning(messages, "openai");
+  assert.equal(withoutUnsignedReasoning(forOpenai, "openai"), forOpenai);
   const clean = withoutUnsignedReasoning(messages, "anthropic");
   assert.equal(withoutUnsignedReasoning(clean, "anthropic"), clean);
 });
 
 // OpenCode 2.4.5 sends a thinking block that ended unsigned back with an empty signature
 // on every provider id its Anthropic adapter serves; 2.4.4 left it out. Such a provider
-// gets the 2.4.4 bytes: only the reasoning it recorded with an empty signature goes.
-test("another provider leaves out only its own reasoning recorded with an empty signature", () => {
-  const ended = { type: "reasoning", text: "cut short", providerMetadata: { gateway: { signature: "" } } };
-  const signed = { type: "reasoning", text: "kept", providerMetadata: { gateway: { signature: "sig" } } };
+// gets the 2.4.4 bytes: only reasoning recorded with an empty signature goes. OpenCode
+// records it under its API's metadata key (`anthropic`), not the provider id: `ended` is
+// the part a real OpenCode 2.4.5 hands the hook for a custom provider id `claude`.
+test("another provider leaves out only reasoning recorded with an empty signature", () => {
+  const ended = { type: "reasoning", text: "cut short", providerMetadata: { anthropic: { signature: "" } } };
+  const endedOwnKey = { type: "reasoning", text: "cut short too", providerMetadata: { claude: { signature: "" } } };
+  const signed = { type: "reasoning", text: "kept", providerMetadata: { anthropic: { signature: "sig" } } };
+  const redacted = { type: "reasoning", text: "", providerMetadata: { anthropic: { signature: "", redactedData: "r" } } };
+  const encrypted = { type: "reasoning", text: "e", encrypted: "blob", providerMetadata: { anthropic: { signature: "" } } };
   const plain = { type: "reasoning", text: "no signature recorded" };
-  const anthropics = { type: "reasoning", text: "another model's", providerMetadata: { anthropic: { signature: "" } } };
   const messages = fake<Message[]>([
     { role: "user", content: [{ type: "text", text: "hi" }] },
-    { id: "msg_a", role: "assistant", content: [ended, signed, plain, anthropics, { type: "text", text: "ok" }] },
+    { id: "msg_a", role: "assistant", content: [ended, endedOwnKey, signed, redacted, encrypted, plain, { type: "text", text: "ok" }] },
     { id: "msg_b", role: "assistant", content: [ended] },
     { role: "user", content: [{ type: "text", text: "again" }] },
   ]);
-  assert.deepEqual(JSON.parse(JSON.stringify(withoutUnsignedReasoning(messages, "gateway"))), [
+  assert.deepEqual(JSON.parse(JSON.stringify(withoutUnsignedReasoning(messages, "claude"))), [
     { role: "user", content: [{ type: "text", text: "hi" }] },
-    { id: "msg_a", role: "assistant", content: [signed, plain, anthropics, { type: "text", text: "ok" }] },
+    { id: "msg_a", role: "assistant", content: [signed, redacted, encrypted, plain, { type: "text", text: "ok" }] },
     { role: "user", content: [{ type: "text", text: "again" }] },
   ]);
-  const clean = withoutUnsignedReasoning(messages, "gateway");
-  assert.equal(withoutUnsignedReasoning(clean, "gateway"), clean);
+  const clean = withoutUnsignedReasoning(messages, "claude");
+  assert.equal(withoutUnsignedReasoning(clean, "claude"), clean);
   assert.equal(withoutUnsignedReasoning(messages, undefined), messages);
 });
