@@ -32,6 +32,7 @@ successful reply is `{"result": ...}`; a refusal is an error frame whose body is
 | `ck-thalamus-harness restore-agents --connection <connection-file> [--session <session-ref>]... [--dry-run]` | Ask the running module to rebuild missing harness data from agent streams as an unscoped operator (§4). |
 | `ck-thalamus-harness harness-move translate --subc <connection-file> --session-ref <ref> --to <harness> --model <[provider/]id> [--session-name <name>] [--through-mid <mid>] [--dry-run]` | Translate an idle head on the running module (§4). `<harness>` is `claude-code` or `opencode2`; an unqualified model id uses `anthropic`. Pass Prefrontal's prepared `session_id` as `--session-name` for Claude Code only. For a real move, pass the newest source message id recorded at `/ctx-wrapup` as `--through-mid`; a preview may omit it. |
 | `ck-thalamus-harness harness-move abort --subc <connection-file> --session-ref <ref>` | Ask the running module to remove the pending translation and lift the source freeze (§4). |
+| `ck-thalamus-harness harness-move reset-destination --subc <connection-file> --session-ref <destination-ref> --source-ref <source-ref>` | Set aside an unused Claude Code destination admitted after its move was canceled (§4). |
 | `ck-thalamus-harness reclaim-lines --data <module data folder> [--dry-run]` | Delete the dead history lines of every live session in the stopped module's store, then compact the file (§3.4). |
 
 Exactly one command is accepted. The whole argument list is parsed first, so an
@@ -570,6 +571,17 @@ owner calls `session.release` on that source. The runner erases the released his
 after billing has read it, and removes the move list. The live destination is unaffected.
 Host start and adoption refuse `harness_move_plan_mismatch` if the destination plan
 names a different model or compaction preset than the move-in request.
+
+If the move was aborted just before Prefrontal admitted a fresh destination, call
+`harness_move.reset_destination` with `{session_ref, source_ref}` as an unscoped
+operator. It requires the unreleased local OpenCode 2 source and the destination's
+waiting first view, staged before any send. It refuses a pending or consumed import,
+an installed view, or evidence that the destination sent a model request, reported
+usage, or stored a model reply. It stops the host, ends open runs as interrupted, and
+sets aside the native folder under the module's private `harness-move-reset/` directory.
+It removes the destination's runner and compaction state without retiring its ref. The
+waiting view is left in `moved-views/`: translate under the same name again, then have
+Prefrontal start and adopt it. A repeated reset before translating again reports `already reset`.
 
 `scenario.copy` (mutate) takes `{session}`, the native id of an idle session on the
 shared OpenCode 2 server. It admits the same unscoped operator as

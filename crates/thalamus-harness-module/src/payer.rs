@@ -188,6 +188,20 @@ impl Payer {
         &self.store
     }
 
+    pub(crate) fn has_session_records(
+        &self,
+        harness: &str,
+        native: &str,
+    ) -> Result<bool, crate::Error> {
+        Ok(self.store.with_read(|conn| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM payer_record WHERE harness=?1 AND session=?2)",
+                rusqlite::params![harness, native],
+                |row| row.get(0),
+            )
+        })?)
+    }
+
     /// Record the clean stop in the restore check's sidecar.
     pub(crate) fn close(&self) -> Result<(), crate::Error> {
         Ok(self.high_water.close()?)

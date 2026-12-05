@@ -2156,6 +2156,11 @@ impl Journal {
             .is_some_and(|request| self.replies.contains_key(request))
     }
 
+    /// A reply from the model, not an API error written locally by the host.
+    pub(crate) fn has_model_reply(&self) -> bool {
+        !self.assistant_rows.is_empty()
+    }
+
     /// Whether Claude Code wrote any compaction boundary in this session. Only after one
     /// can a request's first message start with a marker of its own.
     pub fn wrote_boundary(&self) -> bool {

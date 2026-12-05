@@ -236,7 +236,7 @@ pub const COMMANDS: &[HelpCommand] = &[
     },
     HelpCommand {
         name: crate::harness_move_command::SUBCOMMAND,
-        summary: "Translate or abort a harness move via the running module (prints JSON reply).",
+        summary: "Translate, abort or reset a harness move via the running module (prints JSON reply).",
         synopsis: &["harness-move <subcommand> [options]"],
         options: &[],
         subcommands: &[
@@ -262,6 +262,17 @@ pub const COMMANDS: &[HelpCommand] = &[
                 options: &[
                     HelpOption { spec: "--subc <connection-file>", description: "The daemon connection file." },
                     HelpOption { spec: "--session-ref <ref>", description: "The session reference whose move to abort." },
+                    HELP_FLAG,
+                ],
+            },
+            HelpSubcommand {
+                name: "reset-destination",
+                summary: "Reset an unused destination left by an aborted harness move.",
+                synopsis: "harness-move reset-destination --subc <connection-file> --session-ref <ref> --source-ref <ref>",
+                options: &[
+                    HelpOption { spec: "--subc <connection-file>", description: "The daemon connection file." },
+                    HelpOption { spec: "--session-ref <ref>", description: "The abandoned destination's session reference." },
+                    HelpOption { spec: "--source-ref <ref>", description: "The matching source session reference." },
                     HELP_FLAG,
                 ],
             },

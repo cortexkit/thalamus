@@ -342,6 +342,60 @@ impl Tx<'_> {
         self.tx.execute("DELETE FROM harness_adapter_checkpoint WHERE session=?1 AND adapter LIKE 'native-held:%'", [session_id])?;
         Ok(())
     }
+    /// Remove an unused move destination without retiring the ref or its native id.
+    /// Bump the generation so a writer opened by the discarded instance stays stale.
+    pub(in crate::runner) fn remove_empty_move_destination(
+        &self,
+        native: &str,
+    ) -> rusqlite::Result<()> {
+        let table_exists = |name| {
+            self.tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+                [name],
+                |row| row.get::<_, bool>(0),
+            )
+        };
+        self.erase_content()?;
+        self.erase_held_inbox(native)?;
+        for table in [
+            "harness_runner_send",
+            "harness_compaction_state",
+            "harness_compaction_setup",
+        ] {
+            if table_exists(table)? {
+                self.tx.execute(
+                    &format!("DELETE FROM {table} WHERE session_ref=?1"),
+                    [self.session_ref],
+                )?;
+            }
+        }
+        for table in ["harness_shim_message", "harness_shim_cursor"] {
+            self.tx
+                .execute(&format!("DELETE FROM {table} WHERE session=?1"), [native])?;
+        }
+        // A re-admitted head can receive the same send id again. The old delivery
+        // must not replay even if both admissions used the same lineage number.
+        let prefix = format!("{}{}", super::super::DELIVERY_PREFIX, self.session_ref);
+        let ids = params![format!("{prefix}:"), format!("{prefix};")];
+        if table_exists("harness_emulated_steer")? {
+            self.tx.execute(
+                "DELETE FROM harness_emulated_steer WHERE delivery_id>=?1 AND delivery_id<?2",
+                ids,
+            )?;
+        }
+        self.tx
+            .execute("DELETE FROM harness_delivery WHERE id>=?1 AND id<?2", ids)?;
+        self.change_session_record(
+            self.session_ref,
+            "DELETE FROM harness_runner_session WHERE session_ref=?1",
+            &[],
+        )?;
+        self.tx.execute("INSERT INTO runner_retention VALUES (?1,1,0) ON CONFLICT(session) DO UPDATE SET generation=generation+1 WHERE retired=0", [self.session_ref])?;
+        self.lifetime_changed.set(true);
+        *self.native_session.borrow_mut() = Some(None);
+        self.reclaim_retired_parts()
+    }
+
     pub fn cleanup_started(&self, lineage: &str) -> rusqlite::Result<bool> {
         self.tx.query_row("SELECT EXISTS(SELECT 1 FROM harness_runner_cleanup WHERE session_ref=?1 AND lineage=?2)", params![self.session_ref, lineage], |r| r.get(0))
     }

@@ -5,6 +5,7 @@ mod broca;
 mod files;
 mod mapping;
 mod move_in;
+mod reset;
 mod reverse;
 mod spool;
 mod state;
@@ -46,6 +47,7 @@ pub(crate) const ABORT: &str = "harness_move.abort";
 pub(crate) const FREEZE: &str = "harness_move.freeze";
 pub(crate) const LIST_PAGE: &str = "harness_move.list_page";
 pub(crate) const INSTALL_VIEW: &str = "harness_move.install_view";
+pub(crate) const RESET_DESTINATION: &str = "harness_move.reset_destination";
 const SOURCE_PAGE: usize = 16;
 const SOURCE_PAGE_BYTES: usize = 64 * 1024 * 1024;
 const STAGING_BUDGET: std::time::Duration = std::time::Duration::from_secs(300);
@@ -137,6 +139,7 @@ pub(crate) fn operation(bytes: &[u8]) -> Option<&'static str> {
         FREEZE => Some(FREEZE),
         LIST_PAGE => Some(LIST_PAGE),
         INSTALL_VIEW => Some(INSTALL_VIEW),
+        RESET_DESTINATION => Some(RESET_DESTINATION),
         _ => None,
     }
 }
@@ -157,6 +160,11 @@ async fn serve_operator(runner: &Runner, bytes: &[u8]) -> Result<Value, Refusal>
         ABORT => {
             runner
                 .abort_translation(serde_json::from_value(body.params).map_err(invalid)?)
+                .await
+        }
+        RESET_DESTINATION => {
+            runner
+                .reset_destination(serde_json::from_value(body.params).map_err(invalid)?)
                 .await
         }
         _ => Err(invalid("unknown harness_move method")),

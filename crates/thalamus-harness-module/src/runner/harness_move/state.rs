@@ -287,6 +287,16 @@ fn claude_destination(tx: &Connection, reference: &str) -> rusqlite::Result<Opti
     .optional()
 }
 
+pub(super) fn claude_reset_has_import(tx: &Connection, reference: &str) -> rusqlite::Result<bool> {
+    Ok(claude_destination(tx, reference)?.is_some()
+        || crate::agent_data::receive::admission(tx, reference)?.is_some()
+        || tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM harness_runner_pending_import WHERE session_ref=?1)",
+            [reference],
+            |row| row.get::<_, bool>(0),
+        )?)
+}
+
 pub(super) fn destination_held(
     tx: &Connection,
     direction: Direction,

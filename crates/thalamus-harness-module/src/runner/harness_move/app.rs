@@ -1,7 +1,7 @@
 use super::{
     durable_reason, invalid, source_ref, state, unavailable, Body, Files, Intent, Phase, Ready,
     Refusal, Runner, SessionRecord, Value, ABORT, CLAUDE_CODE, FREEZE, INSTALL_VIEW, LIST_PAGE,
-    OPENCODE2, TRANSLATE,
+    OPENCODE2, RESET_DESTINATION, TRANSLATE,
 };
 use crate::{moved_view, runner::Binding};
 use base64::{engine::general_purpose::STANDARD, Engine};
@@ -45,7 +45,7 @@ pub(crate) fn admit(
             "provider_mismatch",
         ));
     }
-    if matches!(method, TRANSLATE | ABORT) {
+    if matches!(method, TRANSLATE | ABORT | RESET_DESTINATION) {
         return crate::agent_streams::admit_operator(method, principal, scoped)
             .map(|()| Route::Operator)
             .map_err(|(code, message)| Refusal::new(code, &message, None));

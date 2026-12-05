@@ -100,6 +100,13 @@ pub(crate) fn manifest_with_harnesses(
                     ),
                 },
                 ManagementOperation {
+                    name: crate::runner::harness_move::RESET_DESTINATION.into(),
+                    kind: ManagementOperationKind::Mutate,
+                    description: Some(
+                        "Set aside an unused Claude Code chat admitted after its move was canceled, so the move can be retried.".into(),
+                    ),
+                },
+                ManagementOperation {
                     name: crate::scenario_copy::OPERATION.into(),
                     kind: ManagementOperationKind::Mutate,
                     description: Some(
@@ -123,6 +130,8 @@ pub(crate) fn manifest_with_harnesses(
         .expect("harness translation has a declared operation and a valid title")
         .operation_title(crate::runner::harness_move::ABORT, "Cancel a chat move")
         .expect("harness move cancellation has a declared operation and a valid title")
+        .operation_title(crate::runner::harness_move::RESET_DESTINATION, "Reset an empty chat move destination")
+        .expect("harness move reset has a declared operation and a valid title")
         .operation_title(crate::scenario_copy::OPERATION, "Copy an OpenCode chat")
         .expect("scenario copying has a declared operation and a valid title")
         // A Lucide icon name; the apps show a generic icon if they don't know it.

@@ -16,6 +16,7 @@ use crate::runner_assembly::test_move_hosts as hosts;
 use std::collections::BTreeMap;
 
 mod app_flow;
+mod reset;
 
 fn user(text: &str) -> Value {
     json!({"type":"user", "text":text, "time":{"created":1000}})
@@ -430,8 +431,11 @@ fn harness_move_management_binds_modules_to_the_old_chat_and_keeps_the_operator_
     let unrelated = Principal::Reserved {
         module_id: "some-module".into(),
     };
-    for method in [TRANSLATE, ABORT] {
-        assert!(admit(method, Some(&Principal::Direct), false, None).is_ok());
+    for method in [TRANSLATE, ABORT, RESET_DESTINATION] {
+        assert!(matches!(
+            admit(method, Some(&Principal::Direct), false, None),
+            Ok(app::Route::Operator)
+        ));
         assert_eq!(
             admit(method, Some(&Principal::Direct), true, Some(&binding))
                 .unwrap_err()
@@ -449,7 +453,7 @@ fn harness_move_management_binds_modules_to_the_old_chat_and_keeps_the_operator_
             "caller_forbidden"
         );
     }
-    for method in [FREEZE, TRANSLATE, INSTALL_VIEW, ABORT] {
+    for method in [FREEZE, TRANSLATE, INSTALL_VIEW, ABORT, RESET_DESTINATION] {
         assert!(
             matches!(admit(method, Some(prefrontal), true, Some(&binding)), Ok(app::Route::Session(reference)) if reference == binding.session_ref().unwrap())
         );
@@ -467,6 +471,10 @@ fn harness_move_management_binds_modules_to_the_old_chat_and_keeps_the_operator_
     assert_eq!(
         operation(br#"{"method":"harness_move.abort","params":{}}"#),
         Some(ABORT)
+    );
+    assert_eq!(
+        operation(br#"{"method":"harness_move.reset_destination","params":{}}"#),
+        Some(RESET_DESTINATION)
     );
 }
 

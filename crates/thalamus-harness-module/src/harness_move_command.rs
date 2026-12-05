@@ -9,12 +9,13 @@ use serde_json::{json, Value};
 use subc_client_rs::{CallError, CallOptions, ConsumerOptions, SubcConsumer};
 use subc_protocol::{BindIdentity, RouteTarget};
 
-use crate::runner::harness_move::{ABORT, TRANSLATE};
+use crate::runner::harness_move::{ABORT, RESET_DESTINATION, TRANSLATE};
 
 pub const SUBCOMMAND: &str = "harness-move";
 
 const USAGE: &str = "ck-thalamus-harness harness-move translate --subc <connection-file> --session-ref <ref> --to claude-code|opencode2 --model <[provider/]id> [--session-name <name>] [--through-mid <mid>] [--dry-run]\n\
-    ck-thalamus-harness harness-move abort --subc <connection-file> --session-ref <ref>";
+    ck-thalamus-harness harness-move abort --subc <connection-file> --session-ref <ref>\n\
+    ck-thalamus-harness harness-move reset-destination --subc <connection-file> --session-ref <ref> --source-ref <ref>";
 
 // Translations, like restores, may read a long history before answering.
 const CALL_TIMEOUT: Duration = Duration::from_secs(30 * 60);
@@ -28,9 +29,10 @@ struct Args {
 fn parse(args: Vec<OsString>) -> Result<Args, String> {
     let mut args = args.into_iter();
     let first = args.next();
-    let (translate, sub) = match first.as_deref().and_then(|action| action.to_str()) {
-        Some("translate") => (true, "translate"),
-        Some("abort") => (false, "abort"),
+    let (method, sub) = match first.as_deref().and_then(|action| action.to_str()) {
+        Some("translate") => (TRANSLATE, "translate"),
+        Some("abort") => (ABORT, "abort"),
+        Some("reset-destination") => (RESET_DESTINATION, "reset-destination"),
         _ => {
             let received = first
                 .as_ref()
@@ -38,21 +40,23 @@ fn parse(args: Vec<OsString>) -> Result<Args, String> {
                 .unwrap_or_default();
             if received.is_empty() {
                 return Err(format!(
-                    "expected translate or abort\n{USAGE}\n{}",
+                    "expected translate, abort or reset-destination\n{USAGE}\n{}",
                     crate::cli::try_help(SUBCOMMAND)
                 ));
             } else {
                 return Err(format!(
-                    "unknown action {received}: expected translate or abort\n{USAGE}\n{}",
+                    "unknown action {received}: expected translate, abort or reset-destination\n{USAGE}\n{}",
                     crate::cli::try_help(SUBCOMMAND)
                 ));
             }
         }
     };
     let try_here = || crate::cli::try_subcommand(SUBCOMMAND, sub);
+    let translate = method == TRANSLATE;
     let (mut connection, mut session_ref, mut to, mut model, mut through_mid) =
         (None, None, None, None, None);
     let mut session_name = None;
+    let mut source_ref = None;
     let mut dry_run = false;
     while let Some(arg) = args.next() {
         let flag = arg.to_string_lossy();
@@ -69,6 +73,9 @@ fn parse(args: Vec<OsString>) -> Result<Args, String> {
         match flag.as_ref() {
             "--subc" if connection.is_none() => connection = Some(PathBuf::from(value()?)),
             "--session-ref" if session_ref.is_none() => session_ref = Some(text()?),
+            "--source-ref" if method == RESET_DESTINATION && source_ref.is_none() => {
+                source_ref = Some(text()?)
+            }
             "--to" if translate && to.is_none() => to = Some(text()?),
             "--model" if translate && model.is_none() => model = Some(text()?),
             "--session-name" if translate && session_name.is_none() => session_name = Some(text()?),
@@ -137,6 +144,12 @@ fn parse(args: Vec<OsString>) -> Result<Args, String> {
             params["dry_run"] = json!(true);
         }
         json!({"method": TRANSLATE, "params": params})
+    } else if method == RESET_DESTINATION {
+        let source_ref =
+            source_ref.ok_or(format!("--source-ref <ref> is required\n{}", try_here()))?;
+        json!({"method": RESET_DESTINATION, "params": {
+            "session_ref": session_ref, "source_ref": source_ref,
+        }})
     } else {
         json!({"method": ABORT, "params": {"session_ref": session_ref}})
     };
@@ -287,6 +300,22 @@ mod tests {
     }
 
     #[test]
+    fn reset_destination_requires_both_refs_and_encodes_management_request() {
+        let command = "reset-destination --subc test.json --session-ref dest";
+        let error = parse(args(command)).unwrap_err();
+        assert!(error.contains("--source-ref <ref> is required"));
+        assert!(error.contains("ck-thalamus-harness harness-move reset-destination --help"));
+        assert_eq!(
+            parse(args(&format!("{command} --source-ref source")))
+                .unwrap()
+                .body,
+            json!({"method": "harness_move.reset_destination", "params": {
+                "session_ref": "dest", "source_ref": "source",
+            }})
+        );
+    }
+
+    #[test]
     fn rejects_missing_unknown_duplicate_and_inapplicable_arguments() {
         for invalid in [
             "",
@@ -296,6 +325,8 @@ mod tests {
             "abort --subc test.json --session-ref ref --dry-run",
             "abort --subc test.json --session-ref ref --session-ref other",
             "abort --subc --session-ref ref",
+            "abort --subc test.json --session-ref ref --source-ref other",
+            "reset-destination --subc test.json --session-ref ref --source-ref a --source-ref b",
             "translate --subc test.json --session-ref ref --to opencode2 --dry-run",
             "translate --subc test.json --session-ref ref --to pi --model opus --dry-run",
             "translate --subc test.json --session-ref ref --to opencode2 --model /opus --dry-run",
