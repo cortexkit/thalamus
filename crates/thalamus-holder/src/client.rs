@@ -187,9 +187,14 @@ pub fn launch(
         .stderr(log);
     // A unit test's holders stop their hosts a minute after their test lets go of them,
     // so a test that fails leaves no host running for the orphan bound's quarter hour.
+    // Only builds that read the override set it, so a release binary never names the
+    // variable at all (staging refuses one that does).
+    #[cfg(any(debug_assertions, feature = "test-support"))]
     if unit_test && std::env::var_os(super::overrides::VARIABLE).is_none() {
         command.env(super::overrides::VARIABLE, r#"{"orphan_ms":60000}"#);
     }
+    #[cfg(not(any(debug_assertions, feature = "test-support")))]
+    let _ = unit_test;
     #[cfg(unix)]
     let mut child = command.spawn()?;
     #[cfg(windows)]

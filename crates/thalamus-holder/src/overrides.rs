@@ -39,6 +39,7 @@
 use serde::Deserialize;
 use std::path::PathBuf;
 
+#[cfg(any(debug_assertions, feature = "test-support"))]
 pub const VARIABLE: &str = "THALAMUS_TEST_HOLDER_OVERRIDE";
 
 #[derive(Debug, Default, Deserialize)]
