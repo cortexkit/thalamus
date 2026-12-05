@@ -112,7 +112,17 @@ impl Runner {
                 "the destination has been released or retired",
             ));
         }
-        if session.lineage.starts_with("lin_move_") || session.lineage_generation != 0 {
+        // An admission's first line takes the store's lowest unused history-line
+        // generation, not 0, so the generation alone can't tell a replaced line apart. A replaced or restored
+        // history leaves a second line row for the session, or marks the restore.
+        let other_lines = self.store.snapshot(&reference, |tx| {
+            tx.tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM harness_runner_lineage WHERE session_ref=?1 AND lineage<>?2)",
+                rusqlite::params![reference, session.lineage],
+                |row| row.get::<_, bool>(0),
+            )
+        })?;
+        if session.lineage.starts_with("lin_move_") || other_lines || session.restore_recovery {
             return Err(refused(
                 "translation_not_consumed",
                 "the destination has an imported or replaced history line",
@@ -250,12 +260,17 @@ impl Runner {
         journal_path: &Path,
         staged_at: i64,
     ) -> Result<(), Refusal> {
+        // When the gateway refuses a step, Claude Code writes its own `<synthetic>`
+        // API-error reply into the journal. The index and the usage counts take that row
+        // in under its content hash; a reply the provider sent is indexed under its
+        // `msg_` id. Only provider replies, and the payer's own records, show the
+        // destination reached the model.
         let (first_send, billed, replied, retired) = self.store.snapshot(reference, |tx| {
             tx.tx.query_row(
                 "SELECT (SELECT MIN(COALESCE(json_extract(record,'$.accepted_at'),0))
                     FROM harness_runner_send WHERE session_ref=?1),
-                 EXISTS(SELECT 1 FROM harness_runner_usage_step WHERE session_ref=?1)
-                 OR EXISTS(SELECT 1 FROM harness_runner_session_usage WHERE session_ref=?1)
+                 EXISTS(SELECT 1 FROM harness_runner_usage_step
+                    WHERE session_ref=?1 AND mid LIKE 'msg\\_%' ESCAPE '\\')
                  OR EXISTS(SELECT 1 FROM harness_runner_payer_report WHERE session_ref=?1)
                  OR EXISTS(SELECT 1 FROM harness_runner_payer_awaiting WHERE session_ref=?1)
                  OR EXISTS(SELECT 1 FROM harness_runner_payer_outbox
@@ -263,6 +278,7 @@ impl Runner {
                  EXISTS(SELECT 1 FROM harness_runner_entry e
                     LEFT JOIN harness_runner_entry_fact f USING(session_ref,lineage,ordinal)
                     WHERE e.session_ref=?1 AND e.role='assistant' AND e.origin='host'
+                      AND e.mid LIKE 'msg\\_%' ESCAPE '\\'
                       AND COALESCE(json_extract(f.facts,'$.row_kind'),'normal') NOT IN ('api_error','synthetic')),
                  EXISTS(SELECT 1 FROM runner_retention WHERE session=?1 AND retired=1)
                  OR EXISTS(SELECT 1 FROM harness_runner_tombstone WHERE session_ref=?1)

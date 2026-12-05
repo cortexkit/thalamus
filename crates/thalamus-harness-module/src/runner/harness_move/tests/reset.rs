@@ -241,6 +241,33 @@ async fn harness_move_reset_reopens_an_aborted_destination_and_installs_its_firs
     assert_eq!(refusal.code, "invalid_request");
     assert_eq!(refusal.message, "unknown harness_move method");
 
+    // A live store admits a session at the store's lowest unused history-line
+    // generation, not at 0.
+    let mut admitted = runner.session(&rig.reference).unwrap().unwrap();
+    admitted.lineage_generation = 3133;
+    runner
+        .store
+        .write(&rig.reference, |tx| tx.put_session(&admitted, runner.now()))
+        .unwrap();
+    // Claude Code's own API-error reply to a refused step is indexed and counted as a
+    // step under its content hash. It never reached the provider.
+    let synthetic = "c2e0dbb278ccc27eaea7103b163f275bd38aca90ec931d8b77db942b00d0bb11";
+    runner
+        .store
+        .write(&rig.reference, |tx| {
+            tx.tx.execute(
+                "INSERT INTO harness_runner_usage_step VALUES (?1, ?2)",
+                rusqlite::params![rig.reference, synthetic],
+            )?;
+            tx.tx.execute(
+                "INSERT INTO harness_runner_entry (session_ref, lineage, ordinal, mid, written_at, role,
+                    origin, host_semantic_digest, entry_digest, tag_rendered, raw_bytes)
+                 VALUES (?1, ?2, 9000, ?3, 1, 'assistant', 'host', 'd', 'd', 0, 1)",
+                rusqlite::params![rig.reference, admitted.lineage, synthetic],
+            )
+        })
+        .unwrap();
+
     let waiting = fs::read(&view).unwrap();
     let reset = rig.reset().await.unwrap();
     assert_eq!(reset["reset"], true);
@@ -331,6 +358,27 @@ async fn harness_move_reset_refuses_unproven_or_used_destinations() {
     assert_condition(rig.reset().await, "waiting_moved_view").await;
     fs::write(&view, moved).unwrap();
 
+    // A second history line means the destination's history was replaced.
+    runner
+        .store
+        .write(&rig.reference, |tx| {
+            tx.tx.execute(
+                "INSERT INTO harness_runner_lineage (session_ref, lineage) VALUES (?1, 'lin_replaced')",
+                [&rig.reference],
+            )
+        })
+        .unwrap();
+    assert_condition(rig.reset().await, "translation_not_consumed").await;
+    runner
+        .store
+        .write(&rig.reference, |tx| {
+            tx.tx.execute(
+                "DELETE FROM harness_runner_lineage WHERE session_ref=?1 AND lineage='lin_replaced'",
+                [&rig.reference],
+            )
+        })
+        .unwrap();
+
     let mut earlier = runner
         .store
         .read(&rig.request.session_ref, |tx| tx.sends::<SendRecord>())
@@ -351,7 +399,7 @@ async fn harness_move_reset_refuses_unproven_or_used_destinations() {
                 [&rig.reference],
             )?;
             tx.tx.execute(
-                "INSERT INTO harness_runner_usage_step VALUES (?1,'fake-billed-step')",
+                "INSERT INTO harness_runner_usage_step VALUES (?1,'msg_fake_billed_step')",
                 [&rig.reference],
             )?;
             Ok(())
