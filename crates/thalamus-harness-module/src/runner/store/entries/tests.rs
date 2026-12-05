@@ -160,6 +160,64 @@ fn intake_uses_the_moved_checkpoint_after_the_fill_restored_positional_numbers()
             .unwrap();
     }
 }
+/// A moved chat whose message kept after the move's cut is numbered at the checkpoint
+/// itself: the fill's check finds the window's first number one below what the checkpoint
+/// predicts, with nothing walked below to mark unknown. The fill must finish, not report
+/// the same miss at every step (that kept a core busy and held every other session's fill
+/// behind it).
+#[test]
+fn a_moved_window_numbered_at_its_checkpoint_finishes_its_fill() {
+    use crate::neutral::store::{CompactionStore, Stored as CompactionState};
+    use crate::neutral::views::{Moved, Views};
+    use crate::runner::store::number_fill::Next;
+
+    let (db, store) = fixture();
+    let compaction = CompactionStore::open(db).unwrap();
+    compaction
+        .put(
+            "session",
+            &CompactionState {
+                views: Arc::new(Views {
+                    moved: Some(Moved {
+                        through: "cut".into(),
+                        checkpoint: 10_000,
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    store
+        .write("session", |tx| {
+            tx.put_session(&serde_json::json!({"lineage":"lineage"}), 1)?;
+            for mid in ["first", "cut", "newest"] {
+                tx.append_entries(
+                    "lineage",
+                    &[input(mid, &raw_text(mid, mid))],
+                    SourceCheckpoint::default(),
+                )?;
+            }
+            tx.tx.execute(
+                "UPDATE harness_runner_message_numbers SET low=10000, high=10000
+                 WHERE session_ref='session' AND mid='newest'",
+                [],
+            )?;
+            for _ in 0..3 {
+                let next = tx.number_fill_next("lineage", Some(("cut", 10_000)))?;
+                assert!(
+                    !matches!(next, Next::Unfillable { .. }),
+                    "the fill reported the same miss again"
+                );
+                if matches!(next, Next::Filled) {
+                    return Ok(());
+                }
+            }
+            panic!("the fill did not finish");
+        })
+        .unwrap();
+}
+
 fn seed(store: &Store, count: usize) -> Vec<String> {
     let rows: Vec<_> = (0..count)
         .map(|n| {

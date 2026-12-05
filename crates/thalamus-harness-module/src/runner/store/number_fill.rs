@@ -302,7 +302,17 @@ impl Tx<'_> {
             }
             if !state.checked {
                 if let Some((_, low)) = self.lowest_numbered_from(bottom)? {
-                    if low != expected {
+                    // Only a walk that counted messages below its start can miss its check:
+                    // their numbers then become a stretch with unknown numbers. When the
+                    // window's numbered rows already reach `bottom`, nothing lies between
+                    // to mark: the mismatch is in the window's own rows, the numbers its
+                    // model requests have already shown, so those rows are kept as they
+                    // are and the fill ends. (A chat moved from another harness
+                    // can have the message kept after the move's cut numbered at the
+                    // checkpoint itself.) Marking nothing and checking again would find
+                    // the same mismatch at every step.
+                    let walked = state.start.is_some_and(|start| start > bottom);
+                    if low != expected && walked {
                         return self.numbers_unfillable(
                             state,
                             bottom,
