@@ -21,6 +21,11 @@ panic = "unwind"
 
 [profile.dev]
 panic = "unwind"
+# No debug info in development and test builds. The Linux build servers keep each
+# worktree's `target/` on a 96 GiB disk and delete its incremental state when a job starts
+# with the disk over about 62 GiB, so one small build shape keeps every job warm. Panics
+# still report their file and line; only backtraces lose line numbers.
+debug = 0
 
 # Large unit-test fixtures spend most of their time in hashing, JSON and SQLite.
 # Optimise dependencies without slowing rebuilds of the workspace crates we edit.
