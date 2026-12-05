@@ -17,7 +17,7 @@ fn binaries() -> (PathBuf, PathBuf) {
     )
 }
 
-fn executable_version(binary: &Path) -> String {
+pub(super) fn executable_version(binary: &Path) -> String {
     let output = std::process::Command::new(binary)
         .arg("--version")
         .output()

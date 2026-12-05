@@ -154,7 +154,7 @@ fn evidence(samples: &mut BTreeMap<String, Value>, file: &str, value: &Value) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.4.3; loopback model"]
+#[ignore = "needs OpenCode 2; loopback model"]
 async fn real_harness_move_broca_from_opencode() {
     const ID: &str = "ses_broca_move_source";
     let mc = Arc::new(super::super::test_providers::Mc::default());
@@ -164,7 +164,7 @@ async fn real_harness_move_broca_from_opencode() {
         crate::agent_streams::server::client_version(&client)
             .await
             .unwrap(),
-        "2.4.3"
+        super::binary_versions::executable_version(&rig.config.executable)
     );
     let mut source = rig.binding(ID);
     let stamp = source.stamp.as_mut().unwrap();
@@ -196,7 +196,7 @@ async fn real_harness_move_broca_from_opencode() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.336 and OpenCode 2.4.3 to seed the chat; loopback model"]
+#[ignore = "needs OpenCode 2 and a move-proven Claude Code release; loopback model"]
 async fn real_harness_move_broca_from_claude() {
     forward_move(
         "ses_1234567890abcdef1234567890abcdef",
@@ -318,14 +318,14 @@ async fn assert_broca_export(runner: &Runner, source: &Binding, native: Option<&
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.4.3 and a move-proven Claude Code release; loopback model"]
+#[ignore = "needs OpenCode 2 and a move-proven Claude Code release; loopback model"]
 async fn real_harness_move_opencode_to_claude_and_abort() {
     forward_move("ses_1234567890abcdef1234567890abcdef", true, None).await;
     forward_move("4c4cdc35-f155-43d8-a3a3-6dc94c5caf40", false, None).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.4.3 and Claude Code 2.1.336; loopback model"]
+#[ignore = "needs OpenCode 2 and a move-proven Claude Code release; loopback model"]
 async fn real_app_harness_move_opencode_to_claude() {
     forward_move(
         "ses_1234567890abcdef1234567890abcdef",
@@ -336,7 +336,7 @@ async fn real_app_harness_move_opencode_to_claude() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.4.3 and Claude Code 2.1.336; loopback model"]
+#[ignore = "needs OpenCode 2 and a move-proven Claude Code release; loopback model"]
 async fn real_app_harness_move_claude_to_opencode() {
     forward_move(
         "ses_1234567890abcdef1234567890abcdef",
@@ -364,7 +364,7 @@ async fn forward_move(route_name: &str, round_trip: bool, app: Option<AppMove>) 
         crate::agent_streams::server::client_version(&client)
             .await
             .unwrap(),
-        "2.4.3"
+        super::binary_versions::executable_version(&rig.config.executable)
     );
     let (seed, mut template) = moved_rows::template(&rig).await;
     let (landed_tool, landed) = super::promote::landed_person_round(&rig, json!("queue")).await;
