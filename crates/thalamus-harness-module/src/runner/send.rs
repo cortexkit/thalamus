@@ -67,6 +67,21 @@ fn starting_model(session: &SessionRecord, named: Option<&RunModel>) -> Option<R
     })
 }
 
+fn can_start_run(ordered: Option<&delivery::OrderedSend>) -> bool {
+    ordered.is_none_or(|order| {
+        order
+            .modes
+            .contains(&cortexkit_role_llm_runner::delivery_order::Mode::IdleStart)
+    })
+}
+
+fn has_recorded_model(session: &SessionRecord) -> bool {
+    session.head_selection.current.is_some()
+        || session.head_selection.asked.is_some()
+        || session.launch.model.is_some()
+        || session.host_model.is_some()
+}
+
 fn attachment_target(
     session: &SessionRecord,
     joined: Option<&RunRecord>,
@@ -1259,6 +1274,37 @@ impl Runner {
             self.check_follow_plan(session, &object)?;
             self.check_follow_settings(session, &object, retention)?;
         }
+        // A shared OpenCode server can otherwise take the model from another session.
+        // Leave named (even malformed) models to the send and plan decoders below.
+        if binding.harness() == crate::opencode2::HARNESS
+            && can_start_run(preflight.2.as_ref())
+            && object.get("model").is_none_or(Value::is_null)
+            && !self
+                .host_for_harness(binding.harness())?
+                .has_configured_model()
+        {
+            let missing_model = match live {
+                Some(session) => !has_recorded_model(session),
+                None => object.get("plan").is_none_or(|plan| {
+                    plan.is_null()
+                        || (plan.is_object() && plan.get("model").is_none_or(Value::is_null))
+                }),
+            };
+            // Only a legacy steer can turn into a start at this boundary. An ordered
+            // list with idle_start can start later even if a run is joinable now.
+            if missing_model {
+                let joining = match live {
+                    Some(session) if preflight.1 == "steer" && preflight.2.is_none() => self
+                        .send_run_boundary(&session_ref, session)?
+                        .active
+                        .is_some(),
+                    _ => false,
+                };
+                if !joining {
+                    return Err(Refusal::invalid("model"));
+                }
+            }
+        }
         let uploads = self.send_uploads(&session_ref, record.is_some(), &object)?;
         // Catch-up can ingest host rows and waking a private host renews retention.
         // Neither should happen for a request local validation already refuses.
@@ -1977,6 +2023,15 @@ impl Runner {
                 (Some(admitted), Some(spec.identity))
             }
         };
+        if head.is_none()
+            && binding.harness() == crate::opencode2::HARNESS
+            && can_start_run(ordered.as_ref())
+            && model.is_none()
+            && plan_model.is_none()
+            && !selected_host.has_configured_model()
+        {
+            return Err(Refusal::invalid("model"));
+        }
         if translated.is_some() && (compaction_item.is_none() || self.compaction().is_none()) {
             return Err(Refusal::new(
                 "compaction_unavailable",
@@ -3037,6 +3092,16 @@ impl Runner {
         // The model a run started now runs under: the send's own, else the session's
         // selection (both only on a harness with head selection).
         let run_model = starting_model(&session, send_model.as_ref());
+        // The run a legacy steer could join at preflight may have ended in observation.
+        if session.harness == crate::opencode2::HARNESS
+            && !joins
+            && can_start_run(ordered.as_ref())
+            && run_model.is_none()
+            && !has_recorded_model(&session)
+            && !self.host_for(&session)?.has_configured_model()
+        {
+            return Err(Refusal::invalid("model"));
+        }
         if let Some(checked) = checked_attachments {
             let joined = active.as_ref().filter(|_| may_join);
             // Observation can replace the host or change which run owns the send.

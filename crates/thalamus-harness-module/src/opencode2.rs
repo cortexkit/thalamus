@@ -3659,6 +3659,15 @@ impl Host for Opencode2Host {
         Ok(serde_json::from_value(head_input(input.as_deref()))?)
     }
 
+    fn has_configured_model(&self) -> bool {
+        self.config.providers["model"]
+            .as_str()
+            .and_then(|model| model.split_once('/'))
+            .is_some_and(|(provider, model)| {
+                !provider.trim().is_empty() && !model.trim().is_empty()
+            })
+    }
+
     /// A model the server lists for `directory` can be selected there: the server lists
     /// only models of providers its configuration enables. Its wire API follows the
     /// provider, as the routing pairs this runner declares do (`wire::OPENCODE2_PAIRS`).

@@ -997,6 +997,10 @@ pub trait Host: Send + Sync {
     fn serves_provider(&self, _provider: &str) -> bool {
         true
     }
+    /// Whether the deployment explicitly configures a default model for this host.
+    fn has_configured_model(&self) -> bool {
+        false
+    }
     /// The wire API this host would drive `model` with for a session in `directory`, or
     /// `None` when it can't select or serve that model there. Read without changing any
     /// session: a selected model is checked against it before it is accepted. Only a host

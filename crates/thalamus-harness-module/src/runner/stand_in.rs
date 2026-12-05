@@ -14,7 +14,7 @@ use crate::management::{OpenModel, SharedLedger};
 use crate::native_tools::Registration;
 use host::{HostState, Launch, Launched, RunLimitSupport};
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, Weak};
 use subc_protocol::scope::ScopeKind;
 use thalamus_harness::{
@@ -224,6 +224,7 @@ pub(crate) struct StandInHost {
     /// as on OpenCode 2 and Claude Code. On by default; off for a stand-in serving Pi
     /// heads, whose structured executes follow Pi's journal instead.
     pub structured_on_send: std::sync::atomic::AtomicBool,
+    pub configured_model: AtomicBool,
     pub model_inputs: Mutex<BTreeMap<(String, String), cortexkit_role_llm_runner::read::HeadInput>>,
 }
 
@@ -289,6 +290,8 @@ impl StandInHost {
             steer_joins_only_a_running_turn: std::sync::atomic::AtomicBool::new(false),
             steer_claimed_first: std::sync::atomic::AtomicBool::new(false),
             structured_on_send: std::sync::atomic::AtomicBool::new(true),
+            // Fixtures unrelated to model selection run with a deployment default.
+            configured_model: AtomicBool::new(true),
             model_inputs: Mutex::default(),
         })
     }
@@ -589,6 +592,10 @@ impl host::Host for StandInHost {
         runner.batch_read_at(&reference, batch, read_at).await?;
         Ok(())
     }
+    fn has_configured_model(&self) -> bool {
+        self.configured_model.load(Ordering::SeqCst)
+    }
+
     /// Every model is selectable in the stand-in. Return a fixed route for each of the
     /// providers the tests distinguish.
     async fn model_route(

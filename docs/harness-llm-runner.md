@@ -135,7 +135,9 @@ from real Claude Code 2.1.318 are in
   `invalid_params {field: "scope", problem: "workdir_missing"}`.
 - **OpenCode 2 workers.** The first `session.send` admits the session: the runner checks
   and fetches the plan (below), creates the native session and freezes the plan in its
-  record. With `opencode2.worker_server` enabled, new worker sessions use the workers
+  record. A send that would start a run is refused as `invalid_params` on `model` unless
+  the send, the session's plan, its recorded model selection, or `opencode2.providers.model`
+  supplies one. With `opencode2.worker_server` enabled, new worker sessions use the workers
   server; otherwise they use the heads server.
 - **OpenCode 2 heads.** `harness.host_start {send_id, plan, model}` (llm-runner §9.5.1),
   a harness operation outside the role's ops that `role.describe` advertises in its

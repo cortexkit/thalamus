@@ -52,6 +52,8 @@ mod rollback_floor;
 mod send_answers_early;
 #[path = "tests_send_host_reads.rs"]
 mod send_host_reads;
+#[path = "tests_send_model_required.rs"]
+mod send_model_required;
 #[path = "tests_send_not_delivered_vectors.rs"]
 mod send_not_delivered_vectors;
 #[path = "tests_send_pre_user.rs"]

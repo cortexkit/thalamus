@@ -158,6 +158,99 @@ async fn deliver(host: &Opencode2Host, client: Arc<Client>) -> Receipt {
     host.deliver("head", request()).await.unwrap()
 }
 
+async fn send_rig(
+    root: &std::path::Path,
+    providers: Value,
+) -> (Server, Arc<crate::runner::Runner>, crate::runner::Binding) {
+    let server = server_replying(12, false, false, |line| {
+        if line == "POST /api/session HTTP/1.1" || line.ends_with("/prompt HTTP/1.1") {
+            (200, json!({"data":{}}))
+        } else {
+            (404, Value::Null)
+        }
+    })
+    .await;
+    let (store, ledger) = crate::tests::open(&root.join("store.db"));
+    let host = Arc::new(Opencode2Host::new(
+        ledger.clone(),
+        serde_json::from_value(json!({
+            "executable":root.join("not-executed"), "plugin":root, "providers":providers,
+        }))
+        .unwrap(),
+        root,
+    ));
+    let client = server.client.clone();
+    assert!(host
+        .seams
+        .launch
+        .set(Box::new(move || Ok(client.clone())))
+        .is_ok());
+    let host: Arc<dyn Host> = host;
+    let runner = crate::runner::Runner::with_hosts(
+        store.clone(),
+        crate::high_water::test_handle(&store),
+        ledger,
+        std::collections::BTreeMap::from([(HARNESS.into(), host)]),
+        None,
+    )
+    .unwrap();
+    let mut binding = crate::runner::stand_in::owner();
+    binding.set_folder(root.to_str().unwrap());
+    (server, runner, binding)
+}
+
+const FIRST_SEND: &[u8] =
+    br#"{"method":"session.send","params":{"send_id":"first","prompt":"Hello"}}"#;
+
+#[tokio::test]
+async fn opencode2_send_refuses_a_modelless_first_prompt_without_contacting_the_server() {
+    let root = tempfile::tempdir().unwrap();
+    let (server, runner, binding) = send_rig(root.path(), json!({})).await;
+    let answer = runner.dispatch(&binding, FIRST_SEND).await;
+    let asked = server.asked.lock().unwrap();
+    assert!(
+        asked.is_empty(),
+        "the refused send reached OpenCode: {asked:?}; reply: {answer:?}"
+    );
+    let refusal = answer.unwrap_err();
+    assert_eq!(refusal.code, "invalid_params", "{refusal:?}");
+    assert_eq!(refusal.detail, Some(json!({"field":"model"})));
+    assert!(runner
+        .session(&binding.session_ref().unwrap())
+        .unwrap()
+        .is_none());
+
+    // Error frames serialize the refusal as a JSON value, with no reply wrapper.
+    let body = serde_json::to_vec(&serde_json::to_value(refusal).unwrap()).unwrap();
+    let sample = "reply.json";
+    if let Some(dir) = std::env::var_os("THALAMUS_MODEL_REQUIRED_VECTORS") {
+        let dir = std::path::PathBuf::from(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(sample), body).unwrap();
+    } else {
+        let dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("test-vectors/model-required-v1");
+        assert_eq!(std::fs::read(dir.join(sample)).unwrap(), body);
+    }
+}
+
+#[tokio::test]
+async fn opencode2_send_accepts_the_deployment_model() {
+    let root = tempfile::tempdir().unwrap();
+    let (server, runner, binding) = send_rig(root.path(), json!({"model":"probe/probe"})).await;
+    let reply = runner.dispatch(&binding, FIRST_SEND).await.unwrap();
+    assert!(
+        serde_json::from_str::<Value>(&reply).unwrap()["run_id"].is_string(),
+        "{reply}"
+    );
+    assert!(server
+        .asked
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|line| line == "POST /api/session HTTP/1.1"));
+}
+
 #[tokio::test]
 async fn an_answered_prompt_error_with_no_stored_message_is_not_sent_with_proof() {
     assert_answered_500_is_not_sent(Value::Null).await;
