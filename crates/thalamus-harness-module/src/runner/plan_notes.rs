@@ -726,6 +726,21 @@ impl Runner {
         thinking: Option<super::ThinkingMode>,
     ) -> Result<bool, Refusal> {
         let mut guard = Some(self.lock(session_ref).await);
+        if super::media_limits::ENABLED {
+            let Some(session) = self.session(session_ref)? else {
+                return Ok(false);
+            };
+            if start == RunStart::Host || !self.run_requested(session_ref, &session.change) {
+                self.freeze_request_serving_facts(
+                    session_ref,
+                    &mut guard,
+                    &session,
+                    route.and_then(|route| route.split_once('/')),
+                    start,
+                )
+                .await?;
+            }
+        }
         let (mut session, binds) = loop {
             let Some(session) = self.session(session_ref)? else {
                 return Ok(false);
@@ -741,6 +756,12 @@ impl Runner {
             else {
                 break (session, false);
             };
+            if super::media_limits::ENABLED {
+                // Run-start reconciliation already shared the route's catalog
+                // attempt with media limits; don't read it again for the floor.
+                let fact = self.cached_preserved_reasoning(provider, model);
+                break (session, super::signed_floor::binds(Some(model), fact));
+            }
             if let Some((current, fact)) = self
                 .floor_catalog_io(
                     session_ref,

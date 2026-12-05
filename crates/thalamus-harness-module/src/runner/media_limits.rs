@@ -681,19 +681,23 @@ impl Runner {
             .flatten()
     }
 
-    async fn request_media_facts(
+    fn request_media_facts(
         &self,
         reference: &str,
         session: &SessionRecord,
     ) -> Result<MediaFacts, Refusal> {
-        let (model, _) = self.request_model_and_effort(reference, session)?;
-        let Some(model) = model else {
-            return Ok(MediaFacts::default());
-        };
+        let request = self.request_route(reference, session)?;
         Ok(self
-            .frozen_serving_facts(reference, session, &model.provider, &model.model)
-            .await?
-            .map(|facts| facts.media)
+            .request_serving_facts(
+                reference,
+                session,
+                request.run_id.as_deref(),
+                request
+                    .model
+                    .as_ref()
+                    .map(|model| (model.provider.as_str(), model.model.as_str())),
+            )
+            .map(|facts| facts.media.clone())
             .unwrap_or_default())
     }
 
@@ -704,7 +708,7 @@ impl Runner {
             return None;
         }
         let session = self.session(reference).ok().flatten()?;
-        let facts = self.request_media_facts(reference, &session).await.ok()?;
+        let facts = self.request_media_facts(reference, &session).ok()?;
         let Value::Object(mut object) = serde_json::to_value(facts).ok()? else {
             return None;
         };
@@ -748,7 +752,7 @@ impl Runner {
             }
             return Ok(reply.unwrap_or(Answer::Nothing));
         }
-        let facts = self.request_media_facts(reference, &session).await?;
+        let facts = self.request_media_facts(reference, &session)?;
         let candidates = self
             .indexed_media_candidates(reference, &session, &ask)
             .await?;

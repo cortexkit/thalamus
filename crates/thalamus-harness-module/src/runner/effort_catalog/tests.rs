@@ -101,12 +101,21 @@ async fn media_catalog_facts_freeze_for_the_route_and_absence_is_unknown() {
     .as_object()
     .unwrap()
     .clone();
-    let frozen = harness
+    harness
         .runner
-        .frozen_serving_facts(&reference, &legacy, "anthropic", "opus")
+        .run_start_reconcile(&reference, Some("anthropic/opus"), None, RunStart::Host)
         .await
-        .unwrap()
         .unwrap();
+    let serving = || {
+        harness
+            .runner
+            .session(&reference)
+            .unwrap()
+            .unwrap()
+            .serving_facts
+            .unwrap()
+    };
+    let frozen = serving();
     assert_eq!(
         serde_json::to_value(&frozen.media).unwrap(),
         json!({
@@ -118,20 +127,18 @@ async fn media_catalog_facts_freeze_for_the_route_and_absence_is_unknown() {
     *fusiform.media.lock().unwrap() = Default::default();
     fusiform.version.store(1, Ordering::SeqCst);
     catalog.poll().await;
-    let unchanged = harness
+    harness
         .runner
-        .frozen_serving_facts(&reference, &legacy, "anthropic", "opus")
+        .run_start_reconcile(&reference, Some("anthropic/opus"), None, RunStart::Host)
         .await
-        .unwrap()
         .unwrap();
-    assert_eq!(unchanged, frozen);
-    let switched = harness
+    assert_eq!(serving(), frozen);
+    harness
         .runner
-        .frozen_serving_facts(&reference, &legacy, "other", "opus")
+        .run_start_reconcile(&reference, Some("other/opus"), None, RunStart::Host)
         .await
-        .unwrap()
         .unwrap();
-    assert_eq!(switched.media, MediaFacts::default());
+    assert_eq!(serving().media, MediaFacts::default());
     assert_eq!(fusiform.calls.lock().unwrap().len(), 3);
 }
 
@@ -173,28 +180,22 @@ async fn one_model_read_serves_both_facts_and_reasoning_survives_an_outage() {
         catalog.model_facts("p", "m", false),
         catalog.model_facts("p", "m", false)
     );
-    assert!(a.effort_change_cache);
-    assert_eq!(b.preserved_reasoning, Some(false));
+    assert!(a.effort());
+    assert_eq!(b.reasoning(), Some(false));
     assert_eq!(fusiform.calls.lock().unwrap().len(), 1);
     fusiform.version.store(1, Ordering::SeqCst);
     catalog.poll().await;
     fusiform.down.store(true, Ordering::SeqCst);
     let stale = catalog.model_facts("p", "m", false).await;
-    assert!(!stale.effort_change_cache);
-    assert_eq!(stale.preserved_reasoning, Some(false));
+    assert!(!stale.effort());
+    assert_eq!(stale.reasoning(), Some(false));
     assert_eq!(
-        catalog
-            .model_facts("p", "m", false)
-            .await
-            .preserved_reasoning,
+        catalog.model_facts("p", "m", false).await.reasoning(),
         Some(false)
     );
     assert_eq!(fusiform.calls.lock().unwrap().len(), 3);
     assert_eq!(
-        catalog
-            .model_facts("p", "new", false)
-            .await
-            .preserved_reasoning,
+        catalog.model_facts("p", "new", false).await.reasoning(),
         None
     );
 
@@ -203,13 +204,7 @@ async fn one_model_read_serves_both_facts_and_reasoning_survives_an_outage() {
     fusiform.down.store(false, Ordering::SeqCst);
     // A fresh run may retry effort without waiting for the step backoff to expire.
     assert!(catalog.supports("p", "m").await);
-    assert_eq!(
-        catalog
-            .model_facts("p", "m", false)
-            .await
-            .preserved_reasoning,
-        None
-    );
+    assert_eq!(catalog.model_facts("p", "m", false).await.reasoning(), None);
 }
 
 async fn start(f: &stand_in::Fixture) -> RunRecord {
@@ -228,6 +223,9 @@ async fn start(f: &stand_in::Fixture) -> RunRecord {
     let session = f.runner.session(&reference).unwrap().unwrap();
     f.runner.request_run(&reference, &session).unwrap().unwrap()
 }
+
+#[cfg(feature = "test-support")]
+mod media_run_starts;
 
 #[tokio::test]
 async fn route_reconcile_allows_a_send_during_catalog_io_and_rechecks_the_route() {

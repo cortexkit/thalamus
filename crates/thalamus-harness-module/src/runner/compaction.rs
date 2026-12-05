@@ -310,8 +310,12 @@ impl Runner {
             });
         // Get the model and its fact from the same run, before asking the host for
         // limits. A run ending during that wait must not give this step another fact.
-        let (model, effort_change_cache) = self
-            .request_model_and_effort(&reference, session)
+        let super::RequestRoute {
+            model,
+            effort_change_cache,
+            run_id,
+        } = self
+            .request_route(&reference, session)
             .map_err(|error| unavailable(format!("the session's runs are unreadable: {error}")))?;
         // The floor the session's views are checked under, and the one Setup names, which
         // is that floor only while the history holds its entry
@@ -332,14 +336,15 @@ impl Runner {
             })?;
         let model = model.ok_or_else(|| unavailable("the session has no model"))?;
         let (preserved_reasoning, media) = if super::media_limits::ENABLED {
-            let serving_facts = self
-                .frozen_serving_facts(&reference, session, &model.provider, &model.model)
-                .await?;
+            let serving_facts = self.request_serving_facts(
+                &reference,
+                session,
+                run_id.as_deref(),
+                Some((&model.provider, &model.model)),
+            );
             (
-                serving_facts
-                    .as_ref()
-                    .and_then(|facts| facts.preserved_reasoning),
-                serving_facts.and_then(|facts| facts.media.request),
+                serving_facts.and_then(|facts| facts.preserved_reasoning),
+                serving_facts.and_then(|facts| facts.media.request.clone()),
             )
         } else {
             (

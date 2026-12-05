@@ -163,6 +163,16 @@ async fn pi_bound_api_reasoning_drops_after_view_or_floor_rebuild() {
         let fusiform = Arc::new(Fusiform::default());
         *fusiform.preserved_reasoning.lock().unwrap() = Some(true);
         rig.runner.set_effort_catalog(Catalog::new(fusiform));
+        #[cfg(feature = "test-support")]
+        rig.runner
+            .run_start_reconcile(
+                &rig.key,
+                None,
+                None,
+                crate::runner::plan_notes::RunStart::Host,
+            )
+            .await
+            .unwrap();
         rig.index();
         let (system, tools) = super::rig::surface();
         let step = rig.step(&system, &tools).await;

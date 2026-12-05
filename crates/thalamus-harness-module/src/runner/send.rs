@@ -1974,18 +1974,10 @@ impl Runner {
                         project_root,
                     )
                     .await?;
-                if super::media_limits::ENABLED {
-                    if let Some((provider, model)) =
-                        super::head_selection::named(&Value::Object(plan.clone()))
-                    {
-                        serving_facts = self
-                            .session_io_host(
-                                session_ref,
-                                guard,
-                                self.serving_facts(&provider, &model),
-                            )
-                            .await?;
-                    }
+                if let Some((provider, model)) =
+                    super::head_selection::named(&Value::Object(plan.clone()))
+                {
+                    serving_facts = self.cached_serving_facts(&provider, &model);
                 }
                 let provider = self.plans.clone().ok_or_else(|| {
                     let provider = spec

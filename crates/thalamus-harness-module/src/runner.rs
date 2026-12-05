@@ -1728,6 +1728,12 @@ pub(crate) struct SessionRecord {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) imported_calls: Vec<call_identity::ImportedCalls>,
 }
+
+struct RequestRoute {
+    model: Option<cortexkit_role_compaction::setup::ModelRef>,
+    effort_change_cache: Option<bool>,
+    run_id: Option<String>,
+}
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum SendState {
@@ -2005,6 +2011,7 @@ pub struct Runner {
     /// cache clock as that plugin reported it ([`cache_policy`]).
     cache: cache_policy::State,
     effort_catalog: std::sync::OnceLock<Arc<effort_catalog::Catalog>>,
+    media_starts: effort_catalog::MediaStarts,
     opencode2_fork_providers: std::sync::OnceLock<Vec<String>>,
     submitted: Mutex<BTreeMap<(String, String), structured::Submission>>,
     lifecycle: lifecycle::Lifecycle,
@@ -2383,6 +2390,7 @@ impl Runner {
             rescoped: Default::default(),
             cache: Default::default(),
             effort_catalog: Default::default(),
+            media_starts: Default::default(),
             opencode2_fork_providers: Default::default(),
             lifecycle,
             pi_tool_orders: Mutex::default(),
@@ -3384,25 +3392,20 @@ impl Runner {
         session_ref: &str,
         session: &SessionRecord,
     ) -> Result<Option<cortexkit_role_compaction::setup::ModelRef>, Error> {
-        Ok(self.request_model_and_effort(session_ref, session)?.0)
+        Ok(self.request_route(session_ref, session)?.model)
     }
 
-    fn request_model_and_effort(
+    fn request_route(
         &self,
         session_ref: &str,
         session: &SessionRecord,
-    ) -> Result<
-        (
-            Option<cortexkit_role_compaction::setup::ModelRef>,
-            Option<bool>,
-        ),
-        Error,
-    > {
+    ) -> Result<RequestRoute, Error> {
         use cortexkit_role_compaction::setup::ModelRef;
         let run = self.request_run(session_ref, session)?;
-        let effort_change_cache = run.as_ref().and_then(|run| run.effort_change_cache);
-        let selection = run
-            .and_then(|run| run.model)
+        let (run_model, effort_change_cache, run_id) = run.map_or((None, None, None), |run| {
+            (run.model, run.effort_change_cache, Some(run.run_id))
+        });
+        let model = run_model
             .map(|model| {
                 let mut reference = ModelRef::new(model.provider, model.model);
                 reference.variant = model.variant;
@@ -3438,7 +3441,11 @@ impl Runner {
                         reference
                     })
             });
-        Ok((selection, effort_change_cache))
+        Ok(RequestRoute {
+            model,
+            effort_change_cache,
+            run_id,
+        })
     }
 
     fn request_run(

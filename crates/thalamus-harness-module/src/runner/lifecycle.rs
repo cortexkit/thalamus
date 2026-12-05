@@ -397,7 +397,7 @@ impl Runner {
                     expired_at: None,
                     compaction: spec.compaction,
                     serving_facts: match serving_model {
-                        Some((provider, model)) => self.serving_facts(&provider, &model).await,
+                        Some((provider, model)) => self.cached_serving_facts(&provider, &model),
                         None => None,
                     },
                     lineage_generation: self.store.lineage_floor(),

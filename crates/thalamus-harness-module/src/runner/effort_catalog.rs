@@ -1,13 +1,15 @@
 //! Cache the Fusiform model catalog's effort and reasoning facts together.
 
-use super::{Refusal, RunRecord, Runner, SendRecord, SendState, SessionRecord};
+use super::{
+    plan_notes::RunStart, Refusal, RunRecord, Runner, SendRecord, SendState, SessionRecord,
+};
 use crate::compaction::client::Transport;
 use cortexkit_role_compaction::media::{MediaCount, MediaKind, MediaLimits, MediaLongEdge};
 use fusiform_protocol::{CatalogGetResponse, StatusResponse};
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -38,6 +40,39 @@ struct ModelFacts {
     media: MediaFacts,
 }
 
+#[derive(Clone)]
+enum ModelRead {
+    Answered(ModelFacts),
+    Unanswered { preserved_reasoning: Option<bool> },
+}
+
+impl ModelRead {
+    fn effort(&self) -> bool {
+        matches!(self, Self::Answered(facts) if facts.effort_change_cache)
+    }
+
+    fn reasoning(&self) -> Option<bool> {
+        match self {
+            Self::Answered(facts) => facts.preserved_reasoning,
+            Self::Unanswered {
+                preserved_reasoning,
+            } => *preserved_reasoning,
+        }
+    }
+
+    fn serving(&self, provider: &str, model: &str) -> Option<Box<ServingFacts>> {
+        let Self::Answered(facts) = self else {
+            return None;
+        };
+        Some(Box::new(ServingFacts {
+            provider: provider.to_owned(),
+            model: model.to_owned(),
+            preserved_reasoning: facts.preserved_reasoning,
+            media: facts.media.clone(),
+        }))
+    }
+}
+
 /// A session's snapshot of the serving route, not a live catalog lookup. Even a
 /// successful catalog row with no supported facts must not fill in mid-session.
 #[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
@@ -48,6 +83,97 @@ pub(super) struct ServingFacts {
     pub preserved_reasoning: Option<bool>,
     #[serde(default)]
     pub media: MediaFacts,
+}
+
+impl SessionRecord {
+    pub(super) fn serving_facts_for(&self, provider: &str, model: &str) -> Option<&ServingFacts> {
+        self.serving_facts
+            .as_deref()
+            .filter(|facts| facts.provider == provider && facts.model == model)
+    }
+}
+
+#[derive(Clone)]
+enum RunRead {
+    Ready(ModelRead),
+    Reading(tokio::sync::watch::Receiver<Option<ModelRead>>),
+}
+
+impl RunRead {
+    fn start(catalog: &Arc<Catalog>, provider: &str, model: &str) -> Self {
+        if let Some(facts) = catalog.cached_facts(provider, model) {
+            return Self::Ready(ModelRead::Answered(facts));
+        }
+        let (reply, reading) = tokio::sync::watch::channel(None);
+        let (catalog, provider, model) = (catalog.clone(), provider.to_owned(), model.to_owned());
+        // A cancelled preflight or first request must not restart a catalog read
+        // it already sent. The attempt belongs to the run, not to that caller.
+        tokio::spawn(async move {
+            reply.send_replace(Some(catalog.model_facts(&provider, &model, true).await));
+        });
+        Self::Reading(reading)
+    }
+}
+
+type RouteReads = HashMap<(String, String), RunRead>;
+
+#[derive(Default)]
+struct SessionStarts {
+    lineage: String,
+    runs: HashMap<String, RouteReads>,
+    actual: Option<(String, String, String)>,
+    unanswered: HashSet<(String, String)>,
+    logged: bool,
+}
+
+#[derive(Default)]
+pub(super) struct MediaStarts(Mutex<HashMap<String, SessionStarts>>);
+
+impl MediaStarts {
+    fn for_session<'a>(
+        sessions: &'a mut HashMap<String, SessionStarts>,
+        reference: &str,
+        lineage: &str,
+    ) -> &'a mut SessionStarts {
+        let state = sessions.entry(reference.to_owned()).or_default();
+        if state.lineage != lineage {
+            *state = SessionStarts {
+                lineage: lineage.to_owned(),
+                ..Default::default()
+            };
+        }
+        state
+    }
+
+    fn note_answer(
+        &self,
+        reference: &str,
+        lineage: &str,
+        provider: &str,
+        model: &str,
+        read: &ModelRead,
+    ) {
+        let mut sessions = self.0.lock().unwrap();
+        let state = Self::for_session(&mut sessions, reference, lineage);
+        if state.logged {
+            return;
+        }
+        let route = (provider.to_owned(), model.to_owned());
+        match read {
+            ModelRead::Unanswered { .. } => {
+                state.unanswered.insert(route);
+            }
+            ModelRead::Answered(facts) if state.unanswered.remove(&route) => {
+                if facts.media != MediaFacts::default() {
+                    state.logged = true;
+                    state.unanswered.clear();
+                    tracing::info!(target: "runner", session = reference, %provider, %model,
+                        "media limits arrived after an unanswered catalog read");
+                }
+            }
+            ModelRead::Answered(_) => {}
+        }
+    }
 }
 
 #[derive(Clone, Debug, Default, PartialEq, serde::Deserialize, serde::Serialize)]
@@ -137,19 +263,18 @@ impl State {
             .or_default()
     }
 
-    fn reusable(&self, row: &ModelRow, retry_if_away: bool) -> Option<ModelFacts> {
+    fn reusable(&self, row: &ModelRow, retry_if_away: bool) -> Option<ModelRead> {
         if row.current == Some(self.revision) {
-            Some(row.facts.clone())
+            Some(ModelRead::Answered(row.facts.clone()))
         } else if !retry_if_away
             && row
                 .retry
                 .is_some_and(|(revision, at)| revision == self.revision && Instant::now() < at)
         {
-            // An outage must not delay every step. The serving rules can use the last
-            // successful value; an effort change still assumes a cache miss.
-            Some(ModelFacts {
-                effort_change_cache: false,
-                ..row.facts.clone()
+            // A step can use the last reasoning fact during an outage, but a
+            // session must not freeze stale media limits as a catalog answer.
+            Some(ModelRead::Unanswered {
+                preserved_reasoning: row.facts.preserved_reasoning,
             })
         } else {
             None
@@ -178,6 +303,21 @@ fn catalog_provider<'a>(provider: &'a str, model: &str) -> &'a str {
     }
 }
 
+fn serving_route<'a>(
+    session: &'a SessionRecord,
+    run: Option<&'a RunRecord>,
+) -> Option<(&'a str, &'a str)> {
+    run.and_then(|run| run.model.as_ref())
+        .map(|model| (model.provider.as_str(), model.model.as_str()))
+        .or_else(|| {
+            session
+                .host_model
+                .as_ref()
+                .or(session.launch.model.as_ref())
+                .map(|model| (model.provider.as_str(), model.id.as_str()))
+        })
+}
+
 impl Catalog {
     pub(crate) fn new(transport: Arc<dyn Transport>) -> Arc<Self> {
         Arc::new(Self {
@@ -200,12 +340,15 @@ impl Catalog {
         (row.current == Some(state.revision)).then_some(row.facts.effort_change_cache)
     }
 
+    fn cached_facts(&self, provider: &str, model: &str) -> Option<ModelFacts> {
+        let state = self.state.lock().unwrap();
+        let row = state.row(catalog_provider(provider, model), model)?;
+        (row.current == Some(state.revision)).then(|| row.facts.clone())
+    }
+
+    #[cfg(test)]
     pub(super) async fn supports(&self, provider: &str, model: &str) -> bool {
-        // A new run retries an unavailable effort read at once. Only repeated reads
-        // during a run's steps wait out the outage backoff.
-        self.model_facts(provider, model, true)
-            .await
-            .effort_change_cache
+        self.model_facts(provider, model, true).await.effort()
     }
 
     fn preserved(&self, provider: &str, model: &str) -> Option<bool> {
@@ -217,7 +360,7 @@ impl Catalog {
             .preserved_reasoning
     }
 
-    async fn model_facts(&self, provider: &str, model: &str, retry_if_away: bool) -> ModelFacts {
+    async fn model_facts(&self, provider: &str, model: &str, retry_if_away: bool) -> ModelRead {
         let provider = catalog_provider(provider, model);
         let reader = {
             let mut state = self.state.lock().unwrap();
@@ -259,7 +402,9 @@ impl Catalog {
             let mut state = self.state.lock().unwrap();
             let row = state.row_mut(provider, model);
             row.retry = Some((revision, Instant::now() + RETRY));
-            return ModelFacts { effort_change_cache: false, ..row.facts.clone() };
+            return ModelRead::Unanswered {
+                preserved_reasoning: row.facts.preserved_reasoning,
+            };
         };
         let facts = reply.models.get(&format!("{provider}/{model}"));
         let fact = |key| {
@@ -284,12 +429,10 @@ impl Catalog {
             .is_some_and(|seen| reply.catalog_version < seen)
             || (state.revision != revision && state.version != Some(reply.catalog_version))
         {
-            return ModelFacts {
-                effort_change_cache: false,
-                ..state
+            return ModelRead::Unanswered {
+                preserved_reasoning: state
                     .row(provider, model)
-                    .map(|row| row.facts.clone())
-                    .unwrap_or_default()
+                    .and_then(|row| row.facts.preserved_reasoning),
             };
         }
         state.invalidate(Some(reply.catalog_version));
@@ -298,7 +441,7 @@ impl Catalog {
         row.current = Some(current);
         row.facts = facts.clone();
         row.retry = None;
-        facts
+        ModelRead::Answered(facts)
     }
 
     async fn poll(&self) {
@@ -341,10 +484,10 @@ impl Runner {
             .get()?
             .model_facts(provider, model, false)
             .await
-            .preserved_reasoning
+            .reasoning()
     }
 
-    pub(super) async fn serving_facts(
+    pub(super) fn cached_serving_facts(
         &self,
         provider: &str,
         model: &str,
@@ -352,51 +495,172 @@ impl Runner {
         if !super::media_limits::ENABLED {
             return None;
         }
-        let facts = self
-            .effort_catalog
-            .get()?
-            .model_facts(provider, model, false)
-            .await;
-        Some(Box::new(ServingFacts {
-            provider: provider.to_owned(),
-            model: model.to_owned(),
-            preserved_reasoning: facts.preserved_reasoning,
-            media: facts.media,
-        }))
+        ModelRead::Answered(self.effort_catalog.get()?.cached_facts(provider, model)?)
+            .serving(provider, model)
     }
 
-    pub(super) async fn frozen_serving_facts(
+    /// Share a run starter's catalog attempt with retries and first-request
+    /// reconciliation. An unanswered attempt is still final for this run.
+    async fn read_at_run_start(
         &self,
         reference: &str,
+        guard: &mut Option<super::session_lock::SessionGuard>,
         session: &SessionRecord,
-        provider: &str,
-        model: &str,
-    ) -> Result<Option<Box<ServingFacts>>, Refusal> {
-        let matches = |facts: &&ServingFacts| facts.provider == provider && facts.model == model;
-        if let Some(facts) = session.serving_facts.as_deref().filter(matches) {
-            return Ok(Some(Box::new(facts.clone())));
+        run_id: Option<&str>,
+        route: (&str, &str),
+        catalog: &Arc<Catalog>,
+    ) -> Result<ModelRead, Refusal> {
+        let (provider, model) = route;
+        if let Some(run_id) = run_id.filter(|_| super::media_limits::ENABLED) {
+            let live = self
+                .store
+                .read(reference, |tx| tx.live_runs::<RunRecord>())?;
+            let attempt = {
+                let mut sessions = self.media_starts.0.lock().unwrap();
+                let state = MediaStarts::for_session(&mut sessions, reference, &session.lineage);
+                state
+                    .runs
+                    .retain(|id, _| live.iter().any(|run| run.run_id == *id));
+                state
+                    .runs
+                    .entry(run_id.to_owned())
+                    .or_default()
+                    .entry((
+                        catalog_provider(provider, model).to_owned(),
+                        model.to_owned(),
+                    ))
+                    .or_insert_with(|| RunRead::start(catalog, provider, model))
+                    .clone()
+            };
+            let mut reading = match attempt {
+                RunRead::Ready(read) => return Ok(read),
+                RunRead::Reading(reading) => reading,
+            };
+            if let Some(read) = (*reading.borrow()).clone() {
+                return Ok(read);
+            }
+            let read = self
+                .session_io_host(reference, guard, async {
+                    reading
+                        .wait_for(Option::is_some)
+                        .await
+                        .ok()
+                        .and_then(|read| (*read).clone())
+                })
+                .await?;
+            return Ok(read.unwrap_or(ModelRead::Unanswered {
+                preserved_reasoning: None,
+            }));
         }
-        let mut current = self.session(reference)?;
-        if let Some(facts) = current
-            .as_ref()
-            .and_then(|current| current.serving_facts.as_deref().filter(matches))
-        {
-            return Ok(Some(Box::new(facts.clone())));
+        // A run start retries immediately; only reasoning reads during steps
+        // back off. A Pi host start has no provable runner run ID, so its call
+        // owns a separate attempt and never uses the previous run's entry.
+        if let Some(facts) = catalog.cached_facts(provider, model) {
+            return Ok(ModelRead::Answered(facts));
         }
-        let facts = self.serving_facts(provider, model).await;
-        if let (Some(facts), Some(before)) = (&facts, current.take()) {
-            self.store.write(reference, |tx| {
-                if let Some(mut latest) = tx.session::<SessionRecord>()?.filter(|latest| {
-                    latest.lineage == session.lineage
-                        && latest.serving_facts == before.serving_facts
-                }) {
-                    latest.serving_facts = Some(facts.clone());
-                    tx.put_session(&latest, self.now())?;
-                }
-                Ok(())
-            })?;
+        Ok(self
+            .session_io_host(reference, guard, catalog.model_facts(provider, model, true))
+            .await?)
+    }
+
+    pub(super) async fn freeze_request_serving_facts(
+        &self,
+        reference: &str,
+        guard: &mut Option<super::session_lock::SessionGuard>,
+        session: &SessionRecord,
+        route: Option<(&str, &str)>,
+        start: RunStart,
+    ) -> Result<(), Refusal> {
+        let Some(catalog) = self.effort_catalog.get() else {
+            return Ok(());
+        };
+        let run = if start == RunStart::Runner {
+            self.request_run(reference, session)?
+        } else {
+            None
+        };
+        let Some((provider, model)) = route.or_else(|| serving_route(session, run.as_ref())) else {
+            return Ok(());
+        };
+        let run_id = run.as_ref().map(|run| run.run_id.as_str());
+        if session.serving_facts_for(provider, model).is_none() {
+            let read = self
+                .read_at_run_start(
+                    reference,
+                    guard,
+                    session,
+                    run_id,
+                    (provider, model),
+                    catalog,
+                )
+                .await?;
+            // A runner request may have ended while the catalog read was in progress.
+            if start == RunStart::Runner
+                && self
+                    .request_run(reference, session)?
+                    .as_ref()
+                    .map(|run| run.run_id.as_str())
+                    != run_id
+            {
+                return Ok(());
+            }
+            if let Some(facts) = read.serving(provider, model) {
+                self.store.write(reference, |tx| {
+                    if let Some(mut latest) = tx.session::<SessionRecord>()?.filter(|latest| {
+                        latest.lineage == session.lineage
+                            && latest.serving_facts_for(provider, model).is_none()
+                    }) {
+                        latest.serving_facts = Some(facts);
+                        tx.put_session(&latest, self.now())?;
+                    }
+                    Ok(())
+                })?;
+            }
+            self.media_starts
+                .note_answer(reference, &session.lineage, provider, model, &read);
         }
-        Ok(facts)
+        if let Some(run_id) = run_id {
+            let mut sessions = self.media_starts.0.lock().unwrap();
+            MediaStarts::for_session(&mut sessions, reference, &session.lineage).actual =
+                Some((run_id.to_owned(), provider.to_owned(), model.to_owned()));
+        }
+        Ok(())
+    }
+
+    pub(super) fn request_serving_facts<'a>(
+        &self,
+        reference: &str,
+        session: &'a SessionRecord,
+        run_id: Option<&str>,
+        fallback: Option<(&str, &str)>,
+    ) -> Option<&'a ServingFacts> {
+        if session.harness == super::host::PI {
+            // Pi reports its new run's route before the runner necessarily
+            // observes the previous run's end.
+            if let Some((provider, model)) = session
+                .change
+                .last_request
+                .as_ref()
+                .and_then(|mark| mark.route.as_deref())
+                .and_then(|route| route.split_once('/'))
+            {
+                return session.serving_facts_for(provider, model);
+            }
+        } else if let Some(run_id) = run_id {
+            if let Some((_, provider, model)) = self
+                .media_starts
+                .0
+                .lock()
+                .unwrap()
+                .get(reference)
+                .filter(|state| state.lineage == session.lineage)
+                .and_then(|state| state.actual.as_ref())
+                .filter(|(id, _, _)| id == run_id)
+            {
+                return session.serving_facts_for(provider, model);
+            }
+        }
+        fallback.and_then(|(provider, model)| session.serving_facts_for(provider, model))
     }
 
     /// Whether the run `session_ref`'s next request belongs to froze
@@ -449,49 +713,68 @@ impl Runner {
         else {
             return Ok(true);
         };
-        let model = run
-            .model
-            .as_ref()
-            .map(|model| (model.provider.as_str(), model.model.as_str()))
-            .or_else(|| {
-                session
-                    .host_model
-                    .as_ref()
-                    .or(session.launch.model.as_ref())
-                    .map(|model| (model.provider.as_str(), model.id.as_str()))
-            });
-        let fact = match model {
-            Some((provider, model)) => match catalog.cached(provider, model) {
-                Some(fact) => fact,
-                None => {
-                    self.session_io_host(session_ref, guard, catalog.supports(provider, model))
-                        .await?
-                }
-            },
-            None => false,
+        let model = serving_route(session, Some(&run));
+        let read = match model {
+            Some(route) => Some(
+                self.read_at_run_start(
+                    session_ref,
+                    guard,
+                    session,
+                    Some(&run.run_id),
+                    route,
+                    catalog,
+                )
+                .await?,
+            ),
+            None => None,
         };
         // A cache miss releases the session lock. Do not authorize a handoff from
-        // a send retracted or replaced while Fusiform was answering.
-        Ok(self.store.write(session_ref, |tx| {
+        // a send retracted or replaced while the catalog read was in progress.
+        let (ready, media_start) = self.store.write(session_ref, |tx| {
             if !tx.send::<SendRecord>(&send.send_id)?.is_some_and(|stored| {
                 stored.state == SendState::Accepted
                     && stored.delivery_id == send.delivery_id
                     && stored.delivered.is_none()
             }) {
-                return Ok(false);
+                return Ok((false, false));
             }
             let Some(mut current) = tx
                 .run::<RunRecord>(&run.run_id)?
                 .filter(|current| current.state == "pending" && current.lineage == run.lineage)
             else {
-                return Ok(false);
+                return Ok((false, false));
             };
             if current.effort_change_cache.is_none() {
-                current.effort_change_cache = Some(fact);
+                current.effort_change_cache = Some(read.as_ref().is_some_and(ModelRead::effort));
                 tx.put_run(&current.run_id, &current)?;
             }
-            Ok(true)
-        })?)
+            if super::media_limits::ENABLED {
+                if let (Some((provider, model)), Some(read), Some(mut latest)) =
+                    (model, &read, tx.session::<SessionRecord>()?)
+                {
+                    // Interrupt preflights may run before the preceding run ends.
+                    // Reconciliation can publish this attempt after the new run starts.
+                    let starts_now = tx
+                        .live_runs::<RunRecord>()?
+                        .into_iter()
+                        .find(|live| live.lineage == latest.lineage)
+                        .is_some_and(|live| live.run_id == run.run_id);
+                    if starts_now && latest.serving_facts_for(provider, model).is_none() {
+                        if let Some(facts) = read.serving(provider, model) {
+                            latest.serving_facts = Some(facts);
+                            tx.put_session(&latest, self.now())?;
+                        }
+                        return Ok((true, true));
+                    }
+                }
+            }
+            Ok((true, false))
+        })?;
+        if let (true, Some((provider, model)), Some(read)) = (media_start, model, &read) {
+            self.media_starts
+                .note_answer(session_ref, &session.lineage, provider, model, read);
+        }
+        Ok(ready)
     }
 }
 

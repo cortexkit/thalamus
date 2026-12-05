@@ -104,6 +104,16 @@ async fn pi_setup_declares_the_serving_models_catalog_rule() {
         *fusiform.preserved_reasoning.lock().unwrap() = fact;
         rig.runner
             .set_effort_catalog(Catalog::new(fusiform.clone()));
+        #[cfg(feature = "test-support")]
+        rig.runner
+            .run_start_reconcile(
+                &rig.key,
+                None,
+                None,
+                crate::runner::plan_notes::RunStart::Host,
+            )
+            .await
+            .unwrap();
         rig.mc.unrecorded.store(false, Ordering::Relaxed);
         let (system, tools) = surface();
         rig.step(&system, &tools).await;
@@ -288,6 +298,15 @@ async fn media_setup_is_projected_and_a_held_media_ride_applies_its_view() {
                 .unwrap()
                 .clone();
         rig.runner.set_effort_catalog(Catalog::new(fusiform));
+        rig.runner
+            .run_start_reconcile(
+                &rig.key,
+                None,
+                None,
+                crate::runner::plan_notes::RunStart::Runner,
+            )
+            .await
+            .unwrap();
         rig.mc.unrecorded.store(false, Ordering::Relaxed);
         if declared {
             rig.mc
