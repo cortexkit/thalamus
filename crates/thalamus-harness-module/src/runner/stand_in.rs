@@ -88,6 +88,10 @@ pub(crate) struct StandInHost {
     /// that can't take one for the session yet (a held Pi whose extension hasn't opened
     /// the session again).
     pub refuse_deliveries: std::sync::atomic::AtomicBool,
+    /// Whether the host exports a session's history (`session.export`, a move's
+    /// translate to Model Runner). Off, it refuses as a host without an export does; the
+    /// harness-move fixture turns it on.
+    pub exports: std::sync::atomic::AtomicBool,
     /// How many of the next deliveries are refused that way, one each.
     pub refuse_next_deliveries: Mutex<usize>,
     /// Pause before a delivery touches the ledger, so tests can separate durable
@@ -247,6 +251,7 @@ impl StandInHost {
             inbox_next_steer: Mutex::new(false),
             step_proven_landings: std::sync::atomic::AtomicBool::new(false),
             refuse_deliveries: std::sync::atomic::AtomicBool::new(false),
+            exports: std::sync::atomic::AtomicBool::new(false),
             refuse_next_deliveries: Mutex::new(0),
             pause_next_delivery: Mutex::default(),
             not_forwarded: Mutex::new(None),
@@ -981,6 +986,9 @@ impl host::Host for StandInHost {
         _newest: Option<&str>,
         mut file: super::export::ExportFile,
     ) -> Result<(super::export::ExportFile, host::HostExport), host::ExportError> {
+        if !self.exports.load(Ordering::SeqCst) {
+            return Err(host::ExportError::Unsupported);
+        }
         let sessions = self.sessions.lock().unwrap();
         let rows = &sessions
             .get(&session.0)
@@ -1174,7 +1182,9 @@ pub(crate) fn fixture_for(harness: &'static str) -> Fixture {
 }
 
 pub(crate) fn fixture_for_harness_move(harness: &'static str, target: &'static str) -> Fixture {
-    fixture_with_hosts(harness, &[harness, target])
+    let fixture = fixture_with_hosts(harness, &[harness, target]);
+    fixture.host.exports.store(true, Ordering::SeqCst);
+    fixture
 }
 
 fn fixture_with_hosts(harness: &'static str, hosts: &[&str]) -> Fixture {
