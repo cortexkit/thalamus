@@ -37,6 +37,13 @@ pub(crate) fn admit(
             .session_ref()
             .map(Route::Session);
     }
+    // `list_page` is a compaction-runner route op: a caller other than the session's
+    // provider gets that route's refusal (`cortexkit-role-compaction` contract, W2.5).
+    if method == LIST_PAGE {
+        return Err(crate::runner::compaction::not_permitted(
+            "provider_mismatch",
+        ));
+    }
     if matches!(method, TRANSLATE | ABORT) {
         return crate::agent_streams::admit_operator(method, principal, scoped)
             .map(|()| Route::Operator)
@@ -195,12 +202,14 @@ impl Runner {
     ) -> Result<Value, Refusal> {
         let _source = self.send_gate(reference).await;
         let session = self.session(reference)?;
-        if session
-            .as_ref()
-            .and_then(|session| session.compaction.as_ref())
-            .is_none_or(|item| item.provider != MAGIC_CONTEXT)
-        {
-            return Err(forbidden());
+        let not_permitted = crate::runner::compaction::not_permitted;
+        match session.as_ref().map(|session| session.compaction.as_ref()) {
+            None => return Err(not_permitted("session_not_held")),
+            Some(None) => return Err(not_permitted("no_compaction_item")),
+            Some(Some(item)) if item.provider != MAGIC_CONTEXT => {
+                return Err(not_permitted("provider_mismatch"))
+            }
+            Some(Some(_)) => {}
         }
         if page.limit == 0 {
             return Err(Refusal::invalid("limit"));

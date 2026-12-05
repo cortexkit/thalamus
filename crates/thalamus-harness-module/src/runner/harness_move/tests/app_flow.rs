@@ -58,7 +58,11 @@ async fn call(
         Err(refusal) => Err(refusal),
     };
     if !sample.is_empty() {
+        // The reply body as the module frames it: `list_page` answers Magic Context on the
+        // compaction-runner route bare (`cortexkit-role-compaction` W1.1); the other operations
+        // carry llm-runner's envelope (`wire.rs`).
         let body = match &answer {
+            Ok(result) if method == LIST_PAGE => result.clone(),
             Ok(result) => json!({"result": result}),
             Err(refusal) => json!(refusal),
         };
@@ -403,6 +407,11 @@ async fn app_harness_move_broca_source_map_matches_fold_and_drop_sample() {
         .unwrap();
     let exported: Value = serde_json::from_slice(&export).unwrap();
     let mapped: Value = serde_json::from_slice(&map).unwrap();
+    // Model Runner reads exactly OpenCode 2's own export answer: `info` and `messages`.
+    assert_eq!(
+        exported.as_object().unwrap().keys().collect::<Vec<_>>(),
+        ["info", "messages"]
+    );
     let messages = exported["messages"].as_array().unwrap();
     assert_eq!(
         messages
@@ -526,7 +535,7 @@ async fn app_harness_move_list_and_first_view_survive_restart() {
             .await
             .unwrap_err()
             .code,
-        "caller_forbidden"
+        "compaction_not_permitted"
     );
     let mut wrong_chat = mc.clone();
     wrong_chat.identity.session = "other-chat".into();
@@ -535,7 +544,7 @@ async fn app_harness_move_list_and_first_view_survive_restart() {
             .await
             .unwrap_err()
             .code,
-        "caller_forbidden"
+        "compaction_not_permitted"
     );
     let mut direct = mc.clone();
     direct.principal = Some(Principal::Direct);
@@ -544,7 +553,7 @@ async fn app_harness_move_list_and_first_view_survive_restart() {
             .await
             .unwrap_err()
             .code,
-        "caller_forbidden"
+        "compaction_not_permitted"
     );
     let page = call(&f, &mc, LIST_PAGE, first.clone(), "list-page")
         .await

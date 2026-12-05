@@ -389,9 +389,15 @@ impl<'a, W: Write> Transcript<'a, W> {
             }
             tail_has_tools = pending.has_tools;
         }
-        self.out.write_all(b"],\"location\":")?;
-        serde_json::to_writer(&mut self.out, &json!({"directory":self.folder}))?;
-        self.out.write_all(b"}")?;
+        // OpenCode 2's import takes the folder at the top level. Model Runner reads the file as
+        // OpenCode 2's own export answer, which holds exactly `info` and `messages`.
+        if self.broca {
+            self.out.write_all(b"]}")?;
+        } else {
+            self.out.write_all(b"],\"location\":")?;
+            serde_json::to_writer(&mut self.out, &json!({"directory":self.folder}))?;
+            self.out.write_all(b"}")?;
+        }
         self.out.flush()?;
         self.list
             .messages

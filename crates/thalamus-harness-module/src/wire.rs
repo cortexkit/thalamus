@@ -2384,9 +2384,16 @@ async fn serve_control<R: AsyncRead + Unpin>(
                             continue;
                         }
                         let (runner, egress) = (serving.clone(), tx.clone());
+                        // Magic Context reads `list_page` on the old chat's compaction-runner
+                        // route, where an answer is the op's answer object itself
+                        // (`cortexkit-role-compaction` W1.1), as `session.entries` is there. The
+                        // other move operations are prefrontal's and carry llm-runner's
+                        // `{"result": ...}`.
+                        let bare = operation == crate::runner::harness_move::LIST_PAGE;
                         event_jobs.spawn(async move {
                             let response = match served_once_started(runner).await {
                                 Ok((runner, _, _)) => match crate::runner::harness_move::serve_route(&runner, route, &frame.body).await {
+                                    Ok(result) if bare => bare_reply(&frame, &result.to_string()),
                                     Ok(result) => reply(&frame, FrameType::Response, serde_json::json!({"result": result})),
                                     Err(refusal) => refusal_frame(&frame, &refusal),
                                 },

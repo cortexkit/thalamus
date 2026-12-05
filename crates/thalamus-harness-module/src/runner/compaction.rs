@@ -125,7 +125,7 @@ pub(crate) const NOTICE_RETRY_FIRST: std::time::Duration = std::time::Duration::
 pub(crate) const NOTICE_RETRY_MAX: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// A refusal on the `compaction-runner/v1` route, in the contract's own codes.
-fn not_permitted(reason: &str) -> Refusal {
+pub(crate) fn not_permitted(reason: &str) -> Refusal {
     Refusal::new(
         "compaction_not_permitted",
         "the caller is not this session's compaction provider",
