@@ -116,7 +116,9 @@ impl ForkBase {
     }
 }
 
-fn open_private(path: &Path) -> io::Result<File> {
+/// `path` opened for reading, refused unless it is a regular file only its owner can read
+/// (the forks' saved bases, and the saved state of a warming session in `super::warm`).
+pub(in crate::claude_code::gateway) fn open_private(path: &Path) -> io::Result<File> {
     let mut options = OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -149,7 +151,7 @@ fn open_private(path: &Path) -> io::Result<File> {
     if !private {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "not a private regular fork base",
+            "not a private regular file",
         ));
     }
     Ok(file)

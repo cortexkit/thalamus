@@ -68,6 +68,7 @@ pub(crate) use fork::{ForkAsk, ForkBase, ForkLane, ForkSent};
 #[cfg(test)]
 pub(crate) use kept::ReplyUsage;
 mod vault_upstream;
+mod warm;
 pub use crate::runner::media_limits::MediaNote;
 pub use forward::{AuthScheme, GatewayAuth, GatewayUpstream, Upstream};
 #[cfg(all(test, feature = "test-support"))]
@@ -501,6 +502,34 @@ pub trait GatewaySessions: Send + Sync {
     /// whole: told just after [`Self::response_complete`].
     fn response_usage(&self, _session_ref: &str, _message: &str, _usage: &Usage) {}
 
+    /// The cache request the session's requests go out under (llm-runner §9.3.5): its
+    /// active run's, or the session's own between runs. `None` when it made none, which
+    /// asks for no warming.
+    fn warm_policy(&self, _session_ref: &str) -> Option<cortexkit_role_llm_runner::cache::Cache> {
+        None
+    }
+
+    /// Whether the session can still be warmed: the runner holds it, it hasn't ended, and
+    /// it isn't frozen for a move.
+    fn warmable(&self, _session_ref: &str) -> bool {
+        false
+    }
+
+    /// A cache report about the session (`cache_touch` from a warm, `cache_warm_stopped`),
+    /// in the shape the other hosts' auth plugins send it.
+    fn warm_report(&self, _session_ref: &str, _report: Value) {}
+
+    /// The session's private folder, where its warming state is saved across a restart.
+    fn warm_dir(&self, _session_ref: &str) -> Option<std::path::PathBuf> {
+        None
+    }
+
+    /// The folder holding every session's private folder, which a start searches for
+    /// saved warming state. `None` until the host can answer for its sessions.
+    fn warm_root(&self) -> Option<std::path::PathBuf> {
+        None
+    }
+
     /// A main-thread request of the session rendered from its plan at `generation` is
     /// being forwarded to the provider now.
     fn forwarded(&self, _session_ref: &str, _generation: u64) {}
@@ -660,17 +689,14 @@ pub struct Gateway {
 impl Gateway {
     /// Listen on a free loopback port.
     pub async fn start(config: GatewayConfig) -> std::io::Result<Self> {
-        Self::listen(State {
-            sessions: config.sessions,
-            vault: Arc::new(config.vault),
-            sender: Arc::new(forward::Sender::new(config.upstream)?),
-            kept: Arc::default(),
-            sequence: AtomicU64::new(0),
-            notes: KeptNotes::default(),
-            #[cfg(feature = "test-support")]
-            pass_through: false,
-        })
-        .await
+        let state = State::new(
+            config.sessions,
+            Arc::new(config.vault),
+            forward::Sender::new(config.upstream)?,
+        );
+        // A start resumes warming the sessions that were warming when the module stopped.
+        tokio::spawn(state.warm.clone().restore());
+        Self::listen(state).await
     }
 
     /// Listen on a free loopback port and serve each request with `state`.
@@ -710,6 +736,8 @@ struct State {
     sender: Arc<forward::Sender>,
     /// The main-thread requests forwarded for each session, kept for forks.
     kept: Arc<kept::Kept>,
+    /// What keeps the sessions' prompt caches alive between their turns.
+    warm: Arc<warm::Warmer>,
     /// Numbers routing reports, which routing tells apart by it.
     sequence: AtomicU64,
     /// The notes the runner keeps for each session's media, as last read.
@@ -718,6 +746,30 @@ struct State {
     /// vault (`pass_through.rs`).
     #[cfg(feature = "test-support")]
     pass_through: bool,
+}
+
+impl State {
+    fn new(sessions: Arc<dyn GatewaySessions>, vault: Arc<Vault>, sender: forward::Sender) -> Self {
+        let sender = Arc::new(sender);
+        let kept: Arc<kept::Kept> = Arc::default();
+        let warm = warm::Warmer::new(
+            sessions.clone(),
+            vault.clone(),
+            sender.clone(),
+            kept.clone(),
+        );
+        Self {
+            sessions,
+            vault,
+            sender,
+            kept,
+            warm,
+            sequence: AtomicU64::new(0),
+            notes: KeptNotes::default(),
+            #[cfg(feature = "test-support")]
+            pass_through: false,
+        }
+    }
 }
 
 async fn accept(listener: TcpListener, state: Arc<State>) {
@@ -1577,6 +1629,9 @@ where
     let (steps_to, steps_of) = (state.sessions.clone(), hosted.session_ref.clone());
     let (live_to, live_of) = (state.sessions.clone(), hosted.session_ref.clone());
     let (finished_model, completed_model) = (model.to_owned(), model.to_owned());
+    // A finished answer to a kept request is the session's newest cache touch: warming
+    // resends that request until the session's next one.
+    let (warm, warm_from) = (state.warm.clone(), kept.clone());
     let tee = stream::Tee::new(
         response.into_body(),
         status.as_u16(),
@@ -1623,6 +1678,9 @@ where
             );
             steps_to.response_complete(&steps_of, message, blocks);
             steps_to.response_usage(&steps_of, message, usage);
+            if let Some(request) = &warm_from {
+                warm.real(&steps_of, request.clone(), usage);
+            }
         }),
     ))
     .with_live(payer::on_live(

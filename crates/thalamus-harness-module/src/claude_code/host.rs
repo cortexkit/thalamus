@@ -3521,6 +3521,41 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         }
     }
 
+    fn warm_policy(&self, session_ref: &str) -> Option<cortexkit_role_llm_runner::cache::Cache> {
+        self.runner()?.request_cache(session_ref).ok().flatten()
+    }
+
+    fn warmable(&self, session_ref: &str) -> bool {
+        self.runner()
+            .and_then(|runner| runner.session(session_ref).ok().flatten())
+            .is_some_and(|session| {
+                session.harness == super::HARNESS && session.expired_at.is_none()
+            })
+    }
+
+    fn warm_report(&self, session_ref: &str, report: Value) {
+        if let Some(runner) = self.runner() {
+            runner.take_cache_report(session_ref, &report);
+        }
+    }
+
+    fn warm_dir(&self, session_ref: &str) -> Option<std::path::PathBuf> {
+        match self
+            .runner()?
+            .recorded_content_locator(session_ref)
+            .ok()??
+        {
+            crate::runner::store::harness_content::ContentLocator::ClaudeCode { file, .. } => {
+                crate::runner::store::claude_paths::session_folder(&file)
+            }
+            _ => None,
+        }
+    }
+
+    fn warm_root(&self) -> Option<std::path::PathBuf> {
+        self.runner().map(|_| self.folder.join("sessions"))
+    }
+
     fn sent_causes(&self, session_ref: &str, system: &str, tools: &Value, view: Option<u64>) {
         if let Some(runner) = self.runner() {
             runner.remember_sent_request(session_ref, system, tools, view);

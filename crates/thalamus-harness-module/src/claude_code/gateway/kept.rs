@@ -263,6 +263,17 @@ impl Kept {
             .cloned()
     }
 
+    /// Whether the newest request session `session_ref` sent is still waiting for the
+    /// provider's answer.
+    pub(super) fn in_flight(&self, session_ref: &str) -> bool {
+        self.sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(session_ref)
+            .and_then(VecDeque::back)
+            .is_some_and(|sent| matches!(&*sent.headers.borrow(), Headers::Pending))
+    }
+
     #[cfg(test)]
     pub(super) fn base(&self, session_ref: &str, at_ms: u64) -> Option<Arc<KeptRequest>> {
         self.sent(session_ref, at_ms)?.request()

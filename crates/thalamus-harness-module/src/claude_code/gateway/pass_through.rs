@@ -38,13 +38,12 @@ impl Gateway {
         sessions: Arc<dyn GatewaySessions>,
     ) -> std::io::Result<Self> {
         Self::listen(State {
-            sessions,
-            vault: Arc::new(Vault::new(Arc::new(NoVault))),
-            sender: Arc::new(forward::Sender::new(upstream)?),
-            kept: Arc::default(),
-            sequence: AtomicU64::new(0),
-            notes: Default::default(),
             pass_through: true,
+            ..State::new(
+                sessions,
+                Arc::new(Vault::new(Arc::new(NoVault))),
+                forward::Sender::new(upstream)?,
+            )
         })
         .await
     }

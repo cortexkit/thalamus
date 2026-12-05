@@ -36,6 +36,76 @@ pub(super) struct Attempt {
     sent: std::sync::atomic::AtomicBool,
 }
 
+/// The payer row of one warm the gateway sent on `lease` (`super::warm`), as a whole
+/// report once the warm's response was read: a `keep_warm` request, answered with
+/// `status` and `headers`. A warm leaves no transcript entry for the row to be joined to,
+/// so the row carries the counts the provider reported itself (`usage`, Anthropic's
+/// `usage` member), and, when the provider took the warm, the cache it kept alive for
+/// `ttl_ms`.
+pub(super) fn warm(
+    lease: &super::credential::Lease,
+    model: &str,
+    status: u16,
+    headers: &HeaderMap,
+    usage: Option<&Value>,
+    ttl_ms: u64,
+) -> Value {
+    let answered = (200..300).contains(&status);
+    let mut report = json!({
+        names::KIND: names::BILLING,
+        names::ATTEMPT_ID: uuid::Uuid::new_v4().to_string(),
+        names::REQUEST_KIND: names::KEEP_WARM,
+        names::CREDENTIAL_ID: lease.account.credential_id,
+        names::ACCOUNT_ID: lease.account.account_id,
+        names::PROVIDER: PROVIDER,
+        names::MODEL: model,
+        names::STATUS: status,
+        names::ATTEMPT: 1,
+        names::OUTCOME: if answered { names::COMPLETED } else { names::FAILED },
+    });
+    if let Some(request_id) = headers
+        .get("request-id")
+        .and_then(|value| value.to_str().ok())
+        .filter(|id| !id.is_empty())
+    {
+        report[names::PROVIDER_REQUEST_ID] = request_id.into();
+    }
+    if let Some(basis) = charge_basis(lease) {
+        report[names::CHARGE_BASIS] = basis.into();
+    }
+    if let Some(usage) = usage {
+        report[names::USAGE] = counts(usage);
+    }
+    if answered {
+        report[names::CACHE] = json!({"ttl_ms": ttl_ms, "warming": {"on": true}});
+    }
+    report
+}
+
+/// Anthropic's `usage` member as a billing report's counts.
+fn counts(usage: &Value) -> Value {
+    let mut counts = serde_json::Map::new();
+    for (name, pointer) in [
+        (names::INPUT, "/input_tokens"),
+        (names::OUTPUT, "/output_tokens"),
+        (names::CACHE_READ, "/cache_read_input_tokens"),
+        (names::CACHE_WRITE, "/cache_creation_input_tokens"),
+        (
+            names::CACHE_WRITE_5M,
+            "/cache_creation/ephemeral_5m_input_tokens",
+        ),
+        (
+            names::CACHE_WRITE_1H,
+            "/cache_creation/ephemeral_1h_input_tokens",
+        ),
+    ] {
+        if let Some(count) = usage.pointer(pointer).and_then(Value::as_u64) {
+            counts.insert(name.to_owned(), count.into());
+        }
+    }
+    Value::Object(counts)
+}
+
 /// The request `hosted` sent as `model` on the login `chosen` was answered with `status`
 /// and `headers`.
 pub(super) fn answered(

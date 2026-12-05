@@ -35,7 +35,7 @@ use std::{
     time::Duration,
 };
 
-mod base_file;
+pub(super) mod base_file;
 
 /// The largest whole (non-streamed) reply read. Claude Code asks for a stream, which a
 /// fork's request keeps, so a whole one is only a provider's fallback.
