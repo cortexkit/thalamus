@@ -2009,7 +2009,6 @@ pub struct Runner {
     rescoped: Mutex<std::collections::BTreeSet<String>>,
     /// The providers whose auth plugin reads a session's cache policy, and each session's
     /// cache clock as that plugin reported it ([`cache_policy`]).
-    cache: cache_policy::State,
     effort_catalog: std::sync::OnceLock<Arc<effort_catalog::Catalog>>,
     media_starts: effort_catalog::MediaStarts,
     opencode2_fork_providers: std::sync::OnceLock<Vec<String>>,
@@ -2388,7 +2387,6 @@ impl Runner {
             move_hosts,
             pi_move_versions: Default::default(),
             rescoped: Default::default(),
-            cache: Default::default(),
             effort_catalog: Default::default(),
             media_starts: Default::default(),
             opencode2_fork_providers: Default::default(),

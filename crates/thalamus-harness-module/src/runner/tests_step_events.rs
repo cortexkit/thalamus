@@ -767,7 +767,7 @@ async fn claude_code_hints_keep_reported_zeros_and_observed_endings_without_cach
                 row: &row,
                 facts: &facts,
             },
-            Some(cache_of(300_000)),
+            None,
         )
         .unwrap();
         let hint = decoded(&notice);

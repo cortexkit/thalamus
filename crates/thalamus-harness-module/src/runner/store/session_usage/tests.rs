@@ -1,10 +1,11 @@
 use super::*;
 use crate::runner::stand_in::{fixture, owner, Fixture};
 use crate::runner::tests::{send, worker_plan};
-use crate::runner::{SessionRecord, StepCauseFacts};
+use crate::runner::{RunRecord, SessionRecord, StepCauseFacts};
 use crate::session_events::{Notice, Publisher};
 use cortexkit_role_llm_runner::step_events::{decode_step_finished, StepFinished};
 use serde_json::{json, Value};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 async fn started() -> (Fixture, Arc<Publisher>, String, String) {
@@ -146,6 +147,119 @@ fn rewrite_facts(hint: &StepFinished) -> StepCauseFacts {
         signed_floor: hint.signed_floor.clone(),
         ..Default::default()
     }
+}
+
+fn set_run_cache(f: &Fixture, key: &str, run: &str, request: Value) {
+    f.runner
+        .store
+        .write(key, |tx| {
+            let mut record: RunRecord = tx.run_state(run)?.unwrap();
+            record.cache = serde_json::from_value(request).unwrap();
+            tx.put_run_state(run, &record)
+        })
+        .unwrap();
+}
+
+fn assert_cache(notice: &Notice, hint: &StepFinished, expected: Value) {
+    let body: Value = serde_json::from_str(&notice.body).unwrap();
+    assert_eq!(
+        body.get("cache"),
+        (!expected.is_null()).then_some(&expected)
+    );
+    if let Some(cache) = &hint.cache {
+        assert_eq!(cache.check(), Ok(()));
+    }
+}
+
+#[tokio::test]
+async fn claude_code_step_cache_ttl_comes_from_the_runs_frozen_request() {
+    for (case, request, expected) in [
+        (
+            "ttl-long",
+            json!({"ttl": "long"}),
+            json!({"ttl_ms": 3_600_000}),
+        ),
+        ("ttl-default", Value::Null, json!({"ttl_ms": 300_000})),
+        ("ttl-none", json!({"ttl": "none"}), Value::Null),
+    ] {
+        let (f, publisher, key, run) = started().await;
+        let mut session = surface(&f, &key, "claude-code", "system", json!([]));
+        // A later session policy does not change the lifetime for this run.
+        session
+            .frozen
+            .make_mut()
+            .insert("cache".into(), json!({"ttl": "short"}));
+        f.runner
+            .store
+            .write(&key, |tx| tx.put_session(&session, 1))
+            .unwrap();
+        set_run_cache(&f, &key, &run, request);
+        let (notice, hint) = step(&f, &publisher, &key, &run, case, 100).await;
+        assert_cache(&notice, &hint, expected);
+        println!("CLAUDE_CODE_CACHE_SAMPLE {case} {}", notice.body);
+    }
+}
+
+#[tokio::test]
+async fn claude_code_step_cache_warming_restarts_only_after_a_real_request() {
+    let (f, publisher, key, run) = started().await;
+    surface(&f, &key, "claude-code", "system", json!([]));
+    set_run_cache(
+        &f,
+        &key,
+        &run,
+        json!({"ttl": "long", "keep_warm": "always"}),
+    );
+    let at = f.clock.load(Ordering::SeqCst);
+    f.runner.claude_code_request_started(&key);
+    let on = json!({"ttl_ms": 3_600_000, "warming": {"on": true}});
+    let (notice, hint) = step(&f, &publisher, &key, &run, "warming-on", 100).await;
+    assert_cache(&notice, &hint, on.clone());
+    println!("CLAUDE_CODE_CACHE_SAMPLE warming-on {}", notice.body);
+
+    for (time, reason) in [(at + 2, "count-cap"), (at + 1, "cost-cap")] {
+        assert!(f.runner.take_cache_report(
+            &key,
+            &json!({
+                "kind": "cache_warm_stopped", "at": time, "reason": reason
+            })
+        ));
+    }
+    assert!(f.runner.take_cache_report(
+        &key,
+        &json!({
+            "kind": "cache_touch", "at": at + 3, "ttl_ms": 300_000, "source": "warm"
+        })
+    ));
+    let (notice, hint) = step(&f, &publisher, &key, &run, "warming-stopped", 101).await;
+    assert_cache(
+        &notice,
+        &hint,
+        json!({
+            "ttl_ms": 3_600_000, "warming": {"on": false, "stop_reason": "count-cap"}
+        }),
+    );
+    println!("CLAUDE_CODE_CACHE_SAMPLE warming-stopped {}", notice.body);
+
+    f.clock.store(at + 4, Ordering::SeqCst);
+    f.runner.claude_code_request_started(&key);
+    let (notice, hint) = step(&f, &publisher, &key, &run, "warming-resumed", 102).await;
+    assert_cache(&notice, &hint, on);
+    println!("CLAUDE_CODE_CACHE_SAMPLE warming-resumed {}", notice.body);
+
+    // Unknown report reasons cannot be sent on the contract's closed hint field.
+    assert!(f.runner.take_cache_report(
+        &key,
+        &json!({
+            "kind": "cache_warm_stopped", "at": at + 5, "reason": "unknown-reason"
+        })
+    ));
+    let (notice, hint) = step(&f, &publisher, &key, &run, "unknown-reason", 103).await;
+    assert_cache(
+        &notice,
+        &hint,
+        json!({"ttl_ms": 3_600_000, "warming": {"on": false}}),
+    );
 }
 
 #[tokio::test]

@@ -2779,7 +2779,10 @@ async fn a_step_written_while_the_module_is_down_publishes_its_journal_facts_at_
     );
     assert_eq!((hint.input_tokens, hint.output_tokens), (Some(12), Some(3)));
     assert_eq!(hint.terminal_status, "completed");
-    assert!(hint.cache.is_none());
+    assert_eq!(
+        hint.cache,
+        Some(cortexkit_role_llm_runner::cache::Report::explicit(300_000))
+    );
     rig.catch_up().await;
     assert_eq!(
         publisher.pending_for_test(0).await.len(),

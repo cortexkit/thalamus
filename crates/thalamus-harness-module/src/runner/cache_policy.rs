@@ -40,7 +40,7 @@
 //!   writes each request itself, applies the run's lifetime to the request's cache markers
 //!   and reports the touches (`claude_code::gateway::render::apply_cache_ttl`).
 use super::*;
-use cortexkit_role_llm_runner::cache::{self, Cache, ErrorBody};
+use cortexkit_role_llm_runner::cache::{self, Cache, ErrorBody, KeepWarm, Report, Warming};
 
 /// The send member and the frozen session member holding the latest accepted request.
 pub(crate) const FIELD: &str = "cache";
@@ -67,23 +67,64 @@ pub(crate) struct State {
     sessions: Mutex<BTreeMap<String, Facts>>,
 }
 
-/// A session's cache facts as the auth plugin last reported them, since this module
-/// started.
+/// A session's cache facts since this module started.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Facts {
     /// The newest touch, by its `at`.
     pub touch: Option<Touch>,
     /// The newest time warming stopped, by its `at`.
     pub stopped: Option<Stop>,
+    /// The latest Claude Code request handed upstream. Warm requests do not count.
+    last_real_request_at: Option<u64>,
 }
 
 impl Facts {
+    fn current_stop(&self) -> Option<&Stop> {
+        self.stopped
+            .as_ref()
+            .filter(|stop| self.last_real_request_at.is_none_or(|at| stop.at > at))
+    }
+
     /// When the session's cache expires by the newest touch: `None` while that is unknown
     /// (no touch since this module started) or the provider caches without a stated
     /// lifetime. Which model's cache that is decides [`Runner::cache_expired`].
     #[cfg(test)]
     pub(crate) fn expires_at(&self) -> Option<u64> {
         self.touch.as_ref().and_then(Touch::expires_at)
+    }
+}
+
+impl State {
+    /// Claude Code's gateway applies the run's policy; the touch clock is not the
+    /// request's lifetime and a warm touch does not restart warming.
+    pub(super) fn claude_code_step_report(
+        &self,
+        session_ref: &str,
+        request: Option<&Cache>,
+    ) -> Option<Report> {
+        let mut report =
+            crate::claude_code::host::cache_ttl_ms(request.and_then(|cache| cache.ttl))
+                .map(Report::explicit)
+                .unwrap_or_default();
+        if request.is_some_and(|cache| cache.keep_warm() != KeepWarm::Off) {
+            let sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
+            report.warming = Some(
+                match sessions.get(session_ref).and_then(Facts::current_stop) {
+                    Some(stop) => Warming::stopped(stop.reason.clone()),
+                    None => Warming::new(true),
+                },
+            );
+        }
+        // Stop reports accept arbitrary reasons, but the hint contract only accepts
+        // its listed reasons. Keep the known off state without an unrecognized reason.
+        if report.check() == Err("cache.warming.stop_reason") {
+            report.warming.as_mut()?.stop_reason = None;
+        }
+        if report.ttl_ms.is_none() && report.warming.is_none() {
+            return None;
+        }
+        report.check().ok()?;
+        Some(report)
     }
 }
 
@@ -263,7 +304,8 @@ impl Runner {
     /// Takes the providers `harness`'s configuration names as ones whose auth plugin reads
     /// the request.
     pub(crate) fn declare_cache_policy(&self, harness: &str, providers: &[String]) {
-        self.cache
+        self.store
+            .cache_policy
             .providers
             .write()
             .unwrap_or_else(|p| p.into_inner())
@@ -273,7 +315,8 @@ impl Runner {
     /// Whether sessions on `harness` take a cache policy: while its configuration names a
     /// provider whose auth plugin reads it.
     pub(crate) fn declares_cache_policy(&self, harness: &str) -> bool {
-        self.cache
+        self.store
+            .cache_policy
             .providers
             .read()
             .unwrap_or_else(|p| p.into_inner())
@@ -286,7 +329,8 @@ impl Runner {
     /// a model request to it get the request, and only then can the runner's clock prove
     /// its cache expired. On Claude Code the gateway does both itself.
     pub(crate) fn lists_cache_provider(&self, harness: &str, provider: &str) -> bool {
-        self.cache
+        self.store
+            .cache_policy
             .providers
             .read()
             .unwrap_or_else(|p| p.into_inner())
@@ -339,7 +383,8 @@ impl Runner {
     /// Drops the session's cache facts, once it ended or expired: no later request can
     /// touch its cache, and the map holds only sessions that may still run.
     pub(crate) fn forget_cache_facts(&self, session_ref: &str) {
-        self.cache
+        self.store
+            .cache_policy
             .sessions
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -422,15 +467,29 @@ impl Runner {
         self.answer_cache(session_ref, harness, provider.as_deref(), answer)
     }
 
-    /// The session's cache facts since this module started, if the auth plugin reported
-    /// any.
+    /// The session's cache facts since this module started, if any were observed.
     pub(crate) fn cache_facts(&self, session_ref: &str) -> Option<Facts> {
-        self.cache
+        self.store
+            .cache_policy
             .sessions
             .lock()
             .unwrap_or_else(|p| p.into_inner())
             .get(session_ref)
             .cloned()
+    }
+
+    /// A real Claude Code request restarts warming even if its answer never touches the
+    /// cache. Record the handoff independently of the response and warm-touch clock.
+    pub(crate) fn claude_code_request_started(&self, session_ref: &str) {
+        let at = Some(self.now());
+        let mut sessions = self
+            .store
+            .cache_policy
+            .sessions
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        let facts = sessions.entry(session_ref.to_owned()).or_default();
+        facts.last_real_request_at = facts.last_real_request_at.max(at);
     }
 
     /// Takes a cache report from the session's auth plugin, and says whether it was one.
@@ -447,7 +506,8 @@ impl Runner {
                 };
                 touch.model = self.serving_model(session_ref);
                 let mut sessions = self
-                    .cache
+                    .store
+                    .cache_policy
                     .sessions
                     .lock()
                     .unwrap_or_else(|p| p.into_inner());
@@ -471,7 +531,8 @@ impl Runner {
                     return true;
                 };
                 let mut sessions = self
-                    .cache
+                    .store
+                    .cache_policy
                     .sessions
                     .lock()
                     .unwrap_or_else(|p| p.into_inner());

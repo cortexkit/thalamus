@@ -47,7 +47,7 @@ fn step_hints(
 
 /// A real tool turn publishes the provider's two steps, not one turn-shaped hint or a
 /// hint under Claude Code's private UUID. Counts include reported zeros and reasoning
-/// already included in output; no cache policy is inferred from those counts.
+/// already included in output. The default cache lifetime is independent of those counts.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_a_two_step_turn_publishes_a_step_hint_per_step() {
@@ -148,7 +148,10 @@ async fn real_claude_code_a_two_step_turn_publishes_a_step_hint_per_step() {
             0 < hint.started_at_ms && hint.started_at_ms <= hint.finished_at_ms,
             "{hint:?}"
         );
-        assert!(hint.cache.is_none(), "{hint:?}");
+        assert_eq!(
+            hint.cache,
+            Some(cortexkit_role_llm_runner::cache::Report::explicit(300_000))
+        );
         assert_eq!(hint.reasoning_included_in_output, Some(true));
     }
     assert!(hints[0].seq < hints[1].seq);
@@ -286,7 +289,10 @@ async fn real_claude_code_a_failed_step_publishes_a_failed_hint() {
     assert_eq!(hint.provider, "anthropic");
     assert_eq!(hint.model, "claude-haiku-5-5");
     assert!(0 < hint.started_at_ms && hint.started_at_ms <= hint.finished_at_ms);
-    assert!(hint.cache.is_none());
+    assert_eq!(
+        hint.cache,
+        Some(cortexkit_role_llm_runner::cache::Report::explicit(300_000))
+    );
     assert_eq!((hint.input_tokens, hint.output_tokens), (None, None));
 }
 

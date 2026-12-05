@@ -461,6 +461,8 @@ pub(crate) struct Store {
     discovery_runner: std::sync::Weak<super::Runner>,
     /// The payer store, once the module opened it (`Runner::enable_payer`).
     pub(crate) payer: Arc<std::sync::RwLock<Option<Arc<crate::payer::Payer>>>>,
+    /// In-memory cache facts shared with the runner so writes can stage step hints.
+    pub(super) cache_policy: Arc<super::cache_policy::State>,
     pub(super) step_publisher:
         Arc<std::sync::RwLock<Option<Arc<crate::session_events::Publisher>>>>,
     pub(super) step_causes: Arc<super::step_events::causes::Requests>,
@@ -1584,6 +1586,7 @@ impl Store {
             routing: Arc::default(),
             discovery_runner: std::sync::Weak::new(),
             payer: Arc::default(),
+            cache_policy: Arc::default(),
             step_publisher: Arc::default(),
             step_causes: Arc::default(),
             step_message_id: Arc::new(std::sync::atomic::AtomicBool::new(
@@ -1786,6 +1789,7 @@ impl Store {
                         message_id: self.step_message_id.load(Ordering::Relaxed),
                         claude_code_step_key: self.claude_code_step_key.load(Ordering::Relaxed),
                         cache_chain: self.step_cache_chain.load(Ordering::Relaxed),
+                        cache_policy: self.cache_policy.clone(),
                         causes: self.step_causes.clone(),
                         routing: self
                             .routing

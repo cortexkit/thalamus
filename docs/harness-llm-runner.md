@@ -790,21 +790,24 @@ question even if capabilities or the plugin's hint changed.
 
 ## Session cache policy (`cache_policy`)
 
-On OpenCode 2 and on hosted Pi heads a caller may ask how a session's prompt cache lives
-and is kept warm (llm-runner §9.3.5): `cache: {ttl?, keep_warm?, hours?: {from, to, tz}}`.
-The runner never caches or warms anything itself. It carries the request to the auth
-plugins inside the OpenCode 2 server or the Pi process, which write each provider request,
-and keeps the clock their reports move.
+On OpenCode 2, hosted Pi heads and Claude Code, a caller may ask how a session's prompt
+cache lives and is kept warm (llm-runner §9.3.5):
+`cache: {ttl?, keep_warm?, hours?: {from, to, tz}}`. The runner carries the policy to the
+component that sends the provider request: the OpenCode 2 or Pi auth plugin, or the
+module's Claude Code gateway. The runner tracks cache expiry using the cache touch
+reports from the plugin or gateway.
 
-- **Declaring.** `thalamus-harness` declares `cache_policy` for a host only while its
-  configuration lists at least one provider for it, by the provider id the host uses:
+- **Declaring.** On OpenCode 2 and Pi, `thalamus-harness` declares `cache_policy` only
+  while the host's configuration lists at least one provider, by the provider id the
+  host uses:
   `opencode2.hosts.cache_policy` for OpenCode 2 and `pi.hosted_heads.cache_policy` for Pi
   (for example `"cache_policy": ["anthropic"]`). List a provider only once the auth plugin
   release loaded for it reads the policy through the routing accessor's `cache()`:
   declaring tells callers their request reaches a plugin that acts on it. Both lists are
   empty by default, so nothing is declared. Undeclared, a plan's `cache` is refused naming
   `plan.cache` and a send's top-level `cache` naming `cache`, as before the group existed.
-  Claude Code sessions don't declare it.
+  Claude Code declares it for Anthropic whenever its host runs: the gateway applies
+  the run's policy directly.
 - **Where it goes.** A plan carries it as `plan.cache`. A session without a plan may carry
   it as a top-level `cache` on its creating send only: any later send carrying `cache` is
   refused naming `cache`, even with the same value, and so is a send carrying both a plan
@@ -844,13 +847,15 @@ and keeps the clock their reports move.
   as given. Both are kept in memory: after a module start the expiry is unknown until
   the next touch, and a session that expires, is deleted or ends for good drops them. A
   `warm` touch moves only that clock: it is never a step, a notice or spend, and never
-  moves `last_prompt_tokens`. That clock is not copied onto `step.finished.v1`. A step's
-  hint carries cache facts only when the billing report matched to its row, by the time the
-  hint is built, gives them (`cache` on the report's end part: `ttl_ms` or `implicit`, and
+  moves `last_prompt_tokens`. That clock is not copied onto `step.finished.v1`. On
+  OpenCode 2 and Pi a hint carries cache facts only if a billing report with those facts
+  was matched to its row before the hint was built (`cache` on the report's end part:
+  `ttl_ms` or `implicit`, and
   `warming` and `chain` when sent). `chain` reports whether the cache continued from
   the preceding request, with a reason when it did not. A malformed `chain` (for example,
   a non-boolean `continued`) is omitted without dropping the other cache facts. Absent
-  on the hint means unknown.
+  on those hints means unknown. Claude Code uses the run's policy and the gateway's
+  warming reports instead of a billing match (see its step hints below).
 - **Cache expiry for compaction.** For a session whose model's provider is listed, the
   compaction Setup lists `cache_expired` among the ride causes the runner detects (the
   compaction contract's rule RD5), and a step rides with `cache_expired` exactly when the
@@ -1457,8 +1462,14 @@ The observations below that explicitly name 2.1.318 were made on that earlier re
   stay zero. Timing and model come from the session's request and response rows, so an
   answer written while the module was down can publish at intake; gateway observations
   fill only facts the journal lacks. Publication follows the durable history write without
-  changing or holding a model request. Claude Code declares no `cache_policy`, so hints
-  omit `cache`: its absence means unknown, not a cache-policy failure.
+  changing or holding a model request. The hint's `cache` reports the lifetime applied
+  to the run's cache markers: `ttl_ms` is `3600000` for `long`, `300000` for Claude Code's
+  default markers, and absent for `none`. When the run requests warming, `warming` is
+  `{on: true}` unless the gateway reported a stop after the session's last real model
+  request. Then it is `{on: false, stop_reason}`; a reason the contract does not recognize
+  is omitted. Warm touches do not reset this state. Without a warming request the hint
+  omits `warming`, and Claude Code does not report `chain`. If neither lifetime nor
+  warming is reported, `cache` is omitted.
   A placed reply carries `message_id`, the same `mid` served by `session.read`; failed
   steps without a placed reply omit it. For a reply with non-zero usage,
   `harness_step_ref` is `claude_code_step_ref(requestId)` from usage-steps 0.2.7, using

@@ -11,12 +11,11 @@
 //!
 //! The hint carries what the host's stored row already says about its step: the run, the
 //! model, the token counts available in the host row (with all-zero placeholders
-//! omitted), when
-//! the step started and finished, and how it ended. When a billing report was matched to
-//! the row before the hint was built, the hint also carries that report's cache facts.
-//! A report that arrives later is not waited for, and the hint is not republished:
-//! absence of `cache` means unknown. A step the host recorded as failed or stopped gets
-//! a hint too, as the contract asks; a step the host never finished (no finished row)
+//! omitted), when the step started and finished, and how it ended. OpenCode and Pi hints carry cache
+//! facts from billing reports matched before the hint was built. Reports that arrive
+//! later are not waited for, and the hint is not republished. Claude Code hints use the
+//! run's cache policy and the gateway's warming state. A step recorded as failed or
+//! stopped gets a hint too, as the contract asks; a step the host never finished (no finished row)
 //! has no hint, since it isn't a recorded step. Anything the runner doesn't know is left
 //! out, never sent as zero.
 use super::{usage::EntryFacts, RunRecord, Runner, SessionRecord};
@@ -53,6 +52,7 @@ pub(super) struct HintQueue {
     pub claude_code_step_key: bool,
     /// [`CACHE_CHAIN`].
     pub cache_chain: bool,
+    pub cache_policy: Arc<super::cache_policy::State>,
     pub causes: Arc<causes::Requests>,
     pub routing: Option<Arc<crate::routing::Relay>>,
 }
@@ -128,7 +128,7 @@ pub(super) struct StagedHint {
 /// The hint for `step` of `session`, or `None` when the session's runner doesn't declare
 /// `step_events`, the message isn't a finished step, or its row lacks a fact the hint
 /// requires. `run` is the step's run record, when the store holds it. `cache` is the
-/// cache facts of the billing report matched to the row before this hint was built.
+/// validated cache report available when this hint was built.
 #[cfg(test)]
 pub(super) fn notice(
     session: &SessionRecord,
@@ -223,11 +223,7 @@ pub(super) fn notice_with_switches(
     if let Some(decision) = run.and_then(|run| run.route_decision_id.as_deref()) {
         hint = hint.with_route_decision_id(decision);
     }
-    // Claude Code doesn't attach this billing report to its hint. An absent `cache`
-    // means unknown, not a failure. The other hosts' facts already passed Report::check().
-    if session.harness != crate::runner::host::CLAUDE_CODE {
-        hint.cache = cache;
-    }
+    hint.cache = cache;
     let events_ref = hint.session_ref.clone();
     causes.apply(&mut hint);
     match Notice::step_finished(

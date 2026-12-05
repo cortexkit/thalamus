@@ -33,6 +33,7 @@ use crate::runner::host::{
 use crate::runner::store::harness_content::ContentLocator;
 use crate::runner::Runner;
 use async_trait::async_trait;
+use cortexkit_role_llm_runner::cache::Ttl;
 use serde_json::{json, value::RawValue, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -102,6 +103,16 @@ const UNREADABLE: &str = "transcript_unreadable";
 
 /// The provider every model request of a Claude Code session goes to.
 const PROVIDER: &str = "anthropic";
+
+/// Lifetime the gateway applies to Claude Code's cache markers.
+pub(crate) fn cache_ttl_ms(ttl: Option<Ttl>) -> Option<u64> {
+    match ttl {
+        Some(Ttl::Long) => Some(3_600_000),
+        Some(Ttl::None) => None,
+        // `short`, no policy, or an unknown lifetime keeps Claude Code's own markers.
+        _ => Some(300_000),
+    }
+}
 
 /// How many of a session's newest responses keep the reasoning count the gateway saw them
 /// report ([`Session::reasoning`]): far more than a session's file can hold unread.
@@ -3019,6 +3030,7 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
                 .refusal = None;
         }
         if let Some(runner) = self.runner() {
+            runner.claude_code_request_started(session_ref);
             runner.note_gateway_attempt(
                 session_ref,
                 crate::routing::GatewayAttempt::AwaitingResponse,
@@ -3495,18 +3507,13 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         let Some(runner) = self.runner().filter(|_| touched) else {
             return;
         };
-        use cortexkit_role_llm_runner::cache::Ttl;
-        let ttl_ms: u64 = match runner
+        let ttl = runner
             .request_cache(session_ref)
             .ok()
             .flatten()
-            .and_then(|cache| cache.ttl)
-        {
-            Some(Ttl::Long) => 3_600_000,
-            Some(Ttl::None) => return,
-            // `short`, no policy, or a lifetime this build doesn't know: the gateway kept
-            // Claude Code's own 5-minute markers.
-            _ => 300_000,
+            .and_then(|cache| cache.ttl);
+        let Some(ttl_ms) = cache_ttl_ms(ttl) else {
+            return;
         };
         runner.take_cache_report(
             session_ref,

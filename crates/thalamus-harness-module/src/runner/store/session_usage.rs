@@ -144,7 +144,17 @@ impl Tx<'_> {
                     &choice.credential_id,
                 )
             });
-        let (cache_facts, missing_cache) = cache.for_hint(hints.cache_chain);
+        let (cache_facts, missing_cache) = if session.harness == crate::runner::host::CLAUDE_CODE {
+            // An unreadable run is not proof the run used Claude Code's default policy.
+            let report = run.as_ref().and_then(|run| {
+                hints
+                    .cache_policy
+                    .claude_code_step_report(self.session_ref, run.cache.as_ref())
+            });
+            (report, None)
+        } else {
+            cache.for_hint(hints.cache_chain)
+        };
         if let Some(notice) = crate::runner::step_events::notice_with_switches(
             &session,
             run.as_ref(),
