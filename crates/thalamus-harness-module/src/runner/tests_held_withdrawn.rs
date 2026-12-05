@@ -375,7 +375,7 @@ async fn held_ends_does_not_withdraw_a_frozen_heads_old_unknown_receipt() {
 
     let f = held_fixture();
     let parked = park_prompt(&f, "unknown prompt", "unknown").await;
-    assert_eq!(end_through(&f, true).await, [parked.run_id.clone()]);
+    assert_eq!(end_through(&f, true).await, [parked.run_id.as_str()]);
     assert_eq!(
         stored_send(&f, "unknown").delivered.unwrap().r#as,
         "unknown"
