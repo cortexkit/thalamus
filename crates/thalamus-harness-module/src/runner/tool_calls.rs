@@ -231,8 +231,9 @@ fn pi_result<'a>(entry: &'a Value, id: &str) -> Option<&'a Value> {
 /// other reply's (`call_identity::CallKeys::pi`). `result` is the `toolResult` message Pi
 /// stored for the call, if any.
 /// - A call Pi never handed to execution never ran: `not_executed`, whatever Pi stored.
-/// - Otherwise its stored result decides: the module's pre-dispatch limit refusal
-///   is `not_executed`; other errors are `failed`; a normal result is `succeeded`.
+/// - Otherwise its stored result decides: a pre-dispatch limit refusal or a sibling
+///   skipped after `submit_result` is `not_executed`; an execution error is `failed`;
+///   a normal result is `succeeded`.
 /// - A call handed to execution with no stored result is still out, or its turn ended
 ///   without one: it may or may not have run, so it is `indeterminate`. The module's own
 ///   record of the call may already hold its outcome, but until Pi stores the result the
@@ -243,13 +244,15 @@ pub(super) fn pi_outcome(keyed: bool, dispatched: bool, result: Option<&Value>) 
         Some(result)
             if !dispatched
                 && result["isError"] == true
-                && matches!(
-                    result_text(result),
+                && match result_text(result) {
                     Some(
                         crate::runner::store::entry_codec::NOT_EXECUTED_AT_STEP_LIMIT
-                            | crate::head_tools::NEVER_EXECUTED
-                    )
-                ) =>
+                        | crate::head_tools::NEVER_EXECUTED,
+                    ) => true,
+                    // Pi stores the gate's refusal as a single text block in an error result.
+                    Some(super::structured::SKIPPED) => result["content"].is_array(),
+                    _ => false,
+                } =>
         {
             outcomes::NOT_EXECUTED
         }
@@ -1112,6 +1115,40 @@ mod tests {
             "toolCallId": "call_1", "content": [], "isError": false}});
         assert!(pi_result(&entry, "call_1").is_some());
         assert!(pi_result(&entry, "call_2").is_none());
+    }
+
+    #[test]
+    fn pi_journal_reports_a_sibling_skipped_after_submit_as_not_executed() {
+        // Pi 1.8.0 journal row for the streamed sibling after submit_result, without timing fields.
+        let entry = json!({
+            "type": "message",
+            "id": "b6ce4c26",
+            "parentId": "7c76c539",
+            "message": {
+                "role": "toolResult",
+                "toolCallId": "so-streamed-late",
+                "toolName": "conformance_echo",
+                "isError": true,
+                "details": {},
+                "content": [{"type": "text", "text": "skipped_after_submit"}]
+            }
+        });
+        let result = pi_result(&entry, "so-streamed-late").unwrap();
+        assert_eq!(
+            pi_outcome(true, false, Some(result)),
+            outcomes::NOT_EXECUTED
+        );
+        assert_eq!(pi_outcome(true, true, Some(result)), outcomes::FAILED);
+
+        let mut other = result.clone();
+        other["content"][0]["text"] = json!("tool failed: skipped_after_submit");
+        assert_eq!(pi_outcome(true, false, Some(&other)), outcomes::FAILED);
+        other["content"] = json!("skipped_after_submit");
+        assert_eq!(pi_outcome(true, false, Some(&other)), outcomes::FAILED);
+
+        let mut success = result.clone();
+        success["isError"] = json!(false);
+        assert_eq!(pi_outcome(true, false, Some(&success)), outcomes::SUCCEEDED);
     }
 
     /// A `read` call `id` of `path` that completed with `text`, as an OpenCode 2 reply
