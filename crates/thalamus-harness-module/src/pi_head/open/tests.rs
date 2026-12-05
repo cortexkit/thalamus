@@ -3131,6 +3131,66 @@ async fn pi_an_active_run_observation_needs_no_turn_ending_io() {
     assert_eq!(runner.turn_ending_io_for_test(&handed.key).await, 0);
 }
 
+#[tokio::test]
+async fn pi_output_limit_continuation_does_not_replace_the_cut_reply() {
+    pi_cut_reply_after_continuation(false).await;
+    pi_cut_reply_after_continuation(true).await;
+}
+
+async fn pi_cut_reply_after_continuation(intake_before_idle: bool) {
+    let f = fixture();
+    let handed = handed_send(&f).await;
+    let runner = runner(&f);
+    let reference = &handed.key;
+    f.pi.emit(json!({"type": "agent_start"}));
+    f.pi.until_busy(Some(true)).await;
+    let cut = pi_step(
+        "cut",
+        20,
+        "length",
+        json!([{"type":"text", "text":"cut reply"}]),
+    );
+    store_entries(&f, reference, &[pi_user("user", 10, "hello"), cut]).await;
+    assert_eq!(
+        runner.active_run_id(reference).as_deref(),
+        Some(handed.run.as_str())
+    );
+
+    let continuation = pi_route(&f, &handed.token, shim_v4::PI_STEP, json!({"at_ms": 1})).await;
+    let reason = crate::runner::run_params::OUTPUT_LIMIT_REACHED;
+    assert_eq!(continuation["refused"], reason, "{continuation}");
+
+    // The failed attempt never reached the model and does not belong to the run.
+    let mut refused = pi_step("refused", 30, "error", json!([]));
+    refused["message"]["errorMessage"] = json!(reason);
+    if intake_before_idle {
+        store_entries(&f, reference, std::slice::from_ref(&refused)).await;
+    }
+    f.pi.emit(json!({"type": "agent_settled", "aborted": true}));
+    f.pi.until_busy(Some(false)).await;
+    runner.host_reported(reference).await;
+    if !intake_before_idle {
+        assert_eq!(
+            runner.run_origin(reference, &handed.run).unwrap().1,
+            "completed"
+        );
+        store_entries(&f, reference, &[refused]).await;
+    }
+
+    let result = call_as(
+        &runner,
+        &handed.core,
+        "run.result",
+        json!({"run_id":handed.run}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(result["state"], "completed", "{result}");
+    assert_eq!(result["finish"], "length", "{result}");
+    assert!(result["error"].is_null(), "{result}");
+    assert_eq!(result["final_message"]["text"], "cut reply", "{result}");
+}
+
 /// Pi stores the journal `entries`, each as the child of the journal's newest entry,
 /// and the module takes them in from the journal, as it does when a turn ends. A
 /// delivery among them lands before the runner stores them.

@@ -399,8 +399,14 @@ impl Runner {
         };
         let mut deliveries = self.entry_deliveries(&sends).map_err(unreadable!())?;
         let entry_host = self.host_for(&session).ok();
-        let limit_marker =
-            |message: &Value| entry_host.is_some_and(|host| host.is_limit_stop_entry(message));
+        let opencode = session.harness == super::host::OPENCODE2;
+        let limit_marker = |message: &Value| {
+            if opencode {
+                super::cut_steps::opencode_refused_continuation(message)
+            } else {
+                entry_host.is_some_and(|host| host.is_limit_stop_entry(message))
+            }
+        };
         let promotion = match observe {
             Some(Observe::Publish(facts)) => facts.promotion,
             _ => None,
@@ -454,8 +460,19 @@ impl Runner {
                     .iter()
                     .any(|message| limit_marker(&message.message))
                 {
-                    tx.step_refusal()?
-                        .filter(super::StepRefusal::stops_at_run_limit)
+                    if opencode {
+                        super::cut_steps::refused_continuation_run(tx, &session.lineage)?
+                    } else {
+                        match tx
+                            .step_refusal()?
+                            .filter(super::StepRefusal::stops_at_run_limit)
+                        {
+                            Some(stop) => Some(stop.run_id),
+                            None => {
+                                super::cut_steps::refused_continuation_run(tx, &session.lineage)?
+                            }
+                        }
+                    }
                 } else {
                     None
                 };
@@ -568,11 +585,7 @@ impl Runner {
                 owner
             } else if let Some(removed) = restored(&m.mid) {
                 removed.run_id.clone()
-            } else if limit_stop
-                .as_ref()
-                .is_some_and(|stop| current.as_deref() == Some(&stop.run_id))
-                && limit_marker(&m.message)
-            {
+            } else if limit_stop.is_some() && limit_stop == current && limit_marker(&m.message) {
                 // Preserve the host's stopped attempt without making it the run's
                 // last model step: the request did not reach the model.
                 None

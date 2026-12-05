@@ -1892,15 +1892,25 @@ impl Endpoint {
             return Ok(Some(OUTPUT_LIMIT_REACHED));
         }
         self.restore_request_guards(reference)?;
-        let mut finals = self.final_steps.lock().unwrap_or_else(|p| p.into_inner());
+        if limits["cut"] == true {
+            let refusal = if limits["reached"] == true {
+                MAX_STEPS_REACHED
+            } else {
+                OUTPUT_LIMIT_REACHED
+            };
+            self.runner
+                .complete_cut_answer(
+                    reference,
+                    limits["run_id"].as_str().ok_or("shim_unavailable")?,
+                    refusal,
+                )
+                .map_err(|_| "shim_unavailable")?;
+            return Ok(Some(refusal));
+        }
         if limits["reached"] == true {
             return Ok(Some(MAX_STEPS_REACHED));
         }
-        // OpenCode continuing an answer the output cap cut, before the runner has ended
-        // the run: the cap forbids the rest of that answer.
-        if limits["cut"] == true {
-            return Ok(Some(OUTPUT_LIMIT_REACHED));
-        }
+        let mut finals = self.final_steps.lock().unwrap_or_else(|p| p.into_inner());
         // A request after the remembered run has ended, with no new run since: OpenCode
         // is continuing that turn past its limit. A run ends `max_steps` as soon as its
         // last step is stored with a tool call, and OpenCode then asks again with the
@@ -2937,6 +2947,50 @@ mod tests {
             None
         );
         f
+    }
+
+    #[tokio::test]
+    async fn output_limit_continuation_completes_the_run_before_opencode_reports_an_error() {
+        for stores_failed_attempt in [true, false] {
+            let f = request_fixture(json!({})).await;
+            let endpoint = endpoint_for(&f);
+            let binding = owner();
+            let reference = binding.session_ref().unwrap();
+            let run = f.runner.active_run_id(&reference).unwrap();
+            assert!(step(&endpoint, &f).await["refused"].is_null());
+
+            // The reply is finished, but OpenCode is still busy in the same turn.
+            f.host.push(json!({"id":"m0900", "type":"assistant",
+                "time":{"created":900,"completed":901}, "finish":"length",
+                "content":[{"type":"text","text":"cut"}]}));
+            f.observe(&reference).await;
+            assert_eq!(
+                f.runner.active_run_id(&reference).as_deref(),
+                Some(run.as_str())
+            );
+
+            let answer = step(&endpoint, &f).await;
+            assert_eq!(answer["refused"], OUTPUT_LIMIT_REACHED, "{answer}");
+            let active_after_refusal = f.runner.active_run_id(&reference);
+            let error = json!({"type":"unknown", "message":OUTPUT_LIMIT_REACHED});
+            if stores_failed_attempt {
+                f.host.push(json!({"id":"m0901", "type":"assistant",
+                    "time":{"created":902,"completed":903}, "content":[], "error":error}));
+            }
+            *f.host.failed_turn.lock().unwrap() = Some(error);
+            f.host.stop_turn(&f.host.only());
+            f.observe(&reference).await;
+
+            let result = f
+                .call(&binding, "run.result", json!({"run_id":run}))
+                .await
+                .unwrap();
+            assert_eq!(result["state"], "completed", "{result}");
+            assert_eq!(result["finish"], "length", "{result}");
+            assert!(result["error"].is_null(), "{result}");
+            assert_eq!(result["final_message"]["text"], "cut", "{result}");
+            assert_eq!(active_after_refusal, None);
+        }
     }
 
     #[tokio::test]

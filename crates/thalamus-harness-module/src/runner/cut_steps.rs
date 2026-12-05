@@ -1,7 +1,7 @@
 //! A length-stopped model step is not necessarily a final answer. Track only the
 //! current step's undecided calls and the consecutive cut-step count of its run.
 use super::store::entry_codec::{DecodedEntry, EntryCodec};
-use super::{store, Refusal, RunRecord, Runner};
+use super::{store, Refusal, RunRecord, Runner, SessionRecord};
 use cortexkit_role_llm_runner::{
     errors::{provider_codes, tool_result_reasons},
     finish::{normalize, Finish},
@@ -32,9 +32,19 @@ struct LengthStep {
     previous: u8,
     confirmed: bool,
     waiting: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    continuation_refused: bool,
 }
 
 impl LengthStep {
+    fn from_transport(transport: &Value) -> rusqlite::Result<Option<Self>> {
+        transport
+            .get(STATE)
+            .map(|value| serde_json::from_value(value.clone()))
+            .transpose()
+            .map_err(|_| rusqlite::Error::InvalidQuery)
+    }
+
     fn count(&self) -> u8 {
         if self.confirmed {
             (self.previous + 1).min(LIMIT)
@@ -112,12 +122,7 @@ pub(super) fn record(
         return Ok(());
     }
     let (_, mut transport) = tx.transport()?;
-    let mut step = transport
-        .get(STATE)
-        .map(|value| serde_json::from_value::<LengthStep>(value.clone()))
-        .transpose()
-        .map_err(|_| rusqlite::Error::InvalidQuery)?
-        .unwrap_or_default();
+    let mut step = LengthStep::from_transport(&transport)?.unwrap_or_default();
     if step.run != run || step.lineage != lineage {
         step = LengthStep::default();
     }
@@ -132,6 +137,7 @@ pub(super) fn record(
             previous: step.count(),
             confirmed: !calls.incomplete.is_empty(),
             waiting: calls.waiting.into_iter().map(str::to_owned).collect(),
+            continuation_refused: false,
         };
         incomplete = calls.incomplete;
     } else if facts.step {
@@ -195,16 +201,54 @@ pub(super) fn decision(
     run: &str,
 ) -> rusqlite::Result<(bool, bool)> {
     let (_, transport) = tx.transport()?;
-    let Some(value) = transport.get(STATE) else {
+    let Some(step) = LengthStep::from_transport(&transport)? else {
         return Ok((false, false));
     };
-    let step: LengthStep =
-        serde_json::from_value(value.clone()).map_err(|_| rusqlite::Error::InvalidQuery)?;
     Ok(if step.run == run && step.lineage == lineage {
         (step.count() >= LIMIT, !step.has_tools)
     } else {
         (false, false)
     })
+}
+
+/// A failed OpenCode attempt to continue a cut answer. Match it only against a refusal
+/// we recorded for the turn; the host's error alone does not establish that it was ours.
+pub(super) fn opencode_refused_continuation(entry: &Value) -> bool {
+    entry["type"] == "assistant"
+        && entry["content"].as_array().is_some_and(Vec::is_empty)
+        && entry["error"]["type"] == "unknown"
+        && entry["error"]["message"] == super::run_params::OUTPUT_LIMIT_REACHED
+}
+
+pub(super) fn refused_continuation_run(
+    tx: &store::Tx<'_>,
+    lineage: &str,
+) -> rusqlite::Result<Option<String>> {
+    let (_, transport) = tx.transport()?;
+    Ok(LengthStep::from_transport(&transport)?
+        .filter(|step| step.lineage == lineage && step.continuation_refused)
+        .map(|step| step.run))
+}
+
+/// Verify that the run's stored step is still a cut final answer. Keep an output
+/// refusal by that step so late intake can recognize the attempt after the run ends.
+pub(super) fn guard_final_answer(
+    tx: &mut store::Tx<'_>,
+    run: &RunRecord,
+    refusal: &str,
+) -> rusqlite::Result<bool> {
+    let (_, mut transport) = tx.transport()?;
+    let Some(mut step) = LengthStep::from_transport(&transport)?
+        .filter(|step| step.run == run.run_id && step.lineage == run.lineage && !step.has_tools)
+    else {
+        return Ok(false);
+    };
+    if refusal == super::run_params::OUTPUT_LIMIT_REACHED && !step.continuation_refused {
+        step.continuation_refused = true;
+        transport[STATE] = json!(step);
+        tx.put_transport(&transport)?;
+    }
+    Ok(true)
 }
 
 impl Runner {
@@ -246,6 +290,47 @@ impl Runner {
         Ok(self
             .store
             .write(session_ref, |tx| end(tx, run, code, now))?)
+    }
+
+    /// Keep the stored length-stopped reply as the completed answer before refusing
+    /// its continuation. The refusal can make the host report a failed turn.
+    pub(crate) fn complete_cut_answer(
+        &self,
+        session_ref: &str,
+        run: &str,
+        refusal: &str,
+    ) -> Result<(), Refusal> {
+        let now = self.now();
+        Ok(self.store.write(session_ref, |tx| {
+            let Some(mut record) = tx.run_state::<RunRecord>(run)? else {
+                return Ok(());
+            };
+            if !(record.state == "completed"
+                || (record.state == "active" && !record.cancel_requested))
+            {
+                return Ok(());
+            }
+            let Some(mut session) = tx.session::<SessionRecord>()? else {
+                return Ok(());
+            };
+            // Recheck the cut under the write lock: intake may have moved on since
+            // the request read its limits.
+            if record.lineage != session.lineage || !guard_final_answer(tx, &record, refusal)? {
+                return Ok(());
+            }
+            if record.state == "completed" {
+                return Ok(());
+            }
+            record.state = "completed".into();
+            record.reason = None;
+            record.error = None;
+            record.ended_at = Some(now);
+            session.last_activity = session.last_activity.max(now);
+            tx.put_session(&session, now)?;
+            tx.put_run_state(run, &record)?;
+            tx.event(json!({"event":"run_ended","run_id":run,"state":"completed"}));
+            Ok(())
+        })?)
     }
 
     pub(crate) fn cut_result_seen(&self, session_ref: &str, id: &str) -> Result<bool, Refusal> {

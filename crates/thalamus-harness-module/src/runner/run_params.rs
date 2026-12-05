@@ -300,7 +300,8 @@ impl Runner {
     }
 
     /// Keep the refusal before asking Pi to stop. If Pi records the aborted attempt,
-    /// journal intake can distinguish it from an aborted response the model started.
+    /// journal intake can distinguish it from an aborted response the model started,
+    /// even if it has already ended a run on its cut final answer.
     pub(crate) fn keep_pi_limit_stop(
         &self,
         reference: &str,
@@ -309,10 +310,13 @@ impl Runner {
     ) -> Result<bool, &'static str> {
         self.store
             .write(reference, |tx| {
-                if tx
-                    .run_state::<RunRecord>(run_id)?
-                    .is_none_or(|run| run.terminal())
-                {
+                let Some(run) = tx.run_state::<RunRecord>(run_id)? else {
+                    return Ok(false);
+                };
+                if reason == OUTPUT_LIMIT_REACHED {
+                    super::cut_steps::guard_final_answer(tx, &run, reason)?;
+                }
+                if run.terminal() {
                     return Ok(false);
                 }
                 tx.set_step_refusal(

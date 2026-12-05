@@ -332,6 +332,8 @@ async fn held_at_cap(rig: &Rig, messages: &[&Value]) -> bool {
 /// text with more beside it. With no cap, the continuation goes out too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn going_on_with_an_answer_the_output_cap_cut_is_held_and_its_run_completes() {
+    use crate::claude_code::host::PAUSED_PASSES;
+
     let continuation = json!({"role": "user", "content": [{"type": "text",
         "text": OUTPUT_CAP_CONTINUATION, "cache_control": {"type": "ephemeral"}}]});
     let uncapped = played("cc-limits-uncapped").await;
@@ -367,7 +369,9 @@ async fn going_on_with_an_answer_the_output_cap_cut_is_held_and_its_run_complete
         assert!(!held_at_cap(&rig, &messages).await, "{why}");
     }
 
-    // The answer stops at the cap and Claude Code stores it; then it asks to go on.
+    // Claude Code asks to go on after writing the answer, before the runner takes it in.
+    PAUSED_PASSES.lock().unwrap().insert(reference.clone());
+    rig.catch_up().await;
     let gateway = rig.host.as_ref() as &dyn GatewaySessions;
     gateway.response_complete(&reference, "msg_cut", 1);
     let mut cut: Value = serde_json::from_str(&facts_row(
@@ -381,16 +385,18 @@ async fn going_on_with_an_answer_the_output_cap_cut_is_held_and_its_run_complete
     .unwrap();
     cut["requestRef"] = json!("cap-1");
     rig.append(&[cut.to_string()]);
-    assert!(
-        held_at_cap(&rig, &[&prompt, &answer, &continuation]).await,
-        "the continuation went out"
-    );
+    let held = held_at_cap(&rig, &[&prompt, &answer, &continuation]).await;
     gateway.held(&reference, OUTPUT_LIMIT_REACHED).await;
     rig.stdout(stopped());
+    let active_at_stop = rig.runner.active_run_id(&reference);
+    PAUSED_PASSES.lock().unwrap().remove(&reference);
+    assert!(held, "the continuation went out");
+    assert_eq!(active_at_stop.as_deref(), run.as_str());
     let status = until_not(&rig, &run, "active").await;
     assert_eq!(status["state"], "completed", "{status}");
     let result = rig.call("run.result", json!({"run_id": run})).await;
     assert_eq!(result["finish"], "length", "{result}");
+    assert!(result["error"].is_null(), "{result}");
     assert_eq!(result["final_message"]["text"], "one two three", "{result}");
 }
 
