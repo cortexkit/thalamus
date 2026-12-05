@@ -161,6 +161,14 @@ async fn off_mode_matches_the_legacy_heads_server_byte_for_byte() {
         .await;
     assert_eq!(status.as_u16(), 200, "{reply}");
     assert_eq!(reply["managed"], true);
+    // The goldens pin the shipping build, which has attachment limits compiled out. With
+    // them compiled in (test-support builds), the answer also names the pending run its
+    // media reports are keyed by; everything else must still match.
+    let mut reply = reply;
+    if crate::runner::media_limits::ENABLED {
+        assert!(reply["report"]["run_id"].is_string(), "{reply}");
+        reply.as_object_mut().unwrap().remove("report");
+    }
     let exchange = format!(
         "POST {}\n{}\n{}\n{}\n",
         endpoint::SURFACE,
