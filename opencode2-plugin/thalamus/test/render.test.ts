@@ -596,3 +596,27 @@ test("an Anthropic request carries only reasoning Anthropic signed", () => {
   const clean = withoutUnsignedReasoning(messages, "anthropic");
   assert.equal(withoutUnsignedReasoning(clean, "anthropic"), clean);
 });
+
+// OpenCode 2.4.5 sends a thinking block that ended unsigned back with an empty signature
+// on every provider id its Anthropic adapter serves; 2.4.4 left it out. Such a provider
+// gets the 2.4.4 bytes: only the reasoning it recorded with an empty signature goes.
+test("another provider leaves out only its own reasoning recorded with an empty signature", () => {
+  const ended = { type: "reasoning", text: "cut short", providerMetadata: { gateway: { signature: "" } } };
+  const signed = { type: "reasoning", text: "kept", providerMetadata: { gateway: { signature: "sig" } } };
+  const plain = { type: "reasoning", text: "no signature recorded" };
+  const anthropics = { type: "reasoning", text: "another model's", providerMetadata: { anthropic: { signature: "" } } };
+  const messages = fake<Message[]>([
+    { role: "user", content: [{ type: "text", text: "hi" }] },
+    { id: "msg_a", role: "assistant", content: [ended, signed, plain, anthropics, { type: "text", text: "ok" }] },
+    { id: "msg_b", role: "assistant", content: [ended] },
+    { role: "user", content: [{ type: "text", text: "again" }] },
+  ]);
+  assert.deepEqual(JSON.parse(JSON.stringify(withoutUnsignedReasoning(messages, "gateway"))), [
+    { role: "user", content: [{ type: "text", text: "hi" }] },
+    { id: "msg_a", role: "assistant", content: [signed, plain, anthropics, { type: "text", text: "ok" }] },
+    { role: "user", content: [{ type: "text", text: "again" }] },
+  ]);
+  const clean = withoutUnsignedReasoning(messages, "gateway");
+  assert.equal(withoutUnsignedReasoning(clean, "gateway"), clean);
+  assert.equal(withoutUnsignedReasoning(messages, undefined), messages);
+});

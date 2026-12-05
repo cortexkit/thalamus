@@ -801,6 +801,17 @@ function signedReasoning(part: Part, provider: string): boolean {
   return (typeof state?.signature === "string" && state.signature.trim() !== "") || typeof state?.redactedData === "string";
 }
 
+// Whether reasoning part `part` is a thinking block `provider` ended without a signature
+// (a failed or cut reply), recorded under the request's own provider key with an
+// explicitly empty one. OpenCode 2.4.4 left such a block out of every later request;
+// 2.4.5 sends it back as thinking with an empty signature on every provider id served
+// through its Anthropic adapter, not only `anthropic`.
+function emptySignature(part: Part, provider: string): boolean {
+  const state = (part as { providerMetadata?: Record<string, Record<string, unknown> | undefined> })
+    .providerMetadata?.[provider];
+  return typeof state?.signature === "string" && state.signature.trim() === "" && !signedReasoning(part, provider);
+}
+
 /**
  * `messages` for a request to `provider`, with every reasoning part on an Anthropic
  * request that isn't a block Anthropic signed itself left out. OpenCode hands another
@@ -811,12 +822,21 @@ function signedReasoning(part: Part, provider: string): boolean {
  * it anyway. An assistant message left with nothing is left out with it. Reasoning takes
  * no part number, so numbering is unchanged.
  *
+ * A request to any other provider leaves out only the reasoning that provider recorded
+ * with an explicitly empty signature: a provider id served through OpenCode's Anthropic
+ * adapter (a company gateway, say) would otherwise get it back as unsigned thinking from
+ * OpenCode 2.4.5 on, and leaving it out keeps the bytes 2.4.4 sent. Every other part,
+ * including another model's reasoning, keeps OpenCode's own handling.
+ *
  * Applied to every message a request renders: the whole request when it is rendered in
  * full, and only the appended tail when it is joined to a kept one, whose own messages
  * passed through here when they were first sent. So both give the same bytes.
  */
 export function withoutUnsignedReasoning(messages: readonly Message[], provider: string | undefined): readonly Message[] {
-  if (provider !== "anthropic") return messages;
+  if (provider === undefined) return messages;
+  const keep = provider === "anthropic"
+    ? (part: Part) => part.type !== "reasoning" || signedReasoning(part, provider)
+    : (part: Part) => part.type !== "reasoning" || !emptySignature(part, provider);
   let changed = false;
   const out: Message[] = [];
   for (const message of messages) {
@@ -824,7 +844,7 @@ export function withoutUnsignedReasoning(messages: readonly Message[], provider:
       out.push(message);
       continue;
     }
-    const content = message.content.filter((part) => part.type !== "reasoning" || signedReasoning(part, provider));
+    const content = message.content.filter(keep);
     if (content.length === message.content.length) {
       out.push(message);
       continue;
