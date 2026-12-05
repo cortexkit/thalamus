@@ -331,6 +331,13 @@ pub(crate) const TABLES: &[(&str, Treatment, SnapshotTreatment)] =
             NotMoved("stream discard belongs to the source's Engram binding"),
             Local,
         ),
+        // Deleting a head's old backup containers is bookkeeping for this computer's
+        // Engram binding; a moved session starts with none.
+        (
+            "harness_runner_legacy_discard",
+            NotMoved("old-container deletion belongs to the source's Engram binding"),
+            Local,
+        ),
         ("runner_compaction_session", SessionRef, Keep),
         ("runner_compaction_progress", SessionRef, Keep),
         ("runner_history_floor", SessionRef, Keep),

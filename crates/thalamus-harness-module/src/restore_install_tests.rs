@@ -159,6 +159,7 @@ fn a_harness_backup_is_placed_and_its_next_start_detects_the_restore() {
             ("thalamus_agent_data".into(), 1),
             ("thalamus_stream_discard".into(), 1),
             ("thalamus_media_boundary".into(), 1),
+            ("thalamus_legacy_discard".into(), 1),
         ])
     );
     let report = handle.report();
