@@ -365,6 +365,20 @@ pub(crate) fn served_cleaned_before(profile: &str, message: &Value) -> Result<Va
     Ok(served)
 }
 
+/// OpenCode 2.4.5 can clear the top-level retry bookkeeping of a completed reply.
+/// An older Thalamus build still verifies new seals once the host has cleared retry;
+/// while retry is present on the host's newest assistant, that build checks the full
+/// row and may refuse the read.
+/// If a 2.4.4 seal covered retry and OpenCode later clears it, verified reads
+/// refuse the changed body rather than replacing that older seal.
+pub(crate) fn omit_opencode2_retry(message: &mut Value) {
+    if message["type"] == "assistant" {
+        if let Some(members) = message.as_object_mut() {
+            members.remove("retry");
+        }
+    }
+}
+
 /// Which served form a message's stored digest was taken over.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Sealed {
@@ -394,6 +408,26 @@ pub(crate) enum Sealed {
 /// (`Tx::reseal_replies`). From then on its digest names the current form, and this
 /// serves that.
 pub(crate) fn served_with_seal(
+    profile: &str,
+    cleans_replies: bool,
+    host: &Value,
+    digest: &str,
+) -> Result<Option<(Value, Sealed)>, String> {
+    let full = match_seal(profile, cleans_replies, host, digest)?;
+    if full.is_some()
+        || profile != crate::compaction::OPENCODE2_SERIALIZER_PROFILE
+        || host["type"] != "assistant"
+        || host.get("retry").is_none()
+    {
+        return Ok(full);
+    }
+    // The seal, not the current server version, says which form the reader was served.
+    let mut without_retry = host.clone();
+    omit_opencode2_retry(&mut without_retry);
+    match_seal(profile, cleans_replies, &without_retry, digest)
+}
+
+fn match_seal(
     profile: &str,
     cleans_replies: bool,
     host: &Value,
@@ -947,6 +981,32 @@ mod tests {
         // Other profiles strip nothing, and a profile the contract doesn't name is refused.
         assert_eq!(served_message("pi", false, &user).unwrap(), user);
         assert!(served_message("unknown-profile", false, &user).is_err());
+    }
+
+    #[test]
+    fn opencode2_reads_retry_bookkeeping_only_when_the_recorded_seal_covers_it() {
+        let body = json!({
+            "id": "a1", "type": "assistant", "finish": "error",
+            "metadata": {"retry": "kept"}, "content": [{"type": "text", "text": "partial"}]
+        });
+        let mut with_retry = body.clone();
+        with_retry["retry"] = json!({"attempt": 2, "at": 1234,
+            "error": {"type": "provider.invalid-output", "message": "stream ended"}});
+        let new_seal = entry_digest(&body);
+        let legacy_seal = entry_digest(&with_retry);
+        let read =
+            |row: &Value, seal: &str| served_if_unchanged("opencode-v2", false, row, seal).unwrap();
+
+        assert_eq!(read(&with_retry, &new_seal), Some(body.clone()));
+        assert_eq!(read(&body, &new_seal), Some(body.clone()));
+        assert_eq!(read(&with_retry, &legacy_seal), Some(with_retry.clone()));
+        assert_eq!(read(&body, &legacy_seal), None);
+
+        let mut edited = with_retry.clone();
+        edited["content"][0]["text"] = json!("changed");
+        assert_eq!(read(&edited, &new_seal), None);
+        omit_opencode2_retry(&mut with_retry);
+        assert_eq!(with_retry, body);
     }
 
     /// In a session whose requests render tag numbers, a model reply is served cleaned

@@ -96,7 +96,7 @@ It prints the version and the commit it was built from.
 
 ### OpenCode 2
 
-The module is tested against OpenCode 2.4.3. OpenCode 2 sessions share one server by default. With `opencode2.worker_server` on, new worker sessions get a separate server, which starts when needed and stops after two idle minutes. A session stays on the server it started on.
+Use the checksummed OpenCode 2.4.5 executable for new deployments. OpenCode 2.4.4 remains accepted for rollback. OpenCode 2 sessions share one server by default. With `opencode2.worker_server` on, new worker sessions get a separate server, which starts when needed and stops after two idle minutes. A session stays on the server it started on.
 
 Each server runs with a private home, configuration, data and temporary folder, with project configuration and external skills switched off. Auth plugins listed by your deployment make the model requests, reading their accounts from the vault through the module. A model chosen in OpenCode's own interface is honoured.
 

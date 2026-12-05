@@ -1,8 +1,6 @@
 # Own-interface host surface measurements
 
-The commands below stage Pi 1.8.0 and OpenCode 2.4.3 and run their terminal UIs,
-not Pi RPC or an OpenCode `serve` launch. Observations from the original OpenCode
-2.3.0 measurement are historical; the 2.4.3 commands do not reproduce that run.
+The commands below stage Pi 1.8.0 and OpenCode 2.4.5 and exercise their terminal UIs.
 
 From the repository root on a networked Linux machine with Node, npm and Python,
 run the commands below. The driver uses Python's `pty` and a pinned terminal-emulator

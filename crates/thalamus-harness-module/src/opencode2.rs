@@ -2558,7 +2558,7 @@ impl Opencode2Host {
             Classification::Live(attached) => attached,
         };
         let holder = attached.record.holder.identity.pid;
-        let attached = held::Held::from_attached(attached)
+        let mut attached = held::Held::from_attached(attached)
             .map_err(|why| self.mark_unknown(format!("its holder {holder}: {why}")))?;
         // Adopted only once it serves. A holder that answers may hold a server that never
         // announced its listener (its keeper stopped between recording it and starting
@@ -2566,14 +2566,22 @@ impl Opencode2Host {
         // attachment closes with this answer.
         let wait = self.waits().0;
         let probe = tokio::time::timeout(wait, attached.client.get_bytes("/api/info")).await;
-        if !matches!(probe, Ok(Ok(_))) {
-            let why = match probe {
-                Ok(Err(error)) => error.to_string(),
-                _ => format!("no answer within {wait:?}"),
-            };
-            return Err(
-                self.mark_unknown(format!("the server its holder keeps isn't serving: {why}"))
-            );
+        let body = match probe {
+            Ok(Ok(body)) => body,
+            failure => {
+                let why = match failure {
+                    Ok(Err(error)) => error.to_string(),
+                    _ => format!("no answer within {wait:?}"),
+                };
+                return Err(
+                    self.mark_unknown(format!("the server its holder keeps isn't serving: {why}"))
+                );
+            }
+        };
+        if let Ok(info) = serde_json::from_slice::<Value>(&body) {
+            if let Some(version) = info["version"].as_str() {
+                attached.note_version(version);
+            }
         }
         tracing::info!(target: "opencode2", holder,
             "adopted the OpenCode 2 server an earlier module instance left under its holder");
@@ -2839,7 +2847,7 @@ impl Opencode2Host {
             }
             tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         };
-        let attached = held::Held::attach(
+        let mut attached = held::Held::attach(
             &self.secrets()?,
             &record,
             generation,
@@ -2874,6 +2882,7 @@ impl Opencode2Host {
             let _ = attached.stop("readiness_failed").await;
             return Err(failed(error));
         }
+        attached.note_version(&prepared.version);
         if let Err(error) = self.record_launch_facts(&record) {
             tracing::warn!(target: "opencode2", %error, "could not record the OpenCode 2 launch facts");
         }
@@ -3057,6 +3066,14 @@ impl Opencode2Host {
             return None;
         }
         held.record.host.as_ref()?.launched_at_ms
+    }
+
+    /// Whether to leave retry bookkeeping out of new seals for rows read from this client.
+    /// A replaced client's rows must not inherit the new server's version policy.
+    pub(crate) async fn retry_free_seals(&self, client: &Client) -> bool {
+        self.server.lock().await.as_ref().is_some_and(|server| {
+            std::ptr::eq(client, server.held.client.as_ref()) && server.held.retry_free_seals
+        })
     }
 
     /// Fork answers on this server's sessions.

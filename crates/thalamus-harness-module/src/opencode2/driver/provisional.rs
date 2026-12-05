@@ -16,10 +16,10 @@
 //! runs and deliveries they were stored with. A reply counts as stored before it was final
 //! when the server still holds it unfinished, when this driver saw it stored or taken in
 //! unfinished, or when the server holds it finished with neither the model's finish
-//! reason nor an error, which only OpenCode's settling of an abandoned reply leaves. Any
-//! other finished reply is final, and a change to it is refused by reads as before. The check
-//! also runs once for each session after the driver starts, which repairs a reply that an
-//! earlier build pinned to a body the server has since changed.
+//! reason nor an error. On the first check after startup, a finished reply with OpenCode's
+//! aborted error shape can also have been stored before it was final. A reply already taken
+//! in after a person's stop matches its digest and isn't rewritten. Other finished replies
+//! remain final, and a change to them is refused by reads as before.
 use super::*;
 
 #[cfg(test)]
@@ -97,7 +97,8 @@ impl Driver {
         }
         let provisional = !finished
             || known == Some(NewestReply::Provisional(newest.mid.clone()))
-            || settled_unanswered(&row);
+            || settled_unanswered(&row)
+            || (known.is_none() && settled_interrupted(&row));
         if !provisional {
             self.know_reply(native, now);
             return Ok(false);
@@ -108,6 +109,11 @@ impl Driver {
                 Some(row) => rows.push(row),
                 // The undo check sees to a removed message first; a later pass comes back.
                 None => return Ok(false),
+            }
+        }
+        if self.host.retry_free_seals(client).await {
+            for row in &mut rows {
+                crate::runner::store::harness_content::omit_opencode2_retry(row);
             }
         }
         let finished_reply = finished.then(|| rows[0].clone());
@@ -177,4 +183,11 @@ impl Driver {
 /// unfinished, marking its running calls interrupted.
 fn settled_unanswered(row: &Value) -> bool {
     row["finish"].is_null() && row["error"].is_null()
+}
+
+/// OpenCode 2.4.5 also completes a step whose streaming server stopped with an aborted
+/// error, as it does for a person's stop. The digest check above leaves a reply already
+/// taken in after a stop alone.
+fn settled_interrupted(row: &Value) -> bool {
+    row["finish"] == "error" && row["error"]["type"] == "aborted"
 }

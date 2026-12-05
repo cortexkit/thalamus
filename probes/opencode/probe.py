@@ -434,6 +434,7 @@ class Mock(BaseHTTPRequestHandler):
         reset = "RESET_DURING_SECOND_TOOL" in asked and not Mock.reset_tool_stream.is_set()
         named = re.search(r"CALL_TOOL:([A-Za-z0-9_]+)", asked)
         signed = re.search(r"THINK_SIGNED:([A-Za-z0-9_]+)", asked)
+        unsigned = re.search(r"THINK_EMPTY_SIGNATURE:([A-Za-z0-9_]+)", asked)
         # Each block as (its start, its deltas).
         blocks = []
         if reset:
@@ -451,13 +452,14 @@ class Mock(BaseHTTPRequestHandler):
                            [{"type": "input_json_delta", "partial_json": json.dumps(
                                {"command": "printf PROBE_TOOL", "description": "Print a probe marker"})}]))
             stop = "tool_use"
-        elif signed:
-            # Signed reasoning, as Anthropic streams a thinking block: its text and its
-            # signature carry the prompt's marker, so a test finds both in later requests.
-            marker = signed.group(1)
+        elif signed or unsigned:
+            # A thinking block can end with an explicitly empty signature. Sending the
+            # delta even in that case distinguishes it from a missing signature.
+            marker = (signed or unsigned).group(1)
+            signature = "SIG_" + marker if signed else ""
             blocks.append(({"type": "thinking", "thinking": ""},
                            [{"type": "thinking_delta", "thinking": "Thought " + marker},
-                            {"type": "signature_delta", "signature": "SIG_" + marker}]))
+                            {"type": "signature_delta", "signature": signature}]))
             blocks.append(({"type": "text", "text": ""}, [{"type": "text_delta", "text": "Said " + marker}]))
             stop = "end_turn"
         else:

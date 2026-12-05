@@ -9,6 +9,12 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 const CUT: &str = "msg_cut";
 const NEXT: &str = "msg_next_answer";
 
+enum Settlement {
+    NoFinish,
+    Aborted,
+    AlreadyStopped,
+}
+
 struct Rig {
     fixture: Fixture,
     hosted: TestDriver,
@@ -27,6 +33,10 @@ impl Drop for Rig {
 
 impl Rig {
     async fn start(already_listed: bool) -> Self {
+        Self::start_with_settlement(already_listed, Settlement::NoFinish).await
+    }
+
+    async fn start_with_settlement(already_listed: bool, settlement: Settlement) -> Self {
         let fixture = fixture();
         let binding = owner();
         let reference = binding.session_ref().unwrap();
@@ -51,6 +61,16 @@ impl Rig {
         interrupted["content"][0]["state"]["error"] = json!("interrupted");
         let mut settled = interrupted.clone();
         settled["time"]["completed"] = json!(2);
+        if !matches!(settlement, Settlement::NoFinish) {
+            settled["finish"] = json!("error");
+            settled["error"] = json!({"type": "aborted", "message": "Step interrupted"});
+        }
+        let already_stopped = matches!(settlement, Settlement::AlreadyStopped);
+        let cut = if already_stopped {
+            settled.clone()
+        } else {
+            cut
+        };
         let endpoint = serve(already_listed, prompt, interrupted, settled.clone()).await;
         let server = endpoint.base_url.clone();
         crate::opencode2::publish_test_endpoint(&server, Some(endpoint.clone()));
@@ -77,7 +97,11 @@ impl Rig {
         ))
         .await
         .unwrap();
-        assert_eq!(stored.abandoned, [CUT]);
+        if already_stopped {
+            assert!(stored.abandoned.is_empty());
+        } else {
+            assert_eq!(stored.abandoned, [CUT]);
+        }
         let newest = fixture.runner.newest_reply(&reference).unwrap().unwrap();
         assert_eq!(newest.mid, CUT);
         assert!(fixture
@@ -184,6 +208,61 @@ async fn a_pass_retakes_the_settled_cut_reply_before_indexing_the_next_answer() 
         serde_json::from_str::<Value>(&entry.raw).unwrap(),
         rig.settled
     );
+}
+
+#[tokio::test]
+async fn the_first_check_retakes_a_cut_reply_completed_with_an_aborted_error() {
+    let rig = Box::pin(Rig::start_with_settlement(true, Settlement::Aborted)).await;
+    let runner = &rig.fixture.runner;
+    let before = runner.newest_reply(&rig.reference).unwrap().unwrap();
+    let changed = Box::pin(rig.hosted.driver.check_newest_reply(
+        runner,
+        &rig.client,
+        &rig.hosted.native,
+        &rig.reference,
+        runner.dispatch_mark(),
+    ))
+    .await
+    .unwrap();
+    assert!(changed, "the incomplete body was left pinned after startup");
+    let after = runner.newest_reply(&rig.reference).unwrap().unwrap();
+    assert_eq!(after.mid, before.mid);
+    assert_ne!(after.digest, before.digest);
+    assert!(runner
+        .host_body_unchanged(&rig.reference, &rig.settled, &after.digest)
+        .unwrap());
+}
+
+#[tokio::test]
+async fn the_first_check_does_not_rewrite_a_reply_already_taken_final_after_a_stop() {
+    let rig = Box::pin(Rig::start_with_settlement(true, Settlement::AlreadyStopped)).await;
+    let runner = &rig.fixture.runner;
+    let binding = owner();
+    let read = || {
+        rig.fixture.call(
+            &binding,
+            "session.read",
+            json!({"from_ordinal": 1, "limit": 4}),
+        )
+    };
+    let before_rows = read().await.unwrap();
+    let before = runner.newest_reply(&rig.reference).unwrap().unwrap();
+    assert!(runner
+        .host_body_unchanged(&rig.reference, &rig.settled, &before.digest)
+        .unwrap());
+
+    let changed = Box::pin(rig.hosted.driver.check_newest_reply(
+        runner,
+        &rig.client,
+        &rig.hosted.native,
+        &rig.reference,
+        runner.dispatch_mark(),
+    ))
+    .await
+    .unwrap();
+    assert!(!changed, "startup rewrote an already final reply");
+    assert_eq!(runner.newest_reply(&rig.reference).unwrap(), Some(before));
+    assert_eq!(read().await.unwrap(), before_rows);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

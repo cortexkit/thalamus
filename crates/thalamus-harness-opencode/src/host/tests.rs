@@ -792,7 +792,7 @@ fn launch_disables_automations_using_the_versions_config_schema() {
     let older = launch_settings(None, "2.3.2").unwrap();
     assert!(older.get("automations").is_none());
     assert_eq!(older["experimental"]["automations"], false);
-    for version in ["2.4.1", "2.4.2", "2.4.3", "2.4.4"] {
+    for version in ["2.4.1", "2.4.2", "2.4.3", "2.4.4", "2.4.5"] {
         let newer = launch_settings(None, version).unwrap();
         assert_eq!(newer["experimental"]["automations"], false);
         assert_eq!(newer["automations"], false);
@@ -801,7 +801,7 @@ fn launch_disables_automations_using_the_versions_config_schema() {
 
 #[test]
 fn launch_keeps_assistant_parts_inline_on_pinned_versions() {
-    for version in ["2.3.2", "2.4.1", "2.4.2", "2.4.3", "2.4.4"] {
+    for version in ["2.3.2", "2.4.1", "2.4.2", "2.4.3", "2.4.4", "2.4.5"] {
         let settings = launch_settings(None, version).unwrap();
         assert_eq!(settings["experimental"]["part_rows"], false, "{version}");
     }
@@ -818,6 +818,7 @@ fn version_output_is_accepted_only_in_its_measured_form() {
     assert_eq!(parse("opencode v2.4.2\n").unwrap(), "2.4.2");
     assert_eq!(parse("opencode v2.4.3\n").unwrap(), "2.4.3");
     assert_eq!(parse("opencode v2.4.4\n").unwrap(), "2.4.4");
+    assert_eq!(parse("opencode v2.4.5\n").unwrap(), "2.4.5");
     // OpenCode 1 printed a bare version; no OpenCode 1 build is accepted in any form.
     for refused in [
         "2.0.26",
@@ -826,11 +827,12 @@ fn version_output_is_accepted_only_in_its_measured_form() {
         "opencode v2.0.27",
         "opencode v2.3.1",
         "opencode v2.4.0",
-        "opencode v2.4.5",
+        "opencode v2.4.6",
         "2.4.1",
         "2.4.2",
         "2.4.3",
         "2.4.4",
+        "2.4.5",
         "",
         "opencode v",
     ] {

@@ -340,10 +340,13 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_limit_report_without_an_admission_leaves_pis_error",
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_head_a_refusal_told_to_the_plugin_ends_the_run_as_an_account_wait",
     "thalamus-harness-module pi_hosted::tests::real::real_hosted_pi_reports_host_retry_wait",
-    # THALAMUS_OPENCODE2_BIN (2.4.3) and python3 (loopback model): the module starts the
+    # THALAMUS_OPENCODE2_BIN and python3 (loopback model): the module starts the
     # shared OpenCode 2 server, creates sessions, runs turns with each session's own plan
     # tools, and reads them back.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_session_runs_a_turn_and_stores_it",
+    # These also need the other OpenCode release in THALAMUS_OPENCODE2_COMPARE_BIN.
+    "thalamus-harness-module runner::tests_opencode2_real::binary_versions::real_opencode2_omits_empty_signature_on_a_custom_anthropic_provider",
+    "thalamus-harness-module runner::tests_opencode2_real::binary_versions::real_opencode2_reopens_on_the_other_binary_without_changing_request_bytes",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_refused_connect_ends_without_backoff",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_cut_after_http_200_ends_with_backoff",
     "thalamus-harness-module opencode2::servers::tests::real_opencode2_enabling_workers_keeps_the_held_heads_server",

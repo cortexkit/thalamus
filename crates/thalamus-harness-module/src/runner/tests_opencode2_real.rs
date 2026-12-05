@@ -15,6 +15,7 @@ mod aft_notices;
 mod agent_streams;
 mod attest;
 mod auth_plugins;
+mod binary_versions;
 mod dispatched_at_restart;
 mod first_send_hooks;
 mod fork_effort;
@@ -401,14 +402,17 @@ impl Rig {
             .try_init();
         let executable = std::path::PathBuf::from(
             std::env::var_os("THALAMUS_OPENCODE2_BIN")
-                .expect("set THALAMUS_OPENCODE2_BIN to the verified executable staged by probes/opencode-linux/fetch.sh, using the test's named version"),
+                .expect("set THALAMUS_OPENCODE2_BIN to the verified executable staged by probes/opencode-linux/fetch.sh (2.4.5 by default)"),
         );
         let repo = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
         let (model, port) = stand_in_model(
             &repo,
             matches!(
                 label,
-                plan_note_undo::LABEL | senders_refresh::LABEL | "opencode2-resume-cut"
+                plan_note_undo::LABEL
+                    | senders_refresh::LABEL
+                    | binary_versions::LABEL
+                    | "opencode2-resume-cut"
             ),
         );
         let root = crate::tests::scratch::scratch(label);

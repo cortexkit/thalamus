@@ -28,6 +28,8 @@ pub(crate) struct Held {
     /// The server's client, through the holder's host-call listener.
     pub client: Arc<Client>,
     pub endpoint: HolderEndpoint,
+    /// This server can clear the retry member of an already completed assistant row.
+    pub retry_free_seals: bool,
     attached: Arc<Attached>,
 }
 
@@ -66,8 +68,13 @@ impl Held {
             record: attached.record.clone(),
             client,
             endpoint,
+            retry_free_seals: false,
             attached: Arc::new(attached),
         })
+    }
+
+    pub(super) fn note_version(&mut self, version: &str) {
+        self.retry_free_seals = retry_free_seals(version);
     }
 
     /// The attachment itself, for work that must not wait on the server's lock (reading
@@ -91,4 +98,30 @@ impl Held {
     pub(crate) async fn stop(&self, reason: &str) -> Result<(), String> {
         self.attached.stop(reason).await
     }
+}
+
+fn retry_free_seals(version: &str) -> bool {
+    let mut parts = version.split('.');
+    let (Some(major), Some(minor), Some(patch), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let (Ok(major), Ok(minor), Ok(patch)) = (
+        major.parse::<u32>(),
+        minor.parse::<u32>(),
+        patch.parse::<u32>(),
+    ) else {
+        return false;
+    };
+    (major, minor, patch) >= (2, 4, 5)
+}
+
+#[test]
+fn only_versions_that_can_clear_completed_retry_use_retry_free_seals() {
+    assert!(!retry_free_seals("2.4.4"));
+    assert!(!retry_free_seals("2.0.26"));
+    assert!(!retry_free_seals("unknown"));
+    assert!(retry_free_seals("2.4.5"));
+    assert!(retry_free_seals("2.10.0"));
 }

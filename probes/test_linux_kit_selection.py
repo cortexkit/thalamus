@@ -67,13 +67,16 @@ class Selection(unittest.TestCase):
             write("Cargo.toml", f'[workspace.metadata.subc-test-daemon]\nrev = "{pin}"\n')
             write("pi-extension/thalamus/package.json", '{"devDependencies":{"@earendil-works/pi-coding-agent":"1.8.0"}}')
             pi = write("bin/pi", "#!/bin/sh\necho 1.8.0\n", 0o755)
-            opencode = write("bin/opencode", "#!/bin/sh\necho 'opencode v2.4.3'\n", 0o755)
+            opencode = write("bin/opencode", "#!/bin/sh\necho 'opencode v2.4.5'\n", 0o755)
             opencode_244 = write("bin/opencode-2.4.4", "#!/bin/sh\necho 'opencode v2.4.4'\n", 0o755)
             claude = write("bin/claude", "#!/bin/sh\necho '2.1.337 (Claude Code)'\n", 0o755)
             rollback = write("bin/rollback/claude", "#!/bin/sh\necho '2.1.336 (Claude Code)'\n", 0o755)
             previous = write("bin/previous/claude", "#!/bin/sh\necho '2.1.335 (Claude Code)'\n", 0o755)
             older = write("bin/older/claude", "#!/bin/sh\necho '2.1.332 (Claude Code)'\n", 0o755)
-            write("probes/opencode-linux/fetch.sh", f'mkdir -p "$1"; cp "{opencode}" "$1/"\n')
+            write("probes/opencode-linux/fetch.sh", r'''mkdir -p "$1"
+printf '#!/bin/sh\necho "opencode v%s"\n' "${2:-2.4.5}" > "$1/opencode"
+chmod +x "$1/opencode"
+''')
             write("probes/claude-code-linux/fetch.sh", '''mkdir -p "$1"
 printf '%s\n' "${2:-2.1.337}" >> "$CLAUDE_FETCH_CALLS"
 printf '#!/bin/sh\necho "%s (Claude Code)"\n' "${2:-2.1.337}" > "$1/claude"
@@ -87,6 +90,8 @@ case "$*" in
         echo '{"reason":"compiler-artifact","target":{"name":"ck-bus"},"executable":"/unused/ck-bus"}' ;;
     *real_runner_conformance*)
         echo 'PASS fixture' > "$CONFORMANCE_REPORT" ;;
+    *'--run-ignored only'*)
+        if [ "$KIT_HOST" = opencode2 ]; then "$THALAMUS_OPENCODE2_COMPARE_BIN" --version; fi ;;
 esac
 ''', 0o755)
             write("bin/rustc", "#!/bin/sh\necho 'test stub'\n", 0o755)
@@ -112,7 +117,7 @@ esac
                     environment = dict(os.environ, PATH=f"{root}/bin:{os.environ['PATH']}", KIT_HOST=host,
                                        KIT_CASES="", PI_BIN=str(pi), CARGO_TARGET_DIR=str(target),
                                        CARGO_CALLS=str(calls), CLAUDE_FETCH_CALLS=str(fetch_calls),
-                                       THALAMUS_TEST_HOLDER_IMAGE="",
+                                       THALAMUS_TEST_HOLDER_IMAGE="", THALAMUS_OPENCODE2_COMPARE_BIN="",
                                        LINUX_KIT_EVIDENCE=str(root / f"{binary.name}-evidence"))
                     environment.pop("TMPDIR", None)
                     result = subprocess.run(
@@ -121,6 +126,9 @@ esac
                     )
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     self.assertIn(f"Claude Code: {version} (Claude Code)", result.stdout)
+                    if host == "opencode2":
+                        compare = "2.4.4" if binary == opencode else "2.4.5"
+                        self.assertIn(f"\nopencode v{compare}\n", result.stdout)
                     self.assertEqual(fetch_calls.read_text().splitlines(), [fetched])
                     records = [line.split("\t", 2) for line in calls.read_text().splitlines()]
                     build = next((i for i, (_, _, args) in enumerate(records) if "--bin ck-thalamus-harness" in args), None)

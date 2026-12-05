@@ -709,6 +709,7 @@ impl Driver {
             });
         }
         let launched_at_ms = self.host.launched_at_ms(&client).await;
+        let retry_free_seals = self.host.retry_free_seals(&client).await;
         // Newest first, back to the newest message the runner holds.
         let mut newest_held = runner
             .newest_stored_mid(&reference)
@@ -1005,11 +1006,16 @@ impl Driver {
         if !unchanged {
             self.note_turn_ends(&runner, native, &reference, survivor.as_deref(), &fresh);
         }
-        let fresh = if late.is_empty() {
+        let mut fresh = if late.is_empty() {
             fresh
         } else {
             late.into_iter().chain(fresh).collect()
         };
+        if retry_free_seals {
+            for row in &mut fresh {
+                crate::runner::store::harness_content::omit_opencode2_retry(row);
+            }
+        }
         let host = self.host.clone();
         let stored_now = ingest(
             &runner,
