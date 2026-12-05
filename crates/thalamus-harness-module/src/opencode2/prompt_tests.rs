@@ -185,6 +185,8 @@ async fn send_rig(
         .launch
         .set(Box::new(move || Ok(client.clone())))
         .is_ok());
+    host.set_secrets(crate::module_secrets::Secrets::stand_in());
+    host.start_server().await.unwrap();
     let host: Arc<dyn Host> = host;
     let runner = crate::runner::Runner::with_hosts(
         store.clone(),
