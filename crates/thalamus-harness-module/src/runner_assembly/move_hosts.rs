@@ -170,6 +170,12 @@ impl MoveHosts for Adapters {
     fn claude_model_tool_name<'a>(&self, name: &'a str) -> Option<&'a str> {
         claude_code::tool_names::model_name(name)
     }
+
+    fn claude_has_model_reply(&self, path: &Path) -> Result<bool, String> {
+        let mut journal = journal::Journal::new(path);
+        journal.refresh().map_err(|error| error.to_string())?;
+        Ok(journal.has_model_reply())
+    }
 }
 
 fn occupied() -> Refusal {

@@ -1,5 +1,7 @@
-use super::{source_ref, state, unavailable, Refusal, Runner, SessionRecord};
-use crate::{agent_data::receive::stage, claude_code, moved_view, private_fs};
+use super::{
+    source_ref, state, unavailable, Refusal, Runner, SessionRecord, CLAUDE_CODE, OPENCODE2,
+};
+use crate::{agent_data::receive::stage, moved_view, private_fs};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{fs, io, path::Path, time::UNIX_EPOCH};
@@ -46,7 +48,7 @@ impl Runner {
         }
         if self
             .session(&reference)?
-            .is_some_and(|s| s.harness != claude_code::HARNESS)
+            .is_some_and(|s| s.harness != CLAUDE_CODE)
         {
             return Err(refused(
                 "claude_code_destination",
@@ -57,7 +59,7 @@ impl Runner {
         let source_record = self
             .session(&source)?
             .filter(|s| {
-                s.harness == crate::opencode2::HARNESS
+                s.harness == OPENCODE2
                     && s.released.is_none()
                     && s.expired_at.is_none()
                     && s.launch.agent.is_some()
@@ -92,7 +94,7 @@ impl Runner {
                 ))
             };
         };
-        if session.harness != claude_code::HARNESS {
+        if session.harness != CLAUDE_CODE {
             return Err(refused(
                 "claude_code_destination",
                 "the destination must be a Claude Code session",
@@ -184,7 +186,9 @@ impl Runner {
         let canonical_project =
             crate::runner::host::canonicalize_project_root(&session.project_root)
                 .map_err(unavailable)?;
-        let journal = claude_code::process::session_file(&folder, &canonical_project, id);
+        let journal = self
+            .move_hosts
+            .claude_session_file(&folder, &canonical_project, id);
         if session.content.as_ref().is_some_and(|content| {
             !matches!(content,
             crate::runner::store::harness_content::ContentLocator::ClaudeCode {file, session: bound}
@@ -316,9 +320,11 @@ impl Runner {
                 "the destination has a billing or usage report",
             ));
         }
-        let mut journal = claude_code::journal::Journal::new(journal_path);
-        journal.refresh().map_err(unavailable)?;
-        if replied || journal.has_model_reply() {
+        let replied_in_file = self
+            .move_hosts
+            .claude_has_model_reply(journal_path)
+            .map_err(unavailable)?;
+        if replied || replied_in_file {
             return Err(refused(
                 "no_model_reply",
                 "the destination has a stored model reply",

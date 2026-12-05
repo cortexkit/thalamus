@@ -74,4 +74,6 @@ pub(crate) trait MoveHosts: Send + Sync {
     fn claude_marker_text(&self, id: &str, checkpoint: u64) -> String;
     fn claude_boundary_rows(&self, marker: String) -> [String; 4];
     fn claude_model_tool_name<'a>(&self, name: &'a str) -> Option<&'a str>;
+    /// Whether the Claude Code session file at `path` holds a reply the model wrote.
+    fn claude_has_model_reply(&self, path: &Path) -> Result<bool, String>;
 }
