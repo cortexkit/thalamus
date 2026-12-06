@@ -906,6 +906,7 @@ impl Subject {
                 "env": {"THALAMUS_TEST_TURN_NOTES": folder.path()},
             });
         }
+        opencode2["hosts"]["cache_policy"] = json!(["conformance"]);
         // A run with KIT_LOADER set puts the plugin behind its fixed loader, the way a
         // production build staged with STAGE_LOADERS=1 runs it: the server loads the
         // loader, and the loader loads the plugin folder as the version the module names.
@@ -1409,14 +1410,6 @@ impl LlmRunnerSubject for Subject {
         }
         if self.host == Host::Pi {
             return declared;
-        }
-        if self.host == Host::ClaudeCode {
-            // The Claude Code host declares cache policy once it starts (its gateway
-            // applies each run's cache lifetime and warms), which the static description
-            // read above doesn't show; a session's live `role.describe` lists it.
-            declared.extend(advertised(&[
-                cortexkit_role_llm_runner::capabilities::CACHE_POLICY,
-            ]));
         }
         // The run limits (step limit, output-token cap, no tools). The module declares
         // each one in `role.describe` only while it can enforce it, which needs its
@@ -3344,7 +3337,12 @@ fn advertised_host(host: Host) -> BTreeSet<Capability> {
         .iter()
         .map(|group| group.as_str().expect("capability group is a string"))
         .collect();
-    advertised(&groups)
+    let mut declared = advertised(&groups);
+    // The conformance kit selects cases before startup, so declare the cache
+    // policy group that live role.describe adds for Claude Code's gateway and
+    // for the configured OpenCode and Pi loopback providers.
+    declared.insert(Capability::CachePolicy);
+    declared
 }
 
 /// The kit's capabilities for the groups the runner advertises in `role.describe`.
@@ -3355,6 +3353,29 @@ fn advertised(groups: &[&str]) -> BTreeSet<Capability> {
         .copied()
         .filter(|capability| capability.group().is_some_and(|g| groups.contains(&g)))
         .collect()
+}
+
+#[test]
+fn advertised_hosts_enable_cache_policy_cases() {
+    use cortexkit_role_llm_runner_conformance::CASES;
+
+    for host in [Host::OpenCode2, Host::Pi, Host::ClaudeCode] {
+        let declared = advertised_host(host);
+        for case in CASES
+            .iter()
+            .filter(|case| case.name.starts_with("cache_policy_"))
+        {
+            for required in case.requires {
+                assert!(
+                    declared.contains(required),
+                    "{} lacks {} required by {}",
+                    host.harness(),
+                    required.name(),
+                    case.name,
+                );
+            }
+        }
+    }
 }
 
 #[test]

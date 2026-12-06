@@ -422,6 +422,7 @@ pub fn config(pi: &Path) -> Value {
         .unwrap();
     json!({"format": 2, "pi": {"hosted_heads": {
         "pi": pi, "node": node,
+        "cache_policy": ["conformance"],
         "env": {"PI_OFFLINE":"1", "PI_SKIP_VERSION_CHECK":"1", "PI_TELEMETRY":"0"}
     }}})
 }
