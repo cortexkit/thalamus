@@ -127,16 +127,87 @@ fn text(row: &Value) -> String {
         .collect()
 }
 
-fn projected_controls(rows: Vec<Value>) -> Vec<Value> {
-    rows.into_iter().map(|row| {
-        if row["event"].is_object() { return row["event"].clone(); }
-        match row["event"].as_str() {
-            Some("run_started") => json!({"type":"run_started","run_id":row["run_id"]}),
-            Some("run_ended") => json!({"type":"run_finished","run_id":row["run_id"],"reason":row.get("reason").filter(|reason| !reason.is_null()).unwrap_or(&row["state"])}),
-            Some("message") => json!({"type":"message_finished","mid":row["mid"]}),
-            _ => Value::Null,
+fn projected_controls(
+    rows: &[(native::EventPosition, Value)],
+    resumed: &mut [Value],
+) -> Result<Vec<Value>, HarnessError> {
+    let mut controls = Vec::new();
+    let mut wrappers = Vec::new();
+    for (position, row) in rows {
+        let event = &row["event"];
+        let control = if event.is_object() {
+            event.clone()
+        } else {
+            match event.as_str() {
+                Some("run_started") => json!({"type":"run_started","run_id":row["run_id"]}),
+                Some("run_ended") => {
+                    let reason = row.get("reason").filter(|reason| !reason.is_null());
+                    json!({"type":"run_finished","run_id":row["run_id"],"reason":reason.unwrap_or(&row["state"])})
+                }
+                Some("message") => json!({"type":"message_finished","mid":row["mid"]}),
+                Some(name @ ("resume" | "send_accepted" | "delivered")) => {
+                    wrappers.push((*position, name));
+                    continue;
+                }
+                _ => return Err(error(format!("unrecognized stored event: {row}"))),
+            }
+        };
+        controls.push(control);
+    }
+
+    // Runner bookkeeping has no typed host payload. Prove its raw replay against
+    // SQLite, then retain each frame's sequence number while excluding only its
+    // wrapper from the kit's host payload comparison.
+    let mut wrappers = wrappers.into_iter();
+    for frame in resumed {
+        if frame["kind"] != "control" || frame.get("event").is_some() {
+            continue;
         }
-    }).collect()
+        let cursor = &frame["cursor"];
+        let actual = cursor["wal_seq"]
+            .as_i64()
+            .zip(cursor["sub_index"].as_i64())
+            .zip(frame["runner_event"].as_str());
+        let expected = wrappers.next();
+        if actual.is_none() || actual != expected {
+            return Err(error(format!(
+                "runner bookkeeping replay: expected {expected:?}, found {frame}"
+            )));
+        }
+        frame["kind"] = json!("runner_bookkeeping");
+    }
+    if let Some(expected) = wrappers.next() {
+        return Err(error(format!(
+            "runner bookkeeping replay ended before {expected:?}"
+        )));
+    }
+    Ok(controls)
+}
+
+#[test]
+fn projected_controls_require_each_bookkeeping_cursor_in_order() {
+    let stored = [
+        ((2, 0), json!({"event":"resume"})),
+        ((3, 0), json!({"event":"resume"})),
+        ((3, 1), json!({"event":"message","mid":"m"})),
+    ];
+    let frames = [
+        json!({"seq":1,"kind":"control","runner_event":"resume","cursor":{"wal_seq":2,"sub_index":0}}),
+        json!({"seq":2,"kind":"control","runner_event":"resume","cursor":{"wal_seq":3,"sub_index":0}}),
+        json!({"seq":3,"kind":"control","event":{"type":"message_finished","mid":"m"},"cursor":{"wal_seq":3,"sub_index":1}}),
+    ];
+    let mut reordered = frames.clone();
+    reordered.swap(0, 1);
+    assert!(projected_controls(&stored, &mut reordered).is_err());
+
+    let mut resumed = frames.clone();
+    assert_eq!(
+        projected_controls(&stored, &mut resumed).unwrap(),
+        vec![json!({"type":"message_finished","mid":"m"})]
+    );
+    assert_eq!(resumed[0]["kind"], "runner_bookkeeping");
+    assert_eq!(resumed[0]["seq"], 1);
+    assert_eq!(resumed[2], frames[2]);
 }
 
 fn failure_evidence(subject: &Subject, root: &Path, session: &str, reason: &str) {
@@ -194,13 +265,10 @@ fn native_control_expectation(
         ));
     }
     Ok(vec![
-        Value::Null,
         json!({"type":"message_finished","mid":first}),
         json!({"type":"run_finished","run_id":initial_run,"reason":"completed"}),
-        Value::Null,
         json!({"type":"message_started","mid":user}),
         json!({"type":"message_finished","mid":user}),
-        Value::Null,
         json!({"type":"run_started","run_id":later_run}),
         json!({"type":"message_started","mid":last}),
         json!({"type":"message_finished","mid":last}),
@@ -696,6 +764,26 @@ pub(super) async fn observe(
     observed.head_after = Some(
         serde_json::from_value(request(&route, "session.head", json!({})).await?).map_err(error)?,
     );
+    if matches!(point, RestartPoint::ModelStep) {
+        // Check the native transcript at reattach, before letting the model finish.
+        // The only new output since the saved cursor is partial display text;
+        // neither the reply nor its run has produced a durable finish yet.
+        let rows = native::stored_messages(root, &session, &subject.native_read_grants).await?;
+        let messages: Vec<_> = rows
+            .iter()
+            .filter(|row| matches!(row["type"].as_str(), Some("user" | "assistant")))
+            .collect();
+        match messages.as_slice() {
+            [user, reply]
+                if user["type"] == "user"
+                    && reply["type"] == "assistant"
+                    && reply["finish"].is_null() =>
+            {
+                observed.downtime_event_count = Some(0);
+            }
+            _ => return Err(error("native transcript advanced while the model was held")),
+        }
+    }
     let cursor = observed
         .saved_cursor
         .clone()
@@ -735,16 +823,14 @@ pub(super) async fn observe(
         ended(&route, next_run).await?;
         later_run = Some(next_run.to_owned());
     }
-    observed.resumed_frames = frames(&route, json!({"from":cursor})).await?;
+    let resumed_frames = frames(&route, json!({"from":cursor})).await?;
+    observed.resumed_frames = resumed_frames.clone();
     let rows = native::stored_messages(root, &session, &subject.native_read_grants).await?;
+    let stored = native::stored_controls(root, &session, observed.saved_cursor.as_ref().unwrap())?;
     if let Some(later) = later_run {
         observed.host_events =
             native_control_expectation(&rows, &run, &later, &observed.prior_frames)?;
-        observed.stored_events = projected_controls(native::stored_controls(
-            root,
-            &session,
-            observed.saved_cursor.as_ref().unwrap(),
-        )?);
+        observed.stored_events = projected_controls(&stored, &mut observed.resumed_frames)?;
     }
     observed.stored_text = rows
         .iter()
@@ -793,12 +879,14 @@ pub(super) async fn observe(
     }
     std::fs::write(
         root.join("restart-observation.log"),
-        serde_json::to_vec_pretty(&json!({"observation":format!("{observed:?}"),"host_rows":rows,
+        serde_json::to_vec_pretty(
+            &json!({"observation":format!("{observed:?}"),"host_rows":rows,
             "held_record_before":held_record_before,"held_record_after":held_record_after,
             "held_record_completed":held_record_completed,
-            "prior_frames":observed.prior_frames,"resumed_frames":observed.resumed_frames,
-            "stored_controls":native::stored_controls(root,&session,observed.saved_cursor.as_ref().unwrap())?}))
-            .map_err(error)?,
+            "prior_frames":observed.prior_frames,"resumed_frames":resumed_frames,
+            "stored_controls":stored.iter().map(|(_, row)| row).collect::<Vec<_>>()}),
+        )
+        .map_err(error)?,
     )
     .map_err(error)?;
     Ok(observed)

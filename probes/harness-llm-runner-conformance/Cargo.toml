@@ -33,7 +33,7 @@ tracing = "0.1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "io-util", "time", "sync"] }
 
 [dev-dependencies]
-cortexkit-role-llm-runner-conformance = "=0.19.11"
+cortexkit-role-llm-runner-conformance = "=0.19.12"
 cortexkit-role-llm-runner = "=0.10.14"
 cortexkit-role-harness = "=0.1.0"
 cortexkit-usage-steps = "=0.2.7"

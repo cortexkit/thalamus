@@ -1166,12 +1166,14 @@ pub async fn person_turn(
     }
 }
 
-/// The independent SQL event rows after the public cursor, before wire projection.
+pub type EventPosition = (i64, i64);
+
+/// The independent SQL event rows and positions after the public cursor, before wire projection.
 pub fn stored_controls(
     root: &Path,
     name: &str,
     cursor: &Value,
-) -> Result<Vec<Value>, HarnessError> {
+) -> Result<Vec<(EventPosition, Value)>, HarnessError> {
     let reference = session_reference(name)?;
     let wal = cursor["wal_seq"]
         .as_u64()
@@ -1186,10 +1188,21 @@ pub fn stored_controls(
         OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
     .map_err(error)?;
-    let rows:Vec<String> = connection.prepare("SELECT event FROM harness_runner_event WHERE session_ref=?1 AND (wal_seq>?2 OR (wal_seq=?2 AND sub_index>?3)) ORDER BY wal_seq,sub_index").map_err(error)?
-        .query_map(rusqlite::params![reference,wal,sub],|row|row.get(0)).map_err(error)?.collect::<Result<Vec<_>,_>>().map_err(error)?;
-    rows.iter()
-        .map(|row| serde_json::from_str(row).map_err(error))
+    let rows: Vec<(EventPosition, String)> = connection
+        .prepare(
+            "SELECT wal_seq, sub_index, event FROM harness_runner_event
+             WHERE session_ref=?1 AND (wal_seq>?2 OR (wal_seq=?2 AND sub_index>?3))
+             ORDER BY wal_seq, sub_index",
+        )
+        .map_err(error)?
+        .query_map(rusqlite::params![reference, wal, sub], |row| {
+            Ok(((row.get(0)?, row.get(1)?), row.get(2)?))
+        })
+        .map_err(error)?
+        .collect::<Result<_, _>>()
+        .map_err(error)?;
+    rows.into_iter()
+        .map(|(position, row)| Ok((position, serde_json::from_str(&row).map_err(error)?)))
         .collect()
 }
 

@@ -381,7 +381,7 @@ OpenCode or daemon:
 
 ## Status
 
-This probe uses conformance kit 0.19.11, pinned in `Cargo.toml`. Run that kit against
+This probe uses conformance kit 0.19.12, pinned in `Cargo.toml`. Run that kit against
 the named host before quoting a result.
 
 The probe leaves `ZeroDrainStop` undeclared on all three hosts. A zero-budget
