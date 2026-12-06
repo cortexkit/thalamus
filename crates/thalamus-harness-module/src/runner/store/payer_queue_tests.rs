@@ -1456,3 +1456,60 @@ fn payer_mismatches_are_visible_in_health_without_degrading_it() {
         })
     );
 }
+
+/// A warm the Claude Code gateway sends (`claude_code::gateway::payer::warm`) is its own
+/// payer row on the session's native Claude Code id, with no step to join. Its `usage_json`
+/// holds the token counts Astrocyte prices; a warm the provider answered from cache
+/// records those cached tokens as `cached_input_tokens`.
+#[test]
+fn a_claude_code_warm_is_its_own_payer_row() {
+    const NATIVE: &str = "6f1c2a4e-0000-4000-8000-000000000001";
+    let rig = rig();
+    rig.session("cc", "claude-code", NATIVE);
+    // The members `payer::warm` writes for a warm the provider answered.
+    rig.report(
+        "cc",
+        json!({
+            "kind": "billing", "attempt_id": "warm-1", "request_kind": "keep_warm",
+            "credential_id": "cred-1", "account_id": "acct-1", "provider": "anthropic",
+            "model": "claude-opus-5-5", "status": 200, "attempt": 1, "outcome": "completed",
+            "provider_request_id": "req_warm1", "charge_basis": "subscription_included",
+            "usage": {"input": 3, "output": 0, "cache_read": 100_000, "cache_write": 0},
+            "cache": {"ttl_ms": 3_600_000, "warming": {"on": true}},
+        }),
+    );
+    assert_eq!(rig.store.payer_drain(&rig.payer).unwrap(), 1);
+    let row: Value = rig
+        .payer
+        .store()
+        .with_read(|c| {
+            c.query_row(
+                "SELECT json_object('attempt_id', attempt_id, 'seq', seq,
+                     'incarnation', (SELECT value FROM payer_meta WHERE key = 'incarnation'),
+                     'harness', harness, 'session', session,
+                     'request_kind', request_kind, 'step_ref', step_ref,
+                     'recorded_at_ms', recorded_at_ms, 'provider', provider, 'model', model,
+                     'charge_basis', charge_basis, 'auth_selection', auth_selection,
+                     'account_ref', account_ref, 'outcome', outcome,
+                     'provider_request_id', provider_request_id,
+                     'provider_response_id', provider_response_id, 'usage_json', usage_json)
+                 FROM payer_record",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+        })
+        .map(|text| serde_json::from_str(&text).unwrap())
+        .unwrap();
+    assert_eq!(row["harness"], "claude-code");
+    assert_eq!(row["session"], NATIVE);
+    assert_eq!(row["request_kind"], "keep_warm");
+    assert_eq!(row["step_ref"], Value::Null);
+    let usage: Value = serde_json::from_str(row["usage_json"].as_str().unwrap()).unwrap();
+    assert_eq!(usage["usage"]["cached_input_tokens"], 100_000);
+    assert_eq!(usage["usage"]["input_tokens"], 3);
+    // Astrocyte decodes this row from a recorded sample.
+    if let Some(path) = std::env::var_os("THALAMUS_RECORD_KEEP_WARM_PAYER_ROW") {
+        let bytes = serde_json::to_string_pretty(&row).unwrap() + "\n";
+        std::fs::write(path, bytes).unwrap();
+    }
+}
