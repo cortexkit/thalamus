@@ -61,7 +61,10 @@ struct WriterCallback<'a, 's> {
 
 impl Drop for WriterCallback<'_, '_> {
     fn drop(&mut self) {
-        self.timing.callback.set(Some((self.began, writer_now())));
+        let ended = writer_now();
+        self.timing.callback.set(Some((self.began, ended)));
+        #[cfg(all(test, feature = "test-support"))]
+        super::tests_window_writer_cost::finish_callback(ended - self.began);
     }
 }
 
@@ -1763,6 +1766,8 @@ impl Store {
             .db
             .with_conn_fenced(|tx| {
                 let _callback = timing.callback();
+                #[cfg(all(test, feature = "test-support"))]
+                super::tests_window_writer_cost::start_callback(timing.caller.file());
                 // Prepare takes the same writer. Check after it is acquired so a queued
                 // write cannot use an admission check made before the freeze committed.
                 let admission = if harness_release {

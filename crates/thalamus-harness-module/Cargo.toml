@@ -124,7 +124,7 @@ cortexkit-role-agent-data = { workspace = true, features = ["test-vectors"] }
 # are checked against.
 cortexkit-role-llm-runner = { workspace = true, features = ["test-vectors"] }
 thalamus-high-water = { path = "../thalamus-high-water", features = ["test-support"] }
-rusqlite = { workspace = true, features = ["backup"] }
+rusqlite = { workspace = true, features = ["backup", "trace"] }
 tracing-subscriber = "0.3"
 thalamus-harness = { path = "../thalamus-harness", features = ["test-support"] }
 thalamus-harness-opencode = { path = "../thalamus-harness-opencode", features = ["test-support"] }

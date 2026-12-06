@@ -60,8 +60,8 @@ large backlog is deleted offline with `reclaim-lines`
 
 ## 2. Migration chains
 
-The main store has eight migration chains. Each has a namespace and records its
-applied versions in `cortexkit_schema_version`. A start applies all eight chains,
+The main store has nine migration chains. Each has a namespace and records its
+applied versions in `cortexkit_schema_version`. A start applies all nine chains,
 regardless of which features are configured. There are no down migrations. A build
 refuses a version ahead of a chain it knows and otherwise ignores unknown namespaces.
 `ck-thalamus-harness --migration-chains` prints the chains and their highest
@@ -77,6 +77,7 @@ versions as JSON, without opening a store.
 | `thalamus_stream_discard` | `thalamus-harness-module` | [Head stream discard state](../crates/thalamus-harness-module/src/agent_streams/discard.sql) |
 | `thalamus_media_boundary` | `thalamus-harness-module` | [First entry ordinal whose image descriptors include dimensions](../crates/thalamus-harness-module/src/runner/store/media_boundary.sql). Independent of the typed session record so older writers do not erase it. |
 | `thalamus_legacy_discard` | `thalamus-harness-module` | [Cleanup state for superseded head stream containers](../crates/thalamus-harness-module/src/agent_streams/discard/legacy.sql). |
+| `thalamus_tool_call_prune` | `thalamus-harness-module` | [Tool-call tombstone expiry index](../crates/thalamus-harness-module/src/runner/store/tool_call_prune.sql). |
 
 Version 1 of the first three chains reproduces the schema of the squash point: the 59 chains as builds `d298bf681`
 through `fed625f31` record them (`fed625f31` is the placed release of that chain set). An

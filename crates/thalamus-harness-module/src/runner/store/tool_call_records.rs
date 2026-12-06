@@ -548,8 +548,14 @@ impl Tx<'_> {
             )?;
         }
         self.tx.execute(
-            &format!("DELETE FROM harness_runner_tool_call WHERE session_ref=?1 AND {PRUNABLE_TOMBSTONE} AND changed_at<?2"),
-            params![self.session_ref, now.saturating_sub(TOMBSTONE_KEPT_MS) as i64],
+            &format!(
+                "DELETE FROM harness_runner_tool_call INDEXED BY harness_runner_tool_call_prune
+                      WHERE session_ref=?1 AND {PRUNABLE_TOMBSTONE} AND changed_at<?2"
+            ),
+            params![
+                self.session_ref,
+                now.saturating_sub(TOMBSTONE_KEPT_MS) as i64
+            ],
         )?;
         Ok(())
     }

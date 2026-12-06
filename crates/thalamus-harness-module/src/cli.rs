@@ -654,6 +654,7 @@ mod tests {
                     ("thalamus_stream_discard", 1_u32),
                     ("thalamus_media_boundary", 1_u32),
                     ("thalamus_legacy_discard", 1_u32),
+                    ("thalamus_tool_call_prune", 1_u32),
                 ]
                 .into_iter()
                 .map(|(name, version)| (name.to_owned(), serde_json::Value::from(version)))

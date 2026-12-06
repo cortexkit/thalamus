@@ -182,6 +182,8 @@ mod tests_steer_before_start;
 mod tests_tag_read;
 #[cfg(test)]
 mod tests_turn_notes;
+#[cfg(all(test, feature = "test-support"))]
+mod tests_window_writer_cost;
 pub(crate) mod tool_calls;
 mod tool_result;
 mod turn_notes;
