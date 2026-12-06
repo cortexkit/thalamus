@@ -437,9 +437,13 @@ pub fn insert_next(shared: &Shared, session: &str, turn: ScriptedTurn) {
     script.turns.insert(at, turn);
 }
 
-/// The request's output cap, as both OpenAI-compatible and Anthropic requests name it.
+/// The request's output cap: Anthropic and older OpenAI-compatible requests name it
+/// `max_tokens`, OpenAI Chat Completions requests `max_completion_tokens` (Pi's builder
+/// writes that one).
 pub fn output_cap(request: &Value) -> Option<u64> {
-    request["max_tokens"].as_u64()
+    request["max_tokens"]
+        .as_u64()
+        .or_else(|| request["max_completion_tokens"].as_u64())
 }
 
 /// The turn as the model answers a request capped at `cap` output tokens: when the
