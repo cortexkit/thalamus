@@ -15,7 +15,7 @@ pub(crate) struct OpenCodeMove<'a> {
     pub marker: String,
     pub cut: &'a str,
     pub tail: &'a str,
-    pub tag_floor: u64,
+    pub checkpoint: u64,
     pub import_may_have_reached_host: bool,
 }
 

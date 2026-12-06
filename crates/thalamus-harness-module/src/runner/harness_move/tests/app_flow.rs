@@ -675,6 +675,15 @@ async fn app_harness_move_list_and_first_view_survive_restart() {
         &ready.cut,
         ready.tag_floor,
     );
+    let mut below_floor = install.clone();
+    below_floor["tag_checkpoint"] = json!(ready.tag_floor - 1);
+    assert_eq!(
+        call(&f, &owner, INSTALL_VIEW, below_floor, "")
+            .await
+            .unwrap_err()
+            .code,
+        "harness_move_install_view_defect"
+    );
     let mut bad = install.clone();
     bad["view"]["checksum"] = json!("invalid");
     assert_eq!(

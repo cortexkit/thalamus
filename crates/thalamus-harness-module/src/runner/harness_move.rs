@@ -388,7 +388,7 @@ impl Head {
 }
 
 pub(in crate::runner) use state::{
-    admission, commit, committed_source, retiring_source, seed, Ready,
+    admission, commit, committed_source, retiring_source, seed, seed_with_floor, Ready,
 };
 
 impl Runner {
@@ -1074,6 +1074,7 @@ impl Runner {
             return Err(refusal);
         }
         let numbers = numbers?;
+        let checkpoint = translated.list.checkpoint(numbers);
         let tail = translated
             .list
             .newest
@@ -1122,6 +1123,7 @@ impl Runner {
             tail,
             numbers,
             tag_floor: floor,
+            checkpoint: Some(checkpoint),
             import_may_have_reached_host: false,
             list_info,
         })
@@ -1281,8 +1283,9 @@ impl Runner {
                         last_activity: head.session.last_activity,
                         moved: Moved {
                             through: ready.cut.clone(),
-                            checkpoint: ready.tag_floor,
+                            checkpoint: ready.window_checkpoint(),
                         },
+                        move_in_tag_floor: ready.checkpoint.map(|_| ready.tag_floor),
                         newest: &newest.mid,
                         ordinal: newest.ordinal,
                         numbers: ready.numbers,
@@ -1445,7 +1448,7 @@ fn opencode_move<'a>(intent: &'a Intent, ready: &'a Ready) -> OpenCodeMove<'a> {
         folder: &intent.folder,
         cut: &ready.cut,
         tail: &ready.tail.mid,
-        tag_floor: ready.tag_floor,
+        checkpoint: ready.window_checkpoint(),
         import_may_have_reached_host: ready.import_may_have_reached_host,
     }
 }

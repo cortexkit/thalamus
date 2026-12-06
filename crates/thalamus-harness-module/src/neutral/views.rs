@@ -77,6 +77,10 @@ pub struct Views {
     /// of the first view and of the source's local move record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) translated_seed: Option<TranslatedSeed>,
+    /// The minimum accepted move-in reply number. Older translations did not
+    /// record it separately and still use the reply to number the window.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) move_in_tag_floor: Option<u64>,
     /// The provider's first view, carried by a staged harness import until its first step.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) waiting_moved_view: Option<crate::moved_view::Waiting>,
@@ -142,6 +146,12 @@ pub(crate) struct TranslatedSeed {
     pub tail_ordinal: u64,
     pub numbers: Option<(u64, u64)>,
     pub tag_floor: u64,
+}
+
+impl TranslatedSeed {
+    pub(crate) fn checkpoint_after_tail(&self) -> u64 {
+        self.tag_floor.max(self.numbers.map_or(0, |(_, high)| high))
+    }
 }
 
 /// How a view version renders after its host reported it couldn't render it
@@ -280,11 +290,10 @@ impl From<ViewRefusal> for Fit {
     }
 }
 
-/// How a moved session's parts are numbered. Its provider numbered the moved history
-/// on the old host and gave the highest of those numbers, `checkpoint`, with its first
-/// view, whose cut ends at message `through`. Parts after `through` are numbered from
-/// one above `checkpoint`; the moved parts keep the numbers the runner gives them by
-/// position, which no request shows, since the view cuts them.
+/// How a moved session's parts are numbered. Parts after the cut at `through` start
+/// above `checkpoint`. A harness translation sets that checkpoint to preserve the
+/// kept message's numbers; other moves get it from the provider. Parts behind the cut
+/// keep their positional numbers, which no request shows.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Moved {
     pub through: String,
@@ -740,7 +749,7 @@ impl Views {
     /// Install `view`, the first view of a session moved here from another host, before
     /// its first step: checked as `session.apply_view` checks a view (against no earlier
     /// view, since it is the session's first), then applied at once, with the numbering
-    /// `checkpoint` its provider gave. `entries` are read as `window` says: the window
+    /// `checkpoint` at its cut. `entries` are read as `window` says: the window
     /// after the view's own cut, or the whole transcript when `window` is `None`.
     pub fn install_moved(
         &mut self,
@@ -792,7 +801,7 @@ impl Views {
         });
         self.waiting_moved_view = None;
         // The accepted view's cut is in `entries`, so the window starts after it, above
-        // the provider's checkpoint.
+        // the move's checkpoint.
         if let Some(ordinal) = ordinal {
             self.anchor = None;
             self.base = Some(WindowBase {

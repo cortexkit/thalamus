@@ -263,6 +263,7 @@ impl<'a, W: Write> Transcript<'a, W> {
     }
 
     pub fn finish(mut self, numbers: Numbers) -> io::Result<Finished> {
+        let checkpoint = self.list.checkpoint(numbers);
         let mut tail_source = None;
         let mut tail_role = None;
         let mut tail_has_tools = false;
@@ -277,18 +278,16 @@ impl<'a, W: Write> Transcript<'a, W> {
             .map_err(|why| io::Error::other(why.reason))?
             .ok_or_else(|| io::Error::other("the OpenCode 2 mapper left out the newest entry"))?;
             let mut mapped = [entry];
-            let checkpoint = numbers.map_or(self.list.tag_floor, |(low, _)| low.saturating_sub(1));
             crate::neutral::number(checkpoint, &mut mapped);
             newest.digest = Some(mapped[0].digest.clone());
             if let Some(cut) = self.cut.as_ref().filter(|_| !self.broca) {
                 let id = marker_id(&self.native);
-                let floor = self.list.tag_floor;
                 let marker = json!({"id":id,"sessionID":self.native,"type":"compaction",
                 "time":{"created":pending.row["time"]["created"]},"status":"completed",
                 "reason":"manual","model":self.model,
-                "summary":self.hosts.claude_marker_text(&id, floor),
+                "summary":self.hosts.claude_marker_text(&id, checkpoint),
                 "metadata":{"cortexkit_checkpoint":{
-                    "checkpoint":floor,"session":self.native,"through":cut.mid
+                    "checkpoint":checkpoint,"session":self.native,"through":cut.mid
                 }}});
                 write_row(&mut self.out, &mut self.wrote_row, &marker)?;
             }

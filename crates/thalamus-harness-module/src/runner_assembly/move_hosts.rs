@@ -220,5 +220,5 @@ async fn owns(client: &Client, target: &OpenCodeMove<'_>, info: &Value) -> Resul
         && row["status"] == "completed"
         && checkpoint["session"] == native.as_str()
         && checkpoint["through"] == target.cut
-        && checkpoint["checkpoint"] == target.tag_floor)
+        && checkpoint["checkpoint"] == target.checkpoint)
 }

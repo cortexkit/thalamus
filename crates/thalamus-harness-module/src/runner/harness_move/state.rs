@@ -200,9 +200,18 @@ pub(in crate::runner) struct Ready {
     pub(super) tail: super::transcript::Position,
     pub(super) numbers: super::Numbers,
     pub(super) tag_floor: u64,
+    /// Old staged journals wrote `tag_floor` into the marker and must keep it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) checkpoint: Option<u64>,
     pub(super) import_may_have_reached_host: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) list_info: Option<ListInfo>,
+}
+
+impl Ready {
+    pub(super) fn window_checkpoint(&self) -> u64 {
+        self.checkpoint.unwrap_or(self.tag_floor)
+    }
 }
 
 #[derive(Clone, Deserialize, Serialize)]
@@ -359,14 +368,24 @@ pub(in crate::runner) fn seed(
     reference: &str,
     lineage: &str,
 ) -> rusqlite::Result<Option<crate::neutral::views::TranslatedSeed>> {
+    Ok(seed_with_floor(tx, reference, lineage)?.map(|(seed, _)| seed))
+}
+
+pub(in crate::runner) fn seed_with_floor(
+    tx: &Connection,
+    reference: &str,
+    lineage: &str,
+) -> rusqlite::Result<Option<(crate::neutral::views::TranslatedSeed, Option<u64>)>> {
     if !lineage.starts_with("lin_move_") {
         return Ok(None);
     }
     tx.query_row(
-        "SELECT json_extract(views,'$.translated_seed') FROM runner_compaction_session WHERE session_ref=?1",
+        "SELECT json_extract(views,'$.translated_seed'), json_extract(views,'$.move_in_tag_floor') \
+         FROM runner_compaction_session WHERE session_ref=?1",
         [reference],
         |row| row.get::<_, Option<String>>(0)?.map(|raw| {
-            serde_json::from_str(&raw).map_err(|error| rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error)))
+            let seed = serde_json::from_str(&raw).map_err(|error| rusqlite::Error::FromSqlConversionFailure(0, rusqlite::types::Type::Text, Box::new(error)))?;
+            Ok((seed, crate::sqlite_integer::read_optional_u64(row, 1)?))
         }).transpose(),
     )
     .optional()

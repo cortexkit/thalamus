@@ -1,8 +1,8 @@
 //! The first view of a session moved onto this runner from another host.
 //!
 //! A compaction provider moves a session's history in offline (Magic Context's
-//! `move-in`) and answers the session's first view with the numbering checkpoint it gave
-//! the moved history: `{"view": <View>, "tag_checkpoint": N}`. The session's first model
+//! `move-in`) and answers with the session's first view and a tag floor:
+//! `{"view": <View>, "tag_checkpoint": N}`. The session's first model
 //! request must already render with that view, or it would send the whole moved history
 //! to the model. So `ck-thalamus-harness install-moved-view --data <module data folder>
 //! --session <id> --from <file>` puts the answer in the module's `moved-views` folder,
@@ -23,8 +23,8 @@ pub fn folder(root: &Path) -> PathBuf {
     root.join("moved-views")
 }
 
-/// A provider's answer for a moved session: its first view and the highest number it
-/// gave the moved history.
+/// A provider's answer for a moved session: its first view and a tag floor. New harness
+/// translations number the destination from their own cut, not from this reply.
 #[derive(Clone, Debug, Deserialize, PartialEq, serde::Serialize)]
 pub struct Waiting {
     pub view: View,

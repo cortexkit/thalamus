@@ -77,6 +77,10 @@ impl MoveList {
         }
     }
 
+    pub fn checkpoint(&self, numbers: super::Numbers) -> u64 {
+        numbers.map_or(self.tag_floor, |(low, _)| low.saturating_sub(1))
+    }
+
     pub fn missing(&mut self, source: Source, merged_into: Option<u64>) -> io::Result<()> {
         self.messages.record(MoveRow {
             source_entry: Some(source.ordinal),
@@ -213,6 +217,7 @@ impl<'a, W: Write> Transcript<'a, W> {
     }
 
     pub fn finish(mut self, numbers: super::Numbers) -> io::Result<Finished> {
+        let checkpoint = self.list.checkpoint(numbers);
         let mut tail_source = None;
         let mut tail_role = None;
         let mut tail_has_tools = false;
@@ -227,7 +232,7 @@ impl<'a, W: Write> Transcript<'a, W> {
                     &self.format,
                 )?;
             }
-            self.write_boundary(at)?;
+            self.write_boundary(at, checkpoint)?;
             self.write_entry(&pending.entry)?;
             // A user tail can share a physical row run with the marker records, so
             // its standalone body needn't have a matching conversation-row hash.
@@ -254,7 +259,6 @@ impl<'a, W: Write> Transcript<'a, W> {
             .map_err(|why| io::Error::other(why.reason))?
             .ok_or_else(|| io::Error::other("the Claude Code mapper left out the newest entry"))?;
             let mut mapped = [mapped];
-            let checkpoint = numbers.map_or(self.list.tag_floor, |(low, _)| low.saturating_sub(1));
             crate::neutral::number(checkpoint, &mut mapped);
             newest.digest = Some(mapped[0].digest.clone());
             tail_has_tools = pending.entry.has_tools();
@@ -366,7 +370,7 @@ impl<'a, W: Write> Transcript<'a, W> {
         }
     }
 
-    fn write_boundary(&mut self, time_ms: u64) -> io::Result<()> {
+    fn write_boundary(&mut self, time_ms: u64, checkpoint: u64) -> io::Result<()> {
         let logical_parent = self.parent.take();
         let mut row = self.base("system", time_ms);
         row["subtype"] = json!("compact_boundary");
@@ -379,7 +383,7 @@ impl<'a, W: Write> Transcript<'a, W> {
         self.line(&row)?;
 
         let id = self.parent.expect("the boundary has a UUID").to_string();
-        let marker = self.hosts.claude_marker_text(&id, self.list.tag_floor);
+        let marker = self.hosts.claude_marker_text(&id, checkpoint);
         let prompt = Uuid::new_v4();
         for (i, text) in self
             .hosts

@@ -106,7 +106,7 @@ pub fn numbered_parts(entry: &Entry) -> u64 {
 
 /// Number the parts of all of a session's `entries` by position from 1, except that a
 /// session moved here from another host numbers the parts after its first cut from one
-/// above the checkpoint its provider gave ([`views::Moved`]). The moved parts keep their
+/// above the move's checkpoint ([`views::Moved`]). The moved parts keep their
 /// positional numbers, so their checksums are the same before and after the install.
 /// When the cut's message is gone (a revert removed it), every entry is newer than the
 /// moved history and is numbered above the checkpoint.

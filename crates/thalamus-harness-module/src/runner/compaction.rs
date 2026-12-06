@@ -2437,8 +2437,8 @@ impl Runner {
         Ok(Some(step))
     }
 
-    /// Apply the provider's first view and numbering checkpoint before rendering a moved
-    /// session. The view waits in the imported state, or in the operator's moved-views
+    /// Apply the provider's first view and the move's numbering checkpoint before rendering
+    /// a moved session. The view waits in the imported state or in the operator's moved-views
     /// folder. A refusal leaves it waiting and stops the step, so the old history never
     /// reaches the model uncompacted.
     async fn install_moved_view(
@@ -2481,17 +2481,18 @@ impl Runner {
         })?;
         let seeded = translated.is_some() && views.applied.is_none() && views.base.is_none();
         if views.moved.is_none() || seeded {
-            // The first view is checked over the window after its own cut, numbered from
-            // the provider's checkpoint, so the moved history is never read. A view whose
-            // cut the host no longer holds on the session's path, or that names a message
-            // outside that window, is refused; it stays waiting.
+            // Check the view over the window after its own cut without reading moved
+            // history. Refuse it and leave it waiting if its cut is gone or it names
+            // a message outside that window.
             let version = waiting.view.version;
             let cut = crate::neutral::views::cut_through(&waiting.view).cloned();
+            let mut checkpoint = waiting.tag_checkpoint;
             if let (Some(seed), Some(moved), Some(cut)) = (&translated, &views.moved, &cut) {
-                if waiting.tag_checkpoint < moved.checkpoint {
+                let floor = views.move_in_tag_floor.unwrap_or(moved.checkpoint);
+                if waiting.tag_checkpoint < floor {
                     return Err(unavailable(format!(
                         "the moved view's checkpoint {} is below the recorded floor {}",
-                        waiting.tag_checkpoint, moved.checkpoint
+                        waiting.tag_checkpoint, floor
                     )));
                 }
                 let ordinal = self
@@ -2511,10 +2512,26 @@ impl Runner {
                     }
                     _ => (),
                 }
+                if views.move_in_tag_floor.is_some() {
+                    // The reply only acknowledges the source floor. Number the new
+                    // window from the local checkpoint through the actual cut.
+                    checkpoint = if cut == &moved.through {
+                        moved.checkpoint
+                    } else if cut == &seed.tail_mid {
+                        seed.checkpoint_after_tail()
+                    } else {
+                        self.store
+                            .read(session_ref, |tx| {
+                                tx.numbers_through(ordinal.expect("the cut was indexed"), Some(cut))
+                            })?
+                            .ok_or_else(|| unavailable("the moved view's cut has no numbering"))?
+                            .max(moved.checkpoint)
+                    };
+                }
             }
             let window = match &cut {
                 Some(cut) => self
-                    .moved_cut_window(session_ref, session, cut, waiting.tag_checkpoint)
+                    .moved_cut_window(session_ref, session, cut, checkpoint)
                     .await?
                     .map(|(_, entries, base)| (entries, base)),
                 None => None,
@@ -2527,7 +2544,7 @@ impl Runner {
                             session_ref,
                             facts,
                             waiting.view.clone(),
-                            waiting.tag_checkpoint,
+                            checkpoint,
                             entries,
                             Some(base),
                         )
@@ -2562,7 +2579,7 @@ impl Runner {
                 installed = Err(crate::neutral::views::InstallRefusal::Refused(refusal));
             }
             // The entries after the move's cut, numbered as the installed view numbers them:
-            // from above the provider's checkpoint.
+            // from above the move's checkpoint.
             let after_cut = window.map(|(entries, _)| entries);
             if let Err(refusal) = installed {
                 tracing::warn!(target: "runner", session = %session_ref, version,
@@ -2581,7 +2598,7 @@ impl Runner {
                 self.number_moved_window(session_ref, session, cut, &entries);
             }
             tracing::info!(target: "runner", session = %session_ref, version,
-                checkpoint = waiting.tag_checkpoint, "installed a moved session's first view");
+                checkpoint, "installed a moved session's first view");
         }
         if !from_store {
             if let Some(dir) = &compaction.moved_views {

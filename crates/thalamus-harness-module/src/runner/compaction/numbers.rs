@@ -70,8 +70,8 @@ impl Runner {
         if !session.lineage.starts_with("lin_move_") {
             return Ok(());
         }
-        let Some(seed) = self.store.read(session_ref, |tx| {
-            crate::runner::harness_move::seed(tx.tx, session_ref, &session.lineage)
+        let Some((seed, source_floor)) = self.store.read(session_ref, |tx| {
+            crate::runner::harness_move::seed_with_floor(tx.tx, session_ref, &session.lineage)
         })?
         else {
             return Ok(());
@@ -97,7 +97,14 @@ impl Runner {
             }
             crate::neutral::number(low.saturating_sub(1), &mut entries[at..=at]);
         }
-        let checkpoint = window.map_or(seed.tag_floor, |base| base.checkpoint.max(seed.tag_floor));
+        let through_tail = if source_floor.is_some() {
+            // The translation's checkpoint precedes the kept message. Later parts
+            // start after that message, including when both are read in one window.
+            seed.checkpoint_after_tail()
+        } else {
+            seed.tag_floor
+        };
+        let checkpoint = window.map_or(through_tail, |base| base.checkpoint.max(through_tail));
         crate::neutral::number(checkpoint, &mut entries[at + 1..]);
         Ok(())
     }

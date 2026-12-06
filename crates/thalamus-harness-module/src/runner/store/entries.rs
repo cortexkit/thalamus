@@ -1397,10 +1397,17 @@ impl Tx<'_> {
         // The highest part number given through the message before each one stored here,
         // which its own numbers follow (`message_numbers`).
         let mut through = self.numbers_before_append(start.saturating_sub(1), last)?;
-        let translated_tail = super::super::harness_move::seed(self.tx, self.session_ref, lineage)?;
-        if let Some(seed) = &translated_tail {
+        let translated_tail =
+            super::super::harness_move::seed_with_floor(self.tx, self.session_ref, lineage)?;
+        if let Some((seed, source_floor)) = &translated_tail {
             if last == Some(seed.tail_mid.as_str()) && start == seed.tail_ordinal + 1 {
-                through = through.max(Some(seed.tag_floor));
+                through = if source_floor.is_some() {
+                    // If the kept message has no tags, the prior index rows may
+                    // have positional numbers from behind the cut, not its checkpoint.
+                    Some(seed.checkpoint_after_tail())
+                } else {
+                    through.max(Some(seed.tag_floor))
+                };
             }
         }
         for (offset, input) in inputs.iter().enumerate() {
@@ -1500,10 +1507,10 @@ impl Tx<'_> {
                 Some(0)
             };
             through = match &translated_tail {
-                Some(seed) if input.mid == seed.tail_mid && ordinal == seed.tail_ordinal => {
+                Some((seed, _)) if input.mid == seed.tail_mid && ordinal == seed.tail_ordinal => {
                     // This entry already has its source part numbers. Its
                     // successor still starts above the move's numbering checkpoint.
-                    Some(seed.tag_floor).max(seed.numbers.map(|(_, high)| high))
+                    Some(seed.checkpoint_after_tail())
                 }
                 _ => self.put_message_numbers(ordinal, input.mid, through, counted)?,
             };

@@ -126,7 +126,7 @@ async fn app_translate(runner: &Runner, source: &Binding, request: &Value) -> (V
     (artifacts, list)
 }
 
-async fn app_install(runner: &Runner, source: &Binding, destination: &str, list: &Value) -> u64 {
+async fn app_install(runner: &Runner, source: &Binding, destination: &str, list: &Value) {
     let cut = list["newest"]["ordinal"].as_u64().unwrap() - 1;
     let cut = list["messages"]
         .as_array()
@@ -139,14 +139,12 @@ async fn app_install(runner: &Runner, source: &Binding, destination: &str, list:
         cut["mid"].as_str().unwrap(),
         list["tag_floor"].as_u64().unwrap(),
     );
-    let checkpoint = receipt["tag_checkpoint"].as_u64().unwrap();
     assert_eq!(
         app_call(runner, source, harness_move::INSTALL_VIEW, receipt)
             .await
             .unwrap(),
         json!({"installed": true})
     );
-    checkpoint
 }
 
 fn evidence(samples: &mut BTreeMap<String, Value>, file: &str, value: &Value) {
@@ -728,7 +726,7 @@ async fn forward_move(route_name: &str, round_trip: bool, app: Option<AppMove>) 
     .await
     .unwrap();
     paged(&runner, &destination, &list, tag).await;
-    let marker = journal
+    let marker_text = journal
         .lines()
         .map(|line| serde_json::from_str::<Value>(line).unwrap())
         .find_map(|row| {
@@ -739,11 +737,17 @@ async fn forward_move(route_name: &str, round_trip: bool, app: Option<AppMove>) 
         })
         .unwrap();
     let marker = claude_code::gateway::WrittenMarker {
-        id: claude_code::journal::marker::id_of(&marker)
+        id: claude_code::journal::marker::id_of(&marker_text)
             .unwrap()
             .to_owned(),
-        checkpoint: list["tag_floor"].as_u64().unwrap(),
+        checkpoint: tag - 1,
     };
+    if !matches!(app, Some(AppMove::Reverse)) {
+        assert_eq!(
+            marker_text,
+            claude_code::journal::marker::text(&marker.id, marker.checkpoint)
+        );
+    }
     assert_eq!(runner.compaction_cut(destination_ref).unwrap(), None);
     assert!(
         runner
@@ -842,7 +846,7 @@ async fn forward_move(route_name: &str, round_trip: bool, app: Option<AppMove>) 
     );
     assert!(
         messages.contains(if app_forward { APP_SUMMARY } else { SUMMARY })
-            && messages.contains(PROMPT),
+            && messages.contains(&format!("§{}§ {PROMPT}", tag + 1)),
         "{messages}"
     );
     assert!(!views.join(format!("{route_name}.json")).exists());
@@ -1004,23 +1008,22 @@ async fn reverse_round_trip(
         &json!({"result":removed}),
     );
 
-    let (moved, list, checkpoint) = if views.is_none() {
+    let (moved, list) = if views.is_none() {
         let (moved, list) = app_translate(runner, source, &translate).await;
-        let checkpoint = app_install(
+        app_install(
             runner,
             source,
             moved["session_id_new"].as_str().unwrap(),
             &list,
         )
         .await;
-        (moved, list, checkpoint)
+        (moved, list)
     } else {
         let moved = management(runner, &translate).await.unwrap();
         let list: Value =
             serde_json::from_slice(&fs::read(moved["move_list"].as_str().unwrap()).unwrap())
                 .unwrap();
-        let checkpoint = list["tag_floor"].as_u64().unwrap();
-        (moved, list, checkpoint)
+        (moved, list)
     };
     let native = moved["session_id_new"].as_str().unwrap();
     assert_ne!(native, first_id);
@@ -1034,6 +1037,14 @@ async fn reverse_round_trip(
     assert_eq!(list["session"]["harness"], "opencode2");
     write_reverse_evidence(&samples);
     let imported = client.messages(native, "asc", None, 50).await.unwrap().0;
+    let marker = imported
+        .iter()
+        .find(|row| row["type"] == "compaction")
+        .unwrap();
+    assert_eq!(
+        marker["metadata"]["cortexkit_checkpoint"]["checkpoint"],
+        tag - 1
+    );
     let text = &landed["text"];
     let (at, person) = imported
         .iter()
@@ -1188,7 +1199,7 @@ async fn reverse_round_trip(
         .filter(|message| message["role"] != "system")
         .cloned()
         .collect::<Vec<_>>();
-    let first_new_tag = checkpoint + 1;
+    let first_new_tag = tag + 1;
     let tail_and_prompt = [
         json!({"role":"assistant","content":format!("§{tag}§ {answer}")}),
         json!({"role":"user","content":format!("§{first_new_tag}§ {BACK_PROMPT}")}),

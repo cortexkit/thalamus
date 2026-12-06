@@ -11,6 +11,7 @@ pub(crate) struct Translation<'a> {
     pub lineage: &'a str,
     pub last_activity: u64,
     pub moved: Moved,
+    pub move_in_tag_floor: Option<u64>,
     pub newest: &'a str,
     pub ordinal: u64,
     pub numbers: crate::runner::store::message_numbers::Numbers,
@@ -105,10 +106,12 @@ fn seed_tables(
         tail_mid: seed.newest.into(),
         tail_ordinal: seed.ordinal,
         numbers: seed.numbers,
+        // The stored seed's floor belongs to the window, not the move-in reply.
         tag_floor: seed.moved.checkpoint,
     };
     let mut views = Views::seeded_move(seed.moved);
     views.translated_seed = Some(translated);
+    views.move_in_tag_floor = seed.move_in_tag_floor;
     tx.execute("INSERT INTO runner_compaction_session(session_ref,views,outbox,setup) VALUES (?1,?2,?3,?4)", params![out,
         serde_json::to_string(&views)?,
         serde_json::to_string(&crate::neutral::notices::Outbox::default())?,

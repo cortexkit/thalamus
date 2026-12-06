@@ -706,6 +706,7 @@ async fn harness_move_abort_requires_opencode_only_after_import_may_have_reached
             },
             numbers: None,
             tag_floor: 0,
+            checkpoint: None,
             import_may_have_reached_host: ambiguous,
             list_info: None,
         };
@@ -1213,6 +1214,7 @@ async fn harness_move_reverse_seeds_part_numbers_without_claiming_intake() {
         },
         numbers: Some((19, 19)),
         tag_floor: 19,
+        checkpoint: None,
         import_may_have_reached_host: false,
         list_info: None,
     };
@@ -1268,6 +1270,7 @@ async fn harness_move_computer_snapshot_preserves_a_viewed_translated_tail() {
         },
         numbers: Some((19, 19)),
         tag_floor: 19,
+        checkpoint: None,
         import_may_have_reached_host: false,
         list_info: None,
     };
@@ -1307,6 +1310,7 @@ async fn harness_move_computer_snapshot_preserves_a_viewed_translated_tail() {
                         through: cut.into(),
                         checkpoint: 19,
                     },
+                    move_in_tag_floor: None,
                     newest: tail,
                     ordinal: 2,
                     numbers: ready.numbers,

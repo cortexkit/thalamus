@@ -151,6 +151,20 @@ fn write_waiting_view(root: &Path, name: &str, list: &Value) -> PathBuf {
         .iter()
         .find(|row| row["entry"] == through)
         .unwrap();
+    write_waiting_view_through(
+        root,
+        name,
+        cut["mid"].as_str().unwrap(),
+        list["tag_floor"].as_u64().unwrap(),
+    )
+}
+
+fn write_waiting_view_through(
+    root: &Path,
+    name: &str,
+    through: &str,
+    tag_checkpoint: u64,
+) -> PathBuf {
     let view = View::seal(
         1,
         vec![
@@ -168,7 +182,7 @@ fn write_waiting_view(root: &Path, name: &str, list: &Value) -> PathBuf {
             Edit::new(
                 1,
                 EditOp::Cut {
-                    through: cut["mid"].as_str().unwrap().into(),
+                    through: through.into(),
                 },
             ),
         ],
@@ -178,10 +192,137 @@ fn write_waiting_view(root: &Path, name: &str, list: &Value) -> PathBuf {
     let path = dir.join(format!("{name}.json"));
     fs::write(
         &path,
-        serde_json::to_vec(&json!({"view":view, "tag_checkpoint":list["tag_floor"]})).unwrap(),
+        serde_json::to_vec(&json!({"view":view, "tag_checkpoint":tag_checkpoint})).unwrap(),
     )
     .unwrap();
     path
+}
+
+#[tokio::test]
+async fn harness_move_numbers_continue_after_the_kept_message_even_after_undo() {
+    let rig = ResetRig::new().await;
+    let runner = &rig.f.runner;
+    let source = &rig.request.session_ref;
+    let newest = rig.request.through_mid.as_deref().unwrap();
+    let kept = runner
+        .store
+        .read(source, |tx| tx.highest_given())
+        .unwrap()
+        .unwrap();
+    // An undo removes the message from the active line, not the record of tags seen.
+    let shown = kept + 10;
+    runner
+        .compaction()
+        .unwrap()
+        .sessions
+        .store_for_test()
+        .record_numbers(
+            source,
+            runner.now(),
+            &[(shown, "undone".into(), "p".into())],
+        )
+        .unwrap();
+    assert_move_window(&rig, newest, Some(kept), shown, shown, kept - 1).await;
+}
+
+#[tokio::test]
+async fn harness_move_unnumbered_tail_keeps_the_source_floor_not_the_reply_floor() {
+    let mut rig = ResetRig::new().await;
+    let source = &rig.request.session_ref;
+    let floor = rig
+        .f
+        .runner
+        .store
+        .read(source, |tx| tx.highest_given())
+        .unwrap()
+        .unwrap();
+    let newest = "only-thinking";
+    let mut row = assistant(
+        "anthropic",
+        json!([{"type":"reasoning", "text":"thought", "native":{"signature":"signed"}}]),
+    );
+    row["id"] = json!(newest);
+    rig.f.host.push(row);
+    rig.f.observe(source).await;
+    rig.request.through_mid = Some(newest.into());
+    assert_move_window(&rig, newest, None, floor, floor + 10, floor).await;
+}
+
+async fn assert_move_window(
+    rig: &ResetRig,
+    source_mid: &str,
+    kept_tag: Option<u64>,
+    source_floor: u64,
+    reply_floor: u64,
+    checkpoint: u64,
+) {
+    let runner = &rig.f.runner;
+    let stored = runner
+        .store
+        .read(&rig.request.session_ref, |tx| {
+            tx.message_numbers(&[source_mid])
+        })
+        .unwrap();
+    assert!(
+        matches!(stored.as_slice(), [Stored::Row(numbers)] if *numbers == kept_tag.map(|tag| (tag, tag)))
+    );
+
+    let moved = rig.translate().await.unwrap();
+    let list: Value =
+        serde_json::from_slice(&fs::read(moved["move_list"].as_str().unwrap()).unwrap()).unwrap();
+    assert_eq!(list["tag_floor"], source_floor);
+    let tail = list["newest"]["mid"].as_str().unwrap();
+    let name = &rig.destination.identity.session;
+    if kept_tag.is_some() {
+        let mut receipt_list = list.clone();
+        receipt_list["tag_floor"] = json!(reply_floor);
+        write_waiting_view(rig.f._dir.path(), name, &receipt_list);
+    } else {
+        // This tail is only signed thinking. Cutting through it lets the summary
+        // install without asking Claude to retain thinking under a different prefix.
+        write_waiting_view_through(rig.f._dir.path(), name, tail, reply_floor);
+    }
+    rig.adopt().await;
+    let step = runner
+        .compaction_step(&rig.reference, "", None, None, None)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(step.view_version, Some(1));
+
+    let views = runner
+        .compaction()
+        .unwrap()
+        .sessions
+        .views(&rig.reference)
+        .unwrap();
+    let base = views.base.as_ref().unwrap();
+    let session = runner.session(&rig.reference).unwrap().unwrap();
+    let mut rows = runner
+        .host_rows(&rig.reference, &session, Some(&base.through))
+        .await
+        .unwrap()
+        .unwrap();
+    rows.push(Arc::new(hosts().claude_transcript_message(
+        "first-after-move",
+        "user",
+        &json!({"role":"user","content":"Next turn"}),
+        Some(3000),
+    )));
+    let entries = runner
+        .map_rows(&rig.reference, &session, &rows, Some(base))
+        .await
+        .unwrap();
+    if let Some(tag) = kept_tag {
+        let kept = entries.iter().find(|entry| entry.mid == tail).unwrap();
+        assert_eq!(json!(kept.digest), list["newest"]["digest"]);
+        assert_eq!(kept.parts.iter().find_map(|part| part.tag), Some(tag));
+    }
+    let next = entries.last().unwrap();
+    assert_eq!(next.mid, "first-after-move");
+    assert_eq!(next.parts[0].tag, Some(kept_tag.unwrap_or(checkpoint) + 1));
+    assert_eq!(base.checkpoint, checkpoint);
+    assert_eq!(views.moved.as_ref().unwrap().checkpoint, checkpoint);
 }
 
 #[tokio::test]
