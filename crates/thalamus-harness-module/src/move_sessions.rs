@@ -260,6 +260,7 @@ pub(crate) const TABLES: &[(&str, Treatment, SnapshotTreatment)] =
         ("harness_runner_resync", SessionRef, Busy("resync_pending")),
         ("harness_runner_retired_source", SessionRef, Keep),
         ("harness_runner_cleanup", SessionRef, Busy("cleanup_pending")),
+        ("harness_runner_retirement_erase", Refused("session content erasure is pending"), Local),
         ("harness_runner_user_command", SessionRef, Local),
         ("harness_runner_media", SessionRef, Keep),
         // Portable snapshots carry the ordinal in their session member.

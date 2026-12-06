@@ -34,7 +34,9 @@ pub const BINARY: &str = "ck-thalamus-harness";
 
 /// Migrate the copy without touching the sidecar that describes the live store.
 fn migrate(store: Arc<SqliteStore>) -> Result<(), VerifyError> {
-    crate::store_schema::migrate(&store)
+    crate::store_schema::migrate(&store)?;
+    crate::runner::retention::resume_content_erasure(&store)
+        .map_err(|error| VerifyError::Other(error.to_string()))
 }
 
 fn check_versions(versions: &[(String, u32)]) -> Result<(), restore_install::Refusal> {

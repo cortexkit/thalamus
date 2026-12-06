@@ -30,7 +30,8 @@ fn old_rows(conn: &Connection) -> Vec<(String, u32, i64)> {
          WHERE namespace NOT IN ('thalamus', 'thalamus_ledger', 'thalamus_high_water',
                                   'thalamus_routing_admissions', 'thalamus_agent_data',
                                   'thalamus_stream_discard', 'thalamus_media_boundary',
-                                  'thalamus_legacy_discard', 'thalamus_tool_call_prune')
+                                  'thalamus_legacy_discard', 'thalamus_tool_call_prune',
+                                  'thalamus_retirement_erase')
          ORDER BY namespace, version",
     )
     .unwrap()
@@ -96,6 +97,7 @@ fn new_chains() -> BTreeMap<String, u32> {
         ("thalamus_media_boundary".into(), 1),
         ("thalamus_legacy_discard".into(), 1),
         ("thalamus_tool_call_prune".into(), 1),
+        ("thalamus_retirement_erase".into(), 1),
     ])
 }
 
@@ -136,6 +138,8 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
                         | "harness_runner_move_stream_id"
                         | "harness_runner_pending_import"
                         | "harness_runner_tool_call_prune"
+                        | "harness_runner_retirement_erase"
+                        | "runner_retirement_erase_before_activation"
                 )
         });
     assert_eq!(retained, without_writer_metadata(&schema));
@@ -160,12 +164,14 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
             "harness_runner_move_stream",
             "harness_runner_move_stream_id",
             "harness_runner_pending_import",
+            "harness_runner_retirement_erase",
             "harness_runner_routing_admissions",
             "harness_runner_stream_discard",
             "runner_move_cut",
             "runner_move_freeze",
             "runner_move_receive",
             "runner_move_reply",
+            "runner_retirement_erase_before_activation",
         ],
     );
     let conn = Connection::open(&path).unwrap();

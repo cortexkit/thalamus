@@ -161,6 +161,7 @@ fn a_harness_backup_is_placed_and_its_next_start_detects_the_restore() {
             ("thalamus_media_boundary".into(), 1),
             ("thalamus_legacy_discard".into(), 1),
             ("thalamus_tool_call_prune".into(), 1),
+            ("thalamus_retirement_erase".into(), 1),
         ])
     );
     let report = handle.report();
@@ -567,6 +568,43 @@ async fn session_retention_restore_replay_never_removes_a_later_lineage_but_lega
     db.with_conn_fenced(|tx| crate::runner::replay_removal(tx, &legacy, 123))
         .unwrap();
     assert_eq!(retained_names(&db).len(), 3);
+}
+
+#[tokio::test]
+async fn session_retention_replays_and_erases_the_incoming_copy_before_placing_it() {
+    let rig = session_retention_restore_fixture().await;
+    let (reference, lineage) = super::backup_exclusions(&rig.restored).unwrap().remove(0);
+    let count_runs = |path: &Path| {
+        rusqlite::Connection::open(path)
+            .unwrap()
+            .query_row(
+                "SELECT count(*) FROM harness_runner_run WHERE session_ref=?1",
+                [&reference],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap()
+    };
+    assert!(count_runs(&rig.restored) > 0);
+    let descriptor = serde_json::from_value(retention_ack(&rig.live).storage.unwrap()).unwrap();
+    let live = crate::removals::open(&descriptor).unwrap();
+    live.remove(
+        crate::removals::RUNNER_SESSION,
+        crate::runner::retention::removal_ids(&reference, &lineage, 123, "policy_expired"),
+        |_, _| Ok(()),
+    )
+    .unwrap();
+    drop(live);
+
+    let placed = install_with_marker(
+        &module(rig.live.clone()),
+        &request(&rig),
+        Fault::None,
+        |_| Ok(None),
+    )
+    .unwrap();
+    assert_eq!(applied(&placed.store), 1);
+    assert_eq!(count_runs(&placed.store), 0);
+    assert!(count_runs(&rig.restored) > 0);
 }
 
 #[tokio::test]

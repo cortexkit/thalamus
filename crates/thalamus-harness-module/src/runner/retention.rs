@@ -9,6 +9,7 @@ use cortexkit_role_llm_runner::{
         RetentionSource, RetentionState, SessionReleasedDetail,
     },
 };
+pub(crate) use store::retention::erase::resume as resume_content_erasure;
 use store::tool_call_records::AwaitedCall;
 
 const MAX_DAYS: u32 = 365;
@@ -443,12 +444,16 @@ impl Runner {
             }
             self.retire_live(session_ref, &mut session, expired_at, guard)
                 .await?;
-            // The tombstone and the content erasure are durable; the host's own copy
-            // is not yet deleted.
-            #[cfg(feature = "runner-crash-hooks")]
+        }
+        self.finish_content_erase(session_ref, false).await?;
+        #[cfg(feature = "runner-crash-hooks")]
+        if starting {
+            // The tombstone and runner content erase are durable; the host's own copy
+            // has not yet been deleted.
             super::crash_hook::reached(cortexkit_role_llm_runner::points::RETENTION_TOMBSTONED);
         }
-        self.finish_cleanup(session_ref, &session, guard).await?;
+        self.finish_cleanup_with(session_ref, &session, guard, false)
+            .await?;
         if harness_release && self.cleanup_complete(session_ref, &session.lineage)? {
             self.cleanup_released_harness_source(session_ref)
                 .map_err(|why| why.message)?;
@@ -556,12 +561,14 @@ impl Runner {
         session: &mut SessionRecord,
         expired_at: u64,
     ) -> Result<(), Error> {
-        self.retire_with_calls(session_ref, session, expired_at, &[], false)
+        self.retire_with_calls(session_ref, session, expired_at, &[], false)?;
+        while !self.write_cleanup(session_ref, false, |tx| tx.erase_content_step())? {}
+        Ok(())
     }
 
-    /// Journal the removal, then commit the tombstone, late-result fence and content
-    /// erasure together. A lifetime whose cleanup started is already retired.
-    fn retire_with_calls(
+    /// Journal the removal, then commit the tombstone, late-result fence and cleanup
+    /// receipts together. The lifetime is retired before bounded content erasure begins.
+    pub(super) fn retire_with_calls(
         &self,
         session_ref: &str,
         session: &mut SessionRecord,
@@ -635,10 +642,13 @@ impl Runner {
 
     pub(super) fn cleanup_complete(&self, session_ref: &str, lineage: &str) -> Result<bool, Error> {
         self.store.read(session_ref, |tx| {
-            Ok(tx.cleanup_started(lineage)? && tx.cleanup_pending(lineage)? == [false; 3])
+            Ok(tx.cleanup_started(lineage)?
+                && !tx.content_erase_pending()?
+                && tx.cleanup_pending(lineage)? == [false; 3])
         })
     }
 
+    #[cfg(test)]
     pub(super) async fn finish_cleanup(
         &self,
         session_ref: &str,
@@ -679,25 +689,25 @@ impl Runner {
             session.released = Some(Released::new(now, now));
             self.retire_with_calls(session_ref, &mut session, self.now(), &[], true)?;
         }
+        self.finish_content_erase(session_ref, true).await?;
         self.finish_cleanup_with(session_ref, &session, &mut guard, true)
             .await?;
         self.cleanup_complete(session_ref, &session.lineage)
     }
 
-    fn write_cleanup(
+    fn write_cleanup<T>(
         &self,
         key: &str,
         closed: bool,
-        write: impl FnOnce(&store::Tx<'_>) -> rusqlite::Result<()>,
-    ) -> Result<(), Error> {
+        write: impl FnOnce(&store::Tx<'_>) -> rusqlite::Result<T>,
+    ) -> Result<T, Error> {
         if closed {
-            self.store.cuts.db.with_conn_fenced(|tx| {
+            Ok(self.store.cuts.db.with_conn_fenced(|tx| {
                 if !crate::agent_data::cuts::is_closed(tx, key)? {
                     return Err(rusqlite::Error::InvalidQuery);
                 }
                 write(&self.store.reading(tx, key))
-            })?;
-            Ok(())
+            })?)
         } else if self.store.cuts.gate.check(key).is_err()
             && self.is_releasable_harness_source(key)?
         {
@@ -705,6 +715,18 @@ impl Runner {
         } else {
             self.store.write(key, |tx| write(tx))
         }
+    }
+
+    async fn finish_content_erase(&self, session_ref: &str, closed: bool) -> Result<(), Error> {
+        if self
+            .store
+            .snapshot(session_ref, |tx| tx.content_erase_pending())?
+        {
+            while !self.write_cleanup(session_ref, closed, |tx| tx.erase_content_step())? {
+                tokio::task::yield_now().await;
+            }
+        }
+        Ok(())
     }
 
     async fn finish_cleanup_with(
@@ -719,8 +741,8 @@ impl Runner {
             .store
             .snapshot(session_ref, |tx| tx.cleanup_pending(&session.lineage))?;
         let exempt = !closed && session.exempts_host_from_retirement();
-        // Stop native writers before removing shared content. A failed stop leaves
-        // all cleanup receipts pending; the watcher will try again.
+        // Stop native writers before removing external copies. A failed stop leaves
+        // those cleanup receipts pending; the watcher will try again.
         if pending[2] && !exempt {
             if let Some(host) = &session.host {
                 self.session_io(
@@ -845,6 +867,7 @@ pub(crate) fn remove_restored_session(
             removal_ids(reference, lineage, now, "deleted"),
             |tx, removal| replay_backup_removal(tx, &removal.ids, removal.at_ms),
         )?;
+        resume_content_erasure(db)?;
     }
     Ok(())
 }
@@ -880,16 +903,14 @@ pub(crate) fn removal_ids(
     ]
 }
 
-/// The database half of retiring a session lifetime, run in one transaction: write
-/// the tombstone, strip every conversation-bearing field from the session record, drop
-/// the prompts kept on its sends, erase the session-owned tables (the user-command
-/// records included) and start the cleanup receipts that finish the compaction, shim
-/// and host copies. `session` is left as written, for the cleanup that follows.
+/// Tombstone a session, scrub the records retained after retirement, and enqueue
+/// erasure of the session-owned tables before any external copy is deleted. `session`
+/// is left as written, for the cleanup that follows.
 ///
 /// The live expiry and deletion run this through `SqliteStore::remove`, which journals
-/// the removal first; the removals journal's replay runs it again on any older copy of
-/// the store, so a restored copy loses exactly what the live store lost. It touches
-/// only the database: the host's own copy is deleted by the cleanup receipts it starts.
+/// the removal first. On this build, both replay and a restart finish pending erasure.
+/// A rollback build can open a part-erased store and still refuses access to the
+/// retired session, but only a build that knows the worklist finishes its erasure.
 pub(crate) fn retire_lifetime(
     tx: &mut store::Tx<'_>,
     session: &mut SessionRecord,
@@ -937,8 +958,10 @@ pub(crate) fn retire_lifetime(
     // retired, triggers refuse every write to a tombstoned lineage's rows, sends
     // included, so a tombstone written first aborted every expiry after the first.
     tx.tombstone(&session.lineage, expired_at)?;
-    tx.erase_content()?;
+    tx.payer_retire()?;
     tx.erase_delivery_content(session.host.as_ref().map(|host| host.id.0.as_str()))?;
+    tx.remove_unfinished_upload_headers()?;
+    tx.remove_outstanding_routing_admissions()?;
     if let Some(host) = &session.host {
         tx.erase_held_inbox(&host.id.0)?;
     }
@@ -949,7 +972,7 @@ pub(crate) fn retire_lifetime(
     if host_deleted {
         tx.cleanup_done(&session.lineage, "host")?;
     }
-    tx.reclaim_retired_parts()?;
+    tx.start_content_erase()?;
     Ok(())
 }
 
@@ -957,8 +980,8 @@ pub(crate) fn retire_lifetime(
 /// the live path ran, against the session record this copy holds.
 ///
 /// - A copy without the runner's tables, or without this session, holds nothing of it.
-/// - A copy whose session record already started its cleanup has had this erase (the
-///   live store at adoption, or a copy restored twice), so nothing is written again.
+/// - A copy that already started cleanup has the tombstone and any remaining erase
+///   work on disk; the open path drains the worklist without retiring it twice.
 /// - A legacy record also retires an older lineage under the name, as legacy expiry
 ///   erased all its content. Policy records and backup removals match the exact lineage.
 pub(crate) fn replay_removal(
@@ -1029,6 +1052,7 @@ fn replay_removal_with_scope(
         && reason == "deleted"
         && super::harness_move::committed_source(tx, session_ref)?.is_some();
     let mut retire = || {
+        store::retention::erase::prepare_replay(tx)?;
         if closed || harness_release {
             session.released = Some(Released::new(expired_at, expired_at));
         }

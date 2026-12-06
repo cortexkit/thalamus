@@ -3,6 +3,8 @@ use super::*;
 use crate::runner::stand_in::{fixture, owner};
 use crate::sqlite_integer::read_u64;
 
+#[path = "tests_retention/bounded_erase.rs"]
+mod bounded_erase;
 #[path = "tests_retention/withdrawals.rs"]
 mod withdrawals;
 

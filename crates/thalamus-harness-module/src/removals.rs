@@ -9,7 +9,7 @@
 //! at `<store dir>/removals/journal`, outside `store.db`: every deletion that must
 //! never return goes through [`SqliteStore::remove`] with one of the kinds below, and
 //! every open replays the records the database has not applied yet through
-//! [`Removals::replay`], which runs the same erase as the live deletion.
+//! [`Removals::replay`], then finishes any queued session erasures in bounded steps.
 //!
 //! Every open of this module's store goes through [`open`] (or, for restore-install's
 //! scratch copy, [`Removals`] handed to `open_scratch_with_removals`). After the first
@@ -92,7 +92,9 @@ pub(crate) fn unsupported_kind(record: &RemovalRecord) -> rusqlite::Error {
 /// first open, and every record the database has not applied is replayed before the
 /// store is returned.
 pub fn open(descriptor: &StorageDescriptor) -> Result<SqliteStore, StoreError> {
-    open_sqlite_with_removals(descriptor, SqliteOpenOptions::default(), &REMOVALS)
+    let store = open_sqlite_with_removals(descriptor, SqliteOpenOptions::default(), &REMOVALS)?;
+    crate::runner::retention::resume_content_erasure(&store)?;
+    Ok(store)
 }
 
 /// The health or notice reason for a removals-journal error, by name; `None` for an

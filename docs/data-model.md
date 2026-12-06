@@ -60,8 +60,8 @@ large backlog is deleted offline with `reclaim-lines`
 
 ## 2. Migration chains
 
-The main store has nine migration chains. Each has a namespace and records its
-applied versions in `cortexkit_schema_version`. A start applies all nine chains,
+The main store has ten migration chains. Each has a namespace and records its
+applied versions in `cortexkit_schema_version`. A start applies all ten chains,
 regardless of which features are configured. There are no down migrations. A build
 refuses a version ahead of a chain it knows and otherwise ignores unknown namespaces.
 `ck-thalamus-harness --migration-chains` prints the chains and their highest
@@ -78,6 +78,7 @@ versions as JSON, without opening a store.
 | `thalamus_media_boundary` | `thalamus-harness-module` | [First entry ordinal whose image descriptors include dimensions](../crates/thalamus-harness-module/src/runner/store/media_boundary.sql). Independent of the typed session record so older writers do not erase it. |
 | `thalamus_legacy_discard` | `thalamus-harness-module` | [Cleanup state for superseded head stream containers](../crates/thalamus-harness-module/src/agent_streams/discard/legacy.sql). |
 | `thalamus_tool_call_prune` | `thalamus-harness-module` | [Tool-call tombstone expiry index](../crates/thalamus-harness-module/src/runner/store/tool_call_prune.sql). |
+| `thalamus_retirement_erase` | `thalamus-harness-module` | [Pending session erasure and re-admission fence](../crates/thalamus-harness-module/src/runner/store/retirement_erase.sql). |
 
 Version 1 of the first three chains reproduces the schema of the squash point: the 59 chains as builds `d298bf681`
 through `fed625f31` record them (`fed625f31` is the placed release of that chain set). An
@@ -146,6 +147,12 @@ applied. Every open of the store replays the records the database has not applie
 yet, and a record of an unknown kind refuses the open rather than serving deleted
 data. Expired runner sessions are journaled this way. `restore-install` replays the
 live journal onto a restored copy before placing it.
+
+A session is retired when its tombstone and writer fence commit. Runner content is
+then erased in bounded transactions, before external-copy cleanup. A restart or
+journal replay finishes pending erasure before the store is served. A rollback build
+can open a part-erased store and still refuses access to the retired session, but it
+does not finish erasing the remaining rows; a build that knows the worklist does.
 
 ## 4. Restore detection
 

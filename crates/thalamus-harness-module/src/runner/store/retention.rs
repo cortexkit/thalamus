@@ -1,6 +1,8 @@
 //! Durable cleanup receipts and write fences for retired session lifetimes.
 use super::*;
 
+pub(crate) mod erase;
+
 const LANDED_TEXT_BATCH: i64 = 200;
 
 // An aborted run can still send its original prompt again before the run's ending
@@ -99,6 +101,9 @@ impl Store {
 }
 
 const CONTENT_TABLES: &[&str] = &[
+    // Startup validates entry counts for stored lineages, including on rollback.
+    // Drain this metadata before deleting any of the entries it summarizes.
+    "harness_runner_lineage",
     "harness_send_notice_position",
     "harness_send_notice_sequence",
     "harness_runner_output_ref_set",
@@ -145,7 +150,6 @@ const CONTENT_TABLES: &[&str] = &[
     "harness_runner_entry_fact",
     "harness_runner_imported_display",
     "harness_runner_imported_media",
-    "harness_runner_lineage",
     "harness_runner_window",
     "harness_runner_window_tag",
     "harness_runner_message_index",
@@ -498,6 +502,8 @@ impl Tx<'_> {
                 .chain(STREAM_TABLES)
                 .map(|table| (*table, "session_ref")),
         );
+        // The retirement erase worklist is intentionally not fenced: only cleanup
+        // writes it, after the session's content writers have been fenced out.
         for (table, key) in tables {
             let exists: bool = self.tx.query_row(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
