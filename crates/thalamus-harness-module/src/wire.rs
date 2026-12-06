@@ -376,13 +376,16 @@ async fn handshake_manifest<S: AsyncRead + AsyncWrite + Unpin>(
         config_gate::SCHEMA_OP.into(),
         subc_protocol::config::CONFIG_REVIEW_OP.into(),
     ];
+    let mut capabilities = vec![subc_protocol::session::DRAIN_DAEMON_SHUTDOWN_CAPABILITY.into()];
+    if upgrade::LIVE_UPGRADE {
+        capabilities.push(subc_protocol::session::LIVE_UPGRADE_CAPABILITY.into());
+    }
     let body = serde_json::to_vec(&ModuleHelloBody {
         manifest,
         protocol_ver: PROTOCOL_VERSION,
         control_ops: Some(control_ops),
         launch_nonce: nonce.map(|n| n.value().to_owned()),
-        module_capabilities: upgrade::LIVE_UPGRADE
-            .then(|| vec![subc_protocol::session::LIVE_UPGRADE_CAPABILITY.into()]),
+        module_capabilities: Some(capabilities),
         resume_token,
     })?;
     let hello = Frame::build(FrameType::Hello, flags(), 0, 0, 1, body)?;
@@ -1318,6 +1321,7 @@ async fn run_inner(
                         signal.clone(),
                     )?;
                     runner.set_carry_containment(carry_containment);
+                    drain.set_runner(&runner);
                     observe(events.clone());
                     #[cfg(any(unix, windows))]
                     crate::pi_hosted::sessions::check_at_start(&root, &health);
@@ -1591,7 +1595,10 @@ async fn run_inner(
     // adopt them: the build now at this module's placed path says so, by its own
     // measurement when it is this build, and by its `stage-compatibility` answer when a
     // deploy put another build there. The check is bounded to leave the stop its time.
-    let reason = if end.restart {
+    let daemon_shutdown = notice
+        .as_ref()
+        .is_some_and(|notice| notice.reason == subc_client_rs::RouteCloseReason::DaemonShutdown);
+    let reason = if end.restart && !daemon_shutdown {
         Some(&subc_client_rs::RouteCloseReason::Restart)
     } else {
         notice.as_ref().map(|notice| &notice.reason)
@@ -1964,6 +1971,7 @@ pub(crate) async fn serve_with_drain<R: AsyncRead + Unpin>(
 ) -> Result<(), Error> {
     let mut recovery_jobs = tokio::task::JoinSet::<()>::new();
     if let Some(runner) = &runner {
+        drain.set_runner(runner);
         health.runner(runner);
         recovery_jobs.spawn(runner.background_recovery());
     }
@@ -2076,6 +2084,7 @@ async fn serve_control<R: AsyncRead + Unpin>(
     config_replies: Option<&config_gate::Replies>,
     #[cfg(not(windows))] upgrade: Option<&upgrade::Notice>,
 ) -> Result<(), Error> {
+    let _end_control = drain.connection();
     let _close_claims = registration::CloseClaims(claims.clone());
     let mut subscriptions =
         std::collections::HashMap::<(u16, u32, u64), tokio::task::AbortHandle>::new();
@@ -2120,10 +2129,10 @@ async fn serve_control<R: AsyncRead + Unpin>(
                     // The daemon is about to stop this module; what the stop does to the
                     // hosts and runs is decided from this notice once the connection ends.
                     if let Some(notice) = crate::drain::decode(&frame.body) {
+                        drain.on_draining(notice.reason, notice.deadline);
                         if let Serving::Ready { runner, .. } = &*serving.borrow() {
                             runner.close_steer_replays();
                         }
-                        drain.on_draining(notice.reason, notice.deadline).await;
                         continue;
                     }
                     if let Ok(body) = serde_json::from_slice::<serde_json::Value>(&frame.body) {

@@ -68,9 +68,9 @@ opt-level = 3
 # tree hash at the old and new revs rather than the full tree, since the consumed
 # code can be identical while docs differ.
 #
-subc-protocol = "=0.39.3"
+subc-protocol = "=0.39.5"
 subc-transport = "=0.19.0"
-subc-client-rs = ">=0.47.3, <0.48"
+subc-client-rs = ">=0.47.4, <0.48"
 subc-config = "=0.1.17"
 subc-jsonc = "=0.1.5"
 subc-os = "=0.1.61"
@@ -165,7 +165,7 @@ rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", 
 # where the workflow disagrees with this table, or where the daemon source at this
 # commit lacks a linked subc crate or declares an older version of it than Cargo.lock.
 #
-# The daemon at this commit is subc-daemon 0.56.3. Since 0.41.0 it carries a module's
+# The daemon at this commit is subc-daemon 0.57.3. Since 0.41.0 it carries a module's
 # containment (its process group and the hosted processes in it)
 # across a restart when `subc.jsonc` sets `carry_containment` for it, and sends
 # `module.draining {reason, deadline_ms}` before every stop. The module's own
@@ -173,14 +173,16 @@ rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", 
 # that daemon setting, so the tests need a daemon at least this new. Since 0.54.3 an
 # in-place upgrade also resumes a module that carries its containment without a cgroup,
 # as every macOS module does; the in-place upgrade test with carry on needs that.
+# Since 0.56.23, opt-in modules receive `daemon_shutdown` instead of `restart` at
+# a daemon-wide cut inside a declared shutdown window.
 # `subc-daemon` below records the version beside the commit; move both together. The
 # daemon's `place-module.sh --terminal` stops a module and everything in
 # its containment before it places a new build: the way a rollback to a build from
 # before the containment change is placed.
 [workspace.metadata.subc-test-daemon]
 repository = "cortexkit/subconscious"
-rev = "d15ee6aa72a32517ffb021e1a6b51ced184ede96"
-subc-daemon = "0.56.3"
+rev = "3f2dc8f0286809a23a1aa1283fc48b0a5ad85703"
+subc-daemon = "0.57.3"
 
 # The production build this line's first card (a staged executable/configuration
 # deployment) rolls back to. Update when production moves; the ancestry boundary,

@@ -5,13 +5,12 @@ use store::entry_codec::{CallState as HostCallState, EntryCodec};
 use store::tool_call_records::ToolCallRecord;
 
 /// What became of a new call's record ([`Runner::record_new_tool_call`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NewCall {
     /// Recorded here: the call is to be sent.
-    Recorded,
+    Recorded(shutdown_tools::Dispatch),
     /// Its key was recorded first by another request, whose record answers it.
     AlreadyRecorded,
-    /// A restart cut the step the call belongs to: it is never sent.
+    /// A restart cut the step or daemon shutdown fenced dispatch: the call is never sent.
     CutByRestart,
 }
 
@@ -159,6 +158,9 @@ impl Runner {
     ) -> Result<NewCall, Error> {
         let resume = self.resume_after_restart();
         self.store.write(session_ref, |tx| {
+            let Some(dispatch) = self.shutdown_tools.admit() else {
+                return Ok(NewCall::CutByRestart);
+            };
             if resume && super::restart::fences_new_call(tx, step)? {
                 let prefix = record
                     .call_key
@@ -168,7 +170,7 @@ impl Runner {
                 return Ok(NewCall::CutByRestart);
             }
             Ok(if tx.record_tool_call(record, crate::now().0)? {
-                NewCall::Recorded
+                NewCall::Recorded(dispatch)
             } else {
                 NewCall::AlreadyRecorded
             })
@@ -199,6 +201,12 @@ impl Runner {
         outcome: &Value,
     ) -> Result<bool, Error> {
         self.store.write(session_ref, |tx| {
+            // Losing the provider route during the drain is not a result. Leave the
+            // dispatch open for the cut to record as unknown, even if the host has not
+            // reported the tool-use message yet.
+            if self.shutdown_tools.fenced() && outcome["outcome"] == "outcome_unknown" {
+                return Ok(false);
+            }
             self.settle_call_in(tx, key, incarnation, dispatches, outcome, crate::now().0)
         })
     }
@@ -274,9 +282,14 @@ impl Runner {
         from: (&str, u64),
         incarnation: &str,
         deadline_at: u64,
-    ) -> Result<Option<String>, Error> {
+    ) -> Result<Option<(String, shutdown_tools::Dispatch)>, Error> {
         self.store.write(session_ref, |tx| {
-            tx.resend_tool_call(key, from, incarnation, deadline_at, crate::now().0)
+            let Some(dispatch) = self.shutdown_tools.admit() else {
+                return Ok(None);
+            };
+            Ok(tx
+                .resend_tool_call(key, from, incarnation, deadline_at, crate::now().0)?
+                .map(|key| (key, dispatch)))
         })
     }
 

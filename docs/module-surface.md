@@ -127,9 +127,15 @@ that passes leaves the OpenCode 2 servers, the hosted Pi heads and their session
 as they are: the module neither seals those runs nor stops those hosts. Only Claude
 Code's active runs end `interrupted`/`runner_shutdown`, and each `claude` is stopped. A
 restart that fails the check, every other reason, an unknown one, and a control
-connection that closes with no notice, end every active run
-`interrupted`/`runner_shutdown` and then stop every host, within 20 seconds of the end
-of the control connection. After sealing the runs, the hosted Pi heads and the shared
+connection that closes with no notice seal every active run as cut and then stop every
+host, within 20 seconds of the end of the control connection. On a `daemon_shutdown`
+notice (from a daemon that supports `drain-daemon-shutdown/v1`), the module first refuses
+new plan tool calls as not run. It gives running calls a bounded chance to finish and
+tries to hand back eligible calls that are still running, if their routes permit it.
+A hand-back is the call's interim result; its real result arrives through the provider's
+late-results feed. A cut run can resume when the host recorded its tool results in its own history.
+An unknown outcome or a result the runner stored but the host couldn't journal keeps
+the run `interrupted`. After sealing the runs, the hosted Pi heads and the shared
 OpenCode 2 servers are asked to stop at the same time, so one that does not answer cannot
 use up another's opportunity to stop. The deadline a drain notice names is not that limit: it is
 how long the daemon waits for the module's routes to go quiet before it ends the

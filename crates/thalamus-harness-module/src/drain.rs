@@ -21,12 +21,16 @@
 //!   to new runs and dispatch, every active run is sealed, and only then are the hosts
 //!   stopped.
 //!
+//! A `daemon_shutdown` notice closes plan-tool admission immediately and gives tools
+//! already out a bounded chance to answer before the control connection ends.
+//!
 //! Either row must finish by [`stop_deadline`]: [`STOP_BOUND`] after the control
 //! connection ended, whether or not a notice came. The notice's `deadline_ms` is not that
 //! time. It says how long the daemon waits for this module's routes to go quiet before it
 //! ends the connection, and the time the daemon gives the module to exit starts only then.
 
-use std::sync::Mutex;
+use crate::runner::Runner;
+use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use subc_client_rs::RouteCloseReason;
 use tokio::time::Instant;
@@ -97,14 +101,14 @@ pub(crate) enum Row {
 /// whether this module's configuration says the daemon carries its containment across a
 /// restart.
 ///
-/// Only a `restart` with that setting on keeps the hosts. A `restart` alone is a hint,
-/// not proof: the daemon also sends it for a shutdown inside a declared shutdown window,
-/// and it carries the containment only when the operator configured it to. Every other
-/// reason ends the hosts, and so does a reason this build doesn't know. Terminal is the
-/// safe reading of an unknown reason: it ends the turns in flight, but it never leaves
-/// hosts running for a module that isn't coming back.
+/// Only a `restart` with that setting on keeps the hosts. A `daemon_shutdown`
+/// ends the containment even if the daemon would carry it on a module restart.
+/// A daemon that predates the distinct shutdown notice can still send `restart`
+/// inside a declared shutdown window. An unknown reason is terminal: it must not
+/// leave hosts running for a module that isn't coming back.
 pub(crate) fn row(reason: Option<&RouteCloseReason>, carry_containment: bool) -> Row {
     match reason {
+        Some(RouteCloseReason::DaemonShutdown) => Row::StopHosts,
         Some(RouteCloseReason::Restart) if carry_containment => Row::KeepHosts,
         _ => Row::StopHosts,
     }
@@ -148,34 +152,100 @@ pub(crate) fn stop_deadline(now: Instant) -> Instant {
 /// The drain notice this connection received, if any.
 #[derive(Debug)]
 pub(crate) struct Drain {
-    notice: Mutex<Option<Notice>>,
+    state: Mutex<State>,
     /// Whether a notice came, for a start that must not go on once one has
     /// ([`Self::draining`]).
     noticed: tokio::sync::watch::Sender<bool>,
 }
 
+#[derive(Debug, Default)]
+struct State {
+    notice: Option<Notice>,
+    runner: Weak<Runner>,
+    connected: bool,
+    settling: Option<tokio::task::JoinHandle<crate::runner::shutdown_tools::Counts>>,
+}
+
+impl State {
+    fn settle_shutdown(&mut self) {
+        let Some(notice) = self
+            .notice
+            .as_ref()
+            .filter(|n| n.reason == RouteCloseReason::DaemonShutdown)
+        else {
+            return;
+        };
+        let Some(settle) = self
+            .runner
+            .upgrade()
+            .and_then(|runner| runner.begin_daemon_shutdown())
+        else {
+            return;
+        };
+        if self.connected {
+            let remaining = notice
+                .deadline
+                .duration_since(SystemTime::now())
+                .unwrap_or_default();
+            let deadline = Instant::now() + remaining.min(STOP_BOUND);
+            self.settling = Some(tokio::spawn(async move { settle.until(deadline).await }));
+        }
+    }
+}
+
+/// If the daemon stops waiting early, the reader ends without waiting on any yield.
+pub(crate) struct ControlConnection<'a>(&'a Drain);
+
+impl Drop for ControlConnection<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.connected = false;
+        if let Some(task) = state.settling.take() {
+            task.abort();
+        }
+    }
+}
+
 impl Default for Drain {
     fn default() -> Self {
         Self {
-            notice: Mutex::new(None),
+            state: Mutex::new(State::default()),
             noticed: tokio::sync::watch::Sender::new(false),
         }
     }
 }
 
 impl Drain {
+    pub(crate) fn connection(&self) -> ControlConnection<'_> {
+        self.state
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .connected = true;
+        ControlConnection(self)
+    }
+
+    /// Attach the runner before a held host can send it calls, even while the module's
+    /// published runner surface is still starting. A notice may have arrived first.
+    pub(crate) fn set_runner(&self, runner: &Arc<Runner>) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.runner = Arc::downgrade(runner);
+        state.settle_shutdown();
+    }
+
     /// The daemon has started draining this module, for `reason`, and waits until
     /// `deadline` at most for its routes to go quiet: this module's counterpart of
-    /// `ModuleHandler::on_draining`. It only records the notice; the stop itself runs once
-    /// the control connection ends. A later notice replaces an earlier one, since it is the
-    /// daemon's latest word on this stop.
-    pub(crate) async fn on_draining(&self, reason: RouteCloseReason, deadline: SystemTime) {
-        let routes_wait_ms = deadline
+    /// `ModuleHandler::on_draining`. A daemon shutdown fences new tool calls now and
+    /// settles existing calls in parallel with the control reader. The stop itself runs
+    /// after the control connection ends. A later notice replaces an earlier one.
+    pub(crate) fn on_draining(&self, reason: RouteCloseReason, deadline: SystemTime) {
+        let remaining = deadline
             .duration_since(SystemTime::now())
-            .unwrap_or(Duration::ZERO)
-            .as_millis();
+            .unwrap_or_default();
+        let routes_wait_ms = remaining.as_millis();
         tracing::info!(target: "lifecycle", ?reason, routes_wait_ms, "the daemon is draining this module");
-        *self.notice.lock().unwrap_or_else(|p| p.into_inner()) = Some(Notice { reason, deadline });
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.notice = Some(Notice { reason, deadline });
+        state.settle_shutdown();
         self.noticed.send_replace(true);
     }
 
@@ -187,9 +257,10 @@ impl Drain {
 
     /// The latest drain notice, or `None` when the daemon sent none.
     pub(crate) fn notice(&self) -> Option<Notice> {
-        self.notice
+        self.state
             .lock()
             .unwrap_or_else(|p| p.into_inner())
+            .notice
             .clone()
     }
 }

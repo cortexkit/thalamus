@@ -9,6 +9,7 @@ fn every_protocol_reason() -> Vec<ProtocolReason> {
     let all = vec![
         Reload,
         Restart,
+        DaemonShutdown,
         Disable,
         Crash,
         CapabilityDenied,
@@ -21,6 +22,7 @@ fn every_protocol_reason() -> Vec<ProtocolReason> {
         match reason {
             Reload
             | Restart
+            | DaemonShutdown
             | Disable
             | Crash
             | CapabilityDenied
@@ -107,6 +109,24 @@ fn only_a_restart_with_carried_containment_keeps_the_hosts() {
     }
 }
 
+#[test]
+fn daemon_shutdown_notice_decodes_and_stops_even_carried_hosts() {
+    let notice = decode(
+        br#"{"op":"module.draining","reason":"daemon_shutdown","deadline_ms":1800000000123}"#,
+    )
+    .expect("a daemon shutdown arrives as a drain notice");
+    assert!(
+        !matches!(notice.reason, RouteCloseReason::Unknown(_)),
+        "{notice:?}"
+    );
+    assert_eq!(notice.reason, RouteCloseReason::DaemonShutdown);
+    assert_eq!(
+        notice.deadline,
+        UNIX_EPOCH + Duration::from_millis(1_800_000_000_123)
+    );
+    assert_eq!(row(Some(&notice.reason), true), Row::StopHosts);
+}
+
 /// A reason this build has no name for still arrives, with its deadline, and ends the
 /// hosts even with the carried-containment setting on.
 #[test]
@@ -160,8 +180,8 @@ async fn a_later_notice_replaces_an_earlier_one() {
     assert_eq!(drain.notice(), None);
     let first = UNIX_EPOCH + Duration::from_secs(10);
     let second = UNIX_EPOCH + Duration::from_secs(20);
-    drain.on_draining(RouteCloseReason::Restart, first).await;
-    drain.on_draining(RouteCloseReason::Disable, second).await;
+    drain.on_draining(RouteCloseReason::Restart, first);
+    drain.on_draining(RouteCloseReason::Disable, second);
     assert_eq!(
         drain.notice(),
         Some(Notice {

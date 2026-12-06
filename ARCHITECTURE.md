@@ -497,7 +497,7 @@ the [data model](docs/data-model.md) and [deploy and roll back](docs/deploy-and-
   that stop. A run sealed as cut, here or when its host ends under it, keeps its run id
   and shows as waiting on the runner (`restart`); the next instance replays its cut
   step from the stored records, without the half-written reply. It ends `interrupted`
-  instead when a tool call was in flight (its outcome is unknown), when the same step is
+  instead when a tool call's outcome is unknown, when the same step is
   cut a third time (`restart_loop`) or after an hour's wait (`restart_expired`), and
   `cancelled` when its owner had asked to cancel it. Either way the stop ends
   within 20 s of the end of the control connection, whatever deadline the notice named
@@ -505,8 +505,16 @@ the [data model](docs/data-model.md) and [deploy and roll back](docs/deploy-and-
   ledger is swept again (as at a start for a stop that keeps the hosts, every in-flight
   delivery otherwise) and high-water closed. A daemon shutdown or any other terminal end
   kills the whole containment, holders and hosts included, even when the module itself
-  is gone. The daemon can send a `restart` notice for a shutdown inside a declared
-  shutdown window. If the shutdown leaves a run open, recovery uses the holder's end
+  is gone. This module opts in to `drain-daemon-shutdown/v1`. On `daemon_shutdown` it
+  refuses new plan tool calls as not run, lets running calls finish until shortly before
+  the notice deadline, and asks providers on reachable routes to hand back any remaining
+  eligible calls. A hand-back records the interim answer and takes the real result from
+  the late-results feed. A tool call the daemon cuts off without an answer remains unknown.
+  A cut run resumes only if the host's own history contains the result of every dispatched
+  call. A result stored by the runner but not recorded by the host is kept, but the run
+  stays interrupted: replay without the result could repeat the tool. Older daemons can
+  still send `restart` inside a declared shutdown window. If the shutdown leaves a run
+  open, recovery uses the holder's end
   evidence at the next start: it can resume a cut step whose prompt reached the host,
   or end the run as `host_gone_at_start` when its delivery is uncertain.
 - **Health.** `health.check` answers `Ok` or `Degraded`, never `Failing`, while the

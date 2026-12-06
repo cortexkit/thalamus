@@ -288,6 +288,20 @@ impl Tx<'_> {
             .collect()
     }
 
+    /// Calls that reached dispatch and acquired a terminal record during this run,
+    /// but whose record has not been retired after the host recorded its result.
+    pub(crate) fn unjournaled_dispatches_since(
+        &self,
+        started: u64,
+    ) -> rusqlite::Result<Vec<(String, String)>> {
+        self.tx
+            .prepare("SELECT c.call_key,c.tool_call_id FROM harness_runner_tool_call c
+                       JOIN harness_runner_call_dispatch d USING (session_ref,call_key)
+                       WHERE c.session_ref=?1 AND c.state IN ('done','unknown') AND c.changed_at>=?2")?
+            .query_map(params![self.session_ref, crate::sqlite_integer::sql_i64(started)?], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect()
+    }
+
     /// When the session's record of call `key` last changed, in milliseconds since the
     /// epoch, or `None` when no record was written. A record is written when the call
     /// reaches the runner and changes as the call settles, so for a call still out (or

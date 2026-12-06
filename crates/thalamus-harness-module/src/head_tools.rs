@@ -654,6 +654,11 @@ impl HeadTools {
                 return Ok(reply);
             }
         };
+        let Some(dispatch_guard) = self.runner.admit_unkeyed_call() else {
+            let reply = durable::cut_by_restart();
+            self.unclaim(&running_key, &settled, &answer, reply.clone());
+            return Ok(reply);
+        };
         let transport = self.transport.clone();
         let running = self.running.clone();
         let runner = self.runner.clone();
@@ -703,6 +708,7 @@ impl HeadTools {
             // This token belongs to the call, not the host's execute/wait request or
             // the answer kept around in case the host has not collected it yet.
             drop(move_activity);
+            dispatch_guard.finished(crate::runner::shutdown_tools::known(&result), false);
             let _ = settled.send(Some(json!({"result": result})));
             late_ready.notify_one();
             // The host collects the answer with its next request; one it never asks for

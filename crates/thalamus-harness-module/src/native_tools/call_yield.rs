@@ -222,10 +222,37 @@ pub(crate) fn hand_back(
     session: &str,
     reason: &'static str,
 ) -> tokio::task::JoinHandle<()> {
-    let calls: Vec<Arc<Waiting>> = registry()
-        .get(&(provider_key(provider), session.to_owned()))
-        .into_iter()
-        .flat_map(|calls| calls.values())
+    let calls = claim(
+        registry()
+            .get(&(provider_key(provider), session.to_owned()))
+            .into_iter()
+            .flat_map(|calls| calls.values()),
+    );
+    tracing::info!(target: "native_tools", session, reason, waiting = calls.len(),
+        "a message could hand back waiting calls");
+    let provider = provider.clone();
+    let session = session.to_owned();
+    tokio::spawn(async move { ask_waiting(&provider, calls, Some(&session), reason, None).await })
+}
+
+/// A daemon shutdown asks on the same live routes as a message does, across all of
+/// this runner's sessions. Dropping the future stops waiting on the yield requests.
+pub(crate) async fn hand_back_for_shutdown(
+    provider: &Arc<dyn Provider>,
+    deadline: tokio::time::Instant,
+) {
+    let owner = provider_key(provider);
+    let calls = claim(
+        registry()
+            .iter()
+            .filter(|((provider, _), _)| *provider == owner)
+            .flat_map(|(_, calls)| calls.values()),
+    );
+    ask_waiting(provider, calls, None, "daemon_shutdown", Some(deadline)).await;
+}
+
+fn claim<'a>(calls: impl Iterator<Item = &'a Arc<Waiting>>) -> Vec<Arc<Waiting>> {
+    calls
         .filter(|call| {
             let first = !call.asked.swap(true, Ordering::AcqRel);
             if first {
@@ -235,32 +262,33 @@ pub(crate) fn hand_back(
             first
         })
         .cloned()
-        .collect();
-    // One line per message that could hand calls back, with how many waiting calls it
-    // still had to ask (a call is asked at most once), so a hand-back that found nothing
-    // to ask shows in the log, not only one that asked.
-    tracing::info!(target: "native_tools", session, reason, waiting = calls.len(),
-        "a message could hand back waiting calls");
-    let provider = provider.clone();
-    let session = session.to_owned();
-    tokio::spawn(async move {
-        if calls.is_empty() {
+        .collect()
+}
+
+async fn ask_waiting(
+    provider: &Arc<dyn Provider>,
+    calls: Vec<Arc<Waiting>>,
+    session: Option<&str>,
+    reason: &'static str,
+    deadline: Option<tokio::time::Instant>,
+) {
+    if calls.is_empty() {
+        return;
+    }
+    // Only a provider whose manifest says it serves `tool.yield` is asked. A daemon
+    // that can't say now leaves every call waiting, as a refused yield would.
+    let serving = match provider.modules_providing(CALL_YIELD_V1).await {
+        Ok(serving) => serving,
+        Err(outcome) => {
+            tracing::warn!(target: "native_tools", session, reason, ?outcome,
+                    "no call was handed back: the daemon's catalog could not be read");
+            for call in &calls {
+                call.ask.send_replace(Ask::Declined);
+            }
             return;
         }
-        // Only a provider whose manifest says it serves `tool.yield` is asked. A daemon
-        // that can't say now leaves every call waiting, as a refused yield would.
-        let serving = match provider.modules_providing(CALL_YIELD_V1).await {
-            Ok(serving) => serving,
-            Err(outcome) => {
-                tracing::warn!(target: "native_tools", session, ?outcome,
-                    "no call was handed back: the daemon's catalog could not be read");
-                for call in &calls {
-                    call.ask.send_replace(Ask::Declined);
-                }
-                return;
-            }
-        };
-        let asks = calls
+    };
+    let asks = calls
             .into_iter()
             .filter(|call| {
                 let serves = serving.contains(&call.module_id);
@@ -270,9 +298,8 @@ pub(crate) fn hand_back(
                 serves
             })
             .map(|call| {
-                let session = session.clone();
                 async move {
-                    let answer = ask(&call, reason).await;
+                    let answer = ask(&call, reason, deadline).await;
                     call.ask.send_modify(|ask| {
                         *ask = match (*ask, &answer) {
                             (Ask::Sent(at), Some(YieldAnswer::Accepted)) => Ask::Accepted(at),
@@ -283,14 +310,23 @@ pub(crate) fn hand_back(
                         call_key = %call.call_key, reason, ?answer, "a waiting call was asked to hand back");
                 }
             });
-        futures_util::future::join_all(asks).await;
-    })
+    futures_util::future::join_all(asks).await;
 }
 
 /// Send one call's yield for `reason` and read the answer, within the five seconds a
 /// provider has to answer it. `None` when it gave no answer this side can read.
-async fn ask(call: &Waiting, reason: &str) -> Option<YieldAnswer> {
+async fn ask(
+    call: &Waiting,
+    reason: &str,
+    deadline: Option<tokio::time::Instant>,
+) -> Option<YieldAnswer> {
     let budget = Duration::from_millis(CALL_YIELD_DEADLINE_MS);
+    let budget = deadline.map_or(budget, |deadline| {
+        budget.min(deadline.saturating_duration_since(tokio::time::Instant::now()))
+    });
+    if budget.is_zero() {
+        return None;
+    }
     let body = json!({"name": TOOL_YIELD,
         "arguments": YieldArguments::new(&call.call_key, reason)});
     let answer = tokio::time::timeout(budget, call.route.request(body, budget))

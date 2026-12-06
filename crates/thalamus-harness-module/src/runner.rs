@@ -41,6 +41,7 @@ mod events;
 pub mod export;
 mod forget_sessions;
 pub(crate) mod harness_move;
+pub(crate) mod shutdown_tools;
 // Fork answers on hosts that declare the llm-runner `fork_answer` capability.
 pub(crate) mod answers;
 mod deferred_interrupts;
@@ -2000,6 +2001,7 @@ pub struct Runner {
     /// Each session's plan tool calls handed out since its newest stored reply.
     dispatched_calls: dispatched_calls::DispatchedCalls,
     pub(crate) daemon_upgrade: Arc<daemon_upgrade::Upgrade>,
+    shutdown_tools: Arc<shutdown_tools::Calls>,
     move_cover: std::sync::OnceLock<crate::agent_streams::producer::Cover>,
     move_receiver: std::sync::OnceLock<crate::agent_data::receive::Receiver>,
     harness_move_root: std::sync::OnceLock<std::path::PathBuf>,
@@ -2382,6 +2384,7 @@ impl Runner {
             restart_display_gaps,
             dispatched_calls: Default::default(),
             daemon_upgrade,
+            shutdown_tools: Default::default(),
             move_cover: Default::default(),
             move_receiver: Default::default(),
             harness_move_root: Default::default(),

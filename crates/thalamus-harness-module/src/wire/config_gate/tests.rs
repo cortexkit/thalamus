@@ -226,11 +226,11 @@ impl Daemon {
         let hello = read_frame(&mut control).await.unwrap().unwrap();
         assert_eq!(hello.header.ty, FrameType::Hello);
         let body: ModuleHelloBody = serde_json::from_slice(&hello.body).unwrap();
-        assert_eq!(
-            body.module_capabilities,
-            cfg!(any(target_os = "linux", target_os = "macos"))
-                .then(|| vec!["live-upgrade/v1".to_owned()])
-        );
+        let mut capabilities = vec!["drain-daemon-shutdown/v1".to_owned()];
+        if cfg!(any(target_os = "linux", target_os = "macos")) {
+            capabilities.push("live-upgrade/v1".to_owned());
+        }
+        assert_eq!(body.module_capabilities, Some(capabilities));
         send_body(
             &mut control,
             FrameType::HelloAck,

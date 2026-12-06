@@ -42,6 +42,7 @@ pub struct FakeProvider {
     /// The last composition seen, used for fetches that carry none (the host's own).
     pub composition: Mutex<Option<Value>>,
     pub requests: Mutex<Vec<(String, Value)>>,
+    pub requests_wake: tokio::sync::Notify,
     pub commands: Mutex<BTreeMap<String, Value>>,
     pub command_replies: Mutex<BTreeMap<String, Value>>,
     /// Model-facing replies keyed by the provider module and native tool name.
@@ -301,6 +302,7 @@ impl Route for FakeRoute {
             self.provider
                 .undelivered_count
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.provider.requests_wake.notify_one();
             return std::future::pending().await;
         }
         if !self
@@ -313,6 +315,7 @@ impl Route for FakeRoute {
                 .lock()
                 .unwrap()
                 .push((self.module.clone(), body.clone()));
+            self.provider.requests_wake.notify_one();
         }
         if self.provider.down.lock().unwrap().contains(&self.module) {
             return Err(Outcome::ProviderUnavailable {

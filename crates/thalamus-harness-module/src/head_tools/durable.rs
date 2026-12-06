@@ -22,6 +22,7 @@ use cortexkit_role_tool_provider::withdraw::{
     WithdrawAnswer, WithdrawArguments, WithdrawDecodeError,
 };
 use sha2::{Digest, Sha256};
+use std::sync::atomic::{AtomicBool, Ordering};
 use subc_protocol::manifest::ExecutionMode;
 use tokio::sync::watch;
 use tokio::time::Instant;
@@ -216,7 +217,7 @@ fn sent_before_restore() -> Value {
 }
 
 /// The answer of a new call of a step a restart cut: it is never sent, so it never ran.
-fn cut_by_restart() -> Value {
+pub(super) fn cut_by_restart() -> Value {
     json!({"result": Outcome::ProviderError {
         code: "call_not_run".into(),
         message: "A restart cut the step that asked for this call before it was sent, so it did not run and is safe to repeat.".into(),
@@ -310,6 +311,7 @@ struct RecordLog {
     incarnation: String,
     dispatches: u64,
     deadline: Instant,
+    handed_back: Arc<AtomicBool>,
 }
 
 #[async_trait::async_trait]
@@ -376,11 +378,14 @@ impl CallLog for RecordLog {
         })
         .await
         {
-            Some(true) => Some(noticed(
-                self.runner.clone(),
-                self.reference.clone(),
-                self.key.clone(),
-            )),
+            Some(true) => {
+                self.handed_back.store(true, Ordering::Release);
+                Some(noticed(
+                    self.runner.clone(),
+                    self.reference.clone(),
+                    self.key.clone(),
+                ))
+            }
             // The notice may still be sent from memory, but is not owed by this record.
             _ => None,
         }
@@ -398,6 +403,7 @@ fn noticed(runner: Arc<Runner>, reference: String, key: String) -> NoticeDone {
 
 /// One sending of a keyed call to its provider.
 struct Sending {
+    dispatch: crate::runner::shutdown_tools::Dispatch,
     reference: String,
     key: String,
     /// The model's id for the call.
@@ -650,8 +656,8 @@ impl HeadTools {
                 .and_then(|tail| tail.strip_prefix('/'))
                 .unwrap_or(step)
         });
-        match self.runner.record_new_tool_call(reference, &record, reply) {
-            Ok(crate::runner::NewCall::Recorded) => {}
+        let dispatch = match self.runner.record_new_tool_call(reference, &record, reply) {
+            Ok(crate::runner::NewCall::Recorded(dispatch)) => dispatch,
             Ok(crate::runner::NewCall::AlreadyRecorded) => {
                 self.unclaim_keyed(&map_key, settled, &answer, None);
                 return Ok(None);
@@ -666,12 +672,13 @@ impl HeadTools {
                 self.unclaim_keyed(&map_key, settled, &answer, Some(reply));
                 return Err("shim_unavailable");
             }
-        }
+        };
         // The dispatched record now supplies the busy reason, even if nobody is waiting.
         drop(move_activity);
         self.send_keyed(
             target,
             Sending {
+                dispatch,
                 reference: reference.to_owned(),
                 key: key.to_owned(),
                 call: call.to_owned(),
@@ -949,6 +956,7 @@ impl HeadTools {
                 incarnation: sent.incarnation.clone(),
                 dispatches: sent.dispatches,
                 deadline: sent.deadline,
+                handed_back: Default::default(),
             });
             let late_ready = Arc::new(tokio::sync::Notify::new());
             let step = |provider: &str| {
@@ -985,7 +993,7 @@ impl HeadTools {
                 call_key: &sent.provider_key,
                 record: Some(&dispatch),
                 step: Some(&step),
-                log: Some(log),
+                log: Some(log.clone()),
                 cancelled: Some(&sent.cancelled),
                 upgrade: Some(&runner.daemon_upgrade),
                 late_ready: Some(late_ready.clone()),
@@ -1032,18 +1040,27 @@ impl HeadTools {
                 )
             })
             .await;
-            let answer =
-                recorded_answer(&runner, &sent.reference, &sent.key).unwrap_or_else(|| {
-                    if committed == Some(false) {
-                        lost()
-                    } else {
-                        crate::native_tools::tool_routes::annotate(
-                            &mut outcome,
-                            sent.remote.as_ref().map(|(_, route)| route),
-                        );
-                        json!({"result": outcome})
-                    }
-                });
+            let recorded = recorded_answer(&runner, &sent.reference, &sent.key);
+            let known = recorded
+                .as_ref()
+                .is_some_and(|answer| crate::runner::shutdown_tools::known(&answer["result"]));
+            let answer = recorded.unwrap_or_else(|| {
+                if committed == Some(false)
+                    && outcome["outcome"] == "outcome_unknown"
+                    && runner.daemon_shutdown_fenced()
+                {
+                    // The cut, not a synthetic host result, owns the unanswered call.
+                    json!({"pending": true})
+                } else if committed == Some(false) {
+                    lost()
+                } else {
+                    crate::native_tools::tool_routes::annotate(
+                        &mut outcome,
+                        sent.remote.as_ref().map(|(_, route)| route),
+                    );
+                    json!({"result": outcome})
+                }
+            });
             if answer["result"]["outcome"] == "cancelled" {
                 runner.plan_call_cancelled(&sent.reference, &sent.key);
             }
@@ -1054,8 +1071,11 @@ impl HeadTools {
             late_ready.notify_one();
             // Keep the answer briefly for a host that loses the reply even when no
             // durable copy could be written.
-            tokio::time::sleep(UNCOLLECTED).await;
             let map_key = (sent.reference.clone(), sent.key.clone());
+            sending
+                .dispatch
+                .finished(known, log.handed_back.load(Ordering::Acquire));
+            tokio::time::sleep(UNCOLLECTED).await;
             let mut keyed = keyed.lock().unwrap();
             if keyed
                 .get(&map_key)
@@ -1263,6 +1283,7 @@ impl HeadTools {
             incarnation: record.incarnation.clone(),
             dispatches: record.dispatches,
             deadline,
+            handed_back: Default::default(),
         };
         let mut withdrawal = tokio::spawn({
             let (tools, reference, record, log) =
@@ -1553,19 +1574,20 @@ impl HeadTools {
         // The caller already waits on the call here, so a request that reads the record
         // naming this instance finds the wait. Should the record have moved on, `settled`
         // is dropped unsent and the request reads the record again.
-        let provider_key = match self.runner.resend_tool_call(
+        let (provider_key, dispatch) = match self.runner.resend_tool_call(
             reference,
             &record.call_key,
             (&record.incarnation, record.dispatches),
             &self.incarnation,
             crate::now().0 + deadline_ms + RELAY_MARGIN_MS,
         ) {
-            Ok(Some(provider_key)) => provider_key,
+            Ok(Some(attempt)) => attempt,
             _ => return Resend::MovedOn,
         };
         self.send_keyed(
             target,
             Sending {
+                dispatch,
                 reference: reference.to_owned(),
                 key: record.call_key.clone(),
                 call: record.tool_call_id.clone(),
@@ -2329,6 +2351,7 @@ mod outcome_commit_tests {
             incarnation: record.incarnation,
             dispatches: record.dispatches,
             deadline: Instant::now() + Duration::from_secs(3),
+            handed_back: Default::default(),
         };
         let interim = Outcome::Completed {
             result: json!({"content": []}),

@@ -610,8 +610,8 @@ mod call_yield;
 pub(crate) mod late_events;
 pub(crate) mod step;
 pub(crate) use call_yield::{
-    deliver_late_notice, deliver_uncertain_notice, hand_back, HandedBack, NoticeDone,
-    PERSON_MESSAGE, URGENT_NOTICE,
+    deliver_late_notice, deliver_uncertain_notice, hand_back, hand_back_for_shutdown, HandedBack,
+    NoticeDone, PERSON_MESSAGE, URGENT_NOTICE,
 };
 
 /// List call `call_key` of session `session`, sent to `module_id` on `route`, as a waiting

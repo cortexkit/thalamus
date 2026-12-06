@@ -177,6 +177,17 @@ async fn wait_json(path: &std::path::Path, ready: impl Fn(&Value) -> bool) -> Va
 #[tokio::test]
 #[ignore = "requires THALAMUS_SUBCONSCIOUS_ROOT at the pinned test daemon revision"]
 async fn real_daemon_handshake_role_describe_and_unrequested_registration_eof() {
+    daemon_handshake(false).await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+#[ignore = "requires THALAMUS_SUBCONSCIOUS_ROOT at the pinned test daemon revision"]
+async fn real_daemon_delivers_daemon_shutdown_to_the_opted_in_harness() {
+    daemon_handshake(true).await;
+}
+
+async fn daemon_handshake(#[cfg_attr(not(unix), allow(unused_variables))] shutdown: bool) {
     let rig = scratch::scratch("real-daemon");
     let binary = ckdev_binary(env!("CARGO_BIN_EXE_ck-thalamus-harness"));
     let vault = ckdev_binary(env!("CARGO_BIN_EXE_harness-native-fixture"));
@@ -440,6 +451,38 @@ async fn real_daemon_handshake_role_describe_and_unrequested_registration_eof() 
     #[cfg(unix)]
     {
         let mut daemon = _daemon;
+        if shutdown {
+            let intent = rpc(
+                &mut consumer,
+                0,
+                0,
+                corr + 1,
+                json!({"op":"daemon.shutdown_intent", "intent":"restart"}),
+            )
+            .await;
+            assert_eq!(intent["intent"], "restart", "{intent}");
+            let status = Command::new("kill")
+                .args(["-TERM", &daemon.child.id().to_string()])
+                .status()
+                .unwrap();
+            assert!(status.success(), "signal the private daemon: {status}");
+            wait_for_file(&exit_file).await;
+            assert_eq!(std::fs::read_to_string(&exit_file).unwrap().trim(), "0");
+            let logs: String =
+                std::fs::read_dir(data.join("cortexkit").join(MODULE_ID).join("logs"))
+                    .unwrap()
+                    .map(|entry| std::fs::read_to_string(entry.unwrap().path()).unwrap_or_default())
+                    .collect();
+            let drained: Vec<_> = logs
+                .lines()
+                .filter(|line| line.contains("the daemon is draining this module"))
+                .collect();
+            assert!(
+                drained.iter().any(|line| line.contains("DaemonShutdown")),
+                "the opted-in module did not receive daemon_shutdown; notices: {drained:?}"
+            );
+            return;
+        }
         // Kill only the daemon; killing its group would also kill the module.
         daemon.child.kill().unwrap();
         daemon.child.wait().unwrap();

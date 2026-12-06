@@ -9,6 +9,9 @@ use std::time::Duration;
 use subc_protocol::manifest::ExecutionMode;
 use tokio::sync::Semaphore;
 
+#[path = "daemon_upgrade_tests/shutdown.rs"]
+mod shutdown;
+
 const KEY: &str = "reply/call";
 const WARNING: &str = "this call may have run; check its effects before repeating it";
 
@@ -23,6 +26,10 @@ pub(crate) struct CallRig {
 
 impl CallRig {
     pub(crate) async fn new(mode: ExecutionMode, late_results: bool) -> Self {
+        Self::with_plan(mode, late_results, false).await
+    }
+
+    async fn with_plan(mode: ExecutionMode, late_results: bool, yielding: bool) -> Self {
         let fixture = fixture();
         let provider = &fixture.provider;
         *provider.execution_modes.lock().unwrap() = vec![("aft".into(), "bash".into(), mode)];
@@ -33,11 +40,21 @@ impl CallRig {
             ("aft".into(), "bash".into()),
             json!({"content":[{"type":"text", "text":"DIRECT RESULT"}]}),
         );
-        let gate = Arc::new(Semaphore::new(0));
-        *provider.tool_gate.lock().unwrap() = Some(gate.clone());
+        let gate = if yielding {
+            super::tests_call_yield::waiting_bash(provider)
+        } else {
+            let gate = Arc::new(Semaphore::new(0));
+            *provider.tool_gate.lock().unwrap() = Some(gate.clone());
+            gate
+        };
         let reference = owner().session_ref().unwrap();
         let mut send = super::tests::send("use the test tool", "upgrade-run");
-        send["plan"] = super::tests::worker_plan();
+        let plan = super::tests::worker_plan();
+        send["plan"] = if yielding {
+            super::tests_call_yield::yielding(plan)
+        } else {
+            plan
+        };
         let sent = fixture.call(&owner(), "session.send", send).await.unwrap();
         fixture.handover_finished(&reference).await;
         fixture.observe(&reference).await;
@@ -85,7 +102,7 @@ impl CallRig {
         });
         tokio::time::timeout(Duration::from_secs(1), async {
             while self.sent_keys().is_empty() {
-                tokio::time::sleep(Duration::from_millis(1)).await;
+                self.fixture.provider.requests_wake.notified().await;
             }
         })
         .await

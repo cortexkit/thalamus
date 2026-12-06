@@ -130,7 +130,8 @@ impl Runner {
         }
         let through = cut_through(tx, run)?;
         let mut restart = Restart::cut(run.restart.as_ref(), through, now);
-        restart.indeterminate_tool_calls = indeterminate_calls(tx, run, now)?;
+        restart.indeterminate_tool_calls =
+            indeterminate_calls(tx, run, now, self.shutdown_tools.fenced())?;
         let looped = restart.too_many_cuts();
         let has_unknown = !restart.indeterminate_tool_calls.is_empty();
         run.restart = Some(restart);
@@ -640,6 +641,7 @@ fn indeterminate_calls(
     tx: &store::Tx<'_>,
     run: &RunRecord,
     now: u64,
+    daemon_shutdown: bool,
 ) -> rusqlite::Result<Vec<String>> {
     use store::tool_call_records::CallState;
     let mut ids = std::collections::BTreeSet::new();
@@ -683,6 +685,18 @@ fn indeterminate_calls(
         };
         if record.state != CallState::Tombstone {
             ids.insert(record.tool_call_id);
+        }
+    }
+    if let Some(started) = run.started_at.filter(|_| daemon_shutdown) {
+        // A provider answer can commit before the host stores even the tool-use
+        // entry. The durable answer is kept, but it does not prove that the next
+        // model request will carry it. Replaying without it could repeat the tool.
+        for (key, id) in tx.unjournaled_dispatches_since(started)? {
+            if !run.calls.iter().any(|call| {
+                call.call_key.as_deref() == Some(key.as_str()) && call.result_ordinal.is_some()
+            }) {
+                ids.insert(id);
+            }
         }
     }
     Ok(ids.into_iter().collect())
@@ -760,13 +774,13 @@ mod tests {
         };
         let uncut = fixture();
         let (_, reference, _) = started(&uncut).await;
-        assert_eq!(
+        assert!(matches!(
             uncut
                 .runner
                 .record_new_tool_call(&reference, &call("msg_on/call_1"), Some("msg_on"))
                 .unwrap(),
-            crate::runner::NewCall::Recorded
-        );
+            crate::runner::NewCall::Recorded(_)
+        ));
 
         let f = fixture();
         let (_, reference, _) = started(&f).await;
@@ -775,12 +789,12 @@ mod tests {
             .await
             .unwrap();
         assert!(f.runner.waits_for_restart(&reference).unwrap());
-        assert_eq!(
+        assert!(matches!(
             f.runner
                 .record_new_tool_call(&reference, &call("msg_cut/call_1"), Some("msg_cut"))
                 .unwrap(),
             crate::runner::NewCall::CutByRestart
-        );
+        ));
         assert!(f
             .runner
             .tool_call_record(&reference, "msg_cut/call_1")
