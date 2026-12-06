@@ -542,7 +542,7 @@ impl Endpoint {
         }
         let mut batch = found.ok_or("journal_moved")?;
         let checked = (recheck && !line_empty) || branched;
-        let (mut prefix, keep_end) = if checked || after.is_some() {
+        let (mut prefix, keep_end, changed) = if checked || after.is_some() {
             self.reconcile(
                 reference,
                 reader,
@@ -553,7 +553,7 @@ impl Endpoint {
             )
             .await?
         } else {
-            (0, None)
+            (0, None, None)
         };
         let mut replace = None;
         let mut cut = false;
@@ -726,7 +726,10 @@ impl Endpoint {
                 .await?
                 .ok_or("journal_moved")?;
         }
-        if stored || cut || step {
+        if let Some(from) = changed {
+            self.runner.record_transcript_change(reference, from).await;
+        }
+        if stored || cut || step || changed.is_some() {
             // The provider hears of what changed, and the runner checks whether Pi owes a
             // marker for history the applied view leaves out.
             self.runner.compaction_wrote(reference);
@@ -757,7 +760,7 @@ impl Endpoint {
         first: &PathBatch,
         checked: bool,
         mut end: Option<u64>,
-    ) -> Result<(usize, Option<u64>), &'static str> {
+    ) -> Result<(usize, Option<u64>, Option<u64>), &'static str> {
         let mut prefix = 0;
         let mut agreeing = checked;
         let mut changed: Option<u64> = None;
@@ -827,7 +830,7 @@ impl Endpoint {
         if let Some(changed) = changed {
             note_cut(&mut end, changed);
         }
-        Ok((prefix, end))
+        Ok((prefix, end, changed))
     }
 
     async fn edited(

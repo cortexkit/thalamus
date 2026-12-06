@@ -910,7 +910,7 @@ impl Driver {
         // messages from it, in the same pass that cuts them from the runner's line.
         // Both are boxed so that the pass's own future, already large in a debug build,
         // doesn't grow by theirs.
-        let rewritten = Box::pin(self.read_rewritten(&client, native, &fresh)).await;
+        let rewritten = Box::pin(self.read_rewritten(&client, native, &fresh, ascending)).await;
         if seeking || ascending {
             self.host.events_missed(native).await;
         } else if late.is_empty() {
@@ -925,6 +925,20 @@ impl Driver {
         } else {
             self.host.events_missed(native).await;
         }
+        let mut edited = false;
+        if let Some(rows) = rewritten.as_deref() {
+            match Box::pin(runner.refresh_opencode2_edits(&reference, rows, retry_free_seals)).await
+            {
+                Ok(changed) => edited = changed,
+                Err(error) => {
+                    self.keep_rewrites(native, rows.iter().map(|(mid, _)| mid.clone()));
+                    return Err(handing_failure(error.into(), None));
+                }
+            }
+            if edited {
+                runner.compaction_wrote(&reference);
+            }
+        }
         let hashes: HashMap<String, u64> = fresh
             .iter()
             .filter_map(|row| Some((row["id"].as_str()?.to_owned(), row_hash(row))))
@@ -936,7 +950,7 @@ impl Driver {
         let unchanged = late.is_empty() && self.handed.lock().unwrap().get(native) == Some(&handed);
         if quiet && !seeking && !ascending && unchanged && !removed && !took_file && !retaken {
             self.finish_named_rows(native, &mentions);
-            return Ok(Pass::done(Activity::Unknown, false));
+            return Ok(Pass::done(Activity::Unknown, edited));
         }
         let kept = started.elapsed();
         let rows = fresh.len();
@@ -1052,7 +1066,7 @@ impl Driver {
                 );
                 return Ok(Pass::done(
                     Activity::Busy,
-                    removed || retaken || stored_now.wrote || took_file,
+                    removed || retaken || stored_now.wrote || took_file || edited,
                 ));
             }
             if let Some((order, cursor)) = next_catch_up {
@@ -1070,7 +1084,7 @@ impl Driver {
                     },
                 );
                 return Ok(Pass::more(
-                    removed || retaken || stored_now.wrote || took_file,
+                    removed || retaken || stored_now.wrote || took_file || edited,
                 ));
             }
             self.catch_ups.lock().unwrap().remove(native);
@@ -1115,7 +1129,7 @@ impl Driver {
         }
         Ok(Pass::done(
             activity,
-            removed || retaken || !unchanged || took_file,
+            removed || retaken || !unchanged || took_file || edited,
         ))
     }
 
@@ -1172,29 +1186,47 @@ impl Driver {
 
     /// The messages OpenCode rewrote since `native`'s last pass, each as the server serves
     /// it now (`None` when it holds none by that id), for the host's kept transcript:
-    /// those not among `fresh`, which the pass read anyway. `None` when one can't be read,
-    /// and the kept transcript is then read again whole.
+    /// those not among `fresh`, which the pass read anyway. An ascending pass does not
+    /// feed the kept window and may list an indexed message again, so it checks the seal
+    /// of any announced rewrite among `fresh` too. `None` when one can't be read, and the
+    /// kept transcript is then read again whole.
     async fn read_rewritten(
         &self,
         client: &Client,
         native: &str,
         fresh: &[Value],
+        ascending: bool,
     ) -> Option<Vec<(String, Option<Value>)>> {
         let Some(mids) = self.rewritten.lock().unwrap().remove(native) else {
             return Some(Vec::new());
         };
         let mut rows = Vec::new();
-        for mid in mids {
-            if fresh
+        for mid in &mids {
+            if let Some(row) = fresh
                 .iter()
-                .any(|row| row["id"].as_str() == Some(mid.as_str()))
+                .find(|row| row["id"].as_str() == Some(mid.as_str()))
             {
+                if ascending {
+                    rows.push((mid.clone(), Some(row.clone())));
+                }
                 continue;
             }
-            let row = client.message(native, &mid).await.ok()?;
-            rows.push((mid, row));
+            let Ok(row) = client.message(native, mid).await else {
+                self.keep_rewrites(native, mids);
+                return None;
+            };
+            rows.push((mid.clone(), row));
         }
         Some(rows)
+    }
+
+    fn keep_rewrites(&self, native: &str, mids: impl IntoIterator<Item = String>) {
+        self.rewritten
+            .lock()
+            .unwrap()
+            .entry(native.to_owned())
+            .or_default()
+            .extend(mids);
     }
 
     /// Keep an undo's survivors by copying them to a new history line: the whole
@@ -2709,6 +2741,9 @@ impl TestDriver {
         self.driver.note(&self.native, &Ok(Activity::Busy));
     }
 }
+
+#[cfg(test)]
+mod rewrite_tests;
 
 #[cfg(test)]
 mod tests {

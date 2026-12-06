@@ -608,17 +608,21 @@ pub(crate) fn agreed_prefix<'a>(
         .zip(mids)
         .take_while(|(held, mid)| {
             held.mid == *mid
-                && bodies.get(*mid).is_some_and(|body| {
-                    crate::runner::store::harness_content::served_if_unchanged(
-                        crate::compaction::ANTHROPIC_SERIALIZER_PROFILE,
-                        cleans_replies,
-                        body,
-                        &held.entry_digest,
-                    )
-                    .is_ok_and(|served| served.is_some())
-                })
+                && bodies
+                    .get(*mid)
+                    .is_some_and(|body| same_body(held, body, cleans_replies))
         })
         .count()
+}
+
+fn same_body(held: &crate::runner::store::entries::Entry, body: &Value, cleans: bool) -> bool {
+    crate::runner::store::harness_content::served_if_unchanged(
+        crate::compaction::ANTHROPIC_SERIALIZER_PROFILE,
+        cleans,
+        body,
+        &held.entry_digest,
+    )
+    .is_ok_and(|served| served.is_some())
 }
 
 /// The fingerprint of the entry at `at` of `history`, by its id and its message's hash.
@@ -2008,8 +2012,8 @@ impl ClaudeCodeHost {
                     .newest_stored_mid(&session.reference)
                     .is_ok_and(|newest| newest == handed.newest)
             });
-        let (stored, common, rewrite) = match handed {
-            Some(handed) => (handed.len, handed.len, None),
+        let (stored, common, rewrite, changed) = match handed {
+            Some(handed) => (handed.len, handed.len, None, None),
             None => {
                 #[cfg(test)]
                 {
@@ -2068,7 +2072,11 @@ impl ClaudeCodeHost {
                 // divergent host row, including any runner entries there.
                 let rewrite = (common < stored.len() && common < len)
                     .then(|| (stored[common].ordinal - first_ordinal) as usize);
-                (stored.len(), common, rewrite)
+                let changed = stored[common..].iter().find_map(|held| {
+                    let body = compared.get(&held.mid)?;
+                    (!same_body(held, body, cleans_replies)).then_some(held.ordinal)
+                });
+                (stored.len(), common, rewrite, changed)
             }
         };
         // If the journal is only a shorter prefix, leave the stored host entries for a
@@ -2175,6 +2183,11 @@ impl ClaudeCodeHost {
                 tracing::warn!(target: "claude_code", session = %session.reference, %error, "new messages weren't taken in; the next pass tries again");
                 session.retry_later();
                 return;
+            }
+            if let Some(from) = changed {
+                runner
+                    .record_transcript_change(&session.reference, from)
+                    .await;
             }
             self.results_stored(&runner, session, &results).await;
         }

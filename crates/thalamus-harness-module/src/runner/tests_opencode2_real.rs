@@ -11207,17 +11207,21 @@ async fn while_the_stream_is_down(rig: &Rig, change: impl FnOnce()) {
 /// (OpenCode 2.2.3 keeps a session's sequence, not its events) or a log that can't be
 /// read through drops the kept transcript, and the window is read from the server again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.5 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_kept_transcript_outlives_a_reconnect_its_log_accounts_for() {
-    let rig = Rig::start("real-opencode2-reconnect-log").await;
+    use super::test_providers::{transcript_changes, Mc};
+
+    let mc = Arc::new(Mc::default());
+    let rig = Rig::start_with("real-opencode2-reconnect-log", Some(mc.clone())).await;
     let binding = rig.binding("ses_reconnect_log");
+    let mut managed = plan(&["prefrontal-core"]);
+    managed["compaction_item"] = json!({"provider": "magic-context", "preset": "head"});
     for (prompt, send) in [("First question.", "log-1"), ("Second question.", "log-2")] {
-        let status = rig
-            .turn(
-                &binding,
-                json!({"prompt": prompt, "send_id": send, "model": model()}),
-            )
-            .await;
+        let mut params = json!({"prompt": prompt, "send_id": send, "model": model()});
+        if send == "log-1" {
+            params["plan"] = managed.clone();
+        }
+        let status = rig.turn(&binding, params).await;
         assert_eq!(status["state"], "completed", "{status}");
     }
     let native = native_of(&rig, &binding);
@@ -11286,6 +11290,19 @@ async fn real_opencode2_a_kept_transcript_outlives_a_reconnect_its_log_accounts_
         "the window was read again after a reconnect its log accounts for"
     );
     assert!(says(&kept, &replies[0], "A rewritten answer."));
+    let reference = binding.session_ref().unwrap();
+    rig.runner.drain_compaction_notices(&reference).await;
+    let read = rig.call(&binding, "session.read", json!({})).await;
+    assert_eq!(
+        transcript_changes(&mc),
+        [json!({"event": "transcript_changed", "from_ordinal": 2})],
+        "session.read after the rewrite: {read}"
+    );
+    assert_eq!(read["messages"][1]["mid"], replies[0]);
+    assert_eq!(
+        read["messages"][1]["message"]["content"][0]["text"],
+        "A rewritten answer."
+    );
 
     // Another was rewritten, and the log lists nothing, as OpenCode 2.2.3's does.
     while_the_stream_is_down(&rig, || {

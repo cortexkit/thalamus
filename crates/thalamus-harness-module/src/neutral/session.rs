@@ -1692,6 +1692,18 @@ impl Compaction {
         Ok(managed)
     }
 
+    /// Keep a transcript change for the next notice without changing any of the views.
+    pub(crate) async fn owe_transcript_change(
+        &self,
+        session_ref: &str,
+        from: u64,
+    ) -> Result<(), String> {
+        let _guard = self.lock(session_ref).lock_owned().await;
+        let mut stored = self.load(session_ref)?;
+        stored.outbox.changed_from(from);
+        self.save(session_ref, &mut stored)
+    }
+
     pub(crate) fn has_owed_notice(&self, session_ref: &str) -> Result<bool, String> {
         let stored = self.read(session_ref)?;
         Ok(stored.outbox.in_flight || stored.outbox.dirty)

@@ -2916,6 +2916,8 @@ async fn claude_row_facts_survive_cold_reads_without_storing_row_data() {
 
 #[tokio::test]
 async fn one_provider_id_with_a_new_body_rewrites_once_and_keeps_call_keys_and_usage() {
+    use super::test_providers::{manage_transcript, transcript_changes};
+
     let user = says("user", "rewrite please");
     let tool = json!({"type":"tool_use","id":"toolu_stable","name":"echo","input":{"text":"hi"}});
     let old = json!({"role":"assistant","content":[{"type":"text","text":"old"},tool]});
@@ -2930,9 +2932,12 @@ async fn one_provider_id_with_a_new_body_rewrites_once_and_keeps_call_keys_and_u
     ))
     .unwrap();
     row["requestRef"] = json!("rewrite-1");
+    let mut first_request: Value =
+        serde_json::from_str(&request("rewrite-1", None, 0, &[&user])).unwrap();
+    first_request["timestamp"] = json!("2026-01-01T00:00:00.000Z");
     let text = [
         json!({"type":"user","message":user}).to_string(),
-        request("rewrite-1", None, 0, &[&user]),
+        first_request.to_string(),
         row.to_string(),
     ]
     .join("\n")
@@ -2948,6 +2953,9 @@ async fn one_provider_id_with_a_new_body_rewrites_once_and_keeps_call_keys_and_u
     assert_eq!(usage["input_tokens"], 10);
     let session_usage = rig.call("session.head", json!({})).await["usage"].clone();
     let version = rig.history_version().await;
+    let reference = rig.reference();
+    let mc = manage_transcript(&rig.runner, &rig._f.store, &reference).await;
+    rig.runner.drain_compaction_notices(&reference).await;
     rig.append(&[
         request("rewrite-source", None, 0, &[&user]),
         facts_row("msg_stable", new["content"].clone(), 2, "tool_use", 10, 2),
@@ -2961,6 +2969,11 @@ async fn one_provider_id_with_a_new_body_rewrites_once_and_keeps_call_keys_and_u
     assert_eq!(rig.history_version().await, version + 1);
     rig.catch_up().await;
     assert_eq!(rig.history_version().await, version + 1);
+    rig.runner.drain_compaction_notices(&reference).await;
+    assert_eq!(
+        transcript_changes(&mc),
+        [json!({"event": "transcript_changed", "from_ordinal": 2})]
+    );
     let lineage = rig
         .runner
         .session(&rig.reference())

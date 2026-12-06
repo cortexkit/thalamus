@@ -67,6 +67,55 @@ pub(crate) enum LineCutDone {
 }
 
 impl Runner {
+    /// Re-seal the messages OpenCode rewrote under their existing ids, and report the
+    /// earliest changed entry. The history version moves with the seals so cached
+    /// session reads cannot continue to serve the old bodies.
+    pub(crate) async fn refresh_opencode2_edits(
+        &self,
+        session_ref: &str,
+        rows: &[(String, Option<Value>)],
+        retry_free_seals: bool,
+    ) -> Result<bool, &'static str> {
+        if rows.is_empty() {
+            return Ok(false);
+        }
+        let from = {
+            let _guard = self.bridge_lock(session_ref).await?;
+            let session = self
+                .session(session_ref)
+                .map_err(unreadable!())?
+                .ok_or("session_missing")?;
+            self.store
+                .write(session_ref, |tx| {
+                    let mut from = None;
+                    for (mid, body) in rows {
+                        if let Some(body) = body {
+                            if let Some(at) = tx.reseal_opencode2_edit(
+                                &session.lineage,
+                                mid,
+                                body,
+                                session.cleans_replies(),
+                                retry_free_seals,
+                            )? {
+                                from = Some(from.map_or(at, |from: u64| from.min(at)));
+                            }
+                        }
+                    }
+                    if from.is_some() {
+                        tx.raise_history_version(self.now())?;
+                        tx.note_history_rewrite(from)?;
+                    }
+                    Ok(from)
+                })
+                .map_err(unreadable!())?
+        };
+        if let Some(from) = from {
+            self.store.window_changed(session_ref);
+            self.record_transcript_change(session_ref, from).await;
+        }
+        Ok(from.is_some())
+    }
+
     /// Where each of `rows` stands on `session_ref`'s current line: an entry's id, and
     /// the body the host's journal serves for it now.
     pub(crate) fn line_standing(

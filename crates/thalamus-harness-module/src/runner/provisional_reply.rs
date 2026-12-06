@@ -21,6 +21,7 @@ pub(crate) struct NewestReply {
     pub mid: String,
     /// The digest every read of the reply's body is checked against.
     pub digest: String,
+    pub ordinal: u64,
     /// How many of the line's entries come before the reply: the prefix a rewrite keeps.
     pub kept: usize,
     /// The messages stored after the reply, oldest first.
@@ -67,6 +68,7 @@ impl Runner {
                 lineage: lineage.clone(),
                 mid,
                 digest: entry.entry_digest,
+                ordinal,
                 kept: (ordinal - catalog.first_ordinal) as usize,
                 after: after.into_iter().map(|entry| entry.mid).collect(),
             }))

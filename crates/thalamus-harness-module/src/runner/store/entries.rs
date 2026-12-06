@@ -1870,6 +1870,61 @@ impl Tx<'_> {
         Ok(found)
     }
 
+    /// Store the new served bytes of an OpenCode row without moving its place on the
+    /// line or counting another delivery or step. An event about an unchanged entry
+    /// (or an entry not yet indexed) is not a transcript change.
+    pub(crate) fn reseal_opencode2_edit(
+        &self,
+        lineage: &str,
+        mid: &str,
+        body: &serde_json::Value,
+        cleans: bool,
+        retry_free_seals: bool,
+    ) -> rusqlite::Result<Option<u64>> {
+        use super::harness_content::{entry_digest, served_if_unchanged, served_message};
+        let profile = crate::compaction::OPENCODE2_SERIALIZER_PROFILE;
+        let unreadable = |error| refusal(EntryError::ContentUnreadable(error));
+        let Some(entry) = self.entry_index_by_mid(lineage, mid)? else {
+            return Ok(None);
+        };
+        if entry.origin != "host"
+            || served_if_unchanged(profile, cleans, body, &entry.entry_digest)
+                .map_err(unreadable)?
+                .is_some()
+        {
+            return Ok(None);
+        }
+        let mut served = served_message(profile, cleans, body).map_err(unreadable)?;
+        if retry_free_seals {
+            super::harness_content::omit_opencode2_retry(&mut served);
+        }
+        let raw = served.to_string();
+        let ordinal = sql_i64(entry.ordinal)?;
+        self.tx.execute(
+            "UPDATE harness_runner_entry
+             SET entry_digest=?4, raw=CASE WHEN raw IS NOT NULL THEN ?5 END, raw_bytes=?6
+             WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3",
+            params![
+                self.session_ref,
+                lineage,
+                ordinal,
+                entry_digest(&served),
+                raw,
+                sql_i64(raw.len())?
+            ],
+        )?;
+        self.tx.execute(
+            "DELETE FROM harness_runner_entry_media WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3",
+            params![self.session_ref, lineage, ordinal],
+        )?;
+        self.tx.execute(
+            "DELETE FROM harness_runner_media WHERE session_ref=?1 AND lineage=?2 AND mid=?3",
+            params![self.session_ref, lineage, mid],
+        )?;
+        self.describe_entry(lineage, entry.ordinal, mid, &raw, entry.tag_rendered);
+        Ok(Some(entry.ordinal))
+    }
+
     /// The index rows of run `run_id`'s entries on `lineage` and of every entry between
     /// them, oldest first, followed by the one entry after the run's last: the message
     /// holding the results of the run's last calls can belong to the next run. Bodies are

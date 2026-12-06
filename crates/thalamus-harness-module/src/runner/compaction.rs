@@ -1522,6 +1522,16 @@ impl Runner {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) async fn drain_compaction_notices(self: &Arc<Self>, session_ref: &str) {
+        assert!(tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            self.notices_before_ride(session_ref)
+        )
+        .await
+        .expect("compaction notices did not settle"));
+    }
+
     /// Send the session's compaction provider the notice it is owed, asking the host
     /// for a marker when one is due: what a stored batch of entries starts.
     pub(crate) async fn compaction_notify(&self, session_ref: &str) -> Result<(), Refusal> {

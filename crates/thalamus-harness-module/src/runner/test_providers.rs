@@ -203,6 +203,61 @@ pub(crate) fn attach_to_runner(
     attach_with_moved_views(runner, store, mc, None);
 }
 
+/// Set up the provider once, before a test changes any already indexed messages.
+pub(crate) async fn manage_transcript(
+    runner: &Arc<Runner>,
+    store: &Arc<cortexkit_store::SqliteStore>,
+    session_ref: &str,
+) -> Arc<Mc> {
+    let mc = Arc::new(Mc::default());
+    attach_to_runner(runner, store, &mc);
+    let mut session = runner.session(session_ref).unwrap().unwrap();
+    session
+        .launch
+        .scope
+        .get_or_insert_with(|| crate::management::SessionScope {
+            owner: subc_protocol::Principal::Reserved {
+                module_id: "prefrontal-core".into(),
+            },
+            scope_ref: "agent-scope".into(),
+            epoch: 1,
+            project_id: None,
+        });
+    session.compaction = Some(crate::neutral::session::Item {
+        provider: "magic-context".into(),
+        preset: "head".into(),
+        params: Default::default(),
+        composition: Default::default(),
+    });
+    runner
+        .store
+        .write(session_ref, |tx| tx.put_session(&session, 1))
+        .unwrap();
+    runner
+        .compaction_step(
+            session_ref,
+            "surface",
+            Some(("system", &json!([]))),
+            None,
+            None,
+        )
+        .await
+        .unwrap()
+        .expect("compaction is enabled");
+    assert_eq!(mc.calls_to("compaction.setup").len(), 1);
+    mc
+}
+
+pub(crate) fn transcript_changes(mc: &Mc) -> Vec<Value> {
+    mc.calls_to("compaction.notice")
+        .iter()
+        .filter_map(|call| call["params"]["events"].as_array())
+        .flatten()
+        .filter(|event| event["event"] == "transcript_changed")
+        .cloned()
+        .collect()
+}
+
 /// [`attach_to_runner`], with moved sessions' first views waiting in the `moved_views`
 /// folder, one `<session id>.json` each, as the module's `install-moved-view` command
 /// writes them there for the runner to install at the session's next model step.

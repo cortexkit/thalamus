@@ -298,6 +298,8 @@ async fn served(f: &Fixture, key: &str, core: &crate::runner::Binding) -> String
 /// line keeps its id, the entries before it are untouched, and the reply reads empty.
 #[tokio::test]
 async fn a_reply_hidden_after_it_was_stored_costs_its_own_entry_on_the_same_line() {
+    use crate::runner::test_providers::{manage_transcript, transcript_changes};
+
     let f = fixture();
     let (key, core) = head(&f, "hidden-reply").await;
     pi_writes(
@@ -314,6 +316,8 @@ async fn a_reply_hidden_after_it_was_stored_costs_its_own_entry_on_the_same_line
     let (lineage, version, mids) = line(&f, &key);
     assert_eq!(mids, ["u1", "a1", "u2", "a2"]);
     assert!(served(&f, &key, &core).await.contains("FAILED-REPLY"));
+    let mc = manage_transcript(&runner(&f), &f.store, &key).await;
+    runner(&f).drain_compaction_notices(&key).await;
 
     pi_writes(
         &f,
@@ -340,6 +344,11 @@ async fn a_reply_hidden_after_it_was_stored_costs_its_own_entry_on_the_same_line
     assert!(
         text.contains("retried") && text.contains("second"),
         "{text}"
+    );
+    runner(&f).drain_compaction_notices(&key).await;
+    assert_eq!(
+        transcript_changes(&mc),
+        [json!({"event": "transcript_changed", "from_ordinal": 4})]
     );
 }
 

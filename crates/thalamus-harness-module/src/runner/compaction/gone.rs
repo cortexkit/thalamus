@@ -14,6 +14,39 @@ use crate::neutral::session::Dropped;
 use crate::neutral::views::{self, Views, WindowBase};
 
 impl Runner {
+    /// Record a host's same-id rewrite at the corresponding compaction ordinal. A
+    /// runner-only entry can be on the physical line but never counts for the provider.
+    pub(crate) async fn record_transcript_change(&self, session_ref: &str, from: u64) {
+        if let Err(error) = self.owe_transcript_change(session_ref, from).await {
+            tracing::warn!(target: "compaction", session = %session_ref, %error.message,
+                "the compaction notice could not record the host's transcript edit");
+        }
+    }
+
+    async fn owe_transcript_change(&self, session_ref: &str, from: u64) -> Result<(), Refusal> {
+        let Some(compaction) = self.compaction() else {
+            return Ok(());
+        };
+        let Some(session) = self.session(session_ref)? else {
+            return Ok(());
+        };
+        if session.compaction.is_none() {
+            return Ok(());
+        }
+        let line = self
+            .index_line(session_ref, &session, from)
+            .await
+            .map_err(unavailable)?;
+        if let Some(from) = line.mapped(from) {
+            compaction
+                .sessions
+                .owe_transcript_change(session_ref, from)
+                .await
+                .map_err(unavailable)?;
+        }
+        Ok(())
+    }
+
     /// The session's whole line in the runner's index ([`super::before::Line`]): what
     /// [`Self::indexed_ordinal`] places messages on. Built once for the messages a step
     /// places, since counting in the messages a restart left behind asks the host for

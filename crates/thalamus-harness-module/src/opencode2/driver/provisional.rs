@@ -138,6 +138,19 @@ impl Driver {
             .replace_after_prefix(reference, newest.kept, batch, Default::default(), read_at)
             .await
             .map_err(|error| handing_failure(error.to_string(), Some(newest.mid.clone())))?;
+        // A retake publishes the new digest before the regular rewrite check can see
+        // the change. Record the event here when OpenCode announced the rewrite.
+        let announced = self
+            .rewritten
+            .lock()
+            .unwrap()
+            .get(native)
+            .is_some_and(|mids| mids.contains(&newest.mid));
+        if announced {
+            runner
+                .record_transcript_change(reference, newest.ordinal)
+                .await;
+        }
         #[cfg(test)]
         {
             let pause = self.retake_pause.lock().unwrap().take();
