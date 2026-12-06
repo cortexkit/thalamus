@@ -174,6 +174,35 @@ async fn an_idle_frozen_session_does_not_block_ending_the_shared_server() {
     );
 }
 
+/// A frozen session refuses the write that releases its held message bodies, so the
+/// watcher's sweep leaves them until the freeze lifts. It doesn't come back to the session on
+/// every tick to try again (a committed harness move keeps its source frozen for good).
+#[tokio::test]
+async fn the_sweep_does_not_revisit_a_frozen_session_to_release_its_bodies() {
+    let (f, _, frozen) = idle().await;
+    freeze_opencode2_head(&f.runner, &frozen.r#ref);
+    let visits = || {
+        f.runner
+            .sweep_sets
+            .lock()
+            .unwrap()
+            .visits
+            .get(frozen.r#ref.as_str())
+            .copied()
+            .unwrap_or(0)
+    };
+    f.runner.sweep().await;
+    let first = visits();
+    for _ in 0..3 {
+        f.runner.sweep().await;
+    }
+    assert!(
+        visits() <= first + 1,
+        "the frozen session was visited on every tick: {first} then {}",
+        visits()
+    );
+}
+
 #[tokio::test]
 async fn writer_first_prepare_sees_committed_work_and_other_activity_stays_open() {
     let (f, _, reference) = idle().await;

@@ -4184,7 +4184,10 @@ impl Runner {
             let _ = self.prepare_window(session_ref).await;
         }
         let live = session.ended_reason.is_none();
+        // A frozen session's held bodies wait for the freeze to lift (see `release_held`),
+        // so they are no reason to visit it again at once.
         let released = session.content.is_none()
+            || self.store.cuts.gate.check(session_ref).is_err()
             || self
                 .released
                 .lock()
@@ -4338,7 +4341,11 @@ impl Runner {
         session: impl Into<super::sweep::Maintenance<'a>>,
     ) {
         let session = session.into();
+        // A frozen session refuses every store write: one being moved, or the source of a
+        // committed harness move, which stays unchanged so the move can be undone. Its
+        // bodies wait, and a visit after the freeze lifts releases them.
         if !session.has_content
+            || self.store.cuts.gate.check(session_ref).is_err()
             || self
                 .released
                 .lock()
