@@ -58,6 +58,17 @@ pub const STREAM_REFUSALS: &[Row] = &[
         methods: STREAM_METHODS,
         next: Next::Retry,
     },
+    // Engram's shared rows: any door call made while a store restore is being recovered.
+    Row {
+        code: "busy",
+        methods: STREAM_METHODS,
+        next: Next::Retry,
+    },
+    Row {
+        code: "restore_recovery_pending",
+        methods: STREAM_METHODS,
+        next: Next::Stop,
+    },
     Row {
         code: "record_too_large",
         methods: &[ADMIT, READ],
@@ -166,6 +177,17 @@ pub const RETENTION_REFUSALS: &[Row] = &[
         code: "unavailable",
         methods: &[CHECKPOINT, TRIM, RELEASE, DIGEST, DISCARD],
         next: Next::Retry,
+    },
+    // Engram's shared rows: any door call made while a store restore is being recovered.
+    Row {
+        code: "busy",
+        methods: &[CHECKPOINT, TRIM, RELEASE, DIGEST, DISCARD],
+        next: Next::Retry,
+    },
+    Row {
+        code: "restore_recovery_pending",
+        methods: &[CHECKPOINT, TRIM, RELEASE, DIGEST, DISCARD],
+        next: Next::Stop,
     },
     Row {
         code: "cloud_backup_off",
@@ -283,6 +305,8 @@ mod tests {
                 "caller_forbidden Stop session.admit,session.cover,session.read,session.offsets,session.offsets_watch",
                 "stream_label_too_long Stop session.admit,session.cover,session.read,session.offsets,session.offsets_watch",
                 "unavailable Retry session.admit,session.cover,session.read,session.offsets,session.offsets_watch",
+                "busy Retry session.admit,session.cover,session.read,session.offsets,session.offsets_watch",
+                "restore_recovery_pending Stop session.admit,session.cover,session.read,session.offsets,session.offsets_watch",
                 "record_too_large Stop session.admit,session.read",
                 "response_too_large Stop session.admit,session.cover,session.read,session.offsets,session.offsets_watch",
                 "offset_mismatch Stop session.admit",
@@ -309,6 +333,8 @@ mod tests {
                 "caller_forbidden Stop session.checkpoint,session.trim,cut.release,session.digest,session.discard",
                 "stream_label_too_long Stop session.checkpoint,session.trim,session.digest,session.discard",
                 "unavailable Retry session.checkpoint,session.trim,cut.release,session.digest,session.discard",
+                "busy Retry session.checkpoint,session.trim,cut.release,session.digest,session.discard",
+                "restore_recovery_pending Stop session.checkpoint,session.trim,cut.release,session.digest,session.discard",
                 "cloud_backup_off NoOp session.checkpoint,session.trim",
                 "offset_out_of_range Stop session.digest",
                 "below_floor Stop session.digest",
