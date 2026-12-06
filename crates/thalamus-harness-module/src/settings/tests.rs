@@ -35,11 +35,11 @@ fn generated_schema_matches_the_committed_schema_and_subc_accepts_it() {
     assert_eq!(from_effective(&defaults).unwrap(), Settings::default());
     assert_eq!(
         subc_config::raw_digest(file).as_str(),
-        "sha256:f27304ed509ad38b2b8435fec82dfcdac5ca5cb90342d4414ff6d63e054758fe"
+        "sha256:1f0e614860e7e4ced7b8ca1db3cc52a026b477e46de0d787d6a2a06047972956"
     );
     assert_eq!(
         managed.digest().unwrap().as_str(),
-        "sha256:a7ae37b5af2f1512d2d9f19d39a2c0a68a623fb515cb98019473000c510a077b"
+        "sha256:83f22026eeb281b30b58cb9db63963244863426b85a3e755e12348475c0369c0"
     );
 }
 
@@ -66,6 +66,119 @@ fn module_page_has_one_heading_per_setting() {
         missing_groups.is_empty(),
         "missing settings group headings: {missing_groups:?}"
     );
+}
+
+#[test]
+fn settings_levels_match_the_desktop_switch_map() {
+    // The desktop Settings screen files each setting under its effective level:
+    // the nearest `x-ck-level` on the setting or a group above it, or Advanced
+    // when no group above is tagged. `Schema::new` (run by the golden test
+    // above) already refuses a union or array with tagged branches or items, a
+    // tagged root, and a child simpler than its group; this test pins the exact
+    // map the switch reads, so a mistagged setting fails here by name.
+    let schema = schema();
+    let mut declared = BTreeMap::new();
+    collect_levels(&schema, "", &mut declared);
+    let expected: BTreeMap<String, String> = [
+        ("/carry_containment", "expert"),
+        ("/payer", "expert"),
+        ("/opencode2", "simple"),
+        ("/opencode2/enabled", "simple"),
+        ("/opencode2/worker_server", "expert"),
+        ("/opencode2/fork_tools", "advanced"),
+        ("/opencode2/drain_max_minutes", "advanced"),
+        ("/opencode2/enabled_providers", "advanced"),
+        ("/opencode2/env", "expert"),
+        ("/pi", "simple"),
+        ("/pi/enabled", "simple"),
+        ("/pi/fork_tools", "advanced"),
+        ("/pi/drain_max_minutes", "advanced"),
+        ("/pi/sessions_max", "advanced"),
+        ("/pi/idle_stop_minutes", "advanced"),
+        ("/pi/env", "expert"),
+        ("/claude_code", "simple"),
+        ("/claude_code/enabled", "simple"),
+        ("/claude_code/fork_tools", "advanced"),
+    ]
+    .into_iter()
+    .map(|(path, level)| (path.to_owned(), level.to_owned()))
+    .collect();
+    // Exact match: no missing tags, and no stray tags on branches, items, or
+    // the schema root.
+    assert_eq!(declared, expected);
+    // `/payer/declare` carries no tag and inherits the payer group's level.
+    let mut effective = expected.clone();
+    effective.insert("/payer/declare".to_owned(), "expert".to_owned());
+    for (path, want) in &effective {
+        let mut cursor = path.as_str();
+        let mut found = "advanced";
+        loop {
+            if let Some(level) = expected.get(cursor) {
+                found = level.as_str();
+                break;
+            }
+            match cursor.rsplit_once('/') {
+                Some((parent, _)) => cursor = parent,
+                None => break,
+            }
+        }
+        assert_eq!(found, want.as_str(), "effective level of {path}");
+        // No setting may be simpler than the nearest tagged group above it.
+        let mut ancestor = path.as_str();
+        while let Some((parent, _)) = ancestor.rsplit_once('/') {
+            ancestor = parent;
+            if let Some(group) = expected.get(ancestor) {
+                assert!(
+                    rank(found) >= rank(group),
+                    "{path} is simpler than its group {ancestor}"
+                );
+                break;
+            }
+        }
+    }
+}
+
+fn collect_levels(node: &Value, path: &str, declared: &mut BTreeMap<String, String>) {
+    if let Some(level) = node.get("x-ck-level").and_then(Value::as_str) {
+        assert!(
+            ["simple", "advanced", "expert"].contains(&level),
+            "unknown level for {path}"
+        );
+        declared.insert(path.to_owned(), level.to_owned());
+    }
+    // Skip the `properties` keyword so collected pointers read like settings
+    // paths (`/pi/env`), matching the diagnostics the module reports.
+    match node {
+        Value::Object(object) => {
+            for (key, child) in object {
+                if key == "properties" {
+                    let Some(fields) = child.as_object() else {
+                        continue;
+                    };
+                    for (name, field) in fields {
+                        collect_levels(field, &pointer(path, name), declared);
+                    }
+                } else {
+                    collect_levels(child, &pointer(path, key), declared);
+                }
+            }
+        }
+        Value::Array(items) => {
+            for (index, child) in items.iter().enumerate() {
+                collect_levels(child, &pointer(path, &index.to_string()), declared);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn rank(level: &str) -> u8 {
+    match level {
+        "simple" => 0,
+        "advanced" => 1,
+        "expert" => 2,
+        _ => panic!("unknown level {level}"),
+    }
 }
 
 fn check_annotations(node: &Value, vocabulary: &jsonschema::Validator) {

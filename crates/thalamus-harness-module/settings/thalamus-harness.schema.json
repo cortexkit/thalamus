@@ -10,7 +10,8 @@
       "x-ck-apply": "module_restart",
       "x-ck-layers": [
         "user"
-      ]
+      ],
+      "x-ck-level": "expert"
     },
     "claude_code": {
       "description": "Configure how CortexKit runs Claude Code sessions.",
@@ -23,7 +24,8 @@
           "x-ck-apply": "module_restart",
           "x-ck-layers": [
             "user"
-          ]
+          ],
+          "x-ck-level": "simple"
         },
         "fork_tools": {
           "default": true,
@@ -33,7 +35,8 @@
           "x-ck-apply": "module_restart",
           "x-ck-layers": [
             "user"
-          ]
+          ],
+          "x-ck-level": "advanced"
         }
       },
       "title": "Claude Code",
@@ -42,7 +45,8 @@
       "x-ck-apply": "module_restart",
       "x-ck-layers": [
         "user"
-      ]
+      ],
+      "x-ck-level": "simple"
     },
     "opencode2": {
       "description": "Configure how CortexKit runs OpenCode 2 sessions.",
@@ -57,7 +61,8 @@
           "x-ck-apply": "module_restart",
           "x-ck-layers": [
             "user"
-          ]
+          ],
+          "x-ck-level": "advanced"
         },
         "enabled": {
           "default": true,
@@ -67,7 +72,8 @@
           "x-ck-apply": "module_restart",
           "x-ck-layers": [
             "user"
-          ]
+          ],
+          "x-ck-level": "simple"
         },
         "enabled_providers": {
           "description": "Enable only these OpenCode providers, or omit this setting to use installed logins and launcher defaults.",
@@ -88,6 +94,7 @@
           "x-ck-layers": [
             "user"
           ],
+          "x-ck-level": "advanced",
           "x-ck-required": false
         },
         "env": {
@@ -110,7 +117,8 @@
           "x-ck-apply": "module_restart",
           "x-ck-layers": [
             "user"
-          ]
+          ],
+          "x-ck-level": "expert"
         },
         "fork_tools": {
           "default": true,
@@ -120,7 +128,8 @@
           "x-ck-apply": "module_restart",
           "x-ck-layers": [
             "user"
-          ]
+          ],
+          "x-ck-level": "advanced"
         },
         "worker_server": {
           "default": false,
@@ -130,7 +139,8 @@
           "x-ck-apply": "module_restart",
           "x-ck-layers": [
             "user"
-          ]
+          ],
+          "x-ck-level": "expert"
         }
       },
       "title": "OpenCode 2",
@@ -139,7 +149,8 @@
       "x-ck-apply": "module_restart",
       "x-ck-layers": [
         "user"
-      ]
+      ],
+      "x-ck-level": "simple"
     },
     "payer": {
       "description": "Configure session declarations for the billing feed.",
@@ -180,7 +191,8 @@
       "x-ck-apply": "module_restart",
       "x-ck-layers": [
         "user"
-      ]
+      ],
+      "x-ck-level": "expert"
     },
     "pi": {
       "description": "Configure how CortexKit runs Pi sessions.",
@@ -195,7 +207,8 @@
           "x-ck-apply": "module_restart",
           "x-ck-layers": [
             "user"
-          ]
+          ],
+          "x-ck-level": "advanced"
         },
         "enabled": {
           "default": true,
@@ -205,7 +218,8 @@
           "x-ck-apply": "module_restart",
           "x-ck-layers": [
             "user"
-          ]
+          ],
+          "x-ck-level": "simple"
         },
         "env": {
           "default": {},
@@ -227,7 +241,8 @@
           "x-ck-apply": "module_restart",
           "x-ck-layers": [
             "user"
-          ]
+          ],
+          "x-ck-level": "expert"
         },
         "fork_tools": {
           "default": true,
@@ -237,7 +252,8 @@
           "x-ck-apply": "module_restart",
           "x-ck-layers": [
             "user"
-          ]
+          ],
+          "x-ck-level": "advanced"
         },
         "idle_stop_minutes": {
           "default": 2,
@@ -249,7 +265,8 @@
           "x-ck-apply": "module_restart",
           "x-ck-layers": [
             "user"
-          ]
+          ],
+          "x-ck-level": "advanced"
         },
         "sessions_max": {
           "default": 6,
@@ -261,7 +278,8 @@
           "x-ck-apply": "module_restart",
           "x-ck-layers": [
             "user"
-          ]
+          ],
+          "x-ck-level": "advanced"
         }
       },
       "title": "Pi",
@@ -270,7 +288,8 @@
       "x-ck-apply": "module_restart",
       "x-ck-layers": [
         "user"
-      ]
+      ],
+      "x-ck-level": "simple"
     }
   },
   "type": "object",

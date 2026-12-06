@@ -98,76 +98,80 @@ macro_rules! settings_object {
 }
 
 settings_object!(Settings {
-    carry_containment: bool = true => |value| boolean(
+    // Expert: carrying hosts across restarts is a deployment-level decision.
+    carry_containment: bool = true => |value| level(boolean(
         value,
         "Keep hosts across restarts",
         "Keep hosts running across a module restart when the daemon supports carrying them.",
-    ),
-    payer: Payer = Payer::default() => |_| titled(
+    ), "expert"),
+    // Expert: billing declarations belong to deployment owners. `declare` inherits this level.
+    payer: Payer = Payer::default() => |_| level(titled(
         Payer::schema(),
         "Session billing declarations",
         "Configure session declarations for the billing feed.",
-    ),
-    opencode2: OpenCode = OpenCode::default() => |_| titled(
+    ), "expert"),
+    // Simple: the desktop Settings switch shows one toggle per harness.
+    opencode2: OpenCode = OpenCode::default() => |_| level(titled(
         OpenCode::schema(),
         "OpenCode 2",
         "Configure how CortexKit runs OpenCode 2 sessions.",
-    ),
-    pi: Pi = Pi::default() => |_| titled(
+    ), "simple"),
+    pi: Pi = Pi::default() => |_| level(titled(
         Pi::schema(),
         "Pi",
         "Configure how CortexKit runs Pi sessions.",
-    ),
-    claude_code: ClaudeCode = ClaudeCode::default() => |_| titled(
+    ), "simple"),
+    claude_code: ClaudeCode = ClaudeCode::default() => |_| level(titled(
         ClaudeCode::schema(),
         "Claude Code",
         "Configure how CortexKit runs Claude Code sessions.",
-    ),
+    ), "simple"),
 });
 settings_object!(Payer {
+    // No tag: this setting inherits the payer group's expert level.
     declare: Vec<PayerHost> = PayerHost::ALL.to_vec() => |value| titled(json!({
         "type": "array", "uniqueItems": true, "default": value,
         "items": optional(json!({"type": "string", "enum": PayerHost::ALL}), "Host whose sessions are declared."),
     }), "Declared billing hosts", "Choose which hosts send session declarations to the billing feed."),
 });
 settings_object!(OpenCode {
-    enabled: bool = true => |value| boolean(value, "Run OpenCode 2", "Run OpenCode 2 when it is installed."),
+    enabled: bool = true => |value| level(boolean(value, "Run OpenCode 2", "Run OpenCode 2 when it is installed."), "simple"),
     #[serde(skip_serializing_if = "std::ops::Not::not")]
-    worker_server: bool = false => |value| boolean(
+    worker_server: bool = false => |value| level(boolean(
         value,
         "Separate server for workers",
         "Use a separate OpenCode 2 server for new worker sessions.",
-    ),
-    fork_tools: bool = true => fork_tools,
-    drain_max_minutes: u32 = crate::config::default_drain_max_minutes() => drain,
+    ), "expert"),
+    fork_tools: bool = true => |value| level(fork_tools(value), "advanced"),
+    drain_max_minutes: u32 = crate::config::default_drain_max_minutes() => |value| level(drain(value), "advanced"),
     #[serde(skip_serializing_if = "Option::is_none")]
-    enabled_providers: Option<Vec<String>> = None => |_: &Option<Vec<String>>| optional_titled(json!({
+    enabled_providers: Option<Vec<String>> = None => |_: &Option<Vec<String>>| level(optional_titled(json!({
         "type": "array", "uniqueItems": true,
         "items": optional(json!({"type": "string", "pattern": "^[a-z0-9][a-z0-9-]*$"}), "OpenCode provider ID."),
-    }), "Enabled providers", "Enable only these OpenCode providers, or omit this setting to use installed logins and launcher defaults."),
+    }), "Enabled providers", "Enable only these OpenCode providers, or omit this setting to use installed logins and launcher defaults."), "advanced"),
     #[serde(deserialize_with = "unique_env")]
-    env: Env = Env::new() => env,
+    env: Env = Env::new() => |value| level(env(value), "expert"),
 });
 settings_object!(Pi {
-    enabled: bool = true => |value| boolean(value, "Run Pi", "Run Pi when it is installed."),
-    fork_tools: bool = true => fork_tools,
-    drain_max_minutes: u32 = crate::config::default_drain_max_minutes() => drain,
-    sessions_max: u32 = 6 => |value| positive(
+    enabled: bool = true => |value| level(boolean(value, "Run Pi", "Run Pi when it is installed."), "simple"),
+    fork_tools: bool = true => |value| level(fork_tools(value), "advanced"),
+    drain_max_minutes: u32 = crate::config::default_drain_max_minutes() => |value| level(drain(value), "advanced"),
+    sessions_max: u32 = 6 => |value| level(positive(
         value,
         "Concurrent Pi sessions",
         "Allow from 1 to 4,294,967,295 on-demand Pi processes at once.",
-    ),
-    idle_stop_minutes: u32 = 2 => |value| positive(
+    ), "advanced"),
+    idle_stop_minutes: u32 = 2 => |value| level(positive(
         value,
         "Pi idle timeout",
         "Stop an on-demand Pi with no active run or waiting message after 1 to 4,294,967,295 idle minutes.",
-    ),
+    ), "advanced"),
     #[serde(deserialize_with = "unique_env")]
-    env: Env = Env::new() => env,
+    env: Env = Env::new() => |value| level(env(value), "expert"),
 });
 settings_object!(ClaudeCode {
-    enabled: bool = true => |value| boolean(value, "Run Claude Code", "Run Claude Code when it is installed."),
-    fork_tools: bool = true => fork_tools,
+    enabled: bool = true => |value| level(boolean(value, "Run Claude Code", "Run Claude Code when it is installed."), "simple"),
+    fork_tools: bool = true => |value| level(fork_tools(value), "advanced"),
 });
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -194,6 +198,14 @@ fn field(mut schema: Value, description: &str) -> Value {
     schema["description"] = json!(description);
     schema["x-ck-apply"] = json!("module_restart");
     schema["x-ck-layers"] = json!(["user"]);
+    schema
+}
+
+/// The desktop Settings screen shows a setting under its level (Simple, Advanced,
+/// Expert). A setting without a tag inherits the nearest tagged group above it,
+/// so only tag a setting that differs from its group.
+fn level(mut schema: Value, level: &'static str) -> Value {
+    schema["x-ck-level"] = json!(level);
     schema
 }
 
