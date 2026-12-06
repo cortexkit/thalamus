@@ -3,7 +3,11 @@ use crate::runner::daemon_upgrade_tests::CallRig;
 use cortexkit_store_types::{Isolation, StorageBackend};
 use serde::Serialize;
 use serde_json::{json, Value};
-use subc_protocol::{config::*, manifest::ExecutionMode, session::LIVE_UPGRADE_CAPABILITY};
+use subc_protocol::{
+    config::*,
+    manifest::ExecutionMode,
+    session::{DRAIN_DAEMON_SHUTDOWN_CAPABILITY, LIVE_UPGRADE_CAPABILITY},
+};
 use tokio::{
     io::DuplexStream,
     net::{UnixListener, UnixStream},
@@ -123,9 +127,15 @@ impl Daemon {
         let body: ModuleHelloBody = serde_json::from_slice(&hello.body).unwrap();
         assert_eq!(body.resume_token.as_deref(), Some(token));
         assert!(body.launch_nonce.is_none());
+        // A resume declares the same module capabilities as the first HELLO.
         assert_eq!(
             body.module_capabilities.as_deref(),
-            Some(&[LIVE_UPGRADE_CAPABILITY.to_owned()][..])
+            Some(
+                &[
+                    DRAIN_DAEMON_SHUTDOWN_CAPABILITY.to_owned(),
+                    LIVE_UPGRADE_CAPABILITY.to_owned()
+                ][..]
+            )
         );
         assert_eq!(
             serde_json::to_value(body.manifest).unwrap(),
