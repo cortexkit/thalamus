@@ -3246,7 +3246,9 @@ impl Runner {
                             .push(json!(groups::FORK_TOOLS));
                         description["fork_tools"] = framing;
                     }
-                    return describe(description);
+                    return describe(
+                        self.describe_cache_policy(crate::runner::host::CLAUDE_CODE, description),
+                    );
                 }
                 // The module serving OpenCode 2 sessions describes what they get.
                 if self.hosts.contains_key(crate::runner::host::OPENCODE2) {

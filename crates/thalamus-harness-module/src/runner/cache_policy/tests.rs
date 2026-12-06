@@ -787,6 +787,30 @@ async fn each_harness_declares_from_its_own_providers() {
     assert_eq!(described["capabilities"], json!(["cache_policy"]));
 }
 
+/// A Claude Code session's `role.describe` names `cache_policy` once the Claude Code host
+/// declares it, as OpenCode 2's and Pi's do: a caller that reads the capability before it
+/// sends a cache request would otherwise never send one to a Claude Code session.
+#[tokio::test]
+async fn a_claude_code_describe_names_cache_policy_once_declared() {
+    let cc = super::super::stand_in::fixture_for(crate::claude_code::HARNESS);
+    let mut binding = owner();
+    binding.identity.harness = crate::claude_code::HARNESS.into();
+    let capabilities = |described: Value| described["capabilities"].clone();
+    let names = |capabilities: &Value| {
+        capabilities
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|name| name == "cache_policy")
+    };
+    let before = capabilities(cc.call(&binding, "role.describe", json!({})).await.unwrap());
+    assert!(!names(&before), "{before}");
+    cc.runner
+        .declare_cache_policy(crate::claude_code::HARNESS, &[LISTED.to_owned()]);
+    let after = capabilities(cc.call(&binding, "role.describe", json!({})).await.unwrap());
+    assert!(names(&after), "{after}");
+}
+
 /// The answer at a run's start lists the request of the run, for the provider of the
 /// model serving the session: a run's first request that goes out without asking
 /// renders under it, so a refresh that changed only the request reaches that run too.
