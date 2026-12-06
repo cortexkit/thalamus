@@ -44,23 +44,44 @@ fn call(stored: &StoredCall, outcome: &str, ordinal: u64) -> RunToolCall {
     call
 }
 
+/// The tool admission gate refuses a tool removed by a pending plan with this fixed
+/// sentence. Match it against the requested tool, and only trust it without a dispatch.
+fn plan_removal_refusal(name: &str, text: Option<&str>) -> bool {
+    text.is_some_and(|text| text == cortexkit_role_llm_runner::plan_notes::tool_removal(name))
+}
+
 /// The calls of a finished message the runner has ingested, at transcript `ordinal`,
 /// read through the session's entry codec, which knows where its harness keeps a
 /// message's tool calls.
 pub(super) fn calls(
+    tx: &store::Tx<'_>,
     codec: &dyn EntryCodec,
     message: &Value,
     ordinal: u64,
     registrations: &[Registration],
-) -> Vec<RunToolCall> {
+) -> rusqlite::Result<Vec<RunToolCall>> {
     codec
         .tool_calls(message)
         .iter()
         .enumerate()
         .map(|(position, stored)| {
+            let removed = stored.state == CallState::Failed
+                && plan_removal_refusal(
+                    &stored.name,
+                    stored
+                        .result
+                        .as_ref()
+                        .and_then(|error| error["message"].as_str()),
+                );
+            let refused = if let (true, Some(key)) = (removed, &stored.call_key) {
+                tx.call_dispatch(key)?.is_none()
+            } else {
+                false
+            };
             let (outcome, result) = match stored.state {
                 CallState::NotExecuted => (outcomes::NOT_EXECUTED, stored.result.as_ref()),
                 CallState::Completed => (outcomes::SUCCEEDED, stored.result.as_ref()),
+                CallState::Failed if refused => (outcomes::REFUSED, stored.result.as_ref()),
                 CallState::Failed => (outcomes::FAILED, stored.result.as_ref()),
                 // Cut off with a final message: it may or may not have run, and it will
                 // never answer.
@@ -75,10 +96,10 @@ pub(super) fn calls(
             if result.is_some() {
                 call.result_ordinal = Some(ordinal);
             }
-            if dispatched(stored) {
+            if !refused && dispatched(stored) {
                 call.dispatched_to = dispatched_to(&stored.name, registrations);
             }
-            call
+            Ok(call)
         })
         .collect()
 }
@@ -503,10 +524,16 @@ impl Runner {
             } else {
                 let record = record.as_ref();
                 let stored = call.stored.as_ref().map(|(_, block)| block);
-                (
-                    anthropic_outcome(record, stored, permission),
-                    anthropic_result_bytes(record, stored),
-                )
+                let outcome = if record.is_none()
+                    && stored.is_some_and(|result| {
+                        result["is_error"] == true
+                            && plan_removal_refusal(&call.name, result_text(result))
+                    }) {
+                    outcomes::REFUSED
+                } else {
+                    anthropic_outcome(record, stored, permission)
+                };
+                (outcome, anthropic_result_bytes(record, stored))
             };
             let mut listed = RunToolCall::new(
                 call.id.as_str(),
@@ -634,11 +661,16 @@ impl Runner {
                         .map(|(module, _)| module),
                     None => None,
                 };
-                let outcome = pi_outcome(
-                    keyed.is_some(),
-                    dispatched_to.is_some(),
-                    result.map(|(_, result)| result),
-                );
+                let result_message = result.map(|(_, result)| result);
+                let outcome = if keyed.is_some()
+                    && dispatched_to.is_none()
+                    && result_message.is_some_and(|result| {
+                        result["isError"] == true && plan_removal_refusal(name, result_text(result))
+                    }) {
+                    outcomes::REFUSED
+                } else {
+                    pi_outcome(keyed.is_some(), dispatched_to.is_some(), result_message)
+                };
                 let mut call = RunToolCall::new(
                     id,
                     name,
@@ -1028,8 +1060,8 @@ mod tests {
     /// `parts` list. Its finished reply's calls are the run's, each with its outcome and
     /// its stored result's size, under the key the plugin runs them by. Without them the
     /// run lists no calls, and ingesting the reply records no call result.
-    #[test]
-    fn a_finished_opencode2_replys_tool_items_are_its_runs_calls() {
+    #[tokio::test]
+    async fn a_finished_opencode2_replys_tool_items_are_its_runs_calls() {
         let codec = store::entry_codec::for_harness(crate::runner::host::OPENCODE2).unwrap();
         let reply = json!({"id": "msg_a", "type": "assistant", "finish": "tool-calls",
             "time": {"created": 1, "completed": 2}, "content": [
@@ -1039,6 +1071,9 @@ mod tests {
                  "content": [{"type": "text", "text": "ok"}]}},
             {"type": "tool", "id": "call_2", "name": "read",
              "state": {"status": "error", "input": {}, "error": {"message": "missing"}}},
+            {"type": "tool", "id": "call_3", "name": "bash",
+             "state": {"status": "error", "input": {},
+                 "error": {"message": "Tool \"bash\" is no longer available. Do not call it."}}},
         ]});
         let registrations = [Registration {
             module_id: "aft".into(),
@@ -1046,7 +1081,24 @@ mod tests {
             names: vec!["bash".into()],
             dropped: vec![],
         }];
-        let found = calls(codec, &reply, 7, &registrations);
+        let fixture = super::super::stand_in::fixture();
+        fixture
+            .runner
+            .store
+            .write("test", |tx| {
+                tx.record_call_dispatch("msg_a/call_3", "aft", "test-pin")
+            })
+            .unwrap();
+        let list = |message: &Value, ordinal| {
+            fixture
+                .runner
+                .store
+                .read("test", |tx| {
+                    calls(tx, codec, message, ordinal, &registrations)
+                })
+                .unwrap()
+        };
+        let found = list(&reply, 7);
         let summary: Vec<_> = found
             .iter()
             .map(|call| {
@@ -1079,6 +1131,14 @@ mod tests {
                     None,
                     Some(7)
                 ),
+                (
+                    "call_3",
+                    "failed",
+                    Some(2),
+                    Some("msg_a/call_3"),
+                    Some("aft"),
+                    Some(7)
+                ),
             ]
         );
         assert_eq!(
@@ -1088,7 +1148,7 @@ mod tests {
         // The reply OpenCode 2 is still writing shows no row to the runner, and a user
         // row holds no calls.
         let user = json!({"id": "msg_u", "type": "user", "text": "hi", "time": {"created": 1}});
-        assert!(calls(codec, &user, 8, &registrations).is_empty());
+        assert!(list(&user, 8).is_empty());
     }
 
     /// A Pi call's outcome comes from what Pi stored for it: a call Pi never handed to

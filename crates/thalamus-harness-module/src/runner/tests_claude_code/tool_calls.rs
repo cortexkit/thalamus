@@ -260,6 +260,34 @@ fn ended_turn(rig: &Rig, user: &Value, run_id: &str) -> String {
     run_id.to_owned()
 }
 
+#[tokio::test]
+async fn claude_code_lists_a_pending_plan_removal_as_refused() {
+    let user = says("user", "call the removed tool");
+    let mut script = Script::default();
+    script.prompt(&user).reply(
+        "msg_removed",
+        vec![call("removed", json!({"marker": "try"}))],
+        vec![(
+            result(
+                "removed",
+                "Tool \"echo\" is no longer available. Do not call it.",
+                true,
+            ),
+            accepted(),
+        )],
+        "tool_use",
+        SPENT,
+    );
+    let rig = Rig::new(&script.text()).await;
+    let run = ended_turn(&rig, &user, "removed-tool-run");
+    rig.catch_up().await;
+    let calls = rig.listed(&run, 50).await;
+    let refused = &calls[0];
+    assert_eq!(refused["outcome"], "refused", "{calls:?}");
+    assert!(refused.get("dispatched_to").is_none(), "{refused}");
+    assert!(refused["result_ordinal"].is_u64(), "{refused}");
+}
+
 /// Kit case `run_tool_calls_listed_in_dispatch_order`: a run's calls are listed once
 /// each, in the order the model asked for them across its steps, a call id used again in
 /// a later step included, with their arguments, names, outcomes, the module they went to

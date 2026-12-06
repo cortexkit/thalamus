@@ -541,6 +541,50 @@ async fn running_with_a_result(rig: &Rig) {
     rig.send(&[row("u1", "user", 1, None), asked, result]).await;
 }
 
+#[tokio::test]
+async fn pi_lists_a_pending_plan_removal_as_refused() {
+    let rig = Rig::new().await;
+    let mut asked = row("a1", "assistant", 2, Some("toolUse"));
+    asked["message"]["content"] = json!([
+        {"type": "toolCall", "id": "removed", "name": "read", "arguments": {"filePath": "/one"}},
+        {"type": "toolCall", "id": "dispatched", "name": "read", "arguments": {"filePath": "/two"}}
+    ]);
+    let result = |mid: &str, id: &str, second: u32| {
+        json!({"type": "message", "id": mid, "parentId": "a1",
+            "timestamp": format!("2026-10-31T10:00:{second:02}.000Z"),
+            "message": {"role": "toolResult", "toolCallId": id, "toolName": "read",
+                "content": [{"type": "text", "text": "Tool \"read\" is no longer available. Do not call it."}],
+                "isError": true}})
+    };
+    // The same text from a dispatched provider is an execution error, not a gate refusal.
+    rig.runner
+        .store
+        .write(&rig.reference, |tx| {
+            tx.record_call_dispatch("pi-rows/a1/dispatched", "aft", "0.1.0")
+        })
+        .unwrap();
+    rig.send(&[
+        row("u1", "user", 1, None),
+        asked,
+        result("r1", "removed", 3),
+        result("r2", "dispatched", 4),
+    ])
+    .await;
+    let run = rig.entry("u1").run_id.unwrap();
+    let page = rig
+        .call("run.tool_calls", json!({"run_id": run}))
+        .await
+        .unwrap();
+    let refused = &page["calls"][0];
+    assert_eq!(refused["outcome"], "refused", "{page}");
+    assert!(refused.get("dispatched_to").is_none(), "{refused}");
+    assert_eq!(refused["args"], json!({"filePath": "/one"}));
+    assert_eq!(refused["result_ordinal"], rig.entry("r1").ordinal);
+    let sent = &page["calls"][1];
+    assert_eq!(sent["outcome"], "failed", "{page}");
+    assert_eq!(sent["dispatched_to"], "aft", "{sent}");
+}
+
 /// A send waiting for a tool result is taken back at once: no host acknowledges a
 /// withdrawal, so the runner never waits for one. A Pi head serves no `session.retract`,
 /// so this guards the handler only (see [`retract`]).

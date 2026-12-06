@@ -923,11 +923,12 @@ impl Runner {
                         continue;
                     }
                     for call in super::tool_calls::calls(
+                        tx,
                         codec,
                         &message.message,
                         assigned.ordinal,
                         &session.registrations,
-                    ) {
+                    )? {
                         closed_result |= tx.upsert_call(owner, &message.mid, &call)?;
                     }
                     if !batch.historical {
@@ -1163,11 +1164,12 @@ impl Runner {
                         let message: Value = serde_json::from_str(&entry.raw)
                             .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
                         for call in super::tool_calls::calls(
+                            tx,
                             codec,
                             &message,
                             entry.ordinal,
                             &session.registrations,
-                        ) {
+                        )? {
                             tx.upsert_call(&owner, &entry.mid, &call)?;
                         }
                     }

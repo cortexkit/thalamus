@@ -289,6 +289,169 @@ async fn finish_note_run(f: &Fixture, reference: &str) {
 }
 
 #[tokio::test]
+async fn opencode2_lists_a_pending_plan_removal_as_refused() {
+    use crate::bridge::shim_v4::Transport;
+    use crate::head_tools::{HeadTools, ToolOp};
+    use crate::native_tools::NoticeTarget;
+
+    let f = fixture();
+    let binding = owner();
+    let reference = binding.session_ref().unwrap();
+    let plan = worker_plan();
+    let mut params = send("before the removal", "first");
+    params["plan"] = plan.clone();
+    let first = f.call(&binding, "session.send", params).await.unwrap();
+    f.handover_finished(&reference).await;
+    f.observe(&reference).await;
+    let handle = f.runner.session(&reference).unwrap().unwrap().host.unwrap();
+    let native = handle.native_id.0;
+    let host_key = f.runner.session(&reference).unwrap().unwrap().key;
+    let transport = Arc::new(Transport::default());
+    transport.set_ingest(f.runner.clone());
+    let tools = HeadTools::new(f.runner.clone(), transport, f.ledger.clone(), None);
+    let execute = |value: Value| {
+        let (tools, reference, native) = (tools.clone(), reference.clone(), native.clone());
+        let host = f.host.clone();
+        let host_key = host_key.clone();
+        async move {
+            let target = || NoticeTarget::Host(host.clone(), host_key.clone());
+            let mut answer = tools
+                .call(target(), &reference, &native, ToolOp::Execute, &value)
+                .await
+                .unwrap();
+            while answer["pending"] == true {
+                answer = tools
+                    .call(target(), &reference, &native, ToolOp::Wait, &value)
+                    .await
+                    .unwrap();
+            }
+            answer
+        }
+    };
+    let before = json!({"call_id": "before", "call_key": "first-reply/before",
+        "tool": "bash", "args": {"command": "first"}});
+    let completed = execute(before.clone()).await;
+    assert_eq!(completed["result"]["outcome"], "completed", "{completed}");
+    let stored = |id: &str, name: &str, state: Value| json!({"type": "tool", "id": id, "name": name, "state": state});
+    let finish = |id: &str, calls: Value| {
+        let at = f.clock.load(Ordering::SeqCst);
+        f.host
+            .push(json!({"id": id, "type": "assistant", "finish": "stop",
+            "time": {"created": at, "completed": at}, "content": calls}));
+        f.host.stop_turn(&f.host.only());
+    };
+    finish(
+        "first-reply",
+        json!([stored(
+            "before",
+            "bash",
+            json!({
+                "status": "completed", "input": before["args"], "content": completed["result"]["result"]
+            })
+        )]),
+    );
+    f.observe(&reference).await;
+
+    let mut changed = plan;
+    changed["composition"]["providers"][0]["tools"]
+        .as_array_mut()
+        .unwrap()
+        .retain(|tool| tool["name"] != "bash");
+    changed["composition_digest"] = json!(
+        cortexkit_role_tool_provider::catalog::composition_digest(&changed["composition"]).unwrap()
+    );
+    assert_eq!(
+        refresh_note(&f, changed, 1, None).await["applies_from_next_run"],
+        false
+    );
+
+    let second = f
+        .call(
+            &binding,
+            "session.send",
+            send("after the removal", "second"),
+        )
+        .await
+        .unwrap();
+    f.handover_finished(&reference).await;
+    f.observe(&reference).await;
+    f.runner
+        .deliver_plan_note(&reference, Some(ROUTE), Some("system"))
+        .await
+        .unwrap();
+    let removal = "Tool \"bash\" is no longer available. Do not call it.";
+    assert_eq!(
+        f.runner.listed_plan_notes(&reference).unwrap()[0].texts,
+        [removal]
+    );
+    assert_eq!(applied_generation(&f).await, 0);
+
+    let blocked = json!({"call_id": "removed", "call_key": "second-reply/removed",
+        "tool": "bash", "args": {"command": "second"}});
+    let refusal = execute(blocked.clone()).await;
+    assert_eq!(refusal, json!({"accepted": false, "reason": removal}));
+    let kept = json!({"call_id": "kept", "call_key": "second-reply/kept",
+        "tool": "read", "args": {"filePath": "/fixture"}});
+    let kept_answer = execute(kept.clone()).await;
+    assert_eq!(
+        kept_answer["result"]["outcome"], "completed",
+        "{kept_answer}"
+    );
+    f.runner
+        .store
+        .read(&reference, |tx| {
+            assert!(tx.call_dispatch("first-reply/before")?.is_some());
+            assert!(tx.call_dispatch("second-reply/removed")?.is_none());
+            assert!(tx.call_dispatch("second-reply/kept")?.is_some());
+            Ok(())
+        })
+        .unwrap();
+    finish(
+        "second-reply",
+        json!([
+            stored(
+                "removed",
+                "bash",
+                json!({"status": "error", "input": blocked["args"],
+            "error": {"message": refusal["reason"]}})
+            ),
+            stored(
+                "kept",
+                "read",
+                json!({"status": "completed", "input": kept["args"],
+            "content": kept_answer["result"]["result"]})
+            )
+        ]),
+    );
+    f.observe(&reference).await;
+
+    let calls = f
+        .call(
+            &binding,
+            "run.tool_calls",
+            json!({"run_id": first["run_id"]}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(calls["calls"][0]["outcome"], "succeeded", "{calls}");
+    let calls = f
+        .call(
+            &binding,
+            "run.tool_calls",
+            json!({"run_id": second["run_id"]}),
+        )
+        .await
+        .unwrap();
+    let refused = &calls["calls"][0];
+    assert_eq!(refused["outcome"], "refused", "{calls}");
+    assert!(refused.get("dispatched_to").is_none(), "{refused}");
+    assert!(refused["result_ordinal"].is_u64(), "{refused}");
+    assert_eq!(refused["args"], blocked["args"]);
+    assert_eq!(calls["calls"][1]["outcome"], "succeeded", "{calls}");
+    assert_eq!(calls["calls"][1]["dispatched_to"], "aft", "{calls}");
+}
+
+#[tokio::test]
 async fn plan_note_undo_restores_after_delivery_and_waits_for_reconcile() {
     let (f, reference) = idle_session().await;
     refresh_note(&f, persona_plan(), 310, Some(REMOVAL)).await;
