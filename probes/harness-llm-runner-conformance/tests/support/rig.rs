@@ -1428,6 +1428,11 @@ impl LlmRunnerSubject for Subject {
         }
         declared
     }
+    fn test_route_reports_cache_lifetime(&self) -> bool {
+        // The OpenCode 2 and Pi loopback routes have no auth plugin that sends
+        // billing reports with the provider's cache lifetime.
+        !matches!(self.host, Host::OpenCode2 | Host::Pi)
+    }
     async fn dispatched_schema_pin(
         &self,
         arguments: &Value,
