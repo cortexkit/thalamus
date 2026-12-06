@@ -134,6 +134,11 @@ pub const VAULT_ACCESSOR_PLUGIN: &str = "vault-accessor";
 /// the runner chose for the message and posted it under, and there is no part id.
 pub const MESSAGE_ENCODING: &str = "host-message-v1";
 
+/// The text of the hidden prompt the runner posts to resume a step a restart interrupted. The
+/// plugin recognises the prompt by this exact text (`restartTriggersOf` in index.ts), and
+/// reports it so the runner can end the run's restart wait.
+pub(crate) const RESTART_PROMPT: &str = "[Thalamus resumes the interrupted turn]";
+
 /// The OpenCode 2 section of the module's configuration file.
 #[derive(Clone, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -4002,7 +4007,7 @@ impl Host for Opencode2Host {
                 return Ok(false);
             }
         }
-        let body = json!({"id": trigger, "text": "[Thalamus resumes the interrupted turn]", "delivery": "queue"});
+        let body = json!({"id": trigger, "text": RESTART_PROMPT, "delivery": "queue"});
         Ok(self
             .checked_prompt(&client, &session.0, trigger, body)
             .await

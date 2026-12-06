@@ -1500,6 +1500,21 @@ impl Endpoint {
                 Ok(answer)
             }
             PRE_USER => {
+                // The runner's own prompt that resumes a cut step carries no delivery, so
+                // the plugin hands it here like typed text. It is not the person's words
+                // and passes no hook: a hook that rewrote it (a memory hint appended, say)
+                // would hide it from the plugin, and the run would wait for its restart
+                // step until the wait expired, refusing every tool call meanwhile.
+                if value["blocks"]
+                    .as_array()
+                    .is_some_and(|blocks| *blocks == [json!(super::RESTART_PROMPT)])
+                    && self
+                        .runner
+                        .waits_for_restart(reference)
+                        .map_err(|_| "shim_unavailable")?
+                {
+                    return Ok(json!({"blocks": [super::RESTART_PROMPT]}));
+                }
                 // A turn the person typed starts afresh: the last run's step limit is over.
                 self.final_steps
                     .lock()
@@ -3223,6 +3238,62 @@ mod tests {
         let answer = step(&endpoint_for(&f), &f).await;
         assert!(answer.get("refused").is_none(), "{answer}");
         assert_eq!(answer["managed"], true, "{answer}");
+    }
+
+    /// The runner's own prompt that resumes a cut step passes no pre-user hook while its
+    /// run waits for that step, since the plugin finds the prompt only by its exact text.
+    /// Typed text still passes the hooks meanwhile.
+    #[tokio::test]
+    async fn the_restart_prompt_passes_no_pre_user_hook_while_its_run_waits() {
+        let f = fixture();
+        f.runner.set_resume_after_restart(true);
+        let mc = Arc::new(crate::runner::test_providers::Mc::default());
+        let subscription = json!({"hook": "pre_user", "ops": ["prepend"],
+            "on_unavailable": "refuse", "budget_ms": 1500});
+        *mc.declaration.lock().unwrap() = Some(json!({"subscriptions": [subscription.clone()]}));
+        *mc.hook_answer.lock().unwrap() = Some(json!({"answer": "ops", "ops": [
+            {"op": "prepend", "block": 0, "text": "HOOKED: "}
+        ]}));
+        crate::runner::test_providers::attach_to_runner(&f.runner, &f.store, &mc);
+        let mut plan = crate::pi_head::open::tests::head_plan(false, false, false);
+        plan["step_transform_items"] = json!([{"provider": "magic-context", "params": {},
+            "subscriptions": [subscription]}]);
+        f.call(
+            &owner(),
+            "session.send",
+            json!({"prompt": "hello", "send_id": "first", "plan": plan}),
+        )
+        .await
+        .unwrap();
+        let reference = owner().session_ref().unwrap();
+        f.handover_finished(&reference).await;
+        f.observe(&reference).await;
+        let endpoint = endpoint_for(&f);
+        let pre_user = async |text: &str| {
+            let (status, answer) = endpoint
+                .exchange(
+                    endpoint.token(),
+                    PRE_USER,
+                    json!({"session_id": f.host.only(), "request_id": uuid::Uuid::new_v4(),
+                        "blocks": [text], "deadline_ms": 1000}),
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            answer["blocks"].clone()
+        };
+
+        f.runner
+            .seal_session_restart(&reference, "host_exited")
+            .await
+            .unwrap();
+        assert!(f.runner.waits_for_restart(&reference).unwrap());
+        let hooked = mc.calls_to("transform.hook").len();
+        assert_eq!(
+            pre_user(super::super::RESTART_PROMPT).await,
+            json!([super::super::RESTART_PROMPT])
+        );
+        assert_eq!(mc.calls_to("transform.hook").len(), hooked);
+        assert_eq!(pre_user("typed").await, json!(["HOOKED: typed"]));
     }
 
     #[tokio::test]
