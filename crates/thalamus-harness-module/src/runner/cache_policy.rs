@@ -243,9 +243,7 @@ pub(crate) fn check_send(
             Some(json!({ "field": FIELD })),
         ));
     }
-    let cache: Cache =
-        serde_json::from_value(value.clone()).map_err(|_| Refusal::invalid(FIELD))?;
-    cache::check_send(&cache).map_err(refusal)?;
+    let cache = cache::check_send_value(value).map_err(refusal)?;
     check_zone(&cache, "cache.hours.tz")?;
     Ok(Some(cache))
 }

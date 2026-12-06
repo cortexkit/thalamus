@@ -832,3 +832,31 @@ async fn a_run_start_answer_lists_the_runs_request() {
         .unwrap();
     assert_eq!(answer["cache"], policy);
 }
+
+/// A creating send's bad `cache.key` is refused naming `cache.key`, as a plan's names
+/// `plan.cache.key`: empty, too long, holding a space or a control byte, or not a string.
+#[tokio::test]
+async fn a_sends_bad_cache_key_is_refused_naming_the_key() {
+    let f = declared();
+    let long = "k".repeat(129);
+    for (n, key) in [
+        json!(""),
+        json!(long),
+        json!("a key"),
+        json!("a\u{1}b"),
+        json!(5),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let refused = f
+            .call(
+                &owner(),
+                "session.send",
+                cache_send(&format!("bad-key-{n}"), json!({"ttl": "long", "key": key})),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(refused_field(refused), "cache.key", "{key}");
+    }
+}
