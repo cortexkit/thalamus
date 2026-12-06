@@ -3,12 +3,15 @@
 //! Claude Code keeps only "Prompt is too long" of such a refusal (its `result` carries no
 //! count), but the runner and the session's compaction provider need the size the
 //! provider stated (`neutral::length_refusal`). So the gateway reads the body of every
-//! HTTP 400 the provider answers, which is a small JSON error, and passes it on to Claude
-//! Code byte for byte.
+//! HTTP 400 the provider answers (and, with media limits on, a media refusal's status),
+//! which is a small JSON error, and passes it on to Claude Code byte for byte. A body
+//! larger than the gateway reads is passed on whole and unread.
 
 use crate::neutral::media_refusal::{self, MediaRefusal};
-use bytes::Bytes;
-use http_body_util::{BodyExt, Full, Limited};
+use bytes::{Bytes, BytesMut};
+use futures_util::StreamExt;
+use http_body_util::{BodyExt, BodyStream, Full, StreamBody};
+use hyper::body::Frame;
 use hyper::{HeaderMap, Response, StatusCode};
 use std::sync::{Arc, Mutex};
 
@@ -100,15 +103,41 @@ pub(super) struct LimitRefusal {
 
 /// A provider's refusal as Claude Code gets it (the same bytes), the length
 /// message or a recognized media refusal. A recognized 400 can also be replayed.
+/// A body over `MOST` is no refusal the gateway recognizes: it goes on unread, with
+/// the provider's status and every byte, rather than being replaced by an error.
 pub(super) async fn limit_refusal(
     response: hyper::Response<hyper::body::Incoming>,
 ) -> Result<LimitRefusal, super::Refusal> {
-    let (parts, body) = response.into_parts();
-    let bytes = tokio::time::timeout(READ_FOR, Limited::new(body, MOST).collect())
-        .await
-        .map_err(|_| super::Refusal::upstream("the provider's refusal was not read in time"))?
-        .map_err(|_| super::Refusal::upstream("the provider's refusal could not be read"))?
-        .to_bytes();
+    let (parts, mut body) = response.into_parts();
+    let mut read = BytesMut::new();
+    let over = tokio::time::timeout(READ_FOR, async {
+        while let Some(frame) = body.frame().await {
+            let frame = frame.map_err(|_| {
+                super::Refusal::upstream("the provider's refusal could not be read")
+            })?;
+            if let Ok(data) = frame.into_data() {
+                read.extend_from_slice(&data);
+                if read.len() > MOST {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok::<bool, super::Refusal>(false)
+    })
+    .await
+    .map_err(|_| super::Refusal::upstream("the provider's refusal was not read in time"))??;
+    let bytes = read.freeze();
+    if over {
+        let head =
+            futures_util::stream::once(async move { Ok::<_, super::BoxError>(Frame::data(bytes)) });
+        let rest = BodyStream::new(body.map_err(|error| -> super::BoxError { Box::new(error) }));
+        return Ok(LimitRefusal {
+            response: Response::from_parts(parts, StreamBody::new(head.chain(rest)).boxed_unsync()),
+            length: None,
+            media: None,
+            replay: None,
+        });
+    }
     let media = if crate::runner::media_limits::ENABLED {
         media_refusal::parse(parts.status.as_u16(), &bytes)
     } else {

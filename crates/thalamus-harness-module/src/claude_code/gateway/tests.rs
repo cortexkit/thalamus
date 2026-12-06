@@ -1770,24 +1770,37 @@ async fn a_successful_answer_clears_the_held_400_of_its_run() {
     assert_eq!(rig.received(), 3);
 }
 
-#[cfg(not(feature = "test-support"))]
+/// A refusal body larger than the gateway reads is no refusal it recognizes: it still
+/// reaches Claude Code with the provider's status and every byte, whether or not media
+/// limits read the status (413), and for a 400 as much as for a 413.
 #[tokio::test]
-async fn media_limits_off_passes_a_413_through_without_buffering_it() {
-    let rig = rig().await;
-    let mut body = include_bytes!(
-        "../../../test-vectors/provider-media-refusals-v1/anthropic-request-bytes-413.json"
-    )
-    .to_vec();
-    // A body larger than the refusal reader accepts must still get through.
-    body.resize(1024 * 1024 + 1, b' ');
-    rig.provider.replies.lock().unwrap().push_back(Reply {
-        status: 413,
-        headers: vec![("content-type", "application/json".to_owned())],
-        body: body.clone(),
-    });
-    let answer = rig.send_captured(&main_requests()[0], |_| {}).await;
-    assert_eq!(answer.status.as_u16(), 413);
-    assert_eq!(answer.body, body);
+async fn a_refusal_over_the_read_bound_passes_through_whole() {
+    for (status, sample) in [
+        (
+            413,
+            &include_bytes!(
+                "../../../test-vectors/provider-media-refusals-v1/anthropic-request-bytes-413.json"
+            )[..],
+        ),
+        (
+            400,
+            &include_bytes!(
+                "../../../test-vectors/provider-media-refusals-v1/anthropic-count-400.json"
+            )[..],
+        ),
+    ] {
+        let rig = rig().await;
+        let mut body = sample.to_vec();
+        body.resize(1024 * 1024 + 1, b' ');
+        rig.provider.replies.lock().unwrap().push_back(Reply {
+            status,
+            headers: vec![("content-type", "application/json".to_owned())],
+            body: body.clone(),
+        });
+        let answer = rig.send_captured(&main_requests()[0], |_| {}).await;
+        assert_eq!(answer.status.as_u16(), status);
+        assert_eq!(answer.body, body);
+    }
 }
 
 #[tokio::test]
