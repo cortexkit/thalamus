@@ -2781,7 +2781,10 @@ async fn a_step_written_while_the_module_is_down_publishes_its_journal_facts_at_
     assert_eq!(hint.terminal_status, "completed");
     assert_eq!(
         hint.cache,
-        Some(cortexkit_role_llm_runner::cache::Report::explicit(300_000))
+        Some(
+            cortexkit_role_llm_runner::cache::Report::explicit(300_000)
+                .with_warming(cortexkit_role_llm_runner::cache::Warming::new(false))
+        )
     );
     rig.catch_up().await;
     assert_eq!(

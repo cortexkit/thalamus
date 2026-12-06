@@ -177,9 +177,13 @@ async fn claude_code_step_cache_ttl_comes_from_the_runs_frozen_request() {
         (
             "ttl-long",
             json!({"ttl": "long"}),
-            json!({"ttl_ms": 3_600_000}),
+            json!({"ttl_ms": 3_600_000, "warming": {"on": false}}),
         ),
-        ("ttl-default", Value::Null, json!({"ttl_ms": 300_000})),
+        (
+            "ttl-default",
+            Value::Null,
+            json!({"ttl_ms": 300_000, "warming": {"on": false}}),
+        ),
         ("ttl-none", json!({"ttl": "none"}), Value::Null),
     ] {
         let (f, publisher, key, run) = started().await;

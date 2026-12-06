@@ -1118,11 +1118,12 @@ impl Subject {
         // The published kit retains its main handle across cases. A case-end
         // observer stops it; the next case gets a fresh runner on the same
         // durable state rather than retaining the preceding case's idle hosts.
-        let events = self
-            .current_case
-            .lock()
-            .unwrap()
-            .starts_with("step_events_");
+        // Cases that observe step events need the bus subscriber started before their
+        // first send: the step-event cases and the cache step report.
+        let events = {
+            let case = self.current_case.lock().unwrap();
+            case.starts_with("step_events_") || case.as_str() == "cache_policy_step_report"
+        };
         if events && instance.state.events.lock().unwrap().is_none() {
             instance.state.stop(true);
         }

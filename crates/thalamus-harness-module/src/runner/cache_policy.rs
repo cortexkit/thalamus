@@ -114,25 +114,29 @@ impl State {
         session_ref: &str,
         request: Option<&Cache>,
     ) -> Option<Report> {
-        let mut report = claude_code_marker_ttl_ms(request.and_then(|cache| cache.ttl))
-            .map(Report::explicit)
-            .unwrap_or_default();
-        if request.is_some_and(|cache| cache.keep_warm() != KeepWarm::Off) {
-            let sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
-            report.warming = Some(
+        // A run that asks for no cache markers (`ttl: none`) reports no cache at all; a run
+        // that names no lifetime gets Claude Code's own 5-minute markers.
+        let mut report = Report::explicit(claude_code_marker_ttl_ms(
+            request.and_then(|cache| cache.ttl),
+        )?);
+        // A report always says whether warming is on for the session: on while the run's
+        // request asks for it and the gateway hasn't stopped, off (with no reason) when it
+        // asks for none.
+        report.warming = Some(
+            if request.is_some_and(|cache| cache.keep_warm() != KeepWarm::Off) {
+                let sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
                 match sessions.get(session_ref).and_then(Facts::current_stop) {
                     Some(stop) => Warming::stopped(stop.reason.clone()),
                     None => Warming::new(true),
-                },
-            );
-        }
+                }
+            } else {
+                Warming::new(false)
+            },
+        );
         // Stop reports accept arbitrary reasons, but the hint contract only accepts
         // its listed reasons. Keep the known off state without an unrecognized reason.
         if report.check() == Err("cache.warming.stop_reason") {
             report.warming.as_mut()?.stop_reason = None;
-        }
-        if report.ttl_ms.is_none() && report.warming.is_none() {
-            return None;
         }
         report.check().ok()?;
         Some(report)
