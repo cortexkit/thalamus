@@ -30,7 +30,7 @@ pub(super) fn native_adopt_case(case: &str) -> bool {
 pub(super) fn tag_photo_case(case: &str) -> bool {
     matches!(
         case,
-        "tag_read_person" | "tag_read_before_cut" | "tag_read_before_undo"
+        "tag_read_person" | "tag_read_before_cut" | "tag_read_before_undo" | "tag_read_unknown_tag"
     )
 }
 

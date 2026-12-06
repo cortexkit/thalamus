@@ -1409,6 +1409,14 @@ impl LlmRunnerSubject for Subject {
         if self.host == Host::Pi {
             return declared;
         }
+        if self.host == Host::ClaudeCode {
+            // The Claude Code host declares cache policy once it starts (its gateway
+            // applies each run's cache lifetime and warms), which the static description
+            // read above doesn't show; a session's live `role.describe` lists it.
+            declared.extend(advertised(&[
+                cortexkit_role_llm_runner::capabilities::CACHE_POLICY,
+            ]));
+        }
         // The run limits (step limit, output-token cap, no tools). The module declares
         // each one in `role.describe` only while it can enforce it, which needs its
         // compaction service's step hook; that service runs in this rig. Each case also
