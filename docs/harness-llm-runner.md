@@ -78,7 +78,7 @@ operation outside the llm-runner contract (see
 [Moving a head to Broca](#moving-a-head-to-broca-sessionexport)). `thalamus-harness` adds
 `cache_policy` to an OpenCode 2 or Pi session's capabilities only while its configuration
 lists, for that host, a provider whose auth plugin reads the policy, which none does by
-default (see
+default, and to every Claude Code session's capabilities while its host runs (see
 [Session cache policy](#session-cache-policy-cache_policy)). It adds `restart_survival`
 for a session whose host is kept across a module restart: an OpenCode 2 session or a
 hosted Pi head, while the module's `carry_containment` setting is on (the setting that
