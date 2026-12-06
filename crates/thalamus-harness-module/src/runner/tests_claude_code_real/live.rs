@@ -150,7 +150,10 @@ async fn real_claude_code_a_two_step_turn_publishes_a_step_hint_per_step() {
         );
         assert_eq!(
             hint.cache,
-            Some(cortexkit_role_llm_runner::cache::Report::explicit(300_000))
+            Some(
+                cortexkit_role_llm_runner::cache::Report::explicit(300_000)
+                    .with_warming(cortexkit_role_llm_runner::cache::Warming::new(false))
+            )
         );
         assert_eq!(hint.reasoning_included_in_output, Some(true));
     }
@@ -291,7 +294,10 @@ async fn real_claude_code_a_failed_step_publishes_a_failed_hint() {
     assert!(0 < hint.started_at_ms && hint.started_at_ms <= hint.finished_at_ms);
     assert_eq!(
         hint.cache,
-        Some(cortexkit_role_llm_runner::cache::Report::explicit(300_000))
+        Some(
+            cortexkit_role_llm_runner::cache::Report::explicit(300_000)
+                .with_warming(cortexkit_role_llm_runner::cache::Warming::new(false))
+        )
     );
     assert_eq!((hint.input_tokens, hint.output_tokens), (None, None));
 }
