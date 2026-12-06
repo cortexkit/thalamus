@@ -133,6 +133,7 @@ impl Daemon {
             Some(
                 &[
                     DRAIN_DAEMON_SHUTDOWN_CAPABILITY.to_owned(),
+                    DRAIN_DAEMON_SHUTDOWN_V2_CAPABILITY.to_owned(),
                     LIVE_UPGRADE_CAPABILITY.to_owned()
                 ][..]
             )

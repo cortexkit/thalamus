@@ -708,9 +708,11 @@ impl HeadTools {
             // This token belongs to the call, not the host's execute/wait request or
             // the answer kept around in case the host has not collected it yet.
             drop(move_activity);
-            dispatch_guard.finished(crate::runner::shutdown_tools::known(&result), false);
+            let known = crate::runner::shutdown_tools::known(&result);
             let _ = settled.send(Some(json!({"result": result})));
             late_ready.notify_one();
+            // Make the answer available before the shutdown wait can report readiness.
+            dispatch_guard.finished(known, false);
             // The host collects the answer with its next request; one it never asks for
             // again is dropped after a while, unless the key now names a newer call.
             tokio::time::sleep(UNCOLLECTED).await;

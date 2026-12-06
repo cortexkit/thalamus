@@ -165,7 +165,7 @@ rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", 
 # where the workflow disagrees with this table, or where the daemon source at this
 # commit lacks a linked subc crate or declares an older version of it than Cargo.lock.
 #
-# The daemon at this commit is subc-daemon 0.57.3. Since 0.41.0 it carries a module's
+# The daemon at this commit is subc-daemon 0.57.6. Since 0.41.0 it carries a module's
 # containment (its process group and the hosted processes in it)
 # across a restart when `subc.jsonc` sets `carry_containment` for it, and sends
 # `module.draining {reason, deadline_ms}` before every stop. The module's own
@@ -174,15 +174,16 @@ rustls = { version = "0.23", default-features = false, features = ["aws-lc-rs", 
 # in-place upgrade also resumes a module that carries its containment without a cgroup,
 # as every macOS module does; the in-place upgrade test with carry on needs that.
 # Since 0.56.23, opt-in modules receive `daemon_shutdown` instead of `restart` at
-# a daemon-wide cut inside a declared shutdown window.
+# a daemon-wide cut inside a declared shutdown window. Since 0.57.6, v2 modules can
+# settle tool calls before the daemon closes forwarding admission.
 # `subc-daemon` below records the version beside the commit; move both together. The
 # daemon's `place-module.sh --terminal` stops a module and everything in
 # its containment before it places a new build: the way a rollback to a build from
 # before the containment change is placed.
 [workspace.metadata.subc-test-daemon]
 repository = "cortexkit/subconscious"
-rev = "3f2dc8f0286809a23a1aa1283fc48b0a5ad85703"
-subc-daemon = "0.57.3"
+rev = "818f7ff6c9a225494efa50147fcc51f14417ae2f"
+subc-daemon = "0.57.6"
 
 # The production build this line's first card (a staged executable/configuration
 # deployment) rolls back to. Update when production moves; the ancestry boundary,

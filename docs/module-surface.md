@@ -128,19 +128,25 @@ as they are: the module neither seals those runs nor stops those hosts. Only Cla
 Code's active runs end `interrupted`/`runner_shutdown`, and each `claude` is stopped. A
 restart that fails the check, every other reason, an unknown one, and a control
 connection that closes with no notice seal every active run as cut and then stop every
-host, within 20 seconds of the end of the control connection. On a `daemon_shutdown`
-notice (from a daemon that supports `drain-daemon-shutdown/v1`), the module first refuses
-new plan tool calls as not run. It gives running calls a bounded chance to finish and
-tries to hand back eligible calls that are still running, if their routes permit it.
+host. The module gives this stop at most 20 seconds from the end of the control
+connection; on daemon shutdown the daemon may signal a child sooner (29 seconds from
+the start of the drain). The module declares `drain-daemon-shutdown/v2` and v1. On a
+`daemon_shutdown` notice it refuses new plan tool calls as not run and gives running
+calls a bounded chance to finish. With `accepting: true`, provider routes stay open for
+up to 20 seconds. Near the deadline the module tries to hand back eligible calls that
+are still running. It sends `module.drain_ready` on the daemon control channel
+(channel 0) once no call is still running, or when its wind-down budget ends. A v1
+notice has only the ordinary drain window; the module tries to settle calls as before
+and sends no `module.drain_ready`.
 A hand-back is the call's interim result; its real result arrives through the provider's
 late-results feed. A cut run can resume when the host recorded its tool results in its own history.
 An unknown outcome or a result the runner stored but the host couldn't journal keeps
 the run `interrupted`. After sealing the runs, the hosted Pi heads and the shared
 OpenCode 2 servers are asked to stop at the same time, so one that does not answer cannot
-use up another's opportunity to stop. The deadline a drain notice names is not that limit: it is
-how long the daemon waits for the module's routes to go quiet before it ends the
-connection. At the next start, a carried host that is now disabled is stopped through
-its holder, ending its runs `interrupted`/`runner_shutdown` and accepting no new sends.
+use up another's opportunity to stop. The deadline a drain notice names is for the
+daemon's wait, not the module's stop. At the next start, a carried host that is now
+disabled is stopped through its holder, ending its runs `interrupted`/`runner_shutdown`
+and accepting no new sends.
 A change to a carried host's loaded plugin or loader folder replaces it at once.
 Changed launch settings generally drain and replace it; a sign-in-only OpenCode 2
 update can apply in place after a trial launch, as described in the [placement

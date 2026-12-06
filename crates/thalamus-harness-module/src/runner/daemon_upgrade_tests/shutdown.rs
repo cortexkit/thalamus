@@ -6,16 +6,172 @@ use tokio::time::Instant;
 
 const BUDGET: Duration = Duration::from_secs(2);
 
+struct ShutdownLink {
+    daemon: tokio::io::DuplexStream,
+    replies: tokio::sync::mpsc::Receiver<subc_protocol::Frame>,
+    control: tokio::task::JoinHandle<Result<(), crate::Error>>,
+    drain: Arc<crate::drain::Drain>,
+}
+
+impl ShutdownLink {
+    async fn new(rig: Option<&CallRig>, accepting: Option<bool>, budget: Duration) -> Self {
+        use subc_protocol::{Flags, Frame, FrameType, Priority};
+        let drain = Arc::new(crate::drain::Drain::default());
+        if let Some(rig) = rig {
+            drain.set_runner(&rig.fixture.runner);
+        }
+        let (mut module, mut daemon) = tokio::io::duplex(8192);
+        let (tx, replies) = tokio::sync::mpsc::channel(8);
+        let control = tokio::spawn({
+            let drain = drain.clone();
+            async move {
+                let (_serving, watch) = tokio::sync::watch::channel(crate::wire::Serving::Starting);
+                crate::wire::serve_from(&mut module, &tx, Arc::default(), watch, &drain, None, None)
+                    .await
+            }
+        });
+        let mut notice = json!({
+            "op":"module.draining", "reason":"daemon_shutdown",
+            "deadline_ms": crate::now().0 + budget.as_millis() as u64,
+        });
+        if let Some(accepting) = accepting {
+            notice["accepting"] = json!(accepting);
+        }
+        let frame = Frame::build(
+            FrameType::Push,
+            Flags::new(false, Priority::Passive, false),
+            0,
+            0,
+            0,
+            serde_json::to_vec(&notice).unwrap(),
+        )
+        .unwrap();
+        subc_transport::write_frame(&mut daemon, &frame)
+            .await
+            .unwrap();
+        tokio::time::timeout(BUDGET, drain.draining())
+            .await
+            .unwrap();
+        Self {
+            daemon,
+            replies,
+            control,
+            drain,
+        }
+    }
+
+    async fn expect_ready(&mut self, within: Duration) {
+        use subc_protocol::{session::ModuleDrainReady, FrameType};
+        let frame = tokio::time::timeout(within, self.replies.recv())
+            .await
+            .expect("daemon shutdown did not send drain_ready before the expected time")
+            .expect("control reader exited before drain_ready");
+        assert_eq!(frame.header.ty, FrameType::Request);
+        assert_eq!((frame.header.channel, frame.header.epoch), (0, 0));
+        assert_ne!(frame.header.corr, 0);
+        assert_eq!(
+            serde_json::from_slice::<ModuleDrainReady>(&frame.body).unwrap(),
+            ModuleDrainReady::Ready {}
+        );
+    }
+
+    async fn expect_waiting(&mut self, duration: Duration) {
+        assert!(
+            tokio::time::timeout(duration, self.replies.recv())
+                .await
+                .is_err(),
+            "daemon shutdown sent readiness before the calls settled or their budget ended"
+        );
+    }
+
+    async fn disconnect(self) {
+        drop(self.daemon);
+        self.control.await.unwrap().unwrap();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn daemon_shutdown_v2_acknowledges_immediately_without_a_runner() {
+    let mut link = ShutdownLink::new(None, Some(true), Duration::from_secs(20)).await;
+    link.expect_ready(Duration::from_millis(50)).await;
+    link.disconnect().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn daemon_shutdown_v2_acknowledges_after_the_last_running_call_settles() {
+    let rig = CallRig::new(ExecutionMode::Mutating, false).await;
+    let call = rig.start(true).await;
+    let mut link = ShutdownLink::new(Some(&rig), Some(true), Duration::from_secs(20)).await;
+    // The provider stays reachable past the original daemon drain window (2.5 s).
+    link.expect_waiting(Duration::from_secs(4)).await;
+    assert_eq!(rig.record().state, CallState::Dispatched);
+    rig.release();
+    link.expect_ready(Duration::from_millis(50)).await;
+    assert_eq!(rig.record().state, CallState::Done);
+    assert_eq!(call.await.unwrap()["result"]["outcome"], "completed");
+    link.disconnect().await;
+    rig.fixture.runner.shutdown().await.unwrap();
+    assert_eq!(rig.record().outcome.unwrap()["outcome"], "completed");
+    assert_eq!(rig.sent_keys(), [KEY]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn daemon_shutdown_v2_acknowledges_after_a_route_is_lost() {
+    let rig = CallRig::new(ExecutionMode::Mutating, false).await;
+    let call = rig.start(true).await;
+    let mut link = ShutdownLink::new(Some(&rig), Some(true), Duration::from_secs(20)).await;
+    link.expect_waiting(Duration::from_millis(20)).await;
+    // The provider task outlives its caller. Stop the host from polling for an
+    // answer so the paused clock can reach the timeout if readiness never arrives.
+    call.abort();
+    assert!(call.await.unwrap_err().is_cancelled());
+    rig.errors([route_ended()]);
+    rig.release();
+    link.expect_ready(Duration::from_millis(50)).await;
+    assert_eq!(rig.record().state, CallState::Dispatched);
+    link.disconnect().await;
+    rig.fixture.runner.shutdown().await.unwrap();
+    assert_eq!(rig.record().state, CallState::Unknown);
+}
+
+#[tokio::test(start_paused = true)]
+async fn daemon_shutdown_v2_acknowledges_at_its_bound_with_a_call_open() {
+    let rig = CallRig::new(ExecutionMode::Mutating, false).await;
+    let call = rig.start(true).await;
+    let mut link = ShutdownLink::new(Some(&rig), Some(true), BUDGET).await;
+    link.expect_waiting(Duration::from_millis(1800)).await;
+    link.expect_ready(Duration::from_millis(200)).await;
+    assert_eq!(rig.record().state, CallState::Dispatched);
+    link.disconnect().await;
+    rig.fixture.runner.shutdown().await.unwrap();
+    assert_eq!(rig.record().state, CallState::Unknown);
+    call.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn daemon_shutdown_v1_still_fences_and_settles_without_sending_readiness() {
+    let rig = CallRig::new(ExecutionMode::Mutating, false).await;
+    let call = rig.start(true).await;
+    let mut link = ShutdownLink::new(Some(&rig), None, BUDGET).await;
+    assert!(rig.fixture.runner.daemon_shutdown_fenced());
+    assert!(!link.drain.notice().unwrap().accepting_shutdown());
+    rig.release();
+    assert_eq!(call.await.unwrap()["result"]["outcome"], "completed");
+    assert_eq!(rig.record().state, CallState::Done);
+    link.expect_waiting(BUDGET).await;
+    link.disconnect().await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn daemon_shutdown_notice_refuses_new_plan_tools_as_not_run() {
     let rig = CallRig::new(ExecutionMode::Mutating, false).await;
     let drain = crate::drain::Drain::default();
     drain.set_runner(&rig.fixture.runner);
-    let _control = drain.connection();
-    drain.on_draining(
-        RouteCloseReason::from_wire("daemon_shutdown"),
-        SystemTime::now() + BUDGET,
-    );
+    drain.on_draining(crate::drain::Notice {
+        reason: RouteCloseReason::DaemonShutdown,
+        deadline: SystemTime::now() + BUDGET,
+        accepting: false,
+    });
     rig.release();
     let answer = rig
         .tools

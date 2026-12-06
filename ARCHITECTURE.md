@@ -499,17 +499,22 @@ the [data model](docs/data-model.md) and [deploy and roll back](docs/deploy-and-
   step from the stored records, without the half-written reply. It ends `interrupted`
   instead when a tool call's outcome is unknown, when the same step is
   cut a third time (`restart_loop`) or after an hour's wait (`restart_expired`), and
-  `cancelled` when its owner had asked to cancel it. Either way the stop ends
-  within 20 s of the end of the control connection, whatever deadline the notice named
-  (that deadline is how long the daemon waits for the module's routes to go quiet); then the
+  `cancelled` when its owner had asked to cancel it. Either way the module gives the
+  stop at most 20 s from the end of the control connection, whatever deadline the notice
+  named (that deadline bounds the daemon's wait in that phase of the drain); then the
   ledger is swept again (as at a start for a stop that keeps the hosts, every in-flight
   delivery otherwise) and high-water closed. A daemon shutdown or any other terminal end
   kills the whole containment, holders and hosts included, even when the module itself
-  is gone. This module opts in to `drain-daemon-shutdown/v1`. On `daemon_shutdown` it
-  refuses new plan tool calls as not run, lets running calls finish until shortly before
-  the notice deadline, and asks providers on reachable routes to hand back any remaining
-  eligible calls. A hand-back records the interim answer and takes the real result from
-  the late-results feed. A tool call the daemon cuts off without an answer remains unknown.
+  is gone. This module declares `drain-daemon-shutdown/v2` and keeps v1 for older
+  daemons. On an accepting `daemon_shutdown` notice, the daemon keeps provider routes
+  open for up to 20 s. The module refuses new plan tool calls as not run, lets running
+  calls finish, and shortly before the deadline asks providers to hand back eligible
+  calls that are still running. It sends `module.drain_ready` on the daemon control
+  channel (channel 0) as soon as no call is still running, or when its wind-down budget
+  ends. With a v1 notice the module uses the same fence and settlement rules, but
+  has only the ordinary drain window and sends no readiness request. A hand-back
+  records the interim answer and takes the real result from the late-results feed.
+  A tool call the daemon cuts off without an answer remains unknown.
   A cut run resumes only if the host's own history contains the result of every dispatched
   call. A result stored by the runner but not recorded by the host is kept, but the run
   stays interrupted: replay without the result could repeat the tool. Older daemons can

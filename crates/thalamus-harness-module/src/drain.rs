@@ -1,13 +1,12 @@
 //! What a stop does to this module's hosts and runs, decided from the daemon's drain
 //! notice.
 //!
-//! Before every stop the daemon sends `module.draining {reason, deadline_ms}` on the
+//! Before a graceful stop the daemon sends `module.draining` on the
 //! control connection. subc-client-rs hands that notice to `ModuleHandler::on_draining`,
 //! but this module serves its control connection with its own frame loop
 //! ([`crate::wire::serve_with_runner`]), which never runs the SDK's handler. So the loop
 //! decodes the notice with [`decode`], which maps the reason with the SDK's own
-//! [`RouteCloseReason::from_wire`], and hands it to [`Drain::on_draining`], which takes
-//! the same arguments as `ModuleHandler::on_draining`.
+//! [`RouteCloseReason::from_wire`], and hands it to [`Drain::on_draining`].
 //!
 //! When the control connection ends, the notice and the module's `carry_containment`
 //! setting ([`crate::settings::Settings::carry_containment`]) pick one of two stop rows
@@ -22,12 +21,12 @@
 //!   stopped.
 //!
 //! A `daemon_shutdown` notice closes plan-tool admission immediately and gives tools
-//! already out a bounded chance to answer before the control connection ends.
+//! already out a bounded chance to answer before the control connection ends. An
+//! accepting shutdown notice keeps provider routes open and asks for `module.drain_ready`.
 //!
-//! Either row must finish by [`stop_deadline`]: [`STOP_BOUND`] after the control
-//! connection ended, whether or not a notice came. The notice's `deadline_ms` is not that
-//! time. It says how long the daemon waits for this module's routes to go quiet before it
-//! ends the connection, and the time the daemon gives the module to exit starts only then.
+//! Either row uses [`stop_deadline`]: [`STOP_BOUND`] after the control connection ended,
+//! whether or not a notice came. The notice's `deadline_ms` bounds the daemon's wait
+//! during that phase of the drain, not the module's stop after disconnect.
 
 use crate::runner::Runner;
 use std::sync::{Arc, Mutex, Weak};
@@ -35,27 +34,24 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use subc_client_rs::RouteCloseReason;
 use tokio::time::Instant;
 
-/// How long a stop may take to seal its runs and stop its hosts, from the end of the
-/// control connection. It is shorter than the daemon's shortest wait for the module to
-/// exit, so the stop's last writes are made before the daemon kills the module's process
-/// group: the daemon waits its drain budget (30 s unless configured) after the GOODBYE of
-/// a single module's stop or restart, and 25 s after it closed the connections at its own
-/// shutdown.
+/// How long the module gives itself to seal its runs and stop its hosts, from the end
+/// of the control connection. During daemon-wide shutdown the daemon can signal the
+/// module sooner: it measures its bound from the start of the drain.
 pub(crate) const STOP_BOUND: Duration = Duration::from_secs(20);
 
 /// The `op` of the daemon's drain notice, as `subc_protocol::session::ModuleControlCommand`
 /// spells it.
 const DRAINING_OP: &str = "module.draining";
 
-/// One drain notice, in the form `ModuleHandler::on_draining` receives it.
+/// One drain notice from the control connection.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Notice {
     pub reason: RouteCloseReason,
-    /// The wall-clock time until which the daemon waits for this module's routes to go
-    /// quiet. After it, or as soon as they are quiet, the daemon ends the control
-    /// connection. It is not the time by which the module must have exited
-    /// ([`stop_deadline`]).
+    /// The wall-clock ceiling for the phase this notice starts. An accepting notice
+    /// ends its wait at readiness or this deadline before the daemon drains forwarding.
+    /// The deadline does not bound the module's stop ([`stop_deadline`]).
     pub deadline: SystemTime,
+    pub accepting: bool,
 }
 
 /// The drain notice in a channel-0 push body, or `None` when the push is something else
@@ -72,7 +68,14 @@ pub(crate) fn decode(body: &[u8]) -> Option<Notice> {
     Some(Notice {
         reason: RouteCloseReason::from_wire(body.get("reason")?.as_str()?),
         deadline: deadline_of(body.get("deadline_ms")?.as_u64()?),
+        accepting: body.get("accepting").and_then(serde_json::Value::as_bool) == Some(true),
     })
+}
+
+impl Notice {
+    pub(crate) fn accepting_shutdown(&self) -> bool {
+        self.reason == RouteCloseReason::DaemonShutdown && self.accepting
+    }
 }
 
 /// `deadline_ms`, absolute Unix milliseconds, as a wall-clock time. A value this
@@ -142,9 +145,8 @@ pub(crate) fn row_checked(
 /// When a stop must be done: [`STOP_BOUND`] after `now`, the end of the control
 /// connection.
 ///
-/// The drain notice's deadline plays no part. The daemon ends the connection at that
-/// deadline, or a little before it, so a stop bounded by it would have no time left: its
-/// runs would stay unsealed and its hosts would be left to their holders.
+/// A drain notice sets a deadline for the daemon's wait, not for sealing runs and
+/// stopping hosts after the connection ends.
 pub(crate) fn stop_deadline(now: Instant) -> Instant {
     now + STOP_BOUND
 }
@@ -162,47 +164,14 @@ pub(crate) struct Drain {
 struct State {
     notice: Option<Notice>,
     runner: Weak<Runner>,
-    connected: bool,
-    settling: Option<tokio::task::JoinHandle<crate::runner::shutdown_tools::Counts>>,
 }
 
 impl State {
-    fn settle_shutdown(&mut self) {
-        let Some(notice) = self
-            .notice
+    fn fence_shutdown(&self) -> Option<crate::runner::shutdown_tools::Settle> {
+        self.notice
             .as_ref()
-            .filter(|n| n.reason == RouteCloseReason::DaemonShutdown)
-        else {
-            return;
-        };
-        let Some(settle) = self
-            .runner
-            .upgrade()
-            .and_then(|runner| runner.begin_daemon_shutdown())
-        else {
-            return;
-        };
-        if self.connected {
-            let remaining = notice
-                .deadline
-                .duration_since(SystemTime::now())
-                .unwrap_or_default();
-            let deadline = Instant::now() + remaining.min(STOP_BOUND);
-            self.settling = Some(tokio::spawn(async move { settle.until(deadline).await }));
-        }
-    }
-}
-
-/// If the daemon stops waiting early, the reader ends without waiting on any yield.
-pub(crate) struct ControlConnection<'a>(&'a Drain);
-
-impl Drop for ControlConnection<'_> {
-    fn drop(&mut self) {
-        let mut state = self.0.state.lock().unwrap_or_else(|p| p.into_inner());
-        state.connected = false;
-        if let Some(task) = state.settling.take() {
-            task.abort();
-        }
+            .filter(|n| n.reason == RouteCloseReason::DaemonShutdown)?;
+        self.runner.upgrade()?.begin_daemon_shutdown()
     }
 }
 
@@ -216,37 +185,34 @@ impl Default for Drain {
 }
 
 impl Drain {
-    pub(crate) fn connection(&self) -> ControlConnection<'_> {
-        self.state
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .connected = true;
-        ControlConnection(self)
-    }
-
     /// Attach the runner before a held host can send it calls, even while the module's
     /// published runner surface is still starting. A notice may have arrived first.
     pub(crate) fn set_runner(&self, runner: &Arc<Runner>) {
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         state.runner = Arc::downgrade(runner);
-        state.settle_shutdown();
+        // A notice before the runner was attached had no calls to wait for.
+        state.fence_shutdown();
     }
 
-    /// The daemon has started draining this module, for `reason`, and waits until
-    /// `deadline` at most for its routes to go quiet: this module's counterpart of
-    /// `ModuleHandler::on_draining`. A daemon shutdown fences new tool calls now and
-    /// settles existing calls in parallel with the control reader. The stop itself runs
+    /// Record the notice and fence new tool calls on daemon shutdown. The caller waits
+    /// for the returned settlement alongside the control reader. The stop itself runs
     /// after the control connection ends. A later notice replaces an earlier one.
-    pub(crate) fn on_draining(&self, reason: RouteCloseReason, deadline: SystemTime) {
-        let remaining = deadline
+    pub(crate) fn on_draining(
+        &self,
+        notice: Notice,
+    ) -> Option<crate::runner::shutdown_tools::Settle> {
+        let remaining = notice
+            .deadline
             .duration_since(SystemTime::now())
             .unwrap_or_default();
         let routes_wait_ms = remaining.as_millis();
-        tracing::info!(target: "lifecycle", ?reason, routes_wait_ms, "the daemon is draining this module");
+        tracing::info!(target: "lifecycle", reason = ?notice.reason, notice.accepting, routes_wait_ms,
+            "the daemon is draining this module");
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        state.notice = Some(Notice { reason, deadline });
-        state.settle_shutdown();
+        state.notice = Some(notice);
+        let settlement = state.fence_shutdown();
         self.noticed.send_replace(true);
+        settlement
     }
 
     /// Once the daemon has sent a drain notice.

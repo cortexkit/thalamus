@@ -592,10 +592,11 @@ async fn a_drain_while_refused_ends_the_start_without_opening_the_store() {
     .await
     .expect("the start was never refused")
     .unwrap();
-    drain.on_draining(
-        subc_client_rs::RouteCloseReason::from_wire("disable"),
-        std::time::SystemTime::now() + Duration::from_secs(5),
-    );
+    drain.on_draining(crate::drain::Notice {
+        reason: subc_client_rs::RouteCloseReason::Disable,
+        deadline: std::time::SystemTime::now() + Duration::from_secs(5),
+        accepting: false,
+    });
     let ended = tokio::time::timeout(Duration::from_secs(5), started)
         .await
         .expect("the drain didn't end the refused start")

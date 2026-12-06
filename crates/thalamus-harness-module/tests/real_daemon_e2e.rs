@@ -481,6 +481,10 @@ async fn daemon_handshake(#[cfg_attr(not(unix), allow(unused_variables))] shutdo
                 drained.iter().any(|line| line.contains("DaemonShutdown")),
                 "the opted-in module did not receive daemon_shutdown; notices: {drained:?}"
             );
+            assert!(
+                logs.contains("daemon acknowledged shutdown readiness"),
+                "the daemon did not acknowledge drain_ready for the idle harness; notices: {drained:?}"
+            );
             return;
         }
         // Kill only the daemon; killing its group would also kill the module.

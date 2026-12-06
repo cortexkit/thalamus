@@ -41,6 +41,12 @@ const MAX_REQUEST_BYTES: usize = 64 * 1024;
 /// apply to runner operations.
 pub(crate) const RUNNER_FRAME_LIMIT: usize = cortexkit_role_llm_runner::TRANSPORT_FRAME_LIMIT;
 const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
+// Matches subc-protocol 0.39.6's DRAIN_DAEMON_SHUTDOWN_V2_CAPABILITY.
+const DRAIN_DAEMON_SHUTDOWN_V2_CAPABILITY: &str = "drain-daemon-shutdown/v2";
+// The config requests use 2–4 and consumer claims start at 1 << 63.
+const DRAIN_READY_CORR: u64 = 5;
+// Leave time to send readiness after the tool budget ends, before the daemon ends its wait.
+const DRAIN_READY_MARGIN: Duration = Duration::from_millis(100);
 
 pub fn manifest(nonce: Option<subc_os::LaunchNonceSource>) -> ModuleManifest {
     manifest_with_harnesses(nonce, ROUTED_HARNESSES)
@@ -376,7 +382,10 @@ async fn handshake_manifest<S: AsyncRead + AsyncWrite + Unpin>(
         config_gate::SCHEMA_OP.into(),
         subc_protocol::config::CONFIG_REVIEW_OP.into(),
     ];
-    let mut capabilities = vec![subc_protocol::session::DRAIN_DAEMON_SHUTDOWN_CAPABILITY.into()];
+    let mut capabilities = vec![
+        subc_protocol::session::DRAIN_DAEMON_SHUTDOWN_CAPABILITY.into(),
+        DRAIN_DAEMON_SHUTDOWN_V2_CAPABILITY.into(),
+    ];
     if upgrade::LIVE_UPGRADE {
         capabilities.push(subc_protocol::session::LIVE_UPGRADE_CAPABILITY.into());
     }
@@ -1928,6 +1937,24 @@ pub(crate) async fn send(tx: &mpsc::Sender<Frame>, frame: Frame) -> Result<(), E
     Ok(())
 }
 
+// Match ModuleHandle::drain_ready on the registration stream this module owns.
+async fn send_drain_ready(tx: &mpsc::Sender<Frame>, version: u8) -> Result<(), Error> {
+    let body = serde_json::to_vec(&subc_protocol::session::ModuleDrainReady::Ready {})?;
+    send(
+        tx,
+        Frame::build_with_version(
+            version,
+            FrameType::Request,
+            flags(),
+            0,
+            0,
+            DRAIN_READY_CORR,
+            body,
+        )?,
+    )
+    .await
+}
+
 /// Serve control requests only, with no runner: what a start whose store didn't open
 /// serves, and what tests of the control surface use.
 pub async fn serve<R: AsyncRead + Unpin>(
@@ -2084,8 +2111,9 @@ async fn serve_control<R: AsyncRead + Unpin>(
     config_replies: Option<&config_gate::Replies>,
     #[cfg(not(windows))] upgrade: Option<&upgrade::Notice>,
 ) -> Result<(), Error> {
-    let _end_control = drain.connection();
     let _close_claims = registration::CloseClaims(claims.clone());
+    let mut shutdown_jobs = tokio::task::JoinSet::new();
+    let mut ready_requested = false;
     let mut subscriptions =
         std::collections::HashMap::<(u16, u32, u64), tokio::task::AbortHandle>::new();
     let mut runner_jobs = tokio::task::JoinSet::new();
@@ -2129,9 +2157,33 @@ async fn serve_control<R: AsyncRead + Unpin>(
                     // The daemon is about to stop this module; what the stop does to the
                     // hosts and runs is decided from this notice once the connection ends.
                     if let Some(notice) = crate::drain::decode(&frame.body) {
-                        drain.on_draining(notice.reason, notice.deadline);
+                        let ready = notice.accepting_shutdown() && !ready_requested;
+                        let budget = notice.deadline.duration_since(std::time::SystemTime::now())
+                            .unwrap_or_default().min(crate::drain::STOP_BOUND);
+                        let deadline = tokio::time::Instant::now() + if ready {
+                            budget.saturating_sub(DRAIN_READY_MARGIN)
+                        } else {
+                            budget
+                        };
+                        let settle = drain.on_draining(notice);
                         if let Serving::Ready { runner, .. } = &*serving.borrow() {
                             runner.close_steer_replays();
+                        }
+                        if settle.is_some() || ready {
+                            ready_requested |= ready;
+                            let (tx, ver) = (tx.clone(), frame.header.ver);
+                            shutdown_jobs.spawn(async move {
+                                if let Some(settle) = settle {
+                                    // A lost route can leave an unknown outcome after its task ends.
+                                    // Waiting longer cannot settle that call; the cut seal handles it.
+                                    settle.until(deadline).await;
+                                }
+                                if ready {
+                                    if let Err(error) = send_drain_ready(&tx, ver).await {
+                                        tracing::warn!(target: "lifecycle", %error, "could not send shutdown readiness");
+                                    }
+                                }
+                            });
                         }
                         continue;
                     }
@@ -2244,6 +2296,18 @@ async fn serve_control<R: AsyncRead + Unpin>(
                     let response =
                         response.or_else(|e| error(&frame, "invalid_request", &e.to_string()));
                     send(tx, response?).await?;
+                }
+                FrameType::Response | FrameType::Error
+                    if ready_requested && frame.header.channel == 0 && frame.header.epoch == 0
+                        && frame.header.corr == DRAIN_READY_CORR =>
+                {
+                    if frame.header.ty == FrameType::Response &&
+                        serde_json::from_slice::<subc_protocol::session::ModuleDrainReady>(&frame.body).is_ok()
+                    {
+                        tracing::info!(target: "lifecycle", "daemon acknowledged shutdown readiness");
+                    } else {
+                        tracing::warn!(target: "lifecycle", "daemon did not acknowledge shutdown readiness");
+                    }
                 }
                 FrameType::Request => {
                     let binding = routes

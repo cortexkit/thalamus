@@ -53,7 +53,7 @@ fn notice_body(reason: ProtocolReason, deadline_ms: u64) -> Vec<u8> {
     .unwrap()
 }
 
-/// The bound stays under the 25 s the daemon waits for a module at its own shutdown.
+/// Bound the module's own stop after the control connection ends.
 #[test]
 fn the_stop_bound_is_20_seconds() {
     assert_eq!(STOP_BOUND, Duration::from_secs(20));
@@ -124,6 +124,7 @@ fn daemon_shutdown_notice_decodes_and_stops_even_carried_hosts() {
         notice.deadline,
         UNIX_EPOCH + Duration::from_millis(1_800_000_000_123)
     );
+    assert!(!notice.accepting_shutdown());
     assert_eq!(row(Some(&notice.reason), true), Row::StopHosts);
 }
 
@@ -165,9 +166,8 @@ fn other_pushes_are_not_drain_notices() {
     }
 }
 
-/// A stop has [`STOP_BOUND`] from the end of the control connection. No drain notice is
-/// asked: the daemon ends the connection at the notice's deadline (2.5 s after the notice
-/// at its own shutdown), so a stop bounded by that deadline would have no time.
+/// A stop uses [`STOP_BOUND`] from the end of the control connection, regardless of
+/// when the daemon's drain notice said it would finish waiting.
 #[test]
 fn a_stop_has_the_stop_bound_from_the_end_of_the_connection() {
     let now = Instant::now();
@@ -180,15 +180,19 @@ async fn a_later_notice_replaces_an_earlier_one() {
     assert_eq!(drain.notice(), None);
     let first = UNIX_EPOCH + Duration::from_secs(10);
     let second = UNIX_EPOCH + Duration::from_secs(20);
-    drain.on_draining(RouteCloseReason::Restart, first);
-    drain.on_draining(RouteCloseReason::Disable, second);
-    assert_eq!(
-        drain.notice(),
-        Some(Notice {
-            reason: RouteCloseReason::Disable,
-            deadline: second,
-        })
-    );
+    let first = Notice {
+        reason: RouteCloseReason::Restart,
+        deadline: first,
+        accepting: false,
+    };
+    let second = Notice {
+        reason: RouteCloseReason::Disable,
+        deadline: second,
+        accepting: false,
+    };
+    drain.on_draining(first);
+    drain.on_draining(second.clone());
+    assert_eq!(drain.notice(), Some(second));
 }
 
 /// The control loop hands a drain notice to [`Drain::on_draining`] and keeps serving:
@@ -249,6 +253,7 @@ async fn the_control_loop_records_the_drain_notice_and_serves_on_to_goodbye() {
         Some(Notice {
             reason: RouteCloseReason::Restart,
             deadline: UNIX_EPOCH + Duration::from_millis(deadline_ms),
+            accepting: false,
         })
     );
 }
