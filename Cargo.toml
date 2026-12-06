@@ -90,7 +90,7 @@ cortexkit-usage-steps = "=0.2.7"
 
 cortexkit-anthropic-policy = "=0.1.0"
 cortexkit-length-refusal = "=0.1.0"
-cortexkit-claustrum-client = "=0.19.0"
+cortexkit-claustrum-client = "=0.20.0"
 
 # The compaction wire contract and the library that renders replacement history views.
 cortexkit-role-compaction = "=0.5.3"
