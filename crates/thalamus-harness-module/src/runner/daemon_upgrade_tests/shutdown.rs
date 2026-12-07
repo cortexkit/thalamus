@@ -138,9 +138,11 @@ async fn daemon_shutdown_v2_acknowledges_after_a_route_is_lost() {
 async fn daemon_shutdown_v2_acknowledges_at_its_bound_with_a_call_open() {
     let rig = CallRig::new(ExecutionMode::Mutating, false).await;
     let call = rig.start(true).await;
-    let mut link = ShutdownLink::new(Some(&rig), Some(true), BUDGET).await;
-    link.expect_waiting(Duration::from_millis(1800)).await;
-    link.expect_ready(Duration::from_millis(200)).await;
+    // The daemon's 20 s wind-down: readiness goes out 6 s before it, so the module's
+    // own stop still fits before the daemon signals it.
+    let mut link = ShutdownLink::new(Some(&rig), Some(true), Duration::from_secs(20)).await;
+    link.expect_waiting(Duration::from_millis(13_800)).await;
+    link.expect_ready(Duration::from_millis(400)).await;
     assert_eq!(rig.record().state, CallState::Dispatched);
     link.disconnect().await;
     rig.fixture.runner.shutdown().await.unwrap();

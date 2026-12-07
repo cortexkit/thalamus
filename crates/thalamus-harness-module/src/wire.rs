@@ -45,8 +45,13 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const DRAIN_DAEMON_SHUTDOWN_V2_CAPABILITY: &str = "drain-daemon-shutdown/v2";
 // The config requests use 2–4 and consumer claims start at 1 << 63.
 const DRAIN_READY_CORR: u64 = 5;
-// Leave time to send readiness after the tool budget ends, before the daemon ends its wait.
-const DRAIN_READY_MARGIN: Duration = Duration::from_millis(100);
+// How long before the notice's deadline an accepting daemon shutdown's wait for running
+// plan tools ends and readiness goes out. The daemon times the whole shutdown from the
+// notice: after readiness (or the deadline) it needs up to about 2.5 s to close every
+// connection, and it signals modules 29 s after the notice, 9 s after a 20 s deadline. The
+// module's stop after that close (sealing runs and stopping hosts) needs up to about 5 s,
+// so readiness 6 s early leaves it about 9 s.
+const SHUTDOWN_TEARDOWN_RESERVE: Duration = Duration::from_secs(6);
 
 pub fn manifest(nonce: Option<subc_os::LaunchNonceSource>) -> ModuleManifest {
     manifest_with_harnesses(nonce, ROUTED_HARNESSES)
@@ -2161,7 +2166,7 @@ async fn serve_control<R: AsyncRead + Unpin>(
                         let budget = notice.deadline.duration_since(std::time::SystemTime::now())
                             .unwrap_or_default().min(crate::drain::STOP_BOUND);
                         let deadline = tokio::time::Instant::now() + if ready {
-                            budget.saturating_sub(DRAIN_READY_MARGIN)
+                            budget.saturating_sub(SHUTDOWN_TEARDOWN_RESERVE)
                         } else {
                             budget
                         };
