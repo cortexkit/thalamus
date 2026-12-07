@@ -177,7 +177,7 @@ impl Tx<'_> {
 /// call, so they lie far nearer the head than this. The bound keeps a live attach from
 /// reading a long session's whole log when the start isn't there (one older than the
 /// events kept, say).
-const STEP_START_SCAN: i64 = 10_000;
+pub(super) const STEP_START_SCAN: i64 = 10_000;
 
 // The unary `+` in `=+e.mid` strips the column's TEXT affinity. Without it SQLite applies
 // that affinity to the `json_extract` side, and can then use the

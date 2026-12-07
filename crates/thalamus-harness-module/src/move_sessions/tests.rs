@@ -476,7 +476,7 @@ async fn a_moved_session_keeps_its_rows_under_its_new_reference() {
     assert_eq!(delivery, format!("{}:d1", stores.from_ref));
 
     // The target's restore check counts what the moved rows hold: the record's lineage
-    // number, generation and history version, its render sequence, and each event batch.
+    // number, generation and history version, its render sequence, and its WAL high-water.
     let after = |family| clock(&stores.to, family) - before[family];
     assert_eq!(after("runner_lineage"), 1 + 3);
     assert_eq!(after("runner_renders"), 4);
@@ -492,6 +492,31 @@ async fn a_moved_session_keeps_its_rows_under_its_new_reference() {
     );
     high_water.close().unwrap();
     drop((store, ledger, high_water));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn moving_a_pruned_event_log_admits_the_same_wal_high_water() {
+    let intact = stores("thalamus-pi");
+    let pruned = stores("thalamus-pi");
+    let source = Connection::open(&pruned.from).unwrap();
+    source
+        .execute(
+            "DELETE FROM harness_runner_event WHERE session_ref=?1 AND wal_seq<2",
+            [&pruned.from_ref],
+        )
+        .unwrap();
+    drop(source);
+
+    let admit = |s: &Stores| {
+        let before = clock(&s.to, "runner_event_log");
+        let report = move_sessions(&args(s, false)).unwrap();
+        (
+            clock(&s.to, "runner_event_log") - before,
+            report.sessions[0].rows["harness_runner_event"],
+        )
+    };
+    assert_eq!(admit(&intact), (2, 2));
+    assert_eq!(admit(&pruned), (2, 1));
 }
 
 /// The live store records the storage namespace the daemon's descriptor names for this

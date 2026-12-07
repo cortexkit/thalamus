@@ -80,7 +80,7 @@ fn just_before(cursor: &Cursor) -> Cursor {
 /// start. A Claude Code answer is stored, and its calls started, while they run, and is in
 /// flight until the results of all of them are stored. A reply whose calls belong to a run
 /// no longer active is left from an earlier run, not a step of this one.
-fn step_in_flight(tx: &store::Tx<'_>) -> rusqlite::Result<Option<(u64, u64)>> {
+pub(super) fn step_in_flight(tx: &store::Tx<'_>) -> rusqlite::Result<Option<(u64, u64)>> {
     let active: Vec<String> = tx
         .live_runs::<RunRecord>()?
         .into_iter()
@@ -457,9 +457,30 @@ impl Runner {
         if subscription.invalidated {
             return Err("subscription source changed; reattach".into());
         }
-        let session = self.store.snapshot(&subscription.session_ref, |tx| {
-            tx.session::<SessionGlance>()
+        // Check the lineage and fetch its page in one snapshot so a concurrent prune
+        // cannot remove events from a page that still sees the previous lineage.
+        let page = self.store.snapshot(&subscription.session_ref, |tx| {
+            let session = tx.session::<SessionGlance>()?;
+            if session.as_ref().is_some_and(|session| {
+                session.expired_at.is_some()
+                    || (!subscription.lineage.is_empty()
+                        && (session.lineage != subscription.lineage
+                            || session.history_version != subscription.history_version))
+            }) {
+                return Ok(None);
+            }
+            let rows =
+                self.store
+                    .event_rows_after(tx, subscription.after.as_ref(), SUBSCRIBE_BATCH)?;
+            Ok(Some((session, rows)))
         })?;
+        let Some((session, rows)) = page else {
+            subscription.invalidated = true;
+            subscription.seq += 1;
+            return Ok(Err(vec![
+                json!({"kind":"display","seq":subscription.seq,"event":{"type":"display_gap","dropped":1}}),
+            ]));
+        };
         let session_harness = session.as_ref().map(|session| session.harness.clone());
         let keys = session.as_ref().map_or_else(Default::default, |session| {
             super::call_identity::CallKeys::new(
@@ -470,30 +491,12 @@ impl Runner {
         });
         // A subscription opened before the session was written follows its first
         // lineage; any later change of lineage invalidates it as usual.
-        if let Some(session) = session.as_ref() {
-            if subscription.lineage.is_empty() && session.expired_at.is_none() {
-                subscription.lineage = session.lineage.clone();
-                subscription.history_version = session.history_version;
-            }
+        if let Some(session) = session.filter(|_| subscription.lineage.is_empty()) {
+            subscription.lineage = session.lineage;
+            subscription.history_version = session.history_version;
         }
-        if session.is_some_and(|session| {
-            session.lineage != subscription.lineage
-                || session.history_version != subscription.history_version
-                || session.expired_at.is_some()
-        }) {
-            subscription.invalidated = true;
-            subscription.seq += 1;
-            return Ok(Err(vec![
-                json!({"kind":"display","seq":subscription.seq,"event":{"type":"display_gap","dropped":1}}),
-            ]));
-        }
-        let events = self.store.events_after(
-            &subscription.session_ref,
-            subscription.after.clone(),
-            SUBSCRIBE_BATCH,
-        )?;
         Ok(Ok(EventPage {
-            events,
+            events: store::decode_event_rows(rows)?,
             harness: session_harness.unwrap_or_default(),
             keys,
         }))

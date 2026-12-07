@@ -250,6 +250,7 @@ pub(crate) mod deleted_calls;
 pub(crate) mod display_rules;
 pub(crate) mod entries;
 pub(crate) mod entry_codec;
+pub(super) mod event_prune;
 pub(crate) mod handed_back_calls;
 pub(in crate::runner) mod retention;
 pub(crate) mod retention_fence;
@@ -486,6 +487,8 @@ pub(crate) struct Store {
     /// Sessions whose current history line changed, for the task that deletes the lines
     /// they left ([`dead_lines`]).
     pub(crate) lines_changed: Arc<dead_lines::Changed>,
+    /// Sessions whose event log may hold rows no current subscription can read.
+    pub(super) event_prune: Arc<event_prune::Queue>,
     /// Sessions written since the watcher's sweep last took them ([`Written`]).
     pub(crate) written: Arc<Written>,
     #[cfg(test)]
@@ -1351,6 +1354,13 @@ impl Tx<'_> {
     pub fn event(&mut self, event: Value) {
         self.events.push(event);
     }
+
+    fn has_event_anchor(&self) -> bool {
+        // Match the property LINEAGE_START indexes, including cuts that keep their line id.
+        self.events
+            .iter()
+            .any(|event| event["lineage_id"].is_string())
+    }
     pub fn tombstone(&self, lineage: &str, expired_at: u64) -> rusqlite::Result<()> {
         self.tx.execute(
             "INSERT OR IGNORE INTO harness_runner_tombstone(session_ref,lineage,expired_at) VALUES (?1,?2,?3)",
@@ -1598,6 +1608,7 @@ impl Store {
             )),
             event_reads: Arc::default(),
             lines_changed: Arc::default(),
+            event_prune: Arc::default(),
             written: Arc::default(),
             #[cfg(test)]
             write_transactions: Arc::default(),
@@ -1752,6 +1763,7 @@ impl Store {
         let payer = self.payer.read().unwrap_or_else(|p| p.into_inner()).clone();
         let changed = std::cell::RefCell::new(None);
         let line_changed = std::cell::Cell::new(false);
+        let event_anchor = std::cell::Cell::new(false);
         let timing = WriterTiming::new(session_ref);
         let launch_commits = std::cell::RefCell::new(Vec::new());
         let mut frozen = None;
@@ -1816,6 +1828,7 @@ impl Store {
                 };
                 let value = served_change(&changed, result)?;
                 line_changed.set(handle.line_changed.get());
+                event_anchor.set(handle.has_event_anchor());
                 let lifetime = handle.lifetime_changed.get();
                 let finished = handle.finished_runs.take();
                 let ending_ids = handle.new_endings.take();
@@ -1893,6 +1906,9 @@ impl Store {
         if line_changed.get() {
             self.lines_changed.raise(session_ref);
         }
+        if event_anchor.get() {
+            self.event_prune.raise(session_ref);
+        }
         self.written.mark(session_ref);
         for lease in launch_commits.into_inner() {
             lease.committed();
@@ -1951,6 +1967,7 @@ impl Store {
         // 0.4.0 `remove` appended first and did not fence the erase.
         let mut out = None;
         let line_changed = std::cell::Cell::new(false);
+        let event_anchor = std::cell::Cell::new(false);
         let payer = self.payer.read().unwrap_or_else(|p| p.into_inner()).clone();
         let timing = WriterTiming::new(session_ref);
         // Within the erase: when the retirement's own work ends, and when the batched
@@ -1987,6 +2004,7 @@ impl Store {
                 let value = f(&mut handle)?;
                 work_ended.set(Some(std::time::Instant::now()));
                 line_changed.set(handle.line_changed.get());
+                event_anchor.set(handle.has_event_anchor());
                 let lifetime = handle.lifetime_changed.get();
                 let finished = handle.finished_runs.take();
                 let ending_ids = handle.new_endings.take();
@@ -2044,6 +2062,9 @@ impl Store {
         result?;
         if line_changed.get() {
             self.lines_changed.raise(session_ref);
+        }
+        if event_anchor.get() {
+            self.event_prune.raise(session_ref);
         }
         self.written.mark(session_ref);
         let (
@@ -2427,39 +2448,43 @@ impl Store {
     }
     /// Durable events strictly after `after` (from the first event when `None`), at most
     /// `limit` of them, in stream order.
+    #[cfg(test)]
     pub fn events_after(
         &self,
         session_ref: &str,
         after: Option<Cursor>,
         limit: usize,
     ) -> Result<Vec<(Cursor, Value)>, Error> {
+        let rows = self.snapshot(session_ref, |tx| {
+            self.event_rows_after(tx, after.as_ref(), limit)
+        })?;
+        decode_event_rows(rows)
+    }
+
+    pub(super) fn event_rows_after(
+        &self,
+        tx: &Tx<'_>,
+        after: Option<&Cursor>,
+        limit: usize,
+    ) -> rusqlite::Result<Vec<(Cursor, String)>> {
         let (wal, sub) = after.map_or((0, -1), |c| (c.wal_seq as i64, c.sub_index as i64));
         self.event_reads.fetch_add(1, Ordering::SeqCst);
-        let session = Some(Cursor::session_of(session_ref));
-        let rows = self.db.with_read(|c| {
-            let mut query = c.prepare(
-                "SELECT wal_seq, sub_index, event FROM harness_runner_subscribe_event WHERE session_ref=?1 AND (wal_seq, sub_index) > (?2, ?3) ORDER BY wal_seq, sub_index LIMIT ?4",
-            )?;
-            let rows = query
-                .query_map(params![session_ref, wal, sub, limit as i64], |r| {
-                    Ok((
-                        Cursor {
-                            epoch: self.epoch(),
-                            wal_seq: r.get::<_, i64>(0)? as u64,
-                            sub_index: r.get::<_, i64>(1)? as u64,
-                            session: session.clone(),
-                        },
-                        r.get::<_, String>(2)?,
-                    ))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>();
-            rows
+        let session = Some(Cursor::session_of(tx.session_ref));
+        let mut query = tx.tx.prepare(
+            "SELECT wal_seq, sub_index, event FROM harness_runner_subscribe_event WHERE session_ref=?1 AND (wal_seq, sub_index) > (?2, ?3) ORDER BY wal_seq, sub_index LIMIT ?4",
+        )?;
+        let rows = query.query_map(params![tx.session_ref, wal, sub, limit as i64], |r| {
+            Ok((
+                Cursor {
+                    epoch: self.epoch(),
+                    wal_seq: r.get::<_, i64>(0)? as u64,
+                    sub_index: r.get::<_, i64>(1)? as u64,
+                    session: session.clone(),
+                },
+                r.get::<_, String>(2)?,
+            ))
         })?;
-        // Decoded once the read connection is back in the pool.
-        Ok(rows
-            .into_iter()
-            .map(|(cursor, text)| Ok((cursor, decode(&text)?)))
-            .collect::<rusqlite::Result<_>>()?)
+        rows.collect()
     }
     /// Whether a session hosted on `harness` is recorded and not expired.
     pub fn holds_live_session(&self, harness: &str) -> Result<bool, Error> {
@@ -2516,6 +2541,16 @@ impl Store {
             Ok(refs)
         })?)
     }
+}
+
+/// Decode once the read connection is back in the pool.
+pub(super) fn decode_event_rows(
+    rows: Vec<(Cursor, String)>,
+) -> Result<Vec<(Cursor, Value)>, Error> {
+    Ok(rows
+        .into_iter()
+        .map(|(cursor, text)| Ok((cursor, decode(&text)?)))
+        .collect::<rusqlite::Result<_>>()?)
 }
 
 /// The sessions written since the watcher's sweep last took them. Every committed write

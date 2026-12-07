@@ -810,6 +810,7 @@ impl Runner {
                     "dead history lines were not listed; the next start tries again");
             }
             runner.delete_changed_lines().await;
+            runner.start_event_prune().await;
         }
     }
 
@@ -3802,6 +3803,7 @@ impl Runner {
         self.fork_retention().await;
         // Every tick: it checks one in-memory set and reads nothing while it is empty.
         self.delete_changed_lines_later();
+        self.prune_events_later();
         let started = tokio::time::Instant::now();
         let starts_pass = self
             .sweep_sets

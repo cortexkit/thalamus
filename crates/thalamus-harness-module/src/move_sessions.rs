@@ -882,9 +882,11 @@ fn plan(src: &Connection, args: &Args) -> Result<Vec<Plan>, String> {
             )
             .map_err(sql)?;
         let number = |member: &str| record[member].as_u64().unwrap_or(0);
+        // The newest WAL position is unchanged when maintenance prunes old event batches.
+        // Positions start at one, so this admits at least as much as counting the batches.
         let event_batches: u64 = src
             .query_row(
-                "SELECT COUNT(DISTINCT wal_seq) FROM harness_runner_event WHERE session_ref=?1",
+                "SELECT COALESCE(MAX(wal_seq),0) FROM harness_runner_event WHERE session_ref=?1",
                 [&from_ref],
                 |row| read_u64(row, 0),
             )

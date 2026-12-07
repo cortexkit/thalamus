@@ -58,6 +58,15 @@ restored from an older copy has its dead lines back, and they are deleted again.
 large backlog is deleted offline with `reclaim-lines`
 ([module surface](module-surface.md#34-deleting-dead-history-lines-offline)).
 
+Separate maintenance prunes runner events and tool changes before the current line's
+stream anchor. It keeps the newest 10,000 runner events and the tool changes in that
+tail so a live attach can still replay a step's start. The prune is not journaled:
+an older snapshot can bring back pre-anchor rows that start and resume still cannot
+reach, and startup will prune them again where the anchor still holds. A snapshot
+taken after pruning does not bring back deleted rows. If restore recovery moves a
+session to a line with no anchor, pruning skips that session and `start` replays
+only what the snapshot still holds. The restore epoch invalidates earlier cursors.
+
 ## 2. Migration chains
 
 The main store has eleven migration chains. Each has a namespace and records its
