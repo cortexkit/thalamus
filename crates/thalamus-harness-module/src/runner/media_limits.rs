@@ -616,7 +616,7 @@ fn is_finished_reply(harness: &str, row: &Value) -> bool {
 }
 
 impl Runner {
-    #[cfg(all(test, feature = "test-support"))]
+    #[cfg(test)]
     pub(crate) fn seed_held_media_run(&self, reference: &str) -> String {
         let session = self.session(reference).unwrap().unwrap();
         let id = format!("run_{}", uuid::Uuid::new_v4().simple());
@@ -771,7 +771,7 @@ impl Runner {
     }
 }
 
-#[cfg(all(test, feature = "test-support"))]
+#[cfg(test)]
 pub(crate) mod samples;
 
 #[cfg(test)]

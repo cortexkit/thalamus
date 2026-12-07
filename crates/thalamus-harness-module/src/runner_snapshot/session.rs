@@ -49,9 +49,7 @@ const MEMBERS: &[Member] = &[
 const MEDIA_SIZE_BOUNDARY: Member = Member::new::<u64>(&["media_size_boundary"], false);
 
 fn members() -> impl Iterator<Item = &'static Member> {
-    MEMBERS
-        .iter()
-        .chain(std::iter::once(&MEDIA_SIZE_BOUNDARY))
+    MEMBERS.iter().chain(std::iter::once(&MEDIA_SIZE_BOUNDARY))
 }
 
 fn set(record: &mut Map<String, Value>, path: &[&str], value: Option<&Value>) {
@@ -205,9 +203,8 @@ pub(super) fn merge(tx: &Transaction<'_>, snapshot: &Snapshot) -> Result<(), Err
              ON CONFLICT(session_ref) DO UPDATE SET ordinal=excluded.ordinal",
             params![
                 reference,
-                i64::try_from(ordinal).map_err(|_| invalid(
-                    "media_size_boundary exceeds the stored ordinal range"
-                ))?
+                i64::try_from(ordinal)
+                    .map_err(|_| invalid("media_size_boundary exceeds the stored ordinal range"))?
             ],
         )?,
         None => tx.execute(

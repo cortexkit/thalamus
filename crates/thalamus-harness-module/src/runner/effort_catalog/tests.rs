@@ -77,7 +77,6 @@ impl Transport for Fusiform {
     }
 }
 
-#[cfg(feature = "test-support")]
 #[tokio::test]
 async fn media_catalog_facts_freeze_for_the_route_and_absence_is_unknown() {
     let harness = stand_in::fixture();
@@ -220,7 +219,6 @@ async fn start(f: &stand_in::Fixture) -> RunRecord {
     f.runner.request_run(&reference, &session).unwrap().unwrap()
 }
 
-#[cfg(feature = "test-support")]
 mod media_run_starts;
 
 #[tokio::test]

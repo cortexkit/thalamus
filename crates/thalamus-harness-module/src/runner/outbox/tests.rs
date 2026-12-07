@@ -306,7 +306,6 @@ async fn a_queued_refusal_is_recorded_against_the_run_it_names_only() {
     );
 }
 
-#[cfg(feature = "test-support")]
 #[tokio::test(start_paused = true)]
 async fn queued_media_refusal_ends_the_pending_run_but_never_its_successor() {
     use crate::runner::RunRecord;
@@ -382,7 +381,6 @@ async fn queued_media_refusal_ends_the_pending_run_but_never_its_successor() {
     assert_eq!(read(&first).ended_at, ended.ended_at);
 }
 
-#[cfg(feature = "test-support")]
 #[tokio::test]
 async fn an_item_media_refusal_has_no_invented_count_detail() {
     use crate::runner::RunRecord;

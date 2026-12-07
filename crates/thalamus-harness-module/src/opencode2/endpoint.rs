@@ -2110,7 +2110,6 @@ mod tests {
         assert!(body.get("step").is_none(), "{body}");
     }
 
-    #[cfg(feature = "test-support")]
     #[tokio::test]
     async fn opencode2_media_step_refusal_ends_with_the_named_limit() {
         let f = request_fixture(json!({})).await;

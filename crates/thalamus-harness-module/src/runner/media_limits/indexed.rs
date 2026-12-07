@@ -280,7 +280,7 @@ impl Runner {
     }
 }
 
-#[cfg(all(test, feature = "test-support"))]
+#[cfg(test)]
 mod tests {
     use std::sync::atomic::Ordering;
 

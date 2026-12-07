@@ -430,7 +430,6 @@ impl Rig {
         self.runner = runner;
     }
 
-    #[cfg(feature = "test-support")]
     pub fn copy_store(&self, path: &std::path::Path) {
         // A standalone rollback writer needs its own store lease, not the live rig's.
         let source = self._fixture._dir.path().join("store.db");

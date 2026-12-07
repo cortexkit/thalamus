@@ -104,7 +104,6 @@ async fn pi_setup_declares_the_serving_models_catalog_rule() {
         *fusiform.preserved_reasoning.lock().unwrap() = fact;
         rig.runner
             .set_effort_catalog(Catalog::new(fusiform.clone()));
-        #[cfg(feature = "test-support")]
         rig.runner
             .run_start_reconcile(
                 &rig.key,
@@ -131,7 +130,6 @@ async fn pi_setup_declares_the_serving_models_catalog_rule() {
     }
 }
 
-#[cfg(not(feature = "test-support"))]
 #[tokio::test]
 async fn shipping_build_offers_media_limits_to_the_hook_and_compaction_provider() {
     use crate::runner::effort_catalog::{tests::Fusiform, Catalog};
@@ -196,7 +194,6 @@ async fn shipping_build_offers_media_limits_to_the_hook_and_compaction_provider(
     assert_eq!(rig.mc.calls_to("compaction.ride").len(), 1);
 }
 
-#[cfg(feature = "test-support")]
 #[tokio::test]
 async fn media_setup_is_projected_and_a_held_media_ride_applies_its_view() {
     use crate::runner::effort_catalog::{tests::Fusiform, Catalog};
@@ -451,7 +448,6 @@ async fn media_setup_is_projected_and_a_held_media_ride_applies_its_view() {
     }
 }
 
-#[cfg(feature = "test-support")]
 fn index_media_history(rig: &Rig) {
     // The usual fixture indexes every row as a user message. The media tail
     // needs actual assistant roles, as the real host intake records them.
@@ -482,7 +478,6 @@ struct SetupWarning {
     fields: std::collections::BTreeMap<String, String>,
 }
 
-#[cfg(feature = "test-support")]
 #[tokio::test]
 async fn media_digest_boundary_survives_a_pre_media_typed_session_rewrite() {
     use cortexkit_role_compaction::part::PartBody;
@@ -626,7 +621,6 @@ async fn media_digest_boundary_survives_a_pre_media_typed_session_rewrite() {
     );
 }
 
-#[cfg(feature = "test-support")]
 #[tokio::test]
 async fn media_notes_survive_restart_and_only_cover_unchanged_visible_parts() {
     use cortexkit_role_compaction::view::{Edit, EditOp, View};
@@ -776,7 +770,6 @@ async fn media_notes_survive_restart_and_only_cover_unchanged_visible_parts() {
     assert!(record.get("media_notes").is_none());
 }
 
-#[cfg(feature = "test-support")]
 #[tokio::test]
 async fn media_reply_search_does_not_read_past_its_bounded_index_tail() {
     use std::sync::atomic::Ordering;

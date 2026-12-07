@@ -327,7 +327,6 @@ fn claude_code_runner_snapshot_round_trip() {
     round_trip("claude-code");
 }
 
-#[cfg(feature = "test-support")]
 #[test]
 fn media_size_boundary_moves_as_given_including_legacy_absence() {
     for boundary in [None, Some(3i64)] {

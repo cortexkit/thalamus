@@ -140,17 +140,6 @@ async fn recorded_provider_media_refusal_ends_the_run_and_rides_only_media() {
     refuse(&f, &key, "provider rejected the request", Some(body)).await;
     let status = run_status(&f, &run).await;
     assert_eq!(status["state"], "error");
-    if !cfg!(feature = "test-support") {
-        assert_eq!(
-            status["error"],
-            json!({"class":"permanent", "message":"provider rejected the request",
-                "provider_code":"provider.invalid-request", "status":400})
-        );
-        tokio::time::sleep(Duration::from_secs(10)).await;
-        assert!(mc.calls_to("compaction.ride").is_empty());
-        assert!(kept(&f, &key).is_none());
-        return;
-    }
     assert_eq!(
         status["error"]["provider_code"], "media_limit_exceeded",
         "{status}"
@@ -170,7 +159,6 @@ async fn recorded_provider_media_refusal_ends_the_run_and_rides_only_media() {
     assert!(kept(&f, &key).is_none());
 }
 
-#[cfg(feature = "test-support")]
 #[tokio::test(start_paused = true)]
 async fn provider_media_refusal_keeps_private_upstream_text_out_of_run_status() {
     let (f, _, key) = session().await;

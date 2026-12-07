@@ -2318,7 +2318,6 @@ async fn a_request_under_its_media_limits_forwards_the_same_bytes_without_a_medi
 /// again, on the account already chosen for it. Still over, it asks for the runner's last
 /// resort; one the last resort can't help is refused, never forwarded, and its run ends
 /// with the limit it breaks.
-#[cfg(feature = "test-support")]
 #[tokio::test]
 async fn a_request_over_its_media_limits_rides_once_then_is_refused_with_its_limit() {
     let rig = rig().await;

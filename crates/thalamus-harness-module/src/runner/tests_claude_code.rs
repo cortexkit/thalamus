@@ -414,7 +414,6 @@ async fn reads_history_and_ingest_agree_on_each_entrys_id() {
     assert_eq!(rig.runner.stored_mids(&rig.reference()).unwrap(), ids);
 }
 
-#[cfg(feature = "test-support")]
 #[tokio::test]
 async fn claude_gateway_media_step_refusal_ends_with_the_named_limit() {
     use crate::claude_code::gateway::GatewaySessions as _;

@@ -739,25 +739,25 @@ impl Runner {
             )
             .await?;
         }
-        let (mut session, binds) = loop {
-            let Some(session) = self.session(session_ref)? else {
-                return Ok(false);
-            };
-            let previous = session
-                .change
-                .last_request
-                .as_ref()
-                .and_then(|mark| mark.route.as_deref());
-            let Some((provider, model)) = route
-                .filter(|_| previous.is_some() && previous != route)
-                .and_then(|route| route.split_once('/'))
-            else {
-                break (session, false);
-            };
+        let Some(mut session) = self.session(session_ref)? else {
+            return Ok(false);
+        };
+        let previous = session
+            .change
+            .last_request
+            .as_ref()
+            .and_then(|mark| mark.route.as_deref());
+        let binds = match route
+            .filter(|_| previous.is_some() && previous != route)
+            .and_then(|route| route.split_once('/'))
+        {
             // Run-start reconciliation already shared the route's catalog
             // attempt with media limits; don't read it again for the floor.
-            let fact = self.cached_preserved_reasoning(provider, model);
-            break (session, super::signed_floor::binds(Some(model), fact));
+            Some((provider, model)) => super::signed_floor::binds(
+                Some(model),
+                self.cached_preserved_reasoning(provider, model),
+            ),
+            None => false,
         };
         let requested =
             start == RunStart::Runner && self.run_requested(session_ref, &session.change);
