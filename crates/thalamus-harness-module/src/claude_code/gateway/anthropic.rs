@@ -757,7 +757,7 @@ fn through_ordinal(plan: &HostPlan, known: &[KnownMessage]) -> Result<Option<u64
 }
 
 /// The message at `at` rendered by its mode, with where its media come from in the stored
-/// message ([`MediaOrigin`], worked out only while media limits are on); `None` when no
+/// message ([`MediaOrigin`]); `None` when no
 /// block of it is left.
 fn rendered_message(
     messages: &[Message],
@@ -768,7 +768,6 @@ fn rendered_message(
 ) -> Result<Option<(Vec<u8>, MediaOrigin)>, RenderFailed> {
     let message = &messages[at];
     let clean = message.role == "assistant";
-    let origins = crate::runner::media_limits::ENABLED;
     let mut origin = MediaOrigin::default();
     // The position of the stored block among the stored message's media blocks.
     let mut stored_media = 0;
@@ -789,10 +788,8 @@ fn rendered_message(
                 )),
             };
             if let Some((rendered, part)) = rendered {
-                if origins {
-                    if let Some((call, survivors)) = result_origin(&block, &rendered, part) {
-                        origin.results.insert(call, survivors);
-                    }
+                if let Some((call, survivors)) = result_origin(&block, &rendered, part) {
+                    origin.results.insert(call, survivors);
                 }
                 blocks.push(rendered);
             }
@@ -817,7 +814,7 @@ fn rendered_message(
             },
         };
         if let Some(rendered) = rendered {
-            if origins && matches!(kind(&rendered).as_deref(), Some("image" | "document")) {
+            if matches!(kind(&rendered).as_deref(), Some("image" | "document")) {
                 origin.own.push(ordinal);
             }
             blocks.push(rendered);

@@ -51,7 +51,7 @@ const MEDIA_SIZE_BOUNDARY: Member = Member::new::<u64>(&["media_size_boundary"],
 fn members() -> impl Iterator<Item = &'static Member> {
     MEMBERS
         .iter()
-        .chain(crate::runner::media_limits::ENABLED.then_some(&MEDIA_SIZE_BOUNDARY))
+        .chain(std::iter::once(&MEDIA_SIZE_BOUNDARY))
 }
 
 fn set(record: &mut Map<String, Value>, path: &[&str], value: Option<&Value>) {
@@ -121,21 +121,19 @@ pub(super) fn read(tx: &Transaction<'_>, reference: &str) -> Result<Option<Value
         )
         .optional()?;
     let mut record: Option<Value> = raw.map(|raw| serde_json::from_str(&raw)).transpose()?;
-    if crate::runner::media_limits::ENABLED {
-        if let Some(record) = record.as_mut().and_then(Value::as_object_mut) {
-            let boundary: Option<i64> = tx
-                .query_row(
-                    "SELECT ordinal FROM harness_runner_media_boundary WHERE session_ref=?1",
-                    [reference],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            set(
-                record,
-                MEDIA_SIZE_BOUNDARY.path,
-                boundary.map(Value::from).as_ref(),
-            );
-        }
+    if let Some(record) = record.as_mut().and_then(Value::as_object_mut) {
+        let boundary: Option<i64> = tx
+            .query_row(
+                "SELECT ordinal FROM harness_runner_media_boundary WHERE session_ref=?1",
+                [reference],
+                |row| row.get(0),
+            )
+            .optional()?;
+        set(
+            record,
+            MEDIA_SIZE_BOUNDARY.path,
+            boundary.map(Value::from).as_ref(),
+        );
     }
     Ok(record)
 }
@@ -198,27 +196,25 @@ pub(super) fn merge(tx: &Transaction<'_>, snapshot: &Snapshot) -> Result<(), Err
     for &Member { path, .. } in members() {
         set(&mut admitted, path, field(&portable, path));
     }
-    if crate::runner::media_limits::ENABLED {
-        match admitted
-            .remove("media_size_boundary")
-            .and_then(|value| value.as_u64())
-        {
-            Some(ordinal) => tx.execute(
-                "INSERT INTO harness_runner_media_boundary(session_ref,ordinal) VALUES (?1,?2)
-                 ON CONFLICT(session_ref) DO UPDATE SET ordinal=excluded.ordinal",
-                params![
-                    reference,
-                    i64::try_from(ordinal).map_err(|_| invalid(
-                        "media_size_boundary exceeds the stored ordinal range"
-                    ))?
-                ],
-            )?,
-            None => tx.execute(
-                "DELETE FROM harness_runner_media_boundary WHERE session_ref=?1",
-                [reference],
-            )?,
-        };
-    }
+    match admitted
+        .remove("media_size_boundary")
+        .and_then(|value| value.as_u64())
+    {
+        Some(ordinal) => tx.execute(
+            "INSERT INTO harness_runner_media_boundary(session_ref,ordinal) VALUES (?1,?2)
+             ON CONFLICT(session_ref) DO UPDATE SET ordinal=excluded.ordinal",
+            params![
+                reference,
+                i64::try_from(ordinal).map_err(|_| invalid(
+                    "media_size_boundary exceeds the stored ordinal range"
+                ))?
+            ],
+        )?,
+        None => tx.execute(
+            "DELETE FROM harness_runner_media_boundary WHERE session_ref=?1",
+            [reference],
+        )?,
+    };
     admitted.remove("media_notes");
     tx.execute(
         "UPDATE harness_runner_session SET record=?2 WHERE session_ref=?1",

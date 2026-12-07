@@ -555,13 +555,10 @@ fn render_once(
         .next_back()
         .unwrap_or_else(|| br#"{"type":"ephemeral"}"#.to_vec());
     anthropic::cache_markers(&mut out, anthropic::run_start(&ready.messages), &marker)?;
-    let (mids, origins) = if crate::runner::media_limits::ENABLED {
-        out.iter()
-            .map(|message| (message.mid.clone(), message.media.clone()))
-            .unzip()
-    } else {
-        (Vec::new(), Vec::new())
-    };
+    let (mids, origins) = out
+        .iter()
+        .map(|message| (message.mid.clone(), message.media.clone()))
+        .unzip();
     let messages: Vec<Vec<u8>> = out.into_iter().map(|message| message.bytes).collect();
     // The comparison renders the whole request a second time, so it runs only in tests.
     #[cfg(test)]

@@ -3,7 +3,7 @@
 //! Claude Code keeps only "Prompt is too long" of such a refusal (its `result` carries no
 //! count), but the runner and the session's compaction provider need the size the
 //! provider stated (`neutral::length_refusal`). So the gateway reads the body of every
-//! HTTP 400 the provider answers (and, with media limits on, a media refusal's status),
+//! HTTP 400 the provider answers (and of a status that can carry a media refusal),
 //! which is a small JSON error, and passes it on to Claude Code byte for byte. A body
 //! larger than the gateway reads is passed on whole and unread.
 
@@ -138,11 +138,7 @@ pub(super) async fn limit_refusal(
             replay: None,
         });
     }
-    let media = if crate::runner::media_limits::ENABLED {
-        media_refusal::parse(parts.status.as_u16(), &bytes)
-    } else {
-        None
-    };
+    let media = media_refusal::parse(parts.status.as_u16(), &bytes);
     let length = if media.is_none() && parts.status == StatusCode::BAD_REQUEST {
         serde_json::from_slice::<serde_json::Value>(&bytes)
             .ok()
