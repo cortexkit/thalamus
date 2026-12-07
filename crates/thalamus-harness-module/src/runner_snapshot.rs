@@ -4,6 +4,7 @@
 
 pub(crate) mod display;
 mod media;
+mod rides;
 mod rows;
 mod session;
 mod translation;
@@ -20,6 +21,8 @@ use std::collections::BTreeMap;
 
 const VERSION: u64 = 1;
 const TRANSLATED_SEED_VERSION: u64 = 2;
+// Old receivers refuse this runner-state version before importing the native data.
+const LANDED_RIDES_VERSION: u64 = 3;
 /// Bound the receiver's buffer for one session while its pending import is one SQLite value.
 pub(crate) const MAX_MOVE_STATE: usize = 1024 * 1024 * 1024;
 
@@ -84,6 +87,8 @@ struct Snapshot {
     tables: BTreeMap<String, rows::Table>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     source: Option<Source>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    landed_rides: Vec<rides::Record>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -123,6 +128,7 @@ pub(crate) fn snapshot_with_source(
         session: record,
         tables: BTreeMap::new(),
         source,
+        landed_rides: rides::collect(tx, session_ref, &raw)?,
     };
     for table in move_sessions::tables_of(tx)? {
         match snapshot_treatment(&table) {
@@ -160,7 +166,10 @@ fn decode(bytes: &[u8]) -> Result<Snapshot, Error> {
         version: u64,
     }
     let header: Header = serde_json::from_slice(bytes)?;
-    if !matches!(header.version, VERSION | TRANSLATED_SEED_VERSION) {
+    if !matches!(
+        header.version,
+        VERSION | TRANSLATED_SEED_VERSION | LANDED_RIDES_VERSION
+    ) {
         return Err(refuse(
             "unknown_runner_state_version",
             header.version.to_string(),
@@ -276,6 +285,7 @@ pub(crate) fn reopen(tx: &Transaction<'_>, bytes: &[u8]) -> Result<(), Error> {
         }
     }
     rows::remove(tx, reference, "harness_runner_adopt")?;
+    rides::restore(tx, &snapshot)?;
     Ok(())
 }
 
@@ -318,6 +328,7 @@ pub fn take_pending(tx: &Transaction<'_>, session_ref: &str) -> Result<bool, Err
     for (table, data) in &snapshot.tables {
         rows::insert(tx, session_ref, table, data)?;
     }
+    rides::restore(tx, &snapshot)?;
     abort(tx, session_ref)?;
     Ok(true)
 }

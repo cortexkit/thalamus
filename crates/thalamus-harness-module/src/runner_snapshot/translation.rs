@@ -33,6 +33,7 @@ pub(crate) fn stage_translation(tx: &Transaction<'_>, seed: Translation<'_>) -> 
         }))?,
         tables: BTreeMap::new(),
         source: None,
+        landed_rides: Vec::new(),
     };
     tx.execute_batch("SAVEPOINT translated_runner_seed")?;
     let staged = seed_tables(tx, &mut snapshot, seed);

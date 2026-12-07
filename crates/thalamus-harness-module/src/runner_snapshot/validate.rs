@@ -28,8 +28,7 @@ pub(super) fn idle(tx: &Transaction<'_>, reference: &str, record: &Value) -> Res
         ("call_pending", "SELECT 1 FROM harness_runner_yielded_call WHERE session_ref=?1 AND noticed_at IS NULL"),
         // The empty invocation id stores the command policy, not an invocation.
         ("command_pending", "SELECT 1 FROM harness_runner_user_command WHERE session_ref=?1 AND invocation_id<>'' AND terminal_ms IS NULL"),
-            ("transition_pending", "SELECT 1 FROM harness_runner_transition WHERE session_ref=?1 AND completed=0"),
-            ("tool_result_rides_unsupported", "SELECT 1 FROM harness_runner_send WHERE session_ref=?1 AND json_type(record,'$.ordered.tool_result')='object'"),
+        ("transition_pending", "SELECT 1 FROM harness_runner_transition WHERE session_ref=?1 AND completed=0"),
     ] {
         if tx.query_row(sql, [reference], |_| Ok(())).optional()?.is_some() {
             return Err(refuse(code, reference));
@@ -67,7 +66,7 @@ pub(super) fn document(tx: &Connection, snapshot: &Snapshot) -> Result<(), Error
     }
     if snapshot.version != expected_version(snapshot)? {
         return Err(invalid(
-            "runner state version does not match its translated seed",
+            "runner state version does not match its translated seed or landed rides",
         ));
     }
     references(snapshot)?;
@@ -78,8 +77,13 @@ pub(super) fn document(tx: &Connection, snapshot: &Snapshot) -> Result<(), Error
 }
 
 pub(super) fn expected_version(snapshot: &Snapshot) -> Result<u64, Error> {
+    let version = if snapshot.landed_rides.is_empty() {
+        VERSION
+    } else {
+        LANDED_RIDES_VERSION
+    };
     let Some(table) = snapshot.tables.get("runner_compaction_session") else {
-        return Ok(VERSION);
+        return Ok(version);
     };
     let column = table.column("views")?;
     for row in &table.rows {
@@ -105,10 +109,14 @@ pub(super) fn expected_version(snapshot: &Snapshot) -> Result<u64, Error> {
                     "translated runner state has an invalid cut, tail or numbering seed",
                 ));
             }
-            return Ok(TRANSLATED_SEED_VERSION);
+            return Ok(if version == LANDED_RIDES_VERSION {
+                version
+            } else {
+                TRANSLATED_SEED_VERSION
+            });
         }
     }
-    Ok(VERSION)
+    Ok(version)
 }
 
 fn named_json_error(error: Error, field: &str) -> Error {
@@ -189,9 +197,15 @@ fn references(snapshot: &Snapshot) -> Result<(), Error> {
         return Err(dangling("harness_runner_session", current));
     }
     let mut windows = HashSet::new();
+    let mut first_ordinal = None;
     if let Some(data) = tables.get("harness_runner_window") {
-        let lineage = data.column("lineage")?;
+        let (lineage, first) = (data.column("lineage")?, data.column("first_ordinal")?);
         windows.extend(data.rows.iter().filter_map(|row| row[lineage].text()));
+        first_ordinal = data
+            .rows
+            .iter()
+            .find(|row| row[lineage].text() == Some(current))
+            .and_then(|row| row[first].integer());
     }
     if !windows.contains(current) {
         return Err(dangling("harness_runner_session window", current));
@@ -199,6 +213,7 @@ fn references(snapshot: &Snapshot) -> Result<(), Error> {
 
     let mut entries = HashSet::new();
     let mut ordinals = HashSet::new();
+    let mut native_rides_mids = HashSet::new();
     if let Some(data) = tables.get("harness_runner_entry") {
         let (lineage, mid, ordinal, origin, raw) = (
             data.column("lineage")?,
@@ -216,7 +231,14 @@ fn references(snapshot: &Snapshot) -> Result<(), Error> {
                 (Some("runner"), rows::Cell::Text(_)) | (Some("host"), rows::Cell::Null) => {}
                 _ => return Err(invalid("only a runner-authored entry may carry a body")),
             }
-            entries.insert((line, row[mid].text().unwrap_or_default()));
+            let mid = row[mid].text().unwrap_or_default();
+            if !snapshot.landed_rides.is_empty()
+                && line == current
+                && row[origin].text() == Some("host")
+            {
+                native_rides_mids.insert(mid);
+            }
+            entries.insert((line, mid));
             ordinals.insert((line, row[ordinal].integer().unwrap_or_default()));
         }
     }
@@ -259,6 +281,14 @@ fn references(snapshot: &Snapshot) -> Result<(), Error> {
                 .map(|row| (row[mid].text(), row[ordinal].integer())),
         );
     }
+    // A window cut drops entry rows, not their assigned ordinals or the native history.
+    rides::validate(snapshot, current, |mid| {
+        native_rides_mids.contains(mid)
+            || (!entries.contains(&(current, mid))
+                && first_ordinal.is_some_and(|first| {
+                    matches!(index.get(&Some(mid)), Some(Some(ordinal)) if *ordinal > 0 && *ordinal < first)
+                }))
+    })?;
     for (table, mid, ordinal) in [
         ("harness_runner_message_numbers", "mid", "ordinal"),
         (
