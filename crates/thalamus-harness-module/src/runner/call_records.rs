@@ -200,15 +200,65 @@ impl Runner {
         dispatches: u64,
         outcome: &Value,
     ) -> Result<bool, Error> {
+        self.settle_tool_call_inner(session_ref, key, incarnation, dispatches, outcome, false)
+    }
+
+    /// Record an unknown result the accepting drain is about to give to the host.
+    /// An unanswered dispatch instead stays open, so sealing the run can interrupt it.
+    pub(crate) fn settle_shutdown_tool_call(
+        &self,
+        session_ref: &str,
+        key: &str,
+        incarnation: &str,
+        dispatches: u64,
+        outcome: &Value,
+    ) -> Result<bool, Error> {
+        self.settle_tool_call_inner(session_ref, key, incarnation, dispatches, outcome, true)
+    }
+
+    fn settle_tool_call_inner(
+        &self,
+        session_ref: &str,
+        key: &str,
+        incarnation: &str,
+        dispatches: u64,
+        outcome: &Value,
+        publishing_shutdown_result: bool,
+    ) -> Result<bool, Error> {
         self.store.write(session_ref, |tx| {
-            // Losing the provider route during the drain is not a result. Leave the
-            // dispatch open for the cut to record as unknown, even if the host has not
-            // reported the tool-use message yet.
-            if self.shutdown_tools.fenced() && outcome["outcome"] == "outcome_unknown" {
+            // A lost route alone doesn't prove the host can store the unknown result.
+            // Only publish it during the accepting drain's result window, while the
+            // host can still record it. Otherwise leave the call unanswered for shutdown
+            // sealing, which must not resume a run whose host has no result for it.
+            if self.shutdown_tools.fenced()
+                && outcome["outcome"] == "outcome_unknown"
+                && !(publishing_shutdown_result && self.shutdown_tools.publishing_unknown())
+            {
                 return Ok(false);
             }
             self.settle_call_in(tx, key, incarnation, dispatches, outcome, crate::now().0)
         })
+    }
+
+    pub(crate) async fn wait_for_shutdown_result_journal(
+        &self,
+        reference: &str,
+        key: &str,
+        deadline: tokio::time::Instant,
+    ) {
+        let journaled = async {
+            loop {
+                if self.tool_call_record(reference, key).is_ok_and(|record| {
+                    record.is_some_and(|record| {
+                        record.state == store::tool_call_records::CallState::Tombstone
+                    })
+                }) {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        };
+        let _ = tokio::time::timeout_at(deadline, journaled).await;
     }
 
     fn settle_call_in(

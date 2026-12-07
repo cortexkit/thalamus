@@ -116,37 +116,107 @@ async fn daemon_shutdown_v2_acknowledges_after_the_last_running_call_settles() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn daemon_shutdown_v2_acknowledges_after_a_route_is_lost() {
-    let rig = CallRig::new(ExecutionMode::Mutating, false).await;
+async fn daemon_shutdown_v2_leaves_time_for_the_full_yield_window_before_readiness() {
+    let rig = CallRig::with_plan(ExecutionMode::Mutating, true, true).await;
     let call = rig.start(true).await;
+    *rig.fixture.provider.yield_delay.lock().unwrap() = Duration::from_millis(4_900);
+
     let mut link = ShutdownLink::new(Some(&rig), Some(true), Duration::from_secs(20)).await;
-    link.expect_waiting(Duration::from_millis(20)).await;
-    // The provider task outlives its caller. Stop the host from polling for an
-    // answer so the paused clock can reach the timeout if readiness never arrives.
-    call.abort();
-    assert!(call.await.unwrap_err().is_cancelled());
-    rig.errors([route_ended()]);
-    rig.release();
-    link.expect_ready(Duration::from_millis(50)).await;
-    assert_eq!(rig.record().state, CallState::Dispatched);
+    // Keep the natural completion window, then ask around 6.5 s: 12 s until unknown
+    // results have to go out, less 5 s for the provider and 500 ms for its result.
+    link.expect_waiting(Duration::from_millis(6_300)).await;
+    assert!(!rig
+        .fixture
+        .provider
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(_, req)| req["name"] == "tool.yield"));
+    link.expect_ready(Duration::from_millis(5_400)).await;
+    assert_eq!(rig.record().state, CallState::Done);
+    let answer = call.await.unwrap();
+    assert_eq!(
+        answer["result"]["result"]["content"][0]["text"],
+        "HANDED_BACK_INTERIM"
+    );
+    assert_eq!(rig.sent_keys(), [KEY]);
     link.disconnect().await;
-    rig.fixture.runner.shutdown().await.unwrap();
-    assert_eq!(rig.record().state, CallState::Unknown);
 }
 
 #[tokio::test(start_paused = true)]
-async fn daemon_shutdown_v2_acknowledges_at_its_bound_with_a_call_open() {
+async fn daemon_shutdown_v2_limits_the_wait_for_a_host_to_journal_route_loss() {
     let rig = CallRig::new(ExecutionMode::Mutating, false).await;
     let call = rig.start(true).await;
-    // The daemon's 20 s wind-down: readiness goes out 6 s before it, so the module's
-    // own stop still fits before the daemon signals it.
     let mut link = ShutdownLink::new(Some(&rig), Some(true), Duration::from_secs(20)).await;
-    link.expect_waiting(Duration::from_millis(13_800)).await;
-    link.expect_ready(Duration::from_millis(400)).await;
+    rig.errors([route_ended()]);
+    rig.release();
+    link.expect_waiting(Duration::from_millis(11_800)).await;
     assert_eq!(rig.record().state, CallState::Dispatched);
+    let answer = tokio::time::timeout(Duration::from_millis(400), call)
+        .await
+        .expect("the host must receive an answer even if the provider route was lost")
+        .unwrap();
+    assert_eq!(answer["result"], json!(route_ended()));
+    assert_eq!(rig.record().state, CallState::Done);
+
+    // The host never journals the answer. Wait until the readiness ceiling but
+    // don't keep the daemon waiting longer for a journal entry that won't arrive.
+    link.expect_waiting(Duration::from_millis(1_800)).await;
+    link.expect_ready(Duration::from_millis(400)).await;
+    link.disconnect().await;
+    rig.fixture.runner.shutdown().await.unwrap();
+    assert_eq!(rig.status().await["state"], "interrupted");
+    assert_eq!(rig.sent_keys(), [KEY]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn daemon_shutdown_v2_journals_an_unknown_answer_before_readiness() {
+    let rig = CallRig::new(ExecutionMode::Mutating, false).await;
+    let call = rig.start(true).await;
+    let mut link = ShutdownLink::new(Some(&rig), Some(true), Duration::from_secs(20)).await;
+    link.expect_waiting(Duration::from_millis(11_800)).await;
+    assert_eq!(rig.record().state, CallState::Dispatched);
+    let answer = tokio::time::timeout(Duration::from_millis(400), call)
+        .await
+        .expect("the host must receive the unknown result without waiting for EOF")
+        .unwrap();
+    assert_eq!(answer["result"], json!(route_ended()));
+    assert_eq!(rig.record().state, CallState::Done);
+    link.expect_waiting(Duration::from_millis(100)).await;
+
+    rig.fixture
+        .host
+        .push(json!({"id":"reply","type":"assistant",
+        "time":{"created":2000,"completed":2000},"finish":"tool-calls",
+        "content":[{"type":"tool","id":"call","name":"bash","state":{
+            "status":"error","input":{},"error":WARNING
+        }}]}));
+    rig.fixture.observe(&rig.reference).await;
+    assert_eq!(rig.record().state, CallState::Tombstone);
+    link.expect_ready(Duration::from_millis(100)).await;
+    link.disconnect().await;
+    rig.fixture.runner.shutdown().await.unwrap();
+    assert!(rig
+        .fixture
+        .runner
+        .waits_for_restart(&rig.reference)
+        .unwrap());
+    assert_eq!(rig.sent_keys(), [KEY]);
+}
+
+#[tokio::test(start_paused = true)]
+async fn daemon_shutdown_v2_without_a_budget_leaves_the_call_to_the_cut() {
+    let rig = CallRig::new(ExecutionMode::Mutating, false).await;
+    let call = rig.start(true).await;
+    let mut link = ShutdownLink::new(Some(&rig), Some(true), Duration::ZERO).await;
+    link.expect_ready(Duration::from_millis(50)).await;
+    assert_eq!(rig.record().state, CallState::Dispatched);
+    assert!(!call.is_finished());
     link.disconnect().await;
     rig.fixture.runner.shutdown().await.unwrap();
     assert_eq!(rig.record().state, CallState::Unknown);
+    assert_eq!(rig.status().await["reason"], "runner_shutdown");
     call.abort();
 }
 
@@ -204,7 +274,7 @@ async fn daemon_shutdown_notice_refuses_new_plan_tools_as_not_run() {
 async fn daemon_shutdown_waits_for_a_tool_and_resumes_when_its_result_is_journaled() {
     let mut rig = CallRig::new(ExecutionMode::Mutating, false).await;
     let call = rig.start(true).await;
-    let drain = rig.fixture.runner.begin_daemon_shutdown().unwrap();
+    let drain = rig.fixture.runner.begin_daemon_shutdown(false).unwrap();
     let mut settling = std::pin::pin!(drain.until(Instant::now() + BUDGET));
     assert!(futures_util::poll!(&mut settling).is_pending());
     rig.release();
@@ -264,7 +334,7 @@ async fn daemon_shutdown_waits_for_a_tool_and_resumes_when_its_result_is_journal
 async fn daemon_shutdown_does_not_resume_a_run_with_an_unjournaled_result() {
     let rig = CallRig::new(ExecutionMode::Mutating, false).await;
     let call = rig.start(true).await;
-    let settle = rig.fixture.runner.begin_daemon_shutdown().unwrap();
+    let settle = rig.fixture.runner.begin_daemon_shutdown(false).unwrap();
     rig.release();
     assert_eq!(call.await.unwrap()["result"]["outcome"], "completed");
     assert_eq!(settle.until(Instant::now() + BUDGET).await.finished, 1);
@@ -275,13 +345,16 @@ async fn daemon_shutdown_does_not_resume_a_run_with_an_unjournaled_result() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn daemon_shutdown_hands_back_an_eligible_call_at_the_bound() {
+async fn daemon_shutdown_hands_back_an_eligible_call_immediately_on_a_short_deadline() {
     let rig = CallRig::with_plan(ExecutionMode::Mutating, true, true).await;
     let call = rig.start(true).await;
-    let drain = rig.fixture.runner.begin_daemon_shutdown().unwrap();
-    let start = Instant::now();
-    let counts = drain.until(start + BUDGET).await;
-    assert!(Instant::now() >= start + BUDGET - Duration::from_millis(500));
+    let drain = rig.fixture.runner.begin_daemon_shutdown(false).unwrap();
+    let counts = tokio::time::timeout(
+        Duration::from_millis(50),
+        drain.until(Instant::now() + BUDGET),
+    )
+    .await
+    .expect("a short notice must ask for hand-back immediately");
     assert_eq!(
         counts,
         Counts {
@@ -315,7 +388,7 @@ async fn daemon_shutdown_keeps_the_outcome_unknown_when_yield_goes_unanswered() 
         .unwrap()
         .insert(("aft".into(), "tool.yield".into()));
     let call = rig.start(true).await;
-    let drain = rig.fixture.runner.begin_daemon_shutdown().unwrap();
+    let drain = rig.fixture.runner.begin_daemon_shutdown(false).unwrap();
     let deadline = Instant::now() + BUDGET;
     assert_eq!(
         drain.until(deadline).await,

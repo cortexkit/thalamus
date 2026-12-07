@@ -930,9 +930,6 @@ impl HeadTools {
         tokio::spawn(async move {
             let loop_ticket = sending.loop_ticket.take();
             let sent = &sending;
-            let position = runner
-                .model_tool_position(&sent.reference, &sent.key, &sent.call)
-                .await;
             let prior_outcome = Mutex::new(None);
             let dispatch = |module: &str, pin: &str| -> Result<(), ()> {
                 if let Some((prior_key, scope)) = &sent.prior {
@@ -959,62 +956,75 @@ impl HeadTools {
                 handed_back: Default::default(),
             });
             let late_ready = Arc::new(tokio::sync::Notify::new());
-            let step = |provider: &str| {
-                let position = position.as_ref()?;
-                let prefix = sent.key.strip_suffix(&sent.call)?;
-                let mut records = runner
-                    .sibling_records(
-                        &sent.reference,
-                        position
-                            .earlier
-                            .iter()
-                            .map(|call| format!("{prefix}{}", call.id)),
-                    )
-                    .ok()?
-                    .into_iter();
-                let lifetime = transport.lifetime(&sent.reference).ok().flatten();
-                use crate::native_tools::step;
-                Some(step::for_provider(position, |call| {
-                    step::head_sibling(provider, call, records.next().flatten(), || {
-                        if lifetime.as_ref().is_some_and(|lifetime| {
-                            lifetime.removed.contains(&call.name)
-                                || lifetime.withheld.contains(&call.name)
-                        }) {
-                            return None;
-                        }
-                        lane.resolve_dispatch(&call.name, &call.arguments)
-                            .ok()
-                            .map(|dispatch| dispatch.facts.module_id)
-                    })
-                }))
-            };
-            let identity = CallIdentity {
-                tool_call_id: &sent.call,
-                call_key: &sent.provider_key,
-                record: Some(&dispatch),
-                step: Some(&step),
-                log: Some(log.clone()),
-                cancelled: Some(&sent.cancelled),
-                upgrade: Some(&runner.daemon_upgrade),
-                late_ready: Some(late_ready.clone()),
-            };
-            let outcome = match &sent.remote {
-                Some((provider, route)) => {
-                    lane.execute_routed(
-                        target.clone(),
-                        handle,
-                        &tool,
-                        identity,
-                        args,
-                        (provider, route),
-                        sent.pure,
-                    )
-                    .await
-                }
-                None => {
-                    lane.execute_identified(target.clone(), handle, &tool, identity, args)
+            let execute = async {
+                let position = runner
+                    .model_tool_position(&sent.reference, &sent.key, &sent.call)
+                    .await;
+                let step = |provider: &str| {
+                    let position = position.as_ref()?;
+                    let prefix = sent.key.strip_suffix(&sent.call)?;
+                    let mut records = runner
+                        .sibling_records(
+                            &sent.reference,
+                            position
+                                .earlier
+                                .iter()
+                                .map(|call| format!("{prefix}{}", call.id)),
+                        )
+                        .ok()?
+                        .into_iter();
+                    let lifetime = transport.lifetime(&sent.reference).ok().flatten();
+                    use crate::native_tools::step;
+                    Some(step::for_provider(position, |call| {
+                        step::head_sibling(provider, call, records.next().flatten(), || {
+                            if lifetime.as_ref().is_some_and(|lifetime| {
+                                lifetime.removed.contains(&call.name)
+                                    || lifetime.withheld.contains(&call.name)
+                            }) {
+                                return None;
+                            }
+                            lane.resolve_dispatch(&call.name, &call.arguments)
+                                .ok()
+                                .map(|dispatch| dispatch.facts.module_id)
+                        })
+                    }))
+                };
+                let identity = CallIdentity {
+                    tool_call_id: &sent.call,
+                    call_key: &sent.provider_key,
+                    record: Some(&dispatch),
+                    step: Some(&step),
+                    log: Some(log.clone()),
+                    cancelled: Some(&sent.cancelled),
+                    upgrade: Some(&runner.daemon_upgrade),
+                    late_ready: Some(late_ready.clone()),
+                };
+                match &sent.remote {
+                    Some((provider, route)) => {
+                        lane.execute_routed(
+                            target.clone(),
+                            handle,
+                            &tool,
+                            identity,
+                            args,
+                            (provider, route),
+                            sent.pure,
+                        )
                         .await
+                    }
+                    None => {
+                        lane.execute_identified(target.clone(), handle, &tool, identity, args)
+                            .await
+                    }
                 }
+            };
+            let (outcome, publish_by) = tokio::select! {
+                biased;
+                outcome = execute => (outcome, None),
+                Some(deadline) = sent.dispatch.shutdown_result() => (
+                    Outcome::unknown("provider_route_closed", json!({"cause": "route_closed"})),
+                    Some(deadline),
+                ),
             };
             drop(calling);
             // A stored result found just before dispatch replaces the lane's refusal.
@@ -1029,9 +1039,24 @@ impl HeadTools {
                 }
                 return;
             }
+            let publish_by = if matches!(outcome, Outcome::OutcomeUnknown { .. }) {
+                if publish_by.is_none() && sent.dispatch.waits_for_shutdown_result() {
+                    sent.dispatch.shutdown_result().await
+                } else {
+                    publish_by
+                }
+            } else {
+                None
+            };
             let mut outcome = outcome_json(&outcome);
-            let committed = write_outcome(&sent.key, sent.deadline, || {
-                runner.settle_tool_call(
+            let settle = if publish_by.is_some() {
+                Runner::settle_shutdown_tool_call
+            } else {
+                Runner::settle_tool_call
+            };
+            let committed = write_outcome(&sent.key, publish_by.unwrap_or(sent.deadline), || {
+                settle(
+                    &runner,
                     &sent.reference,
                     &sent.key,
                     &sent.incarnation,
@@ -1045,11 +1070,13 @@ impl HeadTools {
                 .as_ref()
                 .is_some_and(|answer| crate::runner::shutdown_tools::known(&answer["result"]));
             let answer = recorded.unwrap_or_else(|| {
-                if committed == Some(false)
-                    && outcome["outcome"] == "outcome_unknown"
-                    && runner.daemon_shutdown_fenced()
+                if publish_by.is_some()
+                    || (committed == Some(false)
+                        && outcome["outcome"] == "outcome_unknown"
+                        && runner.daemon_shutdown_fenced())
                 {
-                    // The cut, not a synthetic host result, owns the unanswered call.
+                    // Don't send a result that failed to become durable. Shutdown
+                    // sealing will treat the missing result as an unanswered call.
                     json!({"pending": true})
                 } else if committed == Some(false) {
                     lost()
@@ -1069,6 +1096,11 @@ impl HeadTools {
             }
             let _ = settled.send(Some(answer));
             late_ready.notify_one();
+            if let Some(deadline) = publish_by.filter(|_| committed == Some(true)) {
+                runner
+                    .wait_for_shutdown_result_journal(&sent.reference, &sent.key, deadline)
+                    .await;
+            }
             // Keep the answer briefly for a host that loses the reply even when no
             // durable copy could be written.
             let map_key = (sent.reference.clone(), sent.key.clone());

@@ -2656,6 +2656,28 @@ struct OwnerLane {
     late_results: bool,
 }
 
+/// A call occupies the lane until its future ends, including when a shutdown drops
+/// the provider wait to answer the host with an unknown result.
+struct RegisteredCall<'a> {
+    lane: &'a OwnerLane,
+    key: &'a str,
+}
+
+impl Drop for RegisteredCall<'_> {
+    fn drop(&mut self) {
+        self.lane
+            .held
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(self.key);
+        self.lane
+            .calls
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(self.key);
+    }
+}
+
 /// The tools already offered by the host, grouped by the provider that supplied them.
 pub(crate) type OfferedTools = HashMap<String, Vec<CatalogTool>>;
 
@@ -3334,6 +3356,10 @@ impl OwnerLane {
             }
             calls.insert(call_id.into(), tx);
         }
+        let _listed = RegisteredCall {
+            lane: self,
+            key: call_id,
+        };
         // `biased`: a cancel that has already arrived wins over a route or a reply that is
         // ready at the same moment, so a cancelled call never reaches its provider.
         let target: NoticeTarget = runner.into();
@@ -3351,10 +3377,7 @@ impl OwnerLane {
         };
         let mut route = match route {
             Ok(route) => route,
-            Err(outcome) => {
-                self.leave(call_id);
-                return outcome;
-            }
+            Err(outcome) => return outcome,
         };
         let recorded = self.ledger.lock().map_err(|_| ()).and_then(|mut ledger| {
             ledger
@@ -3376,7 +3399,6 @@ impl OwnerLane {
                 .record
                 .is_some_and(|record| record(&self.module_id, &pin).is_err())
             {
-                self.leave(call_id);
                 return Outcome::Cancelled;
             }
             let mut body = json!({"name":name,"arguments":args,"tool_call_id":identity.tool_call_id,"call_key":call_id,"schema_pin":pin});
@@ -3387,7 +3409,6 @@ impl OwnerLane {
                 match cortexkit_role_tool_provider::call::step_body(body, &step) {
                     Ok(with_step) => body = with_step,
                     Err(_) => {
-                        self.leave(call_id);
                         return Outcome::ProviderError {
                             code: "invalid_request".into(),
                             message: "the model's tool position could not be encoded".into(),
@@ -3444,10 +3465,7 @@ impl OwnerLane {
                         route = open;
                         retried = true;
                     }
-                    Some(Err(outcome)) => {
-                        self.leave(call_id);
-                        return outcome;
-                    }
+                    Some(Err(outcome)) => return outcome,
                     _ => break original,
                 }
             };
@@ -3535,11 +3553,6 @@ impl OwnerLane {
                 }
             }
         };
-        self.held
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(call_id);
-        self.leave(call_id);
         // A held call is measured on its late result, the payload the model sees.
         let mut outcome = bounded(tool, outcome);
         if let (Some(choice), Outcome::ProviderError { message, .. }) =
@@ -3600,13 +3613,6 @@ impl OwnerLane {
         let ledger = self.ledger.clone();
         tokio::spawn(deliver_late_notice(ledger, call, source, target, done));
         outcome
-    }
-    /// Forget a call that ended, so its key can't be cancelled any more.
-    fn leave(&self, call_id: &str) {
-        self.calls
-            .lock()
-            .unwrap_or_else(|p| p.into_inner())
-            .remove(call_id);
     }
     pub async fn cancel(&self, call_id: &str) {
         let cancel = self

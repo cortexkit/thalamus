@@ -45,13 +45,6 @@ const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
 const DRAIN_DAEMON_SHUTDOWN_V2_CAPABILITY: &str = "drain-daemon-shutdown/v2";
 // The config requests use 2–4 and consumer claims start at 1 << 63.
 const DRAIN_READY_CORR: u64 = 5;
-// How long before the notice's deadline an accepting daemon shutdown's wait for running
-// plan tools ends and readiness goes out. The daemon times the whole shutdown from the
-// notice: after readiness (or the deadline) it needs up to about 2.5 s to close every
-// connection, and it signals modules 29 s after the notice, 9 s after a 20 s deadline. The
-// module's stop after that close (sealing runs and stopping hosts) needs up to about 5 s,
-// so readiness 6 s early leaves it about 9 s.
-const SHUTDOWN_TEARDOWN_RESERVE: Duration = Duration::from_secs(6);
 
 pub fn manifest(nonce: Option<subc_os::LaunchNonceSource>) -> ModuleManifest {
     manifest_with_harnesses(nonce, ROUTED_HARNESSES)
@@ -2165,10 +2158,17 @@ async fn serve_control<R: AsyncRead + Unpin>(
                         let ready = notice.accepting_shutdown() && !ready_requested;
                         let budget = notice.deadline.duration_since(std::time::SystemTime::now())
                             .unwrap_or_default().min(crate::drain::STOP_BOUND);
-                        let deadline = tokio::time::Instant::now() + if ready {
-                            budget.saturating_sub(SHUTDOWN_TEARDOWN_RESERVE)
+                        let readiness_budget = if ready {
+                            budget.saturating_sub(crate::runner::shutdown_tools::SHUTDOWN_TEARDOWN_RESERVE)
                         } else {
                             budget
+                        };
+                        let now = tokio::time::Instant::now();
+                        let publish_by = now + readiness_budget;
+                        let settle_by = now + if ready {
+                            readiness_budget.saturating_sub(crate::runner::shutdown_tools::UNKNOWN_JOURNAL_WINDOW)
+                        } else {
+                            readiness_budget
                         };
                         let settle = drain.on_draining(notice);
                         if let Serving::Ready { runner, .. } = &*serving.borrow() {
@@ -2179,9 +2179,10 @@ async fn serve_control<R: AsyncRead + Unpin>(
                             let (tx, ver) = (tx.clone(), frame.header.ver);
                             shutdown_jobs.spawn(async move {
                                 if let Some(settle) = settle {
-                                    // A lost route can leave an unknown outcome after its task ends.
-                                    // Waiting longer cannot settle that call; the cut seal handles it.
-                                    settle.until(deadline).await;
+                                    settle.until(settle_by).await;
+                                    if ready {
+                                        settle.publish_unknown_until(publish_by).await;
+                                    }
                                 }
                                 if ready {
                                     if let Err(error) = send_drain_ready(&tx, ver).await {

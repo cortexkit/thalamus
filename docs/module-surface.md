@@ -133,16 +133,18 @@ connection; on daemon shutdown the daemon may signal a child sooner (29 seconds 
 the start of the drain). The module declares `drain-daemon-shutdown/v2` and v1. On a
 `daemon_shutdown` notice it refuses new plan tool calls as not run and gives running
 calls a bounded chance to finish. With `accepting: true`, provider routes stay open for
-up to 20 seconds. Near the deadline the module tries to hand back eligible calls that
-are still running. It sends `module.drain_ready` on the daemon control channel
-(channel 0) once no call is still running, or when its wind-down budget ends. A v1
-notice has only the ordinary drain window; the module tries to settle calls as before
-and sends no `module.drain_ready`.
+up to 20 seconds. The module gives eligible calls their full hand-back window, then
+answers any remaining keyed calls with `outcome_unknown`. It waits up to 2 seconds
+for hosts to journal those answers and sends `module.drain_ready` on the daemon
+control channel (channel 0) at least 6 seconds before the notice expires when the
+notice allows it. A v1 notice has only the ordinary drain window; the module tries
+to finish or hand back calls within that window and sends no `module.drain_ready`.
 A hand-back is the call's interim result; its real result arrives through the provider's
 late-results feed. A cut run can resume when the host recorded its tool results in its own history.
-An unknown outcome or a result the runner stored but the host couldn't journal keeps
-the run `interrupted`. After sealing the runs, the hosted Pi heads and the shared
-OpenCode 2 servers are asked to stop at the same time, so one that does not answer cannot
+An `outcome_unknown` result in the host's journal also lets the cut run resume; a
+dispatched call with no journaled result keeps the run `interrupted`. After sealing
+the runs, the hosted Pi heads and the shared OpenCode 2 servers are asked to stop at
+the same time, so one that does not answer cannot
 use up another's opportunity to stop. The deadline a drain notice names is for the
 daemon's wait, not the module's stop. At the next start, a carried host that is now
 disabled is stopped through its holder, ending its runs `interrupted`/`runner_shutdown`

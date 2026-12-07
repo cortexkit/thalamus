@@ -168,10 +168,13 @@ struct State {
 
 impl State {
     fn fence_shutdown(&self) -> Option<crate::runner::shutdown_tools::Settle> {
-        self.notice
+        let notice = self
+            .notice
             .as_ref()
             .filter(|n| n.reason == RouteCloseReason::DaemonShutdown)?;
-        self.runner.upgrade()?.begin_daemon_shutdown()
+        self.runner
+            .upgrade()?
+            .begin_daemon_shutdown(notice.accepting)
     }
 }
 

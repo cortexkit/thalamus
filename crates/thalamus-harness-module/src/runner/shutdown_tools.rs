@@ -5,7 +5,31 @@ use std::{
     sync::{Arc, Mutex},
     time::Duration,
 };
-use tokio::{sync::Notify, time::Instant};
+use tokio::{
+    sync::{watch, Notify},
+    time::Instant,
+};
+
+// For a 20 s accepting notice, ask eligible providers to yield at +6.5 s: they
+// get the role's full 5 s window and the host gets 500 ms to record the reply.
+// At +12 s, answer any remaining keyed calls as unknown and give the hosts up
+// to 2 s to journal those results (including a normal 1 s history sweep).
+// Readiness is due by +14 s, leaving 6 s of the notice for module teardown.
+// The daemon closes forwarding within about 2.5 s of readiness and can signal
+// modules at +29 s; replying before the notice expires gives host stops time to run.
+const YIELD_WINDOW: Duration =
+    Duration::from_millis(cortexkit_role_tool_provider::CALL_YIELD_DEADLINE_MS);
+const YIELD_RESULT_MARGIN: Duration = Duration::from_millis(500);
+pub(crate) const UNKNOWN_JOURNAL_WINDOW: Duration = Duration::from_secs(2);
+pub(crate) const SHUTDOWN_TEARDOWN_RESERVE: Duration = Duration::from_secs(6);
+
+#[derive(Clone, Copy, Default)]
+enum Unanswered {
+    #[default]
+    Waiting,
+    PublishBy(Instant),
+    Cut,
+}
 
 pub(crate) fn known(outcome: &serde_json::Value) -> bool {
     matches!(
@@ -24,6 +48,7 @@ pub(crate) struct Counts {
 #[derive(Default)]
 struct State {
     fenced: bool,
+    accepting: bool,
     active: usize,
     counts: Counts,
 }
@@ -32,6 +57,7 @@ struct State {
 pub(super) struct Calls {
     state: Mutex<State>,
     changed: Notify,
+    unanswered: watch::Sender<Unanswered>,
 }
 
 impl Calls {
@@ -51,6 +77,10 @@ impl Calls {
 
     pub(super) fn fenced(&self) -> bool {
         self.state.lock().unwrap().fenced
+    }
+
+    pub(super) fn publishing_unknown(&self) -> bool {
+        matches!(*self.unanswered.borrow(), Unanswered::PublishBy(deadline) if Instant::now() < deadline)
     }
 
     async fn idle(&self) {
@@ -85,6 +115,24 @@ pub(crate) struct Dispatch {
 }
 
 impl Dispatch {
+    /// When a provider route is lost while the daemon still accepts drain work, keep
+    /// its waiter until the runner can publish the unknown result before readiness.
+    pub(crate) fn waits_for_shutdown_result(&self) -> bool {
+        self.calls.state.lock().unwrap().accepting
+    }
+
+    pub(crate) async fn shutdown_result(&self) -> Option<Instant> {
+        let mut unanswered = self.calls.unanswered.subscribe();
+        let state = unanswered
+            .wait_for(|state| !matches!(state, Unanswered::Waiting))
+            .await
+            .ok()?;
+        match *state {
+            Unanswered::PublishBy(deadline) if Instant::now() < deadline => Some(deadline),
+            _ => None,
+        }
+    }
+
     pub(crate) fn finished(mut self, known: bool, handed_back: bool) {
         self.settled = if handed_back {
             Some(Settlement::HandedBack)
@@ -118,12 +166,13 @@ pub(crate) struct Settle {
 
 impl Settle {
     pub(crate) async fn until(&self, deadline: Instant) -> Counts {
-        const YIELD_MARGIN: Duration = Duration::from_millis(500);
         let now = Instant::now();
+        // Start hand-back early enough for the provider's full answer window and for
+        // the host to record the original call's reply. A shorter notice asks at once.
         let finish_by = now
             + deadline
                 .saturating_duration_since(now)
-                .saturating_sub(YIELD_MARGIN);
+                .saturating_sub(YIELD_WINDOW + YIELD_RESULT_MARGIN);
         if tokio::time::timeout_at(finish_by, self.calls.idle())
             .await
             .is_err()
@@ -144,10 +193,22 @@ impl Settle {
         }
         self.calls.counts()
     }
+
+    /// Answer keyed calls that still have no provider result. Their dispatch guards
+    /// stay active until the host journals the answer or readiness is due.
+    pub(crate) async fn publish_unknown_until(&self, deadline: Instant) {
+        if Instant::now() < deadline {
+            self.calls
+                .unanswered
+                .send_replace(Unanswered::PublishBy(deadline));
+            let _ = tokio::time::timeout_at(deadline, self.calls.idle()).await;
+        }
+    }
 }
 
 impl Drop for Settle {
     fn drop(&mut self) {
+        self.calls.unanswered.send_replace(Unanswered::Cut);
         let Counts {
             finished,
             handed_back,
@@ -163,12 +224,13 @@ impl Runner {
         self.shutdown_tools.fenced()
     }
 
-    pub(crate) fn begin_daemon_shutdown(&self) -> Option<Settle> {
+    pub(crate) fn begin_daemon_shutdown(&self, accepting: bool) -> Option<Settle> {
         let mut state = self.shutdown_tools.state.lock().unwrap();
         if state.fenced {
             return None;
         }
         state.fenced = true;
+        state.accepting = accepting;
         let running = state.active;
         drop(state);
         tracing::info!(target: "lifecycle", running, finished = 0, handed_back = 0, unknown = 0,

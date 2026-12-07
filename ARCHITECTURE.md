@@ -496,9 +496,9 @@ the [data model](docs/data-model.md) and [deploy and roll back](docs/deploy-and-
   run the seal didn't reach is sealed at the next start, from the holder's record of
   that stop. A run sealed as cut, here or when its host ends under it, keeps its run id
   and shows as waiting on the runner (`restart`); the next instance replays its cut
-  step from the stored records, without the half-written reply. It ends `interrupted`
-  instead when a tool call's outcome is unknown, when the same step is
-  cut a third time (`restart_loop`) or after an hour's wait (`restart_expired`), and
+   step from the stored records, without the half-written reply. It ends `interrupted`
+   instead when the host never recorded a result for a dispatched tool call, when the
+   same step is cut a third time (`restart_loop`) or after an hour's wait (`restart_expired`), and
   `cancelled` when its owner had asked to cancel it. Either way the module gives the
   stop at most 20 s from the end of the control connection, whatever deadline the notice
   named (that deadline bounds the daemon's wait in that phase of the drain); then the
@@ -508,13 +508,14 @@ the [data model](docs/data-model.md) and [deploy and roll back](docs/deploy-and-
   is gone. This module declares `drain-daemon-shutdown/v2` and keeps v1 for older
   daemons. On an accepting `daemon_shutdown` notice, the daemon keeps provider routes
   open for up to 20 s. The module refuses new plan tool calls as not run, lets running
-  calls finish, and shortly before the deadline asks providers to hand back eligible
-  calls that are still running. It sends `module.drain_ready` on the daemon control
-  channel (channel 0) as soon as no call is still running, or when its wind-down budget
-  ends. With a v1 notice the module uses the same fence and settlement rules, but
-  has only the ordinary drain window and sends no readiness request. A hand-back
-  records the interim answer and takes the real result from the late-results feed.
-  A tool call the daemon cuts off without an answer remains unknown.
+   calls finish, and gives providers their full hand-back window for eligible calls
+   that are still running. A hand-back records the interim answer and takes the real
+   result from the late-results feed. At the end of settlement the module answers
+   remaining keyed calls with `outcome_unknown`, so the host can journal that result
+   before the cut and resume without re-dispatching the call. It waits up to 2 s for
+   these journal entries, then sends `module.drain_ready` on channel 0, keeping 6 s
+   of the notice for teardown. A v1 notice has only the ordinary drain window and no
+   readiness exchange; the module tries to finish or hand back calls within that window.
   A cut run resumes only if the host's own history contains the result of every dispatched
   call. A result stored by the runner but not recorded by the host is kept, but the run
   stays interrupted: replay without the result could repeat the tool. Older daemons can

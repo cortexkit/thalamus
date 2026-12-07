@@ -117,6 +117,8 @@ pub struct FakeProvider {
     /// Per module, how it answers `tool.yield`; `accepted` when absent. An accepted yield
     /// hands the call back.
     pub yield_answers: Mutex<BTreeMap<String, Value>>,
+    /// Delay both the answer to `tool.yield` and the original call's yielded reply.
+    pub yield_delay: Mutex<Duration>,
     /// The keys of the calls handed back, and what wakes a call waiting to be.
     pub handed_back: Mutex<BTreeSet<String>>,
     pub handed_back_wake: tokio::sync::Notify,
@@ -386,6 +388,10 @@ impl Route for FakeRoute {
                 "cursor":{"provider_incarnation":"fake","seq":next},"more":next<entries.len()}));
         }
         if body["name"] == "tool.yield" {
+            let delay = *self.provider.yield_delay.lock().unwrap();
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
             let answer = self
                 .provider
                 .yield_answers

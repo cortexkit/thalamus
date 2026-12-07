@@ -569,10 +569,15 @@ continues. `run.status` and `session.head` show `awaits {party: "runner", reason
 "restart", since_ms}`. When the module and the host are back, the runner replays the
 cut step from the stored history, leaving out the half-written reply.
 
+On an accepting daemon shutdown, the runner gives a tool call it dispatched but
+could not finish an `outcome_unknown` result: the call may have run. If the host
+records that result before the cut, the run can continue under the same id without
+dispatching the call again (llm-runner §12.3, §14.6).
+
 The run ends instead when continuing could repeat or lose work:
 
-- `interrupted`, with the stop's reason, when a tool call was in flight at the cut,
-  since its outcome is unknown;
+- `interrupted`, with the stop's reason, when the host could not record a result
+  for a dispatched tool call before the cut;
 - `interrupted` with `restart_loop` when the same step is cut a third time;
 - `interrupted` with `restart_expired` after an hour without continuing;
 - `cancelled` when its owner had asked to cancel it.
