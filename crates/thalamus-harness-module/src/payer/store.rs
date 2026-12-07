@@ -95,6 +95,7 @@ pub(crate) fn open(path: &Path) -> Result<(Arc<SqliteStore>, Arc<HighWater>), cr
             path: path.to_string_lossy().into_owned(),
         },
     })?);
+    crate::removals::flush_checkpoints_fully(&store)?;
     if store.migrate(NAMESPACE, MIGRATIONS)?.store_ahead() {
         return Err("payer store schema ahead".into());
     }

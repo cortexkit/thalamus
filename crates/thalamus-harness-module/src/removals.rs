@@ -93,8 +93,27 @@ pub(crate) fn unsupported_kind(record: &RemovalRecord) -> rusqlite::Error {
 /// store is returned.
 pub fn open(descriptor: &StorageDescriptor) -> Result<SqliteStore, StoreError> {
     let store = open_sqlite_with_removals(descriptor, SqliteOpenOptions::default(), &REMOVALS)?;
+    flush_checkpoints_fully(&store)?;
     crate::runner::retention::resume_content_erasure(&store)?;
     Ok(store)
+}
+
+/// A commit is flushed with a plain fsync and a checkpoint with a full one
+/// (`F_FULLFSYNC` on Apple platforms, which also empties the drive's write cache;
+/// elsewhere SQLite has no full flush and both pragmas do nothing).
+///
+/// Every intake batch, send and notice is a commit on the store's one writer, so a
+/// full flush per commit (4-7 ms each, measured on Apple hardware) would queue every
+/// session behind the disk. A plain fsync keeps a commit through an app crash or a
+/// kernel panic. A power loss can still drop the last commits, but because
+/// checkpoints are fully flushed, it can't damage the file. cortexkit-store turns both
+/// on at open on Apple platforms; this sets the split on the writer, the connection
+/// that commits and checkpoints.
+pub(crate) fn flush_checkpoints_fully(store: &SqliteStore) -> Result<(), StoreError> {
+    store.with_conn(|conn| {
+        conn.pragma_update(None, "fullfsync", false)?;
+        conn.pragma_update(None, "checkpoint_fullfsync", true)
+    })
 }
 
 /// The health or notice reason for a removals-journal error, by name; `None` for an

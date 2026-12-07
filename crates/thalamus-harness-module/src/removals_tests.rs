@@ -253,3 +253,21 @@ fn a_journal_naming_another_owner_stops_the_open_by_name() {
         "{error}"
     );
 }
+
+/// The module's writer flushes checkpoints fully and commits plainly. On Apple
+/// platforms cortexkit-store opens with both set to a full flush, so (0, 1) here is
+/// this module's setting, not the default.
+#[test]
+fn the_writer_flushes_checkpoints_fully_and_commits_plainly() {
+    let path = scratch("removals-flush").join("store.db");
+    let store = start(&path);
+    let (commit, checkpoint) = store
+        .with_conn(|conn| {
+            Ok((
+                conn.pragma_query_value(None, "fullfsync", |row| row.get::<_, i64>(0))?,
+                conn.pragma_query_value(None, "checkpoint_fullfsync", |row| row.get::<_, i64>(0))?,
+            ))
+        })
+        .unwrap();
+    assert_eq!((commit, checkpoint), (0, 1));
+}
