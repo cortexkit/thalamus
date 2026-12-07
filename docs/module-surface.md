@@ -3,7 +3,8 @@
 `ck-thalamus-harness` runs as one daemon module, `thalamus-harness`, which hosts
 OpenCode 2 sessions, Pi heads and Claude Code sessions. The subconscious daemon starts
 the module with `--subc <connection-file>`. Operators run the other commands below
-directly. Some work offline; `restore-agents` and `harness-move` contact the running module.
+directly. Some work offline; `restore-agents`, `retention-apply` and `harness-move`
+contact the running module.
 
 Requests reach a module through the daemon as `{"method": "<op>", "params": {...}}`. A
 successful reply is `{"result": ...}`; a refusal is an error frame whose body is
@@ -30,6 +31,7 @@ successful reply is `{"result": ...}`; a refusal is an error frame whose body is
 | `ck-thalamus-harness launch-digests --data <module data folder>` | Print the configured held hosts' launch and plugin digests as JSON without launching or writing anything. |
 | `ck-thalamus-harness stage-compatibility --holders <holder folder> --data <candidate configuration folder>` | Report whether this build can keep the hosts during placement, without contacting or starting them. See [live host compatibility](deploy-and-rollback.md#22-the-live-hosts-compatibility). |
 | `ck-thalamus-harness restore-agents --connection <connection-file> [--session <session-ref>]... [--dry-run]` | Ask the running module to rebuild missing harness data from agent streams as an unscoped operator (§4). |
+| `ck-thalamus-harness retention-apply --connection <connection-file> --owner-module <id> --policy-json <json> --sessions-file <path> [--dry-run]` | Assign a retention policy to eligible existing sessions as an unscoped operator (§4). The file has one session reference per line. The command submits batches of up to 500 and prints JSON counts (`applied`, `skipped`) and `skipped_sessions` with their reasons. With `--dry-run`, `applied` counts sessions that would receive the policy. |
 | `ck-thalamus-harness harness-move translate --subc <connection-file> --session-ref <ref> --to <harness> --model <[provider/]id> [--session-name <name>] [--through-mid <mid>] [--dry-run]` | Translate an idle head on the running module (§4). `<harness>` is `claude-code` or `opencode2`; an unqualified model id uses `anthropic`. Pass Prefrontal's prepared `session_id` as `--session-name` for Claude Code only. For a real move, pass the newest source message id recorded at `/ctx-wrapup` as `--through-mid`; a preview may omit it. |
 | `ck-thalamus-harness harness-move abort --subc <connection-file> --session-ref <ref>` | Ask the running module to remove the pending translation and lift the source freeze (§4). |
 | `ck-thalamus-harness harness-move reset-destination --subc <connection-file> --session-ref <destination-ref> --source-ref <source-ref>` | Set aside an unused Claude Code destination admitted after its move was canceled (§4). |
@@ -508,6 +510,22 @@ The module declares `events_get` (query), described in
 can rebuild missing harness data from agent streams. Other callers are refused
 `caller_forbidden`; a restorer that is not running or cannot complete the request
 returns `unavailable`.
+
+`session.retention_apply` (mutate), which `retention-apply` calls, admits the same
+unscoped operator. Send `{owner, policy, sessions, dry_run?}` with up to 500 session
+references. `owner` is a principal object; the CLI's `--owner-module` sends
+`{"kind":"reserved","module_id":"<id>"}`. `policy` takes the same object as
+`retention_policy` on a send, for example
+`{"keep":{"days":7},"archive_after_days":0,"backup":false,"request_dumps":false}`.
+
+The result is `{sessions: [{session_ref, outcome, reason?}, ...]}` in request order.
+`outcome` is `applied` or `skipped`. A skipped session has a reason: `not_found`,
+`expired`, `owner_mismatch` (the stored principal must match exactly), `head`,
+`has_policy`, `released`, or `busy` (a pending or active run). `dry_run: true` reports
+what would happen without writing. The operation neither changes last activity nor
+deletes a session. For `keep: {days: 7}`, the normal retention sweep uses the session's
+last activity plus seven days, so an already idle session past that deadline is due at
+the next sweep.
 
 `harness_move.translate` (mutate) admits the same unscoped operator. Once the agent
 has run `/ctx-wrapup` (so the compaction provider's summaries reach its newest message)

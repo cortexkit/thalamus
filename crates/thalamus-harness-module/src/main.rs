@@ -55,6 +55,9 @@ fn main() -> Result<(), Error> {
         Command::RestoreAgents(args) => {
             std::process::exit(thalamus_harness_module::agent_streams::command::run(args))
         }
+        Command::RetentionApply(args) => {
+            std::process::exit(thalamus_harness_module::retention_apply_command::run(args))
+        }
         Command::HarnessMove(args) => {
             std::process::exit(thalamus_harness_module::harness_move_command::run(args))
         }

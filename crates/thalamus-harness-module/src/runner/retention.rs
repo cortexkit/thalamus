@@ -12,6 +12,8 @@ use cortexkit_role_llm_runner::{
 pub(crate) use store::retention::erase::resume as resume_content_erasure;
 use store::tool_call_records::AwaitedCall;
 
+pub(crate) mod apply;
+
 const MAX_DAYS: u32 = 365;
 const UNRELEASED_HOLD_MS: u64 = 300_000;
 const DAY_MS: u64 = 86_400_000;
@@ -155,9 +157,13 @@ pub(super) fn decode_policy(
     {
         return Err(Refusal::invalid("retention_policy"));
     }
+    decode_policy_value(value).map(Some)
+}
+
+fn decode_policy_value(value: &Value) -> Result<RetentionPolicy, Refusal> {
     let policy = RetentionPolicy::from_value(value).map_err(Refusal::invalid)?;
     policy.check(MAX_DAYS).map_err(Refusal::invalid)?;
-    Ok(Some(policy))
+    Ok(policy)
 }
 
 pub(super) fn admit_policy(

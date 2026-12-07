@@ -1,4 +1,7 @@
-use crate::{cli, health::Health, management::SharedLedger, Error, MODULE_ID};
+use crate::{
+    cli, health::Health, management::SharedLedger, runner::retention::apply as retention_apply,
+    Error, MODULE_ID,
+};
 use cortexkit_role_routing::placement::HarnessCapability;
 use cortexkit_store::SqliteStore;
 use cortexkit_store_types::StorageDescriptor;
@@ -24,6 +27,8 @@ use tokio::{
 mod agent_data;
 #[cfg(test)]
 pub(crate) mod move_samples;
+#[cfg(test)]
+mod retention_apply_tests;
 mod upgrade;
 
 const HELLO_TIMEOUT: Duration = Duration::from_secs(30);
@@ -90,6 +95,11 @@ pub(crate) fn manifest_with_harnesses(
                     ),
                 },
                 ManagementOperation {
+                    name: retention_apply::OPERATION.into(),
+                    kind: ManagementOperationKind::Mutate,
+                    description: Some("Assign a retention policy to existing idle chats without one.".into()),
+                },
+                ManagementOperation {
                     name: crate::runner::harness_move::TRANSLATE.into(),
                     kind: ManagementOperationKind::Mutate,
                     description: Some(
@@ -152,6 +162,8 @@ pub(crate) fn manifest_with_harnesses(
         .expect("events_get has a declared operation and a valid title")
         .operation_title(crate::agent_streams::RESTORE_OPERATION, "Restore chat data")
         .expect("agent stream restore has a declared operation and a valid title")
+        .operation_title(retention_apply::OPERATION, "Apply chat retention")
+        .expect("retention apply has a declared operation and a valid title")
         .operation_title(
             crate::runner::harness_move::TRANSLATE,
             "Move a chat between harnesses",
@@ -2002,6 +2014,18 @@ type RouteBinding = (
     Option<subc_protocol::BindIdentity>,
 );
 
+fn admit_retention_apply(binding: Option<&RouteBinding>) -> Result<(), (&'static str, String)> {
+    let principal = binding.and_then(|(principal, target, stamp, identity)| match target {
+        subc_protocol::RouteTarget::ManagementSurface { .. }
+            if stamp.is_none() && identity.as_ref().is_none_or(|id| id.session.is_empty()) =>
+        {
+            principal.as_ref()
+        }
+        _ => None,
+    });
+    crate::agent_streams::admit_operator(retention_apply::OPERATION, principal, false)
+}
+
 /// Serve the control channel, `events_get`, and the `llm-runner/v1` surface wired to
 /// `runner`.
 pub async fn serve_with_runner<R: AsyncRead + Unpin>(
@@ -2468,6 +2492,41 @@ async fn serve_control<R: AsyncRead + Unpin>(
                                     serde_json::json!({"result": result}),
                                 ),
                                 Err((code, message)) => error(&frame, code, &message),
+                            };
+                            if let Ok(response) = response {
+                                let _ = send(&egress, response).await;
+                            }
+                        });
+                        continue;
+                    }
+                    if !frame.header.flags.is_binary()
+                        && frame.body.len() <= MAX_REQUEST_BYTES
+                        && retention_apply::is_request(&frame.body)
+                    {
+                        if let Err((code, message)) = admit_retention_apply(binding.as_ref()) {
+                            send(tx, error(&frame, code, &message)?).await?;
+                            continue;
+                        }
+                        let request = match retention_apply::decode(&frame.body) {
+                            Ok(request) => request,
+                            Err(refusal) => {
+                                send(tx, refusal_frame(&frame, &refusal)?).await?;
+                                continue;
+                            }
+                        };
+                        while event_jobs.try_join_next().is_some() {}
+                        if event_jobs.len() >= QUEUE_CAPACITY {
+                            send(tx, error(&frame, "busy", "bounded query queue full")?).await?;
+                            continue;
+                        }
+                        let (runner, egress) = (serving.clone(), tx.clone());
+                        event_jobs.spawn(async move {
+                            let response = match served_once_started(runner).await {
+                                Ok((runner, _, _)) => match runner.apply_retention(request).await {
+                                    Ok(result) => reply(&frame, FrameType::Response, serde_json::json!({"result": result})),
+                                    Err(refusal) => refusal_frame(&frame, &refusal),
+                                },
+                                Err(why) => error(&frame, "unavailable", &why),
                             };
                             if let Ok(response) = response {
                                 let _ = send(&egress, response).await;

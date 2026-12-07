@@ -63,6 +63,9 @@ fn make_stage_compatibility(args: Vec<OsString>) -> Command {
 fn make_restore_agents(args: Vec<OsString>) -> Command {
     Command::RestoreAgents(args)
 }
+fn make_retention_apply(args: Vec<OsString>) -> Command {
+    Command::RetentionApply(args)
+}
 fn make_harness_move(args: Vec<OsString>) -> Command {
     Command::HarnessMove(args)
 }
@@ -235,6 +238,21 @@ pub const COMMANDS: &[HelpCommand] = &[
         make: make_restore_agents,
     },
     HelpCommand {
+        name: crate::retention_apply_command::SUBCOMMAND,
+        summary: "Apply a retention policy to existing sessions (prints JSON counts and skips).",
+        synopsis: &["retention-apply --connection <connection-file> --owner-module <id> --policy-json <json> --sessions-file <path> [--dry-run]"],
+        options: &[
+            HelpOption { spec: "--connection <connection-file>", description: "The daemon connection file." },
+            HelpOption { spec: "--owner-module <id>", description: "The sessions' exact reserved owner module ID." },
+            HelpOption { spec: "--policy-json <json>", description: "The retention policy object." },
+            HelpOption { spec: "--sessions-file <path>", description: "A text file with one session reference per line." },
+            HelpOption { spec: "--dry-run", description: "Report outcomes without writing policies." },
+            HELP_FLAG,
+        ],
+        subcommands: &[],
+        make: make_retention_apply,
+    },
+    HelpCommand {
         name: crate::harness_move_command::SUBCOMMAND,
         summary: "Translate, abort or reset a harness move via the running module (prints JSON reply).",
         synopsis: &["harness-move <subcommand> [options]"],
@@ -319,6 +337,8 @@ pub enum Command {
     StageCompatibility(Vec<OsString>),
     /// `restore-agents` and the arguments after it, which its own parser reads.
     RestoreAgents(Vec<OsString>),
+    /// `retention-apply` and the arguments after it, which its own parser reads.
+    RetentionApply(Vec<OsString>),
     HarnessMove(Vec<OsString>),
     /// `reclaim-lines` and the arguments after it, which its own parser reads.
     ReclaimLines(Vec<OsString>),
