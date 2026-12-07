@@ -2044,9 +2044,6 @@ pub(crate) fn observe_retry(runner: &crate::runner::Runner, session: &str, event
     use crate::runner::host_retry::{RetryScheduled, RetryTime};
 
     let data = &event["data"];
-    let Some(reply) = data["assistantMessageID"].as_str() else {
-        return;
-    };
     match event["type"].as_str() {
         Some("session.retry.scheduled") => {
             #[cfg(test)]
@@ -2062,7 +2059,6 @@ pub(crate) fn observe_retry(runner: &crate::runner::Runner, session: &str, event
             };
             runner.host_retry_scheduled(
                 session,
-                Some(reply),
                 RetryScheduled {
                     when: RetryTime::At(at),
                     attempt,
@@ -2073,7 +2069,9 @@ pub(crate) fn observe_retry(runner: &crate::runner::Runner, session: &str, event
                 },
             );
         }
-        Some("session.step.started") => runner.host_retry_cleared(session, Some(reply)),
+        // The retried step can be written to a fresh assistant message, so the step that
+        // starts next ends the wait whatever reply it names.
+        Some("session.step.started") => runner.host_retry_cleared(session),
         _ => {}
     }
 }

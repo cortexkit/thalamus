@@ -103,14 +103,14 @@ async fn replay(host: Host, reason: &str, attempt: u32) {
     assert_eq!(active_head["last_run_state"]["awaits"], wait);
 
     if matches!(host, Host::ClaudeCode) {
-        f.runner.host_retry_cleared(&session, None);
+        f.runner.host_retry_cleared(&session);
     } else {
-        let resumed = host.resumed(&announcement);
+        let mut resumed = host.resumed(&announcement);
         if matches!(host, Host::OpenCode) {
-            let mut unrelated = resumed.clone();
-            unrelated["data"]["assistantMessageID"] = json!("a-different-reply");
-            host.announce(&f.runner, &session, &unrelated);
-            assert_eq!(status().await["awaits"], wait);
+            // OpenCode retries a step that already stored output under a fresh assistant
+            // message (OpenCode 2.4.5 `freshAssistant`), so the step that resumes names a
+            // reply the retry did not.
+            resumed["data"]["assistantMessageID"] = json!("msg_fresh_assistant");
         }
         host.announce(&f.runner, &session, &resumed);
     }
@@ -147,7 +147,7 @@ async fn replay(host: Host, reason: &str, attempt: u32) {
 }
 
 #[tokio::test]
-async fn opencode2_retry_wait_follows_its_reply() {
+async fn opencode2_retry_wait_clears_when_the_next_step_starts() {
     replay(Host::OpenCode, "server_busy", 2).await;
 }
 

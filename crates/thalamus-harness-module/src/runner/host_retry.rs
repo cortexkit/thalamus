@@ -58,7 +58,7 @@ impl RetryScheduled {
 pub(super) struct WaitSources {
     /// A wait on routing: a capacity pause, or a wait for routing to answer at all.
     account: Option<AccountPause>,
-    retry: Option<(RunAwaits, Option<String>)>,
+    retry: Option<RunAwaits>,
 }
 
 pub(super) type RunWaits = BTreeMap<String, BTreeMap<String, WaitSources>>;
@@ -71,7 +71,7 @@ impl WaitSources {
             Some(pause) => (pause.pauses_run(), Some(pause.awaits(now))),
             None => (
                 false,
-                self.retry.as_ref().map(|(wait, _)| {
+                self.retry.as_ref().map(|wait| {
                     let mut wait = wait.clone();
                     wait.next_ms = wait.next_ms.filter(|&next| next > now);
                     wait
@@ -90,8 +90,7 @@ fn overdue_host_retry_stays_visible_without_a_next_time() {
             attempt: 2,
             reason: RunReason::ProviderRetry,
         }
-        .awaits(1_000)
-        .map(|wait| (wait, None)),
+        .awaits(1_000),
         ..WaitSources::default()
     };
     assert_eq!(sources.visible(1_999).1.unwrap().next_ms, Some(2_000));
@@ -106,8 +105,8 @@ fn overdue_host_retry_stays_visible_without_a_next_time() {
 impl Runner {
     pub(crate) fn observe_retry(&self, session: &str, event: RetryEvent) {
         match event {
-            RetryEvent::Scheduled(retry) => self.host_retry_scheduled(session, None, retry),
-            RetryEvent::Cleared => self.host_retry_cleared(session, None),
+            RetryEvent::Scheduled(retry) => self.host_retry_scheduled(session, retry),
+            RetryEvent::Cleared => self.host_retry_cleared(session),
         }
     }
 
@@ -127,12 +126,7 @@ impl Runner {
         });
     }
 
-    pub(crate) fn host_retry_scheduled(
-        &self,
-        session: &str,
-        reply: Option<&str>,
-        retry: RetryScheduled,
-    ) {
+    pub(crate) fn host_retry_scheduled(&self, session: &str, retry: RetryScheduled) {
         let mut waits = self.run_waits.lock().unwrap_or_else(|p| p.into_inner());
         // Check the run while holding the same lock used to clear waits after its end
         // commits. A late host event cannot put a wait back on a finished run.
@@ -140,23 +134,25 @@ impl Runner {
             return;
         };
         self.change_run_wait(&mut waits, session, &run.run_id, |sources, now| {
-            sources.retry = retry
-                .awaits(now)
-                .map(|wait| (wait, reply.map(str::to_owned)));
+            sources.retry = retry.awaits(now);
         });
     }
 
-    pub(crate) fn host_retry_cleared(&self, session: &str, reply: Option<&str>) {
+    /// The host's retry went ahead: no run of the session waits on it any longer. A host
+    /// runs one model step at a time per session, so its next step is the retry itself,
+    /// whichever reply it writes into. (OpenCode retries a step that already stored output
+    /// under a new assistant message.)
+    pub(crate) fn host_retry_cleared(&self, session: &str) {
         let mut waits = self.run_waits.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(run) = waits.get(session).and_then(|runs| {
-            runs.iter().find_map(|(run, sources)| {
-                let (_, waiting_reply) = sources.retry.as_ref()?;
-                (waiting_reply.as_deref() == reply).then(|| run.clone())
-            })
-        }) else {
-            return;
-        };
-        self.change_run_wait(&mut waits, session, &run, |sources, _| sources.retry = None);
+        let retrying: Vec<String> = waits.get(session).map_or_else(Vec::new, |runs| {
+            runs.iter()
+                .filter(|(_, sources)| sources.retry.is_some())
+                .map(|(run, _)| run.clone())
+                .collect()
+        });
+        for run in retrying {
+            self.change_run_wait(&mut waits, session, &run, |sources, _| sources.retry = None);
+        }
     }
 
     pub(super) fn finish_run_wait(&self, session: &str, run: &str) {

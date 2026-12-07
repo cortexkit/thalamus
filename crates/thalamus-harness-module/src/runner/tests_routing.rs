@@ -1001,7 +1001,6 @@ async fn routing_capacity_pause_hides_a_host_retry_until_it_clears() {
         f.runner.route_account_reply(&session, &ask).await;
         f.runner.host_retry_scheduled(
             &session,
-            None,
             RetryScheduled {
                 when: RetryTime::After(5_000),
                 attempt: 1,
@@ -1018,7 +1017,7 @@ async fn routing_capacity_pause_hides_a_host_retry_until_it_clears() {
         );
 
         if retry_ends_while_hidden {
-            f.runner.host_retry_cleared(&session, None);
+            f.runner.host_retry_cleared(&session);
             assert!(wait_frames(&f, &mut live).is_empty());
         }
         *fake.answer.lock().unwrap() = chosen("a");
@@ -1037,7 +1036,7 @@ async fn routing_capacity_pause_hides_a_host_retry_until_it_clears() {
         assert_eq!(head["last_run_state"].get("awaits"), status.get("awaits"));
         assert_eq!(wait_frames(&f, &mut live), vec![expected]);
         if !retry_ends_while_hidden {
-            f.runner.host_retry_cleared(&session, None);
+            f.runner.host_retry_cleared(&session);
             assert_eq!(
                 wait_frames(&f, &mut live),
                 vec![json!({"type":"run_status"})]

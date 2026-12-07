@@ -3040,7 +3040,7 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
                 session_ref,
                 crate::routing::GatewayAttempt::AwaitingResponse,
             );
-            runner.host_retry_cleared(session_ref, None);
+            runner.host_retry_cleared(session_ref);
         }
     }
 
