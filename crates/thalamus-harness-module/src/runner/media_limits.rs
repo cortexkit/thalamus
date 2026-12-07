@@ -22,12 +22,7 @@ pub use notes::MediaNote;
 pub(crate) const REASON: &str = "media_over_limit";
 pub(crate) const TOO_LARGE: &str = cortexkit_role_llm_runner::errors::MEDIA_TOO_LARGE;
 
-pub(crate) const ENABLED: bool = true;
-
 pub(crate) fn refused_limit(detail: Option<&str>) -> Result<Option<MediaLimit>, &'static str> {
-    if !ENABLED {
-        return Err("invalid_request");
-    }
     match detail {
         None => Ok(None),
         Some("count") => Ok(Some(MediaLimit::Count)),
@@ -664,9 +659,6 @@ impl Runner {
     /// The run an attached hook keys its request reports by. Its request can
     /// reach the hook before host observation promotes it from pending to active.
     pub(crate) fn media_request_run_id(&self, reference: &str) -> Option<String> {
-        if !ENABLED {
-            return self.active_run_id(reference);
-        }
         self.store
             .read(reference, |tx| {
                 let runs = tx.live_runs::<RunRecord>()?;
@@ -702,9 +694,6 @@ impl Runner {
     /// The serving route's frozen facts, including the limits that only the
     /// hook (not the compaction provider) needs. Unknown fields stay absent.
     pub(crate) async fn request_media_limits(&self, reference: &str) -> Option<Value> {
-        if !ENABLED {
-            return None;
-        }
         let session = self.session(reference).ok().flatten()?;
         let facts = self.request_media_facts(reference, &session).ok()?;
         let Value::Object(mut object) = serde_json::to_value(facts).ok()? else {
@@ -762,9 +751,6 @@ impl Runner {
     }
 
     pub(crate) async fn answer_media_step_wire(&self, reference: &str, value: &Value) -> Value {
-        if !ENABLED {
-            return json!({"refused": "invalid_request"});
-        }
         let answer = match Ask::parse(value) {
             Ok(ask) => {
                 self.answer_media_step(reference, ask, value["at_ms"].as_u64())

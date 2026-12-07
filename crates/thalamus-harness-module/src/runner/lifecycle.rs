@@ -295,14 +295,14 @@ impl Runner {
                 // Core's plan names the modules that may send to and read this head, as it
                 // does for a session a send creates.
                 let senders = super::delivery::validate_senders(&selected.plan, super::GROUPS_PI)?;
-                let serving_model = super::media_limits::ENABLED.then(|| {
-                    super::head_selection::named(&Value::Object(selected.plan.clone()))
-                        .unwrap_or_else(|| {
-                            (
-                                request.model.model.provider.clone(),
-                                request.model.model.id.clone(),
-                            )
-                        })
+                let serving_model = super::head_selection::named(&Value::Object(
+                    selected.plan.clone(),
+                ))
+                .unwrap_or_else(|| {
+                    (
+                        request.model.model.provider.clone(),
+                        request.model.model.id.clone(),
+                    )
                 });
                 let mut frozen = Map::new();
                 frozen.insert("plan".into(), Value::Object(selected.plan));
@@ -396,10 +396,8 @@ impl Runner {
                     launches: 1,
                     expired_at: None,
                     compaction: spec.compaction,
-                    serving_facts: match serving_model {
-                        Some((provider, model)) => self.cached_serving_facts(&provider, &model),
-                        None => None,
-                    },
+                    serving_facts: self
+                        .cached_serving_facts(&serving_model.0, &serving_model.1),
                     lineage_generation: self.store.lineage_floor(),
                     host_model: Some(request.model.model.clone()),
                     head_selection: pi_selection(&request.model, self.now()),

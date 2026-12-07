@@ -335,24 +335,16 @@ impl Runner {
                 unavailable(format!("the session's signed floor is unreadable: {error}"))
             })?;
         let model = model.ok_or_else(|| unavailable("the session has no model"))?;
-        let (preserved_reasoning, media) = if super::media_limits::ENABLED {
-            let serving_facts = self.request_serving_facts(
-                &reference,
-                session,
-                run_id.as_deref(),
-                Some((&model.provider, &model.model)),
-            );
-            (
-                serving_facts.and_then(|facts| facts.preserved_reasoning),
-                serving_facts.and_then(|facts| facts.media.request.clone()),
-            )
-        } else {
-            (
-                self.preserved_reasoning(&model.provider, &model.model)
-                    .await,
-                None,
-            )
-        };
+        let serving_facts = self.request_serving_facts(
+            &reference,
+            session,
+            run_id.as_deref(),
+            Some((&model.provider, &model.model)),
+        );
+        let (preserved_reasoning, media) = (
+            serving_facts.and_then(|facts| facts.preserved_reasoning),
+            serving_facts.and_then(|facts| facts.media.request.clone()),
+        );
         let host_model = crate::management::OpenModel {
             provider: model.provider.clone(),
             id: model.model.clone(),
@@ -1232,11 +1224,9 @@ impl Runner {
         };
         // Only the messages being mapped can be notices here.
         let mids: Vec<&str> = rows.iter().filter_map(|row| row["id"].as_str()).collect();
-        if super::media_limits::ENABLED {
-            known.media_sizes = self
-                .store
-                .read(session_ref, |tx| tx.media_sized_messages(&mids))?;
-        }
+        known.media_sizes = self
+            .store
+            .read(session_ref, |tx| tx.media_sized_messages(&mids))?;
         if session.harness == crate::runner::host::PI {
             let encrypted: Vec<_> = rows
                 .iter()
@@ -2832,10 +2822,7 @@ impl Runner {
         over: Vec<cortexkit_role_compaction::media::MediaOver>,
         held_at_ms: Option<u64>,
     ) -> Result<Option<super::media_limits::Answer>, Refusal> {
-        if !super::media_limits::ENABLED
-            || !self.implements_compaction_for(&session.harness)
-            || session.compaction.is_none()
-        {
+        if !self.implements_compaction_for(&session.harness) || session.compaction.is_none() {
             return Ok(None);
         }
         let compaction = self
@@ -2925,9 +2912,6 @@ impl Runner {
         session_ref: &str,
         over: cortexkit_role_compaction::media::MediaOver,
     ) {
-        if !super::media_limits::ENABLED {
-            return;
-        }
         let Some(runner) = self.self_ref.upgrade() else {
             return;
         };

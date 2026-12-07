@@ -32,7 +32,6 @@ use super::rides::Before;
 use super::setup::Session;
 use super::store::{CompactionStore, KeptRefusal, Loaded, Stored};
 use super::views::{FailedAt, Marker, RenderFallback, Rendered, Views};
-use crate::runner::media_limits;
 use cortexkit_role_compaction::view::AppliedView;
 
 /// How many of a session's latest model requests are kept to attribute replies by. A
@@ -254,19 +253,16 @@ impl Facts {
     }
 
     fn media_for(&self, setup: &super::store::SetupState) -> bool {
-        media_limits::ENABLED
-            && setup
-                .media_route
-                .as_ref()
-                .is_some_and(|route| self.serving_route_matches(route))
+        setup
+            .media_route
+            .as_ref()
+            .is_some_and(|route| self.serving_route_matches(route))
     }
 
     fn project_media(&self, mut conditions: Conditions, declared: bool) -> Conditions {
-        if media_limits::ENABLED {
-            conditions.rules = conditions
-                .rules
-                .with_media_limits(self.media.clone(), declared);
-        }
+        conditions.rules = conditions
+            .rules
+            .with_media_limits(self.media.clone(), declared);
         conditions
     }
 
@@ -930,16 +926,13 @@ impl Compaction {
                     "the catalog couldn't say whether the compaction provider takes the signed floor; it isn't sent until the next Setup");
                 false
             });
-        let media_declared = media_limits::ENABLED
-            && route
-                .provides(cortexkit_role_compaction::COMPACTION_MEDIA_LIMITS_PROVIDES)
-                .await
-                .unwrap_or(false);
+        let media_declared = route
+            .provides(cortexkit_role_compaction::COMPACTION_MEDIA_LIMITS_PROVIDES)
+            .await
+            .unwrap_or(false);
         let mut request =
             super::setup::request(&facts.setup_session(signed_floor), applied, newest, now_ms);
-        if media_limits::ENABLED {
-            request = request.with_media_limits(facts.media.clone(), media_declared);
-        }
+        request = request.with_media_limits(facts.media.clone(), media_declared);
         if let Some(seq) = statement_seq {
             request = request.with_statement_order(generation.clone(), seq, true)?;
         }
@@ -2162,12 +2155,11 @@ impl Compaction {
             self.save(session_ref, &mut stored)?;
             (
                 stored.setup.ready
-                    && (!media_limits::ENABLED
-                        || stored
-                            .setup
-                            .media_route
-                            .as_ref()
-                            .is_none_or(|route| facts.serving_route_matches(route))),
+                    && stored
+                        .setup
+                        .media_route
+                        .as_ref()
+                        .is_none_or(|route| facts.serving_route_matches(route)),
                 stored.setup.failed_at_ms,
                 stored.views.applied_name(),
                 stored.views.applied.clone(),

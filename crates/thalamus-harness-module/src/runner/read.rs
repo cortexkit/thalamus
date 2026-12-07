@@ -452,14 +452,11 @@ pub(crate) fn provider_status_error(
 pub(crate) fn host_error(error: &Value) -> RunError {
     let name = error["name"].as_str().unwrap_or("error");
     let message = error["data"]["message"].as_str().unwrap_or(name).to_owned();
-    if let Some(media) = super::media_limits::ENABLED
-        .then(|| {
-            let status = u16::try_from(error["data"]["status"].as_u64()?).ok()?;
-            let body = error["data"]["response_body"].as_str().unwrap_or(&message);
-            crate::neutral::media_refusal::parse(status, body.as_bytes())
-        })
-        .flatten()
-    {
+    if let Some(media) = (|| {
+        let status = u16::try_from(error["data"]["status"].as_u64()?).ok()?;
+        let body = error["data"]["response_body"].as_str().unwrap_or(&message);
+        crate::neutral::media_refusal::parse(status, body.as_bytes())
+    })() {
         let mut run = provider_status_error(media.status, message, Some(name.to_owned()), None);
         media.classify(&mut run);
         return run;

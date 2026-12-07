@@ -2,7 +2,7 @@ use cortexkit_role_compaction::view::{EditOp, View};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 
-use super::{Answer, Ask, Inventory, Phase, Runner, SessionRecord, ENABLED};
+use super::{Answer, Ask, Inventory, Phase, Runner, SessionRecord};
 use crate::runner::Refusal;
 use serde_json::{json, Value};
 
@@ -130,7 +130,7 @@ pub(crate) fn prune_media_notes(
     reference: &str,
     view: &View,
 ) -> rusqlite::Result<()> {
-    if !ENABLED || view.edits.is_empty() {
+    if view.edits.is_empty() {
         return Ok(());
     }
     let Some(state) = read(conn, reference)? else {
@@ -153,9 +153,6 @@ impl Runner {
     /// Validated notes for a full host render of this session. A note never substitutes
     /// for a different image, even if the host reused the same message and part IDs.
     pub(crate) async fn media_notes(&self, reference: &str) -> Vec<MediaNote> {
-        if !ENABLED {
-            return Vec::new();
-        }
         let Ok(Some(state)) = self.store.read(reference, |tx| read(tx.tx, reference)) else {
             return Vec::new();
         };

@@ -390,11 +390,7 @@ impl Catalog {
                 "catalog.get",
                 json!({
                     "provider_id": provider, "model_id": model,
-                    "fact_prefixes": if super::media_limits::ENABLED {
-                        &[FACT, PRESERVED_REASONING, IMAGE_COUNT, IMAGE_EDGE, REQUEST_BYTES, IMAGE_BYTES, IMAGE_FORMATS][..]
-                    } else {
-                        &[FACT, PRESERVED_REASONING][..]
-                    },
+                    "fact_prefixes": &[FACT, PRESERVED_REASONING, IMAGE_COUNT, IMAGE_EDGE, REQUEST_BYTES, IMAGE_BYTES, IMAGE_FORMATS][..],
                 }),
             )
             .await
@@ -415,11 +411,7 @@ impl Catalog {
         let facts = ModelFacts {
             effort_change_cache: fact(FACT) == Some(true),
             preserved_reasoning: fact(PRESERVED_REASONING),
-            media: if super::media_limits::ENABLED {
-                MediaFacts::from_catalog(facts)
-            } else {
-                MediaFacts::default()
-            },
+            media: MediaFacts::from_catalog(facts),
         };
         let mut state = self.state.lock().unwrap();
         // A poll or event can invalidate an in-flight read. Never give a run a true
@@ -492,9 +484,6 @@ impl Runner {
         provider: &str,
         model: &str,
     ) -> Option<Box<ServingFacts>> {
-        if !super::media_limits::ENABLED {
-            return None;
-        }
         ModelRead::Answered(self.effort_catalog.get()?.cached_facts(provider, model)?)
             .serving(provider, model)
     }
@@ -511,7 +500,7 @@ impl Runner {
         catalog: &Arc<Catalog>,
     ) -> Result<ModelRead, Refusal> {
         let (provider, model) = route;
-        if let Some(run_id) = run_id.filter(|_| super::media_limits::ENABLED) {
+        if let Some(run_id) = run_id {
             let live = self
                 .store
                 .read(reference, |tx| tx.live_runs::<RunRecord>())?;
@@ -748,24 +737,22 @@ impl Runner {
                 current.effort_change_cache = Some(read.as_ref().is_some_and(ModelRead::effort));
                 tx.put_run(&current.run_id, &current)?;
             }
-            if super::media_limits::ENABLED {
-                if let (Some((provider, model)), Some(read), Some(mut latest)) =
-                    (model, &read, tx.session::<SessionRecord>()?)
-                {
-                    // Interrupt preflights may run before the preceding run ends.
-                    // Reconciliation can publish this attempt after the new run starts.
-                    let starts_now = tx
-                        .live_runs::<RunRecord>()?
-                        .into_iter()
-                        .find(|live| live.lineage == latest.lineage)
-                        .is_some_and(|live| live.run_id == run.run_id);
-                    if starts_now && latest.serving_facts_for(provider, model).is_none() {
-                        if let Some(facts) = read.serving(provider, model) {
-                            latest.serving_facts = Some(facts);
-                            tx.put_session(&latest, self.now())?;
-                        }
-                        return Ok((true, true));
+            if let (Some((provider, model)), Some(read), Some(mut latest)) =
+                (model, &read, tx.session::<SessionRecord>()?)
+            {
+                // Interrupt preflights may run before the preceding run ends.
+                // Reconciliation can publish this attempt after the new run starts.
+                let starts_now = tx
+                    .live_runs::<RunRecord>()?
+                    .into_iter()
+                    .find(|live| live.lineage == latest.lineage)
+                    .is_some_and(|live| live.run_id == run.run_id);
+                if starts_now && latest.serving_facts_for(provider, model).is_none() {
+                    if let Some(facts) = read.serving(provider, model) {
+                        latest.serving_facts = Some(facts);
+                        tx.put_session(&latest, self.now())?;
                     }
+                    return Ok((true, true));
                 }
             }
             Ok((true, false))

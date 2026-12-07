@@ -42,9 +42,7 @@ impl MediaRefusal {
 /// recognized 413 is the request byte limit. Other 400s and 413s never reach
 /// this branch: the provider code is set only by classification above.
 pub(crate) fn run_error_wire(error: RunError) -> Value {
-    let detail = if crate::runner::media_limits::ENABLED
-        && error.provider_code == provider_codes::MEDIA_LIMIT_EXCEEDED
-    {
+    let detail = if error.provider_code == provider_codes::MEDIA_LIMIT_EXCEEDED {
         match error.status {
             Some(400) => Some(MediaLimit::Count),
             Some(413) => Some(MediaLimit::RequestBytes),
