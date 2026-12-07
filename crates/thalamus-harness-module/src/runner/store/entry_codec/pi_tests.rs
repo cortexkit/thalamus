@@ -34,6 +34,60 @@ fn check_descriptors(row: &Value) -> Value {
 }
 
 #[test]
+fn pi_descriptor_read_preserves_bytes_without_fallback() {
+    let row = row(
+        "user",
+        json!([
+            {"type":"text", "text":"Look at this"},
+            {"type":"image", "mimeType":"image/png", "data":"aGVsbG8="}
+        ]),
+    );
+    let described = check_descriptors(&row);
+    assert_eq!(
+        serde_json::to_string(&described).unwrap(),
+        concat!(
+            r#"{"id":"pi-entry","message":{"content":[{"text":"Look at this","type":"text"},"#,
+            r#"{"data":{"byte_size":5,"kind":"image","mime":"image/png","sha256":"2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824","type":"media_ref"},"mimeType":"image/png","type":"image"}],"#,
+            r#""role":"user"},"timestamp":"2026-01-01T00:00:00Z","type":"message"}"#,
+        )
+    );
+}
+
+#[test]
+fn pi_descriptor_read_describes_largest_native_text_parts_first() {
+    let sizes = [
+        128_000, 230_000, 160_000, 240_000, 180_000, 230_000, 180_000, 180_000, 180_000, 180_000,
+        180_000, 180_000, 180_000, 180_000, 180_000, 180_000, 180_000, 180_000, 180_000,
+    ];
+    let content = sizes
+        .into_iter()
+        .enumerate()
+        .map(|(index, size)| {
+            assert!(size <= media::PART_INLINE_MAX);
+            let prefix = format!("mixed-part-{index:02}:");
+            let text = format!("{prefix}{}", "x".repeat(size - prefix.len()));
+            json!({"type":"text", "text":text})
+        })
+        .collect();
+    let inline = row("assistant", Value::Array(content));
+    assert!(serde_json::to_vec(&inline).unwrap().len() > media::DESCRIPTOR_MESSAGE_MAX);
+    let described = check_descriptors(&inline);
+    assert!(serde_json::to_vec(&described).unwrap().len() <= media::DESCRIPTOR_MESSAGE_MAX);
+    let selected: Vec<_> = described["message"]["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .enumerate()
+        .filter_map(|(index, part)| (part["text"]["type"] == "text_ref").then_some(index))
+        .collect();
+    assert_eq!(selected, [1, 3]);
+    assert_eq!(
+        described["message"]["content"][5], inline["message"]["content"][5],
+        "the later tied part stays inline"
+    );
+}
+
+#[test]
 fn pi_large_tool_result_is_a_text_ref() {
     let text = "x".repeat(300 * 1024);
     let mut row = row("toolResult", json!([{"type":"text", "text":text}]));

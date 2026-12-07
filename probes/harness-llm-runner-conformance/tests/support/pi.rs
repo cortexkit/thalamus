@@ -130,6 +130,7 @@ pub fn model_provider(case: &str) -> &'static str {
         case,
         "media_descriptors_stable_across_pages"
             | "media_descriptors_frame_budget"
+            | "media_descriptors_largest_first"
             | "run_usage_counts_reported_steps"
             | "fork_answer_refuses_tool_call"
     ) {
@@ -521,6 +522,14 @@ fn stage_build(root: &Path, repo: &Path, address: &str, commit: &str) -> Result<
 fn loopback_settings(model: &str) -> Value {
     json!({"defaultProvider":"conformance", "defaultModel":model,
         "compaction":{"enabled":false}, "cacheWarming":"off", "retry":{"enabled":false}})
+}
+
+#[test]
+fn pi_largest_first_fixture_uses_messages_to_preserve_text_blocks() {
+    assert_eq!(
+        model_provider("media_descriptors_largest_first"),
+        MESSAGES_PROVIDER
+    );
 }
 
 #[test]
