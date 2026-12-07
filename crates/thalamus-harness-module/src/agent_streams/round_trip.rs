@@ -21,6 +21,46 @@ use std::time::Duration;
 
 const FILE_MOVE_CUT: &str = "3ca04221932c46e1bddce3c22c15ad97";
 
+pub(crate) const MOVE_RIDE: &str = "Clock note that moved with its tool result.";
+
+pub(crate) async fn queue_move_ride(
+    runner: &Runner,
+    owner: &crate::runner::Binding,
+    id: &str,
+    text: &str,
+) {
+    let reply = move_ride_call(
+        runner,
+        owner,
+        "session.send",
+        json!({
+            "send_id":id, "prompt":text, "delivery":["tool_result"]
+        }),
+    )
+    .await;
+    assert_eq!(reply["state"], "pending", "{reply}");
+}
+
+pub(crate) async fn check_move_ride(runner: &Runner, owner: &crate::runner::Binding, id: &str) {
+    let reply = move_ride_call(runner, owner, "send.status", json!({"send_id": id})).await;
+    assert_eq!(reply["delivered"]["as"], "step", "{reply}");
+}
+
+async fn move_ride_call(
+    runner: &Runner,
+    owner: &crate::runner::Binding,
+    method: &str,
+    params: Value,
+) -> Value {
+    let mut sender = owner.clone();
+    sender.principal = Some(subc_protocol::Principal::Reserved {
+        module_id: "magic-context".into(),
+    });
+    let body = json!({"method":method,"params":params}).to_string();
+    let reply = runner.dispatch(&sender, body.as_bytes()).await.unwrap();
+    serde_json::from_str(&reply).unwrap()
+}
+
 pub(crate) struct StreamMove {
     reference: String,
     name: Option<String>,

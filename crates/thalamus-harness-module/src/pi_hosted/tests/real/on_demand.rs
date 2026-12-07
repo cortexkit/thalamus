@@ -252,7 +252,9 @@ async fn real_pi_rebuilds_after_return_and_renders_the_same_next_request() {
 
 async fn pi_move_and_return(rebuild: bool, named: bool) {
     use crate::agent_data::receive::FileHost;
-    use crate::agent_streams::round_trip::{check_running_move, for_agent_move, StreamMove};
+    use crate::agent_streams::round_trip::{
+        check_move_ride, check_running_move, for_agent_move, queue_move_ride, StreamMove, MOVE_RIDE,
+    };
 
     let a = rig_with_capture("012345678".into(), None, true).await;
     let b = rig_with_capture("012345678".into(), None, true).await;
@@ -270,7 +272,19 @@ async fn pi_move_and_return(rebuild: bool, named: bool) {
     to.set_folder(&distinct);
     let new_folder = to.project_root().unwrap();
     assert_ne!(old_folder, new_folder);
-    let plan = open_tests::head_plan(false, false, false);
+    let with_ride = !rebuild && !named;
+    let mut plan = open_tests::head_plan(false, false, false);
+    if with_ride {
+        plan["senders"] = json!([{"module":"magic-context"}]);
+        open_tests::provider(&a.f)
+            .tool_replies
+            .lock()
+            .unwrap()
+            .insert(
+                ("aft".into(), "bash".into()),
+                json!({"content":[{"type":"text","text":"ok"}]}),
+            );
+    }
     let turn = |send, prompt| json!({"send_id":send,"prompt":prompt});
     let planned = |send, prompt| json!({"send_id":send,"prompt":prompt,"plan":plan,"model":{"provider":"probe","model":"probe"}});
     for mut params in [
@@ -280,6 +294,9 @@ async fn pi_move_and_return(rebuild: bool, named: bool) {
         let hold = !rebuild && params["send_id"] == "t1";
         if hold {
             params["prompt"] = json!("HOLD_TURN Start the conversation.");
+        } else if with_ride && params["send_id"] == "t2" {
+            queue_move_ride(&source, &from, "move-ride", MOVE_RIDE).await;
+            params["prompt"] = json!("TOOL_TURN Run the probe before the move.");
         }
         let sent = open_tests::went_out(&source, &from, &params).await;
         if hold {
@@ -295,6 +312,9 @@ async fn pi_move_and_return(rebuild: bool, named: bool) {
         }
         let end = ended(&source, &from, &sent["run_id"], 30).await;
         assert_eq!(end["state"], "completed", "{end}");
+    }
+    if with_ride {
+        check_move_ride(&source, &from, "move-ride").await;
     }
     let before = source.session(&reference).unwrap().unwrap();
     assert!(crate::agent_streams::is_agent_head(&before));
@@ -423,6 +443,9 @@ async fn pi_move_and_return(rebuild: bool, named: bool) {
             .unwrap()
     };
     let actual = request(b.mock.1);
+    if with_ride {
+        assert_eq!(actual.matches(MOVE_RIDE).count(), 1, "{actual}");
+    }
     assert!(
         !actual.contains(old_folder.to_str().unwrap()),
         "the source working folder reached the model"

@@ -1173,7 +1173,7 @@ async fn an_unfinished_runner_state_frame_keeps_the_freeze_until_it_is_finished(
 #[tokio::test]
 async fn prepare_preserves_snapshot_refusal_reasons() {
     for (sql, reason) in [
-        ("UPDATE harness_runner_send SET record=json_set(record,'$.ordered.tool_result',json('{}')) WHERE session_ref=?1", "tool_result_rides_unsupported"),
+        ("UPDATE harness_runner_send SET record=json_set(record,'$.ordered.tool_result',json('{}')) WHERE session_ref=?1", "invalid_runner_state"),
         ("INSERT INTO harness_runner_resync VALUES (?1,'{}')", "resync_pending"),
         ("INSERT INTO future_runner_rows VALUES (?1)", "unclassified_runner_table"),
     ] {

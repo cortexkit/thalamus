@@ -55,13 +55,24 @@ async fn real_claude_code_rebuilds_after_return_preserving_request_except_device
 async fn claude_move_and_return(rebuild: bool, named: bool) {
     use crate::agent_data::receive::FileHost;
     use crate::agent_streams::round_trip::{
-        change_cwd_for_measurement, check_running_move, for_agent_move, StreamMove,
+        change_cwd_for_measurement, check_move_ride, check_running_move, for_agent_move,
+        queue_move_ride, StreamMove, MOVE_RIDE,
     };
     use crate::claude_code::process::session_file;
 
     let a = Rig::start_with("cc-move-source", None, &json!({})).await;
     let b = Rig::start_with("cc-move-receiver", None, &json!({})).await;
     let c = Rig::start_with("cc-move-cwd-control", None, &json!({})).await;
+    let with_ride = !rebuild && !named;
+    let _gateways = if with_ride {
+        Some((
+            a.through_gateway().await,
+            b.through_gateway().await,
+            c.through_gateway().await,
+        ))
+    } else {
+        None
+    };
     let from = for_agent_move(a.binding("cc-cross-folder"));
     let to = for_agent_move(b.binding("cc-cross-folder"));
     let reference = from.session_ref().unwrap();
@@ -73,7 +84,10 @@ async fn claude_move_and_return(rebuild: bool, named: bool) {
     control.set_folder(new_folder);
     let control = for_agent_move(control);
     assert_ne!(old_folder, new_folder);
-    let surface = plan();
+    let mut surface = plan();
+    if with_ride {
+        surface["senders"] = json!([{"module":"magic-context"}]);
+    }
     for (send, prompt) in [
         ("t1", "Start the conversation."),
         ("t2", "Keep this context."),
@@ -82,6 +96,9 @@ async fn claude_move_and_return(rebuild: bool, named: bool) {
         if send == "t1" {
             params["model"] = model();
             params["plan"] = surface.clone();
+        } else if with_ride {
+            queue_move_ride(&a.runner, &from, "move-ride", MOVE_RIDE).await;
+            params["prompt"] = json!("[[script:cc-echo]] Call echo before the move.");
         }
         let done = if !rebuild && send == "t1" {
             // Hold a plain answer so the refusal names the run rather than a tool call.
@@ -101,6 +118,9 @@ async fn claude_move_and_return(rebuild: bool, named: bool) {
             a.turn(&from, params).await
         };
         assert_eq!(done["state"], "completed", "{done}");
+    }
+    if with_ride {
+        check_move_ride(&a.runner, &from, "move-ride").await;
     }
     let before = a.runner.session(&reference).unwrap().unwrap();
     assert!(crate::agent_streams::is_agent_head(&before));
@@ -220,6 +240,9 @@ async fn claude_move_and_return(rebuild: bool, named: bool) {
         assert_eq!(done["state"], "completed", "{done}");
     }
     let actual = sent_with(&b, next);
+    if with_ride {
+        assert_eq!(actual.matches(MOVE_RIDE).count(), 1, "{actual}");
+    }
     assert!(
         !actual.contains(old_folder.to_str().unwrap()),
         "the source working folder reached the model"

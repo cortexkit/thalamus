@@ -24,6 +24,8 @@ mod held_ends_withdrawn;
 mod held_hosts;
 #[path = "tests_host_start.rs"]
 mod host_start_tests;
+#[path = "tests_move_rides.rs"]
+mod move_rides;
 #[path = "tests_no_surface.rs"]
 mod no_surface;
 #[path = "tests_not_delivered.rs"]

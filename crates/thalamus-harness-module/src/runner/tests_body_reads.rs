@@ -14,7 +14,7 @@ fn key() -> String {
 }
 
 /// Messages a stand-in OpenCode 2 server serves, by message id.
-type Served = Arc<Mutex<HashMap<String, Value>>>;
+pub(super) type Served = Arc<Mutex<HashMap<String, Value>>>;
 
 /// A stand-in OpenCode 2 server on loopback that answers each message read from
 /// `served`, or 404 when it holds no such message. Answers its port.
@@ -79,6 +79,11 @@ async fn hosted(f: &Fixture, turns: usize) -> Served {
         answer(f, &format!("msg_reply_{turn}"), &format!("answer {turn}"));
         f.observe(&key()).await;
     }
+    serve_messages(f).await
+}
+
+/// Serve the fixture's existing native messages from a separate loopback server.
+pub(super) async fn serve_messages(f: &Fixture) -> Served {
     let served: Served = Default::default();
     for row in f.host.session(|s| s.rows.clone()) {
         served

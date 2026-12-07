@@ -66,7 +66,7 @@ async fn opencode_move_and_return(rebuild: bool, named: bool) {
         cursor::Cursors,
         door::Door,
         hash,
-        round_trip::{check_running_move, StreamMove},
+        round_trip::{check_move_ride, check_running_move, queue_move_ride, StreamMove, MOVE_RIDE},
         ContainerNaming,
     };
     use cortexkit_role_agent_data::errors::RefusalCode;
@@ -116,7 +116,12 @@ async fn opencode_move_and_return(rebuild: bool, named: bool) {
             under_test
         );
     }
-    let surface = plan(&["aft", "prefrontal-core"]);
+    let with_rides = !rebuild && !named;
+    const BELOW_WINDOW: &str = "Clock note below the retained runner window.";
+    let mut surface = plan(&["aft", "prefrontal-core"]);
+    if with_rides {
+        surface["senders"] = json!([{"module":"magic-context"}]);
+    }
     for (send, prompt) in [
         ("t1", "Start this chat."),
         ("t2", "EDIT_TURN Edit the notes."),
@@ -125,6 +130,8 @@ async fn opencode_move_and_return(rebuild: bool, named: bool) {
         if send == "t1" {
             params["model"] = model();
             params["plan"] = surface.clone();
+        } else if with_rides {
+            queue_move_ride(&source.runner, &from, "below-window", BELOW_WINDOW).await;
         }
         let reply = if !rebuild && send == "t1" {
             super::model_control(&source, "hold-next");
@@ -153,6 +160,19 @@ async fn opencode_move_and_return(rebuild: bool, named: bool) {
             source.turn(&from, params).await
         };
         assert_eq!(reply["state"], "completed", "{reply}");
+    }
+    if with_rides {
+        check_move_ride(&source.runner, &from, "below-window").await;
+        queue_move_ride(&source.runner, &from, "in-window", MOVE_RIDE).await;
+        let reply = source
+            .turn(
+                &from,
+                json!({"prompt":"EACH_TOOL Check again.", "send_id":"t3"}),
+            )
+            .await;
+        assert_eq!(reply["state"], "completed", "{reply}");
+        check_move_ride(&source.runner, &from, "in-window").await;
+        cut_before_last_ride(&source, &reference);
     }
     assert!(crate::agent_streams::is_agent_head(
         &source.runner.session(&reference).unwrap().unwrap()
@@ -232,6 +252,30 @@ async fn opencode_move_and_return(rebuild: bool, named: bool) {
     assert_eq!(render_seq(&receiver), render_seq(&source));
     assert_eq!(adopted.project_root, folder.to_str().unwrap());
     assert_eq!(self::native(&receiver, &reference), native);
+    if with_rides {
+        let read = json!({"from_ordinal":1,"limit":30,"include_display_facts":true});
+        let before = source.call(&from, "session.read", read.clone()).await;
+        let after = receiver.call(&to, "session.read", read).await;
+        let notices = |body: &Value| {
+            body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|row| {
+                    row["notices"]
+                        .as_array()
+                        .filter(|notices| !notices.is_empty())
+                        .map(|notices| json!([row["mid"], notices]))
+                })
+                .collect::<Vec<_>>()
+        };
+        let expected = notices(&before);
+        assert!(
+            json!(expected).to_string().contains(MOVE_RIDE),
+            "missing notice: {before}"
+        );
+        assert_eq!(notices(&after), expected);
+    }
 
     let door = cut.door().clone();
     let restored_cut = "3ca04221932c46e1bddce3c22c15ad98";
@@ -446,13 +490,50 @@ async fn opencode_move_and_return(rebuild: bool, named: bool) {
 
     let comparison = source.turn(&from, turn()).await;
     assert_eq!(comparison["state"], "completed", "{comparison}");
-    assert_eq!(sent_with(&receiver, next), sent_with(&source, next));
+    let actual = sent_with(&receiver, next);
+    if with_rides {
+        for text in [BELOW_WINDOW, MOVE_RIDE] {
+            assert_eq!(actual.matches(text).count(), 1, "{actual}");
+        }
+    }
+    assert_eq!(actual, sent_with(&source, next));
     let returned_cut = door.stream(&reference);
     let frames = cut.returned_frames(&returned_cut, end).await;
     assert_new_records(frames, &returned_ids, next);
 
     source.running.shutdown().await;
     receiver.running.shutdown().await;
+}
+
+fn cut_before_last_ride(source: &Rig, reference: &str) {
+    use super::super::{store::window::WindowCut, tool_result, SendRecord};
+
+    let session = source.runner.session(reference).unwrap().unwrap();
+    source
+        .runner
+        .store
+        .write(reference, |tx| {
+            let sends: Vec<SendRecord> = tx.tool_result_sends()?;
+            let rides = tool_result::landings(&sends, &session.lineage);
+            let [(_, early), (_, late)] = rides.as_slice() else {
+                panic!("expected two rides: {rides:?}")
+            };
+            let first = tx.entry_ordinal(&session.lineage, &late.mid)?.unwrap();
+            assert!(tx.entry_ordinal(&session.lineage, &early.mid)?.unwrap() < first);
+            tx.advance_window(
+                &session.lineage,
+                &WindowCut {
+                    first_ordinal: first,
+                    first_mid: late.mid.clone(),
+                    mid: "marker".into(),
+                    summary_mid: "summary".into(),
+                    digest: "digest".into(),
+                    marker_written_at: None,
+                    head: None,
+                },
+            )
+        })
+        .unwrap();
 }
 
 fn record_ids(messages: &[Box<serde_json::value::RawValue>]) -> std::collections::BTreeSet<String> {

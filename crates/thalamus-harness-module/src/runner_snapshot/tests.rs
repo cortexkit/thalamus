@@ -506,15 +506,15 @@ fn refuses_an_active_run_and_an_unclassified_session_table() {
 }
 
 #[test]
-fn refuses_a_tool_result_ride_instead_of_losing_its_next_render() {
+fn refuses_a_malformed_tool_result_ride_instead_of_losing_its_next_render() {
     let mut conn = store();
     let tx = conn.transaction().unwrap();
     let reference = seed(&tx, "pi");
-    tx.execute("UPDATE harness_runner_send SET record=json_set(record,'$.ordered',json(?2)) WHERE session_ref=?1",
+    tx.execute("UPDATE harness_runner_send SET record=json_set(record,'$.lineage','source-line','$.ordered',json(?2)) WHERE session_ref=?1",
         params![reference,json!({"tool_result":{"mid":"reply","call_key":"call","rendered":"previously delivered ride"}}).to_string()]).unwrap();
     assert_eq!(
         snapshot(&tx, &reference).unwrap_err().code(),
-        "tool_result_rides_unsupported"
+        "invalid_runner_state"
     );
 }
 
