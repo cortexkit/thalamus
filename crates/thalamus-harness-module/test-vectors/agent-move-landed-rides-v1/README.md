@@ -1,8 +1,9 @@
 # Agent move with landed tool-result rides
 
 These are receiver-side samples from a same-harness runner snapshot move. The
-stand-in OpenCode 2 history has two clock notices, each appended to a tool
-result instead of sent as a separate message. The earlier notice has no `forms`
+stand-in OpenCode 2 history has two notices from another module (here, short
+"clock" notes such as Magic Context sends), each appended to a tool result instead
+of sent as a separate message. The earlier notice has no `forms`
 member and its tool result is below the retained runner window. The newer notice
 has `forms: ["tool_result"]` and its tool result is still in the window. Moving
 does not create another delivery or notice event for either one.

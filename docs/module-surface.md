@@ -133,7 +133,8 @@ connection; on daemon shutdown the daemon may signal a child sooner (29 seconds 
 the start of the drain). The module declares `drain-daemon-shutdown/v2` and v1. On a
 `daemon_shutdown` notice it refuses new plan tool calls as not run and gives running
 calls a bounded chance to finish. With `accepting: true`, provider routes stay open for
-up to 20 seconds. The module gives eligible calls their full hand-back window, then
+up to 20 seconds. A call whose provider declares `call.yield/v1` can be handed back:
+the module gives such calls their full hand-back window, then
 answers any remaining keyed calls with `outcome_unknown`. It waits up to 2 seconds
 for hosts to journal those answers and sends `module.drain_ready` on the daemon
 control channel (channel 0) at least 6 seconds before the notice expires when the
