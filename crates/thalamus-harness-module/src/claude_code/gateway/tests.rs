@@ -1804,7 +1804,7 @@ async fn a_refusal_over_the_read_bound_passes_through_whole() {
 }
 
 #[tokio::test]
-async fn media_400_repairs_only_reach_the_provider_when_media_limits_are_off() {
+async fn media_400_repairs_replay_the_same_refusal_without_reaching_the_provider() {
     let rig = rig().await;
     let body =
         include_bytes!("../../../test-vectors/provider-media-refusals-v1/anthropic-count-400.json");
@@ -1817,12 +1817,7 @@ async fn media_400_repairs_only_reach_the_provider_when_media_limits_are_off() {
         assert_eq!(answer.status, StatusCode::BAD_REQUEST);
         assert_eq!(answer.body.as_slice(), body);
     }
-    let expected = if crate::runner::media_limits::ENABLED {
-        1
-    } else {
-        3
-    };
-    assert_eq!(rig.received(), expected);
+    assert_eq!(rig.received(), 1);
     assert!(rig.sessions.too_long.lock().unwrap().is_empty());
 }
 
@@ -2288,31 +2283,16 @@ fn media_limits(sessions: &Sessions, limits: Value) {
 /// A request under every media limit the runner states goes out as it is, asking the
 /// runner nothing about its media.
 #[tokio::test]
-async fn a_request_under_its_media_limits_asks_nothing() {
-    let rig = rig().await;
-    let captured = &main_requests()[3];
-    compacting(&rig.sessions, captured);
-    media_limits(
-        &rig.sessions,
-        json!({"count": {"max": 600}, "request_bytes": 128_000_000}),
-    );
-    assert_eq!(
-        rig.send_captured(captured, |_| {}).await.status,
-        StatusCode::OK
-    );
-    assert_eq!(rig.received(), 1);
-    assert!(rig.sessions.media_asks.lock().unwrap().is_empty());
-}
-
-#[cfg(not(feature = "test-support"))]
-#[tokio::test]
-async fn media_limits_off_forwards_the_same_bytes_without_a_media_ask() {
+async fn a_request_under_its_media_limits_forwards_the_same_bytes_without_a_media_ask() {
     let captured = &main_requests()[3];
     let baseline = rig().await;
     compacting(&baseline.sessions, captured);
     let with_limits = rig().await;
     compacting(&with_limits.sessions, captured);
-    media_limits(&with_limits.sessions, json!({"request_bytes": 10}));
+    media_limits(
+        &with_limits.sessions,
+        json!({"count": {"max": 600}, "request_bytes": 128_000_000}),
+    );
 
     let original = baseline.send_captured(captured, |_| {}).await;
     let answer = with_limits.send_captured(captured, |_| {}).await;

@@ -133,9 +133,8 @@ async fn pi_setup_declares_the_serving_models_catalog_rule() {
 
 #[cfg(not(feature = "test-support"))]
 #[tokio::test]
-async fn media_limits_off_preserves_legacy_compaction_and_hook_bytes() {
+async fn shipping_build_offers_media_limits_to_the_hook_and_compaction_provider() {
     use crate::runner::effort_catalog::{tests::Fusiform, Catalog};
-    use cortexkit_role_compaction::part::{FileMedia, Part, PartBody};
     use std::sync::{atomic::Ordering, Arc};
 
     const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNkYPhfDwAChwGA60e6kgAAAABJRU5ErkJggg==";
@@ -152,6 +151,15 @@ async fn media_limits_off_preserves_legacy_compaction_and_hook_bytes() {
         .unwrap()
         .insert("limit.images_per_request".into(), json!(0));
     rig.runner.set_effort_catalog(Catalog::new(fusiform));
+    rig.runner
+        .run_start_reconcile(
+            &rig.key,
+            None,
+            None,
+            crate::runner::plan_notes::RunStart::Runner,
+        )
+        .await
+        .unwrap();
     rig.mc.unrecorded.store(false, Ordering::Relaxed);
     rig.mc
         .provides
@@ -163,68 +171,29 @@ async fn media_limits_off_preserves_legacy_compaction_and_hook_bytes() {
     rig.runner
         .answer_media_limits_if_full(&rig.key, &mut surface_reply)
         .await;
-    assert_eq!(surface_reply.to_string(), r#"{"managed":true}"#);
-    assert!(rig.runner.request_media_limits(&rig.key).await.is_none());
-    let mut ask = json!({"ask":"media_over_limit", "request_bytes":1000,
-        "media_over":[{"limit":"count", "value":0, "actual":1}],
-        "inventory":[{"mid":mid, "part":"media:0", "wire_bytes":130}]});
-    rig.host.messages.store(0, Ordering::Relaxed);
-    for phase in ["first", "fallback"] {
-        ask["phase"] = json!(phase);
-        let answer = rig.runner.answer_media_step_wire(&rig.key, &ask).await;
-        assert_eq!(answer.to_string(), r#"{"refused":"invalid_request"}"#);
-    }
-    assert_eq!(rig.host.messages.load(Ordering::Relaxed), 0);
     assert_eq!(
-        rig.runner
-            .transcript_reads_from_start
-            .load(Ordering::Relaxed),
-        0
+        surface_reply,
+        json!({"managed":true, "media_limits":{"count":{"max":0}}})
     );
-    assert!(rig.mc.calls_to("compaction.ride").is_empty());
 
     let (system, tools) = surface();
     rig.step(&system, &tools).await;
     let setup = rig.mc.calls_to("compaction.setup").pop().unwrap();
-    assert!(setup["params"]["rules"].get("media").is_none());
     assert_eq!(
-        setup["params"]["detects"],
-        json!([
-            "model_change",
-            "effort_change",
-            "surface_change",
-            "over_limit"
-        ])
+        setup["params"]["rules"]["media"],
+        json!({"count":{"max":0}})
     );
-    let record = rig
-        .runner
-        .store
-        .read(&rig.key, |tx| tx.session::<Value>())
+    assert!(setup["params"]["detects"]
+        .as_array()
         .unwrap()
-        .unwrap();
-    assert!(record.get("serving_facts").is_none());
-    assert!(record.get("media_size_boundary").is_none());
-    let session = rig.runner.session(&rig.key).unwrap().unwrap();
-    let (_, entries, _) = rig
-        .runner
-        .compaction_transcript(&rig.key, &session)
-        .await
-        .unwrap();
-    let part = entries[0]
-        .parts
-        .iter()
-        .find(|part| matches!(part.body, PartBody::File(_)))
-        .unwrap();
-    // The legacy OpenCode descriptor for a user file includes the decoded size,
-    // but no dimensions.
-    let legacy = Part::new(
-        "file:0",
-        PartBody::File(FileMedia::inline("image/png", Some(70))),
-    );
-    assert_eq!(
-        serde_json::to_vec(part).unwrap(),
-        serde_json::to_vec(&legacy).unwrap()
-    );
+        .contains(&json!("media_over_limit")));
+
+    let ask = json!({"ask":"media_over_limit", "request_bytes":1000,
+        "media_over":[{"limit":"count", "value":0, "actual":1}],
+        "inventory":[{"mid":mid, "part":"media:0", "wire_bytes":130}]});
+    let answer = rig.runner.answer_media_step_wire(&rig.key, &ask).await;
+    assert_eq!(answer, json!({"media_outcome":"nothing"}));
+    assert_eq!(rig.mc.calls_to("compaction.ride").len(), 1);
 }
 
 #[cfg(feature = "test-support")]

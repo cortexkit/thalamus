@@ -7,19 +7,15 @@ use tokio::sync::oneshot;
 type Pause = (oneshot::Sender<()>, oneshot::Receiver<()>);
 
 fn expected_prefixes() -> Value {
-    if cfg!(feature = "test-support") {
-        json!([
-            FACT,
-            PRESERVED_REASONING,
-            IMAGE_COUNT,
-            IMAGE_EDGE,
-            REQUEST_BYTES,
-            IMAGE_BYTES,
-            IMAGE_FORMATS
-        ])
-    } else {
-        json!([FACT, PRESERVED_REASONING])
-    }
+    json!([
+        FACT,
+        PRESERVED_REASONING,
+        IMAGE_COUNT,
+        IMAGE_EDGE,
+        REQUEST_BYTES,
+        IMAGE_BYTES,
+        IMAGE_FORMATS
+    ])
 }
 
 #[derive(Default)]

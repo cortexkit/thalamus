@@ -708,12 +708,6 @@ fn rendered_media_keep_their_stored_places() {
     )
     .unwrap();
     let origins: Vec<_> = out.iter().map(|message| message.media.clone()).collect();
-    if !crate::runner::media_limits::ENABLED {
-        assert!(origins
-            .iter()
-            .all(|origin| *origin == MediaOrigin::default()));
-        return;
-    }
     assert_eq!(
         origins[0],
         MediaOrigin {

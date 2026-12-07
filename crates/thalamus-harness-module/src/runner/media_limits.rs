@@ -22,9 +22,7 @@ pub use notes::MediaNote;
 pub(crate) const REASON: &str = "media_over_limit";
 pub(crate) const TOO_LARGE: &str = cortexkit_role_llm_runner::errors::MEDIA_TOO_LARGE;
 
-/// Keep media limits off in shipped builds until their request and storage paths
-/// are ready. Test-support builds still exercise the full feature.
-pub(crate) const ENABLED: bool = cfg!(feature = "test-support");
+pub(crate) const ENABLED: bool = true;
 
 pub(crate) fn refused_limit(detail: Option<&str>) -> Result<Option<MediaLimit>, &'static str> {
     if !ENABLED {

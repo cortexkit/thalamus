@@ -169,9 +169,7 @@ mod tests {
             let wire = run_error_wire(error);
             assert!(!wire.to_string().contains(marker), "{wire}");
             assert_eq!(wire["provider_code"], "media_limit_exceeded");
-            if crate::runner::media_limits::ENABLED {
-                assert_eq!(wire["detail"]["limit"], json!(expected));
-            }
+            assert_eq!(wire["detail"]["limit"], json!(expected));
         }
     }
 
@@ -225,12 +223,8 @@ mod tests {
             refusal.classify(&mut error);
             assert_eq!(error.provider_code, "media_limit_exceeded");
             let wire = run_error_wire(error);
-            if cfg!(feature = "test-support") {
-                assert_eq!(wire["detail"], json!({"limit":limit}));
-                assert_eq!(of_run(&wire).unwrap().limit, limit);
-            } else {
-                assert!(wire.get("detail").is_none());
-            }
+            assert_eq!(wire["detail"], json!({"limit":limit}));
+            assert_eq!(of_run(&wire).unwrap().limit, limit);
         }
     }
 }
