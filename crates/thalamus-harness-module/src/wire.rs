@@ -96,6 +96,31 @@ pub(crate) fn manifest_with_harnesses(
                         "Used by an operator to prepare a chat's history for a move between OpenCode and Claude Code.".into(),
                     ),
                 },
+                // A chat move started from the apps: prefrontal freezes the old chat,
+                // translates it, and for an OpenCode or Claude Code destination installs
+                // the first view; Magic Context reads the move list in pages. Prefrontal
+                // offers the move only when every one of these is declared here.
+                ManagementOperation {
+                    name: crate::runner::harness_move::FREEZE.into(),
+                    kind: ManagementOperationKind::Mutate,
+                    description: Some(
+                        "Stop new messages to a chat that is about to move to another harness.".into(),
+                    ),
+                },
+                ManagementOperation {
+                    name: crate::runner::harness_move::LIST_PAGE.into(),
+                    kind: ManagementOperationKind::Query,
+                    description: Some(
+                        "Read one page of a translated chat's move list.".into(),
+                    ),
+                },
+                ManagementOperation {
+                    name: crate::runner::harness_move::INSTALL_VIEW.into(),
+                    kind: ManagementOperationKind::Mutate,
+                    description: Some(
+                        "Install a moved chat's first compaction view before its first turn.".into(),
+                    ),
+                },
                 ManagementOperation {
                     name: crate::runner::harness_move::ABORT.into(),
                     kind: ManagementOperationKind::Mutate,
@@ -132,6 +157,12 @@ pub(crate) fn manifest_with_harnesses(
             "Move a chat between harnesses",
         )
         .expect("harness translation has a declared operation and a valid title")
+        .operation_title(crate::runner::harness_move::FREEZE, "Freeze a chat before its move")
+        .expect("harness move freeze has a declared operation and a valid title")
+        .operation_title(crate::runner::harness_move::LIST_PAGE, "Read a chat move list")
+        .expect("harness move list paging has a declared operation and a valid title")
+        .operation_title(crate::runner::harness_move::INSTALL_VIEW, "Install a moved chat's first view")
+        .expect("harness move view install has a declared operation and a valid title")
         .operation_title(crate::runner::harness_move::ABORT, "Cancel a chat move")
         .expect("harness move cancellation has a declared operation and a valid title")
         .operation_title(crate::runner::harness_move::RESET_DESTINATION, "Reset an empty chat move destination")
