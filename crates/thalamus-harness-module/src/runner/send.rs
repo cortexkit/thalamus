@@ -31,6 +31,22 @@ pub(crate) struct InterruptTarget {
     generation: thalamus_harness::process_identity::ProcessIdentity,
 }
 
+pub(super) fn retract_submission(
+    tx: &store::Tx<'_>,
+    params: &Value,
+) -> rusqlite::Result<Option<SendRecord>> {
+    match params.get("submission_id").and_then(Value::as_str) {
+        Some(id) => tx.send(id),
+        None => Ok(None),
+    }
+}
+
+pub(super) fn is_retract_sender(binding: &Binding, lineage: &str, send: &SendRecord) -> bool {
+    send.lineage == lineage
+        && matches!(binding.attested(), Some(Principal::Reserved { module_id })
+            if send.sender.as_ref() == Some(module_id))
+}
+
 struct SendRunBoundary {
     active: Option<RunRecord>,
     drain: Option<super::host_drain::Phase>,
@@ -4037,21 +4053,32 @@ impl Runner {
         binding: &Binding,
         params: &Value,
     ) -> Result<Value, Refusal> {
-        let request: RetractRequest = decode_strict(params, &["submission_id"])?;
         let session_ref = binding.session_ref()?;
         let _guard = self.lock(&session_ref).await;
-        let Some(session) = self.owned(binding)? else {
+        let Some(session) = self.session(&session_ref)? else {
+            decode_strict::<RetractRequest>(params, &["submission_id"])?;
             return Ok(json!("not_pending"));
         };
+        let send = self
+            .store
+            .read(&session_ref, |tx| retract_submission(tx, params))?;
+        // Check the route before validating extra request fields, so a forged sender
+        // field cannot change an unauthorized caller's refusal.
+        if !(session.owner.admits(binding)
+            || (declares_group(&session.harness, groups::RETRACT_OWN_SEND)
+                && send
+                    .as_ref()
+                    .is_some_and(|send| is_retract_sender(binding, &session.lineage, send))))
+        {
+            return Err(Refusal::not_owner(Some(&session.owner)));
+        }
+        decode_strict::<RetractRequest>(params, &["submission_id"])?;
         if let Some(at) = session
             .expired_at
             .or_else(|| self.expiry(&session_ref, &session))
         {
             return Err(Refusal::expired(at));
         }
-        let send: Option<SendRecord> = self
-            .store
-            .read(&session_ref, |tx| tx.send(&request.submission_id))?;
         let Some(mut send) =
             send.filter(|s| s.state == SendState::Accepted && s.lineage == session.lineage)
         else {

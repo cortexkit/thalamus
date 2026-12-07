@@ -126,6 +126,15 @@ impl Runner {
     /// Modules named as senders in the frozen plan may send, upload, read their own
     /// send.status and read the session head.
     pub(super) fn admit_session(&self, binding: &Binding, method: &str) -> Result<(), Refusal> {
+        self.admit_session_call(binding, method, None)
+    }
+
+    pub(super) fn admit_session_call(
+        &self,
+        binding: &Binding,
+        method: &str,
+        params: Option<&Value>,
+    ) -> Result<(), Refusal> {
         if method == ops::ROLE_DESCRIBE {
             return Ok(());
         }
@@ -141,16 +150,15 @@ impl Runner {
             _ => return Err(Refusal::not_owner(None)),
         };
         // Admission needs only the frozen identity and grants, not host/tag state.
-        let session = self
-            .store
-            .snapshot(&binding.session_ref()?, |tx| tx.admission())?;
+        let reference = binding.session_ref()?;
+        let session = self.store.snapshot(&reference, |tx| tx.admission())?;
         let Some(session) = session else {
             return Ok(());
         };
         let window = || -> Result<(), Refusal> {
             if self
                 .store
-                .snapshot(&binding.session_ref()?, |tx| tx.window_session_is_legacy())?
+                .snapshot(&reference, |tx| tx.window_session_is_legacy())?
             {
                 return Err(Refusal::new(
                     "runner_session_predates_window_store",
@@ -162,6 +170,30 @@ impl Runner {
         };
         if session.owner.admits(binding) {
             return window();
+        }
+        // A retract depends on the sender of this submission, not today's plan grants.
+        // Refuse a different caller before host catch-up; retract checks again under
+        // the session lock before writing anything.
+        if let Some(params) = params.filter(|_| {
+            method == ops::SESSION_RETRACT
+                && declares_group(binding.harness(), groups::RETRACT_OWN_SEND)
+        }) {
+            let admitted = self.store.snapshot(&reference, |tx| {
+                let Some(send) = send::retract_submission(tx, params)? else {
+                    return Ok(false);
+                };
+                let session =
+                    tx.session_projection::<(String, String)>(&["$.harness", "$.lineage"])?;
+                Ok(session.is_some_and(|(harness, lineage)| {
+                    declares_group(&harness, groups::RETRACT_OWN_SEND)
+                        && send::is_retract_sender(binding, &lineage, &send)
+                }))
+            })?;
+            return if admitted {
+                window()
+            } else {
+                Err(Refusal::not_owner(Some(&session.owner)))
+            };
         }
         // A plan naming readers decides its six session reads (llm-runner `app_readers`):
         // only the listed modules besides the owner, admitted above, and the compaction

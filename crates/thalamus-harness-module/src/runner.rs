@@ -382,6 +382,7 @@ pub const GROUPS_PI: &[&str] = &[
     // Delivery groups proved on real Pi (`pi_hosted/tests/real/delivery_groups.rs`), whose
     // readers passed the recorded samples.
     groups::RETRACT,
+    groups::RETRACT_OWN_SEND,
     groups::INTERRUPT,
     groups::USER_COMMANDS,
     groups::STREAMING,
@@ -656,6 +657,7 @@ pub const GROUPS_OPENCODE2: &[&str] = &[
     groups::INTERRUPT,
     groups::INTERRUPT_REASON,
     groups::RETRACT,
+    groups::RETRACT_OWN_SEND,
     groups::SEND_STATUS,
     groups::RUN_STATUS,
     groups::RUN_OPS,
@@ -920,6 +922,7 @@ pub const GROUPS_CLAUDE_CODE: &[&str] = &[
     // message. A run sealed by a module shutdown records why. User commands go to the
     // provider that declares them and never to Claude Code, whose own commands never run.
     groups::RETRACT,
+    groups::RETRACT_OWN_SEND,
     groups::SENDER_SUCCESSION,
     groups::CLIENT_MESSAGE_ID,
     groups::MESSAGE_MARKS,
@@ -3031,7 +3034,11 @@ impl Runner {
                 .dispatch_method_boxed(binding, method, params, deadline, provider_notice)
                 .await;
         }
-        self.admit_session(binding, method)?;
+        self.admit_session_call(
+            binding,
+            method,
+            (method == ops::SESSION_RETRACT).then_some(&params),
+        )?;
         // A send status is exactly the currently stored receipt and run records.
         // It needs neither adoption nor native catch-up, even on an attached host.
         if matches!(method, ops::SESSION_SEND_STATUS | ops::SEND_STATUS) {

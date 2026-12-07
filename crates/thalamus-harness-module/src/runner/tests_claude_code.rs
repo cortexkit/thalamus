@@ -601,7 +601,7 @@ async fn the_follower_takes_in_lines_another_reader_read_first() {
 /// two modes Claude Code takes, and plan-named readers. It also declares the read groups
 /// served from Claude Code's session file and the MCP gate's call records (finish,
 /// display facts, run and session usage, call keys and pins, and `run.tool_calls`), and
-/// the send-side groups the shared runner serves (retract, sender succession, client
+/// the send-side groups the shared runner serves (owner and sender retract, sender succession, client
 /// message ids, message marks, wake directives, the rich UI stamp, interrupt and its
 /// reason, user commands) with their ops, and the live groups: `session.subscribe` with
 /// typed live events, and the sender of a module's send on its stored user message. It
@@ -636,6 +636,7 @@ fn the_claude_code_describe_declares_what_a_head_needs() {
         groups::CALL_IDENTITY,
         groups::RUN_TOOL_CALLS,
         groups::RETRACT,
+        groups::RETRACT_OWN_SEND,
         groups::SENDER_SUCCESSION,
         groups::CLIENT_MESSAGE_ID,
         groups::MESSAGE_MARKS,

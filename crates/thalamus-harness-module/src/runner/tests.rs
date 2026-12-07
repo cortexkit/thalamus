@@ -48,6 +48,8 @@ mod read_wake;
 mod recovery;
 #[path = "tests_retention.rs"]
 mod retention_tests;
+#[path = "tests_retract.rs"]
+mod retract_tests;
 #[path = "tests_rollback_floor.rs"]
 mod rollback_floor;
 #[path = "tests_send_answers_early.rs"]

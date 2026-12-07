@@ -59,6 +59,7 @@ fn pi_describe_lists_exactly_the_head_groups() {
         "run_usage",
         "session_usage",
         "retract",
+        "retract_own_send",
         "interrupt",
         "user_commands",
         "streaming",

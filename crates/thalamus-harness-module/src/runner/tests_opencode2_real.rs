@@ -2830,6 +2830,7 @@ fn opencode2_describe_is_valid_and_declares_only_what_opencode2_serves() {
     }
     let capabilities: Vec<String> = serde_json::from_value(value["capabilities"].clone()).unwrap();
     for declared in [
+        "retract_own_send",
         "live_events",
         "max_steps",
         "max_output_tokens",
