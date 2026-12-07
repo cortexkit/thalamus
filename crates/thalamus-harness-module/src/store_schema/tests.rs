@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 use std::path::Path;
 
-use rusqlite::Connection;
+use rusqlite::{params, Connection};
 
 use crate::{preflight, tests, wire};
 
@@ -31,7 +31,7 @@ fn old_rows(conn: &Connection) -> Vec<(String, u32, i64)> {
                                   'thalamus_routing_admissions', 'thalamus_agent_data',
                                   'thalamus_stream_discard', 'thalamus_media_boundary',
                                   'thalamus_legacy_discard', 'thalamus_tool_call_prune',
-                                  'thalamus_retirement_erase')
+                                  'thalamus_retirement_erase', 'thalamus_delivery_session_index')
          ORDER BY namespace, version",
     )
     .unwrap()
@@ -98,7 +98,59 @@ fn new_chains() -> BTreeMap<String, u32> {
         ("thalamus_legacy_discard".into(), 1),
         ("thalamus_tool_call_prune".into(), 1),
         ("thalamus_retirement_erase".into(), 1),
+        ("thalamus_delivery_session_index".into(), 1),
     ])
+}
+
+#[test]
+fn a_previous_store_upgrades_to_an_indexed_delivery_retirement_lookup() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.db");
+    let hello = tests::ack(&path);
+    let descriptor = serde_json::from_value(hello.storage.clone().unwrap()).unwrap();
+    let store = crate::removals::open(&descriptor).unwrap();
+    let mut previous = new_chains();
+    previous.remove("thalamus_delivery_session_index");
+    for (name, chain) in super::CHAINS {
+        if previous.contains_key(name) {
+            thalamus_high_water::restore_install::apply(&store, name, chain).unwrap();
+        }
+    }
+    let recorded = store.with_read(|conn| Ok(versions(conn))).unwrap();
+    assert_eq!(recorded, previous);
+
+    let plan = |conn: &Connection| {
+        conn.prepare(
+            "EXPLAIN QUERY PLAN
+             SELECT id,state FROM harness_delivery WHERE id>=?1 AND id<?2
+             UNION SELECT id,state FROM harness_delivery WHERE ?3 IS NOT NULL AND session=?3",
+        )?
+        .query_map(params!["llmr:session:", "llmr:session;", "host"], |row| {
+            row.get::<_, String>(3)
+        })?
+        .collect::<Result<Vec<_>, _>>()
+    };
+    let before = store.with_read(plan).unwrap();
+    assert!(
+        before
+            .iter()
+            .any(|step| step.starts_with("SCAN harness_delivery")),
+        "{before:?}"
+    );
+    drop(store);
+
+    let (store, _) = tests::open_once_let_go(&path, std::time::Duration::from_secs(2));
+    let after = store.with_read(plan).unwrap();
+    assert!(
+        after.iter().any(|step| step.starts_with(
+            "SEARCH harness_delivery USING INDEX harness_delivery_session (session=?)"
+        )),
+        "{after:?}"
+    );
+    assert_eq!(
+        store.with_read(|conn| Ok(versions(conn))).unwrap(),
+        new_chains()
+    );
 }
 
 #[tokio::test]
@@ -131,7 +183,8 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
                 || name.starts_with("runner_move_")
                 || matches!(
                     name.as_str(),
-                    "harness_runner_imported_display"
+                    "harness_delivery_session"
+                        | "harness_runner_imported_display"
                         | "harness_runner_imported_media"
                         | "harness_runner_media_boundary"
                         | "harness_runner_move_stream"
@@ -149,6 +202,7 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
             .map(|(_, name, _)| name.as_str())
             .collect::<Vec<_>>(),
         [
+            "harness_delivery_session",
             "harness_runner_legacy_discard_attempted",
             "harness_runner_routing_admissions_session",
             "harness_runner_stream_discard_confirmed",

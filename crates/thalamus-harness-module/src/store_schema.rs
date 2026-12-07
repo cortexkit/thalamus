@@ -35,6 +35,10 @@ const TOOL_CALL_PRUNE_MIGRATIONS: &[Migration] = &[Migration {
     version: 1,
     statements: include_str!("runner/store/tool_call_prune.sql"),
 }];
+const DELIVERY_SESSION_INDEX_MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    statements: include_str!("runner/store/delivery_session_index.sql"),
+}];
 /// Agent moves: cut, reply and freeze state, the receiver's staging journal and pending
 /// runner records, and the session-ref stream cursors.
 /// They first ship in the same build, so they share one chain.
@@ -53,7 +57,7 @@ const AGENT_DATA_MIGRATIONS: &[Migration] = &[Migration {
 
 pub(crate) const LEGACY_LEDGER: &str = "harness_ledger";
 
-pub(crate) const CHAINS: [(&str, &[Migration]); 10] = [
+pub(crate) const CHAINS: [(&str, &[Migration]); 11] = [
     (
         thalamus_high_water::NAMESPACE,
         thalamus_high_water::MIGRATIONS,
@@ -70,6 +74,10 @@ pub(crate) const CHAINS: [(&str, &[Migration]); 10] = [
     ("thalamus_legacy_discard", LEGACY_DISCARD_MIGRATIONS),
     ("thalamus_tool_call_prune", TOOL_CALL_PRUNE_MIGRATIONS),
     ("thalamus_retirement_erase", RETIREMENT_ERASE_MIGRATIONS),
+    (
+        "thalamus_delivery_session_index",
+        DELIVERY_SESSION_INDEX_MIGRATIONS,
+    ),
 ];
 
 pub(crate) fn migrate(store: &SqliteStore) -> Result<(), VerifyError> {
