@@ -770,12 +770,10 @@ impl Fixture {
         fs::create_dir_all(&plugin).unwrap();
         fs::write(plugin.join("server.mjs"), "export default {};").unwrap();
         BridgeLaunch {
-            resume_session: None,
             plugin,
             url: "http://127.0.0.1:12345".into(),
             token: random_token(),
             providers: serde_json::json!({}),
-            native_tools: false,
             disabled_builtins: Vec::new(),
             own_compaction: false,
             system: None,
@@ -1298,12 +1296,10 @@ impl Rig {
 
     fn launch(&self, plugin: PathBuf, token: &str) -> BridgeLaunch {
         BridgeLaunch {
-            resume_session: None,
             plugin,
             url: format!("http://127.0.0.1:{}", self.bridge),
             token: token.into(),
             providers: self.providers(),
-            native_tools: false,
             disabled_builtins: Vec::new(),
             own_compaction: false,
             system: None,

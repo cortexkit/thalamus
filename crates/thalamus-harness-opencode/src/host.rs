@@ -142,9 +142,6 @@ const LOGIN_DEADLINE: Duration = Duration::from_secs(60);
 
 #[derive(Clone)]
 pub struct BridgeLaunch {
-    /// Re-admit the retained native session when the plugin starts: a GET does not
-    /// emit the session-created event that admits a fresh session.
-    pub resume_session: Option<String>,
     /// Appended instruction text, materialized in the private launch directory.
     pub system: Option<String>,
     /// The bridge directory: OpenCode 2 drops a configured plugin that is a plain file.
@@ -153,7 +150,6 @@ pub struct BridgeLaunch {
     pub token: String,
     /// Provider configuration is supplied by the module, never inherited from the operator.
     pub providers: serde_json::Value,
-    pub native_tools: bool,
     /// OpenCode 2 built-in plugin ids to remove, such as `opencode.tool.shell`, for built-ins a
     /// module tool replaces under another name.
     pub disabled_builtins: Vec<String>,
@@ -1575,18 +1571,12 @@ fn prepare_held_sync(
     let tree = prepare_tree(&config, Some(&bridge), resume, &probed.version)?;
     let mut command = Command::new(&tree.executable);
     host_environment(&mut command, &tree, &config);
-    if let Some(native) = &bridge.resume_session {
-        command.env("THALAMUS_BRIDGE_RESUME_SESSION", native);
-    }
     command
         .env(
             "THALAMUS_BRIDGE_STATE_DIRECTORY",
             tree.state_dir.join("state/thalamus/shim"),
         )
         .env("THALAMUS_OPENCODE_VERSION", &probed.version);
-    if bridge.native_tools {
-        command.env("THALAMUS_NATIVE_TOOLS", "true");
-    }
     plugin_environment(&mut command, &config);
     let mut login_outcomes = Vec::new();
     login(
@@ -1838,9 +1828,6 @@ fn prepare_spawn_mode(
         host_environment(&mut command, &tree, &config);
         command.env(PASSWORD_VARIABLE, &password);
         if let (Some(launch), Some(token_fd)) = (&bridge, &token_fd) {
-            if let Some(native) = &launch.resume_session {
-                command.env("THALAMUS_BRIDGE_RESUME_SESSION", native);
-            }
             let raw = token_fd.as_raw_fd();
             command
                 .env("THALAMUS_BRIDGE_URL", &launch.url)
@@ -1859,9 +1846,6 @@ fn prepare_spawn_mode(
                     }
                     Ok(())
                 });
-            }
-            if launch.native_tools {
-                command.env("THALAMUS_NATIVE_TOOLS", "true");
             }
         }
         plugin_environment(&mut command, &config);

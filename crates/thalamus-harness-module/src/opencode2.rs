@@ -2729,14 +2729,12 @@ impl Opencode2Host {
             None
         };
         let bridge = launcher::BridgeLaunch {
-            resume_session: None,
             system: None,
             plugin: self.config.loaded_plugin().to_path_buf(),
             // The holder sets the plugin's link: its own listener and token.
             url: String::new(),
             token: String::new(),
             providers,
-            native_tools: false,
             disabled_builtins: BUILTINS
                 .iter()
                 .map(|name| format!("opencode.tool.{name}"))

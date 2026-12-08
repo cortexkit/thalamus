@@ -51,7 +51,7 @@ if token is not None:
 if options.get("launch_evidence"):
     # THALAMUS_BRIDGE_TOKEN here is the token the plugin side received through its pipe;
     # the environment no longer carries it.
-    evidence = {key: os.environ.get(key) for key in ("THALAMUS_BRIDGE_URL", "THALAMUS_NATIVE_TOOLS")}
+    evidence = {"THALAMUS_BRIDGE_URL": os.environ.get("THALAMUS_BRIDGE_URL")}
     evidence["THALAMUS_BRIDGE_TOKEN"] = token
     Path(options["launch_evidence"]).write_text(json.dumps(evidence))
 if options.get("tool_probe"):
