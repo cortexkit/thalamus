@@ -101,6 +101,7 @@ fn starts_without_a_vault(root: &std::path::Path) -> bool {
         .any(|registered| root.starts_with(registered))
 }
 pub(crate) mod short_answer;
+pub(crate) mod split_parts;
 pub(crate) mod stored_media;
 #[cfg(feature = "test-support")]
 mod test_grants;
