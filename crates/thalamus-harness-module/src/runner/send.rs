@@ -1285,7 +1285,11 @@ impl Runner {
             let creating = record.as_ref().is_none_or(|session| {
                 session.expired_at.is_some() || self.expiry(&session_ref, session).is_some()
             });
-            super::cache_policy::check_send(&object, creating)?;
+            super::cache_policy::check_send(
+                &object,
+                creating,
+                self.declares_cache_tool_waits(binding.harness()),
+            )?;
         }
         let describe = self.delivery_describe(binding.harness());
         let template = object.get("template").is_some_and(|value| !value.is_null());
@@ -1961,9 +1965,9 @@ impl Runner {
         // The session's cache policy (`cache_policy`): a planless session's own `cache`,
         // or its plan's, taken from the plan below. Checked here too, since a head's host
         // start reaches admission without a send's checks.
-        let cache_policy = self.declares_cache_policy(binding.harness());
-        let mut cache = if cache_policy {
-            super::cache_policy::check_send(&object, true)?
+        let cache_policy = self.cache_declared(binding.harness());
+        let mut cache = if cache_policy.group {
+            super::cache_policy::check_send(&object, true, cache_policy.tool_waits)?
         } else {
             None
         };

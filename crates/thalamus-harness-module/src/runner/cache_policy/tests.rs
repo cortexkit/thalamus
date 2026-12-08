@@ -811,6 +811,43 @@ async fn a_claude_code_describe_names_cache_policy_once_declared() {
     assert!(names(&after), "{after}");
 }
 
+/// `keep_warm: tool_waits` reaches a session only on a harness that declares
+/// `cache_tool_waits` beside `cache_policy`. Elsewhere the runner doesn't know the mode,
+/// so the policy is refused before acceptance, naming `plan.cache`, with nothing written.
+#[tokio::test]
+async fn tool_waits_is_taken_only_where_the_harness_declares_it() {
+    let f = declared();
+    let harness = crate::opencode2::HARNESS;
+    let policy = json!({"ttl": "long", "keep_warm": "tool_waits"});
+    let refused = f
+        .call(
+            &owner(),
+            "session.send",
+            plan_send("planned", policy.clone()),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, errors::INVALID_PARAMS, "{refused:?}");
+    assert_eq!(refused.detail, Some(json!({"field": "plan.cache"})));
+    assert!(f.runner.session(&session_ref()).unwrap().is_none());
+    let described = f
+        .runner
+        .describe_cache_policy(harness, json!({"capabilities": []}));
+    assert_eq!(described["capabilities"], json!(["cache_policy"]));
+
+    f.runner.declare_cache_tool_waits(harness);
+    let described = f
+        .runner
+        .describe_cache_policy(harness, json!({"capabilities": []}));
+    assert_eq!(
+        described["capabilities"],
+        json!(["cache_policy", "cache_tool_waits"])
+    );
+    f.call(&owner(), "session.send", plan_send("planned", policy))
+        .await
+        .unwrap();
+}
+
 /// The answer at a run's start lists the request of the run, for the provider of the
 /// model serving the session: a run's first request that goes out without asking
 /// renders under it, so a refresh that changed only the request reaches that run too.

@@ -71,6 +71,8 @@ fn an_hours_window_is_half_open_and_may_cross_midnight() {
 struct Sessions {
     policy: Mutex<Option<Cache>>,
     ended: AtomicBool,
+    /// Whether the session's run is in progress, for `tool_waits`.
+    running: AtomicBool,
     dir: Mutex<Option<PathBuf>>,
     root: Mutex<Option<PathBuf>>,
     reports: Mutex<Vec<Value>>,
@@ -97,6 +99,9 @@ impl GatewaySessions for Sessions {
     }
     fn warmable(&self, _session_ref: &str) -> bool {
         !self.ended.load(Ordering::SeqCst)
+    }
+    fn run_active(&self, _session_ref: &str) -> bool {
+        self.running.load(Ordering::SeqCst)
     }
     fn warm_report(&self, _session_ref: &str, report: Value) {
         self.reports.lock().unwrap().push(report);
@@ -325,6 +330,46 @@ async fn each_mode_stops_by_its_own_rule() {
     });
     rig.fire().await;
     assert_eq!(rig.reasons(), [json!("outside-hours")]);
+}
+
+#[tokio::test]
+async fn tool_waits_warms_only_while_the_run_is_in_progress() {
+    // The run waits on a tool call: the warm goes out, as under `auto`.
+    let rig = rig_with(KeepWarm::ToolWaits).await;
+    rig.sessions.running.store(true, Ordering::SeqCst);
+    rig.provider
+        .replies
+        .lock()
+        .unwrap()
+        .push_back(answer(100_000));
+    rig.fire().await;
+    assert_eq!(rig.provider.received.lock().unwrap().len(), 1);
+    let kept = rig.clock_of().unwrap();
+    assert_eq!(kept.warms, 1);
+    // The run ended: the next due warm stops, and the runner is told why.
+    rig.sessions.running.store(false, Ordering::SeqCst);
+    rig.clock.store(kept.due(), Ordering::SeqCst);
+    rig.fire().await;
+    assert_eq!(rig.reasons(), [json!("run-ended")]);
+    assert!(rig.clock_of().is_none());
+    assert_eq!(rig.provider.received.lock().unwrap().len(), 1);
+
+    // A run that ended before its first warm stops silently: it never warmed.
+    let rig = rig_with(KeepWarm::ToolWaits).await;
+    rig.fire().await;
+    assert!(rig.reasons().is_empty());
+    assert!(rig.clock_of().is_none());
+    assert!(rig.provider.received.lock().unwrap().is_empty());
+
+    // A wait is capped as `auto` is, by the warms since the request before it.
+    let rig = rig_with(KeepWarm::ToolWaits).await;
+    rig.sessions.running.store(true, Ordering::SeqCst);
+    rig.set_clock(Clock {
+        warms: 19,
+        ..rig.clock_of().unwrap()
+    });
+    rig.fire().await;
+    assert_eq!(rig.reasons(), [json!("cost-cap")]);
 }
 
 /// A rig whose session is armed and due, its clock at its due time.

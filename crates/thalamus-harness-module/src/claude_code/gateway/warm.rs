@@ -18,9 +18,12 @@
 //!   to one organization. A warm never asks routing.
 //! - **Until when.** As the caller's `keep_warm` mode says: `auto` until the warms since
 //!   the last real request would cost as much as writing the cache again once, `always`
-//!   and `hours` for at most 24 warms (`hours` only inside its window). A real request
-//!   starts the count again. When warming stops after it warmed, the runner is told why
-//!   (`cache_warm_stopped`).
+//!   and `hours` for at most 24 warms (`hours` only inside its window). `tool_waits` as
+//!   `auto`, but only while the session's run is in progress: with no real request on its
+//!   way, a Claude Code run waits on a plan tool call (or on routing's account for its
+//!   next request). Claude Code sends a real request after each call, so the count starts
+//!   again with every wait. A real request starts the count again. When warming stops
+//!   after it warmed, the runner is told why (`cache_warm_stopped`).
 //! - **Across a restart.** Each warming session's last request and counts are saved in a
 //!   private file in its folder ([`record`]), and the next module start resumes them.
 use super::{
@@ -78,6 +81,7 @@ pub(super) mod reasons {
     pub const COUNT_CAP: &str = "count-cap";
     pub const DEADLINE_MISSED: &str = "deadline-missed";
     pub const OUTSIDE_HOURS: &str = "outside-hours";
+    pub const RUN_ENDED: &str = "run-ended";
     pub const SESSION_ENDED: &str = "session-ended";
     pub const UNSUPPORTED: &str = "unsupported";
 }
@@ -331,6 +335,12 @@ impl Warmer {
             // A real request is on its way, and its answer re-arms warming. Look again
             // later, in case it fails before the provider answers it.
             return self.again(&session_ref, generation, clock, now);
+        }
+        // No real request is on its way: a run in progress waits on a tool call (or on an
+        // account for its next request); with none, the run has ended.
+        let mode = policy.as_ref().map_or(KeepWarm::Off, Cache::keep_warm);
+        if mode == KeepWarm::ToolWaits && !self.sessions.run_active(&session_ref) {
+            return self.stop(&session_ref, Some(generation), Some(reasons::RUN_ENDED));
         }
         let Ok(body) = warm_body(&request.body) else {
             return self.stop(&session_ref, Some(generation), Some(reasons::UNSUPPORTED));
@@ -612,7 +622,8 @@ fn refusal(policy: Option<&Cache>, clock: &Clock, now: u64) -> Option<Option<&'s
     let capped = clock.warms >= COUNT_CAP;
     match mode {
         KeepWarm::Off => Some(None),
-        KeepWarm::Auto => {
+        // Whether the run is still in progress is the caller's to check (`Warmer::fire`).
+        KeepWarm::Auto | KeepWarm::ToolWaits => {
             (!affordable(clock.warms + 1, clock.ttl_ms)).then_some(Some(reasons::COST_CAP))
         }
         KeepWarm::Always => capped.then_some(Some(reasons::COUNT_CAP)),

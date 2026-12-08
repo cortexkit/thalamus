@@ -3348,6 +3348,11 @@ fn advertised_host(host: Host) -> BTreeSet<Capability> {
     // policy group that live role.describe adds for Claude Code's gateway and
     // for the configured OpenCode and Pi loopback providers.
     declared.insert(Capability::CachePolicy);
+    // Live role.describe adds `cache_tool_waits` beside it only for Claude Code,
+    // whose gateway warms a run's cache only while it waits on its tool calls.
+    if host == Host::ClaudeCode {
+        declared.insert(Capability::CacheToolWaits);
+    }
     declared
 }
 
@@ -3371,6 +3376,11 @@ fn advertised_hosts_enable_cache_policy_cases() {
             .iter()
             .filter(|case| case.name.starts_with("cache_policy_"))
         {
+            // `tool_waits` cases run only where the host declares the flag.
+            if host != Host::ClaudeCode && case.requires.contains(&Capability::CacheToolWaits) {
+                assert!(!declared.contains(&Capability::CacheToolWaits));
+                continue;
+            }
             for required in case.requires {
                 assert!(
                     declared.contains(required),

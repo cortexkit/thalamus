@@ -1068,6 +1068,9 @@ impl ClaudeCodeHost {
         // (`gateway::render::apply_cache_ttl`, `response_usage`), so Claude Code sessions
         // take a cache policy and their compaction Setup can list `cache_expired`.
         runner.declare_cache_policy(super::HARNESS, &[PROVIDER.to_owned()]);
+        // Its warming keeps a cache warm only while the run is in progress when the run
+        // asks so (`gateway::warm`, `keep_warm: "tool_waits"`).
+        runner.declare_cache_tool_waits(super::HARNESS);
         if let Err(error) = self.billing.refresh_owner_sessions(|reference| {
             runner
                 .session(reference)
@@ -3549,6 +3552,12 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         if let Some(runner) = self.runner() {
             runner.take_cache_report(session_ref, &report);
         }
+    }
+
+    fn run_active(&self, session_ref: &str) -> bool {
+        self.runner()
+            .and_then(|runner| runner.admitted_run(session_ref).ok().flatten())
+            .is_some()
     }
 
     fn warm_dir(&self, session_ref: &str) -> Option<std::path::PathBuf> {

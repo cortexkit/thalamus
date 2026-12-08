@@ -2762,7 +2762,7 @@ async fn a_plan_naming_a_compaction_provider_is_admitted_on_claude_code() {
             plan.as_object().unwrap(),
             runner.implements_compaction_for(crate::claude_code::HARNESS),
             crate::runner::groups_for_harness(crate::claude_code::HARNESS),
-            false,
+            Default::default(),
         )
     };
     let refused = decode(&runner).unwrap_err();

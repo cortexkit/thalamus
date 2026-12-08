@@ -522,7 +522,7 @@ impl Runner {
             &request.plan,
             self.implements_compaction_for(&session.harness),
             super::groups_for_harness(&session.harness),
-            self.declares_cache_policy(&session.harness),
+            self.cache_declared(&session.harness),
         )?;
         let refetch = request.refetch.as_deref().unwrap_or_default();
         if refetch.iter().any(|provider| {

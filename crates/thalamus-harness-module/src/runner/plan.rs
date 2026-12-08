@@ -359,17 +359,17 @@ impl PlanSpec {
         compaction_declared: bool,
         groups: &[&str],
     ) -> Result<Self, Refusal> {
-        Self::decode_with(plan, compaction_declared, groups, false)
+        Self::decode_with(plan, compaction_declared, groups, Default::default())
     }
 
     /// [`Self::decode`], also taking the plan's session cache policy (`plan.cache`) when
-    /// `cache_policy` says the session's host declares the group, checked as the contract
-    /// asks before anything is accepted (`runner::cache_policy`).
+    /// `cache` says the session's host declares the group, checked as the contract asks
+    /// before anything is accepted (`runner::cache_policy`).
     pub fn decode_with(
         plan: &Map<String, Value>,
         compaction_declared: bool,
         groups: &[&str],
-        cache_policy: bool,
+        cache: super::cache_policy::Declared,
     ) -> Result<Self, Refusal> {
         let plan_value = Value::Object(plan.clone());
         check_output_refs(&plan_value, groups)?;
@@ -398,12 +398,12 @@ impl PlanSpec {
         ];
         if let Some(name) = plan
             .keys()
-            .find(|k| !MEMBERS.contains(&k.as_str()) && !(cache_policy && k.as_str() == "cache"))
+            .find(|k| !MEMBERS.contains(&k.as_str()) && !(cache.group && k.as_str() == "cache"))
         {
             return Err(invalid(format!("plan.{name}")));
         }
-        let cache = if cache_policy {
-            super::cache_policy::check_plan(plan)?
+        let cache = if cache.group {
+            super::cache_policy::check_plan(plan, cache.tool_waits)?
         } else {
             None
         };

@@ -254,7 +254,7 @@ impl Runner {
                         &selected.plan,
                         self.implements_compaction_for("pi"),
                         super::GROUPS_PI,
-                        self.declares_cache_policy(crate::runner::host::PI),
+                        self.cache_declared(crate::runner::host::PI),
                     )?;
                     // Check the scoped plan's `yields` grants before fetching or storing
                     // the plan.

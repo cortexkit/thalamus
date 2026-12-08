@@ -45,6 +45,14 @@ use cortexkit_role_llm_runner::cache::{self, Cache, ErrorBody, KeepWarm, Report,
 /// The send member and the frozen session member holding the latest accepted request.
 pub(crate) const FIELD: &str = "cache";
 
+/// What a harness declares of the cache policy: the `cache_policy` group, and the
+/// `cache_tool_waits` flag beside it, which lets a policy ask for `keep_warm: tool_waits`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Declared {
+    pub group: bool,
+    pub tool_waits: bool,
+}
+
 /// The lifetime the Claude Code gateway gives a request's cache markers under the run's
 /// cache request `ttl`: an hour for `long`, none for `none`, and Claude Code's own
 /// 5 minutes for `short`, no request, or a lifetime this build doesn't know. The step
@@ -76,6 +84,9 @@ pub(crate) struct State {
     /// The providers each harness's configuration names, by harness. Any at all declares
     /// the group for that harness's sessions.
     providers: std::sync::RwLock<BTreeMap<String, Vec<String>>>,
+    /// The harnesses whose warming honours `keep_warm: "tool_waits"`, among those that
+    /// declare the group: they declare `cache_tool_waits` too.
+    tool_waits: std::sync::RwLock<std::collections::BTreeSet<String>>,
     sessions: Mutex<BTreeMap<String, Facts>>,
 }
 
@@ -211,11 +222,30 @@ fn check_zone(cache: &Cache, field: &str) -> Result<(), Refusal> {
     Ok(())
 }
 
+/// Refuses `keep_warm: tool_waits` on a harness that doesn't declare `cache_tool_waits`:
+/// a runner without the flag doesn't know the mode, so the policy is refused before
+/// acceptance as any undecodable `cache` is, naming `field`.
+fn check_mode(cache: &Cache, tool_waits: bool, field: &str) -> Result<(), Refusal> {
+    if cache.keep_warm() == KeepWarm::ToolWaits && !tool_waits {
+        return Err(Refusal::new(
+            errors::INVALID_PARAMS,
+            "keep_warm tool_waits needs a runner declaring cache_tool_waits for this harness",
+            Some(json!({ "field": field })),
+        ));
+    }
+    Ok(())
+}
+
 /// Decodes and checks a plan's `cache` before the plan is accepted, on a runner declaring
-/// the group: `Ok(None)` when the plan carries none.
-pub(crate) fn check_plan(plan: &Map<String, Value>) -> Result<Option<Cache>, Refusal> {
+/// the group: `Ok(None)` when the plan carries none. `tool_waits` is whether the
+/// session's harness declares `cache_tool_waits`.
+pub(crate) fn check_plan(
+    plan: &Map<String, Value>,
+    tool_waits: bool,
+) -> Result<Option<Cache>, Refusal> {
     let cache = cache::check_plan(plan).map_err(refusal)?;
     if let Some(cache) = &cache {
+        check_mode(cache, tool_waits, "plan.cache")?;
         check_zone(cache, "plan.cache.hours.tz")?;
     }
     Ok(cache)
@@ -225,10 +255,12 @@ pub(crate) fn check_plan(plan: &Map<String, Value>) -> Result<Option<Cache>, Ref
 /// declaring the group: `Ok(None)` when the send carries none. `creating` is whether the
 /// send creates the session. Only a planless session's creating send may carry it: a
 /// send beside a plan, and any later send, are refused naming `cache` even when the value
-/// is unchanged.
+/// is unchanged. `tool_waits` is whether the session's harness declares
+/// `cache_tool_waits`.
 pub(crate) fn check_send(
     object: &Map<String, Value>,
     creating: bool,
+    tool_waits: bool,
 ) -> Result<Option<Cache>, Refusal> {
     let Some(value) = object.get(FIELD) else {
         return Ok(None);
@@ -248,6 +280,7 @@ pub(crate) fn check_send(
         ));
     }
     let cache = cache::check_send_value(value).map_err(refusal)?;
+    check_mode(&cache, tool_waits, FIELD)?;
     check_zone(&cache, "cache.hours.tz")?;
     Ok(Some(cache))
 }
@@ -337,6 +370,39 @@ impl Runner {
             .is_some_and(|providers| !providers.is_empty())
     }
 
+    /// Takes `harness` as one whose warming keeps a cache warm only while a run waits on
+    /// its tool calls (`keep_warm: "tool_waits"`), declared beside `cache_policy`.
+    pub(crate) fn declare_cache_tool_waits(&self, harness: &str) {
+        self.store
+            .cache_policy
+            .tool_waits
+            .write()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(harness.to_owned());
+    }
+
+    /// Whether sessions on `harness` may ask for `keep_warm: "tool_waits"`: it declares
+    /// `cache_policy` and its warming honours the mode.
+    pub(crate) fn declares_cache_tool_waits(&self, harness: &str) -> bool {
+        self.declares_cache_policy(harness)
+            && self
+                .store
+                .cache_policy
+                .tool_waits
+                .read()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains(harness)
+    }
+
+    /// What `harness` declares of the cache policy, for the checks before a plan or a
+    /// send is accepted.
+    pub(crate) fn cache_declared(&self, harness: &str) -> Declared {
+        Declared {
+            group: self.declares_cache_policy(harness),
+            tool_waits: self.declares_cache_tool_waits(harness),
+        }
+    }
+
     /// Whether the configuration lists `provider` as one whose auth plugin, in a session on
     /// `harness`, reads the session's request and reports its cache touches. Only then does
     /// a model request to it get the request, and only then can the runner's clock prove
@@ -405,11 +471,16 @@ impl Runner {
     }
 
     /// `harness`'s `role.describe`, with `cache_policy` among its capabilities while the
-    /// group is declared for it.
+    /// group is declared for it, and `cache_tool_waits` beside it while that is.
     pub(crate) fn describe_cache_policy(&self, harness: &str, mut describe: Value) -> Value {
         if self.declares_cache_policy(harness) {
             if let Some(capabilities) = describe["capabilities"].as_array_mut() {
                 capabilities.push(json!(cortexkit_role_llm_runner::capabilities::CACHE_POLICY));
+                if self.declares_cache_tool_waits(harness) {
+                    capabilities.push(json!(
+                        cortexkit_role_llm_runner::capabilities::CACHE_TOOL_WAITS
+                    ));
+                }
             }
         }
         describe

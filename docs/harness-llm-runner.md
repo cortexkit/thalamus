@@ -817,7 +817,9 @@ reports from the plugin or gateway.
   empty by default, so nothing is declared. Undeclared, a plan's `cache` is refused naming
   `plan.cache` and a send's top-level `cache` naming `cache`, as before the group existed.
   Claude Code declares it for Anthropic whenever its host runs: the gateway applies
-  the run's policy directly.
+  the run's policy directly. Claude Code also declares `cache_tool_waits`, so its sessions
+  may ask for `keep_warm: tool_waits`. OpenCode 2 and Pi don't declare it yet, and refuse
+  that mode as they refuse any `cache` they can't take (naming `plan.cache` or `cache`).
 - **Claude Code warming.** The gateway warms the way anthropic-auth does on the other
   hosts. A warm resends the session's last real request unchanged up to its last cache
   marker. It sets `max_tokens` to 0, drops `stream`, drops a fixed thinking budget, and
@@ -825,7 +827,12 @@ reports from the plugin or gateway.
   `min(5 min, ttl/2)` before the cache would expire. A failed warm is tried again 20, 40
   and 60 s later, never in the last 5 s. `auto` stops before its warms since the last
   real request cost as much as writing the cache once, at Anthropic's price ratios.
-  `always` and `hours` stop after 24 warms. Each warm is a `keep_warm` payer row and a
+  `always` and `hours` stop after 24 warms. `tool_waits` warms as `auto` does, but only
+  while the session's run is in progress with no real request on its way: a Claude Code
+  run then waits on a plan tool call, or on an account for its next request. Claude Code
+  sends a real request after each call, so each wait starts its cost cap afresh. A due
+  warm finding the run ended stops warming (`run-ended`). Each warm is a `keep_warm`
+  payer row and a
   `warm` cache touch. A warm that reads no cache, or an account the vault no longer
   serves, stops warming (`unsupported`). Each warming session's last request, account
   and counts are saved owner-only in its session folder (`keep-warm-v1`). A module

@@ -79,7 +79,7 @@ cortexkit-role-step-transform-provider = "=0.5.2"
 cortexkit-role-agent-data = "0.4.2"
 # The Claude Code gateway uses this protocol to serve history reads with message tags
 # it assigns.
-cortexkit-role-llm-runner = "=0.10.14"
+cortexkit-role-llm-runner = "=0.10.15"
 fusiform-protocol = "=0.81.0"
 # The daemon's own project-root canonicalization: the spelling every route bind presents.
 cortexkit-paths = "=0.1.2"

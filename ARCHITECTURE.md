@@ -284,6 +284,8 @@ A Pi head runs the same runner with a different host:
   resends the last real request with no answer requested, on the same account, before the
   cache would expire. It saves that request in the session's folder, so warming survives
   a module restart (see [session cache policy](docs/harness-llm-runner.md#session-cache-policy-cache_policy)).
+  A run asking `keep_warm: tool_waits` is warmed only while it is in progress between
+  model requests (waiting on a tool call), and warming stops once the run ends.
 - **Billing.** Each session's folder is listed for Astrocyte in `claude-code/roots.json`
   before Claude Code first starts, and a finished session's folder is deleted only after
   Astrocyte has read it.

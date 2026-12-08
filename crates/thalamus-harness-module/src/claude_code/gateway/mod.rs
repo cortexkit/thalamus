@@ -515,6 +515,13 @@ pub trait GatewaySessions: Send + Sync {
         false
     }
 
+    /// Whether the session has a run in progress: it hasn't ended, so between its model
+    /// requests it waits on a tool call (or on an account for its next request). A run
+    /// asking `keep_warm: "tool_waits"` is warmed only then.
+    fn run_active(&self, _session_ref: &str) -> bool {
+        false
+    }
+
     /// A cache report about the session (`cache_touch` from a warm, `cache_warm_stopped`),
     /// in the shape the other hosts' auth plugins send it.
     fn warm_report(&self, _session_ref: &str, _report: Value) {}
