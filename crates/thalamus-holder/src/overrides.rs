@@ -101,12 +101,6 @@ pub fn get() -> &'static Override {
 #[cfg(not(any(debug_assertions, feature = "test-support")))]
 pub fn get() -> &'static Override {
     static NONE: Override = Override {
-        #[cfg(all(feature = "test-support", debug_assertions))]
-        host_request_recorder: None,
-        #[cfg(all(feature = "test-support", debug_assertions))]
-        instance_grant_witness: None,
-        #[cfg(all(feature = "test-support", debug_assertions))]
-        evidence_arming: None,
         pause_at: None,
         marker_dir: None,
         orphan_ms: None,
