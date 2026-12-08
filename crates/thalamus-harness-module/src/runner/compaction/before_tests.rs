@@ -1364,26 +1364,130 @@ async fn pi_a_call_closed_without_a_result_before_the_window_reads_as_the_whole_
     );
 }
 
-/// A call whose message is the newest the session holds may still get its result, so a
-/// read of it before the window has nothing to settle it with and reads the whole
-/// transcript.
-#[tokio::test]
-async fn pi_a_call_nothing_follows_is_not_read_before_the_window() {
+/// A session whose final tool result isn't written yet, with its first cut keeping
+/// either the running call (`kept = 1`) or no messages (`kept = 0`).
+async fn running_tool_window(shape: Shape, kept: usize) -> (Rig, usize) {
     let (system, tools) = surface();
-    let mut rows = Shape::Pi.turns(0, 4, 3, 1_000);
-    // The newest step's result row isn't written yet.
+    let mut rows = shape.turns(0, 4, 3, 1_000);
     rows.pop();
     let call = rows.len() - 1;
-    let mut rig = Rig::new(Shape::Pi, rows).await;
+    let mut rig = Rig::new(shape, rows).await;
     rig.index();
     rig.step(&system, &tools).await;
-    rig.hand_over(0).await;
+    rig.hand_over(kept).await;
     rig.step(&system, &tools).await;
-    window_of(&rig, call);
-    let read = params(mids(&[&mid(call)]), false, None);
+    (rig, call)
+}
+
+async fn an_after_read_reaches_a_running_tool_at_the_cut(shape: Shape) {
+    use cortexkit_role_compaction::part::{PartBody, ToolStatus};
+
+    let (rig, call) = running_tool_window(shape, 1).await;
+    let base = window_of(&rig, call - 1);
+    let in_window = params(after(Some(base.ordinal), Some(512)), false, None);
+    let (answer, messages) = served(&rig, &in_window).await;
+    assert_eq!(messages, 0, "the newest call is still in the window");
+    same_bytes(
+        "in-window running call",
+        &answer,
+        &whole(&rig, &in_window).await,
+    );
+    let [entry]: [Entry; 1] = serde_json::from_value(answer["entries"].clone()).unwrap();
+    assert_eq!(entry.mid, mid(call));
+    let tool = entry
+        .parts
+        .iter()
+        .find_map(|part| match &part.body {
+            PartBody::Tool(tool) => Some(tool),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(tool.status, ToolStatus::Running);
+    assert!(tool.output.is_none());
+
+    // Use a fresh session: a view can't cut out a running call in its existing window.
+    let (rig, call) = running_tool_window(shape, 0).await;
+    let base = window_of(&rig, call);
+    let before = params(after(Some(base.ordinal - 2), Some(512)), false, None);
+    let (answer, _) = served_beside_the_window(&rig, call, &before).await;
+    same_bytes(
+        "before-window running call",
+        &answer,
+        &whole(&rig, &before).await,
+    );
+    let page: Vec<Entry> = serde_json::from_value(answer["entries"].clone()).unwrap();
+    assert_eq!(page.len(), 2);
+    assert_eq!(page.last(), Some(&entry));
+}
+
+#[tokio::test]
+async fn pi_an_after_read_reaches_a_running_tool_at_the_cut() {
+    an_after_read_reaches_a_running_tool_at_the_cut(Shape::Pi).await;
+}
+
+#[tokio::test]
+async fn claude_code_an_after_read_reaches_a_running_tool_at_the_cut() {
+    an_after_read_reaches_a_running_tool_at_the_cut(Shape::ClaudeCode).await;
+}
+
+async fn a_missing_tool_result_in_the_window_refuses_a_read_before_it(shape: Shape) {
+    let (system, tools) = surface();
+    let mut rows = shape.turns(0, 4, 3, 1_000);
+    let call = rows.len() - 2;
+    // A row at the expected result's ordinal does not answer the call.
+    match shape {
+        Shape::Pi => rows[call + 1]["message"]["toolCallId"] = json!("unrelated"),
+        Shape::ClaudeCode => {
+            rows[call + 1]["message"]["content"][0]["tool_use_id"] = json!("unrelated");
+        }
+        Shape::Opencode2 => unreachable!(),
+    }
+    let mut rig = Rig::new(shape, rows).await;
+    rig.index();
+    rig.step(&system, &tools).await;
+    rig.hand_over(1).await;
+    rig.step(&system, &tools).await;
+    let base = window_of(&rig, call);
+    let read = params(after(Some(base.ordinal - 1), Some(512)), false, None);
     assert_eq!(
         why_whole(&rig, &read).await,
         Some("a tool call's result isn't in the messages after it")
+    );
+}
+
+#[tokio::test]
+async fn pi_a_missing_tool_result_in_the_window_refuses_a_read_before_it() {
+    a_missing_tool_result_in_the_window_refuses_a_read_before_it(Shape::Pi).await;
+}
+
+#[tokio::test]
+async fn claude_code_a_missing_tool_result_in_the_window_refuses_a_read_before_it() {
+    a_missing_tool_result_in_the_window_refuses_a_read_before_it(Shape::ClaudeCode).await;
+}
+
+#[tokio::test]
+async fn pi_a_read_before_the_window_returns_a_partially_answered_step() {
+    let (system, tools) = surface();
+    let mut rows = Shape::Pi.turns(0, 4, 3, 1_000);
+    let call = rows.len() - 2;
+    // The first result is written, but the second call is still running.
+    let parts = rows[call]["message"]["content"].as_array_mut().unwrap();
+    let mut second = parts.last().unwrap().clone();
+    second["id"] = json!("second-call");
+    parts.push(second);
+
+    let mut rig = Rig::new(Shape::Pi, rows).await;
+    rig.index();
+    rig.step(&system, &tools).await;
+    rig.hand_over(1).await;
+    rig.step(&system, &tools).await;
+    let base = window_of(&rig, call);
+    let read = params(after(Some(base.ordinal - 1), Some(512)), false, None);
+    let (answer, _) = served_beside_the_window(&rig, call, &read).await;
+    same_bytes(
+        "partially answered step",
+        &answer,
+        &whole(&rig, &read).await,
     );
 }
 

@@ -66,6 +66,7 @@
 //! back to reading the whole transcript.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::ops::RangeInclusive;
 
 use cortexkit_role_compaction::read::{Entry, ReadRequest, Select};
 use serde_json::Value;
@@ -1016,23 +1017,23 @@ impl Runner {
         // them in the `n` messages after it, unless a message Pi treats as closing the
         // step without them comes first (`crate::neutral::pi::results_in_runs`), which
         // those messages show too; Claude Code's are all in the one message after it.
-        // Those past the cut are the window's own, already read; the window may end
-        // before all `n`, and the messages it holds may already settle every call.
+        // Those past the cut are the window's own, already read. Beyond the newest
+        // entry, results may not have been written yet.
         let waiting = unanswered(&session.harness, at, &order, &rows);
         if !waiting.is_empty() {
-            let wanted: BTreeSet<u64> = waiting
-                .iter()
-                .flat_map(|&(ordinal, calls)| ordinal + 1..=ordinal + calls as u64)
-                .filter(|ordinal| !order.contains_key(ordinal))
-                .collect();
-            let (inside, outside): (Vec<u64>, Vec<u64>) = wanted
-                .into_iter()
-                .partition(|ordinal| *ordinal > window.base.ordinal);
             let newest = window
                 .entries
                 .last()
                 .map_or(window.base.ordinal, |e| e.ordinal);
-            for ordinal in inside.into_iter().filter(|ordinal| *ordinal <= newest) {
+            let wanted: BTreeSet<u64> = waiting
+                .into_iter()
+                .flatten()
+                .filter(|ordinal| *ordinal <= newest && !order.contains_key(ordinal))
+                .collect();
+            let (inside, outside): (Vec<u64>, Vec<u64>) = wanted
+                .into_iter()
+                .partition(|ordinal| *ordinal > window.base.ordinal);
+            for ordinal in inside {
                 let (mid, row) = window
                     .message_at(ordinal)
                     .ok_or("the window misses the messages after a tool call")?;
@@ -1059,7 +1060,10 @@ impl Runner {
             rows.extend(self.host_messages(session_ref, session, &mids).await?);
             *messages += mids.len();
             order.extend(later);
-            if !unanswered(&session.harness, at, &order, &rows).is_empty() {
+            if unanswered(&session.harness, at, &order, &rows)
+                .iter()
+                .any(|ordinals| *ordinals.start() <= newest)
+            {
                 return Err("a tool call's result isn't in the messages after it");
             }
         }
@@ -1505,17 +1509,17 @@ impl Runner {
     }
 }
 
-/// The messages of `at` with tool calls whose results are stored in later messages and
-/// aren't among `rows` (the messages read, ordered by `order`): each one's ordinal and how
-/// many messages after it hold them. Pi stores each result in a message of its own, one
-/// after another; Claude Code stores every result of an answer's calls in the one message
-/// right after the answer.
+/// The expected ordinals of tool result messages still missing from `rows` (ordered by
+/// `order`) for the calls in `at`. Pi's results occupy one message per call, starting
+/// right after the assistant. Each result found in the contiguous run after a call takes
+/// up one of those slots. Claude Code puts all results in the single following message,
+/// so that message must answer every call if it already exists.
 fn unanswered(
     harness: &str,
     at: &[(u64, String)],
     order: &BTreeMap<u64, String>,
     rows: &HashMap<String, Value>,
-) -> Vec<(u64, usize)> {
+) -> Vec<RangeInclusive<u64>> {
     if harness != "pi" && harness != crate::runner::host::CLAUDE_CODE {
         return Vec::new();
     }
@@ -1527,12 +1531,18 @@ fn unanswered(
             let entry = map_one(harness, &rows[mid], *ordinal, &known, &results)
                 .ok()
                 .flatten()?;
-            let calls = crate::neutral::session::mapped::tool_parts(Some(&entry))
-                .filter(|(id, call)| !results.answers(mid, id, call))
-                .count();
-            match harness {
-                "pi" => (calls > 0).then_some((*ordinal, calls)),
-                _ => (calls > 0).then_some((*ordinal, 1)),
+            let (answered, missing) = crate::neutral::session::mapped::tool_parts(Some(&entry))
+                .fold((0, 0), |(answered, missing), (id, call)| {
+                    if results.answers(mid, id, call) {
+                        (answered + 1, missing)
+                    } else {
+                        (answered, missing + 1)
+                    }
+                });
+            match (harness, missing) {
+                (_, 0) => None,
+                ("pi", _) => Some(ordinal + answered + 1..=ordinal + answered + missing),
+                _ => Some(ordinal + 1..=ordinal + 1),
             }
         })
         .collect()
