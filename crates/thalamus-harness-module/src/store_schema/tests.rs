@@ -31,7 +31,8 @@ fn old_rows(conn: &Connection) -> Vec<(String, u32, i64)> {
                                   'thalamus_routing_admissions', 'thalamus_agent_data',
                                   'thalamus_stream_discard', 'thalamus_media_boundary',
                                   'thalamus_legacy_discard', 'thalamus_tool_call_prune',
-                                  'thalamus_retirement_erase', 'thalamus_delivery_session_index')
+                                  'thalamus_retirement_erase', 'thalamus_delivery_session_index',
+                                  'thalamus_import')
          ORDER BY namespace, version",
     )
     .unwrap()
@@ -99,6 +100,7 @@ fn new_chains() -> BTreeMap<String, u32> {
         ("thalamus_tool_call_prune".into(), 1),
         ("thalamus_retirement_erase".into(), 1),
         ("thalamus_delivery_session_index".into(), 1),
+        ("thalamus_import".into(), 1),
     ])
 }
 
@@ -111,6 +113,7 @@ fn a_previous_store_upgrades_to_an_indexed_delivery_retirement_lookup() {
     let store = crate::removals::open(&descriptor).unwrap();
     let mut previous = new_chains();
     previous.remove("thalamus_delivery_session_index");
+    previous.remove("thalamus_import");
     for (name, chain) in super::CHAINS {
         if previous.contains_key(name) {
             thalamus_high_water::restore_install::apply(&store, name, chain).unwrap();
@@ -181,6 +184,7 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
                 || name.starts_with("harness_runner_legacy_discard")
                 || name.starts_with("harness_runner_stream_discard")
                 || name.starts_with("runner_move_")
+                || name.starts_with("thalamus_import_")
                 || matches!(
                     name.as_str(),
                     "harness_delivery_session"
@@ -225,6 +229,10 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
             "runner_move_freeze",
             "runner_move_receive",
             "runner_move_reply",
+            "thalamus_import_claim",
+            "thalamus_import_installed",
+            "thalamus_import_range",
+            "thalamus_import_receipt",
             "runner_retirement_erase_before_activation",
         ],
     );

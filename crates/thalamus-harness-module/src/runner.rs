@@ -41,6 +41,7 @@ mod events;
 pub mod export;
 mod forget_sessions;
 pub(crate) mod harness_move;
+pub(crate) mod import;
 pub(crate) mod shutdown_tools;
 // Fork answers on hosts that declare the llm-runner `fork_answer` capability.
 pub(crate) mod answers;
