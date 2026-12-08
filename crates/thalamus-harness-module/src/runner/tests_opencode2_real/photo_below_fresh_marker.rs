@@ -166,7 +166,7 @@ async fn real_opencode2_first_request_after_a_marker_on_a_fresh_server_keeps_the
         }
     );
     assert_eq!(second_other["state"], "completed", "{second_other}");
-    assert_eq!(status["state"], "completed", "{status}");
+    assert_photo_replay_completed(&rig, &status, "Fourth turn.");
     let messages = claude_requests(&rig)
         .iter()
         .rfind(|body| body["messages"].to_string().contains("Fourth turn."))

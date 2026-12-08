@@ -504,7 +504,7 @@ fn version_of(executable: &Path) -> String {
 /// Stock OpenCode named by `THALAMUS_OPENCODE2_BIN`.
 fn opencode2_executable() -> PathBuf {
     let opencode = PathBuf::from(std::env::var_os("THALAMUS_OPENCODE2_BIN").expect(
-        "set THALAMUS_OPENCODE2_BIN to private stock OpenCode 2.3.2, 2.4.1, 2.4.2, 2.4.3, 2.4.4 or 2.4.5",
+        "set THALAMUS_OPENCODE2_BIN to private stock OpenCode 2.3.2, 2.4.1, 2.4.2, 2.4.3, 2.4.4, 2.4.5 or 2.4.6",
     ));
     let version = version_of(&opencode);
     assert!(
@@ -516,6 +516,7 @@ fn opencode2_executable() -> PathBuf {
                 | "opencode v2.4.3"
                 | "opencode v2.4.4"
                 | "opencode v2.4.5"
+                | "opencode v2.4.6"
         ),
         "{version}"
     );

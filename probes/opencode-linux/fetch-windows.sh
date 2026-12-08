@@ -6,13 +6,21 @@ if [[ $# -gt 3 ]]; then
     exit 2
 fi
 root="$(cd "$(dirname "$0")/../.." && pwd)"
-version=2.4.2
+version=${WINDOWS_OPENCODE_VERSION:-2.4.6}
 arch=${2:-x64}
-# The SHA-256 digests are published on the corresponding GitHub release assets.
 case "$arch" in
-    x64) archive_sha256=a8ab3034ca5b3ec8476e9ee73b1dc334b6d8e93edaaf224b3d2a5205e2cbfb99 ;;
-    arm64) archive_sha256=0081574c145d60fc6b0079db558ca1b071394b8ccc4549424dec0acb66706942 ;;
+    x64|arm64) ;;
     *) echo "Unsupported Windows architecture: $arch" >&2; exit 2 ;;
+esac
+# The SHA-256 digests are published on the corresponding GitHub release assets.
+case "$version:$arch" in
+    2.4.2:x64) archive_sha256=a8ab3034ca5b3ec8476e9ee73b1dc334b6d8e93edaaf224b3d2a5205e2cbfb99 ;;
+    2.4.2:arm64) archive_sha256=0081574c145d60fc6b0079db558ca1b071394b8ccc4549424dec0acb66706942 ;;
+    2.4.5:x64) archive_sha256=81c16317fe4edc8cdc550219b059cf57baa585bbf63c0233700add9eefe04c20 ;;
+    2.4.5:arm64) archive_sha256=17c6f93af9dd402948c441166b5232798a647de3790594bb918ce1ee889de04f ;;
+    2.4.6:x64) archive_sha256=a7419f73dc9c4ec0f12ab13573d13d425346a9ea04dcb6abadda99d9eaf2bfad ;;
+    2.4.6:arm64) archive_sha256=86ecb13d6faadbec300cba92eb5c72ca1dceccadbda58112252dfadb2a35fcca ;;
+    *) echo "Unsupported OpenCode version: $version" >&2; exit 2 ;;
 esac
 url="https://github.com/anomalyco/opencode/releases/download/v$version/opencode-windows-$arch.zip"
 destination=${1:-$root/target/opencode-windows-$version-$arch}

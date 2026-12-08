@@ -67,14 +67,15 @@ class Selection(unittest.TestCase):
             write("Cargo.toml", f'[workspace.metadata.subc-test-daemon]\nrev = "{pin}"\n')
             write("pi-extension/thalamus/package.json", '{"devDependencies":{"@earendil-works/pi-coding-agent":"1.8.0"}}')
             pi = write("bin/pi", "#!/bin/sh\necho 1.8.0\n", 0o755)
-            opencode = write("bin/opencode", "#!/bin/sh\necho 'opencode v2.4.5'\n", 0o755)
+            opencode = write("bin/opencode", "#!/bin/sh\necho 'opencode v2.4.6'\n", 0o755)
+            opencode_245 = write("bin/opencode-2.4.5", "#!/bin/sh\necho 'opencode v2.4.5'\n", 0o755)
             opencode_244 = write("bin/opencode-2.4.4", "#!/bin/sh\necho 'opencode v2.4.4'\n", 0o755)
             claude = write("bin/claude", "#!/bin/sh\necho '2.1.337 (Claude Code)'\n", 0o755)
             rollback = write("bin/rollback/claude", "#!/bin/sh\necho '2.1.336 (Claude Code)'\n", 0o755)
             previous = write("bin/previous/claude", "#!/bin/sh\necho '2.1.335 (Claude Code)'\n", 0o755)
             older = write("bin/older/claude", "#!/bin/sh\necho '2.1.332 (Claude Code)'\n", 0o755)
             write("probes/opencode-linux/fetch.sh", r'''mkdir -p "$1"
-printf '#!/bin/sh\necho "opencode v%s"\n' "${2:-2.4.5}" > "$1/opencode"
+printf '#!/bin/sh\necho "opencode v%s"\n' "${2:-2.4.6}" > "$1/opencode"
 chmod +x "$1/opencode"
 ''')
             write("probes/claude-code-linux/fetch.sh", '''mkdir -p "$1"
@@ -104,6 +105,7 @@ esac
             claude_exclusions = ["real_claude_code_renders_a_view_mid_tool_loop_on_a_live_model"]
             for host, binary, version, fetched, exclusions in [
                 ("opencode2", opencode, "2.1.337", "2.1.337", opencode_exclusions),
+                ("opencode2", opencode_245, "2.1.337", "2.1.337", opencode_exclusions),
                 ("opencode2", opencode_244, "2.1.337", "2.1.337", opencode_exclusions),
                 ("claude-code", claude, "2.1.337", "2.1.336", claude_exclusions),
                 ("claude-code", rollback, "2.1.336", "2.1.335", claude_exclusions),
@@ -127,7 +129,7 @@ esac
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     self.assertIn(f"Claude Code: {version} (Claude Code)", result.stdout)
                     if host == "opencode2":
-                        compare = "2.4.4" if binary == opencode else "2.4.5"
+                        compare = "2.4.6" if binary == opencode_245 else "2.4.5"
                         self.assertIn(f"\nopencode v{compare}\n", result.stdout)
                     self.assertEqual(fetch_calls.read_text().splitlines(), [fetched])
                     records = [line.split("\t", 2) for line in calls.read_text().splitlines()]
@@ -143,6 +145,8 @@ esac
                     self.assertIn("--run-ignored only", run)
                     self.assertIn(f"test(/^runner::tests_{host.replace('-', '_')}_real::/)", run)
                     self.assertIn("and not test(/::", run)
+                    self.assertEqual("real_opencode2_responses_adds_only_status_to_a_replayed_tool_call" in run,
+                                     binary == opencode_244)
                     for excluded in exclusions:
                         self.assertIn(excluded, run)
 

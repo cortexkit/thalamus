@@ -500,7 +500,7 @@ async fn real_opencode2_a_photo_below_a_marker_survives_a_fresh_server_and_a_plu
             json!({"prompt": "Fifth turn.", "send_id": "photo-4"}),
         )
         .await;
-    assert_eq!(status["state"], "completed", "{status}");
+    assert_photo_replay_completed(&rig, &status, "Fifth turn.");
     let after = messages_with(&rig, "Fifth turn.");
     assert_image(&after);
     assert!(after.len() > before.len(), "{after:?}");

@@ -1,4 +1,4 @@
-use super::{model, native_of, plan, server_api, upload, Rig, PNG};
+use super::{model, native_of, plan, sealed_launch, server_api, upload, Rig, PNG};
 use base64::Engine;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -8,7 +8,7 @@ pub(super) const LABEL: &str = "real-opencode2-binary-versions";
 fn binaries() -> (PathBuf, PathBuf) {
     let path = |name| {
         PathBuf::from(std::env::var_os(name).unwrap_or_else(|| {
-            panic!("set {name} to the verified OpenCode 2.4.4 or 2.4.5 executable")
+            panic!("set {name} to a verified OpenCode 2.4.4, 2.4.5 or 2.4.6 executable")
         }))
     };
     (
@@ -49,8 +49,11 @@ async fn version(rig: &Rig) -> String {
 
 fn assert_version_pair(first: &str, second: &str) {
     assert!(
-        matches!((first, second), ("2.4.4", "2.4.5") | ("2.4.5", "2.4.4")),
-        "expected to compare OpenCode 2.4.4 and 2.4.5, got {first} and {second}"
+        matches!(
+            (first, second),
+            ("2.4.4" | "2.4.6", "2.4.5") | ("2.4.5", "2.4.4" | "2.4.6")
+        ),
+        "expected to compare OpenCode 2.4.5 with 2.4.4 or 2.4.6, got {first} and {second}"
     );
 }
 
@@ -131,14 +134,14 @@ async fn next_after_unsigned_thinking(writer: &Path, reader: &Path) -> (String, 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.4.4 and 2.4.5 in THALAMUS_OPENCODE2_BIN and THALAMUS_OPENCODE2_COMPARE_BIN; loopback model"]
+#[ignore = "needs OpenCode 2.4.5 and 2.4.6 (or 2.4.4) in THALAMUS_OPENCODE2_BIN and THALAMUS_OPENCODE2_COMPARE_BIN; loopback model"]
 async fn real_opencode2_omits_empty_signature_on_a_custom_anthropic_provider() {
     let (primary, other) = binaries();
     let a = executable_version(&primary);
     let b = executable_version(&other);
     assert_version_pair(&a, &b);
-    // 2.4.4 drops an empty signature as it receives it. Start both continuations
-    // with history stored by 2.4.5 so both readers see the same empty signature.
+    // Start both continuations with history from the release that first stored
+    // empty signatures, so both readers see the same problematic reasoning part.
     let writer = if a == "2.4.5" { &primary } else { &other };
     let (primary_version, primary_bytes) = next_after_unsigned_thinking(writer, &primary).await;
     assert_eq!(primary_version, a);
@@ -209,7 +212,7 @@ async fn request_after_reopen(writer: &Path, reader: &Path) -> (String, String, 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.4.4 and 2.4.5 in THALAMUS_OPENCODE2_BIN and THALAMUS_OPENCODE2_COMPARE_BIN; loopback model"]
+#[ignore = "needs OpenCode 2.4.5 and 2.4.6 (or 2.4.4) in THALAMUS_OPENCODE2_BIN and THALAMUS_OPENCODE2_COMPARE_BIN; loopback model"]
 async fn real_opencode2_reopens_on_the_other_binary_without_changing_request_bytes() {
     let (primary, other) = binaries();
     let (a, same, control) = request_after_reopen(&primary, &primary).await;
@@ -218,4 +221,109 @@ async fn real_opencode2_reopens_on_the_other_binary_without_changing_request_byt
     assert_eq!(a, writer);
     assert_version_pair(&a, &b);
     assert_eq!(control, changed, "OpenCode {a} reopened by {a} versus {b}");
+}
+
+async fn responses_after_reopen(writer: &Path, reader: &Path) -> String {
+    let mut rig = Rig::start_configured_host(
+        LABEL,
+        None,
+        Default::default(),
+        false,
+        None,
+        (None, None),
+        |root, config| {
+            config.executable = writer.to_owned();
+            sealed_launch::configure_responses(root, &mut config.providers);
+        },
+    )
+    .await;
+    assert_eq!(version(&rig).await, "2.4.5");
+    rig.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content": [{"type": "text", "text": "RESPONSES_TOOL_RESULT"}]}),
+    );
+    // Both arms choose the same native head id, which Responses sends as its cache key.
+    let id = "ses_responses_replay";
+    let binding = rig.binding(id);
+    let started = rig
+        .call(
+            &binding,
+            "harness.host_start",
+            json!({"send_id": "start", "plan": plan(&["aft", "prefrontal-core"]),
+                "model": sealed_launch::responses_model()}),
+        )
+        .await;
+    assert_eq!(started["started"], true, "{started}");
+    let first = rig
+        .turn(
+            &binding,
+            json!({"prompt": "RESPONSES_REPLAY_TOOL", "send_id": "one"}),
+        )
+        .await;
+    assert_eq!(first["state"], "completed", "{first}");
+    assert_eq!(rig.captures().len(), 2, "tool call and its continuation");
+    let pid = rig.running.server_pid().await.unwrap();
+
+    rig.config.executable = reader.to_owned();
+    rig.restart().await;
+    assert_eq!(version(&rig).await, executable_version(reader));
+    assert_ne!(rig.running.server_pid().await.unwrap(), pid);
+    let next = rig
+        .turn(
+            &binding,
+            json!({"prompt": "Continue after the tool.", "send_id": "two"}),
+        )
+        .await;
+    assert_eq!(next["state"], "completed", "{next}");
+    assert_eq!(native_of(&rig, &binding), id);
+    let mut requests = rig.captures();
+    assert_eq!(requests.len(), 3);
+    let reopened = requests.pop().unwrap();
+    assert_eq!(reopened["path"], "/v1/responses");
+    let body = reopened["raw_body"].as_str().expect("raw capture enabled");
+    assert!(body.contains("Continue after the tool."));
+    assert!(body.contains("RESPONSES_TOOL_RESULT"));
+    rig.running.shutdown().await;
+    body.to_owned()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.4.5 and 2.4.6 in THALAMUS_OPENCODE2_BIN and THALAMUS_OPENCODE2_COMPARE_BIN; loopback model"]
+async fn real_opencode2_responses_adds_only_status_to_a_replayed_tool_call() {
+    let (primary, other) = binaries();
+    let (old, new) = match (
+        executable_version(&primary).as_str(),
+        executable_version(&other).as_str(),
+    ) {
+        ("2.4.5", "2.4.6") => (&primary, &other),
+        ("2.4.6", "2.4.5") => (&other, &primary),
+        versions => panic!("expected OpenCode 2.4.5 and 2.4.6, got {versions:?}"),
+    };
+    let control = responses_after_reopen(old, old).await;
+    let changed = responses_after_reopen(old, new).await;
+    let mut decoded: Value = serde_json::from_str(&changed).unwrap();
+    let calls: Vec<_> = decoded["input"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .filter(|item| item["type"] == "function_call")
+        .collect();
+    let [call]: [&mut Value; 1] = calls.try_into().expect("one replayed function call");
+    assert_eq!(call["name"], "bash");
+    assert_eq!(
+        call.as_object_mut().unwrap().remove("status"),
+        Some(json!("completed"))
+    );
+    assert_eq!(decoded, serde_json::from_str::<Value>(&control).unwrap());
+
+    // Removing the member must also recover the exact control bytes, not just its JSON.
+    let field = ",\"status\":\"completed\"";
+    assert!(
+        changed.match_indices(field).any(|(start, _)| {
+            control.len() + field.len() == changed.len()
+                && control.starts_with(&changed[..start])
+                && control.ends_with(&changed[start + field.len()..])
+        }),
+        "OpenCode 2.4.5: {control}\nOpenCode 2.4.6: {changed}"
+    );
 }

@@ -1,7 +1,7 @@
 use super::*;
 use std::path::Path;
 
-fn configure_responses(_: &Path, providers: &mut Value) {
+pub(super) fn configure_responses(_: &Path, providers: &mut Value) {
     let mut responses = providers["provider"]["probe"].clone();
     responses["name"] = json!("Loopback Responses");
     responses["npm"] = json!("@ai-sdk/openai");

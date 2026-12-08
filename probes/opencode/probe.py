@@ -84,15 +84,26 @@ class Mock(BaseHTTPRequestHandler):
     def log_message(self, format, *args):
         pass
 
-    def openai_responses(self):
+    def openai_responses(self, body):
         response_id = "resp_probe"
         item = {"type": "message", "id": "msg_probe", "role": "assistant", "status": "completed",
                 "content": [{"type": "output_text", "text": "PROBE_DONE", "annotations": []}]}
+        input_items = body.get("input", [])
+        if (isinstance(input_items, list)
+                and any(entry.get("role") == "user" and "RESPONSES_REPLAY_TOOL" in str(entry.get("content"))
+                        for entry in input_items)
+                and not any(entry.get("type") == "function_call_output" for entry in input_items)):
+            item = {"type": "function_call", "id": "fc_replay", "call_id": "call_replay", "name": "bash",
+                    "arguments": '{"command":"printf PROBE_TOOL","description":"Print a probe marker"}'}
         events = [
             {"type": "response.created", "response": {"id": response_id}},
-            {"type": "response.output_item.added", "output_index": 0, "item": {**item, "content": []}},
-            {"type": "response.output_text.delta", "item_id": item["id"], "output_index": 0,
-             "content_index": 0, "delta": "PROBE_DONE"},
+            {"type": "response.output_item.added", "output_index": 0,
+             "item": {**item, "content": []} if item["type"] == "message" else item},
+        ]
+        if item["type"] == "message":
+            events.append({"type": "response.output_text.delta", "item_id": item["id"], "output_index": 0,
+                           "content_index": 0, "delta": "PROBE_DONE"})
+        events += [
             {"type": "response.output_item.done", "output_index": 0, "item": item},
             {"type": "response.completed", "response": {"id": response_id, "status": "completed",
              "output": [item], "usage": {"input_tokens": 1, "output_tokens": 1, "total_tokens": 2}}},
@@ -131,7 +142,7 @@ class Mock(BaseHTTPRequestHandler):
             self.anthropic(body)
             return
         if self.path.endswith("/responses"):
-            self.openai_responses()
+            self.openai_responses(body)
             return
         text = json.dumps(body.get("messages", []))
         messages = body.get("messages", [])

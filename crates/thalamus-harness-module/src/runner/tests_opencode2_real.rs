@@ -402,7 +402,7 @@ impl Rig {
             .try_init();
         let executable = std::path::PathBuf::from(
             std::env::var_os("THALAMUS_OPENCODE2_BIN")
-                .expect("set THALAMUS_OPENCODE2_BIN to the verified executable staged by probes/opencode-linux/fetch.sh (2.4.5 by default)"),
+                .expect("set THALAMUS_OPENCODE2_BIN to the verified executable staged by probes/opencode-linux/fetch.sh (2.4.6 by default)"),
         );
         let repo = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
         let (model, port) = stand_in_model(
@@ -3323,6 +3323,19 @@ fn claude_requests(rig: &Rig) -> Vec<Value> {
         })
         .map(|capture| without_breakpoints(&capture["body"]))
         .collect()
+}
+
+fn assert_photo_replay_completed(rig: &Rig, status: &Value, prompt: &str) {
+    assert_eq!(
+        status["state"],
+        "completed",
+        "{status}; provider request: {}",
+        rig.captures()
+            .into_iter()
+            .rev()
+            .find(|capture| capture["body"]["messages"].to_string().contains(prompt))
+            .map_or(Value::Null, |capture| capture["body"].clone())
+    );
 }
 
 /// The tool names an Anthropic Messages request offered, sorted.
@@ -8970,7 +8983,7 @@ async fn real_opencode2_a_photo_below_a_marker_survives_a_server_restart() {
             json!({"prompt": "Fifth turn.", "send_id": "photo-4"}),
         )
         .await;
-    assert_eq!(status["state"], "completed", "{status}");
+    assert_photo_replay_completed(&rig, &status, "Fifth turn.");
     let after = messages_with(&rig, "Fifth turn.");
     assert_image(&after);
     assert!(after.len() > before.len(), "{after:?}");
@@ -11208,7 +11221,7 @@ async fn while_the_stream_is_down(rig: &Rig, change: impl FnOnce()) {
 /// (OpenCode 2.2.3 keeps a session's sequence, not its events) or a log that can't be
 /// read through drops the kept transcript, and the window is read from the server again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs OpenCode 2.4.5 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+#[ignore = "needs OpenCode 2.4.5 or later in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_kept_transcript_outlives_a_reconnect_its_log_accounts_for() {
     use super::test_providers::{transcript_changes, Mc};
 
@@ -16528,7 +16541,7 @@ async fn real_opencode2_a_forks_question_in_flight_carries_on_across_a_restart()
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_fork_extends_a_request_built_past_a_marker() {
-    fork_marker_proof(false, false).await;
+    fork_marker_proof(false, false, false).await;
 }
 
 /// A compaction marker is the row OpenCode writes where a compaction view cuts the
@@ -16539,7 +16552,7 @@ async fn real_opencode2_fork_extends_a_request_built_past_a_marker() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_fork_keeps_tool_results_on_both_sides_of_a_marker() {
-    fork_marker_proof(true, false).await;
+    fork_marker_proof(true, false, false).await;
 }
 
 /// A head past a compaction marker that the server's plugin has sent no request of (the
@@ -16549,10 +16562,19 @@ async fn real_opencode2_fork_keeps_tool_results_on_both_sides_of_a_marker() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_head_past_a_marker_is_forked_after_the_server_is_replaced() {
-    fork_marker_proof(true, true).await;
+    fork_marker_proof(true, true, false).await;
 }
 
-async fn fork_marker_proof(with_tools: bool, server_replaced: bool) {
+/// A kept PNG below the marker must reach the provider even when a fresh server
+/// rebuilds the fork's base without having sent an image in that process.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs real OpenCode 2 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_rebuilds_a_fork_base_with_an_image_after_server_replacement() {
+    fork_marker_proof(true, true, true).await;
+}
+
+async fn fork_marker_proof(with_tools: bool, server_replaced: bool, with_image: bool) {
+    use base64::Engine;
     use cortexkit_role_compaction::read::Role;
     use cortexkit_role_compaction::view::{Edit, EditOp, InsertAt, InsertedMessage, View};
     let mc = Arc::new(super::test_providers::Mc::default());
@@ -16591,6 +16613,13 @@ async fn fork_marker_proof(with_tools: bool, server_replaced: bool) {
         let mut send = send;
         send["prompt"] = json!(prompt);
         send["send_id"] = json!(format!("fork-marker-{index}"));
+        if with_image && index == 1 {
+            let png = base64::engine::general_purpose::STANDARD
+                .decode(PNG)
+                .unwrap();
+            let id = upload(&rig, &binding, &png).await;
+            send["content"] = json!([{"type": "upload", "upload_id": id}]);
+        }
         let status = rig.turn(&binding, send).await;
         assert_eq!(status["state"], "completed", "{prompt}: {status}");
     }
@@ -16756,9 +16785,25 @@ async fn fork_marker_proof(with_tools: bool, server_replaced: bool) {
         .await
         .unwrap_or_else(|refusal| panic!("the fork past a marker was refused: {refusal:?}"));
     assert_eq!(answer["finish"], "end_turn", "{answer}");
-    let (appended, lost) = appended_to(&head, &requests(&rig).pop().unwrap().body).unwrap_or_else(
-        |why| panic!("the fork's request isn't the head's last request with its question after it: {why}"),
-    );
+    let fork_request = requests(&rig).pop().unwrap().body;
+    if with_image {
+        let body: Value = serde_json::from_str(&fork_request).unwrap();
+        let url = format!("data:image/png;base64,{PNG}");
+        assert!(
+            body["messages"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter(|message| message["role"] == "user")
+                .filter_map(|message| message["content"].as_array())
+                .flatten()
+                .any(|part| part["type"] == "image_url" && part["image_url"]["url"] == url),
+            "the fork did not replay the exact PNG: {fork_request}"
+        );
+    }
+    let (appended, lost) = appended_to(&head, &fork_request).unwrap_or_else(|why| {
+        panic!("the fork's request isn't the head's last request with its question after it: {why}")
+    });
     assert_eq!(lost, None, "this route marks no breakpoints");
     assert!(
         json!(appended)

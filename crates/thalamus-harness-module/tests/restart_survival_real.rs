@@ -17,7 +17,7 @@
 //! `probes/harness-llm-runner-conformance/linux-kit.sh` stages:
 //! - `THALAMUS_SUBCONSCIOUS_ROOT`: a subconscious checkout at the daemon pin in
 //!   `Cargo.toml`, and optionally `THALAMUS_SUBCONSCIOUS_BIN`, its `ck-subc` build;
-//! - `THALAMUS_OPENCODE2_BIN`: OpenCode 2.4.5, 2.4.4, 2.4.3, 2.4.2, 2.4.1 or 2.3.2;
+//! - `THALAMUS_OPENCODE2_BIN`: OpenCode 2.4.6, 2.4.5, 2.4.4, 2.4.3, 2.4.2, 2.4.1 or 2.3.2;
 //! - `THALAMUS_CLAUDE_CODE_BIN`: use a supported Claude Code, such as 2.1.337 staged by `linux-kit.sh`;
 //! - `PI_BIN`: the Pi pinned by `pi-extension/thalamus/package.json`.
 //!
@@ -96,7 +96,7 @@ impl Hosts {
     async fn staged(scratch: &Path) -> Self {
         let opencode2 = staged(
             "THALAMUS_OPENCODE2_BIN",
-            "OpenCode 2.4.5, 2.4.4, 2.4.3, 2.4.2, 2.4.1 or 2.3.2",
+            "OpenCode 2.4.6, 2.4.5, 2.4.4, 2.4.3, 2.4.2, 2.4.1 or 2.3.2",
         );
         let reported = version(&opencode2, &scratch.join("opencode2"));
         assert!(
@@ -108,6 +108,7 @@ impl Hosts {
                     | "opencode v2.4.3"
                     | "opencode v2.4.4"
                     | "opencode v2.4.5"
+                    | "opencode v2.4.6"
             ),
             "{} reported {reported}",
             opencode2.display()

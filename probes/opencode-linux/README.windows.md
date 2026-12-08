@@ -1,9 +1,10 @@
-# Native OpenCode 2.4.2 on Windows
+# Native OpenCode 2.4.6 on Windows
 
 Run from the repository root in Git Bash. Stage the release before running the
 probe. On an offline builder, pass the downloaded ZIP as the fetch script's
-third argument; the same pinned SHA-256 is checked before extraction. Do not
-commit the archive or the executable.
+third argument; the same pinned SHA-256 is checked before extraction. Set
+`WINDOWS_OPENCODE_VERSION=2.4.5` to stage the rollback release. Do not commit the
+archive or the executable.
 
 ```sh
 bash probes/opencode-linux/fetch-windows.sh target/opencode-win x64
