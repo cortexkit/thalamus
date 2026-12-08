@@ -1,4 +1,4 @@
-//! Record the unedited Claude Code files and payer rows from one refusal and retry.
+//! Record the Claude Code journal and payer rows from one refusal and retry.
 
 use super::refusal_fallback_probe::{reply, Answer, CREDIT, ORIGINAL};
 use super::*;
@@ -11,14 +11,13 @@ use std::time::Duration;
 const REFUSED: &str = "req_sample_refused";
 const ANSWERED: &str = "req_sample_retry";
 const SAMPLE_CONFIG: &str =
-    "crates/thalamus-harness-module/test-vectors/cc-payer-refusal-v2/claude-session/config/";
+    "crates/thalamus-harness-module/test-vectors/cc-payer-refusal-v3/claude-session/config/";
+const SAMPLE_ROOT: &str = "/scratch";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs Claude Code in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_records_refusal_and_retry_payer_sample() {
     let version = real_claude_version();
-    // Claude Code puts the absolute project path in the journal's directory name.
-    // Use a short private path outside the checkout to leave room for Windows checkouts.
     let scratch = tempfile::Builder::new()
         .prefix("")
         .tempdir_in("/tmp")
@@ -62,12 +61,6 @@ async fn real_claude_code_records_refusal_and_retry_payer_sample() {
     let journal = media::session_file(&rig, &reference)
         .canonicalize()
         .unwrap();
-    let relative_journal = journal.strip_prefix(config).unwrap();
-    assert!(
-        SAMPLE_CONFIG.len() + relative_journal.to_str().unwrap().len() <= 160,
-        "sample journal exceeds the repository path limit: {SAMPLE_CONFIG}{}",
-        relative_journal.display(),
-    );
 
     // Payer reports reach the separate store asynchronously after the runner commits.
     let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
@@ -154,10 +147,14 @@ async fn real_claude_code_records_refusal_and_retry_payer_sample() {
         );
         let session_dir = output.join("claude-session");
         let mut files = Vec::new();
-        copy_tree(config, &session_dir.join("config"), &mut files);
-        let roots_copy = session_dir.join("roots.json");
-        fs::copy(roots_file, &roots_copy).unwrap();
-        files.push(roots_copy);
+        let relative_journal = write_session_sample(
+            config,
+            &journal,
+            &roots_file,
+            scratch.path().to_str().unwrap(),
+            &session_dir,
+            &mut files,
+        );
         let payer_rows = output.join("payer-rows.json");
         let mut rows_json =
             serde_json::to_vec_pretty(&json!({"payer_session": sessions, "payer_record": records}))
@@ -168,7 +165,7 @@ async fn real_claude_code_records_refusal_and_retry_payer_sample() {
         let readme = output.join("README.md");
         fs::write(
             &readme,
-            readme_text(version, &revision, relative_journal, &records, &messages),
+            readme_text(version, &revision, &relative_journal, &records, &messages),
         )
         .unwrap();
         files.push(readme);
@@ -203,20 +200,110 @@ fn rows(conn: &Connection, sql: &str, native: &str) -> rusqlite::Result<Vec<Valu
         .collect()
 }
 
-fn copy_tree(source: &Path, destination: &Path, files: &mut Vec<PathBuf>) {
-    fs::create_dir_all(destination).unwrap();
-    for entry in fs::read_dir(source).unwrap() {
-        let entry = entry.unwrap();
-        let out = destination.join(entry.file_name());
-        let ty = entry.file_type().unwrap();
-        if ty.is_dir() {
-            copy_tree(&entry.path(), &out, files);
-        } else {
-            assert!(ty.is_file(), "not a regular file: {:?}", entry.path());
-            fs::copy(entry.path(), &out).unwrap();
-            files.push(out);
-        }
+fn write_session_sample(
+    config: &Path,
+    journal: &Path,
+    roots: &Path,
+    scratch: &str,
+    destination: &Path,
+    files: &mut Vec<PathBuf>,
+) -> PathBuf {
+    // Claude encodes the project path in the journal directory name as well as in JSON.
+    let relative = journal.strip_prefix(config).unwrap().to_str().unwrap();
+    let relative = relative.replace(&scratch.replace('/', "-"), "-scratch");
+    assert!(
+        SAMPLE_CONFIG.len() + relative.len() <= 160,
+        "sample journal exceeds the repository path limit: {SAMPLE_CONFIG}{relative}",
+    );
+    let out = destination.join("config").join(&relative);
+    fs::create_dir_all(out.parent().unwrap()).unwrap();
+
+    // Export only the files needed to replay the journal, not Claude's startup backups.
+    let mut settings: Value =
+        serde_json::from_slice(&fs::read(config.join(".claude.json")).unwrap()).unwrap();
+    for key in ["machineID", "userID"] {
+        let id = settings[key].as_str().unwrap();
+        assert!(id.len() == 64 && id.bytes().all(|b| b.is_ascii_hexdigit()));
+        settings[key] = json!("0".repeat(64));
     }
+    for (path, text) in [
+        (
+            destination.join("config/.claude.json"),
+            format!("{}\n", serde_json::to_string_pretty(&settings).unwrap()),
+        ),
+        (
+            destination.join("roots.json"),
+            fs::read_to_string(roots).unwrap(),
+        ),
+        (out, fs::read_to_string(journal).unwrap()),
+    ] {
+        fs::write(&path, text.replace(scratch, SAMPLE_ROOT)).unwrap();
+        files.push(path);
+    }
+    PathBuf::from(relative)
+}
+
+#[test]
+fn payer_sample_export_normalizes_host_metadata() {
+    let temp = tempfile::tempdir().unwrap();
+    let config = temp.path().join("config");
+    let journal = config.join("projects/-tmp-capture-project-r/session.jsonl");
+    let roots = temp.path().join("roots.json");
+    let destination = temp.path().join("sample");
+    fs::create_dir_all(config.join("backups")).unwrap();
+    fs::write(config.join("backups/raw.json"), "{}").unwrap();
+    fs::write(
+        config.join(".claude.json"),
+        json!({"machineID": "a".repeat(64), "userID": "b".repeat(64), "migrationVersion": 1})
+            .to_string(),
+    )
+    .unwrap();
+    fs::create_dir_all(journal.parent().unwrap()).unwrap();
+    fs::write(
+        &journal,
+        r#"{"cwd":"/tmp/capture/project-r","rendered":[{"content":"Working directory: /tmp/capture/project-r"}]}"#,
+    )
+    .unwrap();
+    fs::write(&roots, r#"{"roots":[{"path":"/tmp/capture/config"}]}"#).unwrap();
+
+    let mut files = Vec::new();
+    let relative = write_session_sample(
+        &config,
+        &journal,
+        &roots,
+        "/tmp/capture",
+        &destination,
+        &mut files,
+    );
+
+    let settings = destination.join("config/.claude.json");
+    let output_roots = destination.join("roots.json");
+    let output_journal = destination.join("config/projects/-scratch-project-r/session.jsonl");
+    assert_eq!(
+        files,
+        [
+            settings.clone(),
+            output_roots.clone(),
+            output_journal.clone()
+        ]
+    );
+    assert_eq!(
+        relative,
+        Path::new("projects/-scratch-project-r/session.jsonl")
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&fs::read(settings).unwrap()).unwrap(),
+        json!({"machineID": "0".repeat(64), "userID": "0".repeat(64), "migrationVersion": 1})
+    );
+    assert_eq!(
+        fs::read_to_string(output_journal).unwrap(),
+        r#"{"cwd":"/scratch/project-r","rendered":[{"content":"Working directory: /scratch/project-r"}]}"#,
+    );
+    assert_eq!(
+        fs::read_to_string(output_roots).unwrap(),
+        r#"{"roots":[{"path":"/scratch/config"}]}"#,
+    );
+    assert!(!destination.join("config/backups").exists());
 }
 
 fn write_checksums(output: &Path, mut files: Vec<PathBuf>) {
@@ -270,10 +357,10 @@ fn readme_text(
          response was delivered in full, not that the model answered the prompt.\n\
          By contract, these rows have NULL `usage_json`: Astrocyte gets\n\
          their usage from the matching assistant entry, joining by request id.\n\n\
-         `claude-session/config/` is the unedited Claude Code config tree from the capture,\n\
-         including the journal, `.claude.json` and the backups written by Claude Code.\n\
-         `claude-session/roots.json` preserves the capture-time absolute `path`; to replay\n\
-         elsewhere, point a working copy of that roots entry at the copied config tree.\n\
+         The capture replaces `machineID` and `userID` with 64 zeroes in `.claude.json`,\n\
+         omits startup backups, and normalizes scratch paths in the journal and\n\
+         `claude-session/roots.json` to `/scratch`. To replay elsewhere, point a working\n\
+         copy of that roots entry at the copied config tree.\n\
          `payer-rows.json` contains the session declaration and its two payer records,\n\
          with every database column (including `usage_json` as stored text). Verify the\n\
          capture with `sha256sum -c SHA256SUMS` from this directory.\n",
