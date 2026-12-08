@@ -2141,6 +2141,7 @@ impl Journal {
     }
 
     /// How many model requests the journal holds.
+    #[cfg(test)]
     pub fn request_count(&self) -> usize {
         self.requests.len()
     }

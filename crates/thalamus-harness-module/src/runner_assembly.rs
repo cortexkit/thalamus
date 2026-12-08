@@ -161,6 +161,7 @@ impl crate::runner::Runner {
     }
 
     /// A runner hosting Pi heads alone, on a new Pi host.
+    #[cfg(test)]
     pub fn pi_heads(
         store: Arc<cortexkit_store::SqliteStore>,
         high_water: Arc<thalamus_high_water::HighWater>,

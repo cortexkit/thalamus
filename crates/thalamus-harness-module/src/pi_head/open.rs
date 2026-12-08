@@ -369,21 +369,17 @@ impl Endpoint {
         self.loader_answer(path, self.admitted(path, value, None).await)
     }
 
+    #[cfg(test)]
+    pub async fn exchange_held(&self, hash: &str, path: &str, value: Value) -> (StatusCode, Value) {
+        self.exchange_held_protocol(hash, hash, path, &[], value)
+            .await
+    }
+
     /// A request from a held Pi's extension, which reached the module through the Pi's
     /// holder (`thalamus_holder`): the holder checked its own token, so the request speaks for
     /// that Pi, whose launch token hashes to `hash`. An attach is checked against the Pi's
     /// launch as any attach is; any other request must name a session bound to that Pi. A
     /// long poll comes as a `GET` whose question is its query, with a null body.
-    pub async fn exchange_held(&self, hash: &str, path: &str, value: Value) -> (StatusCode, Value) {
-        #[cfg(test)]
-        return self
-            .exchange_held_protocol(hash, hash, path, &[], value)
-            .await;
-        #[cfg(not(test))]
-        self.exchange_held_headers(hash, hash, path, &[], value)
-            .await
-    }
-
     pub(crate) async fn exchange_held_headers(
         &self,
         hash: &str,

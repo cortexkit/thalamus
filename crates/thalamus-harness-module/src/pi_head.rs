@@ -5,8 +5,9 @@
 //! OpenCode 2 server. A delivery lands when Pi's journal holds the user message it became
 //! ([`PiHeadHost::land_stored`]). The Thalamus extension inside Pi hands over Pi's stored
 //! entries and renders each model request; it never carries a delivery.
+#[cfg(test)]
+use crate::bridge::shim_v4::WatchState;
 use crate::{
-    bridge::shim_v4::WatchState,
     management::{OpenModel, SharedLedger},
     pi_hosted::rpc::{Level, PiRpc, RpcError, THINKING_LEVELS},
     runner::{
@@ -1043,14 +1044,14 @@ impl PiHeadHost {
             .is_some_and(|pi| pi.rpc.is_none())
     }
 
-    /// The Pi started with `token` is stopping or gone: its session's state is unknown
-    /// until a Pi attaches it again, and what was handed to it and never landed has an
-    /// unknown outcome ([`Self::abandon_handed`]).
+    #[cfg(test)]
     pub fn release_pi(&self, token: &str) {
         self.release_pi_hashed(&launch_hash(token));
     }
 
-    /// As [`Self::release_pi`], for the Pi whose launch token hashes to `hash`.
+    /// The Pi identified by its launch-token hash is stopping or gone: its session's state is unknown
+    /// until a Pi attaches it again, and what was handed to it and never landed has an
+    /// unknown outcome ([`Self::abandon_handed`]).
     pub fn release_pi_hashed(&self, token: &str) {
         self.unbind_pi_hashed(token, true);
     }
@@ -1362,6 +1363,7 @@ impl PiHeadHost {
 
     /// Read the existing watch row: the window state the extension resumes from, and the
     /// marker the runner asked for.
+    #[cfg(test)]
     pub fn watch_snapshot(
         &self,
         key: &str,
