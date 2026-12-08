@@ -83,7 +83,7 @@ export type TurnNote = { after_tool_use_id: string; text: string };
 // lists it (`runner::cache_policy`).
 export type CachePolicy = {
   ttl?: "none" | "short" | "long";
-  keep_warm?: "off" | "hours" | "always" | "auto";
+  keep_warm?: "off" | "hours" | "always" | "auto" | "tool_waits";
   hours?: { from: string; to: string; tz: string };
 };
 

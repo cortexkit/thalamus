@@ -295,6 +295,26 @@ test("cache_answers_the_runs_policy_as_a_fresh_copy_and_null_otherwise", () => {
   assert.equal(handle.cache(), null, "a detached head answers none");
 });
 
+test("tool_wait_names_the_oldest_running_plan_tool_call_and_null_for_none_a_detached_head_or_a_fork", () => {
+  let wait: { since: number } | null = null;
+  let current: Pick<HeadSession, "connection"> | undefined = { connection: fake<HeadSession["connection"]>({ async routing() { return {}; } }) };
+  installRouting({
+    session: (id) => (id === "attached" ? current : undefined),
+    toolWait: (id) => (id === "attached" ? wait : null),
+    fork: (id) => (id === "pi-fork" ? { head: "attached", connection: current!.connection, turnNotes: [] } : undefined),
+  });
+  const handle = routing("attached")!;
+  assert.equal(handle.tool_wait(), null, "no call runs");
+  wait = { since: 1_000 };
+  const read = handle.tool_wait()!;
+  assert.deepEqual(read, { since: 1_000 });
+  read.since = 0;
+  assert.deepEqual(handle.tool_wait(), { since: 1_000 }, "a caller's edit never reaches the next read");
+  assert.equal(routing("pi-fork")!.tool_wait(), null, "a fork warms nothing of the head's");
+  current = undefined;
+  assert.equal(handle.tool_wait(), null, "a detached head answers none");
+});
+
 // Through the real connector: a holder that answers every account request `503
 // recovering` (no module instance attached) makes the connector wait out an outage for
 // most routes. An account choice sits in front of the provider request, so its deadline

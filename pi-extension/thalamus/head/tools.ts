@@ -191,6 +191,9 @@ export function registerPlanTools(pi: ExtensionAPI, { session, onError = () => {
   const registered = new Map<string, string>();
   // Per session, the surface the next run uses.
   const surfaces = new Map<string | undefined, Surface>();
+  // Per session, the plan tool calls running in the module, by when each was handed over,
+  // for the routing handle's `tool_wait()` (head/routing.ts).
+  const waits = new Map<string, Set<{ since: number }>>();
   // Capture the local turn before awaiting execute. A reply that comes back after
   // agent_end must not stop a later turn, even if the surface fetch failed.
   const turns = new Map<string, { over: boolean }>();
@@ -241,6 +244,13 @@ export function registerPlanTools(pi: ExtensionAPI, { session, onError = () => {
           const cancel = () => { void current.connection.cancelTool(ids).catch(onError); };
           if (signal?.aborted) throw new Error("cancelled");
           signal?.addEventListener("abort", cancel, { once: true });
+          const wait = { since: Date.now() };
+          let calls = waits.get(sessionId);
+          if (!calls) {
+            calls = new Set();
+            waits.set(sessionId, calls);
+          }
+          calls.add(wait);
           // Whether the module's final answer came: a call that ended without one says
           // nothing about the request after it, which is taken as something waiting.
           let settled = false;
@@ -285,6 +295,8 @@ export function registerPlanTools(pi: ExtensionAPI, { session, onError = () => {
             throw error;
           } finally {
             signal?.removeEventListener("abort", cancel);
+            calls.delete(wait);
+            if (calls.size === 0 && waits.get(sessionId) === calls) waits.delete(sessionId);
             if (!settled) asks?.toolSettled(sessionId, "tool_answer_unknown");
           }
         },
@@ -455,5 +467,11 @@ export function registerPlanTools(pi: ExtensionAPI, { session, onError = () => {
     if (!surface) return undefined;
     return typeof surface.system_text === "string" ? surface.system_text : "";
   };
-  return { attached, systemText, runOver: (id: string) => turns.get(id)?.over === true };
+  // `toolWait(id)`: the start in epoch milliseconds of the session's oldest plan tool call
+  // that is running in the module, or `null` while none runs.
+  const toolWait = (id: string) => {
+    const calls = waits.get(id);
+    return calls?.size ? { since: Math.min(...[...calls].map((call) => call.since)) } : null;
+  };
+  return { attached, systemText, runOver: (id: string) => turns.get(id)?.over === true, toolWait };
 }

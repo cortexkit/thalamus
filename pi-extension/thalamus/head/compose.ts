@@ -389,7 +389,8 @@ export function registerManagedHead(pi: ExtensionAPI, {
   // OpenCode bridge plugin exposes, and read the session's turn notes and cache policy
   // there.
   const activate = () => installRouting({ session: (id) => managed.session(id), turnNotes: (id) => turnNotes.get(id) ?? [],
-    planNotes: (id) => planNotes.get(id), cache: (id) => caches.get(id), outputCap: (id) => outputCaps.get(id), fork: forks.route });
+    planNotes: (id) => planNotes.get(id), cache: (id) => caches.get(id), toolWait: (id) => tools.toolWait(id),
+    outputCap: (id) => outputCaps.get(id), fork: forks.route });
   if (!deferActivation) activate();
 
   pi.on("session_shutdown", (_event, ctx) => {

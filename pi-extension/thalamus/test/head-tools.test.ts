@@ -398,3 +398,32 @@ test("a_tool_calls_own_reply_limit_doesnt_count_an_outage", async () => {
   assert.deepEqual(cancels, [{ call_id: "c1", call_key: "s/r1/c1" }],
     "the call was cancelled by its key without waiting for the cancel reply");
 });
+
+test("tool_wait_names_a_running_plan_tool_call_until_the_module_answers_it", async () => {
+  const definitions = new Map<string, Observed>();
+  const pi = fakePi();
+  pi.registerTool = ((definition: Observed) => { definitions.set(definition.name, definition); }) as ExtensionAPI["registerTool"];
+  pi.setActiveTools = () => {};
+  pi.getActiveTools = () => ["read"];
+  const seen: ({ since: number } | null)[] = [];
+  let plan!: ReturnType<typeof registerPlanTools>;
+  const connection = fake<HeadSession["connection"]>({
+    setToolOrder: () => {},
+    tool: async () => { seen.push(plan.toolWait("s")); return { pending: true }; },
+    waitTool: async () => { seen.push(plan.toolWait("s")); return { result: { outcome: "completed", result: "done" } }; },
+    cancelTool: async () => ({ accepted: true }),
+    outageMs: () => 0,
+  });
+  plan = registerPlanTools(pi, { session: () => fake<HeadSession>({ connection, initial: { surface_generation: 0, tools: [tool("read")] } }),
+    loadSchema: async () => fake({}) });
+  const ctx = { sessionManager: { getSessionId: () => "s", ...journal([reply("r1", null, ["c1"])]) }, ui: { notify() {} }, abort() {} };
+  plan.attached("s");
+  assert.equal(plan.toolWait("s"), null, "no call runs before the call");
+  const before = Date.now();
+  await definitions.get("read").execute("c1", {}, undefined, undefined, ctx);
+  assert.equal(seen.length, 2);
+  for (const wait of seen) assert.ok(wait && wait.since >= before, "the call counts while the module runs it");
+  assert.equal(seen[0]!.since, seen[1]!.since, "one wait keeps one start");
+  assert.equal(plan.toolWait("s"), null, "an answered call no longer counts");
+  assert.equal(plan.toolWait("other"), null);
+});

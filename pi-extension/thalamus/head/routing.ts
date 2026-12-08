@@ -12,7 +12,10 @@
 // user message that started their run. It also answers the cache
 // policy of the session's current run (`cache()`), as the OpenCode bridge plugin's handle
 // does (opencode2-plugin/thalamus/routing.ts): the auth plugin then takes the cache
-// lifetime and keep-warm mode from the plan rather than its own settings. And it answers
+// lifetime and keep-warm mode from the plan rather than its own settings. Like that
+// handle, it says whether a plan tool call is running (`tool_wait()`), which the auth
+// plugin reads to keep the cache warm only during a tool wait (`keep_warm: "tool_waits"`).
+// And it answers
 // the run's output cap (`max_output_tokens()`), which the plugin applies to every
 // request's `max_tokens`.
 //
@@ -55,6 +58,7 @@ export type RoutingHandle = {
   turn_notes(): TurnNote[];
   plan_notes(): { after_user_timestamp: number; texts: string[] }[];
   cache(): CachePolicy | null;
+  tool_wait(): { since: number } | null;
   max_output_tokens(): number | null;
 };
 // The accessor an auth plugin finds on the process.
@@ -171,13 +175,15 @@ export type ForkRoute = { head: string; connection: HeadConnection; turnNotes: T
 // answers the session's live turn notes as the module listed them in its answer to the
 // session's newest model request, `planNotes(id)` the session's plan notes
 // (head/plan-notes.ts), `cache(id)` the cache policy the module listed for the session's
-// current run, and `outputCap(id)` that run's output cap, or nothing. `fork(id)` answers
+// current run, `toolWait(id)` when the session's oldest running plan tool call was handed
+// to the module, and `outputCap(id)` that run's output cap, or nothing. `fork(id)` answers
 // a fork's session while its question is being asked.
-export function installRouting({ session, turnNotes = () => [], planNotes = () => undefined, cache = () => undefined, outputCap = () => undefined, fork = () => undefined }: {
+export function installRouting({ session, turnNotes = () => [], planNotes = () => undefined, cache = () => undefined, toolWait = () => null, outputCap = () => undefined, fork = () => undefined }: {
   session: (id: string) => Pick<HeadSession, "connection"> | undefined;
   turnNotes?: (id: string) => unknown;
   planNotes?: (id: string) => PlanNotes | undefined;
   cache?: (id: string) => unknown;
+  toolWait?: (id: string) => { since: number } | null;
   outputCap?: (id: string) => number | undefined;
   fork?: (id: string) => ForkRoute | undefined;
 }) {
@@ -291,6 +297,18 @@ export function installRouting({ session, turnNotes = () => [], planNotes = () =
           if (forked || !served()) return null;
           const policy = cache(sessionId);
           return validCachePolicy(policy) ? copyCachePolicy(policy) : null;
+        } catch {
+          return null;
+        }
+      },
+      // `{since}`, the start in epoch milliseconds of the oldest plan tool call of this
+      // session that the module is running, or `null` while none runs, for an unattached
+      // head, or for a fork. Read afresh each call; each call answers a fresh object.
+      tool_wait() {
+        try {
+          if (forked || !served()) return null;
+          const wait = toolWait(sessionId);
+          return wait ? { since: wait.since } : null;
         } catch {
           return null;
         }
