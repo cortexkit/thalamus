@@ -171,7 +171,8 @@ impl Runner {
         if session.owner.admits(binding) {
             return window();
         }
-        // A retract depends on the sender of this submission, not today's plan grants.
+        // A retract is authorized by the sender of this submission, not by the session's
+        // current reader grants.
         // Refuse a different caller before host catch-up; retract checks again under
         // the session lock before writing anything.
         if let Some(params) = params.filter(|_| {

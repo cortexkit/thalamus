@@ -349,10 +349,10 @@ pub(crate) fn sessions(store: &SqliteStore) -> Result<Vec<(String, String)>, cra
     })?)
 }
 
-/// Delete what Astrocyte has read of finished sessions: each row its watermark
-/// is at or past [`GRACE_MS`] after, and a session's declaration once no row of it is
-/// left. A declaration with no rows at all goes once the watermark has passed it the same
-/// way. Returns how many rows were deleted.
+/// Delete what Astrocyte has read of finished sessions: each row once the watermark is at
+/// least [`GRACE_MS`] past the row's recorded time, and a session's declaration once no row
+/// of it is left. A declaration with no rows at all goes once the watermark is at least
+/// [`GRACE_MS`] past its declaration time. Returns how many rows were deleted.
 pub(crate) fn delete_read(
     store: &SqliteStore,
     watermark_ms: u64,
