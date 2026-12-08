@@ -1779,13 +1779,13 @@ async fn a_refusal_over_the_read_bound_passes_through_whole() {
         (
             413,
             &include_bytes!(
-                "../../../test-vectors/provider-media-refusals-v1/anthropic-request-bytes-413.json"
+                "../../../test-vectors/provider-media-refusals-v2/anthropic-request-bytes-413.json"
             )[..],
         ),
         (
             400,
             &include_bytes!(
-                "../../../test-vectors/provider-media-refusals-v1/anthropic-count-400.json"
+                "../../../test-vectors/provider-media-refusals-v2/anthropic-count-400.json"
             )[..],
         ),
     ] {
@@ -1807,7 +1807,7 @@ async fn a_refusal_over_the_read_bound_passes_through_whole() {
 async fn media_400_repairs_replay_the_same_refusal_without_reaching_the_provider() {
     let rig = rig().await;
     let body =
-        include_bytes!("../../../test-vectors/provider-media-refusals-v1/anthropic-count-400.json");
+        include_bytes!("../../../test-vectors/provider-media-refusals-v2/anthropic-count-400.json");
     rig.provider
         .replies
         .lock()

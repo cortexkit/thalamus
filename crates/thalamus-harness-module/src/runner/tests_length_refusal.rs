@@ -136,7 +136,7 @@ async fn recorded_provider_media_refusal_ends_the_run_and_rides_only_media() {
     let run = f.runner.active_run_id(&key).unwrap();
     step(&f, &key, 100).await;
     let body =
-        include_str!("../../test-vectors/provider-media-refusals-v1/anthropic-count-400.json");
+        include_str!("../../test-vectors/provider-media-refusals-v2/anthropic-count-400.json");
     refuse(&f, &key, "provider rejected the request", Some(body)).await;
     let status = run_status(&f, &run).await;
     assert_eq!(status["state"], "error");

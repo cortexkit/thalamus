@@ -6,7 +6,7 @@ use cortexkit_role_compaction::media::{MediaLimit, MediaOver};
 use cortexkit_role_llm_runner::{errors::provider_codes, run::RunError};
 use serde_json::{json, Value};
 
-/// Shapes recorded by the live probes in `test-vectors/provider-media-refusals-v1`.
+/// Shapes recorded by the live probes in `test-vectors/provider-media-refusals-v2`.
 /// OpenAI Responses' error inside an HTTP 200 SSE stream does not reach this
 /// classifier. Gemini's generic 500 carries no typed evidence of a media limit.
 const RECORDED: &[(u16, Shape)] = &[
@@ -174,18 +174,18 @@ mod tests {
     #[test]
     fn only_recorded_media_refusal_shapes_override_the_provider_error() {
         let anthropic = include_bytes!(
-            "../../test-vectors/provider-media-refusals-v1/anthropic-count-400.json"
+            "../../test-vectors/provider-media-refusals-v2/anthropic-count-400.json"
         );
         let large = include_bytes!(
-            "../../test-vectors/provider-media-refusals-v1/anthropic-request-bytes-413.json"
+            "../../test-vectors/provider-media-refusals-v2/anthropic-request-bytes-413.json"
         );
         let openai = include_bytes!(
-            "../../test-vectors/provider-media-refusals-v1/openai-chat-count-400.json"
+            "../../test-vectors/provider-media-refusals-v2/openai-chat-count-400.json"
         );
         let gemini =
-            include_bytes!("../../test-vectors/provider-media-refusals-v1/gemini-count-500.json");
+            include_bytes!("../../test-vectors/provider-media-refusals-v2/gemini-count-500.json");
         let responses = include_bytes!(
-            "../../test-vectors/provider-media-refusals-v1/openai-responses-count-200.sse"
+            "../../test-vectors/provider-media-refusals-v2/openai-responses-count-200.sse"
         );
         assert!(parse(500, gemini).is_none());
         assert!(parse(200, responses).is_none());
@@ -224,5 +224,39 @@ mod tests {
             assert_eq!(wire["detail"], json!({"limit":limit}));
             assert_eq!(of_run(&wire).unwrap().limit, limit);
         }
+    }
+
+    #[test]
+    fn provider_media_refusal_fixtures_use_synthetic_trace_metadata() {
+        let anthropic: Value = serde_json::from_str(include_str!(
+            "../../test-vectors/provider-media-refusals-v2/anthropic-count-400.json"
+        ))
+        .unwrap();
+        assert!(
+            anthropic["request_id"] == "req_000000000000000000000000",
+            "the Anthropic request ID must be synthetic"
+        );
+
+        let response = include_str!(
+            "../../test-vectors/provider-media-refusals-v2/openai-responses-count-200.sse"
+        )
+        .lines()
+        .filter_map(|line| line.strip_prefix("data: "))
+        .map(|data| serde_json::from_str::<Value>(data).unwrap())
+        .find(|event| event["type"] == "response.failed")
+        .unwrap();
+        let response = &response["response"];
+        assert!(
+            response["id"] == "resp_00000000000000000000000000000000000000000000000000",
+            "the OpenAI response ID must be synthetic"
+        );
+        assert!(
+            response["created_at"] == 1_700_000_000,
+            "the OpenAI creation time must be synthetic"
+        );
+        assert!(
+            response["model"] == "sample-model",
+            "the OpenAI model must be a placeholder"
+        );
     }
 }
