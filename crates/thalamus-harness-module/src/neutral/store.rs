@@ -276,26 +276,24 @@ impl CompactionStore {
         }
     }
 
-    pub fn open(store: Arc<SqliteStore>) -> Result<Self, crate::Error> {
-        Self::open_inner(store, None)
-    }
-
-    /// Open with an authoritative floor lookup. The startup pass restores missing
-    /// floors before the store is returned to the runner.
+    /// Open with the import records' starting part numbers (`Views::import_tag_floor`).
+    /// Before any session serves, restore missing floors only for the sessions named by
+    /// `sessions_with_floors`.
     pub fn open_with_number_floor(
         store: Arc<SqliteStore>,
+        sessions_with_floors: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<Vec<String>>,
         number_floor: impl Fn(&rusqlite::Connection, &str) -> rusqlite::Result<Option<u64>>
             + Send
             + Sync
             + 'static,
     ) -> Result<Self, crate::Error> {
-        Self::open_inner(store, Some(Box::new(number_floor)))
+        let mut opened = Self::open(store)?;
+        opened.restore_number_floors_at_open(sessions_with_floors, &number_floor)?;
+        opened.number_floor = Some(Box::new(number_floor));
+        Ok(opened)
     }
 
-    fn open_inner(
-        store: Arc<SqliteStore>,
-        number_floor: Option<Box<NumberFloor>>,
-    ) -> Result<Self, crate::Error> {
+    pub fn open(store: Arc<SqliteStore>) -> Result<Self, crate::Error> {
         crate::store_schema::migrate_main(&store)?;
         // The sessions whose views skip one part's replaces of their applied view, counted
         // once at the start over the views themselves: few sessions hold views, so one read
@@ -310,41 +308,49 @@ impl CompactionStore {
             let rows = query.query_map([], |row| row.get::<_, String>(0))?;
             rows.collect::<rusqlite::Result<HashSet<String>>>()
         })?;
-        let opened = Self {
+        Ok(Self {
             store,
-            number_floor,
+            number_floor: None,
             views: Mutex::default(),
             skipped: Mutex::new(skipped),
             #[cfg(test)]
             parses: std::sync::atomic::AtomicUsize::new(0),
-        };
-        opened.restore_number_floors_at_open()?;
-        Ok(opened)
+        })
     }
 
-    fn restore_number_floors_at_open(&self) -> Result<(), crate::Error> {
-        if self.number_floor.is_none() {
-            return Ok(());
-        }
-        let sessions = self.store.with_read(|conn| {
-            let mut query = conn.prepare(
-                "SELECT session_ref FROM runner_compaction_session
-                 WHERE json_valid(views) AND json_extract(views, '$.import_tag_floor') IS NULL
-                 UNION ALL
-                 SELECT s.session_ref FROM harness_runner_session s
-                 WHERE NOT EXISTS (SELECT 1 FROM runner_compaction_session v WHERE v.session_ref=s.session_ref)",
+    fn restore_number_floors_at_open(
+        &self,
+        sessions_with_floors: impl FnOnce(&rusqlite::Connection) -> rusqlite::Result<Vec<String>>,
+        source: &NumberFloor,
+    ) -> Result<(), crate::Error> {
+        let floors = self.store.with_read(|conn| {
+            let candidates = sessions_with_floors(conn)?;
+            let mut missing = conn.prepare_cached(
+                "SELECT CASE WHEN json_valid(views) THEN json_extract(views, '$.import_tag_floor') IS NULL
+                 ELSE 0 END FROM runner_compaction_session WHERE session_ref=?1",
             )?;
-            let rows = query.query_map([], |row| row.get::<_, String>(0))?;
-            rows.collect::<rusqlite::Result<Vec<String>>>()
+            let mut floors = Vec::new();
+            for session_ref in candidates {
+                let needs_floor = missing
+                    .query_row([&session_ref], |row| row.get::<_, bool>(0))
+                    .optional()?
+                    .unwrap_or(true);
+                if !needs_floor {
+                    continue;
+                }
+                if let Some(floor) = source(conn, &session_ref)? {
+                    floors.push((session_ref, floor));
+                }
+            }
+            Ok(floors)
         })?;
-        for session_ref in sessions {
-            self.restore_number_floor(&session_ref)?;
-        }
-        Ok(())
+        self.write_number_floors(
+            floors
+                .iter()
+                .map(|(session, floor)| (session.as_str(), *floor)),
+        )
     }
 
-    /// Restore the field an older build can drop on rewrite. Patch only the floor so
-    /// other fields, including legacy requests, are kept until their normal migration.
     fn restore_number_floor(&self, session_ref: &str) -> Result<Option<u64>, crate::Error> {
         let Some(source) = &self.number_floor else {
             return Ok(None);
@@ -352,20 +358,35 @@ impl CompactionStore {
         let Some(floor) = self.store.with_read(|conn| source(conn, session_ref))? else {
             return Ok(None);
         };
+        self.write_number_floors([(session_ref, floor)])?;
+        Ok(Some(floor))
+    }
+
+    /// Write the floor only when it is missing, without changing other stored fields.
+    fn write_number_floors<'a>(
+        &self,
+        floors: impl IntoIterator<Item = (&'a str, u64)>,
+    ) -> Result<(), crate::Error> {
+        let mut floors = floors.into_iter().peekable();
+        if floors.peek().is_none() {
+            return Ok(());
+        }
         let outbox = serde_json::to_string(&Outbox::default())?;
         let setup = serde_json::to_string(&SetupState::default())?;
         self.store.with_conn_fenced(|tx| {
-            tx.execute(
+            let mut write = tx.prepare_cached(
                 "INSERT INTO runner_compaction_session(session_ref,views,outbox,setup)
                  VALUES (?1,json_object('import_tag_floor',json(?2)),?3,?4)
                  ON CONFLICT(session_ref) DO UPDATE
                  SET views=json_set(views,'$.import_tag_floor',json(?2))
                  WHERE json_extract(views,'$.import_tag_floor') IS NULL",
-                params![session_ref, floor.to_string(), outbox, setup],
             )?;
+            for (session_ref, floor) in floors {
+                write.execute(params![session_ref, floor.to_string(), outbox, setup])?;
+            }
             Ok(())
         })?;
-        Ok(Some(floor))
+        Ok(())
     }
 
     #[cfg(test)]
@@ -450,13 +471,6 @@ impl CompactionStore {
                 views: Arc::new(views),
                 legacy_requests,
             });
-        } else if let Some(cached) = cache
-            .as_mut()
-            .filter(|cached| cached.views.import_tag_floor.is_none())
-        {
-            if let Some(floor) = self.restore_number_floor(session_ref)? {
-                Arc::make_mut(&mut cached.views).import_tag_floor = Some(floor);
-            }
         }
         let cached = cache.as_ref().expect("cached views");
         let views = cached.views.clone();

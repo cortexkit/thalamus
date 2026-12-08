@@ -24,9 +24,21 @@ fn a_missing_number_floor_is_restored_on_open_before_loading_views() {
     )).unwrap();
     drop(previous);
 
-    let opened = CompactionStore::open_with_number_floor(store.clone(), |_, session| {
-        Ok(matches!(session, "missing" | "has_floor").then_some(90))
-    })
+    let opened = CompactionStore::open_with_number_floor(
+        store.clone(),
+        |conn| {
+            assert!(!conn.is_autocommit());
+            Ok(vec!["missing".into(), "has_floor".into()])
+        },
+        |conn, session| {
+            if session == "ordinary" {
+                return Ok(None);
+            }
+            assert_eq!(session, "missing", "a stored floor needs no lookup");
+            assert!(!conn.is_autocommit());
+            Ok(Some(90))
+        },
+    )
     .unwrap();
     let serialized = |session| {
         store
@@ -58,19 +70,54 @@ fn a_missing_number_floor_is_restored_on_open_before_loading_views() {
 }
 
 #[test]
-fn loading_cached_views_restores_a_newly_available_number_floor_to_disk() {
-    use std::sync::atomic::{AtomicBool, Ordering};
+fn ordinary_views_do_not_check_for_floors_at_open_or_on_cache_hits() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     let dir = tempfile::tempdir().unwrap();
     let (store, _ledger) = crate::tests::open(&dir.path().join("store.db"));
-    let available = Arc::new(AtomicBool::new(false));
-    let source = available.clone();
-    let opened = CompactionStore::open_with_number_floor(store.clone(), move |_, session| {
-        Ok((session == "s1" && source.load(Ordering::Relaxed)).then_some(0))
-    })
+    let previous = CompactionStore::open(store.clone()).unwrap();
+    previous.put("ordinary", &Stored::default()).unwrap();
+    store.with_conn(|conn| conn.execute(
+        "INSERT INTO harness_runner_session(session_ref,record,updated_at) VALUES('no_views','{}',0)",
+        [],
+    )).unwrap();
+    drop(previous);
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = calls.clone();
+    let opened = CompactionStore::open_with_number_floor(
+        store,
+        |_| Ok(Vec::new()),
+        move |_, _| {
+            counted.fetch_add(1, Ordering::Relaxed);
+            Ok(None)
+        },
+    )
     .unwrap();
-    assert_eq!(opened.load("s1").unwrap().views.import_tag_floor, None);
-    available.store(true, Ordering::Relaxed);
+    let sessions = crate::neutral::session::Compaction::new(opened);
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    for session in ["ordinary", "no_views"] {
+        let before = calls.load(Ordering::Relaxed);
+        assert_eq!(sessions.views(session).unwrap().import_tag_floor, None);
+        let after = calls.load(Ordering::Relaxed);
+        assert_eq!(after, before + 1);
+        for _ in 0..3 {
+            assert_eq!(sessions.views(session).unwrap().import_tag_floor, None);
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), after);
+    }
+}
+
+#[test]
+fn loading_uncached_views_restores_the_number_floor_to_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _ledger) = crate::tests::open(&dir.path().join("store.db"));
+    let opened = CompactionStore::open_with_number_floor(
+        store.clone(),
+        |_| Ok(Vec::new()),
+        |_, session| Ok((session == "s1").then_some(0)),
+    )
+    .unwrap();
     assert_eq!(opened.load("s1").unwrap().views.import_tag_floor, Some(0));
     drop(opened);
     let reopened_without_source = CompactionStore::open(store).unwrap();
