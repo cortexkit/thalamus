@@ -653,8 +653,8 @@ pub(super) async fn fetch_with_refetch(
             );
         }
         let answer = fetched.catalog;
-        // Which version of each tool the provider served, so a definition that looks stale
-        // on a head can be traced to the answer it came from.
+        // Which version of each tool the provider served, so a session's tool definition
+        // that looks stale can be traced to the catalog answer it came from.
         let served: Value = answer
             .tools
             .iter()
