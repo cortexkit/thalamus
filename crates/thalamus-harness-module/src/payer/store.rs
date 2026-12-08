@@ -8,8 +8,12 @@
 //! namespace's migrations; a build that predates this store never opens the file.
 use super::report::Row;
 use cortexkit_store::{Isolation, Migration, SqliteStore, StorageBackend, StorageDescriptor};
-use rusqlite::{params, OptionalExtension, Transaction};
-use std::{path::Path, sync::Arc};
+use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+    sync::Arc,
+};
 use thalamus_high_water::{HighWater, Scrub};
 
 pub(crate) const NAMESPACE: &str = "payer";
@@ -331,6 +335,7 @@ pub(crate) fn newest_billed(
 }
 
 /// Every session the store holds rows or a declaration for.
+#[cfg(test)]
 pub(crate) fn sessions(store: &SqliteStore) -> Result<Vec<(String, String)>, crate::Error> {
     Ok(store.with_read(|conn| {
         let mut query = conn.prepare(
@@ -344,36 +349,104 @@ pub(crate) fn sessions(store: &SqliteStore) -> Result<Vec<(String, String)>, cra
     })?)
 }
 
-/// Delete what Astrocyte has read of the finished sessions `done`: each row its watermark
+/// Delete what Astrocyte has read of finished sessions: each row its watermark
 /// is at or past [`GRACE_MS`] after, and a session's declaration once no row of it is
 /// left. A declaration with no rows at all goes once the watermark has passed it the same
 /// way. Returns how many rows were deleted.
 pub(crate) fn delete_read(
     store: &SqliteStore,
-    done: &[(String, String)],
     watermark_ms: u64,
+    done: impl Fn(&str, &str) -> bool,
 ) -> Result<usize, crate::Error> {
-    if done.is_empty() {
+    let Some(bound) = watermark_ms.checked_sub(GRACE_MS) else {
+        return Ok(0);
+    };
+    let bound = i64::try_from(bound).unwrap_or(i64::MAX);
+    // Test on a reader so a sweep with nothing to delete never opens a write transaction.
+    if store.with_read(|conn| Ok(read_plan(conn, bound, &done, true)?.is_empty()))? {
         return Ok(0);
     }
-    let bound = i64::try_from(watermark_ms.saturating_sub(GRACE_MS)).unwrap_or(i64::MAX);
-    let read_through = watermark_ms >= GRACE_MS;
     Ok(store.with_conn_fenced(|tx| {
-        let mut deleted = 0;
-        if !read_through {
-            return Ok(0);
-        }
-        for (harness, session) in done {
-            deleted += tx.execute(
-                "DELETE FROM payer_record WHERE harness=?1 AND session=?2 AND recorded_at_ms<=?3",
-                params![harness, session, bound],
-            )?;
+        // A writer could have added rows after the probe. Classify them under the same
+        // fence as the deletes, then address both tables by their primary keys.
+        let plan = read_plan(tx, bound, &done, false)?;
+        let deleted = if plan.records.is_empty() {
+            0
+        } else {
             tx.execute(
-                "DELETE FROM payer_session WHERE harness=?1 AND session=?2 AND declared_at_ms<=?3
-                 AND NOT EXISTS(SELECT 1 FROM payer_record WHERE harness=?1 AND session=?2)",
-                params![harness, session, bound],
+                "DELETE FROM payer_record WHERE seq IN (SELECT value FROM json_each(?1))",
+                [serde_json::to_string(&plan.records).expect("record keys serialize")],
+            )?
+        };
+        let declarations: Vec<_> = plan
+            .declarations
+            .iter()
+            .flat_map(|(harness, sessions)| sessions.iter().map(move |session| (harness, session)))
+            .collect();
+        if !declarations.is_empty() {
+            tx.execute(
+                "DELETE FROM payer_session WHERE (harness, session) IN
+                 (SELECT value->>0, value->>1 FROM json_each(?1))",
+                [serde_json::to_string(&declarations).expect("declaration keys serialize")],
             )?;
         }
         Ok(deleted)
     })?)
+}
+
+#[derive(Default)]
+struct ReadPlan {
+    records: Vec<i64>,
+    declarations: HashMap<String, HashSet<String>>,
+}
+
+impl ReadPlan {
+    fn is_empty(&self) -> bool {
+        self.records.is_empty() && self.declarations.values().all(HashSet::is_empty)
+    }
+}
+
+/// Classify a snapshot in one scan of the records. Begin with the declarations old enough
+/// to delete, then take out each one that still has a row left after the planned deletes.
+/// The read-only probe can stop as soon as it finds a deletable record.
+fn read_plan(
+    conn: &Connection,
+    bound: i64,
+    done: &impl Fn(&str, &str) -> bool,
+    probe: bool,
+) -> rusqlite::Result<ReadPlan> {
+    let mut plan = ReadPlan::default();
+    let mut declare =
+        conn.prepare("SELECT harness, session FROM payer_session WHERE declared_at_ms <= ?1")?;
+    let mut declarations = declare.query([bound])?;
+    while let Some(row) = declarations.next()? {
+        let harness: String = row.get(0)?;
+        let session: String = row.get(1)?;
+        if done(&harness, &session) {
+            plan.declarations
+                .entry(harness)
+                .or_default()
+                .insert(session);
+        }
+    }
+
+    // Newer rows can only affect the plan if they keep a declaration alive.
+    let mut select = conn.prepare(
+        "SELECT seq, harness, session, recorded_at_ms <= ?1 FROM payer_record
+         WHERE recorded_at_ms <= ?1 OR ?2",
+    )?;
+    let mut records = select.query(params![bound, !plan.declarations.is_empty()])?;
+    while let Some(row) = records.next()? {
+        let harness: String = row.get(1)?;
+        let session: String = row.get(2)?;
+        if row.get::<_, bool>(3)? && done(&harness, &session) {
+            plan.records.push(row.get(0)?);
+            if probe {
+                return Ok(plan);
+            }
+        } else if let Some(sessions) = plan.declarations.get_mut(&harness) {
+            sessions.remove(&session);
+        }
+    }
+    Ok(plan)
 }

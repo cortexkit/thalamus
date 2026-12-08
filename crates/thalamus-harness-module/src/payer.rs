@@ -19,7 +19,7 @@
 use cortexkit_store::SqliteStore;
 use serde_json::Value;
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc, Mutex,
@@ -464,15 +464,17 @@ impl Payer {
             .0
     }
 
-    /// Whether the session `(harness, session)` the payer store holds is finished: the
-    /// runner's record of it ended, or the runner no longer holds a record of it.
-    fn done(&self, harness: &str, session: &str) -> bool {
+    /// One snapshot of the live sessions. A host session is finished only if every
+    /// runner reference to it ended, or the runner has no reference to it.
+    fn live_sessions(&self) -> HashMap<&'static str, HashSet<String>> {
         let sessions = self.sessions.lock().unwrap_or_else(|p| p.into_inner());
-        let mut found = sessions
-            .values()
-            .filter(|known| known.harness == harness && known.session == session)
-            .peekable();
-        found.peek().is_none() || found.all(|known| known.done)
+        let mut live = HashMap::<_, HashSet<_>>::new();
+        for known in sessions.values().filter(|known| !known.done) {
+            live.entry(known.harness)
+                .or_default()
+                .insert(known.session.clone());
+        }
+        live
     }
 
     /// Astrocyte's read watermark, asked at most once per [`WATERMARK_REUSE_MS`].
@@ -515,18 +517,18 @@ impl Payer {
     }
 
     /// Delete what Astrocyte has read of finished sessions ([`store::delete_read`]).
-    pub(crate) async fn sweep(&self) -> Result<usize, crate::Error> {
-        let done: Vec<(String, String)> = store::sessions(&self.store)?
-            .into_iter()
-            .filter(|(harness, session)| self.done(harness, session))
-            .collect();
-        if done.is_empty() {
-            return Ok(0);
-        }
+    pub(crate) async fn sweep(self: &Arc<Self>) -> Result<usize, crate::Error> {
         let Some(watermark) = self.watermark().await else {
             return Ok(0);
         };
-        store::delete_read(&self.store, &done, watermark)
+        let payer = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let live = payer.live_sessions();
+            store::delete_read(&payer.store, watermark, |harness, session| {
+                !live.get(harness).is_some_and(|ids| ids.contains(session))
+            })
+        })
+        .await?
     }
 }
 

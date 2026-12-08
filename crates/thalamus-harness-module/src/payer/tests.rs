@@ -922,17 +922,17 @@ fn rows_of_done_sessions_go_only_once_the_watermark_passes_them() {
     store::insert(&db, &high_water, &[row("a", "ses_done")], 1_000).unwrap();
     store::insert(&db, &high_water, &[row("b", "ses_done")], 2_000).unwrap();
     store::insert(&db, &high_water, &[row("c", "ses_live")], 1_000).unwrap();
-    let done = vec![("opencode".to_owned(), "ses_done".to_owned())];
-    assert_eq!(store::delete_read(&db, &done, 1_000 + 59_999).unwrap(), 0);
+    let done = |harness: &str, session: &str| harness == "opencode" && session == "ses_done";
+    assert_eq!(store::delete_read(&db, 1_000 + 59_999, done).unwrap(), 0);
     assert_eq!(count(&db, "payer_record"), 3);
-    assert_eq!(store::delete_read(&db, &done, 1_000 + 60_000).unwrap(), 1);
+    assert_eq!(store::delete_read(&db, 1_000 + 60_000, done).unwrap(), 1);
     assert_eq!(count(&db, "payer_record"), 2);
     assert_eq!(
         count(&db, "payer_session"),
         2,
         "the declaration stays while a row does"
     );
-    assert_eq!(store::delete_read(&db, &done, u64::MAX / 2).unwrap(), 1);
+    assert_eq!(store::delete_read(&db, u64::MAX / 2, done).unwrap(), 1);
     assert_eq!(
         count(&db, "payer_record"),
         1,
@@ -943,6 +943,67 @@ fn rows_of_done_sessions_go_only_once_the_watermark_passes_them() {
         1,
         "the finished session's declaration goes with its last row"
     );
+}
+
+#[test]
+fn a_done_declaration_without_rows_waits_for_its_own_grace_period() {
+    let dir = tempfile::tempdir().unwrap();
+    let (db, high_water) = payer_in(dir.path());
+    let done = |_: &str, _: &str| true;
+    store::declare(&db, "opencode", "empty", None, 0).unwrap();
+    store::declare(&db, "opencode", "newer", None, 500).unwrap();
+    store::insert(&db, &high_water, &[row("a", "newer")], 0).unwrap();
+
+    assert_eq!(
+        store::delete_read(&db, store::GRACE_MS - 1, done).unwrap(),
+        0
+    );
+    assert_eq!(count(&db, "payer_session"), 2);
+    assert_eq!(count(&db, "payer_record"), 1);
+    assert_eq!(store::delete_read(&db, store::GRACE_MS, done).unwrap(), 1);
+    assert_eq!(
+        store::sessions(&db).unwrap(),
+        [("opencode".to_owned(), "newer".to_owned())]
+    );
+    assert_eq!(
+        store::delete_read(&db, store::GRACE_MS + 500, done).unwrap(),
+        0
+    );
+    assert_eq!(count(&db, "payer_session"), 0);
+}
+
+#[test]
+fn a_noop_payer_sweep_never_uses_the_writer() {
+    use rusqlite::trace::{TraceEvent, TraceEventCodes};
+    use std::cell::Cell;
+
+    thread_local! {
+        static WRITER_STATEMENTS: Cell<usize> = const { Cell::new(0) };
+    }
+    fn trace(event: TraceEvent<'_>) {
+        if matches!(event, TraceEvent::Profile(..)) {
+            WRITER_STATEMENTS.set(WRITER_STATEMENTS.get() + 1);
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let (db, high_water) = payer_in(dir.path());
+    store::insert(&db, &high_water, &[row("a", "ses_done")], 1_000).unwrap();
+    db.with_conn_mut(|conn| conn.trace_v2(TraceEventCodes::SQLITE_TRACE_PROFILE, Some(trace)))
+        .unwrap();
+
+    let done = |_: &str, _: &str| true;
+    WRITER_STATEMENTS.set(0);
+    assert_eq!(
+        store::delete_read(&db, store::GRACE_MS + 999, done).unwrap(),
+        0
+    );
+    assert_eq!(WRITER_STATEMENTS.get(), 0);
+    assert_eq!(
+        store::delete_read(&db, store::GRACE_MS + 1_000, done).unwrap(),
+        1
+    );
+    assert!(WRITER_STATEMENTS.get() > 0, "the writer trace is installed");
 }
 
 /// Astrocyte answering `watermark.get` with whatever `answer` holds.
@@ -961,6 +1022,99 @@ impl crate::compaction::client::Transport for Astrocyte {
     }
 }
 
+#[tokio::test]
+#[ignore = "times sweeps of a large payer store; run alone with --nocapture"]
+async fn payer_sweep_cost_at_300k_records() {
+    const SESSIONS: i64 = 2_842;
+    const RECORDS: i64 = 298_661;
+    const LIVE: i64 = 42;
+    const WRITTEN_AT: u64 = 1_000_000;
+    let dir = tempfile::tempdir().unwrap();
+    let (db, high_water) = payer_in(dir.path());
+    let astrocyte = Arc::new(Astrocyte {
+        answer: Mutex::new(json!({"watermark_ms": WRITTEN_AT - 1})),
+    });
+    let payer = Arc::new(Payer::with(
+        db.clone(),
+        high_water,
+        Some(astrocyte.clone()),
+        Box::new(|| WRITTEN_AT),
+        Default::default(),
+    ));
+    let harness = |n| match n {
+        0..=2530 => "opencode",
+        2531..=2750 => "claude-code",
+        _ => "pi",
+    };
+    db.with_conn_fenced(|tx| {
+        let mut declare = tx.prepare("INSERT INTO payer_session VALUES (?1, ?2, ?3, ?4)")?;
+        let mut insert = tx.prepare(
+            "INSERT INTO payer_record(attempt_id, harness, session, request_kind, step_ref,
+             recorded_at_ms, provider, model, charge_basis, auth_selection, account_ref,
+             outcome, provider_request_id, provider_response_id, usage_json)
+             VALUES (?1, ?2, ?3, 'main', ?4, ?5, 'example-provider', 'example-model',
+             'subscription', 'credential', 'example-account-reference', 'ok', ?1, ?1, ?6)",
+        )?;
+        let usage = json!({
+            "input_tokens": 2400, "output_tokens": 200, "cache_read_input_tokens": 2100,
+            "cache_creation_input_tokens": 0, "reasoning_output_tokens": 90,
+        })
+        .to_string();
+        for n in 0..SESSIONS {
+            let session = format!("ses-{n:032x}");
+            let harness = harness(n);
+            payer.sessions.lock().unwrap().insert(
+                format!("ref-{n}"),
+                Known {
+                    harness,
+                    session: session.clone(),
+                    owner: None,
+                    done: n >= LIVE,
+                    declared: true,
+                },
+            );
+            declare.execute(rusqlite::params![
+                harness,
+                session,
+                crate::MODULE_ID,
+                WRITTEN_AT as i64
+            ])?;
+        }
+        for n in 0..RECORDS {
+            let session = n % SESSIONS;
+            insert.execute(rusqlite::params![
+                format!("req-{n:032x}"),
+                harness(session),
+                format!("ses-{session:032x}"),
+                format!("step-{n:024x}"),
+                WRITTEN_AT as i64,
+                usage,
+            ])?;
+        }
+        Ok(())
+    })
+    .unwrap();
+
+    for (label, watermark, expected) in [
+        ("behind", WRITTEN_AT - 1, 0),
+        (
+            "past",
+            WRITTEN_AT + store::GRACE_MS + 1,
+            RECORDS - (RECORDS / SESSIONS) * LIVE - (RECORDS % SESSIONS).min(LIVE),
+        ),
+    ] {
+        *astrocyte.answer.lock().unwrap() = json!({"watermark_ms": watermark});
+        payer.forget_watermark().await;
+        let started = std::time::Instant::now();
+        let deleted = payer.sweep().await.unwrap();
+        eprintln!(
+            "payer sweep watermark {label}: {:?} ({deleted} rows deleted)",
+            started.elapsed()
+        );
+        assert_eq!(deleted as i64, expected);
+    }
+}
+
 /// The sweep deletes only sessions the runner says are done (or no longer records), and
 /// only past the watermark Astrocyte answers.
 #[tokio::test]
@@ -970,13 +1124,13 @@ async fn the_sweep_asks_astrocyte_and_keeps_live_sessions() {
     let astrocyte = Arc::new(Astrocyte {
         answer: std::sync::Mutex::new(json!({"watermark_ms": null})),
     });
-    let payer = Payer::with(
+    let payer = Arc::new(Payer::with(
         db.clone(),
         high_water,
         Some(astrocyte.clone()),
         Box::new(|| 0),
         [CLAUDE_CODE].into(),
-    );
+    ));
     let live = json!({"harness": "opencode2", "host": {"native_id": "ses_live"},
         "owner": {"principal": "direct"}});
     let mut ended = json!({"harness": "opencode2", "host": {"native_id": "ses_done"},
@@ -985,6 +1139,9 @@ async fn the_sweep_asks_astrocyte_and_keeps_live_sessions() {
     payer.observe("done", &ended);
     ended["ended_reason"] = json!("deleted");
     payer.observe("done", &ended);
+    let mut ended_alias = live;
+    ended_alias["expired_at"] = json!(1);
+    payer.observe("ended_alias_of_live", &ended_alias);
     payer
         .insert(&[
             row("a", "ses_live"),
@@ -1008,6 +1165,47 @@ async fn the_sweep_asks_astrocyte_and_keeps_live_sessions() {
         })
         .unwrap();
     assert_eq!(left, ["ses_live"]);
+}
+
+#[test]
+fn payer_sweep_yields_while_the_blocking_pool_is_occupied() {
+    use std::{future::Future, sync::mpsc, task};
+
+    let dir = tempfile::tempdir().unwrap();
+    let payer = Payer::open(
+        dir.path(),
+        Some(Arc::new(Astrocyte {
+            answer: Mutex::new(json!({"watermark_ms": u64::MAX})),
+        })),
+    )
+    .unwrap();
+    payer.insert(&[row("a", "ses_gone")]).unwrap();
+
+    tokio::runtime::Builder::new_current_thread()
+        .max_blocking_threads(1)
+        .enable_time()
+        .build()
+        .unwrap()
+        .block_on(async {
+            // Hold the only blocking slot across a poll. Inline SQLite would finish
+            // the sweep even though a blocking task cannot run yet.
+            let (release, held) = mpsc::channel::<()>();
+            let (started, ready) = tokio::sync::oneshot::channel();
+            let worker = tokio::task::spawn_blocking(move || {
+                started.send(()).unwrap();
+                let _ = held.recv();
+            });
+            ready.await.unwrap();
+
+            let mut sweep = std::pin::pin!(payer.sweep());
+            let polled = sweep
+                .as_mut()
+                .poll(&mut task::Context::from_waker(task::Waker::noop()));
+            drop(release);
+            worker.await.unwrap();
+            assert!(polled.is_pending(), "the sweep ran SQLite inline");
+            assert_eq!(sweep.await.unwrap(), 1);
+        });
 }
 
 #[test]

@@ -1132,6 +1132,8 @@ LOCAL_HOST_BINARY = {
 # Tests that print release-mode timing and write-volume samples, not pass/fail
 # correctness claims. Running them in CI's debug build would measure a different workload.
 LOCAL_BENCHMARKS = {
+    # One payer sweep with the watermark behind and past a large payer store.
+    "thalamus-harness-module payer::tests::payer_sweep_cost_at_300k_records",
     # The module's process CPU per Pi model step at 1,000 and 150,000 journal entries,
     # in release mode with --nocapture: the per-step cost a compaction runner must keep
     # flat as a session grows.
