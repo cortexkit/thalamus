@@ -6,7 +6,7 @@ use crate::{host_db, runner::host::ServerRole};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-pub(super) fn location() -> Option<PathBuf> {
+pub(in crate::runner::import) fn location() -> Option<PathBuf> {
     Some(source_root("XDG_DATA_HOME", Path::new(".local/share"))?.join("opencode/opencode.db"))
 }
 
@@ -38,7 +38,7 @@ pub(super) fn list(
     }
 }
 
-fn is_own_database(path: &Path, root: &Path) -> bool {
+pub(in crate::runner::import) fn is_own_database(path: &Path, root: &Path) -> bool {
     [ServerRole::Heads, ServerRole::Workers]
         .into_iter()
         .any(|role| {

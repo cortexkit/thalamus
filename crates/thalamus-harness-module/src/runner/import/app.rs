@@ -158,6 +158,8 @@ pub(crate) fn decode(bytes: &[u8]) -> Result<Validated, Refusal> {
         Request::Install(params) => {
             required(&params.request_key, "request_key")?;
             required(&params.import_id, "import_id")?;
+            crate::sqlite_integer::sql_i64(params.tag_floor)
+                .map_err(|_| Refusal::invalid("tag_floor"))?;
         }
         Request::InstallView(params) => {
             required(&params.request_key, "request_key")?;

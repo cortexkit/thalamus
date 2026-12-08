@@ -100,6 +100,65 @@ impl MoveHosts for Adapters {
         Ok(())
     }
 
+    fn hydrate_opencode(&self, message: &str, parts: &[String]) -> Result<String, crate::Error> {
+        opencode2::split_parts::hydrate(message, parts)
+    }
+
+    async fn opencode_session_exists(&self, native: &str) -> Result<bool, Refusal> {
+        if !self.has_opencode2() {
+            return Err(import_unavailable("OpenCode 2 is not configured"));
+        }
+        let client = self
+            .opencode2()
+            .client()
+            .await
+            .map_err(import_unavailable)?;
+        client
+            .session(native)
+            .await
+            .map(|row| row.is_some())
+            .map_err(import_unavailable)
+    }
+
+    async fn install_opencode(&self, native: &str, body: File, bytes: u64) -> Result<(), Refusal> {
+        if !self.has_opencode2() {
+            return Err(import_unavailable("OpenCode 2 is not configured"));
+        }
+        let client = self
+            .opencode2()
+            .client()
+            .await
+            .map_err(import_unavailable)?;
+        let info = client
+            .session_import_file(body, bytes)
+            .await
+            .map_err(import_unavailable)?;
+        if info["id"] != native {
+            return Err(import_unavailable(
+                "OpenCode 2 did not publish the imported session",
+            ));
+        }
+        Ok(())
+    }
+
+    fn import_pi_path(&self, data: &Path, reference: &str) -> std::io::Result<PathBuf> {
+        #[cfg(any(unix, windows))]
+        return crate::pi_hosted::sessions::plan_paths(data, reference)
+            .map(|paths| paths.session_file);
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (data, reference);
+            Err(std::io::ErrorKind::Unsupported.into())
+        }
+    }
+
+    fn import_pi_rows(&self, path: &Path, native: &str) -> Result<Vec<Value>, String> {
+        thalamus_harness_pi::content::Journal::new(path, native)
+            .path()
+            .map(|rows| rows.into_iter().map(|row| row.entry).collect())
+            .map_err(|error| error.to_string())
+    }
+
     async fn copy_opencode_scenario(
         &self,
         source: Option<&ContentLocator>,
@@ -188,6 +247,10 @@ fn occupied() -> Refusal {
 
 fn unavailable(error: impl std::fmt::Display) -> Refusal {
     Refusal::new("unavailable", &error.to_string(), None)
+}
+
+fn import_unavailable(error: impl std::fmt::Display) -> Refusal {
+    Refusal::new("host_unavailable", &error.to_string(), None)
 }
 
 async fn check_tail(client: &Client, target: &OpenCodeMove<'_>) -> Result<(), Refusal> {

@@ -9,7 +9,7 @@ use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
-use thalamus_harness_pi::session_file::read_header;
+pub(in crate::runner::import) use thalamus_harness_pi::session_file::read_header;
 
 const ENTRY_TYPES: [&str; 11] = [
     "message",
@@ -25,7 +25,7 @@ const ENTRY_TYPES: [&str; 11] = [
     "session_info",
 ];
 
-pub(super) fn location() -> Option<PathBuf> {
+pub(in crate::runner::import) fn location() -> Option<PathBuf> {
     Some(source_root("PI_CODING_AGENT_DIR", Path::new(".pi/agent"))?.join("sessions"))
 }
 
@@ -90,6 +90,22 @@ fn discover(folders: fs::ReadDir) -> io::Result<(HashMap<String, Candidate>, usi
         }
     }
     Ok((candidates, skipped))
+}
+
+pub(in crate::runner::import) fn install_candidate(
+    folders: fs::ReadDir,
+    id: &str,
+) -> io::Result<Option<Result<PathBuf, Unsupported>>> {
+    let (mut candidates, _) = discover(folders)?;
+    Ok(candidates.remove(id).map(|candidate| {
+        if let Some(unsupported) = candidate.row.unsupported {
+            Err(unsupported)
+        } else if candidate.version == Some(3) && candidate.size.is_none() {
+            Err(Unsupported::whole_session(Code::Unreadable))
+        } else {
+            Ok(candidate.path)
+        }
+    }))
 }
 
 struct Candidate {

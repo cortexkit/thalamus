@@ -7,9 +7,9 @@ use std::cmp::Reverse;
 use std::path::{Path, PathBuf};
 
 #[path = "list_opencode2.rs"]
-mod opencode2;
+pub(super) mod opencode2;
 #[path = "list_pi.rs"]
-mod pi;
+pub(super) mod pi;
 
 pub(crate) use opencode2::classify as classify_opencode2;
 pub(crate) use pi::classify as classify_pi;

@@ -42,6 +42,61 @@ pub(crate) fn stage_translation(tx: &Transaction<'_>, seed: Translation<'_>) -> 
     apply(tx, &serde_json::to_vec(&snapshot)?)
 }
 
+/// Stage an empty runner line. The installed host history is indexed by normal intake.
+pub(crate) fn stage_import(
+    tx: &Transaction<'_>,
+    destination: &str,
+    harness: &str,
+    session: &str,
+    last_activity: u64,
+) -> Result<(), Error> {
+    let lineage = format!("lin_move_{}", uuid::Uuid::new_v4().simple());
+    let mut snapshot = Snapshot {
+        version: VERSION,
+        session_ref: destination.into(),
+        session: serde_json::from_value(serde_json::json!({
+            "harness": harness,
+            "session": session,
+            "lineage": lineage,
+            "lineage_no": 1,
+            "last_activity": last_activity,
+        }))?,
+        tables: BTreeMap::new(),
+        source: None,
+        landed_rides: Vec::new(),
+    };
+    // Let SQLite supply the row defaults, without publishing any runner rows yet.
+    tx.execute_batch("SAVEPOINT runner_import_seed")?;
+    let staged = (|| -> Result<(), Error> {
+        tx.execute(
+            "INSERT INTO harness_runner_lineage(session_ref,lineage,entry_count) VALUES (?1,?2,0)",
+            params![destination, lineage],
+        )?;
+        tx.execute(
+            "INSERT INTO harness_runner_window(session_ref,lineage,first_ordinal) VALUES (?1,?2,1)",
+            params![destination, lineage],
+        )?;
+        tx.execute("INSERT INTO runner_compaction_session(session_ref,views,outbox,setup) VALUES (?1,?2,?3,?4)", params![destination,
+            serde_json::to_string(&Views::default())?,
+            serde_json::to_string(&crate::neutral::notices::Outbox::default())?,
+            serde_json::to_string(&crate::neutral::store::SetupState::default())?,
+        ])?;
+        for table in [
+            "harness_runner_lineage",
+            "harness_runner_window",
+            "runner_compaction_session",
+        ] {
+            snapshot
+                .tables
+                .insert(table.into(), rows::read(tx, destination, table)?);
+        }
+        Ok(())
+    })();
+    tx.execute_batch("ROLLBACK TO runner_import_seed; RELEASE runner_import_seed")?;
+    staged?;
+    apply(tx, &serde_json::to_vec(&snapshot)?)
+}
+
 pub(crate) fn stage_moved_view(
     tx: &Transaction<'_>,
     destination: &str,
@@ -56,7 +111,15 @@ pub(crate) fn stage_moved_view(
         .optional()?
         .ok_or_else(|| invalid("the translation has no pending import"))?;
     let mut snapshot = decode(&bytes)?;
-    if snapshot.session_ref != destination || snapshot.version != TRANSLATED_SEED_VERSION {
+    let imported = snapshot.version == VERSION
+        && tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM thalamus_import_installed WHERE session_ref_new=?1)",
+            [destination],
+            |row| row.get::<_, bool>(0),
+        )?;
+    if snapshot.session_ref != destination
+        || (snapshot.version != TRANSLATED_SEED_VERSION && !imported)
+    {
         return Err(invalid(
             "the pending import does not belong to this translation",
         ));

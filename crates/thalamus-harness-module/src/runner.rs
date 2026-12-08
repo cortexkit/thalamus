@@ -2011,7 +2011,8 @@ pub struct Runner {
     move_cover: std::sync::OnceLock<crate::agent_streams::producer::Cover>,
     move_receiver: std::sync::OnceLock<crate::agent_data::receive::Receiver>,
     harness_move_root: std::sync::OnceLock<std::path::PathBuf>,
-    move_hosts: Box<dyn move_hosts::MoveHosts>,
+    import_gate: Arc<Mutex<std::collections::HashSet<String>>>,
+    move_hosts: Arc<dyn move_hosts::MoveHosts>,
     pi_move_versions: Mutex<BTreeMap<String, (String, String)>>,
     /// Sessions whose recorded scope moved since their tool lane was frozen
     /// ([`Runner::rescoped`]).
@@ -2394,7 +2395,8 @@ impl Runner {
             move_cover: Default::default(),
             move_receiver: Default::default(),
             harness_move_root: Default::default(),
-            move_hosts,
+            import_gate: Default::default(),
+            move_hosts: move_hosts.into(),
             pi_move_versions: Default::default(),
             rescoped: Default::default(),
             effort_catalog: Default::default(),
