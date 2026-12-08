@@ -7,8 +7,7 @@ from loader_probe import COMMON, LoaderModule, loader_text, version_folder
 
 
 class Recorder:
-    def log(self, *args, **kwargs):
-        pass
+    pass
 
 
 class LoaderFixtures(unittest.TestCase):
