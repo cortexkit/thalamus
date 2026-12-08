@@ -290,14 +290,14 @@ impl Runner {
         if let Some(refusal) = head.through_refusal(request.through_mid.as_deref()) {
             return Err(refusal);
         }
-        let floor = self.tag_floor(reference, &head.session)?;
+        let source_floor = self.tag_floor(reference, &head.session)?;
         export::ensure_folder(&record.folder).map_err(unavailable)?;
         let mut export_file =
             ExportFile::stage(&record.folder, &record.name()).map_err(unavailable)?;
         let mut map_file =
             ExportFile::stage(&record.folder, &record.name()).map_err(unavailable)?;
         let source = source_identity(&head.session);
-        let session = if head.session.harness == OPENCODE2 {
+        let (session, tag_floor) = if head.session.harness == OPENCODE2 {
             let host = self.host_for(&head.session).map_err(unavailable)?;
             let native = if let Some(handle) = &head.session.host {
                 self.require_idle(host, &head.session.key, &handle.id)
@@ -329,13 +329,28 @@ impl Runner {
                 .reopen()
                 .and_then(|mut file| file.read_to_end(&mut raw))
                 .map_err(unavailable)?;
-            native_projection(
+            let session = native_projection(
                 &raw,
                 &index,
                 source,
                 &mut BufWriter::new(Writer(&mut export_file)),
                 &mut BufWriter::new(Writer(&mut map_file)),
-            )?
+            )?;
+            // A successful projection kept exactly the messages in the source index.
+            let mut numbers = None;
+            if source_floor.is_some() {
+                for page in index.chunks(SOURCE_PAGE) {
+                    let mids: Vec<_> = page.iter().map(|row| row.mid.as_str()).collect();
+                    self.extend_broca_numbers(reference, &mids, &mut numbers)?;
+                    tokio::task::yield_now().await;
+                }
+            }
+            (
+                session,
+                numbers
+                    .map(|(low, _)| low.saturating_sub(1))
+                    .or(source_floor),
+            )
         } else {
             let id = Uuid::parse_str(&record.cut).map_err(unavailable)?;
             let spool = spool::Spool::temporary(&record.folder).map_err(unavailable)?;
@@ -345,7 +360,7 @@ impl Runner {
                 id,
                 &head.session,
                 &request.model,
-                MoveList::new(floor.unwrap_or(0), spool),
+                MoveList::new(source_floor.unwrap_or(0), spool),
                 self.move_hosts.as_ref(),
             )
             .map_err(unavailable)?
@@ -356,12 +371,29 @@ impl Runner {
             if let Some(refusal) = head.tail_refusal(&translated) {
                 return Err(refusal);
             }
-            translated
-                .list
-                .messages
+            let list = translated.list;
+            let mut numbers = None;
+            if source_floor.is_some() {
+                let mut after = 0;
+                loop {
+                    let page = list
+                        .messages
+                        .carried_source_page(after)
+                        .map_err(unavailable)?;
+                    let Some((last, _)) = page.last() else { break };
+                    after = *last;
+                    let mids: Vec<_> = page.iter().map(|(_, mid)| mid.as_str()).collect();
+                    self.extend_broca_numbers(reference, &mids, &mut numbers)?;
+                    tokio::task::yield_now().await;
+                }
+            }
+            list.messages
                 .write_source_map(BufWriter::new(Writer(&mut map_file)), &source)
                 .map_err(unavailable)?;
-            Direction::ToOpenCode.native(id)
+            (
+                Direction::ToOpenCode.native(id),
+                source_floor.map(|_| list.checkpoint(numbers)),
+            )
         };
 
         let (sha256, _) = export_file.finish().map_err(unavailable)?;
@@ -374,8 +406,24 @@ impl Runner {
         Ok(json!({
             "source": {"harness": OPENCODE2, "session": session, "path": path, "sha256": sha256},
             "source_map": {"path": map_path, "sha256": map_sha256},
-            "tag_floor": floor,
+            // Model Runner assigns the first imported part this number plus one.
+            "tag_floor": tag_floor,
         }))
+    }
+
+    fn extend_broca_numbers(
+        &self,
+        reference: &str,
+        mids: &[&str],
+        numbers: &mut Numbers,
+    ) -> Result<(), Refusal> {
+        for stored in self.store.read(reference, |tx| tx.message_numbers(mids))? {
+            if let Stored::Row(Some((low, high))) = stored {
+                *numbers =
+                    Some(numbers.map_or((low, high), |(min, max)| (min.min(low), max.max(high))));
+            }
+        }
+        Ok(())
     }
 
     async fn broca_source_index(

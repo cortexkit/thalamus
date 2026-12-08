@@ -144,6 +144,22 @@ impl Spool {
         Ok(())
     }
 
+    /// Source messages carried by the export, including folded rows but not idle placeholders.
+    pub fn carried_source_page(&self, after: i64) -> io::Result<Vec<(i64, String)>> {
+        let mut statement = self
+            .db
+            .prepare_cached(
+                "SELECT seq, source_mid FROM moves WHERE seq>?1 AND source_mid IS NOT NULL
+                 AND (entry IS NOT NULL OR merged_into IS NOT NULL) ORDER BY seq LIMIT ?2",
+            )
+            .map_err(io_error)?;
+        let limit = sql_i64(super::SOURCE_PAGE).map_err(io_error)?;
+        let rows = statement
+            .query_map(params![after, limit], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(io_error)?;
+        rows.collect::<Result<_, _>>().map_err(io_error)
+    }
+
     pub fn write_source_map(
         &self,
         mut out: impl Write,

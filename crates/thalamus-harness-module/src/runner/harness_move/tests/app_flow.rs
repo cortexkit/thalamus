@@ -206,6 +206,7 @@ async fn app_harness_move_freeze_drains_already_accepted_sends() {
 #[tokio::test]
 async fn app_harness_move_broca_seals_and_aborts_across_restart() {
     let (mut f, owner, mut request) = app_source(false).await;
+    seed_broca_source_numbers(&f, &request.session_ref, 0);
     request.to = broca::HARNESS.into();
     request.session_name = None;
     let translate = params(&request);
@@ -246,7 +247,7 @@ async fn app_harness_move_broca_seals_and_aborts_across_restart() {
             "source": {"harness":"opencode2", "session":native["info"]["id"],
                 "path":export, "sha256":format!("{:x}", Sha256::digest(&bytes))},
             "source_map": {"path":map, "sha256":format!("{:x}", Sha256::digest(&map_bytes))},
-            "tag_floor":f.runner.tag_floor(&request.session_ref, &f.runner.session(&request.session_ref).unwrap().unwrap()).unwrap(),
+            "tag_floor":0,
         })
     );
     record_broca_file("broca-opencode2-export.json", &bytes);
@@ -306,6 +307,162 @@ async fn app_harness_move_broca_seals_and_aborts_across_restart() {
         call(&f, &owner, ABORT, json!({}), "").await.unwrap(),
         json!({"aborted":false})
     );
+}
+
+fn seed_broca_source_numbers(f: &Fixture, reference: &str, checkpoint: u64) {
+    let session = f.runner.session(reference).unwrap().unwrap();
+    f.runner
+        .store
+        .write(reference, |tx| {
+            let entries = tx.full_entry_index(&session.lineage)?.entries;
+            let numbers: Vec<_> = (checkpoint + 1..)
+                .zip(entries)
+                .map(|(tag, entry)| (entry.mid, Some((tag, tag))))
+                .collect();
+            assert!(numbers.len() >= 2);
+            assert_eq!(
+                tx.seed_message_numbers(&session.lineage, &numbers, true)?,
+                numbers.len()
+            );
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[tokio::test]
+async fn app_harness_move_broca_tag_floor_for_moved_in_opencode() {
+    let (f, owner, mut request) = app_source(false).await;
+    let reference = &request.session_ref;
+    let checkpoint = 40_818;
+    let compaction = f.runner.compaction().unwrap();
+    let store = compaction.sessions.store_for_test();
+    let mut loaded = store.load_to_change(reference).unwrap();
+    Arc::make_mut(&mut loaded.views).moved = Some(Moved {
+        through: "previous-harness-cut".into(),
+        checkpoint,
+    });
+    store.save(reference, &mut loaded).unwrap();
+    seed_broca_source_numbers(&f, reference, checkpoint);
+
+    request.to = broca::HARNESS.into();
+    request.session_name = None;
+    freeze(&f, &owner, false, "").await;
+    let reply = call(&f, &owner, TRANSLATE, params(&request), "")
+        .await
+        .unwrap();
+    call(&f, &owner, ABORT, json!({}), "").await.unwrap();
+    assert_eq!(reply["tag_floor"], checkpoint);
+}
+
+#[tokio::test]
+async fn app_harness_move_broca_tag_floor_without_numbered_parts() {
+    let (f, owner, mut request) = app_source(false).await;
+    let reference = &request.session_ref;
+    f.runner
+        .store
+        .write(reference, |tx| tx.alter_message_numbers(None))
+        .unwrap();
+    f.runner
+        .compaction()
+        .unwrap()
+        .sessions
+        .store_for_test()
+        .record_numbers(
+            reference,
+            f.runner.now(),
+            &[(31, "undone".into(), "p".into())],
+        )
+        .unwrap();
+
+    request.to = broca::HARNESS.into();
+    request.session_name = None;
+    freeze(&f, &owner, false, "").await;
+    let reply = call(&f, &owner, TRANSLATE, params(&request), "")
+        .await
+        .unwrap();
+    call(&f, &owner, ABORT, json!({}), "").await.unwrap();
+    assert_eq!(reply["tag_floor"], 31);
+}
+
+#[tokio::test]
+async fn app_harness_move_broca_tag_floor_for_claude() {
+    use crate::runner::store::{
+        entries::{EntryInput, SourceCheckpoint},
+        harness_content::ContentLocator,
+    };
+
+    let (f, mut owner, mut request) = app_source(false).await;
+    let mut session = f.runner.session(&request.session_ref).unwrap().unwrap();
+    let name = Uuid::nil().to_string();
+    owner.identity = subc_protocol::BindIdentity::new(CLAUDE_CODE, &name);
+    request.session_ref = owner.session_ref().unwrap();
+    let reference = &request.session_ref;
+    let file = f._dir.path().join("source.jsonl");
+    let (_, journal) = map(&[
+        user("Question"),
+        assistant("anthropic", json!([{"type":"text","text":"Answer"}])),
+    ]);
+    std::fs::write(&file, journal).unwrap();
+    let mut journal = Journal::new(&file);
+    journal.refresh().unwrap();
+    let mids: Vec<_> = journal
+        .entries(true)
+        .unwrap()
+        .into_iter()
+        .map(|row| row.mid)
+        .collect();
+    let [first, last] = mids.as_slice() else {
+        panic!("expected a user and an assistant message, got {mids:?}");
+    };
+    let rows = journal.transcript_rows(true, &[first, last]).unwrap();
+    session.harness = CLAUDE_CODE.into();
+    session.session = name.clone();
+    session.key = reference.clone();
+    session.host = None;
+    session.parked = true;
+    session.content = Some(ContentLocator::ClaudeCode {
+        file,
+        session: name,
+    });
+    f.runner
+        .store
+        .write(reference, |tx| {
+            tx.put_session(&session, f.runner.now())?;
+            for (mid, role) in [(first, "user"), (last, "assistant")] {
+                tx.append_entries_as(
+                    crate::compaction::ANTHROPIC_SERIALIZER_PROFILE,
+                    &session.lineage,
+                    &[EntryInput {
+                        mid,
+                        raw: &rows[mid].to_string(),
+                        written_at: 1,
+                        role,
+                        parent_mid: None,
+                        origin: "host",
+                        host_semantic_digest: "",
+                        entry_digest: "",
+                        run_id: None,
+                        delivered_as: None,
+                        anchor_mid: None,
+                        tag_rendered: false,
+                    }],
+                    SourceCheckpoint::default(),
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    seed_broca_source_numbers(&f, reference, 56);
+
+    request.to = broca::HARNESS.into();
+    request.session_name = None;
+    request.through_mid = Some(last.clone());
+    freeze(&f, &owner, false, "").await;
+    let reply = call(&f, &owner, TRANSLATE, params(&request), "")
+        .await
+        .unwrap();
+    call(&f, &owner, ABORT, json!({}), "").await.unwrap();
+    assert_eq!(reply["tag_floor"], 56);
 }
 
 fn record_broca_file(name: &str, bytes: &[u8]) {
