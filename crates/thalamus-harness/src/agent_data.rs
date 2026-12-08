@@ -1,6 +1,6 @@
 //! Stored agent-data records and the delivery ledger's move-fence check.
 use crate::contract::{HarnessIdentity, NativeSessionId, SessionId};
-use crate::ledger::{EmulatedSteer, LedgerError, LedgerRefusal, Receipt};
+use crate::ledger::{LedgerError, LedgerRefusal};
 use rusqlite::{Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -10,23 +10,6 @@ pub struct SessionRecord {
     pub native_id: NativeSessionId,
     pub project_root: String,
     pub lane: String,
-}
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ExternalCheck {
-    pub native_id: NativeSessionId,
-    pub last_message_id: Option<String>,
-    pub messages: usize,
-    pub checksum: String,
-}
-#[derive(Clone, Debug, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Snapshot {
-    pub format: String,
-    pub record: SessionRecord,
-    pub receipts: Vec<Receipt>,
-    pub steers: Vec<EmulatedSteer>,
-    pub external: ExternalCheck,
 }
 pub(crate) fn writable(
     connection: &Connection,

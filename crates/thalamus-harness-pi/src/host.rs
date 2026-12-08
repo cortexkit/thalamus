@@ -146,7 +146,7 @@ pub fn is_windows_pi_entry(path: &Path) -> bool {
 /// Prefixes [`HeadLaunch::env`] may not use. The Thalamus extension reads a variable with
 /// either prefix as a launch descriptor and takes its module-launched path instead of
 /// attaching as a head (`pi-extension/thalamus/index.ts`).
-pub const HEAD_REFUSED_ENV_PREFIXES: &[&str] = &["THALAMUS_BRIDGE_", "THALAMUS_PI_"];
+const HEAD_REFUSED_ENV_PREFIXES: &[&str] = &["THALAMUS_BRIDGE_", "THALAMUS_PI_"];
 
 /// A person's own Pi session, run without a terminal as a long-lived head.
 ///
