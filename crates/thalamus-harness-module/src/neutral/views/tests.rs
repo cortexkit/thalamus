@@ -10,6 +10,86 @@ fn rules(signed_parts: SignedParts) -> ProviderRules {
     ProviderRules::new(signed_parts, EditCost::Suffix)
 }
 
+#[test]
+fn a_cutless_import_installs_once_without_a_move_and_accepts_later_cutless_views() {
+    let entries = entries();
+    let view = View::seal(1, vec![]);
+    let rules = rules(SignedParts::None);
+    let floor = cortexkit_compaction_view::rules::Floor::none();
+    let mut views = Views {
+        waiting_moved_view: Some(crate::moved_view::Waiting {
+            view: view.clone(),
+            tag_checkpoint: 54,
+        }),
+        ..Views::default()
+    };
+    let before = views.clone();
+    let unknown = View::seal(1, vec![drop(1, "missing", "text")]);
+    assert!(matches!(
+        views.install_imported(unknown, 50, &entries, None, &rules, floor),
+        Err(super::InstallRefusal::Refused(
+            ViewRefusal::UnknownMessage { .. }
+        ))
+    ));
+    assert_eq!(views, before);
+
+    views
+        .install_imported(view.clone(), 50, &entries, None, &rules, floor)
+        .unwrap();
+    assert_eq!(views.import_tag_floor, Some(50));
+    assert_eq!(views.applied, Some(view.clone()));
+    assert_eq!(views.pending, None);
+    assert_eq!(views.moved, None);
+    assert_eq!(views.base, None);
+    assert_eq!(views.waiting_moved_view, None);
+    assert_eq!(
+        views.install_imported(view, 60, &entries, None, &rules, floor),
+        Err(super::InstallRefusal::HasView)
+    );
+    assert_eq!(views.import_tag_floor, Some(50));
+
+    let later = View::seal(2, vec![]);
+    views
+        .accept(later.clone(), &entries, None, &rules, floor)
+        .unwrap();
+    assert_eq!(views.at_step_boundary(&entries, None, &rules, floor), None);
+    assert_eq!(views.applied, Some(later));
+}
+
+#[test]
+fn an_import_with_a_cut_uses_the_moved_checks_and_keeps_the_import_floor() {
+    let mut entries = entries();
+    crate::neutral::number(50, &mut entries);
+    let cut = super::WindowBase {
+        through: "a1".into(),
+        ordinal: 2,
+        checkpoint: 52,
+    };
+    let rules = rules(SignedParts::None);
+    let floor = cortexkit_compaction_view::rules::Floor::none();
+    let view = View::seal(
+        1,
+        vec![Edit::new(
+            1,
+            EditOp::Cut {
+                through: cut.through.clone(),
+            },
+        )],
+    );
+    let mut moved = Views::default();
+    moved
+        .install_moved(view.clone(), 52, &entries[2..], Some(&cut), &rules, floor)
+        .unwrap();
+    let mut imported = Views::default();
+    imported
+        .install_imported(view, 50, &entries[2..], Some(&cut), &rules, floor)
+        .unwrap();
+    assert_eq!(imported.import_tag_floor, Some(50));
+    assert_eq!(imported.base.as_ref(), Some(&cut));
+    moved.import_tag_floor = Some(50);
+    assert_eq!(imported, moved);
+}
+
 /// A person's question, a reply with signed thinking, a second question and its answer.
 /// The transcript ends on that answer, so a view may drop the second question: the view
 /// library refuses a view that removes the turn the transcript ends on (the compaction

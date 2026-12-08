@@ -12,6 +12,52 @@ use super::rig::{mid, surface, Rig, Shape};
 
 mod pages;
 
+#[tokio::test]
+async fn the_number_fill_reaches_the_import_floor_or_one_on_an_ordinary_session() {
+    let shape = Shape::Opencode2;
+    let (system, tools) = surface();
+    for (floor, first) in [(Some(70), 71), (None, 1)] {
+        let mut rig = Rig::new(shape, shape.turns(0, 12, 3, 1_000)).await;
+        rig.runner.number_fills().gate.allow(Some(0));
+        if let Some(floor) = floor {
+            let views = serde_json::json!({"import_tag_floor": floor});
+            rig.runner.store.write(&rig.key, |tx| {
+                tx.tx.execute(
+                    "INSERT INTO runner_compaction_session(session_ref,views,outbox,setup) VALUES(?1,?2,'{\"seq\":0}','{}')",
+                    rusqlite::params![rig.key, views.to_string()],
+                )
+            }).unwrap();
+        }
+        rig.index();
+        let first_mid = mid(0);
+        let numbers = || {
+            rig.runner
+                .store
+                .read(&rig.key, |tx| tx.message_numbers(&[&first_mid]))
+                .unwrap()
+        };
+        assert!(
+            matches!(numbers()[0], crate::runner::store::message_numbers::Stored::Row(Some((low, _))) if low == first)
+        );
+        rig.set_up(&system, &tools).await;
+        rig.hand_over(12).await;
+        rig.step(&system, &tools).await;
+        forget_below_the_window(&rig);
+        rig.runner.number_fills().gate.allow(None);
+        rig.runner.fill_numbers_now(&rig.key).await;
+        assert!(fill_state(&rig).unfillable.is_none());
+        assert!(rows_are_the_whole_reads(&rig).await > 0);
+        let numbers = rig
+            .runner
+            .store
+            .read(&rig.key, |tx| tx.message_numbers(&[&first_mid]))
+            .unwrap();
+        assert!(
+            matches!(numbers[0], crate::runner::store::message_numbers::Stored::Row(Some((low, _))) if low == first)
+        );
+    }
+}
+
 /// The newest row before row `before` that is a model step's own row.
 fn step_row(rows: &[Value], before: usize) -> usize {
     (0..before)

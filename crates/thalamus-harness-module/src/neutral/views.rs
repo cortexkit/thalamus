@@ -73,6 +73,9 @@ pub struct Views {
     /// view installed before its first step ([`Views::install_moved`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub moved: Option<Moved>,
+    /// The number before the first part of a chat imported from outside Thalamus.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub import_tag_floor: Option<u64>,
     /// The original cut and tail numbering on an imported cross-harness head, independent
     /// of the first view and of the source's local move record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -737,13 +740,69 @@ impl Views {
         }
         let entry = entries.iter().find(|entry| entry.mid == through)?;
         let ordinal = entry.ordinal;
-        let checkpoint =
-            checkpoint_through(entries, &through, window, self.moved.as_ref()).unwrap_or(0);
+        let checkpoint = self.checkpoint_through(entries, &through, window)?;
         Some(WindowBase {
             through,
             ordinal,
             checkpoint,
         })
+    }
+
+    pub(super) fn checkpoint_through(
+        &self,
+        entries: &[Entry],
+        through: &str,
+        window: Option<&WindowBase>,
+    ) -> Option<u64> {
+        checkpoint_through(entries, through, window, self.moved.as_ref())
+            .map(|checkpoint| checkpoint.max(self.import_tag_floor.unwrap_or(0)))
+    }
+
+    fn has_first_view(&self) -> bool {
+        self.applied.is_some()
+            || self.pending.is_some()
+            || (self.moved.is_some() && self.base.is_some())
+    }
+
+    /// Apply an imported chat's first view before intake. A cut uses the same checks
+    /// and window as a move; without a cut the whole transcript stays in the window.
+    pub fn install_imported(
+        &mut self,
+        view: View,
+        tag_floor: u64,
+        entries: &[Entry],
+        window: Option<&WindowBase>,
+        rules: &ProviderRules,
+        floor: Floor<'_>,
+    ) -> Result<(), InstallRefusal> {
+        if self.has_first_view() {
+            return Err(InstallRefusal::HasView);
+        }
+        if let Some(through) = cut_through(&view) {
+            let checkpoint = checkpoint_through(entries, through, window, None)
+                .unwrap_or(tag_floor)
+                .max(tag_floor);
+            self.install_moved(view, checkpoint, entries, window, rules, floor)?;
+        } else {
+            let mut checked = self.clone();
+            checked
+                .accept(view, entries, None, rules, floor)
+                .map_err(|fit| match fit {
+                    Fit::Refused(refusal) => InstallRefusal::Refused(refusal),
+                    Fit::Outside(mid) => {
+                        InstallRefusal::Refused(ViewRefusal::UnknownMessage { mid })
+                    }
+                })?;
+            if let Some((_, refusal)) = checked.at_step_boundary(entries, None, rules, floor) {
+                return Err(InstallRefusal::Refused(refusal));
+            }
+            checked.base = None;
+            checked.anchor = None;
+            checked.waiting_moved_view = None;
+            *self = checked;
+        }
+        self.import_tag_floor = Some(tag_floor);
+        Ok(())
     }
 
     /// Install `view`, the first view of a session moved here from another host, before
@@ -760,10 +819,7 @@ impl Views {
         rules: &ProviderRules,
         floor: Floor<'_>,
     ) -> Result<(), InstallRefusal> {
-        if self.applied.is_some()
-            || self.pending.is_some()
-            || (self.moved.is_some() && self.base.is_some())
-        {
+        if self.has_first_view() {
             return Err(InstallRefusal::HasView);
         }
         if let Some(moved) = self

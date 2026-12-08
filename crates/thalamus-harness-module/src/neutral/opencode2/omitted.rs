@@ -26,6 +26,11 @@ pub(crate) fn failed_and_settled(row: &Value) -> bool {
         })
 }
 
+/// A later row proves that the cut reply is history, not the current streaming reply.
+pub(crate) fn settled_cut(row: &Value, has_later_row: bool) -> bool {
+    cut(row) && (has_later_row || failed_and_settled(row))
+}
+
 /// One decision per stored item, in content order. IDs in the neutral entry
 /// are positions in this array, even when an empty text item isn't mapped.
 pub(crate) fn replay_omissions(row: &Value) -> Vec<bool> {

@@ -1,5 +1,5 @@
 use super::*;
-use crate::neutral::opencode2::omitted::{cut, failed_and_settled};
+use crate::neutral::opencode2::omitted::{cut, settled_cut};
 use crate::runner::RunRecord;
 use std::collections::HashSet;
 
@@ -50,8 +50,7 @@ impl Runner {
             // notice that carries it already marks its unrun calls omitted. OpenCode leaves
             // those calls out of every later request, so they must never take a part
             // number: the plugin numbers only the parts a request shows.
-            let final_row = index + 1 < rows.len()
-                || failed_and_settled(row)
+            let final_row = settled_cut(row, index + 1 < rows.len())
                 || self.store.read(session_ref, |tx| {
                     let Some(run) = tx
                         .entry_index_by_mid(&session.lineage, mid)?

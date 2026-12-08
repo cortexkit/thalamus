@@ -232,6 +232,15 @@ impl Tx<'_> {
         lineage: &str,
         moved: Option<(&str, u64)>,
     ) -> rusqlite::Result<Next> {
+        self.number_fill_next_from(lineage, moved, 0)
+    }
+
+    pub(crate) fn number_fill_next_from(
+        &self,
+        lineage: &str,
+        moved: Option<(&str, u64)>,
+        tag_floor: u64,
+    ) -> rusqlite::Result<Next> {
         let mut state = self.number_fill_on(lineage)?;
         let Some(first) = self.first_entry_ordinal(lineage)? else {
             return Ok(Next::Idle);
@@ -246,7 +255,7 @@ impl Tx<'_> {
         let (bottom, expected) = match (moved, cut) {
             (Some((_, checkpoint)), Some(cut)) => (cut + 1, checkpoint + 1),
             (Some((_, checkpoint)), None) => (first, checkpoint + 1),
-            (None, _) => (first, 1),
+            (None, _) => (first, tag_floor + 1),
         };
         let stretches = self.numbers_unknown(lineage)?;
         // A session an earlier build marked `unfillable` had the rows of its walk deleted
@@ -328,7 +337,7 @@ impl Tx<'_> {
         }
         let moved_unknown = stretches.iter().any(|stretch| stretch.kind == Kind::Moved);
         if let Some(cut) = cut.filter(|_| !moved_unknown) {
-            let (mut at, mut high) = state.forward.unwrap_or((first - 1, 0));
+            let (mut at, mut high) = state.forward.unwrap_or((first - 1, tag_floor));
             let mut looked = 0;
             while at < cut {
                 if looked == SCAN {

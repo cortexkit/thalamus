@@ -17,6 +17,7 @@ use cortexkit_role_compaction::setup::ModelRef;
 
 use super::*;
 
+use crate::neutral::mapping::{map_numbered_rows, tagged, MapError, RowFacts};
 use crate::neutral::session::fill::StepFills;
 use crate::neutral::session::mapped::PartSizes;
 use crate::neutral::session::timing::span;
@@ -1066,7 +1067,7 @@ impl Runner {
 
     /// `rows` as numbered entries. Read as `window` says: the window's entries continue
     /// its cut's ordinals and numbers; the whole transcript is numbered from the first
-    /// entry, as a moved session's numbering says ([`crate::neutral::number_session`]).
+    /// entry, above the import floor if it has one.
     pub(super) async fn map_rows(
         &self,
         session_ref: &str,
@@ -1078,37 +1079,28 @@ impl Runner {
             let _span = span("known");
             self.compaction_known(session_ref, session, rows).await?
         };
+        let views = self
+            .compaction()
+            .filter(|_| window.is_none())
+            .map(|compaction| compaction.sessions.views(session_ref))
+            .transpose()
+            .map_err(unavailable)?;
+        let floor = views
+            .as_ref()
+            .and_then(|views| views.import_tag_floor)
+            .unwrap_or(0);
         let first = window.map_or(1, |base| base.ordinal + 1);
-        let mapping = span("map");
-        let mapped = match session.harness.as_str() {
-            crate::runner::host::OPENCODE2 => {
-                crate::neutral::opencode2::entries(rows, first, &known)
-            }
-            "pi" => crate::neutral::pi::entries(rows, first, &known),
-            crate::runner::host::CLAUDE_CODE => {
-                crate::neutral::claude_code::entries(rows, first, &known)
-            }
-            other => {
-                return Err(unavailable(format!(
-                    "no compaction entry mapping for harness {other}"
-                )))
-            }
-        };
-        let mut entries = mapped.map_err(transcript_unreadable)?;
-        drop(mapping);
-        let _span = span("number");
-        match window {
-            Some(base) => crate::neutral::number(base.checkpoint, &mut entries),
-            None => {
-                let moved = match self.compaction() {
-                    Some(compaction) => compaction
-                        .sessions
-                        .moved(session_ref)
-                        .map_err(unavailable)?,
-                    None => None,
-                };
-                crate::neutral::number_session(&mut entries, moved.as_ref());
-            }
+        let checkpoint = window.map_or(floor, |base| base.checkpoint);
+        let (mut entries, _) = map_numbered_rows(&session.harness, rows, &known, first, checkpoint)
+            .map_err(|error| match error {
+                MapError::Unreadable(error) => transcript_unreadable(error),
+                MapError::Harness => unavailable(format!(
+                    "no compaction entry mapping for harness {}",
+                    session.harness
+                )),
+            })?;
+        if let Some(views) = views {
+            crate::neutral::number_after_move(&mut entries, views.moved.as_ref());
         }
         self.seed_moved_tail_numbers(session_ref, session, &mut entries, window)?;
         Ok(entries)
@@ -1155,7 +1147,15 @@ impl Runner {
         };
         let mapped = compaction.sessions.mapped();
         let first = base.map_or(1, |base| base.ordinal + 1);
-        let checkpoint = base.map_or(0, |base| base.checkpoint);
+        let checkpoint = match base {
+            Some(base) => base.checkpoint,
+            None => compaction
+                .sessions
+                .views(session_ref)
+                .map_err(unavailable)?
+                .import_tag_floor
+                .unwrap_or(0),
+        };
         let entries = match session.harness.as_str() {
             crate::runner::host::OPENCODE2 => mapped.entries_sized(
                 session_ref,
@@ -1217,28 +1217,25 @@ impl Runner {
         rows: &[R],
     ) -> Result<crate::neutral::Known, Refusal> {
         let rows: Vec<&Value> = rows.iter().map(std::borrow::Borrow::borrow).collect();
-        let mut known = crate::neutral::Known::default();
+        let row_facts = RowFacts(&rows);
         let owner = match &session.owner.principal {
             Principal::Reserved { module_id } => Some(module_id.as_str()),
             _ => None,
         };
         // Only the messages being mapped can be notices here.
-        let mids: Vec<&str> = rows.iter().filter_map(|row| row["id"].as_str()).collect();
-        known.media_sizes = self
-            .store
-            .read(session_ref, |tx| tx.media_sized_messages(&mids))?;
-        if session.harness == crate::runner::host::PI {
-            let encrypted: Vec<_> = rows
-                .iter()
-                .filter(|row| crate::neutral::pi::has_encrypted_reasoning_api(row))
-                .filter_map(|row| row["id"].as_str())
-                .collect();
-            if !encrypted.is_empty() {
-                known.pi_encrypted = self
-                    .store
-                    .read(session_ref, |tx| tx.pi_api_sealed_messages(&encrypted))?;
-            }
-        }
+        let mids: Vec<&str> = row_facts.mids().collect();
+        let mut known = row_facts.known(
+            &session.harness,
+            &mids,
+            |mids| {
+                self.store
+                    .read(session_ref, |tx| tx.media_sized_messages(mids))
+            },
+            |encrypted| {
+                self.store
+                    .read(session_ref, |tx| tx.pi_api_sealed_messages(encrypted))
+            },
+        )?;
         let codec = super::store::entry_codec::for_session(session)
             .map_err(|_| unavailable("the entry codec is unreadable"))?;
         let mut journal_mids = Vec::new();
@@ -1328,52 +1325,15 @@ impl Runner {
                 .or_default()
                 .push(item);
         }
-        // Each host stamps a reply when its model starts writing it, after its request
-        // was rendered: OpenCode 2 as the row's creation, Pi as the message's own time.
-        // Claude Code's is stamped when its last row is written, once its response came.
-        let replies: Vec<(String, u64)> = match session.harness.as_str() {
-            crate::runner::host::OPENCODE2 => rows
-                .iter()
-                .filter(|row| row["type"] == "assistant")
-                .filter_map(|row| {
-                    Some((
-                        row["id"].as_str()?.to_owned(),
-                        row["time"]["created"].as_u64()?,
-                    ))
-                })
-                .collect(),
-            "pi" => rows
-                .iter()
-                .filter(|row| row["type"] == "message" && row["message"]["role"] == "assistant")
-                .filter_map(|row| {
-                    Some((
-                        row["id"].as_str()?.to_owned(),
-                        row["message"]["timestamp"].as_u64()?,
-                    ))
-                })
-                .collect(),
-            crate::runner::host::CLAUDE_CODE => rows
-                .iter()
-                .filter(|row| row["type"] == "message" && row["role"] == "assistant")
-                .filter_map(|row| {
-                    Some((
-                        row["id"].as_str()?.to_owned(),
-                        row["time"]["created"].as_u64()?,
-                    ))
-                })
-                .collect(),
-            _ => Vec::new(),
-        };
         if let Some(compaction) = self.compaction() {
             known.generated_under = compaction
                 .sessions
-                .generated_under(session_ref, &replies)
+                .generated_under(session_ref, &row_facts.replies(&session.harness))
                 .await
                 .map_err(unavailable)?;
             if marks_omitted_parts(&session.harness) {
                 // Any row can hold omitted parts: a message a restart left behind may be
                 // the module's own resume marker, a user row.
-                let mids: Vec<_> = rows.iter().filter_map(|row| row["id"].as_str()).collect();
                 known.omitted = compaction
                     .sessions
                     .recorded_omissions(session_ref, &mids)
@@ -3720,15 +3680,6 @@ struct TranscriptRead {
     entries: Vec<Entry>,
     window: Option<WindowBase>,
     sizes: Option<PartSizes>,
-}
-
-/// The lowest and highest numbers of `entry`'s parts, when any is numbered.
-fn tagged(entry: &Entry) -> Option<(u64, u64)> {
-    let mut tags = entry.parts.iter().filter_map(|part| part.tag);
-    let first = tags.next()?;
-    Some(tags.fold((first, first), |(low, high), tag| {
-        (low.min(tag), high.max(tag))
-    }))
 }
 
 #[cfg(test)]

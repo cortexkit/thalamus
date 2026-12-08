@@ -9,6 +9,81 @@ fn open() -> (tempfile::TempDir, CompactionStore) {
     (dir, CompactionStore::open(store).unwrap())
 }
 
+#[test]
+fn a_missing_number_floor_is_restored_on_open_before_loading_views() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _ledger) = crate::tests::open(&dir.path().join("store.db"));
+    let previous = CompactionStore::open(store.clone()).unwrap();
+    previous.put("ordinary", &Stored::default()).unwrap();
+    let mut admitted = Stored::default();
+    Arc::make_mut(&mut admitted.views).import_tag_floor = Some(8);
+    previous.put("has_floor", &admitted).unwrap();
+    store.with_conn(|conn| conn.execute(
+        "INSERT INTO runner_compaction_session(session_ref,views,outbox,setup) VALUES(?1,?2,'{\"seq\":0}','{}')",
+        rusqlite::params!["missing", r#"{"requests":[{"at_ms":5,"estimate":9}]}"#],
+    )).unwrap();
+    drop(previous);
+
+    let opened = CompactionStore::open_with_number_floor(store.clone(), |_, session| {
+        Ok(matches!(session, "missing" | "has_floor").then_some(90))
+    })
+    .unwrap();
+    let serialized = |session| {
+        store
+            .with_read(|conn| {
+                conn.query_row(
+                    "SELECT views FROM runner_compaction_session WHERE session_ref=?1",
+                    [session],
+                    |row| row.get::<_, String>(0),
+                )
+            })
+            .unwrap()
+    };
+    let restored: serde_json::Value = serde_json::from_str(&serialized("missing")).unwrap();
+    assert_eq!(restored["import_tag_floor"], 90);
+    assert_eq!(restored["requests"][0]["at_ms"], 5);
+    assert_eq!(
+        opened.load("missing").unwrap().views.import_tag_floor,
+        Some(90)
+    );
+    assert_eq!(
+        opened.load("has_floor").unwrap().views.import_tag_floor,
+        Some(8)
+    );
+    assert_eq!(
+        opened.load("ordinary").unwrap().views.import_tag_floor,
+        None
+    );
+    assert!(!serialized("ordinary").contains("import_tag_floor"));
+}
+
+#[test]
+fn loading_cached_views_restores_a_newly_available_number_floor_to_disk() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _ledger) = crate::tests::open(&dir.path().join("store.db"));
+    let available = Arc::new(AtomicBool::new(false));
+    let source = available.clone();
+    let opened = CompactionStore::open_with_number_floor(store.clone(), move |_, session| {
+        Ok((session == "s1" && source.load(Ordering::Relaxed)).then_some(0))
+    })
+    .unwrap();
+    assert_eq!(opened.load("s1").unwrap().views.import_tag_floor, None);
+    available.store(true, Ordering::Relaxed);
+    assert_eq!(opened.load("s1").unwrap().views.import_tag_floor, Some(0));
+    drop(opened);
+    let reopened_without_source = CompactionStore::open(store).unwrap();
+    assert_eq!(
+        reopened_without_source
+            .load("s1")
+            .unwrap()
+            .views
+            .import_tag_floor,
+        Some(0)
+    );
+}
+
 /// A session's views, outbox and window base are stored, so a module restart neither
 /// loses a view nor reads the whole transcript again to find where its window starts.
 #[test]

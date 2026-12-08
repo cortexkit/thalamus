@@ -73,9 +73,7 @@ struct StampRange {
 /// it; `None` when that read failed.
 type Declared = (std::time::Instant, Option<bool>);
 
-use super::views::{
-    checkpoint_through, cut_before_move, cut_through, Fit, InstallRefusal, Moved, WindowBase,
-};
+use super::views::{cut_before_move, cut_through, Fit, InstallRefusal, Moved, WindowBase};
 
 pub mod fill;
 pub mod mapped;
@@ -1078,7 +1076,7 @@ impl Compaction {
             Some((
                 view.version,
                 through.clone(),
-                checkpoint_through(entries, through, window, moved.as_ref())?,
+                stored.views.checkpoint_through(entries, through, window)?,
             ))
         });
         let due = match cut {
@@ -2501,6 +2499,8 @@ impl Compaction {
         let mut plan = plan;
         if let (Some(moved), None) = (&stored.views.moved, window) {
             plan.last_tag = last_number_after(entries, moved);
+        } else if let Some(floor) = stored.views.import_tag_floor {
+            plan.last_tag = plan.last_tag.max(floor);
         }
         drop(planning);
         let view_version = stored.views.applied.as_ref().map(|view| view.version);
@@ -2635,6 +2635,8 @@ impl Compaction {
         .map_err(|refusal| format!("transcript doesn't plan: {refusal:?}"))?;
         if let (Some(moved), None) = (&views.moved, window) {
             plan.last_tag = last_number_after(entries, moved);
+        } else if let Some(floor) = views.import_tag_floor {
+            plan.last_tag = plan.last_tag.max(floor);
         }
         Ok(plan)
     }
@@ -2668,6 +2670,8 @@ impl Compaction {
         .map_err(|refusal| format!("transcript doesn't plan: {refusal:?}"))?;
         if let (Some(moved), None) = (&views.moved, window) {
             plan.last_tag = last_number_after(entries, moved);
+        } else if let Some(floor) = views.import_tag_floor {
+            plan.last_tag = plan.last_tag.max(floor);
         }
         Ok((
             plan,

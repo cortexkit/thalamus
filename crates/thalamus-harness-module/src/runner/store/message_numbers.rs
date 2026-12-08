@@ -210,7 +210,7 @@ impl Tx<'_> {
         mid: Option<&str>,
     ) -> rusqlite::Result<Option<u64>> {
         if ordinal == 0 {
-            return Ok(Some(0));
+            return self.numbering_floor().map(Some);
         }
         let row: Option<(String, Option<u64>)> = self
             .tx
@@ -247,13 +247,26 @@ impl Tx<'_> {
                 |r| Ok((read_u64(r, 0)?, read_u64(r, 1)?)),
             )
             .optional()?
-            .unwrap_or((0, 0));
+            .map_or_else(|| self.numbering_floor().map(|floor| (0, floor)), Ok)?;
         let held: u64 = self.tx.query_row(
             "SELECT COUNT(*) FROM harness_runner_message_numbers WHERE session_ref=?1 AND ordinal>?2 AND ordinal<=?3",
             params![self.session_ref, sql_i64(from)?, sql_i64(ordinal)?],
             |r| read_u64(r, 0),
         )?;
         Ok((held == ordinal - from).then_some(through))
+    }
+
+    fn numbering_floor(&self) -> rusqlite::Result<u64> {
+        Ok(self
+            .tx
+            .prepare_cached(
+                "SELECT json_extract(views,'$.import_tag_floor') FROM runner_compaction_session
+                 WHERE session_ref=?1 AND json_valid(views)",
+            )?
+            .query_row([self.session_ref], |row| read_optional_u64(row, 0))
+            .optional()?
+            .flatten()
+            .unwrap_or(0))
     }
 
     /// Store the numbers of message `mid`, taken in at `ordinal`: its `count` numbered

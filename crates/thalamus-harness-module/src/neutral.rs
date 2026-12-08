@@ -22,6 +22,7 @@ use cortexkit_role_compaction::view::AppliedView;
 pub mod claude_code;
 pub mod counts;
 pub mod length_refusal;
+pub mod mapping;
 pub mod media;
 pub(crate) mod media_refusal;
 pub mod notices;
@@ -111,7 +112,19 @@ pub fn numbered_parts(entry: &Entry) -> u64 {
 /// When the cut's message is gone (a revert removed it), every entry is newer than the
 /// moved history and is numbered above the checkpoint.
 pub fn number_session(entries: &mut [Entry], moved: Option<&views::Moved>) {
-    number(0, entries);
+    number_session_from(entries, moved, 0);
+}
+
+pub(crate) fn number_session_from(
+    entries: &mut [Entry],
+    moved: Option<&views::Moved>,
+    tag_floor: u64,
+) {
+    number(tag_floor, entries);
+    number_after_move(entries, moved);
+}
+
+pub(crate) fn number_after_move(entries: &mut [Entry], moved: Option<&views::Moved>) {
     let Some(moved) = moved else { return };
     let after = entries
         .iter()

@@ -418,20 +418,21 @@ impl Runner {
         let Some(session) = self.session(session_ref).map_err(|r| r.message)? else {
             return Ok(Step::Stopped);
         };
-        let moved = match self.compaction() {
-            Some(compaction) => compaction.sessions.moved(session_ref)?,
-            None => None,
-        };
+        let views = self
+            .compaction()
+            .map(|compaction| compaction.sessions.views(session_ref))
+            .transpose()?;
+        let moved = views.as_ref().and_then(|views| views.moved.as_ref());
+        let tag_floor = views.as_ref().and_then(|views| views.import_tag_floor);
         let lineage = session.lineage.clone();
         let next = self
             .store
             .write(session_ref, |tx| {
-                tx.number_fill_next(
-                    &lineage,
-                    moved
-                        .as_ref()
-                        .map(|moved| (moved.through.as_str(), moved.checkpoint)),
-                )
+                let cut = moved.map(|moved| (moved.through.as_str(), moved.checkpoint));
+                match tag_floor {
+                    Some(floor) => tx.number_fill_next_from(&lineage, cut, floor),
+                    None => tx.number_fill_next(&lineage, cut),
+                }
             })
             .map_err(|error| error.to_string())?;
         match next {
@@ -485,8 +486,8 @@ impl Runner {
                 for (ordinal, mid, count) in counts.into_iter().rev() {
                     let numbers = match count {
                         0 => None,
-                        count if count >= below => {
-                            // The count runs past number 1 before the walk's end.
+                        count if below.saturating_sub(count) <= tag_floor.unwrap_or(0) => {
+                            // The count runs past the session's floor before the walk's end.
                             let found = below as i64 - count as i64;
                             self.store
                                 .write(session_ref, |tx| {
@@ -530,7 +531,7 @@ impl Runner {
             } => {
                 let counts = match self.fill_counts(session_ref, &session, from, through).await {
                     Err(error) if unreadable(&error) => {
-                        if let Some(moved) = &moved {
+                        if let Some(moved) = moved {
                             self.store
                                 .write(session_ref, |tx| {
                                     tx.mark_moved_unknown(
