@@ -802,6 +802,50 @@ fn event_namespace_does_not_raise_old_ledger_floor_and_retention_is_bounded() {
     let (_store, _old_ledger) = crate::tests::open(&root.path().join("store.db"));
 }
 
+#[test]
+fn a_session_frozen_for_a_move_keeps_its_bodies_and_the_prune_goes_on() {
+    let (_root, store, publisher) = fixture();
+    store
+        .with_conn(|conn| {
+            // A stand-in for the move's backstop: the freeze row and a trigger that refuses
+            // every delete of the frozen session's rows, as `agent_data::fences` installs.
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS runner_move_cut(cut_id TEXT PRIMARY KEY NOT NULL,
+                   refs TEXT NOT NULL, step TEXT NOT NULL);
+                 INSERT INTO runner_move_cut VALUES ('cut','[]','none');
+                 CREATE TABLE IF NOT EXISTS runner_move_freeze(session_ref TEXT PRIMARY KEY NOT NULL,
+                   cut_id TEXT NOT NULL, runner_session TEXT NOT NULL, native_session TEXT NOT NULL);
+                 INSERT INTO runner_move_freeze VALUES ('frozen','cut','frozen','frozen');
+                 CREATE TRIGGER block_frozen BEFORE DELETE ON harness_event_body
+                   WHEN OLD.session_ref IN ('frozen') BEGIN SELECT RAISE(ABORT, 'session_moving'); END;",
+            )?;
+            // The oldest published bodies belong to the frozen session; the rest push the
+            // table past the count bound.
+            conn.execute_batch(
+                "INSERT INTO harness_event_body(event_key,event_name,body,digest,session_ref,retained_at,published_at)
+                   VALUES ('frozen-1','idle','{}','digest','frozen',1,1),('frozen-2','idle','{}','digest','frozen',2,2);
+                 WITH RECURSIVE n(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM n WHERE x<=10000)
+                 INSERT INTO harness_event_body(event_key,event_name,body,digest,session_ref,retained_at,published_at)
+                   SELECT CAST(x AS TEXT),'idle','{}','digest','ref',x+10,x+10 FROM n",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    publisher.bodies.prune(20_000).unwrap();
+    let (frozen, others): (usize, usize) = store
+        .with_conn(|conn| {
+            conn.query_row(
+                "SELECT SUM(session_ref='frozen'), SUM(session_ref='ref') FROM harness_event_body",
+                [],
+                |r| Ok((read_usize(r, 0)?, read_usize(r, 1)?)),
+            )
+        })
+        .unwrap();
+    assert_eq!(frozen, 2, "the frozen session's bodies stay");
+    // Only the oldest body of the other session was past the bound.
+    assert_eq!(others, store::MAX_BODIES);
+}
+
 mod visibility_conditions {
     use super::*;
     macro_rules! case {

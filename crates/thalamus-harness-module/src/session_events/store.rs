@@ -17,9 +17,22 @@ impl Bodies {
     }
     pub(super) fn prune(&self, now: u64) -> Result<(), Error> {
         self.0.with_conn_fenced(|conn| {
+            // A session frozen for a move refuses every delete of its rows (the move's SQL
+            // backstop triggers), and one refused row would abort the whole prune. Leave a
+            // frozen session's bodies until its move ends; they still count toward the bound.
+            let frozen = conn
+                .query_row(
+                    "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='runner_move_freeze'",
+                    [],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .map_or("", |()| {
+                    " AND session_ref NOT IN (SELECT session_ref FROM runner_move_freeze)"
+                });
             // Both bounds leave the publisher's only copy of unsent notices intact.
-            conn.execute("DELETE FROM harness_event_body WHERE published_at IS NOT NULL AND retained_at < ?1", [sql_i64(now.saturating_sub(MAX_AGE_MS))?])?;
-            conn.execute("DELETE FROM harness_event_body WHERE published_at IS NOT NULL AND event_key IN (SELECT event_key FROM harness_event_body ORDER BY retained_at DESC,rowid DESC LIMIT -1 OFFSET ?1)", [sql_i64(MAX_BODIES)?])?;
+            conn.execute(&format!("DELETE FROM harness_event_body WHERE published_at IS NOT NULL AND retained_at < ?1{frozen}"), [sql_i64(now.saturating_sub(MAX_AGE_MS))?])?;
+            conn.execute(&format!("DELETE FROM harness_event_body WHERE published_at IS NOT NULL{frozen} AND event_key IN (SELECT event_key FROM harness_event_body ORDER BY retained_at DESC,rowid DESC LIMIT -1 OFFSET ?1)"), [sql_i64(MAX_BODIES)?])?;
             Ok(())
         })?;
         Ok(())
