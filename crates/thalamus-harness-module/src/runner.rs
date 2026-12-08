@@ -244,10 +244,12 @@ use cortexkit_role_llm_runner::run::interrupt_reasons::{
     HOST_EXITED, HOST_INTERRUPTED, RUNNER_CRASH, RUNNER_SHUTDOWN,
 };
 
-/// The ledger listener that wakes the runner's watcher when the outcome of one of the
-/// runner's own deliveries is recorded, so the change is taken up by the next sweep
-/// without waiting out the one-second interval (a sweep already running finishes first).
-fn wake_on_outcome(wake: Arc<tokio::sync::Notify>) -> thalamus_harness::ledger::ReceiptListener {
+/// A committed outcome ends any hand-back owed for the delivery and wakes the runner's
+/// watcher to take up the change without waiting out the one-second sweep interval.
+fn wake_on_outcome(
+    wake: Arc<tokio::sync::Notify>,
+    provider: Option<std::sync::Weak<dyn Provider>>,
+) -> thalamus_harness::ledger::ReceiptListener {
     Arc::new(move |change: &ReceiptChange| {
         if change.receipt.state.reports_outcome()
             && change
@@ -257,6 +259,13 @@ fn wake_on_outcome(wake: Arc<tokio::sync::Notify>) -> thalamus_harness::ledger::
                 .0
                 .starts_with(DELIVERY_PREFIX)
         {
+            if let Some(provider) = provider.as_ref().and_then(std::sync::Weak::upgrade) {
+                crate::native_tools::settle_person_steer(
+                    &provider,
+                    &change.receipt.request.session.0,
+                    &change.receipt.request.delivery_id.0,
+                );
+            }
             wake.notify_one();
         }
     })
@@ -2341,7 +2350,10 @@ impl Runner {
         }
         let receipts = {
             let mut held = ledger.lock().map_err(|_| "ledger mutex poisoned")?;
-            held.on_receipt_change(wake_on_outcome(wake.clone()));
+            held.on_receipt_change(wake_on_outcome(
+                wake.clone(),
+                plans.as_ref().map(Arc::downgrade),
+            ));
             held.before_receipt_commit(Arc::new(send_events::receipt_changed));
             held.receipts()
         };

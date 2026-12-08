@@ -9,6 +9,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 enum Answer {
     /// `accepted`, then the call's final frame: a held reply marked `yielded`.
     Accepted,
+    /// `unknown_call` once, then `accepted` on the next ask.
+    UnknownThenAccepted,
     /// `not_yieldable`: the call keeps waiting until the test releases it.
     NotYieldable,
 }
@@ -115,7 +117,10 @@ impl Route for YieldingRoute {
                 })
             }
             Some("tool.yield") => Ok(match provider.answer {
-                Answer::Accepted => {
+                Answer::UnknownThenAccepted if provider.named("tool.yield").len() == 1 => {
+                    json!({"answer": "unknown_call"})
+                }
+                Answer::Accepted | Answer::UnknownThenAccepted => {
                     provider.end.send_replace(Some(true));
                     json!({"answer": "accepted"})
                 }
@@ -307,6 +312,22 @@ impl Rig {
         )
         .await
         .expect("the hand-back never finished")
+        .unwrap();
+    }
+
+    async fn pending_person_steer(&self) {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            hand_back_for_person(
+                &self.provider,
+                &self.session.id.0,
+                "steer",
+                "run".into(),
+                || true,
+            ),
+        )
+        .await
+        .unwrap()
         .unwrap();
     }
 }
@@ -596,6 +617,46 @@ async fn only_a_tagged_tool_of_a_provider_serving_yields_is_asked() {
             .unwrap()
             .unwrap();
     }
+}
+
+#[tokio::test]
+async fn a_pending_person_steer_leaves_an_untagged_call_alone() {
+    let yielding = Arc::new(Yielding {
+        tagged: false,
+        ..Arc::into_inner(Yielding::new(Answer::Accepted)).unwrap()
+    });
+    let rig = rig(yielding).await;
+    rig.pending_person_steer().await;
+    let call = rig.start("msg_1/call_1").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(rig.yielding.named("tool.yield").is_empty());
+    rig.yielding.end.send_replace(Some(false));
+    tokio::time::timeout(Duration::from_secs(5), call)
+        .await
+        .unwrap()
+        .unwrap();
+    settle_person_steer(&rig.provider, &rig.session.id.0, "steer");
+}
+
+#[tokio::test]
+async fn a_persons_pending_steer_retries_a_late_yield_that_overtook_the_call() {
+    let rig = rig(Yielding::new(Answer::UnknownThenAccepted)).await;
+    rig.pending_person_steer().await;
+    let call = rig.start("msg_1/call_1").await;
+    let outcome = tokio::time::timeout(Duration::from_secs(5), call)
+        .await
+        .expect("the late yield was not retried")
+        .unwrap();
+    assert_eq!(
+        outcome,
+        Outcome::Completed {
+            result: json!({"content": [{"type": "text", "text": "Still waiting on the worker."}]}),
+        }
+    );
+    let expected = json!({"name": "tool.yield",
+        "arguments": {"call_key": "msg_1/call_1", "reason": "person_message"}});
+    assert_eq!(rig.yielding.named("tool.yield"), vec![expected; 2]);
+    settle_person_steer(&rig.provider, &rig.session.id.0, "steer");
 }
 
 /// A stop (the turn ended) that reaches a call a message has asked to hand back, before

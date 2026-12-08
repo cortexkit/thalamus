@@ -610,8 +610,9 @@ mod call_yield;
 pub(crate) mod late_events;
 pub(crate) mod step;
 pub(crate) use call_yield::{
-    deliver_late_notice, deliver_uncertain_notice, hand_back, hand_back_for_shutdown, HandedBack,
-    NoticeDone, PERSON_MESSAGE, URGENT_NOTICE,
+    deliver_late_notice, deliver_uncertain_notice, end_person_steers_for_run, hand_back,
+    hand_back_for_person, hand_back_for_shutdown, settle_person_steer, HandedBack, NoticeDone,
+    PERSON_MESSAGE, URGENT_NOTICE,
 };
 
 /// List call `call_key` of session `session`, sent to `module_id` on `route`, as a waiting
@@ -3241,16 +3242,9 @@ impl OwnerLane {
     ) -> ToolReply {
         let call_id = identity.call_key;
         // Only recorded calls can be handed back: their late notice survives restart.
-        let listed = (identity.log.is_some() && call_yield::can_hand_back(tool, self.late_results))
-            .then(|| {
-                call_yield::list(
-                    &self.provider,
-                    &session.id.0,
-                    &self.module_id,
-                    call_id,
-                    route.clone(),
-                )
-            });
+        let can_hand_back =
+            identity.log.is_some() && call_yield::can_hand_back(tool, self.late_results);
+        let listed = std::sync::OnceLock::new();
         let generation = identity.upgrade.map(|upgrade| upgrade.generation());
         let mut outbound = route.request_tool(body, budget);
         let mut started = false;
@@ -3264,6 +3258,19 @@ impl OwnerLane {
                 }
                 started = true;
                 let dispatched = outbound.as_mut().poll(cx);
+                // Listing can trigger a yield immediately. Hand the call to its route
+                // first, and don't list a call that already answered.
+                if can_hand_back && dispatched.is_pending() {
+                    listed.get_or_init(|| {
+                        call_yield::list(
+                            &self.provider,
+                            &session.id.0,
+                            &self.module_id,
+                            call_id,
+                            route.clone(),
+                        )
+                    });
+                }
                 drop(stop);
                 dispatched
             } else {
@@ -3282,7 +3289,7 @@ impl OwnerLane {
         let stopped = reply.is_none();
         let reply = match reply {
             Some(reply) => Some(reply),
-            None => match listed.as_ref().and_then(call_yield::Listed::stopped) {
+            None => match listed.get().and_then(call_yield::Listed::stopped) {
                 Some(ask) => {
                     let reply = call_yield::final_frame(ask, &mut request).await;
                     tracing::debug!(target: "native_tools", call_key = call_id,
@@ -3293,7 +3300,7 @@ impl OwnerLane {
                 None => None,
             },
         };
-        let asked = listed.is_some_and(|listed| listed.asked());
+        let asked = listed.get().is_some_and(|listed| listed.asked());
         tracing::debug!(target: "native_tools", call_key = call_id, stopped, asked,
             ended = reply.is_some(), "a call's request ended");
         let result = match reply {

@@ -929,6 +929,19 @@ impl Rig {
         captures_at(self.port)
     }
 
+    /// Pause the next model response before it sends its first byte, or release it.
+    pub(super) fn model_hold(&self, hold: bool) {
+        let endpoint = if hold { "hold-next" } else { "release" };
+        let output = std::process::Command::new("curl")
+            .args([
+                "-fsS",
+                &format!("http://127.0.0.1:{}/{endpoint}", self.port),
+            ])
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+    }
+
     /// Every request the stand-in model received, each as its messages' JSON texts with
     /// every object's keys in the order the request carried them. [`Self::captures`]
     /// decodes the requests, which sorts every object's keys, so it can't show a change in

@@ -208,6 +208,69 @@ async fn a_stored_person_steer_asks_the_waiting_calls_to_hand_back() {
     listed.take();
 }
 
+#[tokio::test]
+async fn calls_listed_after_a_person_steers_are_asked_only_while_a_steer_is_pending() {
+    let f = fixture();
+    f.call(
+        &owner(),
+        "session.send",
+        json!({"prompt": "work on it", "send_id": "first", "plan": person_plan()}),
+    )
+    .await
+    .unwrap();
+    f.provider
+        .call_yield
+        .lock()
+        .unwrap()
+        .insert("prefrontal-core".into());
+    let session = f.host.only();
+    let provider = f.runner.plan_provider().unwrap();
+    let route = Arc::new(Yields::default());
+    let list = |key| {
+        crate::native_tools::list_waiting_for_test(
+            &provider,
+            &session,
+            "prefrontal-core",
+            key,
+            route.clone(),
+        )
+    };
+    for send_id in ["person-one", "person-two"] {
+        *f.host.inbox_next_steer.lock().unwrap() = true;
+        f.call(
+            &binding_as("app"),
+            "session.send",
+            json!({"prompt": send_id, "send_id": send_id, "delivery": "steer"}),
+        )
+        .await
+        .unwrap();
+    }
+    assert!(route.0.lock().unwrap().is_empty());
+    let check_ask = async |key: &str, index: usize| {
+        assert_eq!(
+            until("the late call was never asked to hand back", 5, || {
+                route.0.lock().unwrap().get(index).cloned()
+            })
+            .await,
+            json!({"name": "tool.yield",
+                "arguments": {"call_key": key, "reason": "person_message"}}),
+        );
+    };
+    let first = list("msg_1/call_1");
+    check_ask("msg_1/call_1", 0).await;
+    drop(first);
+
+    f.host.answer(&session, "the first steer can go in now");
+    let second = list("msg_2/call_2");
+    check_ask("msg_2/call_2", 1).await;
+    drop(second);
+
+    f.host.answer(&session, "the last steer can go in now");
+    let _after = list("msg_3/call_3");
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(route.0.lock().unwrap().len(), 2, "both steers have landed");
+}
+
 /// [`person_plan`] with the owner's own sender entry, prefrontal-core's, marked `yields`
 /// (llm-runner `notice_yield`): its urgent messages may hand the waiting calls back.
 fn urgent_plan() -> Value {
@@ -1338,10 +1401,23 @@ async fn check_handed_back_turn(captures: impl Fn() -> Vec<Value>, key: &str, me
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_the_persons_steer_hands_back_a_waiting_call() {
+    opencode2_person_hand_back(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.4.6 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_a_persons_steer_hands_back_a_call_that_starts_later() {
+    opencode2_person_hand_back(true).await;
+}
+
+async fn opencode2_person_hand_back(steer_first: bool) {
     use super::tests_opencode2_real::{model, plan, Rig};
     let rig = Rig::start("real-opencode2-call-yield").await;
     let gate = waiting_bash(&rig.provider);
     let binding = rig.binding("ses_yield");
+    if steer_first {
+        rig.model_hold(true);
+    }
     let started = rig
         .call(
             &binding,
@@ -1352,7 +1428,14 @@ async fn real_opencode2_the_persons_steer_hands_back_a_waiting_call() {
         .await;
     let run_id = started["run_id"].clone();
     assert!(!run_id.is_null(), "{started}");
-    let key = bash_call_key(&rig.provider).await;
+    if steer_first {
+        until("the first model request never arrived", 30, || {
+            (!rig.captures().is_empty()).then_some(())
+        })
+        .await;
+    } else {
+        bash_call_key(&rig.provider).await;
+    }
     let mut person = binding.clone();
     person.principal = Some(subc_protocol::Principal::Reserved {
         module_id: "app".into(),
@@ -1364,6 +1447,10 @@ async fn real_opencode2_the_persons_steer_hands_back_a_waiting_call() {
             "delivery": "steer"}),
     )
     .await;
+    if steer_first {
+        rig.model_hold(false);
+    }
+    let key = bash_call_key(&rig.provider).await;
     handed_back(&rig.provider, &key).await;
     let status = super::tests::settle(&rig.runner, &binding, &run_id, 120).await;
     assert_eq!(status["state"], "completed", "{status}");
@@ -1567,29 +1654,71 @@ async fn pi_head_with_plan(
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs a real Pi install (PI_BIN) and python3"]
 async fn real_pi_the_persons_steer_hands_back_a_waiting_call() {
+    pi_person_hand_back(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs a real Pi install (PI_BIN) and python3"]
+async fn real_pi_a_persons_steer_hands_back_a_call_that_starts_later() {
+    pi_person_hand_back(true).await;
+}
+
+async fn pi_person_hand_back(steer_first: bool) {
     use crate::pi_head::open::tests as pi;
+    use crate::runner::host::Host;
     let (f, real, core) = pi_head_with_person_plan().await;
     let runner = pi::runner(&f);
     let provider = pi::provider(&f);
+    let prompt = if steer_first {
+        "HOLD_FIRST_REPLY TOOL_TURN, then wait on the worker."
+    } else {
+        "TOOL_TURN, then wait on the worker."
+    };
     // The send's reply names its run once the extension has claimed its prompt.
     let started = pi::went_out(
         &runner,
         &core,
-        &json!({"send_id": "yield-1", "prompt": "TOOL_TURN, then wait on the worker."}),
+        &json!({"send_id": "yield-1", "prompt": prompt}),
     )
     .await;
-    let key = bash_call_key(&provider).await;
+    if steer_first {
+        until("the first model request never arrived", 30, || {
+            (!pi::captures(real.port).is_empty()).then_some(())
+        })
+        .await;
+    } else {
+        bash_call_key(&provider).await;
+    }
     let run_id = started["run_id"].clone();
     assert!(!run_id.is_null(), "{started}");
+    let person = pi::head_binding(&real.session, "app");
     pi::call_as(
         &runner,
-        &pi::head_binding(&real.session, "app"),
+        &person,
         "session.send",
         json!({"send_id": "person-1", "prompt": "PERSON_STEER: look at this first.",
             "delivery": "steer"}),
     )
     .await
     .unwrap();
+    if steer_first {
+        let session = runner
+            .session(&core.session_ref().unwrap())
+            .unwrap()
+            .unwrap();
+        let send = runner
+            .existing_send(&person, Some(&session), "person-1")
+            .unwrap()
+            .unwrap();
+        until("Pi never claimed the person's steer", 10, || {
+            pi::host(&f)
+                .holds_handed(&session.key, &send.delivery_id)
+                .then_some(())
+        })
+        .await;
+        pi::release_held_reply(real.port);
+    }
+    let key = bash_call_key(&provider).await;
     handed_back(&provider, &key).await;
     let status = super::tests::settle(&runner, &core, &run_id, 120).await;
     assert_eq!(status["state"], "completed", "{status}");

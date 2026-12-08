@@ -939,7 +939,7 @@ impl Runner {
             .get(binding.harness())
             .is_some_and(|host| host.steer_reaches_model_once_claimed());
         if !waits {
-            crate::native_tools::hand_back(&provider, &host_session, reason);
+            self.ask_for_steer(session_ref, send_id, &provider, &host_session, reason);
             return;
         }
         let delivery = self
@@ -958,6 +958,7 @@ impl Runner {
                     .map(|host| (host.clone(), session.key.clone()))
             });
         let receipts = self.receipts.clone();
+        let runner = self.self_ref.clone();
         let session_ref = session_ref.to_owned();
         let send_id = send_id.to_owned();
         tokio::spawn(async move {
@@ -990,8 +991,57 @@ impl Runner {
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
-            crate::native_tools::hand_back(&provider, &host_session, reason);
+            if let Some(runner) = runner.upgrade() {
+                runner.ask_for_steer(&session_ref, &send_id, &provider, &host_session, reason);
+            } else {
+                crate::native_tools::hand_back(&provider, &host_session, reason);
+            }
         });
+    }
+
+    fn ask_for_steer(
+        &self,
+        session_ref: &str,
+        send_id: &str,
+        provider: &Arc<dyn Provider>,
+        host_session: &str,
+        reason: &'static str,
+    ) {
+        if reason == crate::native_tools::PERSON_MESSAGE {
+            // An ordered send still waiting for a mode has no steer delivery to mark.
+            // Its arrival still asks the session's waiting calls to hand back; a later
+            // mode choice does not repeat that request.
+            let send = self
+                .store
+                .snapshot(session_ref, |tx| tx.send::<SendRecord>(send_id))
+                .ok()
+                .flatten()
+                .filter(|send| send.delivery == "steer" && send.delivery_id.ends_with(":join"));
+            if let Some(send) = send {
+                let delivery = DeliveryId(send.delivery_id);
+                crate::native_tools::hand_back_for_person(
+                    provider,
+                    host_session,
+                    &delivery.0,
+                    send.run_id.clone(),
+                    || {
+                        matches!(
+                            self.store.snapshot(session_ref, |tx| {
+                                tx.run_state::<super::read::RunMeta>(&send.run_id)
+                            }),
+                            Ok(Some(run)) if !run.terminal()
+                        ) && self.receipts.record(&delivery).is_ok_and(|receipt| {
+                            receipt.is_none_or(|receipt| {
+                                receipt.request.session.0 == host_session
+                                    && !receipt.state.reports_outcome()
+                            })
+                        })
+                    },
+                );
+                return;
+            }
+        }
+        crate::native_tools::hand_back(provider, host_session, reason);
     }
 
     pub(super) fn delivery_request(
@@ -1432,7 +1482,8 @@ impl Runner {
                 // session's waiting calls to hand back (`call_yield`, `notice_yield`). That
                 // goes out only once the send is stored, on a task of its own: the reply
                 // never waits on a provider, and no provider is called under the session's
-                // lock. With no call waiting (no run, say), the send is an ordinary steer.
+                // lock. A person's steer joining a run can also hand back calls that
+                // start before its delivery settles.
                 let (session, hand_back) = delivery::hand_back_target(
                     binding,
                     session,

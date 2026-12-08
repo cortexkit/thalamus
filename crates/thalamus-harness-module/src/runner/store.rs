@@ -2368,7 +2368,11 @@ impl Store {
             .upgrade()
             .filter(|_| !finished.is_empty())
         {
+            let provider = runner.plan_provider();
             for run in finished.keys() {
+                if let Some(provider) = &provider {
+                    crate::native_tools::end_person_steers_for_run(provider, run);
+                }
                 runner.finish_run_wait(session, run);
             }
         }

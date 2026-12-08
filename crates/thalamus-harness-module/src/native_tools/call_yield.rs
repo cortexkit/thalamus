@@ -6,7 +6,8 @@
 //! person's message, or the urgent one, out of the turn until the call ends. While
 //! a call that can hand back waits on its provider, it is listed here under its session.
 //! When either message arrives, the runner asks each listed call's provider to hand it
-//! back (`tool.yield`), giving the reason. A provider that accepts answers the call within
+//! back (`tool.yield`), giving the reason. A person's pending steer also asks calls that
+//! start before it lands. A provider that accepts answers the call within
 //! five seconds, usually with a held reply marked `yielded`: the call then ends at once on
 //! that reply's interim content, and the work carries on at the provider. Its real result
 //! comes later on the provider's late-results feed and reaches the session as a notice
@@ -58,7 +59,19 @@ pub(super) enum Ask {
 /// Listed calls by runner and session, each by call key. A process may run several
 /// runners (tests do), each with its own provider, so the provider's address is part of
 /// the key, as a feed's ledger is for [`late_feed`].
-type Registry = HashMap<(usize, String), HashMap<String, Arc<Waiting>>>;
+type SessionKey = (usize, String);
+
+#[derive(Default)]
+struct Registry {
+    calls: HashMap<SessionKey, HashMap<String, Arc<Waiting>>>,
+    /// Person steers by delivery id.
+    steers: HashMap<SessionKey, HashMap<String, PersonSteer>>,
+}
+
+struct PersonSteer {
+    run: String,
+    pending: bool,
+}
 
 fn registry() -> std::sync::MutexGuard<'static, Registry> {
     static CALLS: std::sync::OnceLock<std::sync::Mutex<Registry>> = std::sync::OnceLock::new();
@@ -91,7 +104,7 @@ impl Listed {
     /// so an ask either came first and is answered here, or never goes out.
     pub(super) fn stopped(&self) -> Option<tokio::sync::watch::Receiver<Ask>> {
         let mut registry = registry();
-        if let Some(calls) = registry.get_mut(&self.key) {
+        if let Some(calls) = registry.calls.get_mut(&self.key) {
             if calls
                 .get(&self.call.call_key)
                 .is_some_and(|listed| Arc::ptr_eq(listed, &self.call))
@@ -99,7 +112,7 @@ impl Listed {
                 calls.remove(&self.call.call_key);
             }
             if calls.is_empty() {
-                registry.remove(&self.key);
+                registry.calls.remove(&self.key);
             }
         }
         self.asked().then(|| self.call.ask.subscribe())
@@ -134,7 +147,7 @@ pub(super) async fn final_frame<F: std::future::Future + Unpin>(
 impl Drop for Listed {
     fn drop(&mut self) {
         let mut registry = registry();
-        if let Some(calls) = registry.get_mut(&self.key) {
+        if let Some(calls) = registry.calls.get_mut(&self.key) {
             if calls
                 .get(&self.call.call_key)
                 .is_some_and(|listed| Arc::ptr_eq(listed, &self.call))
@@ -142,7 +155,7 @@ impl Drop for Listed {
                 calls.remove(&self.call.call_key);
             }
             if calls.is_empty() {
-                registry.remove(&self.key);
+                registry.calls.remove(&self.key);
             }
         }
     }
@@ -165,10 +178,26 @@ pub(super) fn list(
         asked: AtomicBool::new(false),
         ask: tokio::sync::watch::Sender::new(Ask::Unasked),
     });
-    registry()
-        .entry(key.clone())
-        .or_default()
-        .insert(call_key.to_owned(), call.clone());
+    let asks = {
+        let mut registry = registry();
+        registry
+            .calls
+            .entry(key.clone())
+            .or_default()
+            .insert(call_key.to_owned(), call.clone());
+        registry
+            .steers
+            .get(&key)
+            .is_some_and(|steers| steers.values().any(|steer| steer.pending))
+            .then(|| claim(std::iter::once(&call)))
+    };
+    if let Some(asks) = asks {
+        let provider = provider.clone();
+        let session = session.to_owned();
+        tokio::spawn(async move {
+            ask_waiting(&provider, asks, Some(&session), PERSON_MESSAGE, None, true).await;
+        });
+    }
     Listed { key, call }
 }
 
@@ -222,17 +251,84 @@ pub(crate) fn hand_back(
     session: &str,
     reason: &'static str,
 ) -> tokio::task::JoinHandle<()> {
-    let calls = claim(
-        registry()
-            .get(&(provider_key(provider), session.to_owned()))
-            .into_iter()
-            .flat_map(|calls| calls.values()),
+    message_hand_back(provider, session, reason, None)
+}
+
+/// Also ask calls listed later if this steer is still waiting to reach its run. Install
+/// the inactive entry before checking the store so a receipt or run-end notification
+/// can remove it during the check. Store reads don't hold the registry lock.
+pub(crate) fn hand_back_for_person(
+    provider: &Arc<dyn Provider>,
+    session: &str,
+    delivery: &str,
+    run: String,
+    still_pending: impl FnOnce() -> bool,
+) -> tokio::task::JoinHandle<()> {
+    let key = (provider_key(provider), session.to_owned());
+    registry().steers.entry(key).or_default().insert(
+        delivery.to_owned(),
+        PersonSteer {
+            run,
+            pending: false,
+        },
     );
+    if still_pending() {
+        message_hand_back(provider, session, PERSON_MESSAGE, Some(delivery))
+    } else {
+        settle_person_steer(provider, session, delivery);
+        hand_back(provider, session, PERSON_MESSAGE)
+    }
+}
+
+fn message_hand_back(
+    provider: &Arc<dyn Provider>,
+    session: &str,
+    reason: &'static str,
+    ready: Option<&str>,
+) -> tokio::task::JoinHandle<()> {
+    let key = (provider_key(provider), session.to_owned());
+    let calls = {
+        let mut registry = registry();
+        if let Some(steer) = ready.and_then(|id| registry.steers.get_mut(&key)?.get_mut(id)) {
+            steer.pending = true;
+        }
+        claim(
+            registry
+                .calls
+                .get(&key)
+                .into_iter()
+                .flat_map(|calls| calls.values()),
+        )
+    };
     tracing::info!(target: "native_tools", session, reason, waiting = calls.len(),
         "a message could hand back waiting calls");
     let provider = provider.clone();
     let session = session.to_owned();
-    tokio::spawn(async move { ask_waiting(&provider, calls, Some(&session), reason, None).await })
+    tokio::spawn(async move {
+        ask_waiting(&provider, calls, Some(&session), reason, None, false).await;
+    })
+}
+
+pub(crate) fn settle_person_steer(provider: &Arc<dyn Provider>, session: &str, delivery: &str) {
+    let key = (provider_key(provider), session.to_owned());
+    let mut registry = registry();
+    if let Some(steers) = registry.steers.get_mut(&key) {
+        steers.remove(delivery);
+        if steers.is_empty() {
+            registry.steers.remove(&key);
+        }
+    }
+}
+
+pub(crate) fn end_person_steers_for_run(provider: &Arc<dyn Provider>, run: &str) {
+    let owner = provider_key(provider);
+    registry().steers.retain(|(provider, _), steers| {
+        if *provider != owner {
+            return true;
+        }
+        steers.retain(|_, steer| steer.run != run);
+        !steers.is_empty()
+    });
 }
 
 /// A daemon shutdown asks on the same live routes as a message does, across all of
@@ -244,11 +340,20 @@ pub(crate) async fn hand_back_for_shutdown(
     let owner = provider_key(provider);
     let calls = claim(
         registry()
+            .calls
             .iter()
             .filter(|((provider, _), _)| *provider == owner)
             .flat_map(|(_, calls)| calls.values()),
     );
-    ask_waiting(provider, calls, None, "daemon_shutdown", Some(deadline)).await;
+    ask_waiting(
+        provider,
+        calls,
+        None,
+        "daemon_shutdown",
+        Some(deadline),
+        false,
+    )
+    .await;
 }
 
 fn claim<'a>(calls: impl Iterator<Item = &'a Arc<Waiting>>) -> Vec<Arc<Waiting>> {
@@ -271,6 +376,7 @@ async fn ask_waiting(
     session: Option<&str>,
     reason: &'static str,
     deadline: Option<tokio::time::Instant>,
+    listed_late: bool,
 ) {
     if calls.is_empty() {
         return;
@@ -299,7 +405,11 @@ async fn ask_waiting(
             })
             .map(|call| {
                 async move {
-                    let answer = ask(&call, reason, deadline).await;
+                    let answer = if listed_late {
+                        ask_new_call(&call, reason).await
+                    } else {
+                        ask(&call, reason, deadline).await
+                    };
                     call.ask.send_modify(|ask| {
                         *ask = match (*ask, &answer) {
                             (Ask::Sent(at), Some(YieldAnswer::Accepted)) => Ask::Accepted(at),
@@ -311,6 +421,28 @@ async fn ask_waiting(
                 }
             });
     futures_util::future::join_all(asks).await;
+}
+
+/// The request is already handed to the route, but the yield can reach the provider
+/// before it has registered the call. Retry only that answer, in the original budget.
+async fn ask_new_call(call: &Waiting, reason: &str) -> Option<YieldAnswer> {
+    let Ask::Sent(at) = *call.ask.borrow() else {
+        return None;
+    };
+    let deadline = at + Duration::from_millis(CALL_YIELD_DEADLINE_MS);
+    let mut answer = ask(call, reason, Some(deadline)).await;
+    for delay_ms in [250, 500] {
+        if !matches!(answer, Some(YieldAnswer::UnknownCall)) {
+            break;
+        }
+        let next = tokio::time::Instant::now() + Duration::from_millis(delay_ms);
+        if next >= deadline {
+            break;
+        }
+        tokio::time::sleep_until(next).await;
+        answer = ask(call, reason, Some(deadline)).await;
+    }
+    answer
 }
 
 /// Send one call's yield for `reason` and read the answer, within the five seconds a

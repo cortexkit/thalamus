@@ -518,8 +518,10 @@ LOCAL_HOST_BINARY = {
     # person's steer hands back a waiting call, whose late result then comes as a notice,
     # and `session.stop_all` ends the turn and asks every provider to stop.
     "thalamus-harness-module runner::tests_call_yield::real_opencode2_the_persons_steer_hands_back_a_waiting_call",
+    "thalamus-harness-module runner::tests_call_yield::real_opencode2_a_persons_steer_hands_back_a_call_that_starts_later",
     "thalamus-harness-module runner::tests_call_yield::real_opencode2_stop_all_ends_the_turn_and_stops_every_provider",
     "thalamus-harness-module runner::tests_call_yield::real_pi_the_persons_steer_hands_back_a_waiting_call",
+    "thalamus-harness-module runner::tests_call_yield::real_pi_a_persons_steer_hands_back_a_call_that_starts_later",
     "thalamus-harness-module runner::tests_call_yield::real_pi_a_steer_hands_back_a_waiting_call_only_once_pi_holds_it",
     "thalamus-harness-module runner::tests_call_yield::real_pi_stop_all_ends_the_turn_and_stops_every_provider",
     # The same hosts: the scope owner's urgent message (`yield: true`) hands back a waiting
