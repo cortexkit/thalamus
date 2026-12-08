@@ -8018,7 +8018,109 @@ async fn real_opencode2_a_running_calls_start_reaches_subscribers_while_it_runs(
         1,
         "{kinds:?}"
     );
+    check_one_calls_finish_precedes_the_other_calls_answer(&rig).await;
     rig.running.shutdown().await;
+}
+
+async fn check_one_calls_finish_precedes_the_other_calls_answer(rig: &Rig) {
+    use std::time::Duration;
+
+    *rig.provider.tool_gate.lock().unwrap() = None;
+    let gate = Arc::new(tokio::sync::Semaphore::new(0));
+    rig.provider
+        .tool_gates_by_call
+        .lock()
+        .unwrap()
+        .insert("call_two_1".into(), gate.clone());
+    let binding = rig.binding("ses_early_tool_finish");
+    let mut live = rig
+        .runner
+        .subscribe(&binding, &json!({"from":"live"}))
+        .await
+        .unwrap();
+    let run = started(
+        rig,
+        &binding,
+        json!({"prompt":"TWO_TOOLS, then answer.",
+        "send_id":"early-tool-finish", "model":model(), "plan":plan(&["aft", "prefrontal-core"])}),
+    )
+    .await;
+    wait_until("the second call did not reach its provider", || {
+        rig.provider
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(_, body)| body["tool_call_id"] == "call_two_1")
+    })
+    .await;
+
+    let mut frames = Vec::new();
+    let early = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            frames.extend(rig.runner.poll(&mut live).unwrap());
+            if let Some(frame) = frames
+                .iter()
+                .find(|f| f["event"]["type"] == "tool_finished")
+            {
+                break frame["event"].clone();
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the fast call did not finish before the slow answer: {frames:?}"));
+    let mid = early["mid"].as_str().unwrap();
+    assert_eq!(early["tool_call_id"], "call_two_0", "{early}");
+    assert_eq!(early["call_key"], format!("{mid}/call_two_0"), "{early}");
+    assert_eq!(early["outcome"], "ok", "{early}");
+    assert_eq!(early["output_bytes"], "PROBE_TOOL".len(), "{early}");
+    assert!(early["finished_at"].is_u64(), "{early}");
+    assert!(!rig
+        .runner
+        .message_stored(&binding.session_ref().unwrap(), mid)
+        .unwrap());
+    assert!(!frames
+        .iter()
+        .any(|f| f["event"]["type"] == "message_finished" && f["event"]["mid"] == mid));
+    let before_release = frames.len();
+
+    gate.add_permits(1);
+    let status = settle(&rig.runner, &binding, &run, 30).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    frames.extend(rig.runner.poll(&mut live).unwrap());
+    let finished: Vec<_> = frames
+        .iter()
+        .map(|f| &f["event"])
+        .filter(|e| {
+            e["mid"] == mid
+                && matches!(
+                    e["type"].as_str(),
+                    Some("tool_finished" | "message_finished")
+                )
+        })
+        .map(|e| (e["type"].as_str().unwrap(), e["tool_call_id"].as_str()))
+        .collect();
+    assert_eq!(
+        finished,
+        [
+            ("tool_finished", Some("call_two_0")),
+            ("tool_finished", Some("call_two_1")),
+            ("message_finished", None)
+        ]
+    );
+    if let Some(path) = std::env::var_os("THALAMUS_OC2_EARLY_TOOL_FINISH_SAMPLE") {
+        std::fs::write(
+            path,
+            serde_json::to_string_pretty(&json!({
+                "before_slow_release": &frames[..before_release],
+                "after_slow_release": &frames[before_release..],
+            }))
+            .unwrap()
+                + "\n",
+        )
+        .unwrap();
+    }
 }
 
 /// A call its run's owner stopped while its provider still ran it (`run.cancel`) finishes

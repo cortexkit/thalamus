@@ -1133,7 +1133,7 @@ use super::tests::fakes::FakeProvider;
 /// handed back or the returned gate gets a permit. Handed back, it ends on a held reply
 /// marked `yielded` with interim text; released, on its real result. `aft` declares
 /// `late_results`, serves `tool.yield` and, with `prefrontal-core`, `tool.stop_session`.
-pub(super) fn waiting_bash(provider: &FakeProvider) -> Arc<tokio::sync::Semaphore> {
+pub(crate) fn waiting_bash(provider: &FakeProvider) -> Arc<tokio::sync::Semaphore> {
     let bash = ("aft".to_owned(), "bash".to_owned());
     provider
         .result_formats
@@ -1169,7 +1169,7 @@ pub(super) fn waiting_bash(provider: &FakeProvider) -> Arc<tokio::sync::Semaphor
 /// `plan` with `bash` tagged `call.yield/v1`, and naming `app` as the sender that
 /// carries the person's messages (with an app's Stop grant) and `aft` as a sender whose
 /// notices may start a run.
-pub(super) fn yielding(mut plan: Value) -> Value {
+pub(crate) fn yielding(mut plan: Value) -> Value {
     for provider in plan["composition"]["providers"].as_array_mut().unwrap() {
         if provider["provider"] != "aft" {
             continue;
@@ -1210,7 +1210,7 @@ async fn until<T>(what: &str, seconds: u64, found: impl Fn() -> Option<T>) -> T 
 }
 
 /// The key of the `bash` call the provider received, once it did.
-pub(super) async fn bash_call_key(provider: &FakeProvider) -> String {
+pub(crate) async fn bash_call_key(provider: &FakeProvider) -> String {
     until("the bash call never reached its provider", 60, || {
         provider
             .requests

@@ -151,7 +151,7 @@ pub(crate) use tests::fakes as test_fakes;
 #[cfg(test)]
 mod tests_adopt_speed;
 #[cfg(test)]
-mod tests_call_yield;
+pub(crate) mod tests_call_yield;
 #[cfg(test)]
 mod tests_claude_code;
 #[cfg(test)]

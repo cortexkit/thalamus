@@ -127,6 +127,15 @@ impl Tx<'_> {
         Ok(changed)
     }
 
+    /// An answer for this key carried interim content, even if its late notice has arrived.
+    pub(crate) fn was_handed_back(&self, key: &str) -> rusqlite::Result<bool> {
+        self.tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM harness_runner_yielded_call WHERE session_ref=?1 AND call_key=?2)",
+            params![self.session_ref, key],
+            |row| row.get(0),
+        )
+    }
+
     /// The handed-back call `key`'s notice was stored, or can never be: its late result is
     /// no longer owed to the session.
     pub(crate) fn yielded_call_noticed(&self, key: &str, now: u64) -> rusqlite::Result<()> {

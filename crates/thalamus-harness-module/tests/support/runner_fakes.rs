@@ -73,6 +73,8 @@ pub struct FakeProvider {
     /// While set, a tool call answered from `tool_replies` waits for a permit, so a test
     /// can act while the call runs.
     pub tool_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
+    /// Pause a particular call without holding the other calls in its step.
+    pub tool_gates_by_call: Mutex<BTreeMap<String, Arc<tokio::sync::Semaphore>>>,
     pub command_delay_ms: Mutex<u64>,
     pub command_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
     pub command_open_gate: Mutex<Option<Arc<tokio::sync::Semaphore>>>,
@@ -459,7 +461,14 @@ impl Route for FakeRoute {
                     .get(&(self.module.clone(), name.to_owned()))
                     .cloned()
             });
-            let gate = self.provider.tool_gate.lock().unwrap().clone();
+            let gate = self
+                .provider
+                .tool_gates_by_call
+                .lock()
+                .unwrap()
+                .get(body["tool_call_id"].as_str().unwrap_or_default())
+                .cloned()
+                .or_else(|| self.provider.tool_gate.lock().unwrap().clone());
             if let Some(gate) = gate {
                 match handed_back {
                     // A call that can be handed back ends on whichever comes first.

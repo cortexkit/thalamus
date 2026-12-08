@@ -1224,11 +1224,8 @@ pub(super) fn record_stored_opencode2(
         // message's own.
         let run = recorded
             .and_then(|recorded| recorded["run_id"].as_str())
-            .or(owner)
-            .map(|run| tx.run_state::<RunRecord>(run))
-            .transpose()?
-            .flatten();
-        let stopped = run.is_some_and(|run| run.cancel_requested || run.state == "cancelled");
+            .or(owner);
+        let stopped = opencode2_run_stopped(tx, run)?;
         let outcome = match item["state"]["status"].as_str() {
             Some("completed") => "ok",
             _ if stopped => "cancelled",
@@ -1265,6 +1262,14 @@ pub(super) fn record_stored_opencode2(
     }
     tx.event(finished);
     Ok(())
+}
+
+fn opencode2_run_stopped(tx: &store::Tx<'_>, run: Option<&str>) -> rusqlite::Result<bool> {
+    let run = run
+        .map(|id| tx.run_state::<RunRecord>(id))
+        .transpose()?
+        .flatten();
+    Ok(run.is_some_and(|run| run.cancel_requested || run.state == "cancelled"))
 }
 
 /// The members of a session record a subscription page needs. Decoding only these lets
@@ -1615,7 +1620,7 @@ fn record_canonical(
             }
             let tool = &mut recorded["tools"][call];
             if kind == "tool_finished" && tool["finished"] != true {
-                let outcome = event["outcome"]
+                let mut outcome = event["outcome"]
                     .as_str()
                     .filter(|outcome| {
                         matches!(
@@ -1624,6 +1629,12 @@ fn record_canonical(
                         )
                     })
                     .unwrap_or("error");
+                if opencode2
+                    && outcome == "error"
+                    && opencode2_run_stopped(tx, tool["run_id"].as_str())?
+                {
+                    outcome = "cancelled";
+                }
                 let mut finished = json!({"type":"tool_finished","mid":mid,"tool_call_id":call,
                     "outcome":outcome,"output_bytes":event["output_bytes"].as_u64().unwrap_or(0)});
                 if let Some(key) = &call_key {
@@ -1663,10 +1674,15 @@ fn record_canonical(
                     }
                 }
                 call_times::release(tx, &mut state, key)?;
-                if pi {
-                    if let Some(at) = times.answered_at {
-                        finished["finished_at"] = json!(at);
+                let at = times.answered_at.or_else(|| {
+                    if opencode2 {
+                        event["finished_at"].as_u64()
+                    } else {
+                        None
                     }
+                });
+                if let Some(at) = at {
+                    finished["finished_at"] = json!(at);
                 }
                 control(tx, finished);
             }
@@ -2017,6 +2033,63 @@ impl Runner {
                 let _ = state.sender.send(json!({"type":"display_reset"}));
             }
         }
+    }
+
+    /// The tool answer and the host's native start arrive on different connections.
+    /// If the start is missing, let the stored reply supply the lifecycle as usual.
+    pub(crate) async fn ingest_opencode2_tool_finish(
+        &self,
+        session: &str,
+        event: Value,
+    ) -> Result<(), &'static str> {
+        let mid = event["mid"].as_str().ok_or("invalid_tool_finish")?;
+        let call = event["tool_call_id"]
+            .as_str()
+            .ok_or("invalid_tool_finish")?;
+        let key = event["call_key"].as_str().ok_or("invalid_tool_finish")?;
+        let mut changes = self.store.changes(session);
+        let ready = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            loop {
+                let decision = self
+                    .store
+                    .snapshot(session, |tx| {
+                        if tx.message_assignment(mid)?.is_some() || tx.source_retired(mid)? {
+                            return Ok(Some(false));
+                        }
+                        let (_, state) = tx.transport()?;
+                        let tool = &state["canonical_controls"][mid]["tools"][call];
+                        if tool["finished"] == true {
+                            Ok(Some(false))
+                        } else if tool["started"] == true {
+                            // Hand-back's interim answer still follows the stored-message
+                            // lifecycle, and its late result still arrives as a notice.
+                            Ok(Some(!tx.was_handed_back(key)?))
+                        } else {
+                            Ok(None)
+                        }
+                    })
+                    .map_err(super::window::unreadable!())?;
+                if let Some(ready) = decision {
+                    return Ok::<_, &'static str>(ready);
+                }
+                if changes.changed().await.is_err() {
+                    return Ok(false);
+                }
+            }
+        })
+        .await
+        .unwrap_or(Ok(false))?;
+        if ready {
+            self.ingest_events(
+                session,
+                crate::bridge::shim_v4::EventBatch {
+                    batch: vec![json!({"kind":"control","role":"assistant","event":event})],
+                    gap: false,
+                },
+            )
+            .await?;
+        }
+        Ok(())
     }
 
     pub(crate) async fn ingest_events(

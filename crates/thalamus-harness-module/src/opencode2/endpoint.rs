@@ -1436,9 +1436,10 @@ impl Endpoint {
                             .structured_at_step_limit(reference, &value)
                             .await?;
                         if structured.is_none() {
-                            return Ok(
-                                json!({"accepted": false, "reason": NOT_EXECUTED_AT_STEP_LIMIT}),
-                            );
+                            let answer =
+                                json!({"accepted": false, "reason": NOT_EXECUTED_AT_STEP_LIMIT});
+                            self.publish_tool_finish(reference, &value, &answer);
+                            return Ok(answer);
                         }
                     }
                 }
@@ -1491,6 +1492,7 @@ impl Endpoint {
                             answer["step_asks"] = json!(why);
                         }
                     }
+                    self.publish_tool_finish(reference, &value, &answer);
                 }
                 Ok(answer)
             }
@@ -1957,6 +1959,56 @@ impl Endpoint {
 }
 
 impl Endpoint {
+    fn publish_tool_finish(&self, reference: &str, request: &Value, answer: &Value) {
+        let Some(key) = request["call_key"].as_str() else {
+            return;
+        };
+        let Some((mid, call)) = key.split_once('/') else {
+            return;
+        };
+        if mid.is_empty() || call.is_empty() || request["call_id"] != call {
+            return;
+        }
+        let ok = answer["accepted"] != false && answer["result"]["outcome"] == "completed";
+        let output_bytes = if ok {
+            let result = &answer["result"]["result"];
+            // These are the text forms the plugin passes to OpenCode as tool content.
+            result
+                .as_str()
+                .or_else(|| result["output"].as_str())
+                .map_or_else(
+                    || {
+                        result["content"]
+                            .as_array()
+                            .into_iter()
+                            .flatten()
+                            .filter(|block| block["type"] == "text")
+                            .filter_map(|block| block["text"].as_str())
+                            .map(str::len)
+                            .sum()
+                    },
+                    str::len,
+                )
+        } else {
+            0
+        };
+        let event = json!({"type":"tool_finished","mid":mid,"tool_call_id":call,"call_key":key,
+            "outcome":if ok { "ok" } else { "error" },"output_bytes":output_bytes,
+            "finished_at":crate::now().0,"unless_stored":true});
+        let runner = Arc::downgrade(&self.runner);
+        let reference = reference.to_owned();
+        // The plugin's answer doesn't wait on the host's event stream or a store write.
+        tokio::spawn(async move {
+            let Some(runner) = runner.upgrade() else {
+                return;
+            };
+            if let Err(error) = runner.ingest_opencode2_tool_finish(&reference, event).await {
+                tracing::debug!(target: "opencode2", session_ref = %reference, error,
+                    "the tool finish was not taken live; the stored reply can still finish it");
+            }
+        });
+    }
+
     /// Puts in a settled tool call's `answer` the sends that ride that call's result
     /// (`rides`, as a render plan lists them on the tool part), after landing on it the
     /// sends that wait for a tool result (`Runner::answered_rides`). `call` is the
@@ -2071,6 +2123,256 @@ mod tests {
             },
         );
         Endpoint::new(f.runner.clone(), host)
+    }
+
+    #[tokio::test]
+    async fn a_tool_answer_finishes_live_before_the_steps_other_call() {
+        let mut f = request_fixture(json!({})).await;
+        let endpoint = endpoint_for(&f);
+        let owner = owner();
+        let reference = owner.session_ref().unwrap();
+        let mut live = f
+            .runner
+            .subscribe(&owner, &json!({"from":"live"}))
+            .await
+            .unwrap();
+        let call = |id: &str| {
+            json!({"session_id":f.host.only(), "call_id":id,
+            "call_key":format!("reply/{id}"), "tool":"bash", "args":{"command":"true"}})
+        };
+        let fast = call("fast");
+        let slow = call("slow");
+        let gate = Arc::new(tokio::sync::Semaphore::new(0));
+        f.provider
+            .tool_gates_by_call
+            .lock()
+            .unwrap()
+            .insert("slow".into(), gate.clone());
+        let control = |event: Value| json!({"kind":"control","role":"assistant","event":event});
+        let start = |id: &str| {
+            control(json!({"type":"tool_started","mid":"reply",
+            "tool_call_id":id,"name":"bash","arguments":{"command":"true"},"started_at":999_999}))
+        };
+        let batch = vec![
+            control(json!({"type":"message_started","mid":"reply"})),
+            start("slow"),
+        ];
+        f.runner
+            .ingest_events(
+                &reference,
+                crate::bridge::shim_v4::EventBatch { batch, gap: false },
+            )
+            .await
+            .unwrap();
+
+        tokio::select! {
+            answer = endpoint.exchange(endpoint.token(), TOOLS_EXECUTE, slow.clone()) => {
+                panic!("the slow call answered before its gate opened: {answer:?}");
+            }
+            observed = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                while !f.provider.requests.lock().unwrap().iter()
+                    .any(|(_, body)| body["tool_call_id"] == "slow") {
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+            }) => observed.expect("the slow call was not sent to its provider"),
+        }
+        let (_, answer) = tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            endpoint.exchange(endpoint.token(), TOOLS_EXECUTE, fast.clone()),
+        )
+        .await
+        .expect("the tool answer must not wait for the host's start event");
+        assert_eq!(answer["result"]["outcome"], "completed", "{answer}");
+        // The plugin can get its answer before the independent native start stream catches up.
+        f.runner
+            .ingest_events(
+                &reference,
+                crate::bridge::shim_v4::EventBatch {
+                    batch: vec![start("fast")],
+                    gap: false,
+                },
+            )
+            .await
+            .unwrap();
+        let mut events = Vec::new();
+        collect_tool_finishes(&f, &mut live, &mut events, 1).await;
+        let early = events
+            .iter()
+            .find(|e| e["type"] == "tool_finished")
+            .unwrap();
+        assert_eq!(early["tool_call_id"], "fast", "{early}");
+        assert_eq!(early["call_key"], "reply/fast", "{early}");
+        assert_eq!(early["outcome"], "ok", "{early}");
+        assert_eq!(early["output_bytes"], 3, "{early}");
+        assert!(early["finished_at"].is_u64(), "{early}");
+        assert!(!events.iter().any(|e| e["type"] == "message_finished"));
+
+        f.provider
+            .tool_errors
+            .lock()
+            .unwrap()
+            .entry(("aft".into(), "bash".into()))
+            .or_default()
+            .push_back(crate::native_tools::Outcome::ProviderError {
+                code: "probe_failure".into(),
+                message: "The slow call failed.".into(),
+                detail: Value::Null,
+            });
+        gate.add_permits(1);
+        let (_, answer) = endpoint.exchange(endpoint.token(), TOOLS_WAIT, slow).await;
+        assert_eq!(answer["result"]["outcome"], "provider_error", "{answer}");
+        collect_tool_finishes(&f, &mut live, &mut events, 2).await;
+        let failed = events
+            .iter()
+            .find(|e| e["type"] == "tool_finished" && e["tool_call_id"] == "slow")
+            .unwrap();
+        assert_eq!(failed["outcome"], "error", "{failed}");
+        assert_eq!(failed["output_bytes"], 0, "{failed}");
+        assert!(failed["finished_at"].is_u64(), "{failed}");
+
+        // A new runner must not finish either call again, even if the plugin retries its answer.
+        let cursor = live.after.take().unwrap();
+        drop(live);
+        drop(endpoint);
+        f.restart();
+        let mut live = f
+            .runner
+            .subscribe(&owner, &json!({"from":cursor}))
+            .await
+            .unwrap();
+        let endpoint = endpoint_for(&f);
+        let (_, repeated) = endpoint.exchange(endpoint.token(), TOOLS_WAIT, fast).await;
+        assert_eq!(repeated["result"]["outcome"], "completed", "{repeated}");
+        let content = [
+            json!({"type":"tool","id":"fast","name":"bash","time":{"ran":999_999,"completed":1_000_000},
+                "state":{"status":"completed","input":{"command":"true"},"content":[{"type":"text","text":"RAN"}]}}),
+            json!({"type":"tool","id":"slow","name":"bash","time":{"ran":999_999,"completed":1_000_000},
+                "state":{"status":"error","input":{"command":"true"},"error":"The slow call failed."}}),
+        ];
+        f.host.push(
+            json!({"id":"reply","type":"assistant","time":{"created":999_999,"completed":1_000_001},
+            "finish":"tool-calls","content":content}),
+        );
+        f.observe(&reference).await;
+        events.extend(
+            f.runner
+                .poll(&mut live)
+                .unwrap()
+                .into_iter()
+                .map(|frame| frame["event"].clone()),
+        );
+        let kinds: Vec<_> = events
+            .iter()
+            .filter(|e| e["mid"] == "reply")
+            .map(|e| (e["type"].as_str().unwrap(), e["tool_call_id"].as_str()))
+            .collect();
+        assert_eq!(
+            kinds,
+            [
+                ("message_started", None),
+                ("tool_started", Some("slow")),
+                ("tool_started", Some("fast")),
+                ("tool_finished", Some("fast")),
+                ("tool_finished", Some("slow")),
+                ("message_finished", None)
+            ]
+        );
+    }
+
+    async fn collect_tool_finishes(
+        f: &Fixture,
+        live: &mut crate::runner::subscribe::Subscription,
+        events: &mut Vec<Value>,
+        count: usize,
+    ) {
+        tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            loop {
+                events.extend(
+                    f.runner
+                        .poll(live)
+                        .unwrap()
+                        .into_iter()
+                        .map(|frame| frame["event"].clone()),
+                );
+                if events
+                    .iter()
+                    .filter(|e| e["type"] == "tool_finished")
+                    .count()
+                    >= count
+                {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!("expected {count} tool finishes before the host stored the reply: {events:?}")
+        });
+    }
+
+    #[tokio::test]
+    async fn an_interim_hand_back_answer_does_not_finish_the_call_live() {
+        use crate::runner::tests_call_yield::{bash_call_key, waiting_bash, yielding};
+
+        let plan = yielding(crate::pi_head::open::tests::head_plan(false, false, false));
+        let f = request_fixture(json!({"plan":plan})).await;
+        let _gate = waiting_bash(&f.provider);
+        let endpoint = endpoint_for(&f);
+        let owner = owner();
+        let reference = owner.session_ref().unwrap();
+        let mut live = f
+            .runner
+            .subscribe(&owner, &json!({"from":"live"}))
+            .await
+            .unwrap();
+        let batch = vec![
+            json!({"kind":"control","role":"assistant","event":{"type":"message_started","mid":"reply"}}),
+            json!({"kind":"control","role":"assistant","event":{"type":"tool_started","mid":"reply",
+                "tool_call_id":"bash-wait","name":"bash","arguments":{"command":"true"}}}),
+        ];
+        f.runner
+            .ingest_events(
+                &reference,
+                crate::bridge::shim_v4::EventBatch { batch, gap: false },
+            )
+            .await
+            .unwrap();
+        let native = f.host.only();
+        let call = json!({"session_id":native,"call_id":"bash-wait","call_key":"reply/bash-wait",
+            "tool":"bash","args":{"command":"true"}});
+        let (_, (status, answer)) =
+            tokio::time::timeout(std::time::Duration::from_secs(5), async {
+                tokio::join!(
+                    async {
+                        assert_eq!(bash_call_key(&f.provider).await, "reply/bash-wait");
+                        let provider = f.runner.plan_provider().unwrap();
+                        crate::native_tools::hand_back(&provider, &native, "person_message")
+                            .await
+                            .unwrap();
+                    },
+                    endpoint.exchange(endpoint.token(), TOOLS_EXECUTE, call)
+                )
+            })
+            .await
+            .expect("the provider did not hand the waiting call back");
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(
+            answer["result"]["result"]["content"][0]["text"], "HANDED_BACK_INTERIM",
+            "{answer}"
+        );
+
+        // Let the answer's background task run before simulating the host storing the reply.
+        tokio::task::yield_now().await;
+        let frames = f.runner.poll(&mut live).unwrap();
+        assert!(
+            frames.iter().any(|f| f["event"]["type"] == "tool_started"),
+            "{frames:?}"
+        );
+        assert!(
+            !frames.iter().any(|f| f["event"]["type"] == "tool_finished"),
+            "{frames:?}"
+        );
     }
 
     #[tokio::test]
