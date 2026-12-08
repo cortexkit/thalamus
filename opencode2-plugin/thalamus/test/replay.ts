@@ -5,8 +5,7 @@
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { gunzipSync } from "node:zlib";
-import type { HostContext, RequestMessage, SessionContext } from "../host.ts";
-import { rememberHostMedia, resetHostMediaForTests } from "../host-media.ts";
+import type { HostContext, SessionContext } from "../host.ts";
 import { requestText } from "../record.ts";
 import type { StepRecord } from "../record.ts";
 import type { ModuleCall, Ride } from "../wire.ts";
@@ -169,22 +168,6 @@ function toolAnswers(asked: Record<string, any> | undefined, before: Record<stri
   return rides;
 }
 
-// A stand-in for OpenCode's `Media.Asset`. An image below a compaction marker is rebuilt
-// as an instance of OpenCode's own class, which the plugin learns from a request that
-// carries one (host-media.ts). A record holds requests as JSON, where an asset is its
-// plain fields, so a replay teaches the plugin this class first: it has the same fields,
-// and so the same JSON.
-class RecordedAsset {
-  readonly source: unknown;
-  constructor(encoded: { source: unknown }) {
-    this.source = encoded.source;
-  }
-}
-class RecordedMessage {
-  readonly role = "user";
-  readonly content = [{ type: "media", media: new RecordedAsset({ source: { type: "base64", data: "", mediaType: "image/png" } }) }];
-}
-
 // Render `session`'s records again in order through one hook and compare each with its
 // recorded request. The stand-in module answers a step with the record's own answer and
 // the host answers the record's own rows, so a render that asks for neither still gets
@@ -231,8 +214,6 @@ export async function replay(session: RecordedSession, make: Make, short: ShortA
       },
     },
   });
-  resetHostMediaForTests();
-  rememberHostMedia([fake<RequestMessage>(new RecordedMessage())]);
   const hook = make(call);
   let before: StepRecord | undefined;
   for (const record of session.records) {

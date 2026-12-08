@@ -53,7 +53,19 @@ type Switch = { until: number; dir: string; sessions?: Set<string> };
 
 // The request's parts a render reads or writes, as JSON text.
 export function requestText(event: { system?: unknown; messages?: unknown; tools?: unknown; options?: unknown; model?: unknown }) {
-  return JSON.stringify({ system: event.system, messages: event.messages, tools: event.tools, options: event.options, model: event.model });
+  return JSON.stringify({ system: event.system, messages: event.messages, tools: event.tools, options: event.options, model: event.model }, asSent);
+}
+
+// A restored attachment (restore.ts `RestoredMedia`) as OpenCode sends it once it has made
+// the attachment's asset after the hook: the payload as the asset's JSON (`{ source }`),
+// without the `mediaType` OpenCode takes off. So a record holds the request as it goes
+// out, the same text OpenCode's own rendering of that attachment gives.
+function asSent(_key: string, value: unknown): unknown {
+  if (value === null || typeof value !== "object") return value;
+  const part = value as { type?: unknown; media?: unknown; mediaType?: unknown };
+  if (part.type !== "media" || typeof part.media !== "string" || typeof part.mediaType !== "string") return value;
+  const { mediaType, ...rest } = part as Record<string, unknown> & { mediaType: string };
+  return { ...rest, media: { source: { type: "base64", data: part.media, mediaType } } };
 }
 
 export function createRecorder(stateDir: string | undefined, now: () => number = Date.now,

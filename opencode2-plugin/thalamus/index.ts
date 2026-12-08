@@ -28,7 +28,6 @@ import type {
 } from "./host.ts";
 import { FORK_BASE_UNAVAILABLE, FORK_TOOL_REFUSAL, createBaseFiles, forkQuestionMessages, forkSuffix, forkToolResults, rebuildFromMarker } from "./fork.ts";
 import type { BaseFiles, ForkBase } from "./fork.ts";
-import { rememberHostMedia, untilHostMediaLearned } from "./host-media.ts";
 import { createRecorder, requestText } from "./record.ts";
 import { createAsks, followsToolResult } from "./asks.ts";
 import { createStitcher } from "./stitch.ts";
@@ -249,28 +248,9 @@ const exchanges = new WeakMap<object, Exchange>();
 // The microseconds since `from`, a `performance.now()` reading.
 const microsSince = (from: number) => Math.round((performance.now() - from) * 1000);
 
-// How long a request whose restored photo can't be rebuilt yet waits for this server
-// process to learn OpenCode's media class from another request (host-media.ts).
-const MEDIA_WAIT_MS = 30_000;
-
-/**
- * `rows`, kept below a summary marker, rebuilt as OpenCode would build them for `model`.
- * A photo among them needs OpenCode's own media class, which the plugin learns only from
- * requests this server process makes. The first request after a marker on a freshly
- * started server may teach none, so the rebuild waits, up to `MEDIA_WAIT_MS`, for another
- * request to, and is refused only if none does.
- */
-async function restoredBelow(rows: readonly StoredRow[], model: SessionContext["model"], conversion: Conversion): Promise<Message[]> {
-  const deadline = performance.now() + MEDIA_WAIT_MS;
-  for (;;) {
-    try {
-      return rows.flatMap((row) => restoreRow(row, model, undefined, "restored", conversion));
-    } catch (error) {
-      const left = deadline - performance.now();
-      if ((error as { mediaUnavailable?: boolean })?.mediaUnavailable !== true || left <= 0) throw error;
-      if (!(await untilHostMediaLearned(left))) throw error;
-    }
-  }
+/** `rows`, kept below a summary marker, rebuilt as OpenCode would build them for `model`. */
+function restoredBelow(rows: readonly StoredRow[], model: SessionContext["model"], conversion: Conversion): Message[] {
+  return rows.flatMap((row) => restoreRow(row, model, "restored", conversion));
 }
 
 // The messages a render hands back to OpenCode: OpenCode's own message objects, copies of
@@ -1117,9 +1097,6 @@ export function createThalamus({
     if (recordDir !== undefined) timing.record = {};
     // What the hook was handed, put back before a request is rendered a second time.
     const original = { messages: event.messages, system: event.system, tools: event.tools, options: event.options };
-    // Any session's request, with or without a compaction view, can teach this server
-    // process OpenCode's media class, which a photo kept below a marker needs.
-    rememberHostMedia(event.messages);
     try {
       if (runOver.has(event.sessionID)) throw failure("thalamus_submit_done");
       // A view edit the request can't render is reported. When the module then serves the
@@ -1358,7 +1335,7 @@ export function createThalamus({
         const below = await keptBelow(event.sessionID, rows[0].id, surface.view_version);
         timing.cached = below.cached;
         if (timing.record) timing.record.below = below.texts;
-        messages = [...(await restoredBelow(below.rows, event.model, conversionFor(epoch))), ...messages];
+        messages = [...restoredBelow(below.rows, event.model, conversionFor(epoch)), ...messages];
         rows = [...below.rows, ...rows];
       }
       lap("below");
@@ -1646,13 +1623,13 @@ export function createThalamus({
     if (at < 0 || !headRows.some((row) => row.id === fork.at)) throw gone("the head no longer stores the messages the fork was prepared on");
     // The head's answer to that request is the first message it stored afterwards. Rows
     // that are no message (the `idle` row that ends a turn, say) say nothing here.
-    const answer = headRows.slice(at + 1).find((row) => row.type === "compaction" || restoreRow(row, event.model, undefined, "handed", "2.3.0").length > 0);
+    const answer = headRows.slice(at + 1).find((row) => row.type === "compaction" || restoreRow(row, event.model, "handed", "2.3.0").length > 0);
     const reply = answer as { type?: string; error?: unknown; time?: { completed?: number }; content?: readonly { type: string }[] } | undefined;
     const completed = reply?.time?.completed;
     const finished = reply?.type === "assistant" && reply.error === undefined
       && completed !== undefined && completed <= preparedAt!
       && !(reply.content ?? []).some((part) => part.type === "tool");
-    const prepared = stitcher.after(request, finished ? restoreRow(answer!, event.model, undefined, "handed", "2.3.0") : []);
+    const prepared = stitcher.after(request, finished ? restoreRow(answer!, event.model, "handed", "2.3.0") : []);
     if ("not" in prepared) throw gone(`the head's answer can't be joined to its request (${prepared.not})`);
     if (!prepared.head) throw gone("the head's request went out without a kept system text and tools");
     const messages = prepared.render(await clean(), appendedFrom([], undefined, request.under, event.model?.providerID));
@@ -1703,7 +1680,7 @@ export function createThalamus({
     if (rows[0]?.type === "compaction") {
       const below = await keptBelow(fork.head, rows[0].id, base.view_version);
       if (record) record.below = below.texts;
-      messages = [...(await restoredBelow(below.rows, event.model, conversionFor(epoch))), ...messages];
+      messages = [...restoredBelow(below.rows, event.model, conversionFor(epoch)), ...messages];
       rows = [...below.rows, ...rows];
     }
     if (leavesOutHostNotes(Boolean(base.plan), epoch)) messages = withoutHostNotes(messages);
@@ -1861,9 +1838,6 @@ export function createThalamus({
   // for (a person's `/compact`) is refused, so OpenCode never summarises a session with
   // its own model.
   async function compaction(event: SessionCompaction) {
-    // The history OpenCode hands over here holds its own message classes, and the first
-    // request after this marker may hold none (host-media.ts).
-    rememberHostMedia(event.messages);
     const answer = await call("/oc2/marker", { session_id: event.sessionID });
     if (typeof answer?.summary !== "string" || !answer.checkpoint) throw failure("thalamus_compaction_refused");
     // `keepID` left undefined, not unset: OpenCode's default would keep a text copy of

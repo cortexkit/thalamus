@@ -70,13 +70,16 @@ const needsEdges = (limits: MediaLimits) => limits.image_long_edge_px !== undefi
 
 export const limitsKey = (limits: MediaLimits) => JSON.stringify(limits);
 
-// A media item's payload and type, from either form OpenCode gives one: a `Media.Asset`
-// carrying a base64 source, or the payload on the item itself. Undefined for anything
-// else, such as an item that points at a URL: nothing of it is in the request.
+// A media item's payload and type, from any form a request carries one: a `Media.Asset`
+// with a base64 source, a restored attachment's payload that OpenCode turns into one
+// after the hook (restore.ts `RestoredMedia`), or the payload on the item itself.
+// Undefined for anything else, such as an item that points at a URL: nothing of it is
+// in the request.
 function payload(item: unknown): { data: string; mime: string } | undefined {
   if (item === null || typeof item !== "object") return undefined;
-  const record = item as { type?: unknown; media?: { source?: { type?: unknown; data?: unknown; mediaType?: unknown } }; data?: unknown; mediaType?: unknown };
+  const record = item as { type?: unknown; media?: string | { source?: { type?: unknown; data?: unknown; mediaType?: unknown } }; data?: unknown; mediaType?: unknown };
   if (record.type !== "media") return undefined;
+  if (typeof record.media === "string") return typeof record.mediaType === "string" ? { data: record.media, mime: record.mediaType } : undefined;
   const source = record.media?.source;
   if (source?.type === "base64" && typeof source.data === "string" && typeof source.mediaType === "string") return { data: source.data, mime: source.mediaType };
   if (typeof record.data === "string" && typeof record.mediaType === "string") return { data: record.data, mime: record.mediaType };

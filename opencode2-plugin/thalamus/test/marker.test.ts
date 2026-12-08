@@ -2,8 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { ModelRef, SessionCompaction, StoredRow, ToolCallPart } from "../host.ts";
 import { createThalamus } from "../index.ts";
-import type { Media } from "../restore.ts";
-import { restoreRow, unavailableAttachmentNote } from "../restore.ts";
+import { restoreRow } from "../restore.ts";
 import type { ModuleCall } from "../wire.ts";
 import { fake } from "./fakes.ts";
 
@@ -88,10 +87,16 @@ test("a failed tool call restores its result as OpenCode's error value", () => {
   }] });
 });
 
-test("an image with no host media object becomes a fixed note", () => {
+// A restored image goes to OpenCode as its payload and type, which OpenCode's
+// `Message.make` turns into its own `Media.Asset` after the hook. It does that only for a
+// message carrying `metadata`, so a restored user row carries some even when its stored
+// row has none.
+test("an image restores as its payload and type, in a message carrying metadata", () => {
   const row = fake<StoredRow>({ id: "msg_u", type: "user", text: "See.", files: [{ mime: "image/png", data: "AAAA", name: "a.png", source: { type: "inline" } }] });
-  const media: Media = { asset: () => "none", unavailable: () => {} };
-  const [message] = restoreRow(row, model, media);
-  assert.ok(message && Array.isArray(message.content));
-  assert.deepEqual(message.content[1], { type: "text", text: unavailableAttachmentNote("a.png", "image/png") });
+  assert.deepEqual(restoreRow(row, model), [{
+    id: "msg_u",
+    role: "user",
+    content: [{ type: "text", text: "See." }, { type: "media", media: "AAAA", filename: "a.png", mediaType: "image/png" }],
+    metadata: {},
+  }]);
 });

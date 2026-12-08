@@ -557,18 +557,23 @@ export function renderNumbered(message: Message, shown: readonly (number | null)
 // given with. With none, the call goes out signed `skip_thought_signature_validator`,
 // the value Google documents for telling it not to check that call's signature, which
 // OpenCode's Gemini lowering and antigravity-auth both put on an unsigned first call of
-// a step. Other provider state on the call (an item id, say) stays.
+// a step. Other provider state on the call (an item id, say) stays, under whichever of
+// the two provider-state keys (`providerStates`) the call carries.
 function withoutThoughtSignature(call: ToolCallPart): ToolCallPart {
-  const metadata = call.providerMetadata as Record<string, Record<string, unknown> | undefined> | undefined;
-  if (!metadata || !Object.values(metadata).some((state) => state && "thoughtSignature" in state)) return call;
-  const kept = Object.fromEntries(
-    Object.entries(metadata).map(([provider, state]) => {
-      if (!state || !("thoughtSignature" in state)) return [provider, state];
-      const { thoughtSignature: _signature, ...rest } = state;
-      return [provider, rest];
-    }),
-  );
-  return { ...call, providerMetadata: kept as ToolCallPart["providerMetadata"] };
+  let out = call as ToolCallPart & ProviderStateKeys;
+  for (const key of ["native", "providerMetadata"] as const) {
+    const metadata = out[key];
+    if (!metadata || !Object.values(metadata).some((state) => state && "thoughtSignature" in state)) continue;
+    const kept = Object.fromEntries(
+      Object.entries(metadata).map(([provider, state]) => {
+        if (!state || !("thoughtSignature" in state)) return [provider, state];
+        const { thoughtSignature: _signature, ...rest } = state;
+        return [provider, rest];
+      }),
+    );
+    out = { ...out, [key]: kept };
+  }
+  return out;
 }
 
 function inserted(item: PlanInsert): Message {
@@ -819,13 +824,24 @@ export function placePlanNotes(messages: readonly Message[], notes: readonly Pla
   return { messages: out, missing: [...byMessage.keys()].filter((after) => !found.has(after)) };
 }
 
+// A part's provider state, by provider key (`{anthropic: {signature}}`, say). OpenCode
+// hands hooks this as `providerMetadata`. From 2.4.6 its own schema names it `native`
+// and renames it back for hooks (`SessionHookMessage.toHook`); when a hook's part has
+// both keys, OpenCode sends `native`. So `native` is read first, then the older key: a
+// reader that knew only the older one would see every signed thinking block as unsigned
+// if hooks were ever handed `native`.
+type ProviderStates = Record<string, Record<string, unknown> | undefined>;
+type ProviderStateKeys = { native?: ProviderStates; providerMetadata?: ProviderStates };
+const providerStates = (part: Part): ProviderStates | undefined =>
+  (part as ProviderStateKeys).native ?? (part as ProviderStateKeys).providerMetadata;
+
 // Whether reasoning part `part` carries the block `provider` signed itself: an encrypted
 // payload, a signature, or redacted thinking under the request's provider key, the three
 // forms OpenCode's Anthropic adapter sends back as thinking (`anthropic-messages.ts`).
 function signedReasoning(part: Part, provider: string): boolean {
-  const reasoning = part as { encrypted?: unknown; providerMetadata?: Record<string, Record<string, unknown> | undefined> };
-  if (typeof reasoning.encrypted === "string" && reasoning.encrypted !== "") return true;
-  const state = reasoning.providerMetadata?.[provider];
+  const encrypted = (part as { encrypted?: unknown }).encrypted;
+  if (typeof encrypted === "string" && encrypted !== "") return true;
+  const state = providerStates(part)?.[provider];
   return (typeof state?.signature === "string" && state.signature.trim() !== "") || typeof state?.redactedData === "string";
 }
 
@@ -837,9 +853,9 @@ function signedReasoning(part: Part, provider: string): boolean {
 // signature on every provider id served through that adapter. A part signed, redacted or
 // encrypted under any key is never this.
 function emptySignature(part: Part): boolean {
-  const reasoning = part as { encrypted?: unknown; providerMetadata?: Record<string, Record<string, unknown> | undefined> };
-  if (typeof reasoning.encrypted === "string" && reasoning.encrypted !== "") return false;
-  const states = Object.values(reasoning.providerMetadata ?? {});
+  const encrypted = (part as { encrypted?: unknown }).encrypted;
+  if (typeof encrypted === "string" && encrypted !== "") return false;
+  const states = Object.values(providerStates(part) ?? {});
   const signed = states.some((state) =>
     (typeof state?.signature === "string" && state.signature.trim() !== "") || typeof state?.redactedData === "string");
   return !signed && states.some((state) => typeof state?.signature === "string" && state.signature.trim() === "");

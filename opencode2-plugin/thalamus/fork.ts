@@ -38,7 +38,7 @@ export function rebuildFromMarker(rows: readonly StoredRow[], model: ModelRef): 
         ? [{ id: row.id, role: "user", content: [{ type: "text", text: summary }] } as Message]
         : [];
     }
-    return restoreRow(row, model, undefined, "handed", "2.3.0");
+    return restoreRow(row, model, "handed", "2.3.0");
   });
 }
 

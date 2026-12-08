@@ -12,15 +12,9 @@
 //
 // A row is the message as OpenCode's HTTP API serves it: `{ id, type, ...fields }`.
 import { fileURLToPath } from "node:url";
-import type { AssistantItem, FileAttachment, MediaAsset, ModelRef, StoredRow, ToolResultValue } from "./host.ts";
-import { hostMediaAsset } from "./host-media.ts";
+import type { AssistantItem, FileAttachment, ModelRef, StoredRow, ToolResultValue } from "./host.ts";
 import { RENDER_EPOCH_CUT_REPLIES } from "./render.ts";
 import type { Message, Part, ResultPart } from "./render.ts";
-
-/** The text that stands in for an attachment no host media object could be built for. */
-export function unavailableAttachmentNote(name: string | undefined, mediaType: string) {
-  return `[Attachment ${name ? `"${name}" ` : ""}(${mediaType}) is not available in this restored history]`;
-}
 
 const IMAGE_MIMES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
 
@@ -38,26 +32,18 @@ type ToolStateFields = { status?: string; input?: unknown; content?: readonly To
 // null, which its request types don't, so the stored items are asserted to fit.
 type ResultContent = Extract<ToolResultValue, { type: "content" }>["value"];
 
-// Where restored attachments get OpenCode's own `Media.Asset`, and who is told when none
-// could be built (`reason` says why).
-export type Media = {
-  asset: (data: string, mediaType: string) => MediaAsset | string;
-  unavailable: (info: { name: string | undefined; mediaType: string; reason: string }) => void;
-};
+// A restored attachment in the form OpenCode's `Message.make` takes one: its base64
+// payload and media type. OpenCode rebuilds every message a hook hands back that carries
+// `metadata` with `Message.make` (`model-request.ts`, OpenCode 2.4.1 through 2.4.6), and
+// `make` turns this payload into OpenCode's own `Media.Asset` with `Media.make`, the same
+// asset OpenCode's own rendering of the stored row builds (`Media.base64`). A restored
+// user row always carries `metadata` (`restoreRow`), so the plugin needs none of
+// OpenCode's classes, and the part goes out as `{ type, media, filename }`: the keys, in
+// the same order, of OpenCode's own rendering of a stored attachment. `mediaType` comes
+// last, so taking it off leaves that order.
+type RestoredMedia = { type: "media"; media: string; filename: string | undefined; mediaType: string };
 
-// From OpenCode 2.0.15 a media part carries the host's own `Media.Asset` (host-media.ts).
-// When none can be built, the request is refused and says why. A stand-in note would
-// change what the model sees for a message it saw before, and the plugin's own check of
-// each rebuilt message against its stored row refuses that note anyway, with a reason
-// that names only a part position.
-const hostMedia: Media = {
-  asset: (data, mediaType) => hostMediaAsset(data, mediaType),
-  unavailable: ({ mediaType, reason }) => {
-    throw Object.assign(new Error(`plan_stale: an attachment (${mediaType}) kept below the compaction marker could not be rebuilt: ${reason}`), { code: "plan_stale", mediaUnavailable: true });
-  },
-};
-
-function attachmentParts(files: readonly FileAttachment[], media: Media): Part[] {
+function attachmentParts(files: readonly FileAttachment[]): Part[] {
   const seen = new Map<string, Set<string>>();
   return files.flatMap((file): Part[] => {
     // OpenCode sends an inline image repeated under the same mention once.
@@ -86,14 +72,10 @@ function attachmentParts(files: readonly FileAttachment[], media: Media): Part[]
     }
     if (!IMAGE_MIMES.has(file.mime) && file.mime !== "application/pdf") return [];
     const located: Part[] = location ? [{ type: "text", text: `Attached file: ${location}` }] : [];
-    const asset = media.asset(file.data, file.mime);
-    if (typeof asset === "string") {
-      media.unavailable({ name: file.name, mediaType: file.mime, reason: asset });
-      return [...located, { type: "text", text: unavailableAttachmentNote(file.name, file.mime) }];
-    }
-    // The same keys, in the same order, as OpenCode's own rendering of a stored attachment.
-    // (2.2.3 added the description as `metadata`, which no provider adapter reads.)
-    return [...located, { type: "media", media: asset, filename: file.name }];
+    // OpenCode 2.2.3 also put the description on the part as `metadata`, which no provider
+    // adapter reads, so it is left out.
+    const restored: RestoredMedia = { type: "media", media: file.data, filename: file.name, mediaType: file.mime };
+    return [...located, restored as unknown as Part];
   });
 }
 
@@ -145,7 +127,6 @@ export function conversionFor(epoch: number): Conversion {
 export function restoreRow(
   row: StoredRow,
   model: ModelRef,
-  media: Media = hostMedia,
   order: ResultOrder = "restored",
   conversion: Conversion = "2.2.3",
 ): Message[] {
@@ -159,8 +140,10 @@ export function restoreRow(
     const content: Part[] = [
       ...(row.skills ?? []).flatMap((skill): Part[] => (skill.text === undefined ? [] : [{ type: "text", text: skill.text }])),
       ...(row.text ? [{ type: "text" as const, text: row.text }] : []),
-      ...attachmentParts(row.files ?? [], media),
+      ...attachmentParts(row.files ?? []),
     ];
+    // Always with `metadata`, even an empty one: OpenCode builds the attachments' assets
+    // only for a message that carries it ([`RestoredMedia`]).
     return content.length
       ? [make("user", content, { ...(row.metadata ?? {}), ...(row.agents?.length ? { agents: row.agents } : {}) })]
       : [];

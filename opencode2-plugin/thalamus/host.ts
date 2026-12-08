@@ -35,7 +35,6 @@ export type ToolCallPart = Extract<ContentPart, { type: "tool-call" }>;
 export type ToolResultPart = Extract<ContentPart, { type: "tool-result" }>;
 export type ToolResultValue = ToolResultPart["result"];
 // OpenCode's `Media.Asset`, which a media part carries.
-export type MediaAsset = MediaPart["media"];
 
 // A session's stored message, as `session.context` answers it and as OpenCode's HTTP API
 // serves it (`SessionMessage.Info`).

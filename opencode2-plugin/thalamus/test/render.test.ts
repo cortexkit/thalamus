@@ -228,6 +228,15 @@ test("a call whose input a view edited loses its thought signature and keeps oth
   // A call no view edited goes out with its signature, as OpenCode built it.
   const kept = renderWithPlan(signed, rows, plan(undefined), clean);
   assert.deepEqual(partOf(kept[0], 2).providerMetadata, { google: { thoughtSignature: "sig", other: 1 } });
+  // A call whose provider state is under OpenCode 2.4.6's `native` key loses it there.
+  const native = fake<Message[]>(messages.map((message) => {
+    if (message.id !== "a1") return message;
+    const content = (message.content as readonly Part[]).map((part) =>
+      part.type === "tool-call" ? { ...part, native: { google: { thoughtSignature: "sig", other: 1 } } } : part);
+    return { ...message, content };
+  }));
+  const editedNative = renderWithPlan(native, rows, plan([{ field: "input.path", value: "[trimmed]" }]), clean);
+  assert.deepEqual((partOf(editedNative[0], 2) as { native?: unknown }).native, { google: { other: 1 } });
 });
 
 test("a dropped tool part leaves out its call and its result", () => {
@@ -653,4 +662,23 @@ test("another provider leaves out only reasoning recorded with an empty signatur
   const clean = withoutUnsignedReasoning(messages, "claude");
   assert.equal(withoutUnsignedReasoning(clean, "claude"), clean);
   assert.equal(withoutUnsignedReasoning(messages, undefined), messages);
+});
+
+// OpenCode 2.4.6's own schema names a part's provider state `native` and renames it to
+// `providerMetadata` for hooks. A part that reaches the hook under `native` reads the
+// same: its signature still counts, and an empty one is still left out.
+test("reasoning signed under the native key reads as signed", () => {
+  const signed = { type: "reasoning", text: "mine", native: { anthropic: { signature: "sig" } } };
+  const redacted = { type: "reasoning", text: "", native: { anthropic: { redactedData: "opaque" } } };
+  const ended = { type: "reasoning", text: "cut short", native: { anthropic: { signature: "" } } };
+  const messages = fake<Message[]>([
+    { role: "user", content: [{ type: "text", text: "hi" }] },
+    { id: "msg_a", role: "assistant", content: [signed, redacted, ended, { type: "text", text: "ok" }] },
+  ]);
+  const expected = [
+    { role: "user", content: [{ type: "text", text: "hi" }] },
+    { id: "msg_a", role: "assistant", content: [signed, redacted, { type: "text", text: "ok" }] },
+  ];
+  assert.deepEqual(JSON.parse(JSON.stringify(withoutUnsignedReasoning(messages, "anthropic"))), expected);
+  assert.deepEqual(JSON.parse(JSON.stringify(withoutUnsignedReasoning(messages, "claude"))), expected);
 });

@@ -10,7 +10,7 @@ import { conversionFor, restoreRow } from "../restore.ts";
 import { fake } from "./fakes.ts";
 
 const model = fake<ModelRef>({ providerID: "anthropic", id: "claude-opus-5-5" });
-const restored = (row: StoredRow) => restoreRow(row, model, undefined, "restored", "2.3.0");
+const restored = (row: StoredRow) => restoreRow(row, model, "restored", "2.3.0");
 
 test("a view's render epoch picks the conversion of rows kept below its marker", () => {
   assert.equal(conversionFor(RENDER_EPOCH_RESULT_EDITS), "2.2.3");
@@ -132,8 +132,8 @@ test("a finished reply is the same bytes under both conversions", () => {
   for (const other of [model, fake<ModelRef>({ providerID: "anthropic", id: "claude-sonnet-5-5" }), fake<ModelRef>({ providerID: "openai", id: "gpt" })]) {
     for (const order of ["restored", "handed"] as const) {
       assert.equal(
-        JSON.stringify(restoreRow(row, other, undefined, order, "2.3.0")),
-        JSON.stringify(restoreRow(row, other, undefined, order, "2.2.3")),
+        JSON.stringify(restoreRow(row, other, order, "2.3.0")),
+        JSON.stringify(restoreRow(row, other, order, "2.2.3")),
         `${other.id} ${order}`,
       );
     }
@@ -166,7 +166,7 @@ test("no conversion sends a failed or interrupted reply's reasoning back as text
   });
   for (const conversion of ["2.2.3", "2.3.0"] as const) {
     for (const row of [failed, interrupted]) {
-      const messages: Array<{ content: unknown }> = JSON.parse(JSON.stringify(restoreRow(row, model, undefined, "restored", conversion)));
+      const messages: Array<{ content: unknown }> = JSON.parse(JSON.stringify(restoreRow(row, model, "restored", conversion)));
       const parts = messages.flatMap((message): Array<{ type: string; text?: string }> =>
         Array.isArray(message.content) ? message.content : [{ type: "text", text: String(message.content) }]);
       const texts = parts.flatMap((part) => (part.type === "text" ? [part.text ?? ""] : []));
@@ -175,7 +175,7 @@ test("no conversion sends a failed or interrupted reply's reasoning back as text
     }
   }
   // The 2.2.3 form keeps the rest of the reply.
-  assert.deepEqual(JSON.parse(JSON.stringify(restoreRow(failed, model, undefined, "restored", "2.2.3"))), [
+  assert.deepEqual(JSON.parse(JSON.stringify(restoreRow(failed, model, "restored", "2.2.3"))), [
     { id: "msg_a", role: "assistant", content: [{ type: "text", text: "ok" }] },
   ]);
 });
