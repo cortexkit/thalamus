@@ -653,6 +653,16 @@ pub(super) async fn fetch_with_refetch(
             );
         }
         let answer = fetched.catalog;
+        // Which version of each tool the provider served, so a definition that looks stale
+        // on a head can be traced to the answer it came from.
+        let served: Value = answer
+            .tools
+            .iter()
+            .filter_map(|tool| serde_json::to_value(tool).ok())
+            .map(|tool| json!([tool["name"], tool["version"], tool["schema_digest"]]))
+            .collect();
+        tracing::info!(target: "thalamus-harness.runner", module = item.provider, catalog_digest = answer.catalog_digest,
+            tools = %served, "a plan item's tool catalog was fetched");
         for tool in &answer.tools {
             let mut definition = serde_json::to_value(tool).map_err(|_| invalid("tools"))?;
             // The provider's mark controls admission; it is not part of the host surface.
