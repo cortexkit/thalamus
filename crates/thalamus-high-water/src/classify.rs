@@ -181,9 +181,13 @@ pub(crate) fn classify(families: &[Family], seen: &Observed<'_>) -> Classified {
     let earlier_run = seen
         .marker
         .is_some_and(|marker| marker.generation < sidecar.generation);
-    let replaced = sidecar.store_file != seen.store_file || earlier_run;
-    let closed = sidecar.state == State::Closed;
     let same_boot = seen.boot.is_some_and(|boot| boot == sidecar.boot);
+    // Unix device numbers can change across boots even when the file is unchanged.
+    // Windows volume serial numbers remain meaningful across boots.
+    let replaced = sidecar.store_file.ino != seen.store_file.ino
+        || ((cfg!(windows) || same_boot) && sidecar.store_file.dev != seen.store_file.dev)
+        || earlier_run;
+    let closed = sidecar.state == State::Closed;
     let below_reservation = families.iter().any(|family| {
         sidecar
             .families
@@ -247,5 +251,73 @@ pub(crate) fn classify(families: &[Family], seen: &Observed<'_>) -> Classified {
         case,
         deficits,
         reasons,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn classify_identity(state: State, boot: Option<&str>, file: FileId) -> Classified {
+        let sidecar = Body {
+            format: String::new(),
+            module_id: String::new(),
+            store_uuid: String::new(),
+            store_file: FileId { dev: 1, ino: 10 },
+            boot: "old-boot".into(),
+            generation: 1,
+            fence_epoch: 0,
+            state,
+            families: BTreeMap::new(),
+        };
+        let marker = Marker {
+            store_uuid: String::new(),
+            generation: 1,
+        };
+        classify(
+            &[],
+            &Observed {
+                sidecar: Some(&sidecar),
+                marker: Some(&marker),
+                clocks: &BTreeMap::new(),
+                store_file: file,
+                boot,
+                fence_epoch: 0,
+            },
+        )
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn identity_clean_new_boot_changed_device_is_clean_restart() {
+        let result = classify_identity(State::Closed, Some("new-boot"), FileId { dev: 2, ino: 10 });
+        assert_eq!(result.case, Case::CleanRestart);
+        assert!(result.reasons.is_empty());
+    }
+
+    #[test]
+    fn identity_new_boot_changed_inode_is_replaced() {
+        let result = classify_identity(State::Closed, Some("new-boot"), FileId { dev: 2, ino: 11 });
+        assert_eq!(result.case, Case::Replaced);
+    }
+
+    #[test]
+    fn identity_same_boot_changed_device_is_replaced() {
+        let result = classify_identity(State::Closed, Some("old-boot"), FileId { dev: 2, ino: 10 });
+        assert_eq!(result.case, Case::Replaced);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn identity_unclean_new_boot_changed_device_is_machine_crash() {
+        let result = classify_identity(State::Open, Some("new-boot"), FileId { dev: 2, ino: 10 });
+        assert_eq!(result.case, Case::MachineCrash);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn identity_new_boot_changed_volume_is_replaced() {
+        let result = classify_identity(State::Closed, Some("new-boot"), FileId { dev: 2, ino: 10 });
+        assert_eq!(result.case, Case::Replaced);
     }
 }
