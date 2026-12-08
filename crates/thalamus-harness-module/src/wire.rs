@@ -3678,8 +3678,26 @@ mod runner_wire_tests {
         body
     }
 
+    async fn import_wire_list(
+        client: &mut tokio::io::DuplexStream,
+        replies: &mut mpsc::Receiver<Frame>,
+        params: serde_json::Value,
+    ) {
+        let response = import_wire_frame(
+            client,
+            replies,
+            7,
+            &json!({"method":"import.list_sources","params":params}),
+        )
+        .await;
+        assert_eq!(response.header.ty, FrameType::Response);
+        let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+        assert!(body["result"]["source"]["state"].is_string(), "{body}");
+        assert!(body["result"]["sessions"].is_array(), "{body}");
+    }
+
     #[tokio::test]
-    async fn import_wire_routes_stubs_and_enforces_caller_admission() {
+    async fn import_wire_routes_listing_and_enforces_caller_admission() {
         let f = crate::runner::stand_in::fixture();
         let (mut client, mut server) = tokio::io::duplex(8192);
         let (tx, mut replies) = mpsc::channel(8);
@@ -3715,8 +3733,20 @@ mod runner_wire_tests {
             ),
         ] {
             import_wire_bind(&mut client, &mut replies, principal, "").await;
+            let params = json!({"harness":"pi","limit":1});
+            if can_list {
+                import_wire_list(&mut client, &mut replies, params).await;
+            } else {
+                import_wire_refusal(
+                    &mut client,
+                    &mut replies,
+                    "import.list_sources",
+                    params,
+                    "caller_forbidden",
+                )
+                .await;
+            }
             for (method, params, allowed) in [
-                ("import.list_sources", json!({"harness":"pi"}), can_list),
                 (
                     "import.install",
                     json!({"request_key":"k","import_id":"run","source":{"harness":"pi","session":"id"},"tag_floor":0}),
@@ -3860,12 +3890,10 @@ mod runner_wire_tests {
             )
             .await;
         }
-        import_wire_refusal(
+        import_wire_list(
             &mut client,
             &mut replies,
-            "import.list_sources",
             json!({"harness":"pi","limit":500,"after":"WzEsImlkIl0"}),
-            "unavailable",
         )
         .await;
         let counts = f.store.with_read(|conn| conn.query_row(
