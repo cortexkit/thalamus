@@ -696,6 +696,20 @@ impl Runner {
         }))
     }
 
+    /// The entry ordinal of `mid` in the session's history, when the runner has stored it.
+    pub(crate) fn stored_entry_ordinal(
+        &self,
+        session_ref: &str,
+        mid: &str,
+    ) -> Result<Option<u64>, Refusal> {
+        let Some(session) = self.session(session_ref)? else {
+            return Ok(None);
+        };
+        Ok(self
+            .store
+            .snapshot(session_ref, |tx| tx.entry_ordinal(&session.lineage, mid))?)
+    }
+
     /// The entry ordinal of the message that started the session's active run, when the
     /// runner has stored it. A host that places its own prompt cache markers at that
     /// message tests a view change against it (llm-runner §10.2 riding points).

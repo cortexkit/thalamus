@@ -3753,9 +3753,10 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         session_ref: &str,
         history: Option<&crate::neutral::session::HistoryChange>,
         cache_expired: bool,
-        newest: &str,
+        entries: &[String],
     ) -> bool {
-        match ClaudeCodeHost::apply_mid_run(self, session_ref, history, cache_expired, newest).await
+        match ClaudeCodeHost::apply_mid_run(self, session_ref, history, cache_expired, entries)
+            .await
         {
             Ok(applied) => applied,
             // The apply may have failed after its durable write. Planning the request

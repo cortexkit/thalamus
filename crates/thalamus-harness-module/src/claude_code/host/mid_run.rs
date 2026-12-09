@@ -9,13 +9,16 @@ impl super::ClaudeCodeHost {
     /// change comes before the run's starting message leaves neither prefix cached, and a
     /// proven cache expiry leaves none at all. The runner makes the change durable; its
     /// tools go on the process's tool lane as a run's first request puts them
-    /// ([`Self::install_in_request`]). `Ok(true)` when a change applied.
+    /// ([`Self::install_in_request`]). The change applies at the newest of `entries` (the
+    /// request's history entries, newest first) that the runner has stored, once the
+    /// session file's newest rows are taken in.
+    /// `Ok(true)` when a change applied.
     pub(crate) async fn apply_mid_run(
         &self,
         session_ref: &str,
         history: Option<&crate::neutral::session::HistoryChange>,
         cache_expired: bool,
-        newest: &str,
+        entries: &[String],
     ) -> Result<bool, crate::runner::Refusal> {
         let Some(runner) = self.runner() else {
             return Ok(false);
@@ -44,6 +47,24 @@ impl super::ClaudeCodeHost {
             return Ok(false);
         };
         let Some(run) = runner.active_run_id(session_ref) else {
+            return Ok(false);
+        };
+        // Claude Code writes a reply to its file before the runner takes it in, so the
+        // newest entries are taken in first when the runner doesn't hold the newest yet.
+        if let Some(newest) = entries.first() {
+            if runner.stored_entry_ordinal(session_ref, newest)?.is_none() {
+                session.mark(|_| {});
+                self.sync(&session).await;
+            }
+        }
+        let mut stored = None;
+        for mid in entries {
+            if runner.stored_entry_ordinal(session_ref, mid)?.is_some() {
+                stored = Some(mid);
+                break;
+            }
+        }
+        let Some(newest) = stored else {
             return Ok(false);
         };
         let Some(applied) = runner

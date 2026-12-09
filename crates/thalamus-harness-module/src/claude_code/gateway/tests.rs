@@ -372,12 +372,12 @@ impl GatewaySessions for Sessions {
         _session_ref: &str,
         history: Option<&crate::neutral::session::HistoryChange>,
         cache_expired: bool,
-        newest: &str,
+        entries: &[String],
     ) -> bool {
         self.mid_run_asks.lock().unwrap().push((
             history.cloned(),
             cache_expired,
-            newest.to_owned(),
+            entries.first().cloned().unwrap_or_default(),
         ));
         match self.mid_run_surface.lock().unwrap().take() {
             Some(rendering) => {

@@ -110,6 +110,10 @@ pub(super) struct Compacted {
     pub history: Option<crate::neutral::session::HistoryChange>,
     /// The step rode because the provider's cache is proven expired.
     pub cache_expired: bool,
+    /// The id of each request message that is an entry of the session's history, newest
+    /// first. A message holding only tool results is none: its results belong to their
+    /// calls' entry, the answer before it.
+    pub entries_newest_first: Vec<String>,
     /// Where the time went.
     pub spent: ViewSpent,
 }
@@ -585,6 +589,13 @@ fn render_once(
         origins,
         history: ready.history.clone(),
         cache_expired: ready.cache_expired,
+        entries_newest_first: ready
+            .known
+            .iter()
+            .rev()
+            .filter(|known| known.parts.iter().any(Option::is_some))
+            .map(|known| known.mid.clone())
+            .collect(),
         spent: ViewSpent {
             render: lap(&mut mark),
             ..ready.spent

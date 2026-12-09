@@ -644,8 +644,9 @@ pub trait GatewaySessions: Send + Sync {
     /// Apply the session's pending plan change before this later request of its run, when
     /// the request keeps no cached history from the run's earlier requests: `history`
     /// says where a new view changed it, `cache_expired` that the provider's cache is
-    /// proven gone (llm-runner §10.2, mid-run apply). `newest` is the id of the newest
-    /// stored message the request carries. Answers whether the request must be planned
+    /// proven gone (llm-runner §10.2, mid-run apply). `entries` names the request's
+    /// messages that are history entries, newest first; the newest the runner has stored
+    /// is the step the change applies at. Answers whether the request must be planned
     /// again: a change applied, or the apply failed and may have written the new surface.
     /// Planning again renders whichever surface is durable.
     async fn apply_mid_run(
@@ -653,7 +654,7 @@ pub trait GatewaySessions: Send + Sync {
         _session_ref: &str,
         _history: Option<&crate::neutral::session::HistoryChange>,
         _cache_expired: bool,
-        _newest: &str,
+        _entries: &[String],
     ) -> bool {
         false
     }
@@ -1182,20 +1183,17 @@ async fn serve(
                 {
                     if !mid_run_tested {
                         mid_run_tested = true;
-                        let newest = compacted.mids.iter().rev().flatten().next();
-                        if let Some(newest) = newest {
-                            if state
-                                .sessions
-                                .apply_mid_run(
-                                    &hosted.session_ref,
-                                    compacted.history.as_ref(),
-                                    compacted.cache_expired,
-                                    newest,
-                                )
-                                .await
-                            {
-                                continue;
-                            }
+                        if state
+                            .sessions
+                            .apply_mid_run(
+                                &hosted.session_ref,
+                                compacted.history.as_ref(),
+                                compacted.cache_expired,
+                                &compacted.entries_newest_first,
+                            )
+                            .await
+                        {
+                            continue;
                         }
                     }
                 }
