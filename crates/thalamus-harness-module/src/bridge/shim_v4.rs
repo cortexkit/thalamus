@@ -164,6 +164,8 @@ pub struct Lifetime {
     /// until the change applies, and each call is refused with the contract's removal
     /// sentence meanwhile.
     pub removed: Vec<String>,
+    /// Tools removed by an apply inside the run, while that run is still active.
+    pub mid_run_removed: Vec<String>,
 }
 
 mod drain;

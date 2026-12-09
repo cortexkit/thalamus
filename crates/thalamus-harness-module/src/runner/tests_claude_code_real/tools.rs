@@ -85,7 +85,7 @@ fn plans() -> Value {
 }
 
 /// The texts of the tool results `request` sends.
-fn result_texts(request: &Value) -> Vec<String> {
+pub(super) fn result_texts(request: &Value) -> Vec<String> {
     let mut texts = Vec::new();
     for message in request["messages"].as_array().into_iter().flatten() {
         for block in message["content"].as_array().into_iter().flatten() {

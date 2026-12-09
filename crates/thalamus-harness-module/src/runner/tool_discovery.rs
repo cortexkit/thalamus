@@ -466,7 +466,7 @@ impl Runner {
         let candidate = candidate.filter(|candidate| candidate.key.generation == generation);
         if candidate
             .as_ref()
-            .is_some_and(|candidate| !candidate.matches(session, due_in_place(session, self.now())))
+            .is_some_and(|candidate| !candidate.matches(session, due_in_place(session)))
         {
             // The host already rendered the offer. Do not acknowledge a different
             // surface under the same generation if an owner change overtook it.

@@ -102,6 +102,7 @@ pub(crate) use send::SEND_RECORDED_BARRIER;
 pub(crate) mod send_events;
 mod session_change;
 pub(crate) use session_change::HOST_TOOLS;
+pub use session_change::{MidRunApplied, Riding};
 pub(crate) mod serves;
 mod session_lock;
 pub mod signed_floor;
@@ -1916,10 +1917,14 @@ pub(crate) struct RunRecord {
     /// Accepted journal-ordered submits, committed before the execute is answered.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub accepted_submits: Vec<structured::AcceptedSubmit>,
-    /// The rich UI stamp of the plan in effect when the run started, fixed then: a
-    /// later plan change never restamps it. Absent for an unstamped plan.
+    /// The rich UI stamp of the plan in effect when the run started. A mid-run
+    /// apply can stamp later steps but does not change this start stamp.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rich_ui: Option<cortexkit_role_llm_runner::rich_ui::RichUiStamp>,
+    /// Stamp changes in apply order. Older run records omit this list; older readers
+    /// ignore it and can still decode the rest of the run.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    rich_ui_steps: Vec<rich_ui::StepStamp>,
     /// The caller's routing decision the run was started under (`route_decision_id`),
     /// fixed for the run: routing answers the run's account requests for that decision,
     /// and a send joining the run may not name another one.

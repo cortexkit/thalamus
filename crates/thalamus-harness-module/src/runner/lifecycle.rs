@@ -1079,7 +1079,7 @@ impl Runner {
         let has_change =
             session.pending_policy.is_some() || session.flush_requested.unwrap_or(false);
         if has_change
-            && session.change_due(self.now())
+            && session.change_due()
             && !session.parked()
             && session.host.is_some()
             && session.ended_reason.is_none()

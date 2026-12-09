@@ -273,9 +273,9 @@ until the change applies. A dropped tool's calls are refused with that sentence 
 acceptance on, while requests still offer it. OpenCode 2.2.3 sends such a message to
 the model as a system message only on Anthropic Messages to Claude Opus 4.8 and Claude 5
 or later, and as a `developer` item on OpenAI Responses; on any other route it would
-reach the model as the person's text, so there a change to the system text applies at
-the next run's start (`no_note_form`) if that would not drop a delivered note; a change
-to tools alone keeps waiting, with no note. Pi would fold a system message into the
+reach the model as the person's text, so there no note is sent and the change, to the
+system text or to tools, keeps waiting for a reconcile point like any other. No age
+forces a waiting change to apply. Pi would fold a system message into the
 leading prompt, so on Pi anthropic-auth places the note in the request it signs.
 If the runner cannot record the note on Pi's first request, it logs the refusal, lets
 the request go out without the note and leaves the change waiting for the next run.

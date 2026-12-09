@@ -134,6 +134,9 @@ export type Surface = {
   excluded_message_ids?: string[];
   // A plan change offered for install on this request, which the plugin confirms.
   install?: boolean;
+  // The tools a plan change applied during the running run removed (runner contract
+  // §10.2, mid-run apply). Absent when none, and once that run has ended.
+  mid_run_removed_tools?: string[];
   plan?: HostPlan;
   // What the plugin can check by itself until the next answered step (asks.ts).
   asks?: import("./asks.ts").AsksAnswer;

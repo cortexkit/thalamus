@@ -1249,6 +1249,7 @@ fn person_run(
         structured_request: None,
         accepted_submits: Vec::new(),
         rich_ui: super::rich_ui::of_frozen(&session.frozen),
+        rich_ui_steps: Vec::new(),
         // A run the person started in the host carries no decision, and runs under
         // whatever model the host has in use.
         route_decision_id: None,

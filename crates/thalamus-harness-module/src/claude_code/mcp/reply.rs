@@ -49,7 +49,11 @@ pub(super) fn lost_lane(cause: &str) -> Value {
 /// The lane's settled `answer` to a call of `tool`, as MCP's tool result.
 pub(super) fn result(answer: &Value, tool: &Value) -> Value {
     if answer["accepted"] == false {
-        return refusal(answer["reason"].as_str().unwrap_or("tool_refused"));
+        let mut result = refusal(answer["reason"].as_str().unwrap_or("tool_refused"));
+        if let Some(code) = answer["code"].as_str() {
+            result["_meta"] = json!({"code": code});
+        }
+        return result;
     }
     outcome_result(&answer["result"], tool["module_id"].as_str())
 }

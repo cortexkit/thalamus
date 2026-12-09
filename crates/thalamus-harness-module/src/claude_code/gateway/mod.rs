@@ -347,6 +347,22 @@ pub struct WrittenMarker {
     pub checkpoint: u64,
 }
 
+/// The session's compaction step for one main-thread request ([`GatewaySessions::compaction_step`]).
+#[derive(Clone, Debug)]
+pub struct StepAnswer {
+    /// The render plan the request renders from.
+    pub plan: crate::neutral::plan::HostPlan,
+    /// The applied view's render epoch.
+    pub render_epoch: u32,
+    /// The applied view's version, `None` before the provider's first view.
+    pub view_version: Option<u64>,
+    /// Where the request's history first differs from the previous request's, when a new
+    /// view applied at this step.
+    pub history: Option<crate::neutral::session::HistoryChange>,
+    /// The step rode because the provider's cache is proven expired.
+    pub cache_expired: bool,
+}
+
 /// What the gateway asks the module about the sessions it serves.
 #[async_trait]
 pub trait GatewaySessions: Send + Sync {
@@ -621,8 +637,26 @@ pub trait GatewaySessions: Send + Sync {
         _at_ms: u64,
         _thinking: crate::runner::ThinkingMode,
         _account: Option<&str>,
-    ) -> Result<Option<(crate::neutral::plan::HostPlan, u32, Option<u64>)>, String> {
+    ) -> Result<Option<StepAnswer>, String> {
         Ok(None)
+    }
+
+    /// Apply the session's pending plan change before this later request of its run, when
+    /// the request keeps no cached history from the run's earlier requests: `history`
+    /// says where a new view changed it, `cache_expired` that the provider's cache is
+    /// proven gone (llm-runner §10.2, mid-run apply). `entries` names the request's
+    /// messages that are history entries, newest first; the newest the runner has stored
+    /// is the step the change applies at. Answers whether the request must be planned
+    /// again: a change applied, or the apply failed and may have written the new surface.
+    /// Planning again renders whichever surface is durable.
+    async fn apply_mid_run(
+        &self,
+        _session_ref: &str,
+        _history: Option<&crate::neutral::session::HistoryChange>,
+        _cache_expired: bool,
+        _entries: &[String],
+    ) -> bool {
+        false
     }
 
     /// Ask about the media in this held request, without forwarding it or
@@ -1077,6 +1111,9 @@ async fn serve(
     // uses, and `media_rode` says the ride was taken.
     let mut next_plan = Some(plan);
     let mut media_rode = false;
+    // A later request of a run tests once whether it is a riding point for a pending plan
+    // change, and is rendered again under the change when one applied.
+    let mut mid_run_tested = false;
     let sent = loop {
         let plan = match next_plan.take() {
             Some(plan) => plan,
@@ -1135,6 +1172,31 @@ async fn serve(
                 } else {
                     None
                 };
+                // A step whose request keeps no cached history from the run's earlier
+                // requests may apply the session's pending plan change (llm-runner §10.2,
+                // mid-run apply). When one applied, the module made it durable first; the
+                // request is then planned and rendered again, its step riding
+                // `surface_change`, so it carries the new system text and tools.
+                if let Some(compacted) = compacted
+                    .as_ref()
+                    .filter(|compacted| compacted.history.is_some() || compacted.cache_expired)
+                {
+                    if !mid_run_tested {
+                        mid_run_tested = true;
+                        if state
+                            .sessions
+                            .apply_mid_run(
+                                &hosted.session_ref,
+                                compacted.history.as_ref(),
+                                compacted.cache_expired,
+                                &compacted.entries_newest_first,
+                            )
+                            .await
+                        {
+                            continue;
+                        }
+                    }
+                }
                 if let Some(compacted) = &compacted {
                     spent.view_parts = compacted.spent;
                     if !compacted.missing.is_empty() {

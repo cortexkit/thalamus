@@ -3,6 +3,16 @@
 //! takes new sends.
 use super::*;
 
+/// The recovery failure reason for a session frozen by a move still in progress.
+const MOVE_IN_PROGRESS: &str = "session_moving";
+
+/// Whether recovery failed only because the session's move is still in progress.
+fn moving(error: &Error) -> bool {
+    error
+        .downcast_ref::<crate::runner::recovery::Failure>()
+        .is_some_and(|failure| failure.reason == MOVE_IN_PROGRESS)
+}
+
 impl Runner {
     // `Runner::sweep` calls this first, and it waits for each pending session's lock. So
     // one busy pending session delays the whole sweep, although the sweep's own loop
@@ -108,7 +118,12 @@ impl Runner {
                 .remove(&session_ref);
             if let Err(error) = result {
                 self.defer_recovery(&session_ref, &error);
-                tracing::warn!(target: "runner", reason = "session_recovery_failed", session_ref = %session_ref, error = %error, "session recovery will retry from the watcher");
+                if moving(&error) {
+                    tracing::debug!(target: "runner", session_ref = %session_ref,
+                        "session recovery waits for the session's move to end");
+                } else {
+                    tracing::warn!(target: "runner", reason = "session_recovery_failed", session_ref = %session_ref, error = %error, "session recovery will retry from the watcher");
+                }
             } else {
                 let mut state = self.recovery.lock().unwrap_or_else(|p| p.into_inner());
                 state.pending.remove(&session_ref);
@@ -122,7 +137,7 @@ impl Runner {
     /// Intake can add message records while recovery reads the host without the session
     /// lock. Start again from the new records before deferring to the watcher; a host
     /// that keeps changing, or any other failure, still uses the watcher's backoff.
-    pub(super) async fn recover_session(&self, session_ref: &str) -> Result<(), Error> {
+    pub(in crate::runner) async fn recover_session(&self, session_ref: &str) -> Result<(), Error> {
         for attempt in 0..3 {
             match self.recover_session_once(session_ref).await {
                 Err(error) if super::io_phase::stale(&error) && attempt < 2 => continue,
@@ -140,6 +155,14 @@ impl Runner {
         // rollback instead of trying to resume it on its former host.
         if self.is_committed_move_freeze(session_ref)? {
             return Ok(());
+        }
+        // A move still in progress freezes the session, and the freeze refuses every
+        // write recovery would make, so nothing is read or tried until the move ends.
+        // The retry stays pending; an aborted move resumes the session at it.
+        if self.has_moving_index(session_ref) {
+            return Err(Box::new(crate::runner::recovery::Failure::transient(
+                MOVE_IN_PROGRESS,
+            )));
         }
         self.host_waiting(session_ref, None)?;
         let Some(mut session) = self

@@ -105,6 +105,15 @@ pub(super) struct Compacted {
     /// Where each of the request's messages' media come from in the stored message it
     /// renders, in order: the media check names them by it (`media`).
     pub origins: Vec<super::media::MediaOrigin>,
+    /// Where the request's history first differs from the previous request's, when a new
+    /// view applied at its step ([`super::StepAnswer::history`]).
+    pub history: Option<crate::neutral::session::HistoryChange>,
+    /// The step rode because the provider's cache is proven expired.
+    pub cache_expired: bool,
+    /// The id of each request message that is an entry of the session's history, newest
+    /// first. A message holding only tool results is none: its results belong to their
+    /// calls' entry, the answer before it.
+    pub entries_newest_first: Vec<String>,
     /// Where the time went.
     pub spent: ViewSpent,
 }
@@ -355,6 +364,9 @@ struct Ready {
     /// The version of the view the plan applies, `None` before the provider's first: what
     /// a failed render of it is reported under ([`rendered`]).
     view_version: Option<u64>,
+    /// The step's history change and cache expiry ([`super::StepAnswer`]).
+    history: Option<crate::neutral::session::HistoryChange>,
+    cache_expired: bool,
     spent: ViewSpent,
     /// The first of the request's newest messages the session file didn't hold when the
     /// gateway first asked; `None` when it held them all. Only tests use it, to check the
@@ -400,6 +412,18 @@ async fn restored(
         sent = messages;
     }
     spent.restore = lap(&mut mark);
+    // On a session Claude Code resumed after a restart cut its turn, the continuation it
+    // merged into a message is taken out first: the session file holds that message
+    // without it, under the hash of the message the restart cut, so the merged message's
+    // own hash names nothing there.
+    if hosted.resume_continuations_out {
+        let whole = spliced(body, &span, &sent)?;
+        let merged = request::proven_resume_merges(sessions, session, &whole).await?;
+        if !merged.is_empty() {
+            let unmerged = request::strip_resume_continuations(&whole, &merged)?;
+            (_, sent) = split(&unmerged)?;
+        }
+    }
     // Each message's entry is named by Claude Code's hash of it as Claude Code sends it.
     let hashes = sent
         .iter()
@@ -415,16 +439,11 @@ async fn restored(
     spent.asks = known.asks;
     // The tools and messages as the model sees them, and on a session whose host-text
     // rules say so, without the continuations a run's output cap held and Claude Code's
-    // image notes, as the history reads the messages; on a session Claude Code resumed
-    // after a restart cut its turn, without the continuation it merged for that.
+    // image notes, as the history reads the messages.
     let body = spliced(body, &span, &sent)?;
     let mut body = request::to_model_names(&body)?.body;
     if hosted.continuations_out {
         body = request::strip_held_continuations(&body)?;
-    }
-    if hosted.resume_continuations_out {
-        let merged = request::proven_resume_merges(sessions, session, &body).await?;
-        body = request::strip_resume_continuations(&body, &merged)?;
     }
     if let Some(notes) = &hosted.image_notes {
         body = request::strip_image_notes(&body, notes)?;
@@ -436,11 +455,11 @@ async fn restored(
         .collect::<Result<Vec<_>, _>>()?;
     spent.prepare = lap(&mut mark);
     let thinking = super::render::thinking_mode(&body);
-    let (plan, render_epoch, view_version) = match sessions
+    let step = match sessions
         .compaction_step(session, now_ms(), thinking, account)
         .await
     {
-        Ok(Some(plan)) => plan,
+        Ok(Some(step)) => step,
         Ok(None) if !marked => return Ok(None),
         Ok(None) => {
             return Err(Unrestored::Why(
@@ -461,9 +480,11 @@ async fn restored(
         span,
         messages,
         known: known.messages,
-        plan,
-        render_epoch,
-        view_version,
+        plan: step.plan,
+        render_epoch: step.render_epoch,
+        view_version: step.view_version,
+        history: step.history,
+        cache_expired: step.cache_expired,
         spent,
         #[cfg(test)]
         newest_unknown: known.newest_unknown,
@@ -509,10 +530,10 @@ async fn rendered(
             )
             .await
         {
-            Ok(Some((plan, render_epoch, view_version))) => {
-                ready.plan = plan;
-                ready.render_epoch = render_epoch;
-                ready.view_version = view_version;
+            Ok(Some(step)) => {
+                ready.plan = step.plan;
+                ready.render_epoch = step.render_epoch;
+                ready.view_version = step.view_version;
             }
             Ok(None) => {
                 return Err(refuse(
@@ -573,6 +594,15 @@ fn render_once(
         view_version: ready.view_version,
         mids,
         origins,
+        history: ready.history.clone(),
+        cache_expired: ready.cache_expired,
+        entries_newest_first: ready
+            .known
+            .iter()
+            .rev()
+            .filter(|known| known.parts.iter().any(Option::is_some))
+            .map(|known| known.mid.clone())
+            .collect(),
         spent: ViewSpent {
             render: lap(&mut mark),
             ..ready.spent

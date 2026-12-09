@@ -448,6 +448,19 @@ impl Runner {
         self.poll_page(subscription, page, tools)
     }
 
+    #[cfg(test)]
+    pub(super) async fn poll_across_write_for_test(
+        &self,
+        subscription: &mut Subscription,
+        write: impl std::future::Future<Output = ()>,
+    ) -> Vec<Value> {
+        let page = self.poll_events(subscription).unwrap().unwrap();
+        assert!(page.events.is_empty());
+        write.await;
+        self.poll_page(subscription, page, ToolSources::new())
+            .unwrap()
+    }
+
     /// The next page's events, or the frames that answer the poll at once: the gap that
     /// ends a subscription whose session moved to another history line or expired.
     fn poll_events(
@@ -696,7 +709,19 @@ impl Runner {
             })
             .collect();
         let mut displays: Vec<(u64, Value)> = Vec::new();
-        if replay_done && !subscription.invalidated {
+        // The control page may have been read before a stamp change committed. Check
+        // under the same lock as the drain so new words cannot slip past that control.
+        let states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
+        let display = states.get(&subscription.session_ref);
+        let stamp_seen = display
+            .and_then(|state| state.stamp_fence.as_ref())
+            .is_none_or(|fence| {
+                subscription
+                    .after
+                    .as_ref()
+                    .is_some_and(|after| after >= fence)
+            });
+        if replay_done && !subscription.invalidated && stamp_seen {
             if std::mem::take(&mut subscription.restart_gap) {
                 displays.push((
                     0,
@@ -704,17 +729,11 @@ impl Runner {
                 ));
             }
             subscription.replay_through = None;
-            let active = self
-                .live_events
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .get(&subscription.session_ref)
-                .map(|state| state.active.clone())
-                .unwrap_or_default();
+            let active = |mid: &str| display.is_some_and(|state| state.active.contains(mid));
             displays.extend(
                 std::mem::take(&mut subscription.attach)
                     .into_iter()
-                    .filter(|event| event["mid"].as_str().is_none_or(|mid| active.contains(mid)))
+                    .filter(|event| event["mid"].as_str().is_none_or(&active))
                     .map(|event| {
                         (
                             subscription.attach_order,
@@ -739,8 +758,7 @@ impl Runner {
                         }
                         // An ordered frame can't arrive after the control that ended its
                         // message, so only unordered text needs the live-message check.
-                        if order.is_none()
-                            && !event["mid"].as_str().is_none_or(|mid| active.contains(mid))
+                        if order.is_none() && !event["mid"].as_str().is_none_or(&active)
                         {
                             continue;
                         }
@@ -751,6 +769,7 @@ impl Runner {
                 }
             }
         }
+        drop(states);
         displays.sort_by_key(|(order, _)| *order);
         let mut displays = displays.into_iter().peekable();
         let mut result: Vec<Value> = Vec::new();
@@ -828,6 +847,8 @@ pub(super) struct DisplayState {
     /// The last production order given to an ordered live frame or control. It starts
     /// from the clock in microseconds, so orders keep rising across a restart.
     pub(super) order: u64,
+    /// The latest stamp control committed before the next request can stream words.
+    stamp_fence: Option<Cursor>,
 }
 impl Default for DisplayState {
     fn default() -> Self {
@@ -840,6 +861,7 @@ impl Default for DisplayState {
             raw: BTreeMap::new(),
             clean_text: false,
             active: Default::default(),
+            stamp_fence: None,
         }
     }
 }
@@ -1981,6 +2003,29 @@ fn anthropic_result_content_bytes(content: &Value) -> u64 {
 }
 
 impl Runner {
+    pub(super) fn next_display_order(&self, session: &str) -> u64 {
+        self.live_events
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry(session.to_owned())
+            .or_default()
+            .next_order()
+    }
+
+    pub(super) fn fence_display_on_stamp_change(&self, session: &str, wal_seq: u64) {
+        self.live_events
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .entry(session.to_owned())
+            .or_default()
+            .stamp_fence = Some(Cursor {
+            epoch: self.store.epoch(),
+            wal_seq,
+            sub_index: 0,
+            session: Some(Cursor::session_of(session)),
+        });
+    }
+
     pub(super) fn reset_restart_display(&self, session: &str) {
         let mut states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(state) = states.get_mut(session) {

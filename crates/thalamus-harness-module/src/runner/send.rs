@@ -2347,6 +2347,12 @@ impl Runner {
         };
         // The change rungs this session supports, stated from admission on.
         baseline.rungs = Some(super::session_change::supported_rungs());
+        super::session_change::declare_mid_run_apply(
+            &mut baseline,
+            binding.harness(),
+            selected_host.as_ref(),
+            &launch,
+        );
         let now = self.now();
         let owner = Owner {
             principal: binding
@@ -3106,7 +3112,7 @@ impl Runner {
         {
             None
         } else {
-            super::session_change::required_relaunch_failure(&session, self.now())
+            super::session_change::required_relaunch_failure(&session)
         };
         if !first {
             let current = self
@@ -3410,6 +3416,7 @@ impl Runner {
                         structured_request: structured_request.clone(),
                         accepted_submits: Vec::new(),
                         rich_ui: None,
+                        rich_ui_steps: Vec::new(),
                         route_decision_id: route_decision_id.clone(),
                         model: run_model.clone(),
                         effort_change_cache: None,
@@ -3449,6 +3456,7 @@ impl Runner {
                         // to the host as active before it lands, and its stamp then.
                         // Landing overwrites it from the plan in effect at that point.
                         rich_ui: super::rich_ui::for_start(session),
+                        rich_ui_steps: Vec::new(),
                         route_decision_id: route_decision_id.clone(),
                         model: run_model.clone(),
                         effort_change_cache: None,

@@ -1358,6 +1358,23 @@ impl Tx<'_> {
         self.events.push(event);
     }
 
+    /// Queue an event of this write and return the WAL position every event of the write
+    /// gets. The caller can publish that position after commit to fence live frames that
+    /// follow the event.
+    pub(super) fn first_event(&mut self, event: Value) -> rusqlite::Result<u64> {
+        let wal_seq = self.next_event_batch()?;
+        self.event(event);
+        Ok(wal_seq as u64)
+    }
+
+    fn next_event_batch(&self) -> rusqlite::Result<i64> {
+        self.tx.query_row(
+            "SELECT COALESCE(MAX(wal_seq),0)+1 FROM harness_runner_event WHERE session_ref=?1",
+            [self.session_ref],
+            |r| r.get(0),
+        )
+    }
+
     fn has_event_anchor(&self) -> bool {
         // Match the property LINEAGE_START indexes, including cuts that keep their line id.
         self.events
@@ -1387,12 +1404,20 @@ impl Tx<'_> {
                         json_extract(s.record,'$.host.native_id'),
                         json_extract(s.record,'$.change.pending.failure.withheld'),
                         CASE WHEN json_extract(s.record,'$.change.pending.policy')='notes_until_rebuild'
-                             THEN json_extract(s.record,'$.change.pending.removed') END
+                              THEN json_extract(s.record,'$.change.pending.removed') END,
+                         CASE WHEN EXISTS(
+                             SELECT 1 FROM harness_runner_run r
+                             WHERE r.session_ref=s.session_ref
+                               AND r.run_id=json_extract(s.record,'$.change.mid_run.run_id')
+                               AND json_extract(r.summary,'$.state')='active'
+                               AND json_extract(r.summary,'$.lineage')=json_extract(s.record,'$.lineage')
+                         ) THEN json_extract(s.record,'$.change.mid_run.removed') END
                  FROM harness_runner_session s WHERE s.session_ref=?1",
                 [self.session_ref],
                 |r| {
                     let withheld: Option<String> = r.get(4)?;
                     let removed: Option<String> = r.get(5)?;
+                    let mid_run_removed: Option<String> = r.get(6)?;
                     Ok(crate::bridge::shim_v4::Lifetime {
                         retired: r.get(0)?,
                         ended: r.get(1)?,
@@ -1402,6 +1427,9 @@ impl Tx<'_> {
                             .and_then(|text| serde_json::from_str(&text).ok())
                             .unwrap_or_default(),
                         removed: removed
+                            .and_then(|text| serde_json::from_str(&text).ok())
+                            .unwrap_or_default(),
+                        mid_run_removed: mid_run_removed
                             .and_then(|text| serde_json::from_str(&text).ok())
                             .unwrap_or_default(),
                     })
@@ -1497,11 +1525,7 @@ impl Tx<'_> {
         if self.events.is_empty() {
             return Ok(true);
         }
-        let wal_seq: i64 = self.tx.query_row(
-            "SELECT COALESCE(MAX(wal_seq),0)+1 FROM harness_runner_event WHERE session_ref=?1",
-            [self.session_ref],
-            |r| r.get(0),
-        )?;
+        let wal_seq = self.next_event_batch()?;
         for (index, event) in self.events.iter().enumerate() {
             self.tx.execute(
                 "INSERT INTO harness_runner_event(session_ref,wal_seq,sub_index,event) VALUES (?1,?2,?3,?4)",

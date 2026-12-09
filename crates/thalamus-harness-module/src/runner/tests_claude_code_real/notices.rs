@@ -310,11 +310,11 @@ const SYSTEM_NOTE: &str = "The plan's system text changed: keep answers short.";
 /// A session on a model with no note form (`claude-opus-4-5`: no Claude 5, older than
 /// Opus 4.8). A template send listing `turn_system` first takes its list's next mode,
 /// `tool_result`, and rides the result; and a waiting change to the system text alone
-/// applies in full at the next run's start (`no_note_form`), told in no plan note.
+/// keeps waiting at the next run's start, told in no plan note: a route without a note
+/// form is no reconcile point.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
-async fn real_claude_code_on_a_model_without_a_note_form_a_note_rides_and_a_change_applies_at_run_start(
-) {
+async fn real_claude_code_on_a_model_without_a_note_form_a_note_rides_and_a_change_waits() {
     let rig = Rig::start("real-claude-code-no-note-form").await;
     let _gateway = rig.through_gateway().await;
     let gate = hold_echo(&rig);
@@ -370,7 +370,7 @@ async fn real_claude_code_on_a_model_without_a_note_form_a_note_rides_and_a_chan
     assert_eq!(served[0].1["delivered_as"], "tool_result", "{served:?}");
 
     // A change to the system text alone, waiting under `notes_until_rebuild`: on this
-    // model it applies at the next run's start, in full, and no note tells it.
+    // model it keeps waiting at the next run's start, and no note tells it.
     rig.provider
         .texts
         .lock()
@@ -398,14 +398,16 @@ async fn real_claude_code_on_a_model_without_a_note_form_a_note_rides_and_a_chan
     assert!(!run_requests.is_empty(), "the run sent no request");
     for request in run_requests {
         assert!(
-            system_texts(request).iter().any(|text| text == CHANGED),
-            "the changed system text applies at the run's start: {request}"
+            !system_texts(request).iter().any(|text| text == CHANGED),
+            "the changed system text applied without a reconcile point: {request}"
         );
         assert!(
             !request.to_string().contains(SYSTEM_NOTE),
             "a note told the change: {request}"
         );
     }
+    let baseline = rig.call(&binding, "session.baseline", json!({})).await;
+    assert_eq!(baseline["baseline"]["applied_generation"], 0, "{baseline}");
 }
 
 /// The texts of a request's `system` blocks, in order.

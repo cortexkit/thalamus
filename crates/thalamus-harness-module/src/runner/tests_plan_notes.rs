@@ -1,10 +1,10 @@
 //! When a deferred plan change applies (llm-runner `plan_notes`' reconcile point), on a
 //! session at a run boundary: a run's first request that rewrites from the history's
-//! first message, a route change, a change pending six hours, or a flush; never a
-//! history rewrite by itself. And a runner that doesn't declare `plan_notes` refuses its
+//! first message, a route change, or a flush; never a history rewrite by itself, and
+//! never a change's age. And a runner that doesn't declare `plan_notes` refuses its
 //! policy and note.
 use super::*;
-use crate::runner::plan_notes::{First, RunStart, PENDING_CEILING_MS};
+use crate::runner::plan_notes::{First, RunStart};
 use std::sync::atomic::Ordering;
 
 /// A session admitted with the worker plan whose first run has ended.
@@ -95,70 +95,61 @@ async fn a_history_rewrite_alone_is_no_reconcile_point() {
     assert_eq!(applied_generation(&f).await, 0);
 }
 
-/// A change pending six hours applies at the next boundary, and a refresh replacing it
-/// meanwhile doesn't start the six hours again.
+/// No age makes a change apply: one pending a week still waits for a reconcile point,
+/// and a refresh replacing it meanwhile keeps the time it was first accepted.
 #[tokio::test]
-async fn a_change_pending_six_hours_applies_and_a_replacement_keeps_its_age() {
+async fn a_change_pending_any_time_waits_for_a_reconcile_point() {
     let (f, reference) = idle_session().await;
     let accepted = f.clock.load(Ordering::SeqCst);
     deferred(&f, 1).await;
-    f.clock
-        .fetch_add(PENDING_CEILING_MS - 60_000, Ordering::SeqCst);
+    f.clock.fetch_add(6 * 60 * 60 * 1000, Ordering::SeqCst);
     deferred(&f, 2).await;
     let session = f.runner.session(&reference).unwrap().unwrap();
     assert_eq!(session.change.pending_since_ms, Some(accepted));
-    assert!(!boundary(&f, &reference).await, "applied before six hours");
-    f.clock.fetch_add(60_000, Ordering::SeqCst);
-    assert!(boundary(&f, &reference).await, "the change didn't apply");
-    assert_eq!(applied_generation(&f).await, 2);
+    f.clock.fetch_add(7 * 24 * 60 * 60 * 1000, Ordering::SeqCst);
+    assert!(
+        !boundary(&f, &reference).await,
+        "the change applied on its age"
+    );
+    assert_eq!(applied_generation(&f).await, 0);
     let session = f.runner.session(&reference).unwrap().unwrap();
-    assert_eq!(session.change.pending_since_ms, None);
+    assert_eq!(session.change.pending_since_ms, Some(accepted));
 }
 
+/// A run whose first request finds the session's cache lapsed applies the change there:
+/// no cached history survives anyway. A cache still within its reported lifetime keeps
+/// the change waiting.
 #[tokio::test]
-async fn a_six_hour_plan_change_logs_pending_age_without_changing_the_stored_event() {
-    struct Logs(Arc<std::sync::Mutex<Vec<u8>>>);
-    impl std::io::Write for Logs {
-        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-            self.0.lock().unwrap().extend_from_slice(bytes);
-            Ok(bytes.len())
-        }
-        fn flush(&mut self) -> std::io::Result<()> {
-            Ok(())
-        }
-    }
-
+async fn a_lapsed_cache_at_a_runs_start_applies_the_change() {
     let (f, reference) = idle_session().await;
     deferred(&f, 1).await;
-    f.clock.fetch_add(PENDING_CEILING_MS, Ordering::SeqCst);
-    let bytes = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let writer = bytes.clone();
-    let subscriber = tracing_subscriber::fmt()
-        .with_writer(move || Logs(writer.clone()))
-        .with_ansi(false)
-        .finish();
-    {
-        let _logging = tracing::subscriber::set_default(subscriber);
-        assert!(boundary(&f, &reference).await);
-    }
-    assert_eq!(applied_generation(&f).await, 1);
-    let logged = String::from_utf8(bytes.lock().unwrap().clone()).unwrap();
+    let now = f.clock.load(Ordering::SeqCst);
+    assert!(f.runner.take_cache_report(
+        &reference,
+        &json!({"kind": "cache_touch", "at": now, "ttl_ms": 300_000, "source": "response"})
+    ));
+    let start = || {
+        f.runner
+            .run_start_reconcile(&reference, None, None, RunStart::Runner)
+    };
+    f.clock.fetch_add(299_000, Ordering::SeqCst);
+    start().await.unwrap();
     assert!(
-        logged
-            .lines()
-            .any(|line| line.contains("applied a mid-session plan change")
-                && line.contains("reason=pending_age")),
-        "{logged}"
+        !boundary(&f, &reference).await,
+        "applied within the cache's lifetime"
     );
-    let events = f.runner.event_log(&reference);
-    let applied = events
-        .iter()
-        .find(|event| event["event"] == "plan_applied")
-        .unwrap();
+    f.clock.fetch_add(2_000, Ordering::SeqCst);
+    start().await.unwrap();
+    let session = f.runner.session(&reference).unwrap().unwrap();
     assert_eq!(
-        applied["reason"], "relaunch",
-        "the stored event is unchanged"
+        session.change.reconcile.as_ref().map(|r| r.reason.as_str()),
+        Some("cache_lapsed")
     );
+    assert!(
+        boundary(&f, &reference).await,
+        "the lapsed cache didn't apply it"
+    );
+    assert_eq!(applied_generation(&f).await, 1);
 }
 
 /// A run whose first request already differs from the last one at its first history
@@ -176,7 +167,7 @@ async fn a_first_request_rewriting_the_first_message_applies_the_change() {
     deferred(&f, 1).await;
     assert!(!f
         .runner
-        .reconcile_on_first_change(&reference, &first("m1"), RunStart::Runner)
+        .reconcile_on_first_change(&reference, &first("m1"), RunStart::Runner, false)
         .await
         .unwrap());
     assert!(
@@ -185,9 +176,48 @@ async fn a_first_request_rewriting_the_first_message_applies_the_change() {
     );
     assert!(f
         .runner
-        .reconcile_on_first_change(&reference, &first("m9"), RunStart::Runner)
+        .reconcile_on_first_change(&reference, &first("m9"), RunStart::Runner, false)
         .await
         .unwrap());
+    assert!(boundary(&f, &reference).await, "the change didn't apply");
+    assert_eq!(applied_generation(&f).await, 1);
+}
+
+/// A first request whose history a new view changes far enough back that its route keeps
+/// no cached history is a riding point: it applies an `on_history_rebuild` change, but
+/// not an `on_prefix_rebuild` one, whose rung needs the whole prefix rebuilt.
+#[tokio::test]
+async fn a_riding_first_request_applies_only_a_history_rung_change() {
+    let (f, reference) = idle_session().await;
+    let first = First::Transcript {
+        mid: Some("m1".into()),
+    };
+    f.runner
+        .record_request_first(&reference, first.clone())
+        .await
+        .unwrap();
+    deferred(&f, 1).await;
+    f.runner
+        .reconcile_on_first_change(&reference, &first, RunStart::Runner, true)
+        .await
+        .unwrap();
+    assert!(
+        !boundary(&f, &reference).await,
+        "a riding point applied an on_prefix_rebuild change"
+    );
+    edit_session(&f, &reference, |session| {
+        session.change.pending.as_mut().unwrap().policy =
+            cortexkit_role_llm_runner::rungs::ON_HISTORY_REBUILD.into();
+    });
+    f.runner
+        .reconcile_on_first_change(&reference, &first, RunStart::Runner, true)
+        .await
+        .unwrap();
+    let session = f.runner.session(&reference).unwrap().unwrap();
+    assert_eq!(
+        session.change.reconcile.as_ref().map(|r| r.reason.as_str()),
+        Some("history_rides")
+    );
     assert!(boundary(&f, &reference).await, "the change didn't apply");
     assert_eq!(applied_generation(&f).await, 1);
 }
@@ -495,12 +525,12 @@ async fn plan_note_undo_restores_after_delivery_and_waits_for_reconcile() {
     };
     assert!(!f
         .runner
-        .reconcile_on_first_change(&reference, &first, RunStart::Host)
+        .reconcile_on_first_change(&reference, &first, RunStart::Host, false)
         .await
         .unwrap());
     assert!(f
         .runner
-        .reconcile_on_first_change(&reference, &cut, RunStart::Host)
+        .reconcile_on_first_change(&reference, &cut, RunStart::Host, false)
         .await
         .unwrap());
     assert_eq!(
@@ -635,7 +665,7 @@ async fn plan_note_undo_replays_suffix_next_run_if_a_view_cannot_reconcile() {
 
     assert!(!f
         .runner
-        .reconcile_on_first_change(&reference, &first, RunStart::Host)
+        .reconcile_on_first_change(&reference, &first, RunStart::Host, false)
         .await
         .unwrap());
     let replay_start = note_run(&f, &reference, "replay").await;

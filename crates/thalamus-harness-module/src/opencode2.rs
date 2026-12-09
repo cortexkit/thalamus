@@ -3490,6 +3490,13 @@ impl Host for Opencode2Host {
         true
     }
 
+    /// The plugin renders every model request from the module's answer, tools and system
+    /// text included, so a surface applied between two steps of a run reaches the next
+    /// request. Mid-run apply only takes changes whose tools are already registered.
+    fn mid_run_apply(&self, _launch: &crate::runner::host::Launch) -> bool {
+        true
+    }
+
     /// The plugin renders each model request from the view's render plan.
     /// OpenCode 2 wakes a session when a prompt is posted, and its interrupt takes every
     /// wake recorded before it as part of the turn it stops (`run-coordinator.ts`): a

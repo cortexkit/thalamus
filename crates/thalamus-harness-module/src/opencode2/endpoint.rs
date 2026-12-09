@@ -91,6 +91,9 @@ pub struct Endpoint {
 struct Planned {
     plan: crate::neutral::plan::HostPlan,
     rode: Vec<String>,
+    /// Where the request's history first differs from the previous request's, when a new
+    /// view applied at this step.
+    history: Option<crate::neutral::session::HistoryChange>,
 }
 
 fn plan_of(planned: &Option<Planned>) -> Option<&crate::neutral::plan::HostPlan> {
@@ -521,6 +524,7 @@ impl Endpoint {
                 Ok(Ok(Some(Planned {
                     plan: step.plan,
                     rode: step.rode,
+                    history: step.history,
                 })))
             }
             Ok(None) => Ok(Ok(None)),
@@ -1089,6 +1093,14 @@ impl Endpoint {
                 let form = provider.zip(model).and_then(|(provider, model)| {
                     crate::runner::plan_notes::note_form(self.host.note_protocol(provider), model)
                 });
+                // Who places the route's prompt cache markers: on a Claude route
+                // anthropic-auth does, where the module can't see them.
+                let markers = match provider.map(|provider| self.host.note_protocol(provider)) {
+                    Some(crate::runner::plan_notes::Protocol::AnthropicMessages) => {
+                        crate::runner::plan_notes::Markers::Unseen
+                    }
+                    _ => crate::runner::plan_notes::Markers::Lookback,
+                };
                 // At a run's first request, a pending change whose reconcile point a route
                 // change (or a route without a note form) reaches is offered with the
                 // surface below.
@@ -1175,22 +1187,84 @@ impl Endpoint {
                         Err(refused) => return Ok(refused),
                     };
                     // A run's first request that already rewrites from the history's first
-                    // message is the pending change's reconcile point: it is offered with
-                    // this request, and the compaction step runs again on the new surface,
-                    // which rides with `surface_change` before the request goes out.
+                    // message, or that a new view changes far enough back that its route
+                    // keeps no cached history, is the pending change's reconcile point: it
+                    // is offered with this request, and the compaction step runs again on
+                    // the new surface, which rides with `surface_change` before the request
+                    // goes out.
                     let history_rewritten = if first && surface["install"] != true {
                         let rendered = self.first_of(reference, plan_of(&planned))?;
+                        let rides = planned
+                            .as_ref()
+                            .and_then(|planned| planned.history.as_ref())
+                            .is_some_and(|history| {
+                                crate::runner::plan_notes::rides(history, markers)
+                            });
                         self.runner
                             .reconcile_on_first_change(
                                 reference,
                                 &rendered,
                                 crate::runner::plan_notes::RunStart::Runner,
+                                rides,
                             )
                             .await
                             .map_err(|_| "shim_unavailable")?
                     } else {
                         false
                     };
+                    // A later request of a run on a session that declares `mid_run_apply`:
+                    // where it keeps no cached history from the run's earlier requests (a new
+                    // view rewrote far enough back, or the provider's cache is proven expired),
+                    // a pending change that is eligible applies now (llm-runner §10.2). The
+                    // runner makes it durable first; the compaction step then runs again on
+                    // the new surface, riding `surface_change`, before the request goes out.
+                    let mut applied_mid_run = false;
+                    if !first && !resuming && surface["install"] != true {
+                        let riding = planned.as_ref().and_then(|planned| {
+                            if planned.history.as_ref().is_some_and(|history| {
+                                crate::runner::plan_notes::rides(history, markers)
+                            }) {
+                                Some(crate::runner::Riding::History)
+                            } else if planned.rode.iter().any(|cause| {
+                                *cause
+                                    == format!(
+                                        "{:?}",
+                                        cortexkit_role_compaction::ride::RideCause::CacheExpired
+                                    )
+                            }) {
+                                Some(crate::runner::Riding::CacheExpired)
+                            } else {
+                                None
+                            }
+                        });
+                        let run = self.runner.active_run_id(reference);
+                        let step = value["newest"].as_str().filter(|mid| !mid.is_empty());
+                        if let (Some(riding), Some(run), Some(step)) = (riding, run, step) {
+                            let applied = self
+                                .runner
+                                .apply_mid_run(reference, &run, step, riding)
+                                .await
+                                .map_err(|_| "shim_unavailable")?;
+                            if let Some(applied) = applied {
+                                applied_mid_run = true;
+                                surface = applied.surface;
+                                surface["managed"] = json!(true);
+                                self.runner
+                                    .answer_run_cache(reference, super::HARNESS, &mut surface)
+                                    .map_err(|_| "shim_unavailable")?;
+                                let again = self
+                                    .step_plan(reference, session, &mut surface, &value)
+                                    .await;
+                                let waits = self.runner.take_step_waits(reference);
+                                set_up |= waits.setup_ms.is_some();
+                                phases.provider(waits);
+                                planned = match again? {
+                                    Ok(planned) => planned,
+                                    Err(refused) => return Ok(refused),
+                                };
+                            }
+                        }
+                    }
                     if history_rewritten {
                         let offered = if discover_at_start {
                             None
@@ -1293,7 +1367,7 @@ impl Endpoint {
                         &self.runner,
                         reference,
                         &mut surface,
-                        (!(discover_at_start || history_rewritten || resuming)
+                        (!(discover_at_start || history_rewritten || resuming || applied_mid_run)
                             && value["held"].is_object())
                         .then_some(&value["held"]),
                         plan_of(&planned),

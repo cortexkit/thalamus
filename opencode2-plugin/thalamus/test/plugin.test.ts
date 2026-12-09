@@ -318,6 +318,19 @@ test("only the plan's tools run", async () => {
   assert.throws(() => thalamus.gate({ sessionID: "ses_2", tool: "board" }), { code: "tool_not_selected" });
 });
 
+test("a tool removed during the running run goes to the module, which names the removal", async () => {
+  const removed = { ...plan, mid_run_removed_tools: ["shell"] };
+  let answer: unknown = removed;
+  const thalamus = createThalamus({ call: module({ "/oc2/surface": () => answer }).call });
+  await thalamus.context(context(), request({ sessionID: "ses_1", tools: { board: {}, shell: {} } }));
+  thalamus.gate({ sessionID: "ses_1", tool: "shell" });
+  assert.throws(() => thalamus.gate({ sessionID: "ses_1", tool: "grep" }), { code: "tool_not_selected" });
+  // A later full answer without the list (the run ended) puts the plugin's own gate back.
+  answer = plan;
+  await thalamus.context(context(), request({ sessionID: "ses_1", tools: { board: {} } }));
+  assert.throws(() => thalamus.gate({ sessionID: "ses_1", tool: "shell" }), { code: "tool_not_selected" });
+});
+
 test("an offered plan change is confirmed once applied", async () => {
   const endpoint = module({
     "/oc2/surface": { ...plan, generation: 2, install: true },

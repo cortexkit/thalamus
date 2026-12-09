@@ -39,11 +39,38 @@ fn text(text: &str) -> Value {
     json!({"content": [{"type": "text", "text": text}]})
 }
 
+#[tokio::test]
+async fn mid_run_removed_tool_returns_the_code_and_removal_sentence() {
+    let hosted = hosted("claude-session-1").await;
+    let served = serve().await;
+    let keys = Arc::new(Keys::default());
+    let token = served.server.admit(
+        &hosted.session,
+        Arc::new(Without(hosted.tools(&hosted.lane, &keys), "bash", true)),
+    );
+    assert_eq!(
+        answer_of(
+            served.listener.url.clone(),
+            token,
+            1,
+            bash_call("toolu_new", "deploy")
+        )
+        .await,
+        json!({"content": [{"type": "text", "text": "Tool \"bash\" is no longer available. Do not call it."}],
+            "isError": true, "_meta": {"code": "tool_not_selected"}}),
+    );
+    assert_eq!(hosted.runs("bash"), 0);
+}
+
 /// A session's plan tools once a plan change dropped `tool` from its plan.
-struct Without(Arc<dyn PlanTools>, &'static str);
+struct Without(Arc<dyn PlanTools>, &'static str, bool);
 
 #[async_trait::async_trait]
 impl PlanTools for Without {
+    fn removed_mid_run(&self, name: &str) -> Result<bool, &'static str> {
+        Ok(self.2 && self.1 == name)
+    }
+
     async fn list(&self) -> Result<Vec<Value>, &'static str> {
         Ok(self
             .0
@@ -271,7 +298,7 @@ async fn a_repeated_call_key_runs_once_and_is_answered_its_stored_result() {
     // new call of the tool is refused.
     let dropped = served.server.admit(
         &hosted.session,
-        Arc::new(Without(hosted.tools(&restarted, &keys), "bash")),
+        Arc::new(Without(hosted.tools(&restarted, &keys), "bash", false)),
     );
     assert_eq!(
         answer_of(

@@ -451,6 +451,83 @@ pub struct StepPlan {
     pub usable_tokens: u64,
     /// Why the step asked the provider for a view before the request, when it did.
     pub rode: Vec<String>,
+    /// Where the request's history first differs from the previous request's, when a new
+    /// view applied at this step; `None` when the view stayed, so the request only appends.
+    pub history: Option<HistoryChange>,
+}
+
+/// Where a request's history first differs from the one the session's previous request
+/// sent, found where a new view applies. A prompt cache keeps the request's prefix up to
+/// that difference at most, so a pending plan change can ride a request that keeps none
+/// of the cached history (llm-runner §10.2 riding points).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HistoryChange {
+    /// The first difference is at or before the first history message: nothing cached
+    /// after the system text and tools survives.
+    pub from_first: bool,
+    /// The plan items from the first difference to the plan's end. Each renders one
+    /// message, and messages newer than the plan follow, so this is a lower bound on the
+    /// message endings after the difference.
+    pub items_after: usize,
+    /// The ordinal of the transcript entry at the first difference, when it is one (not
+    /// an inserted message).
+    pub first_ordinal: Option<u64>,
+}
+
+/// [`HistoryChange`] between the plan of view `old` (what the previous request rendered)
+/// and `plan`, the request's plan under view `new`, both over `entries`. A view that cuts
+/// elsewhere changes the history from its first message: the cut's summary, or the first
+/// message it keeps, comes first. Otherwise the old view is planned over the same entries
+/// and the two plans are compared item by item. An old view that no longer plans says
+/// nothing (no difference found), which never counts as a riding point.
+#[allow(clippy::too_many_arguments)]
+fn history_change(
+    entries: &[Entry],
+    old: Option<&cortexkit_role_compaction::view::View>,
+    new: Option<&cortexkit_role_compaction::view::View>,
+    plan: &HostPlan,
+    plan_version: u32,
+    window: Option<&super::views::WindowBase>,
+    rules: &ProviderRules,
+    floor: Option<&crate::runner::signed_floor::Floor>,
+) -> HistoryChange {
+    let from_first = HistoryChange {
+        from_first: true,
+        items_after: plan.items.len(),
+        first_ordinal: plan.items.first().and_then(item_ordinal),
+    };
+    let cut = |view: Option<&cortexkit_role_compaction::view::View>| {
+        view.and_then(super::views::cut_through).cloned()
+    };
+    if cut(old) != cut(new) {
+        return from_first;
+    }
+    let Ok(before) = super::plan::host_plan(entries, old, plan_version, window, rules, floor)
+    else {
+        return HistoryChange {
+            from_first: false,
+            items_after: 0,
+            first_ordinal: None,
+        };
+    };
+    let at = plan
+        .items
+        .iter()
+        .zip(&before.items)
+        .position(|(after, before)| after != before)
+        .unwrap_or(plan.items.len().min(before.items.len()));
+    HistoryChange {
+        from_first: at == 0 && plan.items.first() != before.items.first(),
+        items_after: plan.items.len().saturating_sub(at),
+        first_ordinal: plan.items.get(at).and_then(item_ordinal),
+    }
+}
+
+fn item_ordinal(item: &cortexkit_compaction_view::render::PlanItem) -> Option<u64> {
+    match item {
+        cortexkit_compaction_view::render::PlanItem::Entry { ordinal, .. } => Some(*ordinal),
+        _ => None,
+    }
 }
 
 /// What a host's own compaction writes when it runs ([`Compaction::marker_to_write`]).
@@ -2112,11 +2189,22 @@ impl Compaction {
             requests,
             floor_declared,
             refused,
+            start_name,
+            start_served,
         ) = {
             let _guard = self.lock(session_ref).lock_owned().await;
             let _span = span("step_state");
             let mut stored = self.load(session_ref)?;
             let previous = stored.views.applied_name();
+            // The view the session's previous request rendered from, kept only when this
+            // step's boundary may replace it, so the step can say where its history first
+            // differs from that request's ([`HistoryChange`]). Without a pending view the
+            // boundary keeps it, and the served view below is the same one.
+            let start_served = stored
+                .views
+                .pending
+                .is_some()
+                .then(|| stored.views.served().map(std::borrow::Cow::into_owned));
             if let Some((version, refusal)) = Views::refuse_pending_before_numbers(
                 &mut stored.views,
                 entries,
@@ -2173,6 +2261,8 @@ impl Compaction {
                 stored.requests.clone(),
                 stored.setup.signed_floor,
                 refused,
+                previous,
+                start_served,
             )
         };
         // A failed Setup is called again at the next step, never twice in one.
@@ -2506,6 +2596,23 @@ impl Compaction {
             plan.last_tag = plan.last_tag.max(floor);
         }
         drop(planning);
+        // Where the request's history first differs from the previous request's: only
+        // where a new view applied at this step, by its boundary or a ride's answer. A
+        // step whose view stays renders the same history and appends to it.
+        let history = (stored.views.applied_name() != start_name).then(|| {
+            let _span = span("history_change");
+            let old = start_served.clone().unwrap_or_else(|| served_view.clone());
+            history_change(
+                entries,
+                old.as_ref(),
+                stored.views.served().as_deref(),
+                &plan,
+                version,
+                window,
+                &rendering_rules,
+                facts.floor_after_promotion(promoted_floor.as_ref()),
+            )
+        });
         let view_version = stored.views.applied.as_ref().map(|view| view.version);
         let managed = stored.setup.ready || view_version.is_some();
         // The estimate kept with the request is of the view it renders, which a ride's
@@ -2565,6 +2672,7 @@ impl Compaction {
             request_tokens: before.request_tokens,
             usable_tokens: before.usable_tokens,
             rode,
+            history,
         })
     }
 

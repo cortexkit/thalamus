@@ -1550,6 +1550,7 @@ impl Runner {
                         // prompt was handed to the host as active before it lands, and
                         // its stamp then. Landing overwrites it from the plan in effect.
                         rich_ui: super::rich_ui::for_start(&session),
+                        rich_ui_steps: Vec::new(),
                         route_decision_id: send.route_decision_id.clone(),
                         model: send.model.clone(),
                         effort_change_cache: None,
@@ -3471,6 +3472,7 @@ impl Runner {
                 // Provisional, as for a send's run: landing fixes them from the plan in
                 // effect as the run starts.
                 rich_ui: super::rich_ui::for_start(&session),
+                rich_ui_steps: Vec::new(),
                 route_decision_id: send.route_decision_id.clone(),
                 model: send.model.clone(),
                 effort_change_cache: None,
@@ -4210,7 +4212,7 @@ impl Runner {
         }
         let now = self.now();
         let reseal = self.reseal_next(session_ref, now);
-        let change = self.change_visit(&session, now);
+        let change = self.change_visit(&session);
         let mut next = backfill.and(reseal).and(change);
         for (reason, need) in [
             ("now/media", backfill),
@@ -4288,11 +4290,10 @@ impl Runner {
     /// What a pending plan change, or a flush, needs from the sweep. A visit applies one at
     /// its idle check (`park_if_idle`, then `apply_change`) only on a host that takes
     /// changes outside a run's start: there a flush, or a change that is due, is visited on
-    /// each tick until it applies, and a change not yet due is visited when six hours
-    /// pending make it due. A host that installs a change only at its next run's start
-    /// (`run_start_surface`) takes it there, so a visit can do nothing for it and none is
-    /// asked for.
-    fn change_visit(&self, session: &super::sweep::SweepSession, now: u64) -> Next {
+    /// each tick until it applies. A change not yet due gets no visit. A host that installs
+    /// a change only at its next run's start (`run_start_surface`) takes it there, so a
+    /// visit can do nothing for it and none is asked for.
+    fn change_visit(&self, session: &super::sweep::SweepSession) -> Next {
         if session.pending_no_surface() {
             return Next::At(None);
         }
@@ -4309,14 +4310,12 @@ impl Runner {
         if host.reinstalls_in_place() && !host.applies_between_runs() {
             return Next::At(None);
         }
-        if session.change_due(now) {
+        // A pending change waits for a reconcile point however long that takes, and a
+        // visit can't make one: only a model request or the owner's flush can.
+        if session.change_due() {
             return Next::Now;
         }
-        Next::At(
-            session
-                .pending_since_ms
-                .map(|since| since.saturating_add(super::plan_notes::PENDING_CEILING_MS)),
-        )
+        Next::At(None)
     }
 
     /// Have the next sweep visit `session_ref` whatever its due time, for tests on the
@@ -4826,6 +4825,7 @@ pub(super) fn pending_ordered_run(session: &SessionRecord, send: &SendRecord) ->
         accepted_submits: Vec::new(),
         // Provisional: landing fixes the stamp and cache from the plan in effect at start.
         rich_ui: super::rich_ui::for_start(session),
+        rich_ui_steps: Vec::new(),
         route_decision_id: send.route_decision_id.clone(),
         model: send.model.clone(),
         effort_change_cache: None,

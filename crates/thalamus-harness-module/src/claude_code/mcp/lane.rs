@@ -244,6 +244,14 @@ struct SessionLane {
 
 #[async_trait::async_trait]
 impl PlanTools for SessionLane {
+    fn removed_mid_run(&self, name: &str) -> Result<bool, &'static str> {
+        self.lane
+            .runner
+            .mid_run_removed_tools(&self.reference)
+            .map(|removed| removed.iter().any(|tool| tool == name))
+            .map_err(|_| "shim_unavailable")
+    }
+
     async fn list(&self) -> Result<Vec<Value>, &'static str> {
         // The tools the host has the process list while it puts a change on it.
         let listing = match self.keys.listing() {

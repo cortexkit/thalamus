@@ -70,6 +70,62 @@ async fn finish(f: &Fixture) {
     f.observe(&owner().session_ref().unwrap()).await;
 }
 
+#[tokio::test]
+async fn rich_ui_no_mid_run_apply_wire_is_unchanged() {
+    let mut replies = Vec::new();
+    for stamp_value in [stamp('a'), Value::Null] {
+        let f = fixture();
+        set_stamp(&f, stamp_value);
+        f.provider
+            .texts
+            .lock()
+            .unwrap()
+            .insert("prefrontal-core".into(), "Persona".into());
+        let id = start(&f, "first", Some(worker_plan())).await;
+        f.observe(&owner().session_ref().unwrap()).await;
+        finish(&f).await;
+        // The run and incarnation are allocated by the fixture. Substitute just those
+        // identifiers, leaving the bytes and member ordering of every reply intact.
+        let session = session(&f);
+        let incarnation = session.incarnation();
+        let normalize = |wire: &str| {
+            wire.replace(&id, "synthetic-run")
+                .replace(&incarnation, "synthetic-incarnation")
+        };
+        for (method, params) in [
+            ("session.head", json!({})),
+            (
+                "session.history",
+                json!({"form": "display", "from_ordinal": 1, "limit": 100}),
+            ),
+            (
+                "session.read",
+                json!({"from_ordinal": 1, "limit": 100, "include_rich_ui": true}),
+            ),
+            ("session.read", json!({"from_ordinal": 1, "limit": 100})),
+        ] {
+            let body = json!({"method": method, "params": params}).to_string();
+            let bytes = f.runner.dispatch(&owner(), body.as_bytes()).await.unwrap();
+            replies.push(normalize(&bytes));
+        }
+        let mut sub = f
+            .runner
+            .subscribe(&owner(), &json!({"from": "start"}))
+            .await
+            .unwrap();
+        let wire = f
+            .runner
+            .poll(&mut sub)
+            .unwrap()
+            .into_iter()
+            .find(|frame| frame["event"]["type"] == "run_started")
+            .unwrap();
+        replies.push(normalize(&wire.to_string()));
+    }
+    let vectors = include_str!("../fixtures/no-mid-run-rich-ui.jsonl");
+    assert_eq!(replies, vectors.lines().collect::<Vec<_>>());
+}
+
 async fn refresh(f: &Fixture, generation: u64, next: Value, text: &str) {
     set_stamp(f, next);
     f.provider

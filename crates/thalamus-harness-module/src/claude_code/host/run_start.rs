@@ -95,7 +95,7 @@ impl ClaudeCodeHost {
         let mut offered = runner.run_start_surface(reference).await?;
         if offered["install"] != true
             && runner
-                .reconcile_on_first_change(reference, &first, RunStart::Runner)
+                .reconcile_on_first_change(reference, &first, RunStart::Runner, false)
                 .await?
         {
             discover_now = true;

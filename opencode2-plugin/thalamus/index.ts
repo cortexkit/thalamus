@@ -760,6 +760,11 @@ export function createThalamus({
   // whichever session registered that name last; the call's own session's definition is
   // read from here instead, so another session's plan never changes how long it waits.
   const allowed = new Map<string, Map<string, PlanTool>>();
+  // Per session, the tools a plan change applied in the middle of the running run removed
+  // (`mid_run_removed_tools`), as the module's newest full answer named them. A call to one
+  // still goes to the module, which refuses it with the sentence saying the tool was
+  // removed; the model may still call it from earlier steps of the same run.
+  const removedMidRun = new Map<string, Set<string>>();
   // Per session, what the module's answer to the last request that asked said about the
   // run: a request that goes out without asking uses them again, since they change only
   // where a request asks. Only these members are kept, never the answer's system text,
@@ -1296,6 +1301,11 @@ export function createThalamus({
     // through the accessor's `cache()` when it writes this request.
     rememberCache(event.sessionID, surface.cache);
     allowed.set(event.sessionID, new Map(surface.tools.map((tool) => [tool.name, tool])));
+    if (surface.mid_run_removed_tools && surface.mid_run_removed_tools.length > 0) {
+      removedMidRun.set(event.sessionID, new Set(surface.mid_run_removed_tools));
+    } else {
+      removedMidRun.delete(event.sessionID);
+    }
     const offered: SessionContext["tools"] = event.tools ?? {};
     const planned = requestTools(offered, surface.tools.map((tool) => [tool.name, {
       description: typeof tool.description === "string" ? tool.description : "",
@@ -1862,10 +1872,14 @@ export function createThalamus({
 
   // No tool runs for a hosted session unless its plan names it, whatever asked for it.
   // For tool-aware forks, `renderFork` selects every offered base tool so the module
-  // can give the model a normal result even when it refuses to dispatch the call.
+  // can give the model a normal result even when it refuses to dispatch the call. A tool
+  // a plan change removed during the running run passes to the module, whose refusal
+  // names the removal (llm-runner §10.2, mid-run apply).
   function gate(event: ToolCallEvent) {
     const names = allowed.get(event?.sessionID);
-    if (!names || !names.has(event?.tool)) throw failure("tool_not_selected");
+    if (names?.has(event?.tool)) return;
+    if (removedMidRun.get(event?.sessionID)?.has(event?.tool)) return;
+    throw failure("tool_not_selected");
   }
 
   // Every prompt registers the session's plan tools first. Text the person typed into an

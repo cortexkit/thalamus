@@ -134,6 +134,17 @@ pub(in crate::runner) fn freeze_opencode2_head(runner: &Runner, session_ref: &st
         .unwrap();
 }
 
+/// Recovery of a session a move still freezes reads and tries nothing: it fails at once
+/// as `session_moving` and stays pending, so it resumes only once the move ends. The log
+/// says so once at debug, not as a warning on every retry.
+#[tokio::test]
+async fn recovery_of_a_session_a_move_freezes_waits_for_the_move() {
+    let (f, _, frozen) = idle().await;
+    freeze_opencode2_head(&f.runner, &frozen.r#ref);
+    let error = f.runner.recover_session(&frozen.r#ref).await.unwrap_err();
+    assert_eq!(error.to_string(), "session_moving");
+}
+
 #[tokio::test]
 async fn an_idle_frozen_session_does_not_block_ending_the_shared_server() {
     use crate::runner::held_ends::{HeldHost, PLUGIN_REPLACED};

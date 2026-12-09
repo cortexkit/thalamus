@@ -362,7 +362,7 @@ async fn sweep_cost_with_1300_idle_and_5_busy_sessions() {
 }
 
 /// Session `reference` with a plan change pending since `since_ms` under
-/// `notes_until_rebuild`, not due before six hours pass.
+/// `notes_until_rebuild`, waiting for a reconcile point.
 fn with_pending_change(rig: &stand_in::Fixture, reference: &str, since_ms: u64) {
     let mut session = rig.runner.session(reference).unwrap().unwrap();
     session.change.pending = Some(
@@ -407,28 +407,38 @@ async fn a_pending_change_on_a_host_that_installs_at_a_runs_start_is_not_visited
     );
 }
 
-/// On a host that is restarted on a change, a pending change that isn't due yet waits for
-/// the time six hours pending make it due, and is visited then.
+/// On a host that is restarted on a change, a pending change that isn't due gets no visit
+/// of its own: even after six hours, the session is visited exactly as often as one with
+/// nothing pending, so its age doesn't make it due.
 #[tokio::test(start_paused = true)]
-async fn a_pending_change_on_a_restarted_host_is_visited_when_it_is_due() {
+async fn a_pending_change_on_a_restarted_host_is_not_visited_for_its_age() {
     let rig = stand_in::fixture();
     let a = settled(&rig, 1).await;
+    let control = settled(&rig, 2).await;
     let now = rig.clock.load(std::sync::atomic::Ordering::SeqCst);
     with_pending_change(&rig, &a, now);
-    sweep_until_settled(&rig, &[&a]).await;
-    let settled_at = visits(&rig, &[&a]);
+    sweep_until_settled(&rig, &[&a, &control]).await;
+    let settled_at = visits(&rig, &[&a, &control]);
     for _ in 0..30 {
         tokio::time::advance(Duration::from_secs(1)).await;
         rig.runner.sweep().await;
     }
-    assert_eq!(visits(&rig, &[&a]), settled_at, "not due: not visited");
+    assert_eq!(visits(&rig, &[&a]), settled_at[..1], "not due: not visited");
     rig.clock.store(
-        now + super::plan_notes::PENDING_CEILING_MS,
+        now + 6 * 60 * 60 * 1000 + 60_000,
         std::sync::atomic::Ordering::SeqCst,
     );
     rig.runner.sweep().await;
-    assert!(
-        visits(&rig, &[&a])[0] > settled_at[0],
-        "due after six hours: visited, so its idle check can apply it"
+    let after = visits(&rig, &[&a, &control]);
+    assert_eq!(
+        after[0] - settled_at[0],
+        after[1] - settled_at[1],
+        "the pending change was visited for its age: {after:?} from {settled_at:?}"
     );
+    let session = rig.runner.session(&a).unwrap().unwrap();
+    assert!(
+        session.change.pending.is_some(),
+        "the change applied on its age"
+    );
+    assert_eq!(session.baseline.applied_generation, 0);
 }

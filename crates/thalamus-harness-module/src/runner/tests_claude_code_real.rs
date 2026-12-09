@@ -40,6 +40,7 @@ mod length_refusal;
 mod limits;
 mod live;
 mod media;
+mod mid_run_apply;
 mod mid_turn;
 mod mid_turn_samples;
 #[cfg(unix)]
@@ -381,6 +382,13 @@ impl Rig {
     /// Stop the module and start it again over the same store and folders, as a deploy
     /// does: every Claude Code process stops, and a new runner and host come up.
     async fn restart(&mut self) {
+        self.reopen().await;
+        self.runner.background_recovery().await;
+    }
+
+    /// Like [`Self::restart`], leaving recovery to the caller so it can first connect
+    /// the new runner to the compaction provider and the new host to the gateway.
+    async fn reopen(&mut self) {
         self.host.shutdown().await;
         self.watcher.abort();
         // The module process's exit ends every call its MCP server was still running; in
@@ -396,7 +404,6 @@ impl Rig {
             self.port,
         )
         .await;
-        runner.background_recovery().await;
         self.runner = runner;
         self.host = host;
         self._listener = listener;

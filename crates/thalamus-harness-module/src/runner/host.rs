@@ -579,6 +579,12 @@ pub trait Host: std::any::Any + Send + Sync {
         false
     }
 
+    /// Whether this session's host can use a newly applied surface between model steps
+    /// without restarting the run or registering new tools.
+    fn mid_run_apply(&self, _launch: &Launch) -> bool {
+        false
+    }
+
     /// This session's host gates structured executes by their stored reply order.
     fn journal_ordered_submits(&self, _reference: &str, _launch: Option<&Launch>) -> bool {
         false

@@ -187,6 +187,25 @@ pub(crate) fn record(
     else {
         return Ok(false);
     };
+    record_at(tx, through_mid, through_ordinal, tools_digest)
+}
+
+/// A mid-run apply knows the last entry its request carries, including a tool result.
+/// A later observation of the request's actual tools must not move that floor backward
+/// to the preceding assistant entry.
+pub(super) fn record_at(
+    tx: &super::store::Tx<'_>,
+    through_mid: String,
+    through_ordinal: u64,
+    tools_digest: String,
+) -> rusqlite::Result<bool> {
+    if tx
+        .signed_floor()?
+        .is_some_and(|floor| floor.through_ordinal >= through_ordinal)
+    {
+        keep_digest(tx, tools_digest)?;
+        return Ok(false);
+    }
     tx.put_signed_floor(&Floor {
         through_mid,
         through_ordinal,

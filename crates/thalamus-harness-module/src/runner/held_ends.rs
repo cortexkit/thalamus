@@ -707,6 +707,7 @@ fn hand_over_withdrawn(
                     // Provisional, as for a send's run: landing fixes them from the plan
                     // in effect as the run starts.
                     rich_ui: super::rich_ui::for_start(session),
+                    rich_ui_steps: Vec::new(),
                     route_decision_id: send.route_decision_id.clone(),
                     model: send.model.clone(),
                     effort_change_cache: None,

@@ -3612,12 +3612,12 @@ async fn real_opencode2_a_plan_change_waits_as_a_note_until_its_reconcile_point(
 }
 
 /// On Claude Sonnet 4.5, OpenCode 2.2.3 folds a system message into the user turn before
-/// it, so a note there would carry the plan owner's words as the person's. A change to
-/// tools alone keeps waiting without a note, its removal refused at the gate; a change to
-/// the system text applies in full at the next run's start (`no_note_form`).
+/// it, so a note there would carry the plan owner's words as the person's. A change on
+/// that route keeps waiting without a note, a change to the system text as well as one to
+/// tools: no age or missing note form makes it apply. The removal is refused at the gate.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
-async fn real_opencode2_a_route_without_a_note_form_applies_a_system_change_and_holds_tools() {
+async fn real_opencode2_a_route_without_a_note_form_holds_system_and_tool_changes() {
     let rig = Rig::start_claude("real-opencode2-plan-notes-no-form").await;
     let binding = rig.binding("ses_noform");
     let sonnet = json!({"provider": "claude", "model": "claude-sonnet-4-5"});
@@ -3680,7 +3680,7 @@ async fn real_opencode2_a_route_without_a_note_form_applies_a_system_change_and_
     let baseline = rig.call(&binding, "session.baseline", json!({})).await;
     assert_eq!(baseline["baseline"]["applied_generation"], 0, "{baseline}");
 
-    // The system text too: it applies at the next run's start, with the tools.
+    // The system text too: it waits as well, and the model sees neither it nor a note.
     rig.provider
         .texts
         .lock()
@@ -3696,6 +3696,7 @@ async fn real_opencode2_a_route_without_a_note_form_applies_a_system_change_and_
         )
         .await;
     assert_eq!(reply["accepted_generation"], 2, "{reply}");
+    assert_eq!(reply["applies_from_next_run"], false, "{reply}");
     let status = rig
         .turn(
             &binding,
@@ -3707,17 +3708,11 @@ async fn real_opencode2_a_route_without_a_note_form_applies_a_system_change_and_
         .into_iter()
         .rfind(|request| request.to_string().contains("Third turn."))
         .unwrap();
-    assert!(
-        third.to_string().contains("Changed OpenCode 2 system"),
-        "{third}"
-    );
-    assert!(
-        !claude_tools(&third).contains(&"bash".to_owned()),
-        "{third}"
-    );
+    assert_eq!(third["system"], first["system"], "{third}");
+    assert_eq!(third["tools"], first["tools"], "{third}");
     assert!(!third.to_string().contains(SYSTEM_NOTE), "{third}");
     let baseline = rig.call(&binding, "session.baseline", json!({})).await;
-    assert_eq!(baseline["baseline"]["applied_generation"], 2, "{baseline}");
+    assert_eq!(baseline["baseline"]["applied_generation"], 0, "{baseline}");
     rig.running.shutdown().await;
 }
 
@@ -5878,6 +5873,8 @@ async fn written(rig: &Rig, binding: &super::Binding) -> (Value, Value, Value) {
         rig.call(binding, "session.baseline", json!({})).await,
     )
 }
+
+mod mid_run_rich_ui;
 
 /// A compaction view decides which sends still ride a tool result: once the session's
 /// provider applies a view that drops the reminder from the carrying tool part's
