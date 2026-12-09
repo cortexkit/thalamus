@@ -1355,6 +1355,23 @@ impl Tx<'_> {
         self.events.push(event);
     }
 
+    /// Queue the first event of this write and return its WAL position. The caller can
+    /// publish that position after commit to fence live frames that follow the event.
+    pub(super) fn first_event(&mut self, event: Value) -> rusqlite::Result<u64> {
+        assert!(self.events.is_empty());
+        let wal_seq = self.next_event_batch()?;
+        self.event(event);
+        Ok(wal_seq as u64)
+    }
+
+    fn next_event_batch(&self) -> rusqlite::Result<i64> {
+        self.tx.query_row(
+            "SELECT COALESCE(MAX(wal_seq),0)+1 FROM harness_runner_event WHERE session_ref=?1",
+            [self.session_ref],
+            |r| r.get(0),
+        )
+    }
+
     fn has_event_anchor(&self) -> bool {
         // Match the property LINEAGE_START indexes, including cuts that keep their line id.
         self.events
@@ -1505,11 +1522,7 @@ impl Tx<'_> {
         if self.events.is_empty() {
             return Ok(true);
         }
-        let wal_seq: i64 = self.tx.query_row(
-            "SELECT COALESCE(MAX(wal_seq),0)+1 FROM harness_runner_event WHERE session_ref=?1",
-            [self.session_ref],
-            |r| r.get(0),
-        )?;
+        let wal_seq = self.next_event_batch()?;
         for (index, event) in self.events.iter().enumerate() {
             self.tx.execute(
                 "INSERT INTO harness_runner_event(session_ref,wal_seq,sub_index,event) VALUES (?1,?2,?3,?4)",

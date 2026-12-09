@@ -215,5 +215,33 @@ pub(super) fn run_started(run_id: &str, stamp: Option<&RichUiStamp>) -> Value {
     event
 }
 
+/// A mid-run apply uses the newest stored message in the request as its anchor.
+/// That message is still from before the apply; only later rows take the new stamp.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct StepStamp {
+    pub after_ordinal: u64,
+    pub rich_ui: Option<RichUiStamp>,
+}
+
+pub(super) fn latest<'a>(
+    start: Option<&'a RichUiStamp>,
+    changes: &'a [StepStamp],
+) -> Option<&'a RichUiStamp> {
+    changes
+        .last()
+        .map_or(start, |change| change.rich_ui.as_ref())
+}
+
+pub(super) fn at_step<'a>(
+    start: Option<&'a RichUiStamp>,
+    changes: &'a [StepStamp],
+    ordinal: u64,
+) -> Option<&'a RichUiStamp> {
+    changes
+        .iter()
+        .rfind(|change| ordinal > change.after_ordinal)
+        .map_or(start, |change| change.rich_ui.as_ref())
+}
+
 #[cfg(test)]
 mod tests;

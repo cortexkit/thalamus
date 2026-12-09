@@ -623,9 +623,6 @@ impl Runner {
         {
             return skip("needs_relaunch");
         }
-        if pending.rich_ui != super::rich_ui::of_frozen(&session.frozen) {
-            return skip("rich_ui_stamp_changes");
-        }
         if pending.step_items != session.step_items || pending.compaction_added.is_some() {
             return skip("changes_more_than_tools_and_system_text");
         }
@@ -1919,7 +1916,37 @@ impl Runner {
         if mid_run.is_some() && self.stops_at(session_ref, BEFORE_MID_RUN_WRITE) {
             return Err("the module stopped before applying the plan".into());
         }
-        let floored = self.store.write(session_ref, |tx| {
+        let rich_ui_enabled = super::declares_group(
+            &session.harness,
+            cortexkit_role_llm_runner::capabilities::RICH_UI_STAMP,
+        );
+        let order = mid_run
+            .as_ref()
+            .filter(|_| rich_ui_enabled)
+            .map(|_| self.next_display_order(session_ref));
+        let (floored, stamp_control) = self.store.write(session_ref, |tx| {
+            let mut stamp_control = None;
+            if let Some((applied, ordinal)) = &mid_run {
+                let mut run = tx
+                    .run_state::<super::RunRecord>(&applied.run_id)?
+                    .filter(|run| run.state == "active")
+                    .ok_or(rusqlite::Error::InvalidQuery)?;
+                let before = super::rich_ui::latest(run.rich_ui.as_ref(), &run.rich_ui_steps);
+                if before != pending.rich_ui.as_ref() {
+                    run.rich_ui_steps.push(super::rich_ui::StepStamp {
+                        after_ordinal: *ordinal,
+                        rich_ui: pending.rich_ui.clone(),
+                    });
+                    if let Some(order) = order {
+                        use cortexkit_role_llm_runner::live::{LiveEvent, RichUiChanged};
+                        let event =
+                            LiveEvent::RichUiChanged(RichUiChanged::new(pending.rich_ui.clone()));
+                        stamp_control =
+                            Some(tx.first_event(json!({"event": event, "_order": order}))?);
+                    }
+                    tx.put_run_state(&applied.run_id, &run)?;
+                }
+            }
             if drop_prefix {
                 tx.drop_system_prefix()?;
             }
@@ -1955,8 +1982,14 @@ impl Runner {
             if let Some(answer) = answer {
                 tx.keep_answer_here(answer, session.plan_identity.as_deref(), now)?;
             }
-            Ok(floored.then(|| tx.signed_floor()).transpose()?.flatten())
+            Ok((
+                floored.then(|| tx.signed_floor()).transpose()?.flatten(),
+                stamp_control,
+            ))
         })?;
+        if let Some(wal_seq) = stamp_control {
+            self.fence_display_on_stamp_change(session_ref, wal_seq);
+        }
         #[cfg(test)]
         if mid_run.is_some() && self.stops_at(session_ref, AFTER_MID_RUN_WRITE) {
             return Err("the module stopped after applying the plan".into());

@@ -1550,6 +1550,7 @@ impl Runner {
                         // prompt was handed to the host as active before it lands, and
                         // its stamp then. Landing overwrites it from the plan in effect.
                         rich_ui: super::rich_ui::for_start(&session),
+                        rich_ui_steps: Vec::new(),
                         route_decision_id: send.route_decision_id.clone(),
                         model: send.model.clone(),
                         effort_change_cache: None,
@@ -3471,6 +3472,7 @@ impl Runner {
                 // Provisional, as for a send's run: landing fixes them from the plan in
                 // effect as the run starts.
                 rich_ui: super::rich_ui::for_start(&session),
+                rich_ui_steps: Vec::new(),
                 route_decision_id: send.route_decision_id.clone(),
                 model: send.model.clone(),
                 effort_change_cache: None,
@@ -4823,6 +4825,7 @@ pub(super) fn pending_ordered_run(session: &SessionRecord, send: &SendRecord) ->
         accepted_submits: Vec::new(),
         // Provisional: landing fixes the stamp and cache from the plan in effect at start.
         rich_ui: super::rich_ui::for_start(session),
+        rich_ui_steps: Vec::new(),
         route_decision_id: send.route_decision_id.clone(),
         model: send.model.clone(),
         effort_change_cache: None,

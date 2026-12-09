@@ -347,18 +347,7 @@ async fn mid_run_does_not_meet_run_boundary_or_wider_rebuild_policies() {
     }
 }
 
-#[tokio::test]
-async fn mid_run_waits_for_a_rich_ui_stamp_change() {
-    let f = fixture();
-    let run = active(&f, worker_plan()).await;
-    f.provider.rich_ui.lock().unwrap().insert(
-        "prefrontal-core".into(),
-        json!({"dialect": "1.0", "catalog_digest": "a".repeat(64)}),
-    );
-    refresh(&f, without_bash(), rungs::ON_HISTORY_REBUILD).await;
-    assert!(run.session(&f).change.pending.unwrap().rich_ui.is_some());
-    run.waits(&f).await;
-}
+mod rich_ui;
 
 #[tokio::test]
 async fn mid_run_waits_for_a_required_relaunch() {

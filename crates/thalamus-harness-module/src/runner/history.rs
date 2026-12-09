@@ -514,7 +514,7 @@ impl Runner {
         if super::declares_group(&session.harness, groups::NOTICES) {
             row.notices = self.notices_on(reference, session, entry.ordinal, &entry.message)?;
         }
-        // Only a run's own assistant replies carry that run's `rich_ui` value.
+        // Only a run's own assistant replies carry the stamp of the step that wrote them.
         if role == "assistant" {
             if let Some(run) = &entry.run {
                 row.rich_ui = self
@@ -522,7 +522,7 @@ impl Runner {
                     .snapshot(reference, |tx| {
                         tx.run_summary::<super::read::RunMeta>(&run.run_id)
                     })?
-                    .and_then(|run| run.rich_ui);
+                    .and_then(|run| run.rich_ui_at(entry.ordinal).cloned());
             }
         }
         let keys = super::call_identity::CallKeys::of(session);

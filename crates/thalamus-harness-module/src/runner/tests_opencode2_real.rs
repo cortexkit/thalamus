@@ -5874,6 +5874,8 @@ async fn written(rig: &Rig, binding: &super::Binding) -> (Value, Value, Value) {
     )
 }
 
+mod mid_run_rich_ui;
+
 /// A compaction view decides which sends still ride a tool result: once the session's
 /// provider applies a view that drops the reminder from the carrying tool part's
 /// `delivered` list, the next request carries the tool result alone, with no reminder

@@ -3369,6 +3369,7 @@ impl Runner {
                         structured_request: structured_request.clone(),
                         accepted_submits: Vec::new(),
                         rich_ui: None,
+                        rich_ui_steps: Vec::new(),
                         route_decision_id: route_decision_id.clone(),
                         model: run_model.clone(),
                         effort_change_cache: None,
@@ -3408,6 +3409,7 @@ impl Runner {
                         // to the host as active before it lands, and its stamp then.
                         // Landing overwrites it from the plan in effect at that point.
                         rich_ui: super::rich_ui::for_start(session),
+                        rich_ui_steps: Vec::new(),
                         route_decision_id: route_decision_id.clone(),
                         model: run_model.clone(),
                         effort_change_cache: None,

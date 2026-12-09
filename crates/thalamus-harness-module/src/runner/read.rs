@@ -989,8 +989,17 @@ pub(super) struct RunMeta {
     pub structured_request: Option<super::structured::Frozen>,
     #[serde(default)]
     pub rich_ui: Option<cortexkit_role_llm_runner::rich_ui::RichUiStamp>,
+    #[serde(default)]
+    rich_ui_steps: Vec<super::rich_ui::StepStamp>,
 }
 impl RunMeta {
+    pub(super) fn rich_ui_at(
+        &self,
+        ordinal: u64,
+    ) -> Option<&cortexkit_role_llm_runner::rich_ui::RichUiStamp> {
+        super::rich_ui::at_step(self.rich_ui.as_ref(), &self.rich_ui_steps, ordinal)
+    }
+
     pub(super) fn terminal(&self) -> bool {
         !matches!(self.state.as_str(), "pending" | "active")
     }
@@ -1131,11 +1140,12 @@ fn legacy_delivery(
     }
 }
 
-/// Looks up the rich UI stamp an entry carries from its run id and role (llm-runner
-/// §9.17), `None` unless the read asked for stamps.
+/// Looks up the rich UI stamp an entry carries from its run, role and ordinal.
+/// Returns `None` unless the read asked for stamps.
 type EntryStamp<'a> = dyn Fn(
         Option<&String>,
         &str,
+        u64,
     ) -> Result<Option<cortexkit_role_llm_runner::rich_ui::RichUiStamp>, Refusal>
     + 'a;
 
@@ -1416,42 +1426,51 @@ impl Runner {
                 .insert(run_id.to_owned(), found);
             Ok(found)
         };
-        // Each run's stamp, looked up once per run on the page, and only when asked for.
-        let stamps: std::sync::Mutex<
-            BTreeMap<String, Option<cortexkit_role_llm_runner::rich_ui::RichUiStamp>>,
-        > = Default::default();
-        let stamp_of = |run_id: &str| -> Result<
+        // Look up each run's start stamp and changes once per page, only when asked for.
+        type RunStamps = (
+            Option<cortexkit_role_llm_runner::rich_ui::RichUiStamp>,
+            Vec<super::rich_ui::StepStamp>,
+        );
+        let stamps: std::sync::Mutex<BTreeMap<String, RunStamps>> = Default::default();
+        let stamp_of = |run_id: &str,
+                        ordinal: u64|
+         -> Result<
             Option<cortexkit_role_llm_runner::rich_ui::RichUiStamp>,
             Refusal,
         > {
-            if let Some(found) = stamps.lock().unwrap_or_else(|p| p.into_inner()).get(run_id) {
-                return Ok(found.clone());
+            if let Some((start, changes)) =
+                stamps.lock().unwrap_or_else(|p| p.into_inner()).get(run_id)
+            {
+                return Ok(super::rich_ui::at_step(start.as_ref(), changes, ordinal).cloned());
             }
-            let found = self.store.snapshot(session_ref, |tx| {
-                if let Some(stamp) = tx
+            let (start, changes) = self.store.snapshot(session_ref, |tx| {
+                let (start, changes) = tx
                     .run_summary::<RunMeta>(run_id)?
-                    .and_then(|run| run.rich_ui)
-                {
-                    Ok(Some(stamp))
-                } else {
-                    tx.imported_display("rich_ui", run_id)
-                }
+                    .map(|run| (run.rich_ui, run.rich_ui_steps))
+                    .unwrap_or_default();
+                let start = match start {
+                    Some(stamp) => Some(stamp),
+                    None => tx.imported_display("rich_ui", run_id)?,
+                };
+                Ok((start, changes))
             })?;
+            let found = super::rich_ui::at_step(start.as_ref(), &changes, ordinal).cloned();
             stamps
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
-                .insert(run_id.to_owned(), found.clone());
+                .insert(run_id.to_owned(), (start, changes));
             Ok(found)
         };
         // Only the replies a stamped run's model wrote carry its stamp.
         let entry_stamp = |run_id: Option<&String>,
-                           role: &str|
+                           role: &str,
+                           ordinal: u64|
          -> Result<
             Option<cortexkit_role_llm_runner::rich_ui::RichUiStamp>,
             Refusal,
         > {
             match run_id {
-                Some(run_id) if options.rich_ui && role == "assistant" => stamp_of(run_id),
+                Some(run_id) if options.rich_ui && role == "assistant" => stamp_of(run_id, ordinal),
                 _ => Ok(None),
             }
         };
@@ -1556,7 +1575,7 @@ impl Runner {
                 }),
                 None => None,
             };
-            let rich_ui = entry_stamp(stored.run_id.as_ref(), &row.role)?;
+            let rich_ui = entry_stamp(stored.run_id.as_ref(), &row.role, stored.ordinal)?;
             let beside = self.beside(
                 session_ref,
                 session,
@@ -2307,7 +2326,7 @@ impl Runner {
             _ => None,
         }
         .unwrap_or_default();
-        let rich_ui = entry_stamp(found.run_id.as_ref(), role)?;
+        let rich_ui = entry_stamp(found.run_id.as_ref(), role, found.ordinal)?;
         // The described message keeps each tool part's times and call ids: intake
         // replaces only media and large strings.
         let beside = self.beside(
@@ -2574,7 +2593,7 @@ impl Runner {
             if let Some(error) = last_run_error(&run) {
                 meta = meta.with_last_run_error(error);
             }
-            if let Some(stamp) = &run.rich_ui {
+            if let Some(stamp) = super::rich_ui::latest(run.rich_ui.as_ref(), &run.rich_ui_steps) {
                 meta = meta.with_last_run_rich_ui(stamp.clone());
             }
             break;
