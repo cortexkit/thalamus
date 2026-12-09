@@ -776,7 +776,8 @@ async fn harness_move_recovery_retries_a_pending_source_but_leaves_a_committed_s
         .find(|entry| entry["session_ref"] == *reference)
         .expect("a pending move's frozen source still retries");
     assert_eq!(retry["attempts"], 1);
-    assert_eq!(retry["last_error"], "recovery_failed");
+    // The move still freezes the source, so recovery waits for it without reading.
+    assert_eq!(retry["last_error"], "session_moving");
 
     let mut destination = head.session.clone();
     destination.harness = HARNESS.into();
