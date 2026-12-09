@@ -1355,10 +1355,10 @@ impl Tx<'_> {
         self.events.push(event);
     }
 
-    /// Queue the first event of this write and return its WAL position. The caller can
-    /// publish that position after commit to fence live frames that follow the event.
+    /// Queue an event of this write and return the WAL position every event of the write
+    /// gets. The caller can publish that position after commit to fence live frames that
+    /// follow the event.
     pub(super) fn first_event(&mut self, event: Value) -> rusqlite::Result<u64> {
-        assert!(self.events.is_empty());
         let wal_seq = self.next_event_batch()?;
         self.event(event);
         Ok(wal_seq as u64)
