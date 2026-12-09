@@ -1315,7 +1315,7 @@ impl LlmRunnerSubject for Subject {
     }
 
     fn plan_mid_run_apply_restart_supported(&self) -> bool {
-        self.host == Host::OpenCode2
+        matches!(self.host, Host::OpenCode2 | Host::ClaudeCode)
     }
 
     async fn plan_mid_run_apply_restart_observation(

@@ -14,8 +14,8 @@ use cortexkit_role_llm_runner::{
 use cortexkit_role_llm_runner_conformance::{
     PlanMidRunApplyObservation, PlanMidRunModelRequest, PlanNotesFixture,
 };
+use model::PLAN_MID_RUN_APPLY_SESSION as SESSION;
 
-const SESSION: &str = "cf-plan_mid_run_apply_restart";
 const SUMMARY: &str = "Summary of the conformance conversation.";
 
 async fn baseline(owner: &route::Route) -> Result<Baseline, HarnessError> {
@@ -202,7 +202,7 @@ pub(in super::super) async fn observe_plan_apply(
 
     // Wait until the first call is already admitted. The refresh is allowed to
     // refuse future calls to that tool, but cannot take the result of this one away.
-    tokio::time::timeout(Duration::from_secs(60), async {
+    let opening_call = tokio::time::timeout(Duration::from_secs(60), async {
         while !subject
             .model
             .shared
@@ -215,8 +215,17 @@ pub(in super::super) async fn observe_plan_apply(
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
     })
-    .await
-    .map_err(|_| error("the opening call did not reach the provider"))?;
+    .await;
+    if opening_call.is_err() {
+        let offered: Vec<_> = captured(subject)?
+            .into_iter()
+            .map(|request| request.input.tools)
+            .collect();
+        let status = request(&owner, "run.status", json!({"run_id":run})).await;
+        return Err(error(format!(
+            "the opening call did not reach the provider; tools by model request: {offered:?}; run status: {status:?}"
+        )));
+    }
     request(
         &owner,
         "session.refresh",
@@ -259,16 +268,38 @@ pub(in super::super) async fn observe_plan_apply(
     observed.rows_before_restart = rows(&owner).await?;
     observed.run_started_before_restart = run_started(&owner, run).await?;
     let module_before = module(root).await?;
-    let host_before = holder(root)?
-        .host
-        .ok_or_else(|| error("holder has no OpenCode process"))?;
+    let held_host = if subject.host == Host::OpenCode2 {
+        Some(
+            holder(root)?
+                .host
+                .ok_or_else(|| error("holder has no OpenCode process"))?,
+        )
+    } else {
+        None
+    };
     replace(&instance, &module_before, RestartMode::Crash).await?;
     let owner = subject.bound_root(root, SESSION, &stamp).await?;
-    let host_after = holder(root)?
-        .host
-        .ok_or_else(|| error("holder lost OpenCode on module replacement"))?;
-    if host_after.identity != host_before.identity {
-        return Err(error("OpenCode was replaced together with the runner"));
+    if let Some(host_before) = held_host {
+        let host_after = holder(root)?
+            .host
+            .ok_or_else(|| error("holder lost OpenCode on module replacement"))?;
+        if host_after.identity != host_before.identity {
+            return Err(error("OpenCode was replaced together with the runner"));
+        }
+    } else {
+        // Claude Code relaunches with the new module. Keep the answer held until
+        // the resumed CLI asks for it, so the kit can compare both requests.
+        let before = observed.requests_before_restart.len();
+        tokio::time::timeout(Duration::from_secs(60), async {
+            loop {
+                if captured(subject)?.len() > before {
+                    return Ok::<(), HarnessError>(());
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .map_err(|_| error("Claude Code did not request the held answer again after restart"))??;
     }
     observed.baseline_after_restart = Some(baseline(&owner).await?);
     subject.release_model_step(SESSION).await?;

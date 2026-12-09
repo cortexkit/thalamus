@@ -3974,9 +3974,9 @@ fn main_requests(routed: &Routed, marker: &str) -> Vec<Value> {
 /// requests offer, as the gateway reads them. A plan change that adds a tool, which Claude
 /// Code offers at its next run's first request, moves the floor in the write before that
 /// request goes, and the request already leaves the earlier signed reasoning out; the
-/// answer's text and later reasoning are kept. A plan change that takes the tool away
-/// moves no floor until the resumed host actually stops offering it. On that request
-/// the floor advances, and reasoning written on the reduced tool set is kept.
+/// answer's text and later reasoning are kept. When a plan change removes a tool,
+/// the floor advances as soon as the gateway stops forwarding it, even if the running
+/// CLI still offers it. Restarting on the same tool set does not move the floor again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs supported Claude Code in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_a_tool_change_strips_earlier_signed_reasoning() {
@@ -4066,8 +4066,8 @@ async fn real_claude_code_a_tool_change_strips_earlier_signed_reasoning() {
     assert!(fifth.to_string().contains("SIG_CCTWO"), "{fifth}");
     assert!(!fifth.to_string().contains("SIG_CCFLOOR"), "{fifth}");
 
-    // The plan takes `knowhow` away again; Claude Code goes on offering it, so nothing
-    // moves.
+    // The plan takes knowhow away. The model's tool set changes on this run, before
+    // any CLI restart, so signed reasoning from the previous tool set is retired.
     let reply = rig
         .call(&binding, "session.refresh", refresh(&["echo"], 2))
         .await;
@@ -4076,8 +4076,7 @@ async fn real_claude_code_a_tool_change_strips_earlier_signed_reasoning() {
         rig.turn(&binding, turn("sixth turn", "sixth")).await["state"],
         "completed"
     );
-    // The restart must follow the committed removal and the last answer on the old
-    // tools, not just the CLI reporting that the turn ended.
+    // Restart only after the committed removal and the stored sixth answer.
     let (mut applied, mut answered) = (false, false);
     wait_for_signed_floor_event(
         &rig,
@@ -4093,56 +4092,9 @@ async fn real_claude_code_a_tool_change_strips_earlier_signed_reasoning() {
     let baseline = rig.call(&binding, "session.baseline", json!({})).await;
     assert_eq!(baseline["baseline"]["applied_generation"], 2, "{baseline}");
     let sixth = main_requests(&routed, "sixth turn").remove(0);
-    assert!(
-        sixth["tools"].to_string().contains("knowhow"),
-        "Claude Code stopped offering the removed tool: {sixth}"
-    );
-    assert!(
-        sixth.to_string().contains("SIG_CCTWO"),
-        "a request offering the same tools left signed reasoning out: {sixth}"
-    );
-    // The digest beside the floor follows the plan in effect; the floor stays put.
-    let floor_now = rig.runner.stored_floor(&reference).expect("the floor went");
-    assert_eq!(
-        (&floor_now.through_mid, floor_now.through_ordinal),
-        (&floor.through_mid, floor.through_ordinal),
-        "a plan change whose tools Claude Code didn't offer moved the floor"
-    );
-    drop(before_restart);
-
-    // A new process lists the applied plan without knowhow. The first request on
-    // that tool set already omits the reasoning written before the change.
-    rig.restart().await;
-    let routed = rig.route_through_gateway().await;
-    routed.answer([
-        signed_reply("CCTHREE"),
-        named_reply("msg_eighth", "eighth answer"),
-    ]);
-    let mut after_restart = rig
-        .runner
-        .subscribe(&binding, &json!({"from":"live"}))
-        .await
-        .unwrap();
-    assert_eq!(
-        rig.turn(&binding, turn("seventh turn", "seventh")).await["state"],
-        "completed"
-    );
-    let seventh = main_requests(&routed, "seventh turn").remove(0);
-    let names = |request: &Value| {
-        request["tools"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|tool| tool["name"].as_str().unwrap().to_owned())
-            .collect::<Vec<_>>()
-    };
-    assert_eq!(names(&sixth), ["echo", "knowhow"]);
-    assert_eq!(
-        names(&seventh),
-        ["echo"],
-        "the resumed host still offered the removed tool"
-    );
-    let mut expected = sixth["messages"].as_array().unwrap().clone();
+    assert_eq!(rendering::tool_names(&sixth), ["echo"]);
+    let mut expected = fifth["messages"].as_array().unwrap().clone();
+    // Claude Code renders the current prompt differently from earlier user messages.
     expected.pop();
     let retired = expected
         .iter_mut()
@@ -4160,13 +4112,48 @@ async fn real_claude_code_a_tool_change_strips_earlier_signed_reasoning() {
         })
     );
     assert_eq!(
-        seventh["messages"].as_array().unwrap()[..expected.len()],
+        sixth["messages"].as_array().unwrap()[..expected.len()],
         expected,
         "only the newly retired reasoning may change in the shared history"
     );
     let reduced_floor = rig.runner.stored_floor(&reference).unwrap();
-    assert_eq!(reduced_floor.through_mid, "msg_sixth");
-    assert!(reduced_floor.through_ordinal > floor_now.through_ordinal);
+    assert_eq!(reduced_floor.through_mid, "msg_fifth");
+    assert!(reduced_floor.through_ordinal > floor.through_ordinal);
+    drop(before_restart);
+
+    // The new process lists the same reduced tools; it must not retire more history.
+    rig.restart().await;
+    let routed = rig.route_through_gateway().await;
+    routed.answer([
+        signed_reply("CCTHREE"),
+        named_reply("msg_eighth", "eighth answer"),
+    ]);
+    let mut after_restart = rig
+        .runner
+        .subscribe(&binding, &json!({"from":"live"}))
+        .await
+        .unwrap();
+    assert_eq!(
+        rig.turn(&binding, turn("seventh turn", "seventh")).await["state"],
+        "completed"
+    );
+    let seventh = main_requests(&routed, "seventh turn").remove(0);
+    assert_eq!(
+        rendering::tool_names(&seventh),
+        ["echo"],
+        "the resumed host still offered the removed tool"
+    );
+    let messages = sixth["messages"].as_array().unwrap();
+    let expected = &messages[..messages.len() - 1];
+    assert_eq!(
+        &seventh["messages"].as_array().unwrap()[..expected.len()],
+        expected,
+        "the shared history must not change again on restart"
+    );
+    assert_eq!(
+        rig.runner.stored_floor(&reference),
+        Some(reduced_floor.clone())
+    );
 
     wait_for_signed_floor_event(
         &rig,
@@ -4180,7 +4167,7 @@ async fn real_claude_code_a_tool_change_strips_earlier_signed_reasoning() {
         "completed"
     );
     let eighth = main_requests(&routed, "eighth turn").remove(0);
-    assert_eq!(names(&eighth), ["echo"]);
+    assert_eq!(rendering::tool_names(&eighth), ["echo"]);
     let messages = eighth["messages"].as_array().unwrap();
     assert!(!eighth["messages"].to_string().contains("SIG_CCTWO"));
     assert!(

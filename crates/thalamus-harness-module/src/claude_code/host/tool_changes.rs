@@ -59,22 +59,15 @@ pub(super) fn offers_plan_tools(sent: &Value, tools: &Value) -> bool {
     offered_tools(sent).keys().eq(plan_tools(tools).keys())
 }
 
-/// Whether a request offering `offered` shows its process took the change to `tools` from
-/// `previous`: it offers every one of the change's names, and nothing but those and the
-/// ones the change replaces. Claude Code 2.1.318 keeps removed tools and retained tools'
-/// saved definitions in later requests, so the gateway renders definitions from the
-/// applied plan; only membership is verified here.
-fn took(
-    offered: &std::collections::BTreeMap<String, Definition>,
-    tools: &Value,
-    previous: &Value,
-) -> bool {
-    let tools = plan_tools(tools);
-    let previous = plan_tools(previous);
-    tools.keys().all(|name| offered.contains_key(name))
-        && offered
-            .keys()
-            .all(|name| tools.contains_key(name) || previous.contains_key(name))
+/// Whether a request offering `offered` shows its process took the change to `tools`: it
+/// offers every one of the change's names, so it can call each of them. Claude Code keeps
+/// a removed tool in later requests, even one an earlier change removed; the gateway
+/// takes such a tool out of the request and renders definitions from the applied plan
+/// (`gateway::render_tool_definitions`), so only the change's names are verified here.
+fn took(offered: &std::collections::BTreeMap<String, Definition>, tools: &Value) -> bool {
+    plan_tools(tools)
+        .keys()
+        .all(|name| offered.contains_key(name))
 }
 
 impl ClaudeCodeHost {
@@ -129,7 +122,7 @@ impl ClaudeCodeHost {
     ) -> Result<Option<String>, crate::runner::Refusal> {
         let reference = &session.reference;
         let offered = offered_tools(request.sent);
-        if took(&offered, &change.tools, &change.previous) {
+        if took(&offered, &change.tools) {
             self.confirm_installed_tools(runner, session, change.generation, &change.tools)
                 .await?;
             return Ok(None);
