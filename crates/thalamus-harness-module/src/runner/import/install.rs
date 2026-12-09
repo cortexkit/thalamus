@@ -175,7 +175,11 @@ async fn serve_from(
             if let (Harness::Opencode2, Some(location)) =
                 (request.source.harness, location.as_deref())
             {
-                // Never mistake the server's own session for an occupied import destination.
+                // `location` is the OpenCode database the person's chats are imported from.
+                // It must exist and must not be the database of Thalamus's own OpenCode
+                // server: that server already hosts its chats, so one of them taken as a
+                // source would look like an occupied import destination. Either way the
+                // install stops here and reports the source as not found.
                 if let Err(refusal) = opencode2::resolve(location, root) {
                     return abandon(runner, &request, &dest, &digest, refusal);
                 }

@@ -42,7 +42,9 @@ pub(crate) fn stage_translation(tx: &Transaction<'_>, seed: Translation<'_>) -> 
     apply(tx, &serde_json::to_vec(&snapshot)?)
 }
 
-/// Stage an empty runner line. The installed host history is indexed by normal intake.
+/// Stage an empty runner line for an imported chat. The runner holds none of its history
+/// yet: the host's message intake indexes the installed messages the way it indexes any
+/// chat's new messages, when the host first reports them.
 pub(crate) fn stage_import(
     tx: &Transaction<'_>,
     destination: &str,

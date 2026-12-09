@@ -209,7 +209,10 @@ fn messages(
             if !ordinals.is_empty() {
                 split_ordinals.insert(id.clone(), ordinals);
             }
-            // Use the move envelope's byte splice, not a Value re-encoding of the row.
+            // Build the message as OpenCode's public shape from the stored `data` text
+            // spliced in byte for byte (`agent_streams::records::record`), not from a parsed
+            // and re-encoded copy: re-encoding could change number or key formatting, and
+            // the destination must hold the exact bytes the source chat stored.
             let message = String::from_utf8(record(&id, &kind, &data)).map_err(internal)?;
             let hydrated = hosts
                 .hydrate_opencode(&message, &parts)
@@ -489,7 +492,8 @@ fn audio_video(mime: &str) -> bool {
 }
 
 // session_v2 stores typed columns, unlike the stored JSON of messages and parts.
-// Render the public session info before writing the move receiver's import envelope.
+// The source chat's session information, rendered from its `session_v2` columns in the
+// public JSON shape OpenCode's session import route takes for the new chat.
 fn info(row: &Row<'_>) -> rusqlite::Result<(String, Value)> {
     let folder = row
         .get::<_, Option<String>>("directory")?
