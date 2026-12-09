@@ -11,6 +11,10 @@ use crate::{
     sqlite_integer::sql_i64,
     MODULE_ID,
 };
+use cortexkit_role_compaction::{
+    part::{Part, PartBody},
+    read::Entry,
+};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -492,8 +496,148 @@ fn sql_error(error: impl std::error::Error + Send + Sync + 'static) -> rusqlite:
 
 struct Snapshot {
     folder: String,
-    rows: Vec<Value>,
+    rows: CapturedRows,
     check: Box<dyn FnOnce() -> Result<Value, Refusal>>,
+}
+
+#[derive(Default)]
+struct CapturedRows {
+    values: Vec<Value>,
+    opencode: Option<opencode2::Source>,
+}
+
+#[derive(Serialize)]
+struct SealedList<'a> {
+    messages: Vec<ListRow<'a>>,
+    newest: Option<Value>,
+    source_runner_entries: bool,
+    tag_floor: u64,
+}
+
+#[derive(Serialize)]
+struct ListRow<'a> {
+    entry: u64,
+    mid: &'a str,
+    source_mid: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pi: Option<pi::Descriptor<'a>>,
+    numbers: Vec<Value>,
+    parts: Vec<ListPart>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_parts: Option<Vec<Option<u64>>>,
+}
+
+#[derive(Serialize)]
+struct ListPart {
+    part: String,
+    kind: String,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    empty: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    call_id: Option<String>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    signed: bool,
+}
+
+impl ListPart {
+    fn new(
+        mid: &str,
+        native_position: u64,
+        draft_position: Option<u64>,
+        part: &Part,
+        signed: bool,
+        native_kind: &str,
+    ) -> Self {
+        let (kind, empty, call_id) = match &part.body {
+            PartBody::Text { text } => ("text", text.is_empty(), None),
+            PartBody::Reasoning { .. } => ("reasoning", false, None),
+            PartBody::Tool(tool) => ("tool_call", false, Some(tool.call_id.clone())),
+            PartBody::File(_) => ("file", false, None),
+            _ => (native_kind, false, None),
+        };
+        Self {
+            part: match draft_position {
+                Some(position) => format!("{mid}:{position}"),
+                None => format!("{mid}:stored:{native_position}"),
+            },
+            kind: kind.into(),
+            empty,
+            call_id,
+            signed: kind == "reasoning" && signed,
+        }
+    }
+}
+
+struct PartList {
+    host_count: usize,
+    draft_count: usize,
+    kept: Vec<(Option<u64>, ListPart)>,
+}
+
+fn list_rows<'a>(
+    harness: &str,
+    captured: &'a CapturedRows,
+    entries: &mut [Entry],
+) -> Result<Vec<ListRow<'a>>, Refusal> {
+    let mut rows = captured.values.iter().enumerate();
+    let replay_models = captured
+        .opencode
+        .as_ref()
+        .map(|source| source.replay_models(&captured.values));
+    entries
+        .iter_mut()
+        .map(|entry| {
+            // Both mappers keep transcript order but skip rows that are not entries.
+            let (index, row) = rows
+                .find(|(_, row)| row["id"] == entry.mid.as_str())
+                .ok_or_else(|| unreadable(Some(entry.mid.clone())))?;
+            let (
+                pi,
+                PartList {
+                    host_count,
+                    draft_count,
+                    kept,
+                },
+            ) = if let Some((source, models)) =
+                captured.opencode.as_ref().zip(replay_models.as_ref())
+            {
+                (None, source.parts(row, entry, models[index])?)
+            } else {
+                debug_assert_eq!(harness, "pi");
+                (Some(pi::descriptor(row)), pi::parts(row, entry)?)
+            };
+            let (positions, parts): (Vec<_>, Vec<_>) = kept.into_iter().unzip();
+            let changed = positions.len() != host_count
+                || positions.len() != draft_count
+                || positions
+                    .iter()
+                    .copied()
+                    .ne((0..positions.len() as u64).map(Some));
+            let numbers = entry
+                .parts
+                .iter_mut()
+                .enumerate()
+                .filter_map(|(part, content)| {
+                    content
+                        .tag
+                        .take()
+                        .map(|number| json!({"part":part, "number":number}))
+                })
+                .collect();
+            let mid = row["id"]
+                .as_str()
+                .ok_or_else(|| unreadable(Some(entry.mid.clone())))?;
+            Ok(ListRow {
+                entry: entry.ordinal,
+                mid,
+                source_mid: mid,
+                pi,
+                numbers,
+                parts,
+                source_parts: changed.then_some(positions),
+            })
+        })
+        .collect()
 }
 
 fn prepare(
@@ -517,24 +661,20 @@ fn prepare(
         "pi" => pi::snapshot(hosts, location, native, &image)?,
         _ => opencode2::snapshot(hosts, location, root, native, &image)?,
     };
-    let known = import_known(dest.harness, &mut rows).map_err(map_error)?;
+    let known = import_known(dest.harness, &mut rows.values).map_err(map_error)?;
     let (mut entries, ranges) =
-        map_numbered_rows(dest.harness, &rows, &known, 1, floor).map_err(map_error)?;
-    drop(rows);
-
-    let messages: Vec<Value> = entries.iter_mut().map(|entry| {
-        let numbers: Vec<Value> = entry.parts.iter_mut().enumerate().filter_map(|(part, content)| {
-            content.tag.take().map(|number| json!({"part":part, "number":number}))
-        }).collect();
-        json!({"entry":entry.ordinal, "mid":entry.mid, "source_mid":entry.mid, "numbers":numbers})
-    }).collect();
-    let newest = entries
-        .last()
-        .map(|entry| json!({"entry": entry.ordinal, "mid": entry.mid}));
-    let list = json!({"source_runner_entries": false, "tag_floor": floor,
-                     "messages": messages, "newest": newest});
+        map_numbered_rows(dest.harness, &rows.values, &known, 1, floor).map_err(map_error)?;
+    let list = SealedList {
+        messages: list_rows(dest.harness, &rows, &mut entries)?,
+        newest: entries
+            .last()
+            .map(|entry| json!({"entry": entry.ordinal, "mid": entry.mid})),
+        source_runner_entries: false,
+        tag_floor: floor,
+    };
     let (list_bytes, list) =
         write_json(&dest.staging.join("list.json"), &list).map_err(internal)?;
+    drop(rows);
     let (_, entries) =
         write_json(&dest.staging.join("entries.json"), &entries).map_err(internal)?;
     let manifest = Manifest {
@@ -762,7 +902,7 @@ mod tests {
         runner::{
             host::ModelsUnknown,
             move_hosts::{BeforeImport, ClaudeJournalFormat, OpenCodeMove, ScenarioCopy},
-            stand_in::{fixture, Fixture},
+            stand_in::{fixture_for, owner, Fixture, StandInSession},
             store::harness_content::ContentLocator,
         },
     };
@@ -891,7 +1031,11 @@ mod tests {
 
     impl Rig {
         fn new() -> Self {
-            let f = fixture();
+            Self::for_harness("opencode2")
+        }
+
+        fn for_harness(harness: &'static str) -> Self {
+            let f = fixture_for(harness);
             f.runner.set_harness_move_root(f._dir.path().to_owned());
             Self {
                 location: f._dir.path().join("opencode.db"),
@@ -993,6 +1137,117 @@ mod tests {
             fs::write(&path, text).unwrap();
             path
         }
+
+        async fn assert_served_parts(&self, request: &Install, reply: &Value, rows: Vec<Value>) {
+            use cortexkit_role_compaction::{
+                read::{Detail, ReadRequest, Select},
+                view::View,
+            };
+
+            let dest = self.dest(request);
+            let list: Value = serde_json::from_slice(&fs::read(dest.list()).unwrap()).unwrap();
+            let sealed: Vec<Entry> =
+                serde_json::from_slice(&fs::read(dest.entries()).unwrap()).unwrap();
+            self.f.host.sessions.lock().unwrap().insert(
+                "installed host history".into(),
+                StandInSession {
+                    native: request.source.session.clone(),
+                    rows,
+                    ..StandInSession::default()
+                },
+            );
+            self.f.host.compaction.store(true, Ordering::SeqCst);
+            *self.f.host.limits.lock().unwrap() = Some((100_000, Some(10_000)));
+            let mut binding = owner();
+            binding.identity.harness = dest.harness.into();
+            binding.identity.session = dest.route;
+            binding.stamp.as_mut().unwrap().kind = subc_protocol::scope::ScopeKind::Head;
+            binding.set_folder(if dest.harness == "pi" {
+                "/work"
+            } else {
+                "/fixture/open-code"
+            });
+            let (model, provider) = if dest.harness == "pi" {
+                ("claude-sonnet-5", "anthropic")
+            } else {
+                ("gpt-5.4", "openai")
+            };
+
+            let action = json!({"method":"import.install_view", "params":{
+                "request_key":"view", "session_id_new":binding.identity.session,
+                "view":View::seal(1, Vec::new()), "tag_checkpoint":reply["installed"]["tag_highest"],
+            }});
+            let action = super::super::app::decode(&serde_json::to_vec(&action).unwrap()).unwrap();
+            super::super::app::serve(&self.f.runner, action, false)
+                .await
+                .unwrap();
+            let mut plan = crate::runner::tests::worker_plan();
+            plan["compaction_item"] = json!({"provider":"magic-context","preset":"head"});
+            self.f
+                .call(
+                    &binding,
+                    "harness.host_start",
+                    json!({
+                        "send_id":"start", "plan":plan, "model":{"provider":provider,"model":model},
+                    }),
+                )
+                .await
+                .unwrap();
+
+            binding.principal = Some(subc_protocol::Principal::Reserved {
+                module_id: "magic-context".into(),
+            });
+            binding.role_versions = Some([("compaction-runner".into(), "v1".into())].into());
+            let select = ReadRequest::new(
+                Select::After {
+                    after_ordinal: None,
+                    limit: Some(50),
+                },
+                Detail::Full,
+            );
+            let reply = self
+                .f
+                .call(
+                    &binding,
+                    "session.entries",
+                    serde_json::to_value(select).unwrap(),
+                )
+                .await
+                .unwrap();
+            let served: Vec<Entry> = serde_json::from_value(reply["entries"].clone()).unwrap();
+
+            let messages = list["messages"].as_array().unwrap();
+            assert_eq!(messages.len(), served.len());
+            assert_eq!(messages.len(), sealed.len());
+            for ((row, entry), sealed) in messages.iter().zip(served).zip(sealed) {
+                assert_eq!(row["entry"], entry.ordinal);
+                assert_eq!(row["mid"], entry.mid);
+                let parts = row["parts"].as_array().unwrap();
+                assert_eq!(parts.len(), entry.parts.len(), "{}", entry.mid);
+                assert_eq!(parts.len(), sealed.parts.len(), "{}", entry.mid);
+                let mut tags = Vec::new();
+                for (index, ((descriptor, part), sealed)) in
+                    parts.iter().zip(entry.parts).zip(sealed.parts).enumerate()
+                {
+                    assert_eq!(part.id, sealed.id, "{} part {index}", entry.mid);
+                    let kind = match part.body {
+                        PartBody::Text { .. } => "text",
+                        PartBody::Reasoning { .. } => "reasoning",
+                        PartBody::File(_) => "file",
+                        PartBody::Tool(tool) => {
+                            assert_eq!(descriptor["call_id"], tool.call_id);
+                            "tool_call"
+                        }
+                        _ => panic!("unexpected fixture part kind"),
+                    };
+                    assert_eq!(descriptor["kind"], kind, "{} part {index}", entry.mid);
+                    if let Some(number) = part.tag {
+                        tags.push(json!({"part":index,"number":number}));
+                    }
+                }
+                assert_eq!(row["numbers"], json!(tags), "{}", entry.mid);
+            }
+        }
     }
 
     fn request(harness: &str, native: &str, key: &str) -> Install {
@@ -1009,6 +1264,65 @@ mod tests {
     fn append_pi(path: &Path, row: Value) {
         let mut file = File::options().append(true).open(path).unwrap();
         writeln!(file, "{row}").unwrap();
+    }
+
+    #[tokio::test]
+    async fn import_install_pi_list_parts_match_served_entries() {
+        let mut rig = Rig::for_harness("pi");
+        let stamp = "2026-01-01T00:00:00Z";
+        rig.pi_source(&[
+            pi_row("u1", None),
+            json!({"type":"message","id":"a1","parentId":"u1","timestamp":stamp,
+                   "message":{"role":"assistant","content":[
+                       {"type":"thinking","thinking":"fixture reasoning","thinkingSignature":"fixture signature"},
+                       {"type":"text","text":""},
+                       {"type":"toolCall","id":"call_read","name":"read","arguments":{}},
+                       {"type":"text","text":"fixture answer"}
+                   ]}}),
+            json!({"type":"message","id":"r1","parentId":"a1","timestamp":stamp,
+                   "message":{"role":"toolResult","toolCallId":"call_read","content":[
+                       {"type":"text","text":"fixture result"}
+                   ]}}),
+            json!({"type":"message","id":"r2","parentId":"r1","timestamp":stamp,
+                   "message":{"role":"toolResult","content":[
+                       {"type":"text","text":"unmatched result"}
+                   ]}}),
+            json!({"type":"compaction","id":"c1","parentId":"r2","timestamp":stamp,
+                   "firstKeptEntryId":"u1","summary":"fixture compaction","tokensBefore":100}),
+        ]);
+        let call = || request("pi", PI_ID, "install-parts");
+        let dest = rig.dest(&call());
+        let reply = rig.serve(call()).await.unwrap();
+        let bytes = fs::read(dest.list()).unwrap();
+        let list: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            list["messages"],
+            json!([
+                {"entry":1,"mid":"u1","source_mid":"u1","pi":{"type":"message","role":"user"},
+                 "numbers":[{"part":0,"number":42}],"parts":[{"part":"u1:0","kind":"text"}]},
+                {"entry":2,"mid":"a1","source_mid":"a1","pi":{"type":"message","role":"assistant"},
+                 "numbers":[{"part":1,"number":43},{"part":2,"number":44}],"parts":[
+                    {"part":"a1:0","kind":"reasoning","signed":true},
+                    {"part":"a1:2","kind":"tool_call","call_id":"call_read"},
+                    {"part":"a1:3","kind":"text"}],"source_parts":[0,2,3]},
+                {"entry":3,"mid":"r1","source_mid":"r1",
+                 "pi":{"type":"message","role":"toolResult","has_tool_call_id":true},
+                 "numbers":[],"parts":[],"source_parts":[]},
+                {"entry":4,"mid":"r2","source_mid":"r2","pi":{"type":"message","role":"toolResult"},
+                 "numbers":[],"parts":[],"source_parts":[]},
+            ])
+        );
+        assert_eq!(list["newest"], json!({"entry":4,"mid":"r2"}));
+        let text = std::str::from_utf8(&bytes).unwrap();
+        assert!(text.contains(concat!(
+            r#""source_mid":"u1","pi":{"type":"message","role":"user"},"numbers":[{"number":42,"part":0}],"parts":"#,
+            r#"[{"part":"u1:0","kind":"text"}]"#,
+        )));
+        let rows = rig
+            .hosts
+            .import_pi_rows(&rig.pi_destination(&call()), PI_ID)
+            .unwrap();
+        rig.assert_served_parts(&call(), &reply, rows).await;
     }
 
     #[tokio::test]
@@ -1040,7 +1354,9 @@ mod tests {
             list,
             json!({"source_runner_entries":false,"tag_floor":41,
             "messages":[{"entry":1,"mid":"first","source_mid":"first",
-                         "numbers":[{"part":0,"number":42},{"part":1,"number":43}]}],
+                         "pi":{"type":"message","role":"user"},
+                         "numbers":[{"part":0,"number":42},{"part":1,"number":43}],
+                         "parts":[{"part":"first:0","kind":"text"},{"part":"first:1","kind":"text"}]}],
             "newest":{"entry":1,"mid":"first"}})
         );
         let (sha, bytes) = file_digest(&dest.list()).unwrap();
@@ -1362,6 +1678,245 @@ mod tests {
             params![OC_ID, kind, data],
         )
         .unwrap();
+    }
+
+    fn opencode_source(path: &Path) -> Connection {
+        let conn = opencode_db(path);
+        conn.execute_batch("DELETE FROM session_part; DELETE FROM session_message;")
+            .unwrap();
+        conn
+    }
+
+    fn add_oc_row(conn: &Connection, seq: i64, id: &str, kind: &str, mut data: Value, split: bool) {
+        if split {
+            let parts = data["content"].take();
+            data["content"] = json!([]);
+            for (ordinal, item) in parts.as_array().unwrap().iter().enumerate() {
+                conn.execute(
+                    "INSERT INTO session_part(message_id,session_id,ordinal,type,time_created,time_updated,data)
+                     VALUES(?1,?2,?3,?4,100,100,?5)",
+                    params![id, OC_ID, ordinal as i64, item["type"].as_str(), item.to_string()],
+                ).unwrap();
+            }
+        }
+        conn.execute(
+            "INSERT INTO session_message(id,session_id,type,seq,time_created,time_updated,data)
+             VALUES(?1,?2,?3,?4,100,100,?5)",
+            params![id, OC_ID, kind, seq, data.to_string()],
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn import_install_opencode_list_parts_match_served_entries() {
+        let rig = Rig::new();
+        let conn = opencode_source(&rig.location);
+        add_oc_row(
+            &conn,
+            1,
+            "msg_user",
+            "user",
+            json!({
+                "time":{"created":100}, "text":"fixture prompt", "files":[
+                    {"mime":"image/png","name":"first.png","data":"YQ==","source":{"type":"inline"}},
+                    {"mime":"image/png","name":"second.png","data":"Yg==","source":{"type":"inline"}}
+                ],
+            }),
+            false,
+        );
+        add_oc_row(
+            &conn,
+            2,
+            "msg_assistant",
+            "assistant",
+            json!({
+                "time":{"created":101,"completed":101}, "finish":"tool-calls", "content":[
+                    {"type":"text","text":""},
+                    {"type":"reasoning","text":"fixture reasoning","native":{"signature":"fixture signature"}},
+                    {"type":"tool","id":"call_read","name":"read","state":{"status":"completed",
+                        "input":{},"content":[{"type":"text","text":"fixture result"}]}},
+                    {"type":"text","text":"fixture answer"},
+                ],
+            }),
+            true,
+        );
+
+        let call = || request("opencode2", OC_ID, "install-parts");
+        let dest = rig.dest(&call());
+        let reply = rig.serve(call()).await.unwrap();
+        let bytes = fs::read(dest.list()).unwrap();
+        let list: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(
+            list["messages"],
+            json!([
+                {"entry":1,"mid":"msg_user","source_mid":"msg_user","numbers":[{"part":0,"number":42}],"parts":[
+                     {"part":"msg_user:0","kind":"text"},
+                     {"part":"msg_user:1","kind":"file"},
+                     {"part":"msg_user:2","kind":"file"}]},
+                {"entry":2,"mid":"msg_assistant","source_mid":"msg_assistant",
+                 "numbers":[{"part":1,"number":43},{"part":2,"number":44}],"parts":[
+                     {"part":"msg_assistant:0","kind":"reasoning","signed":true},
+                     {"part":"msg_assistant:1","kind":"tool_call","call_id":"call_read"},
+                     {"part":"msg_assistant:2","kind":"text"}],"source_parts":[0,1,2]},
+            ])
+        );
+        assert_eq!(reply["installed"]["list"]["bytes"], bytes.len());
+        assert_eq!(
+            reply["installed"]["list"]["sha256"],
+            format!("{:x}", Sha256::digest(&bytes))
+        );
+        let envelope: Value = serde_json::from_str(&rig.hosts.posted.lock().unwrap()[0]).unwrap();
+        rig.assert_served_parts(
+            &call(),
+            &reply,
+            envelope["messages"].as_array().unwrap().clone(),
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn import_install_opencode_list_uses_the_next_reply_model_for_reasoning_positions() {
+        let rig = Rig::new();
+        let conn = opencode_source(&rig.location);
+        let first = json!({"providerID":"probe","id":"first-model"});
+        let second = json!({"providerID":"probe","id":"second-model"});
+        conn.execute("UPDATE session_v2 SET model=?1", [second.to_string()])
+            .unwrap();
+        let answer = |model: &Value| {
+            json!({"time":{"created":100,"completed":100},
+                "finish":"stop", "model":model, "content":[
+                    {"type":"reasoning","text":"","native":{"signature":"fixture signature"}},
+                    {"type":"text","text":"fixture answer"},
+                ],
+            })
+        };
+        add_oc_row(&conn, 1, "msg_same", "assistant", answer(&first), true);
+        add_oc_row(
+            &conn,
+            2,
+            "msg_before_switch",
+            "assistant",
+            answer(&first),
+            true,
+        );
+        add_oc_row(
+            &conn,
+            3,
+            "msg_switch",
+            "model-switched",
+            json!({"time":{"created":101},"model":second}),
+            false,
+        );
+        add_oc_row(
+            &conn,
+            4,
+            "msg_after_switch",
+            "assistant",
+            answer(&second),
+            false,
+        );
+        let call = || request("opencode2", OC_ID, "install-switch");
+        let dest = rig.dest(&call());
+        rig.serve(call()).await.unwrap();
+        let list: Value = serde_json::from_slice(&fs::read(dest.list()).unwrap()).unwrap();
+        assert_eq!(
+            list["messages"],
+            json!([
+                {"entry":1,"mid":"msg_same","source_mid":"msg_same","numbers":[{"part":1,"number":42}],"parts":[
+                    {"part":"msg_same:0","kind":"reasoning","signed":true},
+                    {"part":"msg_same:1","kind":"text"}]},
+                {"entry":2,"mid":"msg_before_switch","source_mid":"msg_before_switch","numbers":[{"part":1,"number":43}],"parts":[
+                    {"part":"msg_before_switch:stored:0","kind":"reasoning","signed":true},
+                    {"part":"msg_before_switch:0","kind":"text"}],"source_parts":[null,0]},
+                {"entry":3,"mid":"msg_switch","source_mid":"msg_switch","numbers":[],"parts":[]},
+                {"entry":4,"mid":"msg_after_switch","source_mid":"msg_after_switch","numbers":[{"part":1,"number":44}],"parts":[
+                    {"part":"msg_after_switch:0","kind":"reasoning","signed":true},
+                    {"part":"msg_after_switch:1","kind":"text"}]},
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn import_install_opencode_list_leaves_version_sensitive_positions_unresolved() {
+        let rig = Rig::new();
+        let conn = opencode_source(&rig.location);
+        add_oc_row(
+            &conn,
+            1,
+            "msg_error",
+            "assistant",
+            json!({
+                "time":{"created":100,"completed":100}, "finish":"tool-calls",
+                "error":{"type":"fixture-error"}, "content":[
+                    {"type":"text","text":"fixture call follows"},
+                    {"type":"tool","id":"call_before_error","name":"read",
+                     "time":{"ran":100},"state":{"status":"completed","input":{},"content":[]}},
+                ],
+            }),
+            true,
+        );
+        add_oc_row(
+            &conn,
+            2,
+            "msg_cut",
+            "assistant",
+            json!({
+                "time":{"created":101}, "content":[{"type":"text","text":"cut reply"}],
+            }),
+            true,
+        );
+        add_oc_row(
+            &conn,
+            3,
+            "msg_mention",
+            "user",
+            json!({
+                "time":{"created":102}, "text":"see @picture.png", "files":[
+                    {"mime":"image/png","name":"picture.png","data":"YQ==","source":{"type":"inline"},
+                     "mention":{"text":"@picture.png"}}
+                ],
+            }),
+            false,
+        );
+        add_oc_row(
+            &conn,
+            4,
+            "msg_ordinary",
+            "user",
+            json!({
+                "time":{"created":103}, "text":"ordinary message",
+            }),
+            false,
+        );
+        let call = || request("opencode2", OC_ID, "install-version-sensitive");
+        let dest = rig.dest(&call());
+        rig.serve(call()).await.unwrap();
+        let list: Value = serde_json::from_slice(&fs::read(dest.list()).unwrap()).unwrap();
+        let messages = list["messages"].as_array().unwrap();
+        assert_eq!(
+            messages
+                .iter()
+                .map(|message| &message["mid"])
+                .collect::<Vec<_>>(),
+            [
+                &json!("msg_error"),
+                &json!("msg_cut"),
+                &json!("msg_mention"),
+                &json!("msg_ordinary")
+            ]
+        );
+        assert_eq!(messages[0]["source_parts"], json!([null, null]));
+        assert_eq!(
+            messages[0]["parts"][1],
+            json!({"part":"msg_error:stored:1","kind":"tool_call","call_id":"call_before_error"})
+        );
+        assert_eq!(messages[1]["source_parts"], json!([null]));
+        assert_eq!(messages[2]["source_parts"], json!([null, null]));
+        assert!(messages[3].get("source_parts").is_none());
+        assert_eq!(
+            messages[3]["parts"],
+            json!([{"part":"msg_ordinary:0","kind":"text"}])
+        );
     }
 
     #[tokio::test]

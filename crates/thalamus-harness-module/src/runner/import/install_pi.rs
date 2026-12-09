@@ -1,9 +1,14 @@
 use super::{
     destination_exists, file_digest, host_unavailable, internal, not_found, source_changed,
-    unreadable, unsupported, MoveHosts, Refusal, Snapshot,
+    unreadable, unsupported, CapturedRows, ListPart, MoveHosts, PartList, Refusal, Snapshot,
 };
-use crate::runner::import::list::{self, pi};
+use crate::{
+    compaction::pi as journal,
+    runner::import::list::{self, pi},
+};
+use cortexkit_role_compaction::{part::PartBody, read::Entry};
 use serde::Serialize;
+use serde_json::Value;
 use std::{
     fs::{self, File},
     io::{self, Read, Seek, SeekFrom, Write},
@@ -102,8 +107,87 @@ pub(super) fn snapshot(
     };
     Ok(Snapshot {
         folder,
-        rows,
+        rows: CapturedRows {
+            values: rows,
+            ..CapturedRows::default()
+        },
         check: Box::new(check),
+    })
+}
+
+#[derive(Serialize)]
+pub(super) struct Descriptor<'a> {
+    #[serde(rename = "type")]
+    kind: &'a Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    role: Option<&'a Value>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    has_tool_call_id: bool,
+}
+
+pub(super) fn descriptor(row: &Value) -> Descriptor<'_> {
+    let message = &row["message"];
+    let role = (row["type"] == "message").then_some(&message["role"]);
+    Descriptor {
+        kind: &row["type"],
+        role,
+        has_tool_call_id: role.is_some_and(|role| role == "toolResult")
+            && message["toolCallId"]
+                .as_str()
+                .is_some_and(|id| !id.is_empty()),
+    }
+}
+
+pub(super) fn parts(row: &Value, entry: &Entry) -> Result<PartList, Refusal> {
+    if journal::role(row) == Some("toolResult") {
+        // The mapper puts the result on its earlier tool call, not on this entry.
+        let content = &row["message"]["content"];
+        return Ok(PartList {
+            host_count: content
+                .as_array()
+                .map_or_else(|| usize::from(!content.is_null()), Vec::len),
+            draft_count: 0,
+            kept: Vec::new(),
+        });
+    }
+    let bad_part = || unreadable(Some(entry.mid.clone()));
+    let blocks = journal::parts(row).map_err(|_| bad_part())?;
+    let host_count = blocks.len();
+    let mut blocks = blocks.iter().enumerate();
+    let kept = entry
+        .parts
+        .iter()
+        .map(|part| {
+            let tool = matches!(part.body, PartBody::Tool(_));
+            // Pi's neutral ids identify content indices except for calls, whose ids
+            // instead identify the result they own. Match those ids in content order.
+            let (position, (_, block)) = blocks
+                .find(|(_, (key, block))| {
+                    let call = block["type"] == "toolCall";
+                    let id = if call {
+                        block["id"].as_str().unwrap_or(key)
+                    } else {
+                        key
+                    };
+                    tool == call && part.id == id
+                })
+                .ok_or_else(bad_part)?;
+            let position = position as u64;
+            let signed = block["thinkingSignature"]
+                .as_str()
+                .is_some_and(|sig| !sig.is_empty())
+                || block["redacted"] == true;
+            let kind = block["type"].as_str().unwrap_or_default();
+            Ok((
+                Some(position),
+                ListPart::new(&entry.mid, position, Some(position), part, signed, kind),
+            ))
+        })
+        .collect::<Result<_, Refusal>>()?;
+    Ok(PartList {
+        host_count,
+        draft_count: host_count,
+        kept,
     })
 }
 
