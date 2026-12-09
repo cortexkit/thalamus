@@ -679,6 +679,20 @@ impl Supervisor {
         }
     }
 
+    fn declare_session_root(
+        &self,
+        paths: &crate::runner::host::PrivateHostPaths,
+        launch: &crate::runner::host::Launch,
+    ) -> Result<(), crate::pi_hosted::billing::DeclareError> {
+        if self.runner().is_some_and(|runner| {
+            runner.pending_pi_move_at(launch, paths) || runner.pending_pi_import_at(launch, paths)
+        }) {
+            self.billing.declare_imported(paths, launch)
+        } else {
+            self.billing.declare(paths, launch)
+        }
+    }
+
     /// Request a one-shot launch. The caller passes the current settings reader
     /// so a limit change while this request waits for startup, a same-key
     /// launch, or a victim's stop applies to its next room decision.
@@ -857,14 +871,7 @@ impl Supervisor {
         }
         let launch = &generation.request.launch;
         let paths = launch.private_host_paths.as_ref().expect("selected paths");
-        let declaration = if self
-            .runner()
-            .is_some_and(|runner| runner.pending_pi_move_at(launch, paths))
-        {
-            self.billing.declare_imported(paths, launch)
-        } else {
-            self.billing.declare(paths, launch)
-        };
+        let declaration = self.declare_session_root(paths, launch);
         if let Err(error) = declaration {
             self.forget(&generation, false);
             generation.retire("pi_billing_unavailable", false);

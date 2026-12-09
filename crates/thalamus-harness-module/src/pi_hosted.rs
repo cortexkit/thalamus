@@ -72,6 +72,51 @@ fn commit_of(revision: &str, state: &str) -> Option<String> {
 #[cfg(any(unix, windows))]
 pub use supervise::{on_demand, recovering, start, Hosted};
 
+#[cfg(all(unix, test))]
+pub(crate) fn start_for_import_test(
+    fixture: &crate::pi_head::open::tests::Fixture,
+    data: &std::path::Path,
+    home: &std::path::Path,
+    commit: String,
+    hosted: crate::config::HostedHeadsConfig,
+    secrets: crate::module_secrets::Secrets,
+    health: std::sync::Arc<crate::health::Health>,
+) -> Hosted {
+    use crate::pi_head::open::tests as open_tests;
+    use std::{sync::Arc, time::Duration};
+    let host = open_tests::host(fixture);
+    let runner = Arc::downgrade(&open_tests::runner(fixture));
+    recovering(data, &host);
+    supervise::start_with(supervise::Settings {
+        data: data.to_owned(),
+        secrets,
+        hosted,
+        home: home.to_owned(),
+        commit: Some(commit),
+        poll: Duration::from_millis(200),
+        sessions_max: crate::config::PiConfig::default().sessions_max,
+        idle_stop_minutes: crate::config::PiConfig::default().idle_stop_minutes,
+        host,
+        attach_within: Duration::from_secs(20),
+        vault_relay: None,
+        generation: open_tests::epoch(fixture),
+        endpoint: Some(Arc::downgrade(&fixture.endpoint)),
+        health: Some(health),
+        hello_wait: Duration::from_secs(10),
+        serve_wait: Duration::from_secs(10),
+        reask: Duration::from_secs(1),
+        compat: Arc::default(),
+        update: supervise::drain::Settings::new(
+            runner.clone(),
+            crate::config::host_drain_max(crate::config::default_drain_max_minutes()),
+        ),
+        end_runs: Some(supervise::runner_ends(runner)),
+        session_files: Default::default(),
+        test_hook: None,
+        stdin_unknown: None,
+    })
+}
+
 pub const SUBCOMMAND: &str = "pi-head";
 
 /// The variable a started Pi finds its launch token in. The extension reads it once and

@@ -1,0 +1,490 @@
+use super::*;
+use crate::{
+    opencode2::{Config, Opencode2Host, Running},
+    runner::{
+        host::Host,
+        stand_in::{FakeProvider, ProviderHandle},
+        test_providers,
+    },
+};
+use std::{collections::BTreeMap, fs, net::TcpListener, path::PathBuf, sync::Arc};
+
+const PNG: &str =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jA1sAAAAASUVORK5CYII=";
+const CREATED_MS: u64 = 1_780_000_000_000;
+
+struct SourceServer {
+    child: process::Child,
+    port: u16,
+    password: String,
+}
+
+impl SourceServer {
+    async fn start(
+        binary: &Path,
+        data: &Path,
+        work: &Path,
+        inline: bool,
+        providers: &Value,
+    ) -> Self {
+        let version = process::Command::new(binary)
+            .arg("--version")
+            .output()
+            .unwrap();
+        assert!(version.status.success());
+        assert_eq!(
+            thalamus_harness_opencode::host::parse_version_output(
+                std::str::from_utf8(&version.stdout).unwrap(),
+            )
+            .unwrap(),
+            "2.4.6",
+        );
+        let config_path = data.join("source.json");
+        let mut config = providers.clone();
+        if inline {
+            config["experimental"] = json!({"part_rows":false});
+        }
+        fs::write(&config_path, config.to_string()).unwrap();
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let log = data.join("source.log");
+        let password = uuid::Uuid::new_v4().to_string();
+        fs::create_dir(data.join("tmp")).unwrap();
+        let child = process::Command::new(binary)
+            .args([
+                "serve",
+                "--hostname",
+                "127.0.0.1",
+                "--port",
+                &port.to_string(),
+            ])
+            .current_dir(work)
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap())
+            .env("HOME", data.join("home"))
+            .env("XDG_DATA_HOME", data)
+            .env("XDG_CONFIG_HOME", data.join("config"))
+            .env("XDG_STATE_HOME", data.join("state"))
+            .env("XDG_CACHE_HOME", data.join("cache"))
+            .env("OPENCODE_CONFIG", config_path)
+            .env("OPENCODE_PASSWORD", &password)
+            .env("OPENCODE_DISABLE_AUTOUPDATE", "true")
+            .env("OPENCODE_DISABLE_MODELS_FETCH", "true")
+            .env("TMPDIR", data.join("tmp"))
+            .stdout(process::Stdio::null())
+            .stderr(fs::File::create(&log).unwrap())
+            .spawn()
+            .unwrap();
+        let server = Self {
+            child,
+            port,
+            password,
+        };
+        tokio::time::timeout(Duration::from_secs(15), async {
+            while !server
+                .curl("GET", "/api/session", None)
+                .is_some_and(|reply| reply["data"].is_array())
+            {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("source did not start: {}", fs::read_to_string(log).unwrap()));
+        server
+    }
+
+    fn curl(&self, method: &str, path: &str, body: Option<&Value>) -> Option<Value> {
+        let mut command = process::Command::new("curl");
+        command.args([
+            "--silent",
+            "--max-time",
+            "3",
+            "--user",
+            &format!("opencode:{}", self.password),
+            "-X",
+            method,
+            "-H",
+            "content-type: application/json",
+        ]);
+        if let Some(body) = body {
+            command.args(["--data-binary", &body.to_string()]);
+        }
+        let output = command
+            .arg(format!("http://127.0.0.1:{}{path}", self.port))
+            .output()
+            .unwrap();
+        output.status.success().then(|| {
+            serde_json::from_slice(&output.stdout).unwrap_or_else(|_| {
+                panic!(
+                    "{method} {path}: {}",
+                    String::from_utf8_lossy(&output.stdout)
+                )
+            })
+        })
+    }
+
+    fn seed(&self, folder: &Path, id: &str, messages: Vec<Value>) {
+        let mut info = self
+            .curl(
+                "POST",
+                "/api/session",
+                Some(&json!({"location":{"directory":folder},"model":native_model()})),
+            )
+            .unwrap()["data"]
+            .clone();
+        info["id"] = json!(id);
+        info["agent"] = json!("build");
+        let imported = self
+            .curl(
+                "POST",
+                "/api/experimental/session/import",
+                Some(&json!({"info":info,"messages":messages})),
+            )
+            .unwrap();
+        assert_eq!(imported["data"]["id"], id, "{imported}");
+        assert_eq!(self.messages(id), messages);
+    }
+
+    fn messages(&self, id: &str) -> Vec<Value> {
+        self.curl(
+            "GET",
+            &format!("/api/session/{id}/message?order=asc&limit=50"),
+            None,
+        )
+        .unwrap()["data"]
+            .as_array()
+            .unwrap()
+            .clone()
+    }
+
+    async fn write_turn(&self, session: &str) -> (String, Vec<Value>) {
+        let mid = crate::opencode2::message_id();
+        let accepted = self
+            .curl(
+                "POST",
+                &format!("/api/session/{session}/prompt"),
+                Some(&json!({
+                    "id":mid,"text":"THINK_USAGE","delivery":"queue",
+                })),
+            )
+            .unwrap();
+        let rows = tokio::time::timeout(Duration::from_secs(20), async {
+            loop {
+                let rows = self.messages(session);
+                if rows.last().is_some_and(|row| row["type"] == "idle") {
+                    return rows;
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| {
+            panic!(
+                "source turn did not end: {accepted}; {}",
+                json!(self.messages(session))
+            )
+        });
+        (mid, rows)
+    }
+}
+
+impl Drop for SourceServer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+struct Rig {
+    root: tempfile::TempDir,
+    config: Config,
+    model: Model,
+    mc: Arc<Mc>,
+}
+
+impl Rig {
+    fn new(binary: PathBuf) -> Self {
+        let model = Model::start("opencode");
+        let plugin = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../opencode2-plugin/thalamus");
+        let config = Config {
+            fork_tools: false,
+            worker_server: false,
+            drain_max_minutes: crate::config::default_drain_max_minutes(),
+            executable: binary,
+            plugin,
+            loader: None,
+            hosts: Default::default(),
+            providers: json!({"model":"probe/probe","enabled_providers":["probe"],"provider":{"probe":{
+                "npm":"@ai-sdk/openai-compatible","name":"Loopback", "options":{
+                    "baseURL":format!("http://127.0.0.1:{}/v1", model.port),"apiKey":"test"},
+                "models":{"probe":{"name":"Probe","limit":{"context":32768,"output":1024}}}
+            }}}),
+        };
+        Self {
+            root: tempfile::tempdir().unwrap(),
+            config,
+            model,
+            mc: Arc::new(Mc::default()),
+        }
+    }
+
+    async fn open(&self) -> (Arc<Runner>, Running) {
+        let root = self.root.path();
+        let (store, ledger) = crate::tests::open(&root.join("store.db"));
+        let host = Arc::new(Opencode2Host::new(
+            ledger.clone(),
+            self.config.clone(),
+            root,
+        ));
+        host.set_generation(store.epoch().max(1));
+        host.set_secrets(crate::module_secrets::Secrets::stand_in());
+        let provider = FakeProvider::with_modules(&["prefrontal-core", "magic-context"]);
+        let runner = Runner::with_hosts(
+            store.clone(),
+            crate::high_water::test_handle(&store),
+            ledger,
+            BTreeMap::from([("opencode2".into(), host.clone() as Arc<dyn Host>)]),
+            Some(Arc::new(ProviderHandle(provider))),
+        )
+        .unwrap();
+        runner.set_harness_move_root(root.to_owned());
+        test_providers::attach_to_runner(&runner, &store, &self.mc);
+        let running = crate::opencode2::start(&runner, host.clone())
+            .await
+            .unwrap();
+        host.start_server().await.unwrap();
+        (runner, running)
+    }
+}
+
+fn native_model() -> Value {
+    json!({"id":"probe","providerID":"probe","variant":"default"})
+}
+
+fn fixture(mids: &[String]) -> Vec<Value> {
+    let ms = CREATED_MS;
+    let model = native_model();
+    let row = |index: usize, mut body: Value| {
+        body["id"] = json!(mids[index]);
+        body["time"]["created"] = json!(ms + index as u64);
+        body
+    };
+    let tokens = json!({"input":30,"output":5,"reasoning":0,"cache":{"read":0,"write":0}});
+    vec![
+        row(
+            0,
+            json!({"type":"compaction","status":"completed","reason":"manual","model":model,"summary":"Source summary."}),
+        ),
+        row(1, json!({"type":"user","text":"ORIGINAL_QUESTION"})),
+        row(
+            2,
+            json!({"type":"assistant","agent":"build","model":model,"content":[
+            {"type":"reasoning","text":"ORIGINAL_REASONING","native":{"reasoningField":"reasoning_content"}},
+            {"type":"text","text":""},{"type":"text","text":"ORIGINAL_ANSWER"},
+        ],"time":{"completed":ms+2},"finish":"stop","cost":0,"tokens":tokens}),
+        ),
+        row(
+            3,
+            json!({"type":"model-switched","model":model,
+            "previous":{"id":"probe","providerID":"probe","variant":"low"}}),
+        ),
+        row(
+            4,
+            json!({"type":"user","text":"RICH_QUESTION","skills":[{"id":"fixture","name":"fixture","text":"IMPORTED_SKILL"}],
+            "files":[{"mime":"image/png","name":"tiny.png","data":PNG,"source":{"type":"inline"}}]}),
+        ),
+        row(
+            5,
+            json!({"type":"assistant","agent":"build","model":model,"content":[
+            {"type":"text","text":"KEPT_BEFORE_CALL"},
+            {"type":"tool","id":"call_imported_unrun","name":"read","executed":false,
+                "state":{"status":"streaming","input":"{}"},"time":{"created":ms+5}},
+            {"type":"text","text":"KEPT_AFTER_CALL"},
+            {"type":"tool","id":"call_imported_done","name":"read","executed":false,
+                "state":{"status":"completed","input":{"path":"tiny.png"},"content":[{"type":"text","text":"IMPORTED_RESULT"}],"metadata":{}},
+                "time":{"created":ms+5,"ran":ms+5,"completed":ms+5}},
+        ],"time":{"completed":ms+5},"error":{"type":"aborted","message":"Source turn was interrupted"},"cost":0,"tokens":tokens}),
+        ),
+        row(6, json!({"type":"user","text":"ORIGINAL_TAIL"})),
+    ]
+}
+
+async fn scenario(source: &Path, inline: bool) {
+    let binary = fs::canonicalize(
+        std::env::var_os("THALAMUS_OPENCODE2_BIN")
+            .expect("set THALAMUS_OPENCODE2_BIN to OpenCode 2.4.6"),
+    )
+    .unwrap();
+    let rig = Rig::new(binary.clone());
+    let folder = rig.root.path().join("project");
+    fs::create_dir(&folder).unwrap();
+    let source_server =
+        SourceServer::start(&binary, source, &folder, inline, &rig.config.providers).await;
+    let (mut runner, mut running) = rig.open().await;
+    for (case, mut cut) in if inline {
+        vec![(1, 0)]
+    } else {
+        vec![(1, 0), (3, 6), (4, 0), (2, 2)]
+    } {
+        let native = format!("ses_{case:032x}");
+        let mids: Vec<_> = (0..7)
+            .map(|row| {
+                format!(
+                    "msg_{:012x}IMPORT{case:04}{row:04}",
+                    (CREATED_MS + row) * 4096
+                )
+            })
+            .collect();
+        let mut rows = vec![
+            Row {
+                mid: &mids[1],
+                numbered: &[(0, "ORIGINAL_QUESTION")],
+            },
+            Row {
+                mid: &mids[2],
+                numbered: &[(1, "ORIGINAL_ANSWER")],
+            },
+            Row {
+                mid: &mids[3],
+                numbered: &[],
+            },
+            Row {
+                mid: &mids[4],
+                numbered: &[(0, "IMPORTED_SKILL"), (1, "RICH_QUESTION")],
+            },
+            Row {
+                mid: &mids[5],
+                // The completed call's tag is shown on its result; the result takes none of its own.
+                numbered: &[
+                    (0, "KEPT_BEFORE_CALL"),
+                    (2, "KEPT_AFTER_CALL"),
+                    (3, "IMPORTED_RESULT"),
+                ],
+            },
+            Row {
+                mid: &mids[6],
+                numbered: &[(0, "ORIGINAL_TAIL")],
+            },
+        ];
+        let empty = case == 4;
+        let messages = if empty { vec![] } else { fixture(&mids) };
+        source_server.seed(&folder, &native, messages);
+        // The native import API writes fixture control rows, but uses inline storage itself.
+        // A terminal-style turn makes stock OpenCode write a multi-part reply to SQLite.
+        let (source_prompt, source_messages) = if empty {
+            (String::new(), source_server.messages(&native))
+        } else {
+            source_server.write_turn(&native).await
+        };
+        let mut split_mid = None;
+        if !empty {
+            let prompt = source_messages
+                .iter()
+                .position(|row| row["id"] == source_prompt)
+                .unwrap();
+            let reply = &source_messages[prompt + 1];
+            assert_eq!(reply["type"], "assistant", "{source_messages:?}");
+            assert_eq!(reply["content"][0]["type"], "reasoning", "{reply}");
+            assert_eq!(
+                reply["content"][1]["text"], "Thought it through.",
+                "{reply}"
+            );
+            split_mid = reply["id"].as_str();
+            rows.extend([
+                Row {
+                    mid: &source_prompt,
+                    numbered: &[(0, "THINK_USAGE")],
+                },
+                Row {
+                    mid: split_mid.unwrap(),
+                    numbered: &[(1, "Thought it through.")],
+                },
+            ]);
+        }
+        if case == 3 {
+            cut = rows.len();
+        }
+        let db = crate::host_db::open_readonly(&source.join("opencode/opencode.db")).unwrap();
+        let parts: i64 = db
+            .read(|conn| {
+                Ok(conn.query_row(
+                    "SELECT count(*) FROM session_part WHERE session_id=?1 AND message_id=?2",
+                    rusqlite::params![native, split_mid],
+                    |row| row.get(0),
+                )?)
+            })
+            .unwrap();
+        assert_eq!(parts, if inline || empty { 0 } else { 2 });
+        drop(db);
+
+        let chat = Chat::install(
+            &runner,
+            &folder,
+            "opencode2",
+            &native,
+            if empty { &[] } else { &rows },
+            if empty { 0 } else { 7 },
+        )
+        .await;
+        let client = running.host().running_client().await.unwrap();
+        assert_eq!(
+            client.session(&native).await.unwrap().unwrap()["id"],
+            native
+        );
+        let (landed, _) = client.messages(&native, "asc", None, 50).await.unwrap();
+        assert_eq!(
+            landed, source_messages,
+            "all native messages, including their ordered content"
+        );
+        drop(client);
+
+        let drop = (case == 2).then_some((mids[4].as_str(), "text"));
+        let dropped = drop.map(|_| "RICH_QUESTION");
+        chat.start(&runner, &rig.mc, cut, drop).await;
+        if case == 3 {
+            (runner, running) = reopen(&rig, runner, running).await;
+        }
+        let first = chat.turn(&runner, &rig.model, "FIRST_AFTER_IMPORT").await;
+        chat.assert_first_request(&first, cut, dropped, "FIRST_AFTER_IMPORT");
+        assert!(!first.contains("call_imported_unrun"), "{first}");
+        chat.assert_indexed(&runner, cut.saturating_sub(1), chat.rows.len());
+        if case == 2 {
+            chat.fill_prefix(&runner, cut).await;
+        }
+        if case == 1 && !inline {
+            (runner, running) = reopen(&rig, runner, running).await;
+            let second = chat.turn(&runner, &rig.model, "SECOND_AFTER_IMPORT").await;
+            chat.assert_request(&second, 0, None, "SECOND_AFTER_IMPORT", chat.highest + 3);
+        }
+    }
+    running.shutdown().await;
+}
+
+async fn reopen(rig: &Rig, runner: Arc<Runner>, running: Running) -> (Arc<Runner>, Running) {
+    running.shutdown().await;
+    drop((running, runner));
+    crate::tests::await_lease(&rig.root.path().join("store.db"), Duration::from_secs(10));
+    let (runner, running) = rig.open().await;
+    runner.background_recovery().await;
+    (runner, running)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs stock OpenCode 2.4.6 in THALAMUS_OPENCODE2_BIN and the holder image"]
+async fn real_opencode2_imports_stock_parts_and_applies_views() {
+    if let Some(source) = isolated("runner::import::tests_real::opencode2::real_opencode2_imports_stock_parts_and_applies_views", "XDG_DATA_HOME") {
+        scenario(&source, false).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.4.6 in THALAMUS_OPENCODE2_BIN and the holder image"]
+async fn real_opencode2_imports_inline_parts_unchanged() {
+    if let Some(source) = isolated(
+        "runner::import::tests_real::opencode2::real_opencode2_imports_inline_parts_unchanged",
+        "XDG_DATA_HOME",
+    ) {
+        scenario(&source, true).await;
+    }
+}

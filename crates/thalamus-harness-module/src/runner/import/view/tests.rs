@@ -122,6 +122,62 @@ fn start(model: &str, with_compaction: bool) -> Value {
 }
 
 #[tokio::test]
+async fn import_view_start_seeds_omitted_parts_once() {
+    use cortexkit_role_compaction::part::{Part, PartBody, ToolPart, ToolStatus};
+    let chat = InstalledChat::new(OPENCODE2);
+    let mut entries: Vec<cortexkit_role_compaction::read::Entry> =
+        serde_json::from_slice(&std::fs::read(&chat.entries_path).unwrap()).unwrap();
+    let mut unrun = Part::new(
+        "2",
+        PartBody::Tool(ToolPart::new(
+            "unrun",
+            "read",
+            json!({}),
+            ToolStatus::Running,
+        )),
+    );
+    unrun.omitted = true;
+    entries[2].parts.push(unrun);
+    std::fs::write(&chat.entries_path, serde_json::to_vec(&entries).unwrap()).unwrap();
+    chat.stage("view", view(vec![]), 42).await.unwrap();
+    let spec = start("claude-sonnet-5", true);
+    let first = chat
+        .f
+        .call(&chat.binding, "harness.host_start", spec.clone())
+        .await
+        .unwrap();
+    let compaction = chat.f.runner.compaction().unwrap();
+    assert_eq!(
+        compaction
+            .sessions
+            .recorded_omissions(&chat.reference, &["first", "control", "reply"])
+            .unwrap(),
+        std::collections::HashMap::from([(
+            "reply".into(),
+            std::collections::HashSet::from(["2".into()])
+        )])
+    );
+
+    chat.f
+        .store
+        .with_conn_fenced(|tx| {
+            tx.execute_batch(
+                "CREATE TRIGGER forbid_reseeding BEFORE INSERT ON runner_part_omission BEGIN
+            SELECT RAISE(ABORT, 'host_start tried to seed omissions twice');
+        END;",
+            )
+        })
+        .unwrap();
+    assert_eq!(
+        chat.f
+            .call(&chat.binding, "harness.host_start", spec)
+            .await
+            .unwrap(),
+        first
+    );
+}
+
+#[tokio::test]
 async fn import_view_start_rejection_keeps_the_waiting_view_and_cached_views() {
     let chat = InstalledChat::new(OPENCODE2);
     chat.f

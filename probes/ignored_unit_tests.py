@@ -59,6 +59,9 @@ LOCAL_ROLLBACK_PROBES = {
 # run by hand on a machine that has the program, and their fake-backed siblings are the
 # CI gate. Kept apart from CORPUS_REPLAYS because what they need is different.
 LOCAL_HOST_BINARY = {
+    "thalamus-harness-module runner::import::tests_real::opencode2::real_opencode2_imports_stock_parts_and_applies_views",
+    "thalamus-harness-module runner::import::tests_real::opencode2::real_opencode2_imports_inline_parts_unchanged",
+    "thalamus-harness-module runner::import::tests_real::pi::real_pi_imports_the_active_path_and_applies_views",
     "thalamus-harness-module runner::tests_opencode2_real::serves::real_opencode2_serves_uses_the_catalog_and_excludes_an_unsupported_driver",
     "thalamus-harness-module runner::tests_claude_code_real::whole_reply::real_claude_code_thinking_updates_indexes_the_whole_reply_once",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_no_surface_refresh_changes_no_request_bytes",
@@ -1291,7 +1294,8 @@ PI_HOSTED_UNIX_ONLY = tuple(PI_HOSTED + name for name in (
     "plugin_loader::",
 ))
 if sys.platform == "win32":
-    REGISTERED = {name for name in REGISTERED if not name.startswith(PI_HOSTED_UNIX_ONLY)}
+    unix_only = PI_HOSTED_UNIX_ONLY + ("thalamus-harness-module runner::import::tests_real::pi::",)
+    REGISTERED = {name for name in REGISTERED if not name.startswith(unix_only)}
     REGISTERED |= WINDOWS_ONLY
 elif sys.platform != "linux":
     REGISTERED = {name for name in REGISTERED if not name.startswith(PI_HOSTED)}

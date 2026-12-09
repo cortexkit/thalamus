@@ -66,6 +66,8 @@ async fn read_message_run(
     pages: &NumberFillPages,
     full_pages: bool,
 ) -> Result<HashMap<String, Value>, String> {
+    #[cfg(test)]
+    crate::runner::store::harness_content::check_history_read(session)?;
     let mut out = HashMap::with_capacity(mids.len());
     let wanted: HashMap<&str, usize> = mids
         .iter()
@@ -150,6 +152,8 @@ async fn read_messages(
     mids: &[String],
 ) -> Result<HashMap<String, Value>, String> {
     use futures_util::StreamExt;
+    #[cfg(test)]
+    crate::runner::store::harness_content::check_history_read(session)?;
     // Each read owns its id, so the whole read can run on another runtime's task.
     let found: Vec<_> = futures_util::stream::iter(
         mids.iter()
@@ -174,6 +178,10 @@ async fn read_messages(
 
 impl HarnessContent for Opencode2 {
     fn recovery_messages(&self, mids: &[&str]) -> Result<HashMap<String, Value>, String> {
+        #[cfg(test)]
+        if !mids.is_empty() {
+            crate::runner::store::harness_content::check_history_read(&self.session)?;
+        }
         let database = crate::opencode2::stored_media::database(&self.server);
         let reader = crate::host_db::open_readonly(&database).map_err(|error| error.to_string())?;
         reader.read(|connection| {

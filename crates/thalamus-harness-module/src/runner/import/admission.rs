@@ -12,6 +12,7 @@ use subc_protocol::scope::ScopeKind;
 use thalamus_harness::contract::NativeSessionId;
 
 pub(in crate::runner) struct Installed {
+    harness: String,
     native: String,
     folder: String,
     entries_path: String,
@@ -44,6 +45,32 @@ impl Runner {
                 Refusal::transient(&format!(
                     "the installed journal's launch paths are unavailable: {error}"
                 ))
+            })
+    }
+
+    /// Only the pending Pi import can declare billing ownership over its staged journal.
+    #[cfg(any(unix, windows))]
+    pub(crate) fn pending_pi_import_at(
+        &self,
+        launch: &crate::runner::host::Launch,
+        paths: &crate::runner::host::PrivateHostPaths,
+    ) -> bool {
+        let reference = &launch.session_ref;
+        self.unadopted_import(reference)
+            .ok()
+            .flatten()
+            .is_some_and(|imported| {
+                imported.harness == crate::runner::host::PI
+                    && imported.pending
+                    && imported.has_view
+                    && imported.folder == launch.project_root
+                    && launch
+                        .native_id
+                        .as_ref()
+                        .is_some_and(|native| native.0 == imported.native)
+                    && self
+                        .import_launch_paths(reference)
+                        .is_ok_and(|expected| &expected == paths)
             })
     }
 
@@ -90,7 +117,7 @@ impl Runner {
 fn unadopted(conn: &Connection, reference: &str) -> rusqlite::Result<Option<Installed>> {
     conn.query_row(
         "SELECT native_session, folder, entries_path, tag_floor, tag_highest, view_receipt IS NOT NULL,
-                EXISTS (SELECT 1 FROM harness_runner_pending_import WHERE session_ref=?1)
+                EXISTS (SELECT 1 FROM harness_runner_pending_import WHERE session_ref=?1), i.harness
          FROM thalamus_import_installed i
          LEFT JOIN harness_runner_session s ON s.session_ref=i.session_ref_new
          WHERE session_ref_new=?1 AND (s.session_ref IS NULL OR json_extract(s.record,'$.awaiting_adopt'))",
@@ -103,6 +130,7 @@ fn unadopted(conn: &Connection, reference: &str) -> rusqlite::Result<Option<Inst
             tag_highest: read_optional_u64(row, 4)?,
             has_view: row.get(5)?,
             pending: row.get(6)?,
+            harness: row.get(7)?,
         }),
     ).optional()
 }
@@ -220,6 +248,9 @@ impl Installed {
             )));
         }
         views.import_tag_floor = Some(self.tag_floor);
+        if self.harness == crate::runner::host::OPENCODE2 {
+            crate::neutral::store::seed_omitted_parts(conn, reference, &entries)?;
+        }
         if let Some(promote_floor) = facts.promoted_floor(&rules) {
             crate::runner::store::signed_floor::write_floor_binding(
                 conn,

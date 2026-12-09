@@ -9,7 +9,7 @@ pub(super) mod view;
 
 pub(crate) use store::MIGRATIONS;
 
-#[cfg(all(test, feature = "test-support"))]
+#[cfg(test)]
 mod tests_real;
 #[cfg(all(test, feature = "test-support"))]
 mod tests_samples;

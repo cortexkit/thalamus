@@ -1703,6 +1703,9 @@ impl Opencode2Host {
         after: Option<&str>,
         mut budget: fetch_budget::Budget,
     ) -> Result<(Option<Held>, usize), ReadError> {
+        #[cfg(test)]
+        crate::runner::store::harness_content::check_history_read(native)
+            .map_err(|_| ReadError::TransportUnavailable)?;
         let client = self
             .client()
             .await
@@ -3549,6 +3552,8 @@ impl Host for Opencode2Host {
         _content: Option<&crate::runner::store::harness_content::ContentLocator>,
         cursor: Option<String>,
     ) -> Result<crate::runner::restored::HistoryPage, String> {
+        #[cfg(test)]
+        crate::runner::store::harness_content::check_history_read(native)?;
         let client = if self.idle.is_some() {
             self.content_client().await?
         } else {

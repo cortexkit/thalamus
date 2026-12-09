@@ -115,6 +115,8 @@ pub struct Endpoint {
     /// answer says `fresh` for any other: the next request is the first this instance
     /// sees of the session (`runner::step_asks`).
     answered: Mutex<std::collections::BTreeSet<String>>,
+    #[cfg(test)]
+    pub(crate) first_step_plans: Mutex<BTreeMap<String, Option<Value>>>,
     /// This endpoint, for the reads of a journal that run on their own task.
     this: std::sync::Weak<Self>,
 }
@@ -256,6 +258,8 @@ impl Endpoint {
                 liveness,
                 closed: std::sync::atomic::AtomicBool::new(false),
                 answered: Mutex::new(std::collections::BTreeSet::new()),
+                #[cfg(test)]
+                first_step_plans: Mutex::default(),
                 this: this.clone(),
             }
         })
@@ -1391,6 +1395,10 @@ impl Endpoint {
         self.runner
             .answer_media_notes_if_full(reference, &mut answer)
             .await;
+        #[cfg(test)]
+        if let Some(slot @ None) = self.first_step_plans.lock().unwrap().get_mut(reference) {
+            *slot = Some(answer["plan"].clone());
+        }
         Ok(answer)
     }
 
