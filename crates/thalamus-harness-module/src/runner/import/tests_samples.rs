@@ -1,6 +1,6 @@
 //! Record the import wire examples from the handlers using disposable source stores.
-//! Set `THALAMUS_IMPORT_OPS_SAMPLES` to an output directory to write the v1 recording
-//! instead of checking it against the published bytes.
+//! Set `THALAMUS_IMPORT_OPS_SAMPLES` to an output directory to write the current
+//! recording of the v1 examples instead of checking its pinned bytes.
 
 use super::{app, list::pi::TruncateAfterHeader};
 use crate::runner::{
@@ -226,6 +226,53 @@ async fn import_record_samples_v2_1() {
         write_json(output, "list-page.request.json", &page_request);
         write_json(output, "list-page.reply.json", &page);
     }
+}
+
+#[tokio::test]
+async fn import_record_samples_v2_2_pi() {
+    use super::install::tests::{pi_ordinal_rows, Rig, PI_ID};
+
+    let Some(output) = std::env::var_os("THALAMUS_TEST_IMPORT_SAMPLES_V2_2_PI_DIR") else {
+        return;
+    };
+    let mut rig = Rig::for_harness("pi");
+    let journal = rig.pi_source(&pi_ordinal_rows());
+
+    let install_request = json!({"method":"import.install","params":{
+        "request_key":"sample-pi-install", "import_id":"sample-pi", "tag_floor":100,
+        "source":{"harness":"pi","session":PI_ID},
+    }});
+    let installed = rig
+        .serve(serde_json::from_value(install_request["params"].clone()).unwrap())
+        .await
+        .unwrap();
+    let list = &installed["installed"]["list"];
+    let id = list["id"].as_str().unwrap();
+    let bytes = fs::read(rig.root().join("imports").join(format!("{id}.json"))).unwrap();
+    assert_eq!(list["sha256"], v1_sha256(&bytes));
+    assert_eq!(list["bytes"], bytes.len());
+
+    let page_request =
+        json!({"method":"harness_move.list_page","params":{"list_id":id,"offset":0,"limit":10000}});
+    let page = call(rig.runner(), &page_request).await.unwrap();
+    assert_eq!(page["list_id"], id);
+    assert_eq!(
+        STANDARD
+            .decode(page["data_base64"].as_str().unwrap())
+            .unwrap(),
+        bytes
+    );
+
+    let output = Path::new(&output);
+    fs::create_dir_all(output).unwrap();
+    write_json(output, "install.request.json", &install_request);
+    write_json(output, "install.reply.json", &json!({"result":installed}));
+    fs::write(output.join("list.json"), &bytes).unwrap();
+    write_json(output, "list-page.request.json", &page_request);
+    write_json(output, "list-page.reply.json", &page);
+    let source = fs::read_to_string(journal).unwrap();
+    let (_, rows) = source.split_once('\n').unwrap();
+    fs::write(output.join("pi-source-lines.jsonl"), rows).unwrap();
 }
 
 const CHAT: &str = "b41066f2-a457-4af0-b448-84966ac0baeb";
@@ -561,8 +608,7 @@ fn v1_sha256(bytes: &[u8]) -> String {
 }
 
 fn project_v1_list(mut list: Value) -> Value {
-    // The v2.1 samples pin the full rows. V1 predates the parts array (including
-    // its edit_id and digest), the source-parts map, and Pi's row metadata.
+    // V1 predates the parts array, the source-parts map and Pi's row metadata.
     for row in list["messages"].as_array_mut().unwrap() {
         let row = row.as_object_mut().unwrap();
         for added in ["parts", "source_parts", "pi"] {
@@ -644,7 +690,7 @@ fn publish_or_check(root: &Path, mut recording: Recording) {
         }
     } else {
         for (name, bytes) in recording {
-            let path = root.join("recorded").join(name);
+            let path = root.join(name);
             assert_eq!(
                 bytes,
                 fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display())),
@@ -702,6 +748,10 @@ async fn import_samples_match_approved_wire_examples() {
         "/test-vectors/thalamus-import-samples-v1"
     ));
     check_approved(root, &recording);
-    publish_or_check(root, recording);
+    let recorded = Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/test-vectors/thalamus-import-samples-v2.2/recorded"
+    ));
+    publish_or_check(recorded, recording);
     fs::write(Path::new(&agent).join("checked"), []).unwrap();
 }

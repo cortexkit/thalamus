@@ -139,7 +139,8 @@ pub(super) fn descriptor(row: &Value) -> Descriptor<'_> {
 }
 
 pub(super) fn parts(row: &Value, entry: &Entry) -> Result<PartList, Refusal> {
-    if journal::role(row) == Some("toolResult") {
+    let role = journal::role(row);
+    if role == Some("toolResult") {
         // The mapper puts the result on its earlier tool call, not on this entry.
         let content = &row["message"]["content"];
         return Ok(PartList {
@@ -153,6 +154,22 @@ pub(super) fn parts(row: &Value, entry: &Entry) -> Result<PartList, Refusal> {
     let bad_part = || unreadable(Some(entry.mid.clone()));
     let blocks = journal::parts(row).map_err(|_| bad_part())?;
     let host_count = blocks.len();
+    // Old Pi tags count text blocks only in user and assistant messages. Count
+    // empty text here too, before matching only the parts that the import kept.
+    let has_text_tags = row["type"] == "message" && matches!(role, Some("user" | "assistant"));
+    let mut next_text = 0;
+    let text_ordinals: Vec<_> = blocks
+        .iter()
+        .map(|(_, block)| {
+            if has_text_tags && (block.is_string() || block["type"] == "text") {
+                let ordinal = next_text;
+                next_text += 1;
+                Some(ordinal)
+            } else {
+                None
+            }
+        })
+        .collect();
     let mut blocks = blocks.iter().enumerate();
     let kept = entry
         .parts
@@ -172,16 +189,19 @@ pub(super) fn parts(row: &Value, entry: &Entry) -> Result<PartList, Refusal> {
                     tool == call && part.id == id
                 })
                 .ok_or_else(bad_part)?;
+            let text_ordinal = text_ordinals[position];
             let position = position as u64;
             let signed = block["thinkingSignature"]
                 .as_str()
                 .is_some_and(|sig| !sig.is_empty())
                 || block["redacted"] == true;
             let kind = block["type"].as_str().unwrap_or_default();
-            Ok((
-                Some(position),
-                ListPart::new(&entry.mid, position, Some(position), part, signed, kind),
-            ))
+            let mut descriptor =
+                ListPart::new(&entry.mid, position, Some(position), part, signed, kind);
+            if descriptor.kind == "text" {
+                descriptor.text_ordinal = text_ordinal;
+            }
+            Ok((Some(position), descriptor))
         })
         .collect::<Result<_, Refusal>>()?;
     Ok(PartList {

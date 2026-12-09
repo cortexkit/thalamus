@@ -535,6 +535,8 @@ struct ListRow<'a> {
 struct ListPart {
     part: String,
     kind: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    text_ordinal: Option<u64>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     empty: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -567,6 +569,7 @@ impl ListPart {
                 None => format!("{mid}:stored:{native_position}"),
             },
             kind: kind.into(),
+            text_ordinal: None,
             empty,
             call_id,
             signed: kind == "reasoning" && signed,
@@ -923,7 +926,7 @@ pub(super) mod tests {
     };
     use uuid::Uuid;
 
-    const PI_ID: &str = "B41066F2-A457-4AF0-B448-84966AC0BAEB";
+    pub(in crate::runner::import) const PI_ID: &str = "B41066F2-A457-4AF0-B448-84966AC0BAEB";
     pub(in crate::runner::import) const OC_ID: &str = "ses_00000000000000000000000000000001";
 
     #[derive(Default)]
@@ -1045,7 +1048,7 @@ pub(super) mod tests {
             Self::for_harness("opencode2")
         }
 
-        fn for_harness(harness: &'static str) -> Self {
+        pub(in crate::runner::import) fn for_harness(harness: &'static str) -> Self {
             let f = fixture_for(harness);
             f.runner.set_harness_move_root(f._dir.path().to_owned());
             Self {
@@ -1145,7 +1148,7 @@ pub(super) mod tests {
                 .unwrap()
         }
 
-        fn pi_source(&mut self, rows: &[Value]) -> PathBuf {
+        pub(in crate::runner::import) fn pi_source(&mut self, rows: &[Value]) -> PathBuf {
             self.location = self.root().join("sessions");
             let project = self.location.join("project");
             fs::create_dir_all(&project).unwrap();
@@ -1308,6 +1311,111 @@ pub(super) mod tests {
         writeln!(file, "{row}").unwrap();
     }
 
+    pub(in crate::runner::import) fn pi_ordinal_rows() -> [Value; 6] {
+        let stamp = "2026-01-01T00:00:00Z";
+        [
+            json!({"type":"message","id":"sample-user","parentId":null,"timestamp":stamp,
+                   "message":{"role":"user","content":"Read the example."}}),
+            json!({"type":"message","id":"sample-answer","parentId":"sample-user","timestamp":stamp,
+            "message":{"role":"assistant","content":[
+                {"type":"thinking","thinking":"Consider the example."},
+                {"type":"text","text":"The example starts with a heading."},
+                {"type":"text","text":"A paragraph follows."}
+            ]}}),
+            json!({"type":"message","id":"sample-image","parentId":"sample-answer","timestamp":stamp,
+            "message":{"role":"user","content":[
+                {"type":"image","mimeType":"image/png","data":"YQ=="},
+                {"type":"text","text":"Describe this example image."}
+            ]}}),
+            json!({"type":"message","id":"sample-gap","parentId":"sample-image","timestamp":stamp,
+            "message":{"role":"assistant","content":[
+                {"type":"thinking","thinking":"Consider the image."},
+                {"type":"text","text":"An example caption."},
+                {"type":"text","text":""},
+                {"type":"text","text":"An example credit."}
+            ]}}),
+            json!({"type":"branch_summary","id":"sample-summary","parentId":"sample-gap","timestamp":stamp,
+                   "fromId":"sample-answer","summary":"Earlier example discussion."}),
+            json!({"type":"custom_message","customType":"example","id":"sample-custom",
+                   "parentId":"sample-summary","timestamp":stamp,"content":"Example custom message.", "display":true}),
+        ]
+    }
+
+    async fn pi_ordinal_parts(mid: &str) -> Value {
+        let mut rig = Rig::for_harness("pi");
+        rig.pi_source(&pi_ordinal_rows());
+        let call = request("pi", PI_ID, "install-text-ordinals");
+        let dest = rig.dest(&call);
+        rig.serve(call).await.unwrap();
+        let mut list: Value = serde_json::from_slice(&fs::read(dest.list()).unwrap()).unwrap();
+        let mut rows = without_edit_targets(list["messages"].take());
+        rows.as_array_mut()
+            .unwrap()
+            .iter_mut()
+            .find(|row| row["mid"] == mid)
+            .unwrap()["parts"]
+            .take()
+    }
+
+    #[tokio::test]
+    async fn import_install_pi_text_ordinals_skip_thinking() {
+        assert_eq!(
+            pi_ordinal_parts("sample-answer").await,
+            json!([
+                {"part":"sample-answer:0","kind":"reasoning"},
+                {"part":"sample-answer:1","kind":"text","text_ordinal":0},
+                {"part":"sample-answer:2","kind":"text","text_ordinal":1}
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn import_install_pi_text_ordinals_skip_images() {
+        assert_eq!(
+            pi_ordinal_parts("sample-image").await,
+            json!([
+                {"part":"sample-image:0","kind":"file"},
+                {"part":"sample-image:1","kind":"text","text_ordinal":0}
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn import_install_pi_text_ordinals_accept_plain_strings() {
+        assert_eq!(
+            pi_ordinal_parts("sample-user").await,
+            json!([{"part":"sample-user:0","kind":"text","text_ordinal":0}])
+        );
+    }
+
+    #[tokio::test]
+    async fn import_install_pi_text_ordinals_count_omitted_empty_text() {
+        assert_eq!(
+            pi_ordinal_parts("sample-gap").await,
+            json!([
+                {"part":"sample-gap:0","kind":"reasoning"},
+                {"part":"sample-gap:1","kind":"text","text_ordinal":0},
+                {"part":"sample-gap:3","kind":"text","text_ordinal":2}
+            ])
+        );
+    }
+
+    #[tokio::test]
+    async fn import_install_pi_text_ordinals_exclude_branch_summaries() {
+        assert_eq!(
+            pi_ordinal_parts("sample-summary").await,
+            json!([{"part":"sample-summary:0","kind":"text"}])
+        );
+    }
+
+    #[tokio::test]
+    async fn import_install_pi_text_ordinals_exclude_custom_messages() {
+        assert_eq!(
+            pi_ordinal_parts("sample-custom").await,
+            json!([{"part":"sample-custom:0","kind":"text"}])
+        );
+    }
+
     #[tokio::test]
     async fn import_install_pi_list_parts_match_served_entries() {
         let mut rig = Rig::for_harness("pi");
@@ -1341,12 +1449,12 @@ pub(super) mod tests {
             without_edit_targets(list["messages"].take()),
             json!([
                 {"entry":1,"mid":"u1","source_mid":"u1","pi":{"type":"message","role":"user"},
-                 "numbers":[{"part":0,"number":42}],"parts":[{"part":"u1:0","kind":"text"}]},
+                 "numbers":[{"part":0,"number":42}],"parts":[{"part":"u1:0","kind":"text","text_ordinal":0}]},
                 {"entry":2,"mid":"a1","source_mid":"a1","pi":{"type":"message","role":"assistant"},
                  "numbers":[{"part":1,"number":43},{"part":2,"number":44}],"parts":[
                     {"part":"a1:0","kind":"reasoning","signed":true},
                     {"part":"a1:2","kind":"tool_call","call_id":"call_read"},
-                    {"part":"a1:3","kind":"text"}],"source_parts":[0,2,3]},
+                    {"part":"a1:3","kind":"text","text_ordinal":1}],"source_parts":[0,2,3]},
                 {"entry":3,"mid":"r1","source_mid":"r1",
                  "pi":{"type":"message","role":"toolResult","has_tool_call_id":true},
                  "numbers":[],"parts":[],"source_parts":[]},
@@ -1358,7 +1466,7 @@ pub(super) mod tests {
         let text = std::str::from_utf8(&bytes).unwrap();
         assert!(text.contains(concat!(
             r#""source_mid":"u1","pi":{"type":"message","role":"user"},"numbers":[{"number":42,"part":0}],"parts":"#,
-            r#"[{"part":"u1:0","kind":"text""#,
+            r#"[{"part":"u1:0","kind":"text","text_ordinal":0,"edit_id":"#,
         )));
         let rows = rig
             .hosts
@@ -1399,7 +1507,8 @@ pub(super) mod tests {
             "messages":[{"entry":1,"mid":"first","source_mid":"first",
                          "pi":{"type":"message","role":"user"},
                          "numbers":[{"part":0,"number":42},{"part":1,"number":43}],
-                         "parts":[{"part":"first:0","kind":"text"},{"part":"first:1","kind":"text"}]}],
+                         "parts":[{"part":"first:0","kind":"text","text_ordinal":0},
+                                  {"part":"first:1","kind":"text","text_ordinal":1}]}],
             "newest":{"entry":1,"mid":"first"}})
         );
         let (sha, bytes) = file_digest(&dest.list()).unwrap();
