@@ -6,9 +6,9 @@ ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 MODE=${1:?usage: fetch.sh download <bundle> [version] | stage <bundle> <destination> [version]}
 BUNDLE=${2:?bundle folder}
 case "$MODE" in
-  download) OC_VERSION=${3:-${MACOS_OPENCODE_VERSION:-2.4.6}} ;;
+  download) OC_VERSION=${3:-${MACOS_OPENCODE_VERSION:-2.5.0}} ;;
   # The restart-survival runner can select a non-default bundle through its environment.
-  stage) OC_VERSION=${4:-${MACOS_OPENCODE_VERSION:-2.4.6}} ;;
+  stage) OC_VERSION=${4:-${MACOS_OPENCODE_VERSION:-2.5.0}} ;;
   *) echo "unknown mode: $MODE" >&2; exit 2 ;;
 esac
 case "$OC_VERSION" in

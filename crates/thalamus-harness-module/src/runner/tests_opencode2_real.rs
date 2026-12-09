@@ -402,7 +402,7 @@ impl Rig {
             .try_init();
         let executable = std::path::PathBuf::from(
             std::env::var_os("THALAMUS_OPENCODE2_BIN")
-                .expect("set THALAMUS_OPENCODE2_BIN to the verified executable staged by probes/opencode-linux/fetch.sh (2.4.6 by default)"),
+                .expect("set THALAMUS_OPENCODE2_BIN to the verified executable staged by probes/opencode-linux/fetch.sh (2.5.0 by default)"),
         );
         let repo = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
         let (model, port) = stand_in_model(

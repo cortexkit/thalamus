@@ -77,7 +77,7 @@ loader=''
 if [[ -n "${KIT_LOADER:-}" ]]; then
     loader='export KIT_LOADER=1'
 fi
-# KIT_OPENCODE_VERSION picks the OpenCode 2 release the shards fetch (2.4.6 when unset).
+# KIT_OPENCODE_VERSION picks the OpenCode 2 release the shards fetch (2.5.0 when unset).
 opencode=''
 if [[ -n "${KIT_OPENCODE_VERSION:-}" ]]; then
     printf -v opencode 'export KIT_OPENCODE_VERSION=%q' "$KIT_OPENCODE_VERSION"

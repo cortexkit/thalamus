@@ -84,7 +84,7 @@ if [[ $KIT_HOST == claude-code ]]; then
     rollback_dir="$root/target/claude-code-linux-$rollback_version"
     bash "$root/probes/claude-code-linux/fetch.sh" "$rollback_dir" "$rollback_version"
     export THALAMUS_CC_MID_TURN_RESUME_BIN="$rollback_dir/claude"
-    opencode_version=${KIT_OPENCODE_VERSION:-2.4.6}
+    opencode_version=${KIT_OPENCODE_VERSION:-2.5.0}
     opencode_dir="$root/target/opencode-linux-$opencode_version"
     bash "$root/probes/opencode-linux/fetch.sh" "$opencode_dir" "$opencode_version"
     THALAMUS_OPENCODE2_BIN="$opencode_dir/opencode"
