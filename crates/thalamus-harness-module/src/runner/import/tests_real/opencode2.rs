@@ -311,16 +311,21 @@ fn fixture(mids: &[String]) -> Vec<Value> {
 }
 
 async fn scenario(source: &Path, inline: bool) {
-    let binary = fs::canonicalize(
-        std::env::var_os("THALAMUS_OPENCODE2_BIN")
-            .expect("set THALAMUS_OPENCODE2_BIN to OpenCode 2.4.6"),
+    let writer = fs::canonicalize(
+        std::env::var_os("THALAMUS_OPENCODE2_COMPARE_BIN")
+            .expect("set THALAMUS_OPENCODE2_COMPARE_BIN to the OpenCode 2.4.6 source writer"),
     )
     .unwrap();
-    let rig = Rig::new(binary.clone());
+    let target = fs::canonicalize(
+        std::env::var_os("THALAMUS_OPENCODE2_BIN")
+            .expect("set THALAMUS_OPENCODE2_BIN to the target OpenCode server"),
+    )
+    .unwrap();
+    let rig = Rig::new(target);
     let folder = rig.root.path().join("project");
     fs::create_dir(&folder).unwrap();
     let source_server =
-        SourceServer::start(&binary, source, &folder, inline, &rig.config.providers).await;
+        SourceServer::start(&writer, source, &folder, inline, &rig.config.providers).await;
     let (mut runner, mut running) = rig.open().await;
     for (case, mut cut) in if inline {
         vec![(1, 0)]
@@ -471,7 +476,7 @@ async fn reopen(rig: &Rig, runner: Arc<Runner>, running: Running) -> (Arc<Runner
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs stock OpenCode 2.4.6 in THALAMUS_OPENCODE2_BIN and the holder image"]
+#[ignore = "needs OpenCode 2.4.6 in THALAMUS_OPENCODE2_COMPARE_BIN, the target in THALAMUS_OPENCODE2_BIN and the holder image"]
 async fn real_opencode2_imports_stock_parts_and_applies_views() {
     if let Some(source) = isolated("runner::import::tests_real::opencode2::real_opencode2_imports_stock_parts_and_applies_views", "XDG_DATA_HOME") {
         scenario(&source, false).await;
@@ -479,7 +484,7 @@ async fn real_opencode2_imports_stock_parts_and_applies_views() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.4.6 in THALAMUS_OPENCODE2_BIN and the holder image"]
+#[ignore = "needs OpenCode 2.4.6 in THALAMUS_OPENCODE2_COMPARE_BIN, the target in THALAMUS_OPENCODE2_BIN and the holder image"]
 async fn real_opencode2_imports_inline_parts_unchanged() {
     if let Some(source) = isolated(
         "runner::import::tests_real::opencode2::real_opencode2_imports_inline_parts_unchanged",

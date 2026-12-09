@@ -192,7 +192,7 @@ impl<'a> Chat<'a> {
                 json!({"entry":index+1,"mid":row.mid,"source_mid":row.mid,"numbers":numbers})
             })
             .collect();
-        assert_eq!(list["messages"], json!(expected));
+        assert_list_rows(harness, &list["messages"], expected);
         assert_eq!(list["tag_floor"], FLOOR);
         assert_eq!(
             list["newest"],
@@ -426,6 +426,25 @@ impl<'a> Chat<'a> {
         runner.number_fills().gate.allow(None);
         runner.fill_numbers_now(&self.reference).await;
         self.assert_indexed(runner, 0, cut);
+    }
+}
+
+fn assert_list_rows(harness: &str, actual: &Value, expected: Vec<Value>) {
+    #[cfg(unix)]
+    if harness == "pi" {
+        pi::assert_list_rows(actual, expected);
+        return;
+    }
+
+    assert_eq!(harness, "opencode2");
+    let actual = actual.as_array().unwrap();
+    assert_eq!(actual.len(), expected.len());
+    // This scenario compares the full imported native messages separately. Here,
+    // check the entry identities and numbering used for the runner's views.
+    for (actual, expected) in actual.iter().zip(expected) {
+        for field in ["entry", "mid", "source_mid", "numbers"] {
+            assert_eq!(actual[field], expected[field], "import list field {field}");
+        }
     }
 }
 

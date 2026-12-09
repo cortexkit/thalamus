@@ -18,6 +18,45 @@ const ACTIVE: &[Row<'_>] = &[
     },
 ];
 
+pub(super) fn assert_list_rows(actual: &Value, mut expected: Vec<Value>) {
+    // The v2.2 import samples record the Pi message role and use the text slot
+    // in part, text_ordinal, and edit_id. These digests pin the fixture's text.
+    let active_parts: [(&str, &[&str]); 3] = [
+        (
+            "user",
+            &["99ae3507b2f059d5d719ba315dc206df9e132a7b5edc5f316c9563015b573502"],
+        ),
+        (
+            "assistant",
+            &["eb901762e1a6b0d0a43798c0f7e2c66685ecd10e39e6eb4d885b38792cedbb56"],
+        ),
+        (
+            "user",
+            &[
+                "cca672a3b08caf484fea03156b86274a56417ece661707cd00a4509e8c2ec64e",
+                "bbda72a86d5d0d49073cf2ed858126f702ef5890ff079217d6b235c0db70b4fd",
+            ],
+        ),
+    ];
+    assert!(expected.is_empty() || expected.len() == active_parts.len());
+    for (row, (role, digests)) in expected.iter_mut().zip(active_parts) {
+        let mid = row["mid"].as_str().unwrap();
+        let parts: Vec<_> = digests
+            .iter()
+            .enumerate()
+            .map(|(slot, digest)| {
+                json!({
+                    "part":format!("{mid}:{slot}"), "kind":"text", "text_ordinal":slot,
+                    "edit_id":slot.to_string(), "digest":digest,
+                })
+            })
+            .collect();
+        row["parts"] = json!(parts);
+        row["pi"] = json!({"type":"message","role":role});
+    }
+    assert_eq!(*actual, json!(expected));
+}
+
 fn journal(folder: &Path, id: &str, empty: bool) -> String {
     let mut entries =
         vec![json!({"type":"session","version":3,"id":id,"cwd":folder,"timestamp":AT})];
