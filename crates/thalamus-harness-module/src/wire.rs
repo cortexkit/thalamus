@@ -3878,7 +3878,12 @@ mod runner_wire_tests {
                 json!({"request_key":"claimed","session_id_new":"ses_id","view":{},"tag_checkpoint":0}),
             ),
         ] {
-            import_wire_refusal(&mut client, &mut replies, op, params, "unavailable").await;
+            let expected = if op == "import.install_view" {
+                "not_installed"
+            } else {
+                "unavailable"
+            };
+            import_wire_refusal(&mut client, &mut replies, op, params, expected).await;
         }
         import_wire_bind(&mut client, &mut replies, json!({"kind":"direct"}), "").await;
         for params in [

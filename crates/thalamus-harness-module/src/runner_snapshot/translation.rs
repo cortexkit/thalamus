@@ -69,7 +69,7 @@ pub(crate) fn stage_import(
     tx.execute_batch("SAVEPOINT runner_import_seed")?;
     let staged = (|| -> Result<(), Error> {
         tx.execute(
-            "INSERT INTO harness_runner_lineage(session_ref,lineage,entry_count) VALUES (?1,?2,0)",
+            "INSERT INTO harness_runner_lineage(session_ref,lineage,entry_count) VALUES (?1,?2,1)",
             params![destination, lineage],
         )?;
         tx.execute(
