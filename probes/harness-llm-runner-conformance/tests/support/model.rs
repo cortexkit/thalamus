@@ -368,15 +368,15 @@ fn claude_code_compaction_scripts_use_distinct_models_with_limits() {
     let mut sessions = BTreeMap::from([(first.to_owned(), first_id.clone())]);
     let second_id = next_script_model_id(Host::ClaudeCode, second, &sessions);
     assert_ne!(first_id, second_id);
+    for host in [Host::OpenCode2, Host::Pi] {
+        assert_eq!(next_script_model_id(host, second, &sessions), "script-1");
+    }
     sessions.insert(second.to_owned(), second_id.clone());
     let mid_run = next_script_model_id(Host::ClaudeCode, PLAN_MID_RUN_APPLY_SESSION, &sessions);
     assert_ne!(first_id, mid_run);
     assert_ne!(second_id, mid_run);
     for model in [first_id, second_id, mid_run] {
         assert!(MODEL_LIMITS.iter().any(|&(id, _, _)| id == model));
-    }
-    for host in [Host::OpenCode2, Host::Pi] {
-        assert_eq!(next_script_model_id(host, second, &sessions), "script-1");
     }
 }
 
