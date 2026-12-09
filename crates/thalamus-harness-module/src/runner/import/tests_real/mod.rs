@@ -152,7 +152,12 @@ impl<'a> Chat<'a> {
         assert_eq!(source["supported"], true, "{source}");
         assert_eq!(source["message_count"], message_count, "{source}");
         if harness == "opencode2" {
-            assert_eq!(source["writer_version"], "2.4.6", "{source}");
+            // The writer is the source server, any release import accepts.
+            let written = source["writer_version"].as_str().unwrap_or_default();
+            assert!(
+                super::list::classify_opencode2(Some(written)).is_ok(),
+                "{source}"
+            );
         }
         let reply = management(
             runner,
