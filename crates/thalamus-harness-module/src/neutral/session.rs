@@ -73,9 +73,7 @@ struct StampRange {
 /// it; `None` when that read failed.
 type Declared = (std::time::Instant, Option<bool>);
 
-use super::views::{
-    checkpoint_through, cut_before_move, cut_through, Fit, InstallRefusal, Moved, WindowBase,
-};
+use super::views::{cut_before_move, cut_through, Fit, InstallRefusal, Moved, WindowBase};
 
 pub mod fill;
 pub mod mapped;
@@ -266,7 +264,7 @@ impl Facts {
         conditions
     }
 
-    fn rules(&self) -> ProviderRules {
+    pub(crate) fn rules(&self) -> ProviderRules {
         super::setup::rules(&self.model.model, self.preserved_reasoning)
     }
 
@@ -278,7 +276,7 @@ impl Facts {
 
     /// A legacy floor adopts the new view's binding rule only when that view takes
     /// effect. Validate candidates against the floor they would actually render with.
-    fn check_floor_for_view(
+    pub(crate) fn check_floor_for_view(
         &self,
         rules: &ProviderRules,
     ) -> cortexkit_compaction_view::rules::Floor<'_> {
@@ -292,7 +290,10 @@ impl Facts {
         crate::runner::signed_floor::check_floor(floor)
     }
 
-    fn promoted_floor(&self, rules: &ProviderRules) -> Option<crate::runner::signed_floor::Floor> {
+    pub(crate) fn promoted_floor(
+        &self,
+        rules: &ProviderRules,
+    ) -> Option<crate::runner::signed_floor::Floor> {
         self.signed_floor.as_ref()?.promoted(rules)
     }
 
@@ -469,7 +470,7 @@ pub enum MarkerWrite {
 pub type ProviderReads = Arc<dyn Fn(&str) + Send + Sync>;
 
 pub struct Compaction {
-    store: CompactionStore,
+    pub(crate) store: CompactionStore,
     away: crate::absent::AwayClock,
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Sessions whose stored state this process has loaded once. A notice recorded as
@@ -1078,7 +1079,7 @@ impl Compaction {
             Some((
                 view.version,
                 through.clone(),
-                checkpoint_through(entries, through, window, moved.as_ref())?,
+                stored.views.checkpoint_through(entries, through, window)?,
             ))
         });
         let due = match cut {
@@ -2501,6 +2502,8 @@ impl Compaction {
         let mut plan = plan;
         if let (Some(moved), None) = (&stored.views.moved, window) {
             plan.last_tag = last_number_after(entries, moved);
+        } else if let Some(floor) = stored.views.import_tag_floor {
+            plan.last_tag = plan.last_tag.max(floor);
         }
         drop(planning);
         let view_version = stored.views.applied.as_ref().map(|view| view.version);
@@ -2635,6 +2638,8 @@ impl Compaction {
         .map_err(|refusal| format!("transcript doesn't plan: {refusal:?}"))?;
         if let (Some(moved), None) = (&views.moved, window) {
             plan.last_tag = last_number_after(entries, moved);
+        } else if let Some(floor) = views.import_tag_floor {
+            plan.last_tag = plan.last_tag.max(floor);
         }
         Ok(plan)
     }
@@ -2668,6 +2673,8 @@ impl Compaction {
         .map_err(|refusal| format!("transcript doesn't plan: {refusal:?}"))?;
         if let (Some(moved), None) = (&views.moved, window) {
             plan.last_tag = last_number_after(entries, moved);
+        } else if let Some(floor) = views.import_tag_floor {
+            plan.last_tag = plan.last_tag.max(floor);
         }
         Ok((
             plan,

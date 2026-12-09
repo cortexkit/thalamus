@@ -28,6 +28,7 @@ impl Reseed<'_> {
         self,
         conn: &rusqlite::Connection,
         session_ref: &str,
+        imported: bool,
     ) -> rusqlite::Result<()> {
         // Repeat the rendered-number check inside the transaction: a shown number
         // cannot move even if another write was queued while we decided the omission.
@@ -41,7 +42,14 @@ impl Reseed<'_> {
                 "omission crosses a rendered part number".into(),
             ));
         }
-        seed_message_numbers(conn, session_ref, self.lineage, self.messages, true)?;
+        seed_message_numbers(
+            conn,
+            session_ref,
+            self.lineage,
+            self.messages,
+            true,
+            imported,
+        )?;
         Ok(())
     }
 }
@@ -181,4 +189,24 @@ pub(super) fn insert(
         }
     }
     Ok(())
+}
+
+/// Store imported omissions in the transaction that admits the session. A part not
+/// marked omitted may still belong to an unfinished reply, so leave it undecided.
+pub fn seed_omitted_parts(
+    tx: &rusqlite::Transaction<'_>,
+    session_ref: &str,
+    entries: &[cortexkit_role_compaction::read::Entry],
+) -> rusqlite::Result<()> {
+    let omitted: Vec<_> = entries
+        .iter()
+        .flat_map(|entry| {
+            entry
+                .parts
+                .iter()
+                .filter(|part| part.omitted)
+                .map(|part| (entry.mid.as_str(), part.id.as_str(), Decision::Omitted))
+        })
+        .collect();
+    insert(tx, session_ref, &omitted)
 }

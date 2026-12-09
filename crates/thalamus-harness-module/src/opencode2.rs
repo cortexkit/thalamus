@@ -101,6 +101,7 @@ fn starts_without_a_vault(root: &std::path::Path) -> bool {
         .any(|registered| root.starts_with(registered))
 }
 pub(crate) mod short_answer;
+pub(crate) mod split_parts;
 pub(crate) mod stored_media;
 #[cfg(feature = "test-support")]
 mod test_grants;
@@ -1702,6 +1703,9 @@ impl Opencode2Host {
         after: Option<&str>,
         mut budget: fetch_budget::Budget,
     ) -> Result<(Option<Held>, usize), ReadError> {
+        #[cfg(test)]
+        crate::runner::store::harness_content::check_history_read(native)
+            .map_err(|_| ReadError::TransportUnavailable)?;
         let client = self
             .client()
             .await
@@ -3548,6 +3552,8 @@ impl Host for Opencode2Host {
         _content: Option<&crate::runner::store::harness_content::ContentLocator>,
         cursor: Option<String>,
     ) -> Result<crate::runner::restored::HistoryPage, String> {
+        #[cfg(test)]
+        crate::runner::store::harness_content::check_history_read(native)?;
         let client = if self.idle.is_some() {
             self.content_client().await?
         } else {

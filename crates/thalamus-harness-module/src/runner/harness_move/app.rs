@@ -5,6 +5,7 @@ use super::{
 };
 use crate::{moved_view, runner::Binding};
 use base64::{engine::general_purpose::STANDARD, Engine};
+use rusqlite::OptionalExtension;
 use serde::Deserialize;
 use serde_json::json;
 use std::io::{Read, Seek, SeekFrom};
@@ -18,6 +19,7 @@ const PAGE_BYTES: u64 = 1024 * 1024;
 pub(crate) enum Route {
     Operator,
     Session(String),
+    Import,
 }
 
 pub(crate) fn admit(
@@ -32,11 +34,11 @@ pub(crate) fn admit(
         principal.is_some_and(crate::module_identity::is_prefrontal)
     };
     if allowed_module {
-        return binding
-            .filter(|binding| !binding.identity.session.is_empty())
-            .ok_or_else(|| Refusal::transient("open the old chat's session route and retry"))?
-            .session_ref()
-            .map(Route::Session);
+        return match binding.filter(|binding| !binding.identity.session.is_empty()) {
+            Some(binding) => binding.session_ref().map(Route::Session),
+            None if method == LIST_PAGE => Ok(Route::Import),
+            None => Err(open_move_route()),
+        };
     }
     // `list_page` is a compaction-runner route op: a caller other than the session's
     // provider gets that route's refusal (`cortexkit-role-compaction` contract, W2.5).
@@ -59,6 +61,10 @@ fn forbidden() -> Refusal {
         "this caller may not use this harness move operation",
         None,
     )
+}
+
+fn open_move_route() -> Refusal {
+    Refusal::transient("open the old chat's session route and retry")
 }
 
 #[derive(Deserialize)]
@@ -86,8 +92,25 @@ pub(crate) async fn serve_route(
     route: Route,
     bytes: &[u8],
 ) -> Result<Value, Refusal> {
-    let Route::Session(reference) = route else {
-        return super::serve_operator(runner, bytes).await;
+    let reference = match route {
+        Route::Operator => return super::serve_operator(runner, bytes).await,
+        Route::Session(reference) => reference,
+        Route::Import => {
+            let Body { method, params } = serde_json::from_slice(bytes).map_err(invalid)?;
+            if method != LIST_PAGE
+                || !params["list_id"]
+                    .as_str()
+                    .is_some_and(|id| id.starts_with("imp_"))
+            {
+                return Err(open_move_route());
+            }
+            let ListPage {
+                list_id,
+                offset,
+                limit,
+            } = serde_json::from_value(params).map_err(|_| Refusal::invalid("list_page"))?;
+            return runner.import_list_page(list_id, offset, limit).await;
+        }
     };
     let Body { method, mut params } = serde_json::from_slice(bytes).map_err(invalid)?;
     match method.as_str() {
@@ -198,6 +221,13 @@ impl Runner {
         reference: &str,
         page: ListPage,
     ) -> Result<Value, Refusal> {
+        if page.list_id.starts_with("imp_") {
+            return Err(Refusal::new(
+                "list_gone",
+                "import lists are served on the management surface",
+                None,
+            ));
+        }
         let _source = self.send_gate(reference).await;
         let session = self.session(reference)?;
         let not_permitted = crate::runner::compaction::not_permitted;
@@ -232,6 +262,48 @@ impl Runner {
         tokio::task::spawn_blocking(move || read_page(ready.list.open(&files.list)?, page, total))
             .await
             .map_err(unavailable)?
+    }
+
+    pub(in crate::runner) async fn import_list_page(
+        &self,
+        list_id: String,
+        offset: u64,
+        limit: u64,
+    ) -> Result<Value, Refusal> {
+        if !list_id.starts_with("imp_") {
+            return Err(open_move_route());
+        }
+        if limit == 0 {
+            return Err(Refusal::invalid("limit"));
+        }
+        let Some((path, total)) = self.store.read("", |tx| {
+            tx.tx
+                .query_row(
+                    "SELECT list_path, bytes FROM thalamus_import_installed WHERE list_id=?1",
+                    [&list_id],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            crate::sqlite_integer::read_u64(row, 1)?,
+                        ))
+                    },
+                )
+                .optional()
+        })?
+        else {
+            return Err(open_move_route());
+        };
+        tokio::task::spawn_blocking(move || {
+            let page = ListPage {
+                list_id,
+                offset,
+                limit,
+            };
+            let file = std::fs::File::open(path).map_err(unavailable)?;
+            read_page(file, page, total)
+        })
+        .await
+        .map_err(unavailable)?
     }
 
     async fn install_harness_move_view(

@@ -242,6 +242,75 @@ async fn pi_session_billing_refuses_taken_paths_without_spawning() {
     rig.close().await;
 }
 
+#[tokio::test]
+async fn pi_session_billing_accepts_only_the_staged_import_path() {
+    use crate::runner::host::{Launch, PrivateHostPaths};
+
+    let layout = Layout::new("demo");
+    let fixture = open_tests::fixture();
+    let mut binding = owner();
+    binding.identity.harness = "pi".into();
+    binding.identity.session = "ses_052216c3ef7e41bc8be3000000000001".into();
+    let reference = binding.session_ref().unwrap();
+    let native = "052216c3-ef7e-41bc-8be3-000000000001";
+    let folder = layout.root.join("work");
+    let sqlite = open_tests::sqlite(&fixture);
+    sqlite.with_conn_fenced(|tx| {
+        crate::runner_snapshot::stage_import(tx, &reference, "pi", &binding.identity.session, 1000).unwrap();
+        tx.execute("INSERT INTO thalamus_import_installed
+            (session_ref_new,harness,session,native_session,folder,list_id,list_path,entries_path,bytes,sha256,tag_floor,installed_at_ms,view_receipt)
+            VALUES (?1,'pi',?2,?2,?3,'imp_billing','list.json','entries.json',1,'digest',40,1000,'{}')",
+            rusqlite::params![reference,native,folder.to_str().unwrap()])?;
+        Ok(())
+    }).unwrap();
+    let endpoint = open_tests::restarted(&fixture);
+    let (runner, _) = open_tests::parts(&endpoint);
+    runner.set_harness_move_root(layout.data.clone());
+    let (_, stopped) = watch::channel(Halt::Run);
+    let supervisor = Supervisor::new(
+        Arc::new(settings(&layout, &layout.root, None)),
+        Arc::downgrade(&runner),
+        stopped,
+    );
+    let prepare = |key: &str| {
+        let paths = choose_paths(&layout.data, key).unwrap();
+        std::fs::write(&paths.session_file, format!("{}\n", json!({
+            "id":native,"type":"session","version":3,"cwd":folder,"timestamp":"2026-01-01T00:00:00Z"
+        }))).unwrap();
+        PrivateHostPaths {
+            holder_id: paths.host_id,
+            session_dir: paths.session_file.parent().unwrap().to_owned(),
+        }
+    };
+    let paths = prepare(&reference);
+    let wrong = prepare("ordinary");
+    let launch: Launch = serde_json::from_value(json!({
+        "session_ref":reference,"project_root":folder,"native_id":native,"open_id":uuid::Uuid::new_v4(),
+        "owner_session":binding.identity.session,"owner_principal":"prefrontal-core",
+    })).unwrap();
+    let mut ordinary = launch.clone();
+    ordinary.session_ref = "ordinary".into();
+    ordinary.native_id = None;
+    assert_eq!(
+        supervisor
+            .declare_session_root(&wrong, &ordinary)
+            .unwrap_err()
+            .reply()["error"],
+        "pi_session_path_taken"
+    );
+    assert_eq!(
+        supervisor
+            .declare_session_root(&wrong, &launch)
+            .unwrap_err()
+            .reply()["error"],
+        "pi_session_path_taken"
+    );
+    assert!(
+        supervisor.declare_session_root(&paths, &launch).is_ok(),
+        "a staged import must own its existing journal"
+    );
+}
+
 impl SessionRig {
     fn new() -> Self {
         crate::holder_launch::image().expect("holder image");

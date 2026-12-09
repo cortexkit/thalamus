@@ -368,6 +368,9 @@ impl Endpoint {
         let Some(ContentLocator::Pi { file, session }) = record.content else {
             return Err("journal_unknown");
         };
+        #[cfg(test)]
+        crate::runner::store::harness_content::check_history_read(&session)
+            .map_err(|_| "journal_read_forbidden")?;
         #[cfg(any(unix, windows))]
         if record
             .launch

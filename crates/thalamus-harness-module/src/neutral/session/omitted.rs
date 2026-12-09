@@ -150,7 +150,9 @@ impl Compaction {
             .highest_number(session_ref)
             .map_err(|error| error.to_string())?
             .unwrap_or(0);
-        let mut previous = base.map_or(0, |base| base.checkpoint);
+        let views = self.views(session_ref)?;
+        let tag_floor = views.import_tag_floor.unwrap_or(0);
+        let mut previous = base.map_or(tag_floor, |base| base.checkpoint);
         let mut decisions = Vec::new();
         let mut changed_from: Option<u64> = None;
         let mut renumber_from = None;
@@ -220,8 +222,7 @@ impl Compaction {
             match base {
                 Some(base) => crate::neutral::number(base.checkpoint, entries),
                 None => {
-                    let moved = self.moved(session_ref)?;
-                    crate::neutral::number_session(entries, moved.as_ref());
+                    crate::neutral::number_session_from(entries, views.moved.as_ref(), tag_floor)
                 }
             }
         }

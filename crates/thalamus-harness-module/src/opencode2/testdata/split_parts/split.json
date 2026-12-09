@@ -1,0 +1,71 @@
+{
+  "info": "{\"cost\":0,\"id\":\"ses_00000000000000000000000000000001\",\"location\":{\"directory\":\"/fixture/open-code\"},\"model\":{\"id\":\"probe\",\"providerID\":\"probe\",\"variant\":\"default\"},\"outcome\":\"succeeded\",\"projectID\":\"687cdaee4207cd48095e945e360e362e8f31a8cb\",\"time\":{\"busy\":1796746459475,\"created\":1796746458590,\"idle\":1796746459650,\"updated\":1796746458590},\"title\":\"Split parts fixture\",\"tokens\":{\"cache\":{\"read\":0,\"write\":0},\"input\":40,\"output\":4,\"reasoning\":0}}",
+  "session_message": [
+    {
+      "seq": 4,
+      "id": "msg_2566f366e001eg4xVxxSPYCqx1",
+      "type": "user",
+      "data": "{\"time\":{\"created\":1796746459496},\"text\":\"Read /dev/null, then write a short greeting.\"}"
+    },
+    {
+      "seq": 5,
+      "id": "msg_2566f3975001cSCko718BKm0ET",
+      "type": "assistant",
+      "data": "{\"time\":{\"created\":1796746459519,\"firstToken\":1796746459547,\"streamed\":1796746459572,\"completed\":1796746459580},\"agent\":\"build\",\"model\":{\"id\":\"probe\",\"providerID\":\"probe\",\"variant\":\"default\"},\"content\":[],\"finish\":\"tool-calls\",\"rawFinish\":\"tool_calls\",\"cost\":0,\"tokens\":{\"input\":20,\"output\":2,\"reasoning\":0,\"cache\":{\"read\":0,\"write\":0}}}"
+    },
+    {
+      "seq": 15,
+      "id": "msg_2566f39ce001gWbA4al5enG7BY",
+      "type": "assistant",
+      "data": "{\"time\":{\"created\":1796746459607,\"firstToken\":1796746459624,\"streamed\":1796746459640,\"completed\":1796746459642},\"agent\":\"build\",\"model\":{\"id\":\"probe\",\"providerID\":\"probe\",\"variant\":\"default\"},\"content\":[],\"finish\":\"stop\",\"rawFinish\":\"stop\",\"cost\":0,\"tokens\":{\"input\":20,\"output\":2,\"reasoning\":0,\"cache\":{\"read\":0,\"write\":0}}}"
+    },
+    {
+      "seq": 23,
+      "id": "msg_2566f3a02001PAGkPuDU4hjybc",
+      "type": "idle",
+      "data": "{\"time\":{\"created\":1796746459650},\"outcome\":\"succeeded\"}"
+    }
+  ],
+  "session_part": [
+    {
+      "message_id": "msg_2566f3975001cSCko718BKm0ET",
+      "session_id": "ses_00000000000000000000000000000001",
+      "ordinal": 0,
+      "type": "text",
+      "call_id": null,
+      "time_created": 1796746459551,
+      "time_updated": 1796746459569,
+      "data": "{\"type\":\"text\",\"text\":\"Let me read a file.\"}"
+    },
+    {
+      "message_id": "msg_2566f3975001cSCko718BKm0ET",
+      "session_id": "ses_00000000000000000000000000000001",
+      "ordinal": 1,
+      "type": "tool",
+      "call_id": "call_fixture_read",
+      "time_created": 1796746459556,
+      "time_updated": 1796746459576,
+      "data": "{\"type\":\"tool\",\"id\":\"call_fixture_read\",\"name\":\"read\",\"executed\":false,\"state\":{\"status\":\"error\",\"input\":{\"filePath\":\"/dev/null\"},\"error\":{\"type\":\"tool.execution\",\"message\":\"Invalid arguments for tool \\\"read\\\":\\n- path: Missing key\\n\\nArguments provided:\\n{\\n  \\\"filePath\\\": \\\"/dev/null\\\"\\n}\\n\\nUpdate the arguments and call the tool again.\"}},\"time\":{\"created\":1796746459556,\"ran\":1796746459564,\"completed\":1796746459576}}"
+    },
+    {
+      "message_id": "msg_2566f39ce001gWbA4al5enG7BY",
+      "session_id": "ses_00000000000000000000000000000001",
+      "ordinal": 0,
+      "type": "reasoning",
+      "call_id": null,
+      "time_created": 1796746459627,
+      "time_updated": 1796746459634,
+      "data": "{\"type\":\"reasoning\",\"text\":\"A short greeting\",\"native\":{\"reasoningField\":\"reasoning_content\"},\"time\":{\"created\":1796746459627,\"completed\":1796746459634}}"
+    },
+    {
+      "message_id": "msg_2566f39ce001gWbA4al5enG7BY",
+      "session_id": "ses_00000000000000000000000000000001",
+      "ordinal": 1,
+      "type": "text",
+      "call_id": null,
+      "time_created": 1796746459631,
+      "time_updated": 1796746459638,
+      "data": "{\"type\":\"text\",\"text\":\"Hello,  world! ☀\\n\"}"
+    }
+  ]
+}

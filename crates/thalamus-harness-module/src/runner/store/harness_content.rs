@@ -18,6 +18,49 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+#[cfg(test)]
+static BLOCKED_HISTORY: std::sync::LazyLock<Mutex<HashMap<String, usize>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// A test can forbid module-side host history reads for one native session.
+#[cfg(test)]
+pub(crate) struct HistoryReadGuard(String);
+
+#[cfg(test)]
+impl HistoryReadGuard {
+    pub(crate) fn arm(native: &str) -> Self {
+        assert!(BLOCKED_HISTORY
+            .lock()
+            .unwrap()
+            .insert(native.into(), 0)
+            .is_none());
+        Self(native.into())
+    }
+}
+
+#[cfg(test)]
+impl Drop for HistoryReadGuard {
+    fn drop(&mut self) {
+        let attempted = BLOCKED_HISTORY.lock().unwrap().remove(&self.0).unwrap();
+        if !std::thread::panicking() {
+            assert_eq!(
+                attempted, 0,
+                "host history reads during admission: {}",
+                self.0
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn check_history_read(native: &str) -> Result<(), String> {
+    if let Some(attempted) = BLOCKED_HISTORY.lock().unwrap().get_mut(native) {
+        *attempted += 1;
+        return Err(format!("test forbids a host history read for {native}"));
+    }
+    Ok(())
+}
+
 /// Where one session's messages live in its harness's store.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "harness", rename_all = "snake_case", deny_unknown_fields)]
@@ -712,6 +755,8 @@ impl BodyCache {
 /// reader's kept rows together stay within [`KEPT_WINDOWS_HEAP_BYTES`] ([`PiKept`]).
 struct PiJournal {
     journal: Mutex<thalamus_harness_pi::content::Journal>,
+    #[cfg(test)]
+    native: String,
     /// This reader's place in [`PI_KEPT`].
     id: u64,
 }
@@ -726,6 +771,8 @@ pub(crate) fn pi_journal(file: &std::path::Path, session: &str) -> Arc<dyn Harne
 fn pi_reader(file: &std::path::Path, session: &str) -> Arc<PiJournal> {
     Arc::new_cyclic(|reader: &std::sync::Weak<PiJournal>| PiJournal {
         journal: Mutex::new(thalamus_harness_pi::content::Journal::new(file, session)),
+        #[cfg(test)]
+        native: session.to_owned(),
         id: PI_KEPT
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -879,6 +926,10 @@ impl HarnessContent for PiJournal {
 
     fn messages(&self, mids: &[&str]) -> Result<HashMap<String, Value>, String> {
         use cortexkit_role_llm_runner::serializer_profile::{pi_served_body, PiEdit};
+        #[cfg(test)]
+        if !mids.is_empty() {
+            check_history_read(&self.native)?;
+        }
         let found = self
             .journal
             .lock()
@@ -909,6 +960,8 @@ impl PiJournal {
     /// `total` bytes together ([`PiKept`]). The journal is read on the calling thread.
     fn read_within(&self, after: Option<&str>, total: usize) -> Result<Option<Vec<Row>>, String> {
         use cortexkit_role_llm_runner::serializer_profile::{pi_served_body, PiEdit};
+        #[cfg(test)]
+        check_history_read(&self.native)?;
         let serve = |mut entry: Value, last_edit: Option<&Value>| {
             let message = matches!(
                 entry["type"].as_str(),

@@ -1,0 +1,546 @@
+use super::{
+    host_unavailable, internal, not_found, source_changed, unreadable, unsupported, CapturedRows,
+    ListPart, MoveHosts, PartList, Refusal, Snapshot,
+};
+use crate::{
+    agent_streams::records::record, host_db, neutral::opencode2::omitted, runner::import::list,
+};
+use cortexkit_role_compaction::{part::Seal, read::Entry};
+use rusqlite::{params, Connection, OptionalExtension, Row};
+use serde::Serialize;
+use serde_json::{json, Value};
+use std::{
+    collections::{HashMap, HashSet},
+    fs::File,
+    io::{BufWriter, ErrorKind, Write},
+    path::{Path, PathBuf},
+};
+
+pub(super) fn resolve(location: &Path, root: &Path) -> Result<PathBuf, Refusal> {
+    let path = location
+        .canonicalize()
+        .map_err(|error| match error.kind() {
+            ErrorKind::NotFound => not_found(),
+            _ => host_unavailable(error),
+        })?;
+    if list::opencode2::is_own_database(&path, root) {
+        return Err(not_found());
+    }
+    Ok(path)
+}
+
+#[derive(PartialEq, Serialize)]
+struct Fingerprint {
+    version: Option<String>,
+    updated: i64,
+    messages: i64,
+    seq: Option<i64>,
+    last_message_update: Option<i64>,
+    parts: i64,
+    last_part_update: Option<i64>,
+}
+
+fn header(conn: &Connection, native: &str) -> rusqlite::Result<Option<(Option<String>, i64)>> {
+    conn.query_row(
+        "SELECT version, time_updated FROM session_v2 WHERE id=?1 AND parent_id IS NULL",
+        [native],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )
+    .optional()
+}
+
+fn fingerprint(
+    conn: &Connection,
+    native: &str,
+    (version, updated): (Option<String>, i64),
+) -> rusqlite::Result<Fingerprint> {
+    let (messages, seq, last_message_update) = conn.query_row(
+        "SELECT COUNT(*), MAX(seq), MAX(time_updated) FROM session_message WHERE session_id=?1",
+        [native],
+        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+    )?;
+    let (parts, last_part_update) = conn.query_row(
+        "SELECT COUNT(*), MAX(time_updated) FROM session_part WHERE session_id=?1",
+        [native],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    Ok(Fingerprint {
+        version,
+        updated,
+        messages,
+        seq,
+        last_message_update,
+        parts,
+        last_part_update,
+    })
+}
+
+pub(super) fn snapshot(
+    hosts: &dyn MoveHosts,
+    location: &Path,
+    root: &Path,
+    native: &str,
+    image: &Path,
+) -> Result<Snapshot, Refusal> {
+    let path = resolve(location, root)?;
+    let (folder, rows, expected) = host_db::open_readonly(&path)
+        .map_err(read_error)?
+        .read(|conn| Ok(capture(conn, hosts, native, image)))
+        .map_err(read_error)??;
+    let (location, root, native) = (location.to_owned(), root.to_owned(), native.to_owned());
+    let check = move || {
+        if resolve(&location, &root).map_err(|_| source_changed())? != path {
+            return Err(source_changed());
+        }
+        let current = host_db::open_readonly(&path)
+            .map_err(read_error)?
+            .read(|conn| {
+                let tx = conn.unchecked_transaction()?;
+                Ok(header(&tx, &native)?
+                    .map(|row| fingerprint(&tx, &native, row))
+                    .transpose()?)
+            })
+            .map_err(read_error)?;
+        if current.as_ref() != Some(&expected) {
+            return Err(source_changed());
+        }
+        serde_json::to_value(expected).map_err(internal)
+    };
+    Ok(Snapshot {
+        folder,
+        rows,
+        check: Box::new(check),
+    })
+}
+
+fn read_error(error: crate::Error) -> Refusal {
+    if error.to_string() == "database_read_busy" {
+        source_changed()
+    } else {
+        host_unavailable(error)
+    }
+}
+
+fn capture(
+    conn: &Connection,
+    hosts: &dyn MoveHosts,
+    native: &str,
+    image: &Path,
+) -> Result<(String, CapturedRows, Fingerprint), Refusal> {
+    let tx = conn.unchecked_transaction().map_err(host_unavailable)?;
+    let row = header(&tx, native)
+        .map_err(host_unavailable)?
+        .ok_or_else(not_found)?;
+    list::classify_opencode2(row.0.as_deref()).map_err(unsupported)?;
+    let stamp = fingerprint(&tx, native, row).map_err(host_unavailable)?;
+    let (folder, info) = tx
+        .query_row("SELECT * FROM session_v2 WHERE id=?1", [native], info)
+        .map_err(host_unavailable)?;
+    let mut out = BufWriter::new(File::create_new(image).map_err(internal)?);
+    out.write_all(b"{\"info\":").map_err(internal)?;
+    serde_json::to_writer(&mut out, &info).map_err(internal)?;
+    out.write_all(b",\"messages\":[").map_err(internal)?;
+    let mut source = Source {
+        split_ordinals: HashMap::new(),
+        model: info["model"].clone(),
+        modern_attachments: stamp
+            .version
+            .as_deref()
+            .and_then(|version| version.strip_prefix("2.4."))
+            .and_then(|patch| patch.parse::<u64>().ok())
+            .is_some_and(|patch| patch >= 6),
+    };
+    let values = messages(&tx, hosts, native, &mut out, &mut source.split_ordinals)?;
+    out.write_all(b"],\"location\":").map_err(internal)?;
+    serde_json::to_writer(&mut out, &json!({"directory": folder})).map_err(internal)?;
+    out.write_all(b"}").map_err(internal)?;
+    out.flush().map_err(internal)?;
+    out.get_ref().sync_all().map_err(internal)?;
+    Ok((
+        folder,
+        CapturedRows {
+            values,
+            opencode: Some(source),
+        },
+        stamp,
+    ))
+}
+
+fn messages(
+    conn: &Connection,
+    hosts: &dyn MoveHosts,
+    native: &str,
+    out: &mut impl Write,
+    split_ordinals: &mut HashMap<String, Vec<u64>>,
+) -> Result<Vec<Value>, Refusal> {
+    let mut page = conn
+        .prepare(
+            "SELECT id, type, seq, data FROM session_message
+         WHERE session_id=?1 AND seq>?2 ORDER BY seq LIMIT 128",
+        )
+        .map_err(host_unavailable)?;
+    let mut parts = conn
+        .prepare(
+            "SELECT ordinal, data FROM session_part WHERE session_id=?1 AND message_id=?2 ORDER BY ordinal",
+        )
+        .map_err(host_unavailable)?;
+    let mut rows = Vec::new();
+    let mut after = i64::MIN;
+    loop {
+        let mut batch = page
+            .query(params![native, after])
+            .map_err(host_unavailable)?;
+        let mut seen = 0;
+        while let Some(row) = batch.next().map_err(host_unavailable)? {
+            let id: String = row.get(0).map_err(host_unavailable)?;
+            let kind: String = row.get(1).map_err(host_unavailable)?;
+            after = row.get(2).map_err(host_unavailable)?;
+            let data: String = row.get(3).map_err(host_unavailable)?;
+            let parts = parts
+                .query_map(params![native, id], |row| {
+                    Ok((
+                        crate::sqlite_integer::read_u64(row, 0)?,
+                        row.get::<_, String>(1)?,
+                    ))
+                })
+                .and_then(Iterator::collect::<rusqlite::Result<Vec<_>>>)
+                .map_err(host_unavailable)?;
+            let (ordinals, parts): (Vec<_>, Vec<_>) = parts.into_iter().unzip();
+            if !ordinals.is_empty() {
+                split_ordinals.insert(id.clone(), ordinals);
+            }
+            // Build the message as OpenCode's public shape from the stored `data` text
+            // spliced in byte for byte (`agent_streams::records::record`), not from a parsed
+            // and re-encoded copy: re-encoding could change number or key formatting, and
+            // the destination must hold the exact bytes the source chat stored.
+            let message = String::from_utf8(record(&id, &kind, &data)).map_err(internal)?;
+            let hydrated = hosts
+                .hydrate_opencode(&message, &parts)
+                .map_err(|_| unreadable(Some(id.clone())))?;
+            let value: Value = serde_json::from_str(&hydrated).map_err(|_| unreadable(Some(id)))?;
+            if !rows.is_empty() {
+                out.write_all(b",").map_err(internal)?;
+            }
+            out.write_all(hydrated.as_bytes()).map_err(internal)?;
+            rows.push(value);
+            seen += 1;
+        }
+        if seen < 128 {
+            return Ok(rows);
+        }
+    }
+}
+
+pub(super) struct Source {
+    // Hydration preserves order but not the SQLite ordinal itself.
+    split_ordinals: HashMap<String, Vec<u64>>,
+    model: Value,
+    modern_attachments: bool,
+}
+
+impl Source {
+    pub(super) fn replay_models<'a>(&'a self, rows: &'a [Value]) -> Vec<&'a Value> {
+        // The next stored assistant reply normally identifies the model that first
+        // replayed a row. At the end of the chat only the selected model is known.
+        let mut next_model = &self.model;
+        let mut models: Vec<_> = rows
+            .iter()
+            .rev()
+            .map(|row| {
+                let model = next_model;
+                if row["type"] == "assistant" && row["model"].is_object() {
+                    next_model = &row["model"];
+                }
+                model
+            })
+            .collect();
+        models.reverse();
+        models
+    }
+
+    pub(super) fn parts(
+        &self,
+        row: &Value,
+        entry: &Entry,
+        model: &Value,
+    ) -> Result<PartList, Refusal> {
+        let bad_part = || unreadable(Some(entry.mid.clone()));
+        let (host_count, draft_count, kept) = match row["type"].as_str() {
+            Some("assistant") => {
+                let items = array(&row["content"]);
+                let (draft, count) = assistant_draft(row, items, model);
+                let ordinals = self.split_ordinals.get(&entry.mid);
+                let kept = entry
+                    .parts
+                    .iter()
+                    .map(|part| {
+                        let index = part.id.parse::<usize>().map_err(|_| bad_part())?;
+                        let position = *draft.get(index).ok_or_else(bad_part)?;
+                        let native = ordinals
+                            .map_or(Some(index as u64), |ordinals| ordinals.get(index).copied())
+                            .ok_or_else(bad_part)?;
+                        let descriptor = ListPart::new(
+                            &entry.mid,
+                            native,
+                            position,
+                            part,
+                            part.seal == Seal::Signed,
+                            items[index]["type"].as_str().unwrap_or_default(),
+                        );
+                        Ok((position, descriptor))
+                    })
+                    .collect::<Result<_, Refusal>>()?;
+                (items.len(), count, kept)
+            }
+            Some("user") => {
+                let (draft, count) = user_draft(row, self.modern_attachments);
+                let kept = entry
+                    .parts
+                    .iter()
+                    .map(|part| {
+                        let &(native, position) = draft.get(&part.id).ok_or_else(bad_part)?;
+                        Ok((
+                            position,
+                            ListPart::new(&entry.mid, native, position, part, false, "text"),
+                        ))
+                    })
+                    .collect::<Result<_, Refusal>>()?;
+                (draft.len(), count, kept)
+            }
+            _ => {
+                // Other mapped rows carry at most one text part. System messages
+                // in the draft have no message id on which to hang an old tag.
+                let draft_count = if row["type"] == "system" {
+                    0
+                } else {
+                    entry.parts.len()
+                };
+                let host_count = entry.parts.len().max(usize::from(row["text"].is_string()));
+                let kept = entry
+                    .parts
+                    .iter()
+                    .enumerate()
+                    .map(|(index, part)| {
+                        let native = index as u64;
+                        let position = (index < draft_count).then_some(native);
+                        (
+                            position,
+                            ListPart::new(&entry.mid, native, position, part, false, "text"),
+                        )
+                    })
+                    .collect();
+                (host_count, draft_count, kept)
+            }
+        };
+        Ok(PartList {
+            host_count,
+            draft_count,
+            kept,
+        })
+    }
+}
+
+fn array(value: &Value) -> &[Value] {
+    value.as_array().map_or(&[], Vec::as_slice)
+}
+
+fn assistant_draft(row: &Value, items: &[Value], model: &Value) -> (Vec<Option<u64>>, usize) {
+    // The host reads message.error and message.finish for cut replies. Older
+    // releases also considered a timed reasoning item with no completion interrupted.
+    // A row carries no version for the request that first replayed it.
+    if omitted::cut(row)
+        || items.iter().any(|item| {
+            item["type"] == "reasoning"
+                && item["time"].is_object()
+                && item["time"]["completed"].is_null()
+        })
+    {
+        return (vec![None; items.len()], 0);
+    }
+    let same_model = model.is_object()
+        && row["model"]["providerID"] == model["providerID"]
+        && row["model"]["id"] == model["id"];
+    let mut count = 0;
+    let positions = items
+        .iter()
+        .map(|item| {
+            let text = item["text"].as_str().unwrap_or_default();
+            let present = match item["type"].as_str() {
+                Some("text") => !text.is_empty(),
+                Some("reasoning") => !text.is_empty() || (same_model && item["native"].is_object()),
+                // Tool results are folded into their calls when counting old tags.
+                Some("tool") => true,
+                _ => false,
+            };
+            present.then(|| {
+                let position = count as u64;
+                count += 1;
+                position
+            })
+        })
+        .collect();
+    (positions, count)
+}
+
+type DraftSlots = HashMap<String, (u64, Option<u64>)>;
+
+fn user_draft(row: &Value, modern_attachments: bool) -> (DraftSlots, usize) {
+    let files = array(&row["files"]);
+    // These parts can add draft positions in newer releases. The source session's
+    // version cannot establish which draft first carried any part of the row.
+    let unresolved = modern_attachments
+        && files.iter().any(|file| {
+            let mime = file["mime"].as_str().unwrap_or_default();
+            audio_video(mime)
+                || ((image(mime) || mime == "application/pdf")
+                    && inline(file)
+                    && file["mention"]["text"]
+                        .as_str()
+                        .is_some_and(|text| text.starts_with('@')))
+        });
+    let mut slots = HashMap::new();
+    let mut count = 0;
+    let mut slot = |key, width| {
+        let native = slots.len() as u64;
+        // For a labelled file the last slot is the media, after the draft-only label.
+        count += width;
+        let position = (!unresolved && width > 0).then(|| (count - 1) as u64);
+        slots.insert(key, (native, position));
+    };
+    for (index, skill) in array(&row["skills"]).iter().enumerate() {
+        slot(
+            format!("skill:{index}"),
+            usize::from(skill["text"].is_string()),
+        );
+    }
+    if let Some(text) = row["text"].as_str() {
+        slot("text".into(), usize::from(!text.is_empty()));
+    }
+
+    let mut seen = HashSet::new();
+    for (index, file) in files.iter().enumerate() {
+        let mime = file["mime"].as_str().unwrap_or_default();
+        let name = file["name"].as_str();
+        let mention = file["mention"]["text"]
+            .as_str()
+            .filter(|text| !text.is_empty());
+        let width = match mime {
+            "text/plain" | "application/x-directory" => 1,
+            _ if image(mime) || mime == "application/pdf" => {
+                let dedup = if modern_attachments {
+                    inline(file)
+                } else {
+                    inline(file) && image(mime)
+                };
+                if dedup
+                    && mention.is_some()
+                    && !seen.insert((
+                        mime,
+                        name,
+                        file["description"].as_str(),
+                        mention,
+                        file["data"].as_str(),
+                    ))
+                {
+                    0
+                } else {
+                    let label = file["source"]["type"] == "uri"
+                        && file["source"]["uri"].as_str().is_some_and(|uri| {
+                            uri.get(..5)
+                                .is_some_and(|scheme| scheme.eq_ignore_ascii_case("file:"))
+                        });
+                    1 + usize::from(label)
+                }
+            }
+            _ => 0,
+        };
+        slot(format!("file:{index}"), width);
+    }
+    (slots, count)
+}
+
+fn inline(file: &Value) -> bool {
+    file["source"]["type"] == "inline"
+}
+
+fn image(mime: &str) -> bool {
+    matches!(
+        mime,
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+    )
+}
+
+fn audio_video(mime: &str) -> bool {
+    matches!(
+        mime,
+        "audio/wav"
+            | "audio/mpeg"
+            | "audio/aiff"
+            | "audio/aac"
+            | "audio/ogg"
+            | "audio/flac"
+            | "audio/mp4"
+            | "video/mp4"
+            | "video/mpeg"
+            | "video/quicktime"
+            | "video/x-msvideo"
+            | "video/x-flv"
+            | "video/webm"
+            | "video/x-ms-wmv"
+            | "video/3gpp"
+    )
+}
+
+// session_v2 stores typed columns, unlike the stored JSON of messages and parts.
+// The source chat's session information, rendered from its `session_v2` columns in the
+// public JSON shape OpenCode's session import route takes for the new chat.
+fn info(row: &Row<'_>) -> rusqlite::Result<(String, Value)> {
+    let folder = row
+        .get::<_, Option<String>>("directory")?
+        .unwrap_or_default();
+    let mut info = json!({
+        "id": row.get::<_, String>("id")?,
+        "projectID": row.get::<_, String>("project_id")?,
+        "location": { "directory": folder },
+        "time": { "created": row.get::<_, i64>("time_created")?, "updated": row.get::<_, i64>("time_updated")? },
+        "cost": row.get::<_, f64>("cost")?,
+        "tokens": {
+            "input": row.get::<_, i64>("tokens_input")?,
+            "output": row.get::<_, i64>("tokens_output")?,
+            "reasoning": row.get::<_, i64>("tokens_reasoning")?,
+            "cache": { "read": row.get::<_, i64>("tokens_cache_read")?, "write": row.get::<_, i64>("tokens_cache_write")? }
+        }
+    });
+    for (field, column) in [
+        ("title", "title"),
+        ("agent", "agent"),
+        ("outcome", "idle_outcome"),
+    ] {
+        if let Some(value) = row.get::<_, Option<String>>(column)? {
+            info[field] = json!(value);
+        }
+    }
+    for (field, column) in [
+        ("model", "model"),
+        ("metadata", "metadata"),
+        ("revert", "revert"),
+        ("permission", "permission"),
+    ] {
+        if let Some(value) = row.get::<_, Option<String>>(column)? {
+            info[field] = serde_json::from_str(&value).map_err(super::sql_error)?;
+        }
+    }
+    for (field, column) in [
+        ("busy", "time_busy"),
+        ("idle", "time_idle"),
+        ("viewed", "time_viewed"),
+        ("compacting", "time_compacting"),
+        ("archived", "time_archived"),
+        ("suspended", "time_suspended"),
+    ] {
+        if let Some(value) = row.get::<_, Option<i64>>(column)? {
+            info["time"][field] = json!(value);
+        }
+    }
+    Ok((folder, info))
+}

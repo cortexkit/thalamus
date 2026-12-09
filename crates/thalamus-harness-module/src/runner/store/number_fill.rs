@@ -90,6 +90,9 @@ pub(crate) enum Next {
 /// One message the fill counted: its ordinal, id, and numbers.
 pub(crate) type Counted = (u64, String, Numbers);
 
+#[cfg(test)]
+mod import_tests;
+
 impl Tx<'_> {
     /// The session's fill state, as stored.
     pub(crate) fn number_fill_state(&self) -> rusqlite::Result<Option<FillState>> {
@@ -232,6 +235,15 @@ impl Tx<'_> {
         lineage: &str,
         moved: Option<(&str, u64)>,
     ) -> rusqlite::Result<Next> {
+        self.number_fill_next_from(lineage, moved, 0)
+    }
+
+    pub(crate) fn number_fill_next_from(
+        &self,
+        lineage: &str,
+        moved: Option<(&str, u64)>,
+        tag_floor: u64,
+    ) -> rusqlite::Result<Next> {
         let mut state = self.number_fill_on(lineage)?;
         let Some(first) = self.first_entry_ordinal(lineage)? else {
             return Ok(Next::Idle);
@@ -246,7 +258,7 @@ impl Tx<'_> {
         let (bottom, expected) = match (moved, cut) {
             (Some((_, checkpoint)), Some(cut)) => (cut + 1, checkpoint + 1),
             (Some((_, checkpoint)), None) => (first, checkpoint + 1),
-            (None, _) => (first, 1),
+            (None, _) => (first, tag_floor + 1),
         };
         let stretches = self.numbers_unknown(lineage)?;
         // A session an earlier build marked `unfillable` had the rows of its walk deleted
@@ -328,7 +340,7 @@ impl Tx<'_> {
         }
         let moved_unknown = stretches.iter().any(|stretch| stretch.kind == Kind::Moved);
         if let Some(cut) = cut.filter(|_| !moved_unknown) {
-            let (mut at, mut high) = state.forward.unwrap_or((first - 1, 0));
+            let (mut at, mut high) = state.forward.unwrap_or((first - 1, tag_floor));
             let mut looked = 0;
             while at < cut {
                 if looked == SCAN {
@@ -470,11 +482,14 @@ impl Tx<'_> {
         Ok(true)
     }
 
-    fn put_counted(&self, counted: &[Counted]) -> rusqlite::Result<()> {
+    fn put_counted(&self, counted: &[Counted]) -> rusqlite::Result<Option<u64>> {
         let mut put = self.tx.prepare_cached(
             "INSERT OR REPLACE INTO harness_runner_message_numbers(session_ref,ordinal,mid,low,high) VALUES (?1,?2,?3,?4,?5)",
         )?;
+        let mut high = None;
         for (ordinal, mid, numbers) in counted {
+            let numbers = self.imported_message_numbers(mid)?.unwrap_or(*numbers);
+            high = numbers.map(|(_, high)| high).or(high);
             put.execute(params![
                 self.session_ref,
                 sql_i64(*ordinal)?,
@@ -483,7 +498,7 @@ impl Tx<'_> {
                 optional_sql_i64(numbers.map(|(_, high)| high))?
             ])?;
         }
-        Ok(())
+        Ok(high)
     }
 
     /// Store the rows of a step down ([`Next::Down`]): `counted`, oldest first, numbered
@@ -535,12 +550,7 @@ impl Tx<'_> {
         if !standing || !self.fill_still_holds(lineage, counted)? {
             return Ok(false);
         }
-        self.put_counted(counted)?;
-        let high = counted
-            .iter()
-            .filter_map(|(_, _, numbers)| numbers.map(|(_, high)| high))
-            .next_back()
-            .unwrap_or(after);
+        let high = self.put_counted(counted)?.unwrap_or(after);
         state.forward = Some((newest.0, high));
         self.put_number_fill_state(&state)?;
         Ok(true)

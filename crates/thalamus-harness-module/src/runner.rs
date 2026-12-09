@@ -41,6 +41,7 @@ mod events;
 pub mod export;
 mod forget_sessions;
 pub(crate) mod harness_move;
+pub(crate) mod import;
 pub(crate) mod shutdown_tools;
 // Fork answers on hosts that declare the llm-runner `fork_answer` capability.
 pub(crate) mod answers;
@@ -2019,7 +2020,8 @@ pub struct Runner {
     move_cover: std::sync::OnceLock<crate::agent_streams::producer::Cover>,
     move_receiver: std::sync::OnceLock<crate::agent_data::receive::Receiver>,
     harness_move_root: std::sync::OnceLock<std::path::PathBuf>,
-    move_hosts: Box<dyn move_hosts::MoveHosts>,
+    import_gate: Arc<Mutex<std::collections::HashSet<String>>>,
+    move_hosts: Arc<dyn move_hosts::MoveHosts>,
     pi_move_versions: Mutex<BTreeMap<String, (String, String)>>,
     /// Sessions whose recorded scope moved since their tool lane was frozen
     /// ([`Runner::rescoped`]).
@@ -2310,6 +2312,13 @@ impl Runner {
             || OPS_PI.contains(&method)
             || compaction::COMPACTION_RUNNER_OPS.contains(&method)
     }
+
+    pub(crate) fn serves_route_method(&self, harness: &str, session: &str, method: &str) -> bool {
+        self.serves_method(harness, method)
+            || (harness == host::PI
+                && method == HOST_START_EXTENSION
+                && self.store.has_import(&route_session_ref(harness, session)))
+    }
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn build(
         store: Arc<cortexkit_store::SqliteStore>,
@@ -2405,7 +2414,8 @@ impl Runner {
             move_cover: Default::default(),
             move_receiver: Default::default(),
             harness_move_root: Default::default(),
-            move_hosts,
+            import_gate: Default::default(),
+            move_hosts: move_hosts.into(),
             pi_move_versions: Default::default(),
             rescoped: Default::default(),
             effort_catalog: Default::default(),
@@ -3019,8 +3029,19 @@ impl Runner {
                 .dispatch_method_boxed(binding, method, params, deadline, provider_notice)
                 .await;
         }
-        if !self.serves_method(binding.harness(), method) {
+        if !self.serves_route_method(binding.harness(), &binding.identity.session, method) {
             return Err(self.unserved_method(binding, method)?);
+        }
+        if matches!(
+            method,
+            ops::SESSION_SEND | HOST_START_EXTENSION | ops::SESSION_ADOPT
+        ) {
+            if let Some(imported) = self.unadopted_import(&binding.session_ref()?)? {
+                if method == ops::SESSION_SEND {
+                    return Err(import::admission::session_moving());
+                }
+                imported.check_owner_and_view(binding)?;
+            }
         }
         // Release uses the session's first starter, not a grant from the enclosing
         // scope. The release transaction checks that owner under the session lock.

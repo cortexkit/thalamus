@@ -57,7 +57,7 @@ const AGENT_DATA_MIGRATIONS: &[Migration] = &[Migration {
 
 pub(crate) const LEGACY_LEDGER: &str = "harness_ledger";
 
-pub(crate) const CHAINS: [(&str, &[Migration]); 11] = [
+pub(crate) const CHAINS: [(&str, &[Migration]); 12] = [
     (
         thalamus_high_water::NAMESPACE,
         thalamus_high_water::MIGRATIONS,
@@ -78,6 +78,7 @@ pub(crate) const CHAINS: [(&str, &[Migration]); 11] = [
         "thalamus_delivery_session_index",
         DELIVERY_SESSION_INDEX_MIGRATIONS,
     ),
+    ("thalamus_import", crate::runner::import::MIGRATIONS),
 ];
 
 pub(crate) fn migrate(store: &SqliteStore) -> Result<(), VerifyError> {

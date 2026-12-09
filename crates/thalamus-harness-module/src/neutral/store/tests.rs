@@ -9,6 +9,128 @@ fn open() -> (tempfile::TempDir, CompactionStore) {
     (dir, CompactionStore::open(store).unwrap())
 }
 
+#[test]
+fn a_missing_number_floor_is_restored_on_open_before_loading_views() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _ledger) = crate::tests::open(&dir.path().join("store.db"));
+    let previous = CompactionStore::open(store.clone()).unwrap();
+    previous.put("ordinary", &Stored::default()).unwrap();
+    let mut admitted = Stored::default();
+    Arc::make_mut(&mut admitted.views).import_tag_floor = Some(8);
+    previous.put("has_floor", &admitted).unwrap();
+    store.with_conn(|conn| conn.execute(
+        "INSERT INTO runner_compaction_session(session_ref,views,outbox,setup) VALUES(?1,?2,'{\"seq\":0}','{}')",
+        rusqlite::params!["missing", r#"{"requests":[{"at_ms":5,"estimate":9}]}"#],
+    )).unwrap();
+    drop(previous);
+
+    let opened = CompactionStore::open_with_number_floor(
+        store.clone(),
+        |conn| {
+            assert!(!conn.is_autocommit());
+            Ok(vec!["missing".into(), "has_floor".into()])
+        },
+        |conn, session| {
+            if session == "ordinary" {
+                return Ok(None);
+            }
+            assert_eq!(session, "missing", "a stored floor needs no lookup");
+            assert!(!conn.is_autocommit());
+            Ok(Some(90))
+        },
+    )
+    .unwrap();
+    let serialized = |session| {
+        store
+            .with_read(|conn| {
+                conn.query_row(
+                    "SELECT views FROM runner_compaction_session WHERE session_ref=?1",
+                    [session],
+                    |row| row.get::<_, String>(0),
+                )
+            })
+            .unwrap()
+    };
+    let restored: serde_json::Value = serde_json::from_str(&serialized("missing")).unwrap();
+    assert_eq!(restored["import_tag_floor"], 90);
+    assert_eq!(restored["requests"][0]["at_ms"], 5);
+    assert_eq!(
+        opened.load("missing").unwrap().views.import_tag_floor,
+        Some(90)
+    );
+    assert_eq!(
+        opened.load("has_floor").unwrap().views.import_tag_floor,
+        Some(8)
+    );
+    assert_eq!(
+        opened.load("ordinary").unwrap().views.import_tag_floor,
+        None
+    );
+    assert!(!serialized("ordinary").contains("import_tag_floor"));
+}
+
+#[test]
+fn ordinary_views_do_not_check_for_floors_at_open_or_on_cache_hits() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _ledger) = crate::tests::open(&dir.path().join("store.db"));
+    let previous = CompactionStore::open(store.clone()).unwrap();
+    previous.put("ordinary", &Stored::default()).unwrap();
+    store.with_conn(|conn| conn.execute(
+        "INSERT INTO harness_runner_session(session_ref,record,updated_at) VALUES('no_views','{}',0)",
+        [],
+    )).unwrap();
+    drop(previous);
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counted = calls.clone();
+    let opened = CompactionStore::open_with_number_floor(
+        store,
+        |_| Ok(Vec::new()),
+        move |_, _| {
+            counted.fetch_add(1, Ordering::Relaxed);
+            Ok(None)
+        },
+    )
+    .unwrap();
+    let sessions = crate::neutral::session::Compaction::new(opened);
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+    for session in ["ordinary", "no_views"] {
+        let before = calls.load(Ordering::Relaxed);
+        assert_eq!(sessions.views(session).unwrap().import_tag_floor, None);
+        let after = calls.load(Ordering::Relaxed);
+        assert_eq!(after, before + 1);
+        for _ in 0..3 {
+            assert_eq!(sessions.views(session).unwrap().import_tag_floor, None);
+        }
+        assert_eq!(calls.load(Ordering::Relaxed), after);
+    }
+}
+
+#[test]
+fn loading_uncached_views_restores_the_number_floor_to_disk() {
+    let dir = tempfile::tempdir().unwrap();
+    let (store, _ledger) = crate::tests::open(&dir.path().join("store.db"));
+    let opened = CompactionStore::open_with_number_floor(
+        store.clone(),
+        |_| Ok(Vec::new()),
+        |_, session| Ok((session == "s1").then_some(0)),
+    )
+    .unwrap();
+    assert_eq!(opened.load("s1").unwrap().views.import_tag_floor, Some(0));
+    drop(opened);
+    let reopened_without_source = CompactionStore::open(store).unwrap();
+    assert_eq!(
+        reopened_without_source
+            .load("s1")
+            .unwrap()
+            .views
+            .import_tag_floor,
+        Some(0)
+    );
+}
+
 /// A session's views, outbox and window base are stored, so a module restart neither
 /// loses a view nor reads the whole transcript again to find where its window starts.
 #[test]

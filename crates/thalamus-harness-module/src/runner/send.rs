@@ -1137,6 +1137,9 @@ impl Runner {
         // The send gate serializes intake even while host I/O releases the session lock.
         self.check_move_intake(&session_ref)?;
         let mut _guard = Some(self.lock(&session_ref).await);
+        if self.unadopted_import(&session_ref)?.is_some() {
+            return Err(import::admission::session_moving());
+        }
         let _move_activity =
             self.move_activity(&session_ref, crate::agent_data::freeze::Work::Write)?;
         super::send_clock::mark("gate");
@@ -1857,6 +1860,11 @@ impl Runner {
         let moving_pi = moving
             .as_ref()
             .is_some_and(|(_, pending)| pending.kind == crate::agent_data::receive::Kind::Pi);
+        let imported = self.unadopted_import(session_ref)?;
+        let head = match &imported {
+            Some(imported) => Some(imported.start_native(binding, head.is_some())?),
+            None => head,
+        };
         let translated = self.store.read(session_ref, |tx| {
             super::harness_move::admission(
                 tx.tx,
@@ -1931,6 +1939,11 @@ impl Runner {
             ))
         } else {
             None
+        };
+        let private_host_paths = if imported.is_some() && binding.harness() == host::PI {
+            Some(self.import_launch_paths(session_ref)?)
+        } else {
+            imported_pi.as_ref().map(|(paths, _)| paths.clone())
         };
         let no_folder = || {
             let problem = if binding.stamp.is_none() {
@@ -2102,6 +2115,14 @@ impl Runner {
                 None,
             ));
         }
+        if imported.is_some()
+            && (self.compaction().is_none()
+                || compaction_item
+                    .as_ref()
+                    .is_none_or(|item| item.provider != "magic-context"))
+        {
+            return Err(import::admission::compaction_unavailable());
+        }
         let project_root = folder.ok_or_else(no_folder)?;
         // On a harness with head selection, the first run runs under the send's own model,
         // else the plan's; either must be one the host can select in this folder.
@@ -2205,7 +2226,7 @@ impl Runner {
             submit: None,
             agent,
             host_text_rules: selected_host.host_text_rules(),
-            private_host_paths: imported_pi.as_ref().map(|(paths, _)| paths.clone()),
+            private_host_paths,
             owner_session: records_billing_owner.then(|| binding.identity.session.clone()),
             owner_principal: records_billing_owner
                 .then(|| match binding.attested() {
@@ -2482,41 +2503,67 @@ impl Runner {
             // Host start applies the plan and starts the host; it writes no message and
             // starts no run.
             let now = self.now();
-            let written = self.store.write(session_ref, |tx| {
-                tx.activate_setup_lifetime(&session.lineage)?;
-                tx.put_session(&session, now)?;
-                // Prefrontal's head start creates the receiver record with its local plan.
-                // The portable indexes must land with it, before any driver can ingest.
-                let lineage = if moving.is_some() || translated.is_some() {
-                    crate::agent_data::receive::take_pending(tx.tx, session_ref)?;
-                    if let Some((intent, _)) = &translated {
-                        super::harness_move::commit(tx.tx, intent)?;
+            let import_facts = if imported.is_some() {
+                match self.compaction_facts(&session).await {
+                    Ok(Some(facts)) => Some(facts),
+                    result => {
+                        self.abandon_launch(session_ref, guard, selected_host, &session.key, &undo)
+                            .await;
+                        return Err(result
+                            .err()
+                            .unwrap_or_else(import::admission::compaction_unavailable));
                     }
-                    tx.session::<SessionRecord>()?
-                        .ok_or(rusqlite::Error::InvalidQuery)?
-                        .lineage
-                } else {
-                    session.lineage.clone()
-                };
-                tx.save_tool_catalogs(
-                    self.discovers_tools_on(&session.harness),
-                    session.baseline.applied_generation,
-                    session.baseline.applied_generation,
-                    &tool_catalogs,
-                    now,
-                )?;
-                tx.put_output_ref_catalog(
-                    session.plan_identity.as_deref().unwrap_or_default(),
-                    &reference_slots,
-                )?;
-                tx.reset_user_commands(interactive)?;
-                tx.event(json!({"event": "host_started", "lineage_id": lineage}));
-                Ok(())
-            });
+                }
+            } else {
+                None
+            };
+            let mut rejected = None;
+            let write = || {
+                self.store.write(session_ref, |tx| {
+                    tx.activate_setup_lifetime(&session.lineage)?;
+                    tx.put_session(&session, now)?;
+                    // Prefrontal's head start creates the receiver record with its local plan.
+                    // The portable indexes must land with it, before any driver can ingest.
+                    let lineage = if moving.is_some() || translated.is_some() || imported.is_some()
+                    {
+                        crate::agent_data::receive::take_pending(tx.tx, session_ref)?;
+                        if let Some((intent, _)) = &translated {
+                            super::harness_move::commit(tx.tx, intent)?;
+                        }
+                        tx.session::<SessionRecord>()?
+                            .ok_or(rusqlite::Error::InvalidQuery)?
+                            .lineage
+                    } else {
+                        session.lineage.clone()
+                    };
+                    let views = imported
+                        .as_ref()
+                        .zip(import_facts.as_ref())
+                        .map(|(imported, facts)| {
+                            imported.apply(tx.tx, session_ref, facts, &mut rejected)
+                        })
+                        .transpose()?;
+                    tx.save_tool_catalogs(
+                        self.discovers_tools_on(&session.harness),
+                        session.baseline.applied_generation,
+                        session.baseline.applied_generation,
+                        &tool_catalogs,
+                        now,
+                    )?;
+                    tx.put_output_ref_catalog(
+                        session.plan_identity.as_deref().unwrap_or_default(),
+                        &reference_slots,
+                    )?;
+                    tx.reset_user_commands(interactive)?;
+                    tx.event(json!({"event": "host_started", "lineage_id": lineage}));
+                    Ok(views)
+                })
+            };
+            let written = self.commit_head_start(session_ref, imported.is_some(), write);
             if let Err(error) = written {
                 self.abandon_launch(session_ref, guard, selected_host, &session.key, &undo)
                     .await;
-                return Err(error.into());
+                return Err(rejected.unwrap_or_else(|| error.into()));
             }
             self.publish_billing_change(None, &session)?;
             return Ok(json!({"started": true}));
@@ -3891,6 +3938,7 @@ impl Runner {
         let mut send_gate = Some(self.send_gate(&session_ref).await);
         self.check_move_intake(&session_ref)?;
         let mut guard = Some(self.lock(&session_ref).await);
+        self.check_import_start(binding, &session_ref, &plan)?;
         if binding.attested().is_none() || binding.stamp.is_none() {
             return Err(Refusal::not_owner(None));
         }
@@ -3983,6 +4031,9 @@ impl Runner {
         let _gate = self.send_gate(&session_ref).await;
         let mut _guard = Some(self.lock(&session_ref).await);
         let record = self.session(&session_ref)?;
+        if let Some(imported) = self.unadopted_import(&session_ref)? {
+            imported.check_owner_and_view(binding)?;
+        }
         if binding.attested().is_none() {
             return Err(Refusal::not_owner(record.as_ref().map(|r| &r.owner)));
         }

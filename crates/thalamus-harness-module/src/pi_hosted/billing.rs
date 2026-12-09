@@ -152,8 +152,8 @@ impl Billing {
             return Err(DeclareError::OwnerTaken);
         }
         let journal = path.join(JOURNAL);
-        // A new declaration normally owns an empty path. A pending move is the only
-        // exception: activation has already verified the journal for this native id.
+        // A new declaration normally owns an empty path. A pending move or import
+        // can declare the path where it staged the journal for this native id.
         let imported = pending_move
             && fs::symlink_metadata(&journal).is_ok_and(|meta| meta.is_file())
             && launch.native_id.as_ref().is_some_and(|id| {

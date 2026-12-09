@@ -145,6 +145,20 @@ fn compaction() -> (tempfile::TempDir, Compaction) {
     (dir, Compaction::new(CompactionStore::open(store).unwrap()))
 }
 
+#[tokio::test]
+async fn an_empty_import_plan_starts_at_its_floor() {
+    let (_dir, compaction) = compaction();
+    let mut stored = super::Stored::default();
+    std::sync::Arc::make_mut(&mut stored.views).import_tag_floor = Some(90);
+    compaction.store.put("s1", &stored).unwrap();
+    let plan = compaction
+        .next_plan("s1", &facts(), &[], None)
+        .await
+        .unwrap();
+    assert!(plan.items.is_empty());
+    assert_eq!(plan.last_tag, 90);
+}
+
 /// [`compaction`] over a store that counts each row written to the views' table and to
 /// the progress table ([`writes`]).
 fn counted() -> (

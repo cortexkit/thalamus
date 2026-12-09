@@ -1,3 +1,4 @@
+use crate::runner::import::app as chat_import;
 use crate::{
     cli, health::Health, management::SharedLedger, runner::retention::apply as retention_apply,
     Error, MODULE_ID,
@@ -121,7 +122,7 @@ pub(crate) fn manifest_with_harnesses(
                     name: crate::runner::harness_move::LIST_PAGE.into(),
                     kind: ManagementOperationKind::Query,
                     description: Some(
-                        "Read one page of a translated chat's move list.".into(),
+                        "Read one page of a moved or imported chat's list.".into(),
                     ),
                 },
                 ManagementOperation {
@@ -152,6 +153,21 @@ pub(crate) fn manifest_with_harnesses(
                         "Used by an operator to copy an idle OpenCode chat's completed history into a new chat.".into(),
                     ),
                 },
+                ManagementOperation {
+                    name: chat_import::LIST_SOURCES.into(),
+                    kind: ManagementOperationKind::Query,
+                    description: Some("List existing OpenCode and Pi chats without changing them.".into()),
+                },
+                ManagementOperation {
+                    name: chat_import::INSTALL.into(),
+                    kind: ManagementOperationKind::Mutate,
+                    description: Some("Copy an existing chat into Thalamus without starting it.".into()),
+                },
+                ManagementOperation {
+                    name: chat_import::INSTALL_VIEW.into(),
+                    kind: ManagementOperationKind::Mutate,
+                    description: Some("Stage the compaction view before starting an imported chat.".into()),
+                },
             ],
             config_schema: serde_json::json!({"type":"object","properties":{},"additionalProperties":false}),
             observability: vec![],
@@ -171,7 +187,7 @@ pub(crate) fn manifest_with_harnesses(
         .expect("harness translation has a declared operation and a valid title")
         .operation_title(crate::runner::harness_move::FREEZE, "Freeze a chat before its move")
         .expect("harness move freeze has a declared operation and a valid title")
-        .operation_title(crate::runner::harness_move::LIST_PAGE, "Read a chat move list")
+        .operation_title(crate::runner::harness_move::LIST_PAGE, "Read a chat move or import list")
         .expect("harness move list paging has a declared operation and a valid title")
         .operation_title(crate::runner::harness_move::INSTALL_VIEW, "Install a moved chat's first view")
         .expect("harness move view install has a declared operation and a valid title")
@@ -181,6 +197,12 @@ pub(crate) fn manifest_with_harnesses(
         .expect("harness move reset has a declared operation and a valid title")
         .operation_title(crate::scenario_copy::OPERATION, "Copy an OpenCode chat")
         .expect("scenario copying has a declared operation and a valid title")
+        .operation_title(chat_import::LIST_SOURCES, "List chats for import")
+        .expect("import listing has a declared operation and a valid title")
+        .operation_title(chat_import::INSTALL, "Install an existing chat")
+        .expect("chat import has a declared operation and a valid title")
+        .operation_title(chat_import::INSTALL_VIEW, "Stage an imported chat's view")
+        .expect("import view staging has a declared operation and a valid title")
         // A Lucide icon name; the apps show a generic icon if they don't know it.
         .icon("blocks")
         .expect("the module icon is a valid Lucide name")
@@ -355,7 +377,11 @@ fn open_compaction(
 ) -> Result<(), Error> {
     let compaction = crate::runner::Compacting {
         sessions: crate::neutral::session::Compaction::new(
-            crate::neutral::store::CompactionStore::open(store.clone())?,
+            crate::neutral::store::CompactionStore::open_with_number_floor(
+                store.clone(),
+                crate::runner::import::store::admitted_refs,
+                crate::runner::import::store::tag_floor,
+            )?,
         ),
         routes: Arc::new(crate::neutral::route::Routes::new(
             connection_file.clone(),
@@ -2534,6 +2560,53 @@ async fn serve_control<R: AsyncRead + Unpin>(
                         });
                         continue;
                     }
+                    if let Some(op) = (!frame.header.flags.is_binary())
+                        .then(|| chat_import::operation(&frame.body))
+                        .flatten()
+                        .filter(|op| frame.body.len() <= MAX_REQUEST_BYTES || *op == chat_import::Op::InstallView)
+                    {
+                        let principal = binding.as_ref().and_then(|(principal, target, ..)| {
+                            if op == chat_import::Op::ListPage || matches!(target, subc_protocol::RouteTarget::ManagementSurface { .. }) {
+                                principal.as_ref()
+                            } else {
+                                None
+                            }
+                        });
+                        let scoped = binding.as_ref().is_some_and(|(_, _, stamp, _)| stamp.is_some());
+                        let bound = binding.as_ref().and_then(|(_, _, _, identity)| identity.as_ref())
+                            .is_some_and(|identity| !identity.session.is_empty());
+                        if let Err(refusal) = chat_import::admit(op, principal, scoped, bound) {
+                            send(tx, refusal_frame(&frame, &refusal)?).await?;
+                            continue;
+                        }
+                        let request = match chat_import::decode(&frame.body) {
+                            Ok(request) => request,
+                            Err(refusal) => {
+                                send(tx, refusal_frame(&frame, &refusal)?).await?;
+                                continue;
+                            }
+                        };
+                        while event_jobs.try_join_next().is_some() {}
+                        if event_jobs.len() >= QUEUE_CAPACITY {
+                            send(tx, error(&frame, "busy", "bounded query queue full")?).await?;
+                            continue;
+                        }
+                        let (runner, egress) = (serving.clone(), tx.clone());
+                        event_jobs.spawn(async move {
+                            let response = match served_once_started(runner).await {
+                                Ok((runner, _, _)) => match chat_import::serve(&runner, request, bound).await {
+                                    Ok(result) if op == chat_import::Op::ListPage => bare_reply(&frame, &result.to_string()),
+                                    Ok(result) => reply(&frame, FrameType::Response, serde_json::json!({"result": result})),
+                                    Err(refusal) => refusal_frame(&frame, &refusal),
+                                },
+                                Err(why) => error(&frame, "unavailable", &why),
+                            };
+                            if let Ok(response) = response {
+                                let _ = send(&egress, response).await;
+                            }
+                        });
+                        continue;
+                    }
                     if let Some(operation) = (!frame.header.flags.is_binary())
                         .then(|| crate::runner::harness_move::operation(&frame.body))
                         .flatten()
@@ -2668,7 +2741,7 @@ async fn serve_control<R: AsyncRead + Unpin>(
                         // A session is served only the methods listed for its harness.
                         if runner
                             .as_ref()
-                            .is_some_and(|runner| !runner.serves_method(&identity.harness, &method))
+                            .is_some_and(|runner| !runner.serves_route_method(&identity.harness, &identity.session, &method))
                         {
                             send(
                                 tx,
@@ -2690,6 +2763,7 @@ async fn serve_control<R: AsyncRead + Unpin>(
                             continue;
                         }
                         let harness = identity.harness.clone();
+                        let route_session = identity.session.clone();
                         let runner_binding = crate::runner::Binding {
                             identity,
                             principal: binding
@@ -2713,7 +2787,7 @@ async fn serve_control<R: AsyncRead + Unpin>(
                                 }
                                 let answer = match served_once_started(waited).await {
                                     Ok((runner, _, _))
-                                        if runner.serves_method(&harness, &checked) =>
+                                        if runner.serves_route_method(&harness, &route_session, &checked) =>
                                     {
                                         return Some((runner, frame));
                                     }
@@ -3548,6 +3622,297 @@ mod runner_wire_tests {
             assert_eq!(replies[0]["code"], "invalid_request");
             assert_eq!(replies[0]["message"], "unknown management method");
         }
+        drop(client);
+        task.await.unwrap().unwrap();
+    }
+
+    async fn import_wire_frame(
+        client: &mut tokio::io::DuplexStream,
+        replies: &mut mpsc::Receiver<Frame>,
+        channel: u16,
+        body: &serde_json::Value,
+    ) -> Frame {
+        let frame = Frame::build(
+            FrameType::Request,
+            flags(),
+            channel,
+            u32::from(channel != 0),
+            1,
+            serde_json::to_vec(body).unwrap(),
+        )
+        .unwrap();
+        write_frame(client, &frame).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(5), replies.recv())
+            .await
+            .expect("import request did not answer")
+            .unwrap()
+    }
+
+    async fn import_wire_bind(
+        client: &mut tokio::io::DuplexStream,
+        replies: &mut mpsc::Receiver<Frame>,
+        principal: serde_json::Value,
+        session: &str,
+    ) {
+        let bind = json!({"op":"route.bind","route_channel":7,"epoch":1,
+            "principal":principal,"identity":{"harness":"pi","session":session},
+            "target":{"kind":"management_surface","module_id":crate::MODULE_ID}});
+        assert_eq!(
+            import_wire_frame(client, replies, 0, &bind).await.header.ty,
+            FrameType::Response
+        );
+    }
+
+    async fn import_wire_refusal(
+        client: &mut tokio::io::DuplexStream,
+        replies: &mut mpsc::Receiver<Frame>,
+        method: &str,
+        params: serde_json::Value,
+        expected: &str,
+    ) -> serde_json::Value {
+        let response = import_wire_frame(
+            client,
+            replies,
+            7,
+            &json!({"method":method,"params":params}),
+        )
+        .await;
+        assert_eq!(response.header.ty, FrameType::Error, "{method}");
+        let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+        assert_eq!(body["code"], expected, "{method}: {body}");
+        body
+    }
+
+    async fn import_wire_list(
+        client: &mut tokio::io::DuplexStream,
+        replies: &mut mpsc::Receiver<Frame>,
+        params: serde_json::Value,
+    ) {
+        let response = import_wire_frame(
+            client,
+            replies,
+            7,
+            &json!({"method":"import.list_sources","params":params}),
+        )
+        .await;
+        assert_eq!(response.header.ty, FrameType::Response);
+        let body: serde_json::Value = serde_json::from_slice(&response.body).unwrap();
+        assert!(body["result"]["source"]["state"].is_string(), "{body}");
+        assert!(body["result"]["sessions"].is_array(), "{body}");
+    }
+
+    #[tokio::test]
+    async fn import_wire_routes_listing_and_enforces_caller_admission() {
+        let f = crate::runner::stand_in::fixture();
+        let (mut client, mut server) = tokio::io::duplex(8192);
+        let (tx, mut replies) = mpsc::channel(8);
+        let runner = f.runner.clone();
+        let task = tokio::spawn(async move {
+            serve_with_runner(
+                &mut server,
+                &tx,
+                Arc::new(Health::default()),
+                None,
+                Some(runner),
+            )
+            .await
+        });
+        let prefrontal = json!({"kind":"reserved","module_id":"prefrontal"});
+        let mc = json!({"kind":"reserved","module_id":"magic-context"});
+        for (principal, can_list, can_install, can_page) in [
+            (prefrontal, false, true, false),
+            (
+                json!({"kind":"reserved","module_id":"prefrontal-core"}),
+                false,
+                true,
+                false,
+            ),
+            (mc.clone(), true, false, true),
+            (json!({"kind":"direct"}), true, false, false),
+            (json!({"kind":"unverified"}), false, false, false),
+            (
+                json!({"kind":"reserved","module_id":"other"}),
+                false,
+                false,
+                false,
+            ),
+        ] {
+            import_wire_bind(&mut client, &mut replies, principal, "").await;
+            let params = json!({"harness":"pi","limit":1});
+            if can_list {
+                import_wire_list(&mut client, &mut replies, params).await;
+            } else {
+                import_wire_refusal(
+                    &mut client,
+                    &mut replies,
+                    "import.list_sources",
+                    params,
+                    "caller_forbidden",
+                )
+                .await;
+            }
+            for (method, params, allowed) in [
+                (
+                    "import.install",
+                    json!({"request_key":"k","import_id":"run","source":{"harness":"pi","session":"id"},"tag_floor":0}),
+                    can_install,
+                ),
+                (
+                    "import.install_view",
+                    json!({"request_key":"k","session_id_new":"ses_id","view":{},"tag_checkpoint":0}),
+                    can_install,
+                ),
+            ] {
+                let expected = if allowed && method == "import.install_view" {
+                    "not_installed"
+                } else if allowed {
+                    "unavailable"
+                } else {
+                    "caller_forbidden"
+                };
+                import_wire_refusal(&mut client, &mut replies, method, params, expected).await;
+            }
+            let expected = if can_page {
+                "transient"
+            } else {
+                "compaction_not_permitted"
+            };
+            let body = import_wire_refusal(
+                &mut client,
+                &mut replies,
+                "harness_move.list_page",
+                json!({"list_id":"imp_list","offset":0,"limit":100}),
+                expected,
+            )
+            .await;
+            if !can_page {
+                assert_eq!(body["detail"]["reason"], "provider_mismatch");
+            }
+        }
+        import_wire_bind(&mut client, &mut replies, mc.clone(), "").await;
+        import_wire_refusal(
+            &mut client,
+            &mut replies,
+            "harness_move.list_page",
+            json!({"list_id":"move_list","offset":0,"limit":100}),
+            "transient",
+        )
+        .await;
+        import_wire_bind(&mut client, &mut replies, mc, "ses_bound").await;
+        import_wire_refusal(
+            &mut client,
+            &mut replies,
+            "harness_move.list_page",
+            json!({"list_id":"imp_list","offset":0,"limit":100}),
+            "list_gone",
+        )
+        .await;
+        drop(client);
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn import_wire_validates_before_looking_up_used_request_keys() {
+        let f = crate::runner::stand_in::fixture();
+        f.store.with_conn_fenced(|tx| tx.execute_batch(
+            "INSERT INTO thalamus_import_claim
+             (harness, session, request_key, request_digest, session_ref_new, phase)
+             VALUES ('pi', 'old', 'claimed', 'other-digest', 'ref', 'claimed');
+             INSERT INTO thalamus_import_receipt VALUES ('import.install_view', 'landed', 'other-digest', '{}');",
+        )).unwrap();
+        let (mut client, mut server) = tokio::io::duplex(8192);
+        let (tx, mut replies) = mpsc::channel(8);
+        let runner = f.runner.clone();
+        let task = tokio::spawn(async move {
+            serve_with_runner(
+                &mut server,
+                &tx,
+                Arc::new(Health::default()),
+                None,
+                Some(runner),
+            )
+            .await
+        });
+        import_wire_bind(
+            &mut client,
+            &mut replies,
+            json!({"kind":"reserved","module_id":"prefrontal"}),
+            "",
+        )
+        .await;
+        for (op, params, extra) in [
+            (
+                "import.install",
+                json!({"request_key":"claimed","import_id":"run","source":{"harness":"pi","session":"new"},"tag_floor":0}),
+                "source",
+            ),
+            (
+                "import.install_view",
+                json!({"request_key":"landed","session_id_new":"ses_id","view":{},"tag_checkpoint":0}),
+                "params",
+            ),
+        ] {
+            let mut malformed = params.clone();
+            if extra == "source" {
+                malformed["source"]["path"] = json!("/not/accepted");
+            } else {
+                malformed["unexpected"] = json!(true);
+            }
+            import_wire_refusal(&mut client, &mut replies, op, malformed, "invalid_params").await;
+            import_wire_refusal(
+                &mut client,
+                &mut replies,
+                op,
+                params,
+                "request_key_conflict",
+            )
+            .await;
+        }
+        for (op, params) in [
+            (
+                "import.install",
+                json!({"request_key":"landed","import_id":"run","source":{"harness":"pi","session":"new"},"tag_floor":0}),
+            ),
+            (
+                "import.install_view",
+                json!({"request_key":"claimed","session_id_new":"ses_id","view":{},"tag_checkpoint":0}),
+            ),
+        ] {
+            let expected = if op == "import.install_view" {
+                "not_installed"
+            } else {
+                "unavailable"
+            };
+            import_wire_refusal(&mut client, &mut replies, op, params, expected).await;
+        }
+        import_wire_bind(&mut client, &mut replies, json!({"kind":"direct"}), "").await;
+        for params in [
+            json!({"harness":"pi","after":"bad!"}),
+            json!({"harness":"pi","after":"bnVsbA"}),
+            json!({"harness":"pi","limit":0}),
+            json!({"harness":"pi","limit":501}),
+            json!({"harness":"pi","request_key":"never-stored"}),
+        ] {
+            import_wire_refusal(
+                &mut client,
+                &mut replies,
+                "import.list_sources",
+                params,
+                "invalid_params",
+            )
+            .await;
+        }
+        import_wire_list(
+            &mut client,
+            &mut replies,
+            json!({"harness":"pi","limit":500,"after":"WzEsImlkIl0"}),
+        )
+        .await;
+        let counts = f.store.with_read(|conn| conn.query_row(
+            "SELECT (SELECT COUNT(*) FROM thalamus_import_claim), (SELECT COUNT(*) FROM thalamus_import_receipt)",
+            [], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )).unwrap();
+        assert_eq!(counts, (1, 1));
         drop(client);
         task.await.unwrap().unwrap();
     }

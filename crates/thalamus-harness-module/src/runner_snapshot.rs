@@ -8,7 +8,7 @@ mod rides;
 mod rows;
 mod session;
 mod translation;
-pub(crate) use translation::{stage_moved_view, stage_translation, Translation};
+pub(crate) use translation::{stage_import, stage_moved_view, stage_translation, Translation};
 #[cfg(test)]
 mod tests;
 mod validate;

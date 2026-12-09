@@ -161,6 +161,8 @@ pub(crate) struct StandInHost {
     /// The sessions, by native id, whose history the host can't list
     /// (`Host::history_ids`), as a held host its holder can't reach.
     pub history_unreadable: Mutex<BTreeSet<String>>,
+    /// Fail a test if admission tries to read from the host instead of its staged data.
+    pub forbid_history_reads: AtomicBool,
     /// Pause one history listing while a restore test changes the session snapshot.
     pub pause_next_history: Mutex<
         Option<(
@@ -274,6 +276,7 @@ impl StandInHost {
             held_classification: Mutex::default(),
             keyed_interrupts: Mutex::new(BTreeSet::new()),
             history_unreadable: Mutex::default(),
+            forbid_history_reads: AtomicBool::new(false),
             pause_next_history: Mutex::default(),
             pause_next_state: Mutex::default(),
             pause_next_interrupt: Mutex::default(),
@@ -481,6 +484,10 @@ impl host::Host for StandInHost {
         _content: Option<&crate::runner::store::harness_content::ContentLocator>,
         cursor: Option<String>,
     ) -> Result<crate::runner::restored::HistoryPage, String> {
+        assert!(
+            !self.forbid_history_reads.load(Ordering::SeqCst),
+            "admission read host history"
+        );
         let pause = self.pause_next_history.lock().unwrap().take();
         if let Some((started, resume)) = pause {
             let _ = started.send(());
@@ -545,6 +552,10 @@ impl host::Host for StandInHost {
     /// Hand the runner every finished message it doesn't hold, oldest first, up to the
     /// first unfinished one.
     async fn catch_up(&self, key: &str, session: &SessionId) -> Result<(), crate::Error> {
+        assert!(
+            !self.forbid_history_reads.load(Ordering::SeqCst),
+            "admission asked the host to report changes"
+        );
         self.observations.fetch_add(1, Ordering::SeqCst);
         let Some(runner) = self.runner.lock().unwrap().as_ref().and_then(Weak::upgrade) else {
             return Ok(());
@@ -952,6 +963,10 @@ impl host::Host for StandInHost {
     }
     /// The session's finished messages, oldest first, while the host renders compaction.
     async fn transcript(&self, key: &str, session: &SessionId) -> Result<Vec<Value>, ReadError> {
+        assert!(
+            !self.forbid_history_reads.load(Ordering::SeqCst),
+            "admission read the host transcript"
+        );
         if !self.compaction.load(Ordering::SeqCst) {
             return Err(ReadError::Unsupported);
         }
@@ -969,6 +984,10 @@ impl host::Host for StandInHost {
         session: &SessionId,
         mid: &str,
     ) -> Result<Option<Box<RawValue>>, ReadError> {
+        assert!(
+            !self.forbid_history_reads.load(Ordering::SeqCst),
+            "admission read a host message"
+        );
         self.point_reads.fetch_add(1, Ordering::SeqCst);
         let pause = self.pause_next_message.lock().unwrap().take();
         if let Some((entered, resume)) = pause {

@@ -1,6 +1,7 @@
 # Module surface
 
-`ck-thalamus-harness` runs as one daemon module, `thalamus-harness`, which hosts
+Thalamus (Third-Party Harnesses) runs `ck-thalamus-harness` as the daemon module
+`thalamus-harness`, which hosts
 OpenCode 2 sessions, Pi heads and Claude Code sessions. The subconscious daemon starts
 the module with `--subc <connection-file>`. Operators run the other commands below
 directly. Some work offline; `restore-agents`, `retention-apply` and `harness-move`
@@ -32,7 +33,7 @@ successful reply is `{"result": ...}`; a refusal is an error frame whose body is
 | `ck-thalamus-harness stage-compatibility --holders <holder folder> --data <candidate configuration folder>` | Report whether this build can keep the hosts during placement, without contacting or starting them. See [live host compatibility](deploy-and-rollback.md#22-the-live-hosts-compatibility). |
 | `ck-thalamus-harness restore-agents --connection <connection-file> [--session <session-ref>]... [--dry-run]` | Ask the running module to rebuild missing harness data from agent streams as an unscoped operator (§4). |
 | `ck-thalamus-harness retention-apply --connection <connection-file> --owner-module <id> --policy-json <json> --sessions-file <path> [--dry-run]` | Assign a retention policy to eligible existing sessions as an unscoped operator (§4). The file has one session reference per line. The command submits batches of up to 500 and prints JSON counts (`applied`, `skipped`) and `skipped_sessions` with their reasons. With `--dry-run`, `applied` counts sessions that would receive the policy. |
-| `ck-thalamus-harness harness-move translate --subc <connection-file> --session-ref <ref> --to <harness> --model <[provider/]id> [--session-name <name>] [--through-mid <mid>] [--dry-run]` | Translate an idle head on the running module (§4). `<harness>` is `claude-code` or `opencode2`; an unqualified model id uses `anthropic`. Pass Prefrontal's prepared `session_id` as `--session-name` for Claude Code only. For a real move, pass the newest source message id recorded at `/ctx-wrapup` as `--through-mid`; a preview may omit it. |
+| `ck-thalamus-harness harness-move translate --subc <connection-file> --session-ref <ref> --to <harness> --model <[provider/]id> [--session-name <name>] [--through-mid <mid>] [--dry-run]` | Translate an idle head on the running module (§4). `<harness>` is `claude-code` or `opencode2`; an unqualified model id uses `anthropic`. Pass prefrontal's prepared `session_id` as `--session-name` for Claude Code only. For a real move, pass the newest source message id recorded at `/ctx-wrapup` as `--through-mid`; a preview may omit it. |
 | `ck-thalamus-harness harness-move abort --subc <connection-file> --session-ref <ref>` | Ask the running module to remove the pending translation and lift the source freeze (§4). |
 | `ck-thalamus-harness harness-move reset-destination --subc <connection-file> --session-ref <destination-ref> --source-ref <source-ref>` | Set aside an unused Claude Code destination admitted after its move was canceled (§4). |
 | `ck-thalamus-harness reclaim-lines --data <module data folder> [--dry-run]` | Delete the dead history lines of every live session in the stopped module's store, then compact the file (§3.4). |
@@ -253,10 +254,11 @@ The store's folder, which the daemon's storage descriptor names; by default
 | `payer/payer.db`, `payer/store.high-water` | The payer store Astrocyte reads who paid for each request from, and its restore detection; see [data model](data-model.md#6-the-payer-store). |
 | `moved-views/` | First views placed by `install-moved-view`. |
 | `moved-rows/` | Owner-only. Moved sessions' rows files placed by `install-moved-rows`, as `<session id>.jsonl` while they wait, renamed `<session id>.jsonl.taken` once taken in. |
+| `imports/` | The list and mapped history for each imported chat. `imports/staging/` holds copies and metadata while an install is in progress or awaiting a retry. |
 | `hosted-heads/<name>.json` | One owner-only record per listed Pi head. |
 | `pi-heads/<name>/agent/` | A listed head's Pi agent folder. Pi's stdout is read as RPC, and its stderr goes to `pi-heads/<name>/pi.stderr` instead of the holder's `.host.log`. |
 | `pi-sessions-agent/` | Shared agent folder prepared on demand for Pi processes started by a send, separate from listed heads' agent folders. |
-| `pi-sessions/<key>/session.jsonl` | Journal written only by Pi for a send-started session. The holder uses this same path after a park or idle stop. |
+| `pi-sessions/<key>/session.jsonl` | Journal for an on-demand Pi session. Pi writes it for a new session; for an imported chat Thalamus first places an unchanged copy of the source journal here. The holder uses the same path after a park or idle stop. |
 | `pi/roots.json` | Billing folder declarations for send-started sessions, never listed heads. A declaration gets its native session id at attach. |
 | `hosted-heads-processes/` | Process records of running hosted heads. |
 | `pi-extension-<commit>/` | The Pi extension placed for a build, named by the first nine hex digits of its commit. |
@@ -511,6 +513,34 @@ can rebuild missing harness data from agent streams. Other callers are refused
 `caller_forbidden`; a restorer that is not running or cannot complete the request
 returns `unavailable`.
 
+### Importing a chat
+
+Thalamus can copy a person's OpenCode 2 or Pi chat into a hosted session without
+changing the source. It reads OpenCode's `opencode/opencode.db` under `$XDG_DATA_HOME`
+(default `~/.local/share`) or Pi's `sessions/` under `$PI_CODING_AGENT_DIR`
+(default `~/.pi/agent`). The caller names the chat by harness and native session id,
+not by file path. Import supports main chats written by OpenCode 2.4.x releases and
+version 3 Pi journals with entry types known to Pi 1.8.0.
+
+| Operation | Who can call it | What it does |
+|---|---|---|
+| `import.list_sources` | Magic Context or the operator | Lists `opencode2` or `pi` chats, newest first. It says whether each chat can be imported and whether it is already installed. An `after` cursor continues the listing; `limit` is 1–500 (default 200). For Pi, `source.skipped` counts files that are not session journals. |
+| `import.install` | prefrontal | Copies one chat into Thalamus, preserving OpenCode's session, message and part ids or Pi's journal bytes. It returns the new route and session reference, a list id with the list's byte count and SHA-256, and the highest number assigned to a history part. Numbering starts just above `tag_floor`; `tag_highest` is `null` if nothing was numbered. |
+| `harness_move.list_page` | Magic Context | On the management surface, reads the installed chat's list by `list_id`, byte `offset` and `limit`. The list gives each mapped message's id, ordinal and numbered part positions. Magic Context checks the assembled bytes against the byte count and SHA-256 from install. This does not require a bound session and does not serve harness-switch lists on the management surface. |
+| `import.install_view` | prefrontal | Saves the view that Magic Context prepared for the installed chat, with or without a cut. `tag_checkpoint` must match `tag_highest`, or `tag_floor` if no parts were numbered. |
+
+An installed chat stays staged and makes no model requests. After the view is saved,
+prefrontal calls `harness.host_start` with the head's plan and then `session.adopt`.
+Host start refuses to proceed before a view is saved and applies it before history is
+numbered. After a lost install or install-view reply, retry the same request with the
+same `request_key`; do not reuse the key for a different request.
+
+See the [import wire examples](../crates/thalamus-harness-module/test-vectors/thalamus-import-samples-v1/)
+for the approved request and reply shapes and the `recorded/` directory for examples
+captured from Thalamus's handlers.
+
+### Other management operations
+
 `session.retention_apply` (mutate), which `retention-apply` calls, admits the same
 unscoped operator. Send `{owner, policy, sessions, dry_run?}` with up to 500 session
 references. `owner` is a principal object; the CLI's `--owner-module` sends
@@ -529,14 +559,14 @@ the next sweep.
 
 `harness_move.translate` (mutate) admits the same unscoped operator. Once the agent
 has run `/ctx-wrapup` (so the compaction provider's summaries reach its newest message)
-and Prefrontal holds the agent (`runner_head.switch_harness` `prepare`), send
+and prefrontal holds the agent (`runner_head.switch_harness` `prepare`), send
 `{session_ref, to, through_mid, model: {provider, model}}`. Use `to: "claude-code"`
 for an OpenCode 2 head and `to: "opencode2"` for a Claude Code head. Give the same
 target model to the controller's switch preparation and host start; for Claude Code
 it must be an Anthropic model. `session_ref` is the source head's hosted reference
 and `through_mid` is its newest message at wrap-up. Translation freezes writes to
 the source (reads still work) and returns `{session_ref_new, session_id_new, move_list}`.
-For `to: "claude-code"` pass `session_name` (Prefrontal's prepared `session_id`).
+For `to: "claude-code"` pass `session_name` (prefrontal's prepared `session_id`).
 It becomes the destination's route name and is returned unchanged as `session_id_new`.
 The reply also has `native_session_id` (the separate Claude Code UUID) and `file`
 (the native journal). For `to: "opencode2"` omit `session_name`; OpenCode imports
@@ -569,7 +599,7 @@ assistant entry. A source row containing only results maps to that assistant via
 `merged_into`; a row that also contains a person's message maps to the separate
 OpenCode user entry. Repeated content ids keep their `.<n>` suffix.
 
-Prefrontal only prepares and commits the switch. Between those two steps, the
+Only prefrontal prepares and commits the switch. Between those two steps, the
 operator translates the history, runs Magic Context's `ck-mc move-in` with the exact
 returned `move_list` bytes, and places the returned first view. A preview file is for
 inspection, not for admitting the destination. Handle the move-in response as follows:
@@ -587,7 +617,7 @@ inspection, not for admitting the destination. Handle the move-in response as fo
 
 After a successful move-in, place its first view with `ck-thalamus-harness
 install-moved-view --data <module data folder> --session <session_id_new> --from
-<first-view file>`. Then ask Prefrontal to commit. It starts the destination with the
+<first-view file>`. Then ask prefrontal to commit. It starts the destination with the
 same scoped plan and model, then calls `session.adopt`. The runner checks and applies
 the waiting view before the destination's next step. Sends are withheld until the
 first view installs; a refused view must be corrected and installed before retrying
@@ -598,14 +628,14 @@ The operator or the reserved `prefrontal` module can call `harness_move.abort`
 source freeze. It answers `{aborted: false}` when there was nothing to remove and
 `{aborted: true}` when it removed the translation. A successful scoped
 `harness.host_start` consumes the import; after that, abort returns
-`harness_move_committed` and Prefrontal rolls forward by retrying `session.adopt` and
+`harness_move_committed` and prefrontal rolls forward by retrying `session.adopt` and
 finishing the first-view installation instead. The frozen rollback copy stays until its
 owner calls `session.release` on that source. The runner erases the released history
 after billing has read it, and removes the move list. The live destination is unaffected.
 Host start and adoption refuse `harness_move_plan_mismatch` if the destination plan
 names a different model or compaction preset than the move-in request.
 
-If the move was aborted just before Prefrontal admitted a fresh destination, call
+If the move was aborted just before prefrontal admitted a fresh destination, call
 `harness_move.reset_destination` with `{session_ref, source_ref}` as an unscoped
 operator. It requires the unreleased local OpenCode 2 source and the destination's
 waiting first view, staged before any send. It refuses a pending or consumed import,
@@ -614,7 +644,7 @@ usage, or stored a model reply. It stops the host, ends open runs as interrupted
 sets aside the native folder under the module's private `harness-move-reset/` directory.
 It removes the destination's runner and compaction state without retiring its ref. The
 waiting view is left in `moved-views/`: translate under the same name again, then have
-Prefrontal start and adopt it. A repeated reset before translating again reports `already reset`.
+prefrontal start and adopt it. A repeated reset before translating again reports `already reset`.
 
 `scenario.copy` (mutate) takes `{session}`, the native id of an idle session on the
 shared OpenCode 2 server. It admits the same unscoped operator as
