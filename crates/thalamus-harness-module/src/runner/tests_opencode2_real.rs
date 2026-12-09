@@ -37,6 +37,7 @@ mod oversized_event;
 mod parked_at_stop;
 mod payer_refusal_fallback;
 mod photo_below_fresh_marker;
+mod plan_mid_run;
 mod plan_note_undo;
 pub(super) mod plan_view_record;
 mod plugin_loader;
@@ -409,7 +410,8 @@ impl Rig {
             &repo,
             matches!(
                 label,
-                plan_note_undo::LABEL
+                plan_mid_run::LABEL
+                    | plan_note_undo::LABEL
                     | senders_refresh::LABEL
                     | binary_versions::LABEL
                     | "opencode2-resume-cut"

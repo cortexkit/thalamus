@@ -8,6 +8,10 @@ use cortexkit_role_llm_runner_conformance::{
 use thalamus_harness_module::process_identity::{read_identity, signal_process, ProcessIdentity};
 use thalamus_holder::record::{read_record, HolderRecord};
 
+#[path = "plan_mid_run.rs"]
+mod plan_mid_run;
+pub(super) use plan_mid_run::observe_plan_apply;
+
 fn route_failure(failure: cortexkit_role_llm_runner_conformance::RouteFailure) -> HarnessError {
     error(format!("{failure:?}"))
 }

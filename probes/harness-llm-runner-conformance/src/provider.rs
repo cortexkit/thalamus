@@ -127,7 +127,21 @@ async fn system_text_answer(
 ) -> Result<Option<Value>, Box<dyn std::error::Error + Send + Sync>> {
     // The plan-note fixture's system-text item carries the text it is answered with.
     if let Some(text) = arguments["system_text"]["params"]["plan_notes_text"].as_str() {
-        return Ok(Some(system_text_of(text, tools)));
+        let mut answer = system_text_of(text, tools);
+        let params = &arguments["system_text"]["params"];
+        if let Some(phase) = params["mid_run_stamp_phase"].as_str() {
+            let dialect = match phase {
+                "initial" => "1.0",
+                "replacement" => "1.1",
+                _ => return Err("unrecognized mid-run plan stamp phase".into()),
+            };
+            answer["rich_ui"] = json!({"dialect":dialect,"catalog_digest":answer["item_digest"]});
+            let (ok, _) = post("/mid-run-stamp", &json!({"phase":phase,"answer":answer})).await?;
+            if !ok {
+                return Err("mid-run plan provider capture was refused".into());
+            }
+        }
+        return Ok(Some(answer));
     }
     if let Some(session) = fixture {
         let (ok, _) = post(
