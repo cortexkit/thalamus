@@ -236,7 +236,7 @@ fn raw_messages(body: &str) -> Vec<String> {
 }
 
 /// The raw bodies of the main requests the stand-in received, in order.
-fn raw_bodies(rig: &Rig) -> Vec<String> {
+pub(super) fn raw_bodies(rig: &Rig) -> Vec<String> {
     std::fs::read_to_string(rig.out.join("requests.jsonl"))
         .unwrap_or_default()
         .lines()
