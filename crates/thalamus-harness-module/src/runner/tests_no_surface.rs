@@ -1,5 +1,5 @@
 use super::*;
-use crate::runner::plan_notes::{self, RunStart, PENDING_CEILING_MS};
+use crate::runner::plan_notes::{self, RunStart};
 use std::sync::atomic::Ordering;
 
 const EFFORT_ROUTE: &str = "anthropic/claude-opus-5-5";
@@ -299,10 +299,10 @@ async fn no_surface_applies_at_next_run_without_note_floor_or_request_changes() 
             pending.baseline.applied_generation, 0,
             "applied at acceptance: {policy}"
         );
-        f.clock.fetch_add(PENDING_CEILING_MS, Ordering::SeqCst);
+        f.clock.fetch_add(7 * 24 * 60 * 60 * 1000, Ordering::SeqCst);
         let sweep = f.runner.sweep_session(&reference).unwrap().unwrap();
         assert!(sweep.pending_no_surface());
-        assert!(!sweep.change_due(f.runner.now()));
+        assert!(!sweep.change_due());
         let mut guard = Some(f.runner.lock(&reference).await);
         assert!(!f.runner.apply_change(&reference, &mut guard).await.unwrap());
         drop(guard);

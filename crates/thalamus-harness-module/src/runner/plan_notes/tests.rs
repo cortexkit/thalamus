@@ -217,28 +217,6 @@ fn a_note_holds_the_system_note_then_each_removal() {
     assert_eq!(note_texts(&ChangeState::default(), &tools_only).len(), 2);
 }
 
-/// The six-hour ceiling counts from the oldest change still pending.
-#[test]
-fn a_change_pending_six_hours_reaches_its_point() {
-    let mut change = ChangeState {
-        pending: Some(pending(NOTES_UNTIL_REBUILD)),
-        pending_since_ms: Some(1_000),
-        ..Default::default()
-    };
-    assert!(!aged(&change, 1_000 + PENDING_CEILING_MS - 1));
-    assert!(aged(&change, 1_000 + PENDING_CEILING_MS));
-    assert_eq!(
-        apply_reason(
-            &change,
-            change.pending.as_ref().unwrap(),
-            1_000 + PENDING_CEILING_MS
-        ),
-        reasons::PENDING_AGE
-    );
-    change.pending = None;
-    assert!(!aged(&change, u64::MAX), "nothing pending");
-}
-
 /// A note no request lost is listed; one whose anchor a request lost is not.
 #[test]
 fn a_lost_note_is_no_longer_listed() {

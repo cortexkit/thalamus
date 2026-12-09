@@ -96,7 +96,7 @@ pub(crate) struct ChangeState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relaunch_abort_run: Option<String>,
     /// When the oldest change still pending was accepted. A refresh replacing a pending
-    /// one keeps it, so replacing a change never postpones the six-hour reconcile point.
+    /// one keeps it. No rule reads it now: it says how long a change has waited.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_since_ms: Option<u64>,
     /// A run's start found the pending change's reconcile point reached, and why: it is
@@ -416,28 +416,27 @@ fn decode<T: serde::de::DeserializeOwned>(params: &Value) -> Result<T, Refusal> 
 /// The reason a required pending change's host restart failed, while that change is ready
 /// at this boundary: a send's run then ends `error` with `host_relaunch_failed` instead of
 /// running on the old definitions (`refresh_relaunch`).
-pub(super) fn required_relaunch_failure(session: &SessionRecord, now: u64) -> Option<String> {
+pub(super) fn required_relaunch_failure(session: &SessionRecord) -> Option<String> {
     let pending = session.change.pending.as_ref()?;
     let failure = pending.failure.as_ref()?;
-    (pending.required && ready(session, pending, now)).then(|| failure.reason.clone())
+    (pending.required && ready(session, pending)).then(|| failure.reason.clone())
 }
 
 /// Whether the full plan can apply at the next run boundary. An unchanged surface can
 /// apply without a reconcile point only if it leaves the rendered notes alone.
-pub(super) fn ready(session: &SessionRecord, pending: &PendingPlan, now: u64) -> bool {
+pub(super) fn ready(session: &SessionRecord, pending: &PendingPlan) -> bool {
     session.change.applies_without_reconcile(pending)
         || session.change.flush_requested
         || pending.policy == rungs::IMMEDIATELY
         || session.change.reconcile.is_some()
-        || super::plan_notes::aged(&session.change, now)
 }
 
-pub(super) fn due_in_place(session: &SessionRecord, now: u64) -> Option<&PendingPlan> {
+pub(super) fn due_in_place(session: &SessionRecord) -> Option<&PendingPlan> {
     session
         .change
         .pending
         .as_ref()
-        .filter(|pending| !pending.surfaces().is_empty() && ready(session, pending, now))
+        .filter(|pending| !pending.surfaces().is_empty() && ready(session, pending))
 }
 
 /// The surfaces a fetched plan changes against the plan in effect.
@@ -793,7 +792,7 @@ impl Runner {
             removed,
         };
         let run_in_progress = !self.quiescent(&session_ref);
-        let applies_from_next_run = ready(&session, &pending, self.now());
+        let applies_from_next_run = ready(&session, &pending);
         let answer = json!(RefreshReply::new(
             PendingChange {
                 generation: request.generation,
@@ -956,7 +955,7 @@ impl Runner {
         let answer = json!(RefreshReply::new(
             state.clone(),
             !self.quiescent(session_ref),
-            ready(&session, &pending, self.now()),
+            ready(&session, &pending),
         ));
         session.baseline.accepted_generation = request.generation;
         session.baseline.pending = Some(state);
@@ -1251,7 +1250,7 @@ impl Runner {
             return Ok(None);
         }
         let due = match &session.change.pending {
-            Some(pending) => ready(&session, pending, self.now()),
+            Some(pending) => ready(&session, pending),
             None => session.change.flush_requested,
         };
         // A parked host is relaunched by the next send, which applies the change then.
@@ -1386,7 +1385,7 @@ impl Runner {
         let Some(stored) = current.change.pending.clone() else {
             return Ok(None);
         };
-        if stored.generation != pending.generation || !ready(&current, &stored, self.now()) {
+        if stored.generation != pending.generation || !ready(&current, &stored) {
             return Ok(None);
         }
         match &installed {
@@ -1428,7 +1427,7 @@ impl Runner {
     ) -> Result<bool, Refusal> {
         let Some(pending) = self
             .tool_change_at_run_start(session)
-            .filter(|pending| ready(session, pending, self.now()))
+            .filter(|pending| ready(session, pending))
         else {
             return Ok(true);
         };
@@ -1632,13 +1631,8 @@ impl Runner {
         if pending.tools_digest.is_some() {
             session.change.tools_digest = pending.tools_digest.clone();
         }
-        // The pending change must still be present when checking whether its six-hour
-        // wait elapsed. Keep the stored event's existing reason unchanged for readers.
-        let log_reason = super::plan_notes::apply_reason(&session.change, pending, self.now());
+        let reason = super::plan_notes::apply_reason(&session.change, pending);
         session.change.pending = None;
-        // Preserve the stored event's historical reason calculation; only the log uses
-        // the intact pending state captured above.
-        let reason = super::plan_notes::apply_reason(&session.change, pending, self.now());
         session.change.flush_requested = false;
         // The notes stood in for the change until now; the new surface carries it.
         session.change.notes.clear();
@@ -1697,7 +1691,7 @@ impl Runner {
         // request.
         self.store.window_changed(session_ref);
         tracing::info!(target: "runner", session = %session_ref, generation = pending.generation,
-            restarted, reason = %log_reason, run_id = ?run_id, "applied a mid-session plan change");
+            restarted, reason = %reason, run_id = ?run_id, "applied a mid-session plan change");
         Ok(())
     }
 
@@ -1722,7 +1716,7 @@ impl Runner {
             .filter(|pending| {
                 pending.generation == generation
                     && pending.surfaces().is_empty()
-                    && ready(&session, pending, self.now())
+                    && ready(&session, pending)
             })
             .cloned()
         else {
@@ -1735,7 +1729,7 @@ impl Runner {
         if !session.change.pending.as_ref().is_some_and(|current| {
             current.generation == pending.generation
                 && current.surfaces().is_empty()
-                && ready(&session, current, self.now())
+                && ready(&session, current)
         }) {
             return Ok(());
         }
@@ -1763,7 +1757,7 @@ impl Runner {
     pub(crate) async fn run_start_surface(&self, session_ref: &str) -> Result<Value, Refusal> {
         let _guard = self.lock(session_ref).await;
         let session = self.finish_reconciled_notes(session_ref).await?;
-        let due = due_in_place(&session, self.now());
+        let due = due_in_place(&session);
         let value = match due {
             Some(pending) => {
                 tracing::info!(target: "runner", session = %session_ref,
@@ -1783,7 +1777,7 @@ impl Runner {
     ) -> Result<Option<Value>, Refusal> {
         let _guard = self.lock(session_ref).await;
         let session = self.finish_reconciled_notes(session_ref).await?;
-        let due = due_in_place(&session, self.now());
+        let due = due_in_place(&session);
         let Some(catalog) = self.take_ready_catalogs(session_ref, &session, due)? else {
             return Ok(None);
         };
@@ -1803,7 +1797,7 @@ impl Runner {
         if let Some(pending) = session.change.pending.as_ref().filter(|pending| {
             !session.change.notes.is_empty()
                 && pending.surfaces().is_empty()
-                && ready(&session, pending, self.now())
+                && ready(&session, pending)
         }) {
             self.apply_no_surface_at_start(
                 session_ref,
@@ -2019,7 +2013,7 @@ impl Runner {
                     .write(session_ref, |tx| tx.clear_tool_catalog_candidate())?;
                 self.store.step_causes.forget(session_ref);
             }
-            if due_in_place(&session, self.now()).is_none() {
+            if due_in_place(&session).is_none() {
                 if verified {
                     let moves_floor = super::signed_floor::definitions_move(
                         &session,
@@ -2057,9 +2051,12 @@ impl Runner {
             }
         }
         let declared_before = billing::declared_part(&session);
-        let Some(mut pending) = session.change.pending.clone().filter(|pending| {
-            pending.generation == generation && ready(&session, pending, self.now())
-        }) else {
+        let Some(mut pending) = session
+            .change
+            .pending
+            .clone()
+            .filter(|pending| pending.generation == generation && ready(&session, pending))
+        else {
             // A newer change replaced it, or it already applied: install what is current.
             tracing::info!(target: "runner", session = %session_ref, generation,
                 "an install report named no pending change; answered the surface in effect");

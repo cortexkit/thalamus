@@ -3059,7 +3059,7 @@ impl Runner {
         {
             None
         } else {
-            super::session_change::required_relaunch_failure(&session, self.now())
+            super::session_change::required_relaunch_failure(&session)
         };
         if !first {
             let current = self

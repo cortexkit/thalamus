@@ -489,7 +489,7 @@ LOCAL_HOST_BINARY = {
     # waits; a model change applies a waiting change.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_plan_change_waits_as_a_note_until_its_reconcile_point",
     "thalamus-harness-module runner::tests_opencode2_real::plan_note_undo::real_opencode2_plan_note_undo_preserves_the_request_prefix",
-    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_route_without_a_note_form_applies_a_system_change_and_holds_tools",
+    "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_route_without_a_note_form_holds_system_and_tool_changes",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_model_change_applies_a_waiting_plan_change",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_tool_change_strips_earlier_signed_reasoning",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_tool_change_strips_earlier_signed_reasoning_under_a_view",
@@ -1036,7 +1036,7 @@ LOCAL_HOST_BINARY = {
     # change applied at the run's start there), and notes riding their results after a
     # switch to such a model.
     "thalamus-harness-module runner::tests_claude_code_real::notices::real_claude_code_a_ride_and_a_turn_note_reach_the_model_with_their_result",
-    "thalamus-harness-module runner::tests_claude_code_real::notices::real_claude_code_on_a_model_without_a_note_form_a_note_rides_and_a_change_applies_at_run_start",
+    "thalamus-harness-module runner::tests_claude_code_real::notices::real_claude_code_on_a_model_without_a_note_form_a_note_rides_and_a_change_waits",
     "thalamus-harness-module runner::tests_claude_code_real::notices::real_claude_code_after_a_switch_to_a_model_without_a_note_form_notes_ride_their_results",
     # Plan changes to the tools: an added tool taken through list_changed with no restart;
     # a removed tool refused at the MCP gate and a relaunch when the process isn't told;

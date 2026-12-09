@@ -152,7 +152,7 @@ impl Runner {
     }
 
     /// Whether a pending plan change has work at a run's first request: it applies there
-    /// (`immediately`, a flush, a reconcile point already reached, or six hours pending),
+    /// (`immediately`, a flush, or a reconcile point already reached),
     /// or a note telling of it is owed (`notes_until_rebuild`, no note for this change in
     /// place), or it changes nothing but applying it stops listing a note the session
     /// lists. A change pending without any of these does nothing at a run's start that the
@@ -180,7 +180,6 @@ impl Runner {
             return pending.compaction_added.is_some();
         }
         pending.policy == cortexkit_role_llm_runner::rungs::IMMEDIATELY
-            || super::plan_notes::aged(change, self.now())
             || !self.pending_note_texts(session_ref, change).is_empty()
     }
 
@@ -349,9 +348,9 @@ mod tests {
         // Its note is in place from an earlier run: nothing to do at this run's start.
         set(NOTES_UNTIL_REBUILD, now, true);
         assert_eq!(rig.runner.run_start_asks(&rig.key), None);
-        // Six hours pending: the change applies at this run's start.
-        rig.advance(super::super::plan_notes::PENDING_CEILING_MS);
-        assert_eq!(rig.runner.run_start_asks(&rig.key), Some("plan"));
+        // No age makes it apply: a week later the run still starts with nothing to ask.
+        rig.advance(7 * 24 * 60 * 60 * 1000);
+        assert_eq!(rig.runner.run_start_asks(&rig.key), None);
         let now = rig.runner.now();
         // A change that waits for a prefix rebuild has no note, and applies when the
         // request asks for its own reason.
@@ -387,7 +386,7 @@ mod tests {
                     tx.put_session(&session, 1)
                 })
                 .unwrap();
-            rig.advance(super::super::plan_notes::PENDING_CEILING_MS);
+            rig.advance(7 * 24 * 60 * 60 * 1000);
             assert_eq!(rig.runner.run_start_asks(&rig.key), None, "{policy}");
         }
     }

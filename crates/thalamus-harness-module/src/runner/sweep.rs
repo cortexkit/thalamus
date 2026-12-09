@@ -33,7 +33,6 @@ pub(super) struct SweepSession {
     system_changed: Option<bool>,
     pub flush_requested: Option<bool>,
     pub reconcile: Option<Value>,
-    pub pending_since_ms: Option<u64>,
     pub restore_recovery: Option<bool>,
 }
 
@@ -96,7 +95,6 @@ impl SweepSession {
         "$.change.pending.system_changed",
         "$.change.flush_requested",
         "$.change.reconcile",
-        "$.change.pending_since_ms",
         "$.restore_recovery",
     ];
 
@@ -121,16 +119,13 @@ impl SweepSession {
         self.head.unwrap_or(false)
     }
 
-    pub(super) fn change_due(&self, now: u64) -> bool {
+    pub(super) fn change_due(&self) -> bool {
         if self.pending_no_surface() {
             return false;
         }
         self.flush_requested.unwrap_or(false)
             || self.pending_policy.as_deref() == Some(cortexkit_role_llm_runner::rungs::IMMEDIATELY)
             || self.reconcile.is_some()
-            || self.pending_since_ms.is_some_and(|since| {
-                now.saturating_sub(since) >= super::plan_notes::PENDING_CEILING_MS
-            })
     }
 
     pub(super) fn pending_no_surface(&self) -> bool {
@@ -224,7 +219,6 @@ impl From<&SessionRecord> for SweepSession {
                 .reconcile
                 .as_ref()
                 .map(|reconcile| json!(reconcile)),
-            pending_since_ms: session.change.pending_since_ms,
             restore_recovery: Some(session.restore_recovery),
         }
     }

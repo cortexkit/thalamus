@@ -13,8 +13,12 @@
 //!   ([`First::rewrites_from`], `compaction_view::render::first_change`);
 //! - the request goes to another model or route than the previous one;
 //! - a change to effort or thinking mode requires a cache rebuild;
-//! - the oldest change still pending has waited six hours ([`PENDING_CEILING_MS`]);
+//! - the session's cache has lapsed by the run's first request: its newest touch is older
+//!   than the lifetime the route reported ([`reasons::CACHE_LAPSED`]);
 //! - the owner asked for `immediately` or flushed the prefix.
+//!
+//! No age forces an apply: a pending change waits for one of these however long that
+//! takes, since applying it anywhere else rewrites a cache that would have held.
 //!
 //! Undoing or restoring history is not a trigger by itself: an undo of the last turns
 //! leaves the first message as it was, so the cache before it still holds.
@@ -32,9 +36,9 @@
 //! places a fresh one.
 //!
 //! A note needs a system-authority form on the request's route: one that reaches the model
-//! as the plan owner's words, not the person's. When the route has none, a change to the
-//! system text applies at that run's start if no delivered notes would be dropped. A
-//! change to tools alone keeps waiting, its removals refused at the per-call gate.
+//! as the plan owner's words, not the person's. When the route has none, the model is told
+//! nothing meanwhile and the change waits for a reconcile point like any other. Its
+//! removals are refused at the per-call gate.
 use cortexkit_compaction_view::render::PlanItem;
 use cortexkit_role_llm_runner::content_digest::sha256_hex;
 use cortexkit_role_llm_runner::plan_notes::{tool_addition, tool_removal, NOTES_UNTIL_REBUILD};
@@ -43,9 +47,6 @@ use serde_json::{json, Value};
 
 use super::session_change::{ChangeState, PendingPlan};
 use super::{Error, Refusal, RunRecord, Runner, SessionRecord};
-
-/// How long a deferred change may wait for a reconcile point before it applies anyway.
-pub(crate) const PENDING_CEILING_MS: u64 = 6 * 60 * 60 * 1000;
 
 /// The refusal [`Runner::deliver_plan_note`] answers when the session owes the request a
 /// plan note but the runner can't say yet where it goes: no run is recorded for the
@@ -79,10 +80,10 @@ pub(crate) mod reasons {
     pub const ROUTE_CHANGED: &str = "route_changed";
     /// A different effort or thinking mode invalidated the cached prefix.
     pub const EFFORT_CHANGED: &str = "effort_change";
-    /// The change touches the system text and the route has no form for a note.
-    pub const NO_NOTE_FORM: &str = "no_note_form";
-    /// The oldest pending change waited [`super::PENDING_CEILING_MS`].
-    pub const PENDING_AGE: &str = "pending_age";
+    /// The session's cache had lapsed by the run's first request: its newest touch, on
+    /// the model serving the session, is older than the lifetime the route reported for
+    /// it (`Runner::cache_expired`). An unknown or implicit lifetime never counts.
+    pub const CACHE_LAPSED: &str = "cache_lapsed";
     pub const FLUSH: &str = "flush";
     pub const IMMEDIATELY: &str = "immediately";
 }
@@ -534,19 +535,8 @@ fn claude_version(model: &str) -> Option<(String, u64, u64)> {
     None
 }
 
-/// Whether the oldest pending change has waited long enough to apply anyway.
-pub(crate) fn aged(change: &ChangeState, now: u64) -> bool {
-    change
-        .pending
-        .as_ref()
-        .is_some_and(|pending| !change.applies_without_reconcile(pending))
-        && change
-            .pending_since_ms
-            .is_some_and(|since| now.saturating_sub(since) >= PENDING_CEILING_MS)
-}
-
 /// Why `pending` applies now on a session whose change state is `change`.
-pub(crate) fn apply_reason(change: &ChangeState, pending: &PendingPlan, now: u64) -> String {
+pub(crate) fn apply_reason(change: &ChangeState, pending: &PendingPlan) -> String {
     if change.applies_without_reconcile(pending) {
         "no_surface".into()
     } else if pending.policy == cortexkit_role_llm_runner::rungs::IMMEDIATELY {
@@ -555,8 +545,6 @@ pub(crate) fn apply_reason(change: &ChangeState, pending: &PendingPlan, now: u64
         reasons::FLUSH.into()
     } else if let Some(reconcile) = &change.reconcile {
         reconcile.reason.clone()
-    } else if aged(change, now) {
-        reasons::PENDING_AGE.into()
     } else {
         // A host restarted on the change for a reason of its own.
         "relaunch".into()
@@ -698,10 +686,11 @@ impl Runner {
 
     /// At a run's first model request, before its surface is chosen: a pending change
     /// reaches its reconcile point when the request goes to another route than the
-    /// session's previous request, or, under `notes_until_rebuild`, when it changes the
-    /// system text and the route has no note form. Either is recorded, and the change is
-    /// then offered with the surface. `route` is `provider/model`; `form` the note form
-    /// the route takes ([`note_form`]). The route is kept for the next run's comparison.
+    /// session's previous request, when a change of effort or thinking mode rebuilds
+    /// the cache, or when the session's cache has lapsed ([`reasons::CACHE_LAPSED`]).
+    /// Any of these is recorded, and the change is then offered with the surface.
+    /// `route` is `provider/model`; `form` the note form the route takes ([`note_form`]),
+    /// which decides where its notes go. The route is kept for the next run's comparison.
     /// `start` says who knows that this is a run's start ([`RunStart`]). Returns whether
     /// this boundary can also carry catalog discovery, before the surface is chosen.
     pub(crate) async fn run_start_reconcile(
@@ -773,7 +762,6 @@ impl Runner {
         }
         let now = self.now();
         let forced = session.change.flush_requested
-            || aged(&session.change, now)
             || session.change.pending.as_ref().is_some_and(|pending| {
                 pending.policy == cortexkit_role_llm_runner::rungs::IMMEDIATELY
                     && !session.change.applies_without_reconcile(pending)
@@ -820,12 +808,8 @@ impl Runner {
                     Some(reasons::ROUTE_CHANGED)
                 } else if effort_rebuild {
                     Some(reasons::EFFORT_CHANGED)
-                } else if pending.policy == NOTES_UNTIL_REBUILD
-                    && pending_system_differs(&session.change, pending)
-                    && session.change.notes.is_empty()
-                    && form.is_none()
-                {
-                    Some(reasons::NO_NOTE_FORM)
+                } else if self.cache_expired(session_ref, now) {
+                    Some(reasons::CACHE_LAPSED)
                 } else {
                     None
                 }
@@ -1180,7 +1164,6 @@ impl Runner {
         if pending.policy != NOTES_UNTIL_REBUILD
             || change.flush_requested
             || change.reconcile.is_some()
-            || aged(change, self.now())
             || self.run_requested(session_ref, change)
         {
             return Vec::new();

@@ -72,25 +72,15 @@ async fn projected_sweep_facts_match_the_full_large_record() {
         view.pending_policy.as_deref(),
         full.change.pending.as_ref().map(|p| p.policy.as_str())
     );
-    assert_eq!(view.pending_since_ms, full.change.pending_since_ms);
     assert_eq!(
         view.flush_requested,
         Some(full.change.flush_requested).filter(|value| *value)
     );
-    for now in [
-        full.last_activity,
-        full.last_activity + super::super::plan_notes::PENDING_CEILING_MS,
-    ] {
-        assert_eq!(
-            view.change_due(now),
-            !full.change.pending.as_ref().unwrap().surfaces().is_empty()
-                && super::super::session_change::ready(
-                    &full,
-                    full.change.pending.as_ref().unwrap(),
-                    now
-                )
-        );
-    }
+    assert_eq!(
+        view.change_due(),
+        !full.change.pending.as_ref().unwrap().surfaces().is_empty()
+            && super::super::session_change::ready(&full, full.change.pending.as_ref().unwrap())
+    );
     assert_eq!(
         json!(f.runner.session(&reference).unwrap().unwrap()),
         json!(full)
