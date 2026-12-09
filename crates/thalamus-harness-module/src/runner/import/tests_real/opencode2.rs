@@ -32,12 +32,14 @@ impl SourceServer {
             .output()
             .unwrap();
         assert!(version.status.success());
-        assert_eq!(
-            thalamus_harness_opencode::host::parse_version_output(
-                std::str::from_utf8(&version.stdout).unwrap(),
-            )
-            .unwrap(),
-            "2.4.6",
+        // The source writes the chat as a 0.49 user's OpenCode would: any release import accepts.
+        let written = thalamus_harness_opencode::host::parse_version_output(
+            std::str::from_utf8(&version.stdout).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            crate::runner::import::list::classify_opencode2(Some(&written)).is_ok(),
+            "the source writer {written} isn't a release import accepts"
         );
         let config_path = data.join("source.json");
         let mut config = providers.clone();
@@ -311,10 +313,9 @@ fn fixture(mids: &[String]) -> Vec<Value> {
 }
 
 async fn scenario(source: &Path, inline: bool) {
-    let writer = fs::canonicalize(
-        std::env::var_os("THALAMUS_OPENCODE2_COMPARE_BIN")
-            .expect("set THALAMUS_OPENCODE2_COMPARE_BIN to the OpenCode 2.4.6 source writer"),
-    )
+    let writer = fs::canonicalize(std::env::var_os("THALAMUS_OPENCODE2_COMPARE_BIN").expect(
+        "set THALAMUS_OPENCODE2_COMPARE_BIN to the source writer (an OpenCode 2.4.x or 2.5.x)",
+    ))
     .unwrap();
     let target = fs::canonicalize(
         std::env::var_os("THALAMUS_OPENCODE2_BIN")
@@ -476,7 +477,7 @@ async fn reopen(rig: &Rig, runner: Arc<Runner>, running: Running) -> (Arc<Runner
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.4.6 in THALAMUS_OPENCODE2_COMPARE_BIN, the target in THALAMUS_OPENCODE2_BIN and the holder image"]
+#[ignore = "needs the source writer (OpenCode 2.4.x or 2.5.x) in THALAMUS_OPENCODE2_COMPARE_BIN, the target in THALAMUS_OPENCODE2_BIN and the holder image"]
 async fn real_opencode2_imports_stock_parts_and_applies_views() {
     if let Some(source) = isolated("runner::import::tests_real::opencode2::real_opencode2_imports_stock_parts_and_applies_views", "XDG_DATA_HOME") {
         scenario(&source, false).await;
@@ -484,7 +485,7 @@ async fn real_opencode2_imports_stock_parts_and_applies_views() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.4.6 in THALAMUS_OPENCODE2_COMPARE_BIN, the target in THALAMUS_OPENCODE2_BIN and the holder image"]
+#[ignore = "needs the source writer (OpenCode 2.4.x or 2.5.x) in THALAMUS_OPENCODE2_COMPARE_BIN, the target in THALAMUS_OPENCODE2_BIN and the holder image"]
 async fn real_opencode2_imports_inline_parts_unchanged() {
     if let Some(source) = isolated(
         "runner::import::tests_real::opencode2::real_opencode2_imports_inline_parts_unchanged",
