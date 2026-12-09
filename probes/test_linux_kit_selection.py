@@ -68,6 +68,7 @@ class Selection(unittest.TestCase):
             write("pi-extension/thalamus/package.json", '{"devDependencies":{"@earendil-works/pi-coding-agent":"1.8.0"}}')
             pi = write("bin/pi", "#!/bin/sh\necho 1.8.0\n", 0o755)
             opencode = write("bin/opencode", "#!/bin/sh\necho 'opencode v2.4.6'\n", 0o755)
+            opencode_250 = write("bin/opencode-2.5.0", "#!/bin/sh\necho 'opencode v2.5.0'\n", 0o755)
             opencode_245 = write("bin/opencode-2.4.5", "#!/bin/sh\necho 'opencode v2.4.5'\n", 0o755)
             opencode_244 = write("bin/opencode-2.4.4", "#!/bin/sh\necho 'opencode v2.4.4'\n", 0o755)
             claude = write("bin/claude", "#!/bin/sh\necho '2.1.337 (Claude Code)'\n", 0o755)
@@ -105,6 +106,7 @@ esac
             claude_exclusions = ["real_claude_code_renders_a_view_mid_tool_loop_on_a_live_model"]
             for host, binary, version, fetched, exclusions in [
                 ("opencode2", opencode, "2.1.337", "2.1.337", opencode_exclusions),
+                ("opencode2", opencode_250, "2.1.337", "2.1.337", opencode_exclusions),
                 ("opencode2", opencode_245, "2.1.337", "2.1.337", opencode_exclusions),
                 ("opencode2", opencode_244, "2.1.337", "2.1.337", opencode_exclusions),
                 ("claude-code", claude, "2.1.337", "2.1.336", claude_exclusions),
@@ -129,7 +131,7 @@ esac
                     self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                     self.assertIn(f"Claude Code: {version} (Claude Code)", result.stdout)
                     if host == "opencode2":
-                        compare = "2.4.6" if binary == opencode_245 else "2.4.5"
+                        compare = "2.4.6" if binary in (opencode_245, opencode_250) else "2.4.5"
                         self.assertIn(f"\nopencode v{compare}\n", result.stdout)
                     self.assertEqual(fetch_calls.read_text().splitlines(), [fetched])
                     records = [line.split("\t", 2) for line in calls.read_text().splitlines()]
@@ -146,7 +148,9 @@ esac
                     self.assertIn(f"test(/^runner::tests_{host.replace('-', '_')}_real::/)", run)
                     self.assertIn("and not test(/::", run)
                     self.assertEqual("real_opencode2_responses_adds_only_status_to_a_replayed_tool_call" in run,
-                                     binary == opencode_244)
+                                      binary in (opencode_244, opencode_250))
+                    self.assertEqual("real_opencode2_responses_replays_tool_calls_without_changing_request_bytes" in run,
+                                      host == "opencode2" and binary != opencode_250)
                     for excluded in exclusions:
                         self.assertIn(excluded, run)
 

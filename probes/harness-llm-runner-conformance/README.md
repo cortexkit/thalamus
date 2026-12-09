@@ -33,7 +33,7 @@ the tool providers `conformance-tools` (`conformance_echo`) and `conformance-com
 through `cortexkit_test_support::ckdev_binary`.
 
 The module's configuration names the OpenCode binary (`THALAMUS_OPENCODE2_BIN`,
-whose `--version` must be `opencode v2.4.6`, `opencode v2.4.5`, `opencode v2.4.4`, `opencode v2.4.3`,
+whose `--version` must be `opencode v2.5.0`, `opencode v2.4.6`, `opencode v2.4.5`, `opencode v2.4.4`, `opencode v2.4.3`,
 `opencode v2.4.2`, `opencode v2.4.1`, or `opencode v2.3.2`) and the repository's
 `opencode2-plugin/thalamus`. The server's providers point at a loopback model in the
 test process that answers the kit's scripts over both the OpenAI-compatible and the
@@ -352,9 +352,9 @@ The kit has no case-selection API, so the script extracts the kit crate the lock
 pins, checks its checksum and filters only the loop over its cases; case bodies and
 assertions are unchanged. It fetches OpenCode 2.4.6 by default, or Claude Code 2.1.337 with
 `KIT_HOST=claude-code`. For OpenCode, `KIT_OPENCODE_VERSION` can select 2.3.2, 2.4.1,
-2.4.2, 2.4.3, 2.4.4, or 2.4.5 instead.
+2.4.2, 2.4.3, 2.4.4, 2.4.5, or 2.5.0 instead.
 The full Linux kit stages the other release for the 2.4.5/2.4.6 real-host request
-comparisons, or stages 2.4.5 when started with 2.4.4. Set
+comparisons, 2.4.5 when started with 2.4.4, or 2.4.6 when started with 2.5.0. Set
 `THALAMUS_OPENCODE2_COMPARE_BIN` to reuse an already staged executable.
 The daemon source defaults to a checkout of subconscious beside
 this one (override with `KIT_SUBCONSCIOUS_SOURCE`). `KIT_KEEP_LOGS=1` keeps the cases'

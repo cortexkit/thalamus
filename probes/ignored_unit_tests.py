@@ -349,6 +349,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::binary_versions::real_opencode2_omits_empty_signature_on_a_custom_anthropic_provider",
     "thalamus-harness-module runner::tests_opencode2_real::binary_versions::real_opencode2_reopens_on_the_other_binary_without_changing_request_bytes",
     "thalamus-harness-module runner::tests_opencode2_real::binary_versions::real_opencode2_responses_adds_only_status_to_a_replayed_tool_call",
+    "thalamus-harness-module runner::tests_opencode2_real::binary_versions::real_opencode2_responses_replays_tool_calls_without_changing_request_bytes",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_refused_connect_ends_without_backoff",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_cut_after_http_200_ends_with_backoff",
     "thalamus-harness-module opencode2::servers::tests::real_opencode2_enabling_workers_keeps_the_held_heads_server",

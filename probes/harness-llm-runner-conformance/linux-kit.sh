@@ -29,8 +29,8 @@ opencode2)
     export THALAMUS_OPENCODE2_BIN="$host_binary"
     opencode_version=$("$host_binary" --version)
     case "$opencode_version" in
-        'opencode v2.3.2'|'opencode v2.4.1'|'opencode v2.4.2'|'opencode v2.4.3'|'opencode v2.4.4'|'opencode v2.4.5'|'opencode v2.4.6') ;;
-        *) echo "Expected OpenCode 2.3.2, 2.4.1, 2.4.2, 2.4.3, 2.4.4, 2.4.5 or 2.4.6: $host_binary" >&2; exit 2 ;;
+        'opencode v2.3.2'|'opencode v2.4.1'|'opencode v2.4.2'|'opencode v2.4.3'|'opencode v2.4.4'|'opencode v2.4.5'|'opencode v2.4.6'|'opencode v2.5.0') ;;
+        *) echo "Expected OpenCode 2.3.2, 2.4.1, 2.4.2, 2.4.3, 2.4.4, 2.4.5, 2.4.6 or 2.5.0: $host_binary" >&2; exit 2 ;;
     esac
     real_tests='test(/^runner::tests_opencode2_real::/) and not test(/::(long_session_cost::|opencode2_turn_cost_at_1k_and_150k_messages$|opencode2_turn_cost_by_turns_taken$|opencode2_unasked_step_cost_by_window_size$|opencode2_server_cost_by_concurrent_capped_sessions$)/)'
     real_label=OpenCode
@@ -120,6 +120,7 @@ cleanup() {
 trap cleanup EXIT
 if [[ $KIT_HOST == opencode2 ]]; then
     case "$opencode_version" in
+        'opencode v2.5.0') compare_version=2.4.6 ;;
         'opencode v2.4.6') compare_version=2.4.5 ;;
         'opencode v2.4.5') compare_version=2.4.6 ;;
         'opencode v2.4.4') compare_version=2.4.5 ;;
@@ -129,9 +130,16 @@ if [[ $KIT_HOST == opencode2 ]]; then
         bash "$root/probes/opencode-linux/fetch.sh" "$work/opencode-compare" "$compare_version"
         export THALAMUS_OPENCODE2_COMPARE_BIN="$work/opencode-compare/opencode"
     fi
-    if [[ $opencode_version == 'opencode v2.4.4' ]] ||
-        [[ $opencode_version == 'opencode v2.4.5' && $("$THALAMUS_OPENCODE2_COMPARE_BIN" --version) == 'opencode v2.4.4' ]]; then
-        real_tests+=' and not test(=runner::tests_opencode2_real::binary_versions::real_opencode2_responses_adds_only_status_to_a_replayed_tool_call)'
+    if [[ -n ${compare_version:-} ]]; then
+        other=$("$THALAMUS_OPENCODE2_COMPARE_BIN" --version)
+        case "$opencode_version:$other" in
+            'opencode v2.4.5:opencode v2.4.6'|'opencode v2.4.6:opencode v2.4.5') ;;
+            *) real_tests+=' and not test(=runner::tests_opencode2_real::binary_versions::real_opencode2_responses_adds_only_status_to_a_replayed_tool_call)' ;;
+        esac
+        case "$opencode_version:$other" in
+            'opencode v2.4.6:opencode v2.5.0'|'opencode v2.5.0:opencode v2.4.6') ;;
+            *) real_tests+=' and not test(=runner::tests_opencode2_real::binary_versions::real_opencode2_responses_replays_tool_calls_without_changing_request_bytes)' ;;
+        esac
     fi
 fi
 export THALAMUS_CONFORMANCE_SCRATCH="$work/scratch"

@@ -8,7 +8,7 @@ pub(super) const LABEL: &str = "real-opencode2-binary-versions";
 fn binaries() -> (PathBuf, PathBuf) {
     let path = |name| {
         PathBuf::from(std::env::var_os(name).unwrap_or_else(|| {
-            panic!("set {name} to a verified OpenCode 2.4.4, 2.4.5 or 2.4.6 executable")
+            panic!("set {name} to a verified OpenCode 2.4.4, 2.4.5, 2.4.6 or 2.5.0 executable")
         }))
     };
     (
@@ -51,9 +51,12 @@ fn assert_version_pair(first: &str, second: &str) {
     assert!(
         matches!(
             (first, second),
-            ("2.4.4" | "2.4.6", "2.4.5") | ("2.4.5", "2.4.4" | "2.4.6")
+            ("2.4.4" | "2.4.6", "2.4.5")
+                | ("2.4.5", "2.4.4" | "2.4.6")
+                | ("2.4.6", "2.5.0")
+                | ("2.5.0", "2.4.6")
         ),
-        "expected to compare OpenCode 2.4.5 with 2.4.4 or 2.4.6, got {first} and {second}"
+        "expected OpenCode 2.4.4/2.4.5, 2.4.5/2.4.6 or 2.4.6/2.5.0, got {first} and {second}"
     );
 }
 
@@ -72,7 +75,7 @@ fn next_request(rig: &Rig, turns: usize, path: &str, marker: &str) -> (String, V
 
 async fn next_after_unsigned_thinking(writer: &Path, reader: &Path) -> (String, String) {
     let mut rig = rig(writer, true).await;
-    assert_eq!(version(&rig).await, "2.4.5");
+    assert_eq!(version(&rig).await, executable_version(writer));
     let binding = rig.binding("ses_empty_thinking");
     let first = rig
         .turn(
@@ -134,15 +137,19 @@ async fn next_after_unsigned_thinking(writer: &Path, reader: &Path) -> (String, 
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.4.5 and 2.4.6 (or 2.4.4) in THALAMUS_OPENCODE2_BIN and THALAMUS_OPENCODE2_COMPARE_BIN; loopback model"]
+#[ignore = "needs a verified OpenCode pair in THALAMUS_OPENCODE2_BIN and THALAMUS_OPENCODE2_COMPARE_BIN; loopback model"]
 async fn real_opencode2_omits_empty_signature_on_a_custom_anthropic_provider() {
     let (primary, other) = binaries();
     let a = executable_version(&primary);
     let b = executable_version(&other);
     assert_version_pair(&a, &b);
-    // Start both continuations with history from the release that first stored
-    // empty signatures, so both readers see the same problematic reasoning part.
-    let writer = if a == "2.4.5" { &primary } else { &other };
+    // Both readers must see the same empty signature. OpenCode 2.4.4 didn't store it, so
+    // use 2.4.5 for its comparison and 2.4.6 when comparing with 2.5.0.
+    let writer = if a == "2.4.5" || (a == "2.4.6" && b == "2.5.0") {
+        &primary
+    } else {
+        &other
+    };
     let (primary_version, primary_bytes) = next_after_unsigned_thinking(writer, &primary).await;
     assert_eq!(primary_version, a);
     let (other_version, other_bytes) = next_after_unsigned_thinking(writer, &other).await;
@@ -150,7 +157,7 @@ async fn real_opencode2_omits_empty_signature_on_a_custom_anthropic_provider() {
     assert_eq!(primary_bytes, other_bytes, "OpenCode {a} versus {b}");
 }
 
-async fn request_after_reopen(writer: &Path, reader: &Path) -> (String, String, String) {
+async fn request_after_reopen(writer: &Path, reader: &Path) -> (String, String, [String; 2]) {
     let mut rig = rig(writer, false).await;
     let written_with = version(&rig).await;
     let binding = rig.binding("ses_cross_version_reopen");
@@ -207,12 +214,37 @@ async fn request_after_reopen(writer: &Path, reader: &Path) -> (String, String, 
     ] {
         assert!(messages.contains(retained), "missing {retained}: {body}");
     }
+
+    // Reopen again with the original writer, including the turn written by the intervening
+    // binary. This tests that it can read newer writes, not just its own old data.
+    let reader_pid = rig.running.server_pid().await.unwrap();
+    rig.config.executable = writer.to_owned();
+    rig.restart().await;
+    assert_eq!(version(&rig).await, written_with);
+    assert_ne!(rig.running.server_pid().await.unwrap(), reader_pid);
+    let returned = rig
+        .turn(
+            &binding,
+            json!({"prompt": "Continue after returning.", "send_id": "four"}),
+        )
+        .await;
+    assert_eq!(returned["state"], "completed", "{returned}");
+    assert_eq!(native_of(&rig, &binding), native);
+    let (returned_bytes, returned_body) =
+        next_request(&rig, 4, "/v1/chat/completions", "Continue after returning.");
+    let returned_messages = returned_body["messages"].to_string();
+    for retained in ["Remember this text.", "Refer back to both.", PNG] {
+        assert!(
+            returned_messages.contains(retained),
+            "missing {retained}: {returned_body}"
+        );
+    }
     rig.running.shutdown().await;
-    (written_with, reopened_with, raw)
+    (written_with, reopened_with, [raw, returned_bytes])
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.4.5 and 2.4.6 (or 2.4.4) in THALAMUS_OPENCODE2_BIN and THALAMUS_OPENCODE2_COMPARE_BIN; loopback model"]
+#[ignore = "needs a verified OpenCode pair in THALAMUS_OPENCODE2_BIN and THALAMUS_OPENCODE2_COMPARE_BIN; loopback model"]
 async fn real_opencode2_reopens_on_the_other_binary_without_changing_request_bytes() {
     let (primary, other) = binaries();
     let (a, same, control) = request_after_reopen(&primary, &primary).await;
@@ -220,7 +252,14 @@ async fn real_opencode2_reopens_on_the_other_binary_without_changing_request_byt
     assert_eq!(a, same);
     assert_eq!(a, writer);
     assert_version_pair(&a, &b);
-    assert_eq!(control, changed, "OpenCode {a} reopened by {a} versus {b}");
+    assert_eq!(
+        control[0], changed[0],
+        "OpenCode {a} reopened by {a} versus {b}"
+    );
+    assert_eq!(
+        control[1], changed[1],
+        "OpenCode {a} after an intervening turn from {a} versus {b}"
+    );
 }
 
 async fn responses_after_reopen(writer: &Path, reader: &Path) -> String {
@@ -237,7 +276,7 @@ async fn responses_after_reopen(writer: &Path, reader: &Path) -> String {
         },
     )
     .await;
-    assert_eq!(version(&rig).await, "2.4.5");
+    assert_eq!(version(&rig).await, executable_version(writer));
     rig.provider.tool_replies.lock().unwrap().insert(
         ("aft".into(), "bash".into()),
         json!({"content": [{"type": "text", "text": "RESPONSES_TOOL_RESULT"}]}),
@@ -326,4 +365,28 @@ async fn real_opencode2_responses_adds_only_status_to_a_replayed_tool_call() {
         }),
         "OpenCode 2.4.5: {control}\nOpenCode 2.4.6: {changed}"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.4.6 and 2.5.0 in THALAMUS_OPENCODE2_BIN and THALAMUS_OPENCODE2_COMPARE_BIN; loopback model"]
+async fn real_opencode2_responses_replays_tool_calls_without_changing_request_bytes() {
+    let (primary, other) = binaries();
+    let a = executable_version(&primary);
+    let b = executable_version(&other);
+    assert!(matches!(
+        (a.as_str(), b.as_str()),
+        ("2.4.6", "2.5.0") | ("2.5.0", "2.4.6")
+    ));
+    let control = responses_after_reopen(&primary, &primary).await;
+    let changed = responses_after_reopen(&primary, &other).await;
+    let decoded: Value = serde_json::from_str(&control).unwrap();
+    assert!(
+        decoded["input"].as_array().unwrap().iter().any(|item| {
+            item["type"] == "function_call"
+                && item["name"] == "bash"
+                && item["status"] == "completed"
+        }),
+        "no completed tool replay: {control}"
+    );
+    assert_eq!(control, changed, "OpenCode {a} reopened by {a} versus {b}");
 }

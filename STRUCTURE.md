@@ -128,8 +128,8 @@ stand-in model. Each needs its pinned version:
 
 - **OpenCode 2.4.6:** `probes/opencode-linux/fetch.sh <folder>` fetches the default
   Linux build and checks its digests; set `THALAMUS_OPENCODE2_BIN=<folder>/opencode`.
-  Pass `2.4.5` explicitly for rollback. The two-version request tests also need
-  `THALAMUS_OPENCODE2_COMPARE_BIN` pointing to the other version's executable.
+  Pass `2.5.0` explicitly for the newer release or `2.4.5` for rollback. The two-version
+  request tests also need `THALAMUS_OPENCODE2_COMPARE_BIN` pointing to the other executable.
   OpenCode 2.4.4, 2.4.3, 2.4.2 and 2.4.1 are still accepted, and probes that name 2.3.2
   need it explicitly.
 - **Pi 1.8.0:** `npm ci` in `pi-extension/thalamus`, then

@@ -36,6 +36,10 @@ case "$OC_VERSION" in
     OC_INTEGRITY='sha512-ofQ6QaPmN1JvCQqM/n+VWDKM6dibb5TH6TH+97bXXY77hJBIfNCIpv2kU3RNWpLzherLGQDUKriPh7/mdOGGsA=='
     OC_SHA256=d70e06a81dd8649f8b7fec89a3064d1f4690b05f356b10df7f0beec3ce6a250f
     ;;
+  2.5.0)
+    OC_INTEGRITY='sha512-+/D3cveWid1s0QH26OXiUZjswtNt4PO2qV10ddHhQckV+mfvfXFdDssIULNirLuW24tGKhufuY/bW3WDwuxwUQ=='
+    OC_SHA256=52dc2da18359f8f0b39d7fafed41a530bdb6dbcf2a8a7715bbc19b69d9b2b815
+    ;;
   *) echo "Unsupported OpenCode version: $OC_VERSION" >&2; exit 2 ;;
 esac
 OC_ARCHIVE="opencode-cli-darwin-arm64-$OC_VERSION.tgz"
