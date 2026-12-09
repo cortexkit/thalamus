@@ -1252,6 +1252,12 @@ impl Journal {
         // Keep the entries and indexes for the copied prefix: these are the same entries,
         // even if new assistant rows would give the same bodies different names now.
         let request = &self.requests[latest_index];
+        let previous = self
+            .latest
+            .as_ref()
+            .ok()
+            .and_then(|path| path.last())
+            .copied();
         let kept = match (&mut self.latest, extends) {
             (Ok(path), true) if keep <= path.len() => {
                 #[cfg(test)]
@@ -1266,9 +1272,7 @@ impl Journal {
             }
         };
         self.index_no_visible_output();
-        if let Some(resume) = &mut self.restart_continuations {
-            resume.finish(self.latest.as_ref().ok().and_then(|path| path.last()));
-        }
+        self.finish_restart_continuation(previous);
         #[cfg(test)]
         if self.whole_path {
             let previous = std::mem::take(&mut self.latest_mids);
