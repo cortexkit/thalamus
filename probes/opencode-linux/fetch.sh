@@ -3,11 +3,11 @@ set -euo pipefail
 
 root="$(cd "$(dirname "$0")/../.." && pwd)"
 if [[ $# -gt 2 ]]; then
-    echo "Usage: $0 [destination-directory] [2.3.2|2.4.1|2.4.2|2.4.3|2.4.4|2.4.5|2.4.6|2.5.0]" >&2
+    echo "Usage: $0 [destination-directory] [2.3.2|2.4.1|2.4.2|2.4.3|2.4.4|2.4.5|2.4.6|2.5.0|2.5.1]" >&2
     exit 2
 fi
 # Accept only the checksummed glibc x64 Linux releases.
-version=${2:-2.5.0}
+version=${2:-2.5.1}
 case "$version" in
     2.3.2)
         archive_sha256=845468e35aa5a2b574945a0b96675e64c604f5279ced9aa7245068d8c0b6f6bb
@@ -47,6 +47,11 @@ case "$version" in
         archive_integrity=sha512-YpDnfdoTHGqY0GIzcN5UC9FLSAuLq4TGW6thd53Eb3Q/XW2nwB3U7qxlitjxFHDdBi1qjpFGmDJhc7YOIsZpYw==
         archive_sha256=a74ab35125fb366ca9aa367c8ad0880d04a430ef2f33b2b141ad15ececb1d522
         binary_sha256=ad7ec72fd40aa52e8d0e08061b1084f2eb3416a4eeb505078ec402c6f47e6bb5
+        ;;
+    2.5.1)
+        archive_integrity=sha512-U0NG5ofVscMnoZoDas9NUfZ+6dDc26Tm1yhBBpcR2LioteLzy4dyKjxYVFTFjS0UinqiKLn0iJfbDzG4XUONjg==
+        archive_sha256=1619d2272a1431b2fe3404a630d916b358979af24de908b1edf01048f849e308
+        binary_sha256=68a16c6e3c1ee6d1872bfdc8d5f42aeedfed863cfff3fc4a69e895678d9e025b
         ;;
     *) echo "Unsupported OpenCode version: $version" >&2; exit 2 ;;
 esac

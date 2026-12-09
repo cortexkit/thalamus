@@ -8,7 +8,9 @@ pub(super) const LABEL: &str = "real-opencode2-binary-versions";
 fn binaries() -> (PathBuf, PathBuf) {
     let path = |name| {
         PathBuf::from(std::env::var_os(name).unwrap_or_else(|| {
-            panic!("set {name} to a verified OpenCode 2.4.4, 2.4.5, 2.4.6 or 2.5.0 executable")
+            panic!(
+                "set {name} to a verified OpenCode 2.4.4, 2.4.5, 2.4.6, 2.5.0 or 2.5.1 executable"
+            )
         }))
     };
     (
@@ -47,16 +49,20 @@ async fn version(rig: &Rig) -> String {
         .unwrap()
 }
 
+fn is_exact_responses_pair(first: &str, second: &str) -> bool {
+    matches!(
+        (first, second),
+        ("2.4.6" | "2.5.1", "2.5.0") | ("2.5.0", "2.4.6" | "2.5.1")
+    )
+}
+
 fn assert_version_pair(first: &str, second: &str) {
     assert!(
         matches!(
             (first, second),
-            ("2.4.4" | "2.4.6", "2.4.5")
-                | ("2.4.5", "2.4.4" | "2.4.6")
-                | ("2.4.6", "2.5.0")
-                | ("2.5.0", "2.4.6")
-        ),
-        "expected OpenCode 2.4.4/2.4.5, 2.4.5/2.4.6 or 2.4.6/2.5.0, got {first} and {second}"
+            ("2.4.4" | "2.4.6", "2.4.5") | ("2.4.5", "2.4.4" | "2.4.6")
+        ) || is_exact_responses_pair(first, second),
+        "expected OpenCode 2.4.4/2.4.5, 2.4.5/2.4.6, 2.4.6/2.5.0 or 2.5.0/2.5.1, got {first} and {second}"
     );
 }
 
@@ -144,8 +150,8 @@ async fn real_opencode2_omits_empty_signature_on_a_custom_anthropic_provider() {
     let b = executable_version(&other);
     assert_version_pair(&a, &b);
     // Both readers must see the same empty signature. OpenCode 2.4.4 didn't store it, so
-    // use 2.4.5 for its comparison and 2.4.6 when comparing with 2.5.0.
-    let writer = if a == "2.4.5" || (a == "2.4.6" && b == "2.5.0") {
+    // use 2.4.5 when available; the other pairs can use the older writer.
+    let writer = if a == "2.4.5" || (b != "2.4.5" && a < b) {
         &primary
     } else {
         &other
@@ -368,15 +374,12 @@ async fn real_opencode2_responses_adds_only_status_to_a_replayed_tool_call() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs OpenCode 2.4.6 and 2.5.0 in THALAMUS_OPENCODE2_BIN and THALAMUS_OPENCODE2_COMPARE_BIN; loopback model"]
+#[ignore = "needs OpenCode 2.4.6/2.5.0 or 2.5.0/2.5.1 in THALAMUS_OPENCODE2_BIN and THALAMUS_OPENCODE2_COMPARE_BIN; loopback model"]
 async fn real_opencode2_responses_replays_tool_calls_without_changing_request_bytes() {
     let (primary, other) = binaries();
     let a = executable_version(&primary);
     let b = executable_version(&other);
-    assert!(matches!(
-        (a.as_str(), b.as_str()),
-        ("2.4.6", "2.5.0") | ("2.5.0", "2.4.6")
-    ));
+    assert!(is_exact_responses_pair(&a, &b), "got {a} and {b}");
     let control = responses_after_reopen(&primary, &primary).await;
     let changed = responses_after_reopen(&primary, &other).await;
     let decoded: Value = serde_json::from_str(&control).unwrap();

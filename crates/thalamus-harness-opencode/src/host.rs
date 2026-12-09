@@ -48,7 +48,7 @@ pub enum HostLane {
 
 /// Exact executable versions this module accepts.
 pub const ACCEPTED: &[&str] = &[
-    "2.0.26", "2.3.2", "2.4.1", "2.4.2", "2.4.3", "2.4.4", "2.4.5", "2.4.6", "2.5.0",
+    "2.0.26", "2.3.2", "2.4.1", "2.4.2", "2.4.3", "2.4.4", "2.4.5", "2.4.6", "2.5.0", "2.5.1",
 ];
 
 /// Whether `version` is exactly an accepted one. Any other version, including a newer patch,
@@ -1161,7 +1161,7 @@ fn disable_automations(settings: &mut serde_json::Value, version: &str) {
     settings["experimental"] = serde_json::json!({"automations": false});
     // OpenCode 2.4 and 2.5 default automations on and ignore the old switch. Earlier
     // versions do not recognize the top-level key.
-    if version.starts_with("2.4.") || version == "2.5.0" {
+    if version.starts_with("2.4.") || matches!(version, "2.5.0" | "2.5.1") {
         settings["automations"] = serde_json::json!(false);
     }
 }
@@ -1182,7 +1182,10 @@ fn launch_settings(
     // Keep assistant parts in their message row so the stream producer can read it.
     // OpenCode 2.4 defaults to separate rows. A message it already split stays split,
     // and the producer still refuses that message by name rather than stream half of it.
-    if version.starts_with("2.3.") || version.starts_with("2.4.") || version == "2.5.0" {
+    if version.starts_with("2.3.")
+        || version.starts_with("2.4.")
+        || matches!(version, "2.5.0" | "2.5.1")
+    {
         settings["experimental"]["part_rows"] = serde_json::json!(false);
     }
     let Some(launch) = bridge else {
