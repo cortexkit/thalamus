@@ -54,8 +54,12 @@ pub struct State {
     /// What the tools provider saw of each system-text default case's catalog
     /// requests, by the case's session.
     pub system_text_default: BTreeMap<String, SystemTextDefault>,
+    /// System-text answers the plan provider sent for the mid-run apply experiment.
+    pub mid_run_system_answers: BTreeMap<String, Value>,
     /// Model steps the kit holds, by scripted model id ([`ModelHold`]).
     pub model_holds: BTreeMap<String, ModelHold>,
+    /// Models whose retries of an already held request also wait for release.
+    pub hold_model_retries: std::collections::BTreeSet<String>,
     /// Every model request's body exactly as it arrived, in arrival order, with its
     /// scripted model id and the fork it was made for ([`fork_of`]).
     pub raw: Vec<RawRequest>,
@@ -1030,6 +1034,19 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
                 Ok(("{}".to_owned(), "application/json"))
             }
         }
+    } else if request.url() == "/mid-run-stamp" {
+        match body["phase"].as_str() {
+            Some(phase @ ("initial" | "replacement")) => {
+                shared
+                    .0
+                    .lock()
+                    .unwrap()
+                    .mid_run_system_answers
+                    .insert(phase.to_owned(), body["answer"].clone());
+                Ok(("{}".to_owned(), "application/json"))
+            }
+            _ => Err("unrecognized mid-run plan stamp phase".into()),
+        }
     } else if request.url().starts_with("/user-command/") {
         user_commands::serve(request.url(), &body, &mut shared.0.lock().unwrap())
             .map(|answer| (answer.to_string(), "application/json"))
@@ -1166,7 +1183,10 @@ fn serve(mut request: tiny_http::Request, shared: Shared) {
         // A held step: the request counts as received at once, and its answer waits
         // for the kit's release (cancellation must reach the runner during the step).
         let mut timed_out = false;
-        if state.model_holds.get(&model) == Some(&ModelHold::Armed) {
+        let held = state.model_holds.get(&model);
+        if held == Some(&ModelHold::Armed)
+            || (held == Some(&ModelHold::Received) && state.hold_model_retries.contains(&model))
+        {
             state.model_holds.insert(model.clone(), ModelHold::Received);
             shared.1.notify_all();
             if state.midstream_models.remove(&model) {

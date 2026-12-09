@@ -352,15 +352,7 @@ async fn compaction_part_tags(
     session: &str,
     mid: &str,
 ) -> Result<Vec<(String, Option<u64>)>, HarnessError> {
-    let identity = root.join(format!("{COMPACTION_PROVIDER}.json"));
-    wait_file(&identity).await?;
-    let consumer: Value =
-        serde_json::from_slice(&std::fs::read(&identity).map_err(error)?).map_err(error)?;
-    let request = json!({"op":"route.open","target":{"kind":"management_surface","module_id":"thalamus-harness"},
-        "identity":{"project_root":root.join("project"),"harness":Host::selected().harness(),"session":native::bound_name(session)},
-        "consumer_identity":consumer,"scope":{"owner":{"kind":"reserved","module_id":"conformance-owner"},"ref":"conformance","scope_epoch":1},
-        "role_versions":{"compaction-runner":"v1"}});
-    let route = route::Route::open(&root.join("runtime/subc-connection.json"), request).await?;
+    let route = compaction_route(root, session).await?;
     let mut stream = route.stream.lock().await;
     let read = json!({"method":"session.entries",
         "params":{"select":{"by":"mids","mids":[mid]},"detail":"compact"}});
@@ -379,6 +371,18 @@ async fn compaction_part_tags(
         .flat_map(|entry| entry["parts"].as_array().into_iter().flatten())
         .filter_map(|part| Some((part["id"].as_str()?.to_owned(), part["tag"].as_u64())))
         .collect())
+}
+
+async fn compaction_route(root: &Path, session: &str) -> Result<route::Route, HarnessError> {
+    let identity = root.join(format!("{COMPACTION_PROVIDER}.json"));
+    wait_file(&identity).await?;
+    let consumer: Value =
+        serde_json::from_slice(&std::fs::read(&identity).map_err(error)?).map_err(error)?;
+    let request = json!({"op":"route.open","target":{"kind":"management_surface","module_id":"thalamus-harness"},
+        "identity":{"project_root":root.join("project"),"harness":Host::selected().harness(),"session":native::bound_name(session)},
+        "consumer_identity":consumer,"scope":{"owner":{"kind":"reserved","module_id":"conformance-owner"},"ref":"conformance","scope_epoch":1},
+        "role_versions":{"compaction-runner":"v1"}});
+    route::Route::open(&root.join("runtime/subc-connection.json"), request).await
 }
 
 pub struct Instance {
@@ -1288,7 +1292,8 @@ impl LlmRunnerSubject for Subject {
 
     fn host_survives_restart(&self) -> bool {
         self.host == Host::OpenCode2
-            && std::env::var("KIT_RESTART_SURVIVAL").is_ok_and(|value| value == "1")
+            && (self.current_case.lock().unwrap().as_str() == "plan_mid_run_apply_restart"
+                || std::env::var("KIT_RESTART_SURVIVAL").is_ok_and(|value| value == "1"))
     }
 
     fn host_runs_step_tool_calls_concurrently(&self) -> bool {
@@ -1306,6 +1311,20 @@ impl LlmRunnerSubject for Subject {
     ) -> Result<cortexkit_role_llm_runner_conformance::RestartSurvivalObservation, HarnessError>
     {
         restart::observe(self, root, point, mode, marker).await
+    }
+
+    fn plan_mid_run_apply_restart_supported(&self) -> bool {
+        self.host == Host::OpenCode2
+    }
+
+    async fn plan_mid_run_apply_restart_observation(
+        &self,
+        root: &Path,
+        fixture: &cortexkit_role_llm_runner_conformance::PlanNotesFixture,
+        script: Script,
+    ) -> Result<cortexkit_role_llm_runner_conformance::PlanMidRunApplyObservation, HarnessError>
+    {
+        restart::observe_plan_apply(self, root, fixture, script).await
     }
 
     async fn prepare_user_commands(

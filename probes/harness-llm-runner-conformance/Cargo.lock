@@ -1032,6 +1032,7 @@ dependencies = [
  "async-trait",
  "base64",
  "cortexkit-bus-testkit",
+ "cortexkit-role-compaction",
  "cortexkit-role-harness",
  "cortexkit-role-llm-runner",
  "cortexkit-role-llm-runner-conformance",
