@@ -412,6 +412,18 @@ async fn restored(
         sent = messages;
     }
     spent.restore = lap(&mut mark);
+    // On a session Claude Code resumed after a restart cut its turn, the continuation it
+    // merged into a message is taken out first: the session file holds that message
+    // without it, under the hash of the message the restart cut, so the merged message's
+    // own hash names nothing there.
+    if hosted.resume_continuations_out {
+        let whole = spliced(body, &span, &sent)?;
+        let merged = request::proven_resume_merges(sessions, session, &whole).await?;
+        if !merged.is_empty() {
+            let unmerged = request::strip_resume_continuations(&whole, &merged)?;
+            (_, sent) = split(&unmerged)?;
+        }
+    }
     // Each message's entry is named by Claude Code's hash of it as Claude Code sends it.
     let hashes = sent
         .iter()
@@ -427,16 +439,11 @@ async fn restored(
     spent.asks = known.asks;
     // The tools and messages as the model sees them, and on a session whose host-text
     // rules say so, without the continuations a run's output cap held and Claude Code's
-    // image notes, as the history reads the messages; on a session Claude Code resumed
-    // after a restart cut its turn, without the continuation it merged for that.
+    // image notes, as the history reads the messages.
     let body = spliced(body, &span, &sent)?;
     let mut body = request::to_model_names(&body)?.body;
     if hosted.continuations_out {
         body = request::strip_held_continuations(&body)?;
-    }
-    if hosted.resume_continuations_out {
-        let merged = request::proven_resume_merges(sessions, session, &body).await?;
-        body = request::strip_resume_continuations(&body, &merged)?;
     }
     if let Some(notes) = &hosted.image_notes {
         body = request::strip_image_notes(&body, notes)?;

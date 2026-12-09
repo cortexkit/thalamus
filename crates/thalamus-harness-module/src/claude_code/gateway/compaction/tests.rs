@@ -36,6 +36,8 @@ struct Host {
     refused: Mutex<Vec<(String, String)>>,
     /// How many times the history was asked.
     asked: Mutex<usize>,
+    /// The hashes of the messages the host proves hold Claude Code's resume merge.
+    resume_merged: Mutex<Vec<String>>,
 }
 
 impl Host {
@@ -145,6 +147,14 @@ impl GatewaySessions for Host {
             .lock()
             .unwrap()
             .push((code.to_owned(), why.to_owned()));
+    }
+
+    async fn resume_merge(&self, _session_ref: &str, hash: &str, _last: bool) -> bool {
+        self.resume_merged
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|merged| merged == hash)
     }
 }
 
@@ -1235,4 +1245,54 @@ async fn image_notes_are_out_before_the_plan_applies() {
             r#"{{"role":"user","content":[{{"type":"text","text":"§1§ Look."}},{image_marked}]}}"#
         )
     );
+}
+
+/// After a restart cut a turn, Claude Code resumes it by merging its continuation into the
+/// last message. The session file holds that message without the merge, so the request's
+/// messages are looked up, and rendered, with the continuation taken out.
+#[tokio::test]
+async fn a_resumed_turns_merged_continuation_is_out_before_its_message_is_looked_up() {
+    let stored = r#"{"role":"user","content":[{"type":"text","text":"Look."}]}"#;
+    let resumed = r#"{"role":"user","content":[{"type":"text","text":"Look.\n"},{"type":"text","text":"Continue from where you left off.","cache_control":{"type":"ephemeral"}}]}"#;
+    let host = Host::default();
+    host.knows(
+        stored.as_bytes(),
+        KnownMessage {
+            mid: "u0".into(),
+            ordinal: 1,
+            parts: vec![Some("0".into())],
+        },
+    );
+    host.resume_merged
+        .lock()
+        .unwrap()
+        .push(hash(resumed.as_bytes()));
+    *host.step.lock().unwrap() = Some(Ok(HostPlan {
+        items: serde_json::from_value(json!([{"item": "entry", "mid": "u0", "ordinal": 1,
+            "parts": [{"id": "0", "tag": 1, "prefix": true}]}]))
+        .unwrap(),
+        drop: Default::default(),
+        through: Some("u0".into()),
+        last_tag: 1,
+    }));
+    let hosted = HostedSession {
+        resume_continuations_out: true,
+        ..hosted()
+    };
+    let compacted = messages(
+        &host,
+        &hosted,
+        request("317", &[resumed]).as_bytes(),
+        &rendering(),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let body = String::from_utf8(compacted.body).unwrap();
+    assert!(
+        !body.contains("Continue from where you left off."),
+        "{body}"
+    );
+    assert!(body.contains("\"§1§ Look.\""), "{body}");
+    assert!(host.refused.lock().unwrap().is_empty());
 }
