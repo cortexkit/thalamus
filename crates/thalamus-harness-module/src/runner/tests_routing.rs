@@ -19,7 +19,7 @@ const FAILED_AT: u64 = 1_767_225_600_000;
 /// `admitted`, routing has admitted an account (`a`/`c`) for that run, as the host's auth
 /// plugin asks before each model request.
 async fn started(admitted: bool) -> (super::super::stand_in::Fixture, Binding, String, Arc<Fake>) {
-    started_with_account_reuse(admitted, true).await
+    started_with_account_reuse(admitted, None).await
 }
 
 #[tokio::test]
@@ -167,15 +167,15 @@ async fn run_endings_share_stable_awaits_on_reads_and_replay() {
 
 async fn started_with_account_reuse(
     admitted: bool,
-    enable_reuse: bool,
+    account_reuse: Option<bool>,
 ) -> (super::super::stand_in::Fixture, Binding, String, Arc<Fake>) {
     let f = super::super::tests::fixture();
     let binding = super::super::tests::owner();
     let session = binding.session_ref().unwrap();
     let fake = Fake::new();
     f.runner.set_routing(Relay::new(fake.clone()));
-    if enable_reuse {
-        f.runner.set_account_reuse(true);
+    if let Some(enabled) = account_reuse {
+        f.runner.set_account_reuse(enabled);
     }
     send(&f, &binding, &session, "first").await;
     if admitted {
@@ -1264,7 +1264,7 @@ fn selection_wait(since_ms: u64, next_ms: u64) -> Value {
 #[tokio::test]
 async fn routing_silence_holds_a_first_request_with_a_backoff_until_routing_answers() {
     use std::sync::atomic::Ordering::Relaxed;
-    let (f, binding, session, fake) = started_with_account_reuse(false, false).await;
+    let (f, binding, session, fake) = started(false).await;
     let run = f.runner.active_run_id(&session).unwrap();
     let start = FAILED_AT - 600_000;
     f.clock.store(start, SeqCst);
@@ -1338,7 +1338,7 @@ async fn routing_silence_holds_a_first_request_with_a_backoff_until_routing_answ
 #[tokio::test]
 async fn a_run_ending_while_routing_is_silent_ends_on_the_account_wait() {
     use std::sync::atomic::Ordering::Relaxed;
-    let (f, _binding, session, fake) = started_with_account_reuse(false, false).await;
+    let (f, _binding, session, fake) = started(false).await;
     fake.unreachable.store(true, Relaxed);
     f.runner
         .route_account_reply(&session, &waiting_question())
@@ -1356,13 +1356,13 @@ async fn a_run_ending_while_routing_is_silent_ends_on_the_account_wait() {
     );
 }
 
-/// A run that already holds an account keeps using it while routing is silent: the plugin
-/// is answered no account and goes on with the login it is on, no wait shows, and the
-/// Claude Code gateway answers at once rather than holding the request.
+/// With per-run reuse off, a run that holds an account keeps using it while routing is
+/// silent: the plugin gets no account and goes on with its current login, no wait shows,
+/// and the Claude Code gateway answers at once rather than holding the request.
 #[tokio::test]
 async fn a_run_holding_an_account_keeps_it_while_routing_is_silent() {
     use std::sync::atomic::Ordering::Relaxed;
-    let (f, binding, session, fake) = started_with_account_reuse(true, false).await;
+    let (f, binding, session, fake) = started_with_account_reuse(true, Some(false)).await;
     let run = f.runner.active_run_id(&session).unwrap();
     fake.unreachable.store(true, Relaxed);
     let reply = f
@@ -1393,7 +1393,7 @@ async fn a_run_holding_an_account_keeps_it_while_routing_is_silent() {
 /// the module's own subscription.
 #[tokio::test]
 async fn account_selection_disabled_still_leaves_the_account_to_the_host() {
-    let (f, binding, session, fake) = started_with_account_reuse(false, false).await;
+    let (f, binding, session, fake) = started(false).await;
     let run = f.runner.active_run_id(&session).unwrap();
     *fake.answer.lock().unwrap() = Err(json!({"code": "account_selection_disabled"}));
     let reply = f
@@ -1423,7 +1423,7 @@ async fn account_selection_disabled_still_leaves_the_account_to_the_host() {
 #[tokio::test]
 async fn the_gateway_holds_a_first_request_routing_leaves_unanswered_until_it_answers() {
     use std::sync::atomic::Ordering::Relaxed;
-    let (f, binding, session, fake) = started_with_account_reuse(false, false).await;
+    let (f, binding, session, fake) = started(false).await;
     let run = f.runner.active_run_id(&session).unwrap();
     let start = FAILED_AT - 600_000;
     f.clock.store(start, SeqCst);
@@ -1499,7 +1499,7 @@ fn assert_ends_for_sign_in(error: &Value) {
 async fn auth_required_ends_the_run_asking_the_person_to_sign_in() {
     let refusal = json!({"code": "auth_required"});
     // An OpenCode 2 or Pi auth plugin that asks for refusals.
-    let (f, binding, session, fake) = started_with_account_reuse(false, false).await;
+    let (f, binding, session, fake) = started(false).await;
     *fake.answer.lock().unwrap() = Err(refusal.clone());
     let reply = f
         .runner
@@ -1525,7 +1525,7 @@ async fn auth_required_ends_the_run_asking_the_person_to_sign_in() {
     );
 
     // The Claude Code gateway.
-    let (f, _binding, session, fake) = started_with_account_reuse(false, false).await;
+    let (f, _binding, session, fake) = started(false).await;
     *fake.answer.lock().unwrap() = Err(refusal);
     let admission = f
         .runner
@@ -1643,8 +1643,8 @@ async fn an_ordered_start_checks_its_decision_before_delivery() {
     );
 }
 
-/// A routing decision pins the run's account. Reusing it for a later model
-/// request makes no new admission and must not restart the same reservation.
+/// A routing decision pins the run's account even with per-run reuse off. Reusing it
+/// for a later model request makes no new admission and must not restart the reservation.
 #[tokio::test]
 async fn a_decision_runs_reused_admission_sends_no_second_start() {
     let f = super::super::tests::fixture();
@@ -1653,6 +1653,7 @@ async fn a_decision_runs_reused_admission_sends_no_second_start() {
     let fake = Fake::new();
     let relay = Relay::new(fake.clone());
     f.runner.set_routing(relay.clone());
+    f.runner.set_account_reuse(false);
     f.call(
         &binding,
         "session.send",
@@ -2030,8 +2031,8 @@ fn candidate_view(account: &str, credential: &str) -> Value {
 }
 
 #[tokio::test]
-async fn run_account_questions_still_reach_routing_by_default() {
-    let (f, _, session, fake) = started_with_account_reuse(false, false).await;
+async fn run_account_questions_reach_routing_when_reuse_is_disabled() {
+    let (f, _, session, fake) = started_with_account_reuse(false, Some(false)).await;
     let mut body = account_for("first-step");
     body["candidates"] = json!({"view_digest": "digest", "accounts": [
         {"account_id": "a", "credential_id": "c"},
@@ -2050,14 +2051,13 @@ async fn run_account_questions_still_reach_routing_by_default() {
 }
 
 #[tokio::test]
-async fn run_account_reuse_keeps_a_heads_candidate_and_reports_under_its_admission() {
+async fn default_account_reuse_keeps_a_heads_candidate_and_reports_under_its_admission() {
     let f = super::super::tests::fixture();
     let mut binding = super::super::tests::owner();
     binding.stamp.as_mut().unwrap().kind = subc_protocol::scope::ScopeKind::Head;
     let session = binding.session_ref().unwrap();
     let fake = Fake::new();
     f.runner.set_routing(Relay::new(fake.clone()));
-    f.runner.set_account_reuse(true);
     send(&f, &binding, &session, "first").await;
     assert!(f.runner.session(&session).unwrap().unwrap().head_scope);
 

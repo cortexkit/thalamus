@@ -1577,30 +1577,26 @@ async fn real_claude_code_turns_ending_on_a_provider_refusal_carry_its_class() {
     assert_eq!(error["provider_code"], "provider_error", "{limited}");
     assert_eq!(error["status"], 429, "{limited}");
     assert!(error.get("resets_at_ms").is_none(), "{limited}");
-    let observed = routed.fake.observations(5).await;
+    assert_eq!(routed.tokens().len(), 2, "the provider saw both attempts");
+    assert_eq!(routed.asked(), 1, "the retry reused the first admission");
+    let observed = routed.fake.observations(3).await;
     let kinds: Vec<_> = observed
         .iter()
         .map(|o| o["kind"].as_str().unwrap())
         .collect();
     assert_eq!(
         kinds,
-        [
-            "admission_started",
-            "admission_started",
-            "transient_backoff",
-            "run_finished",
-            "run_finished"
-        ],
+        ["admission_started", "transient_backoff", "run_finished"],
         "{observed:?}"
     );
     assert!(
-        observed[2]["event_id"]
+        observed[1]["event_id"]
             .as_str()
             .unwrap()
             .ends_with(":end:transient_backoff"),
         "{observed:?}"
     );
-    let retry_at = observed[2]["retry_at_ms"].as_u64().unwrap();
+    let retry_at = observed[1]["retry_at_ms"].as_u64().unwrap();
     assert!(
         (asked_at + 7_000..asked_at + 120_000).contains(&retry_at),
         "{observed:?}"
@@ -1622,20 +1618,31 @@ async fn real_claude_code_turns_ending_on_a_provider_refusal_carry_its_class() {
     let error = &spent["error"];
     assert_eq!(error["provider_code"], "account_limit_exhausted", "{spent}");
     assert_eq!(error["resets_at_ms"], 1_900_000_000_000u64, "{spent}");
-    let observed = routed.fake.observations(8).await;
-    let walled = observed
+    let observed = routed.fake.observations(6).await;
+    let walled = observed[3..]
         .iter()
         .find(|o| o["kind"] == "account_limit_exhausted")
         .unwrap_or_else(|| panic!("{observed:?}"));
     assert_eq!(walled["resets_at_source"], "header", "{walled}");
     assert_eq!(walled["limit_window"], "five_hour", "{walled}");
 
+    let (asked, sent) = (routed.asked(), routed.tokens().len());
     routed.answer([retryable(), text_reply("Succeeded on retry.")]);
     let recovered = turn("cc-retried").await;
     assert_eq!(recovered["state"], "completed", "{recovered}");
-    let observed = routed.fake.observations(12).await;
+    assert_eq!(
+        routed.tokens().len(),
+        sent + 2,
+        "the provider saw both attempts"
+    );
+    assert_eq!(
+        routed.asked(),
+        asked + 1,
+        "the retry reused the first admission"
+    );
+    let observed = routed.fake.observations(9).await;
     assert!(
-        !observed[8..]
+        !observed[6..]
             .iter()
             .any(|o| o["kind"] == "transient_backoff"),
         "{observed:?}"

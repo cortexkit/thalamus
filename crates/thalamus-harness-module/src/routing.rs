@@ -26,10 +26,11 @@ use outbox::{Next, Pushed};
 
 pub(crate) const TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Turn on per-run account reuse once every host runs an anthropic-auth release that
-/// switches logins only by asking `continue` or removing the old login from `candidates`.
-/// Earlier releases stop reporting to routing if handed the login they just retried.
-pub(super) const ACCOUNT_REUSE: bool = false;
+/// Per-run account reuse is on because anthropic-auth 2.19.0 and later switch logins
+/// only by asking `continue` or removing the old login from `candidates`.
+/// Rolling back to anthropic-auth 2.18.0 or earlier requires a Thalamus build with
+/// reuse off: those releases stop reporting to routing if given the login they just retried.
+pub(super) const ACCOUNT_REUSE: bool = true;
 
 /// Why a request the module held for an account got none: its run ended, its client went
 /// away, or the module stopped before routing had room for it or answered at all.

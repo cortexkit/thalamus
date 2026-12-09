@@ -755,13 +755,12 @@ OAuth sign-in. An unreachable vault or unreachable routing is not this case: rou
 silence gets the account wait above, and the Claude Code gateway answers an unreachable
 vault with a 503 Claude Code retries.
 
-Per-run reuse stays off until hosts receive an anthropic-auth update that switches logins only
-by asking `continue` or removing the old login from `candidates`. Earlier anthropic-auth versions
-stop reporting to routing if they get back the login they just retried. Until then,
-requests still go to routing, except when the run started with a routing
-decision and the plugin asks for the same provider and model without a candidate view.
+Per-run reuse is on by default because anthropic-auth 2.19.0 and later switch logins only
+by asking `continue` or removing the old login from `candidates`. Rolling back to
+anthropic-auth 2.18.0 or earlier requires a Thalamus build with reuse off: those releases
+stop reporting to routing if they get back the login they just retried.
 
-When per-run reuse is enabled, the module keeps routing's chosen account in memory for
+The module keeps routing's chosen account in memory for
 the run, requested provider and model. It also keeps the admission id, which identifies
 routing's authorization to use that account on the run. It answers later requests
 from that choice, including ordinary retries and requests made while routing is
@@ -772,7 +771,7 @@ end, not to answer a new account request. A non-choice
 routing chooses an account again. If the plugin supplies candidates, the held
 credential must still be among them.
 
-Only `mode: "continue"` is passed to the runner. It bypasses per-run reuse when enabled.
+Only `mode: "continue"` is passed to the runner. It bypasses per-run reuse.
 Questions sent to routing stay plain; the runner doesn't send routing continuation requests.
 An `exhausted` report of a spent usage window also ends reuse when the report matches
 the held credential, even if an older host accessor strips the `continue` marker.

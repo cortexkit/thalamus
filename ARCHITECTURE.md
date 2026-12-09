@@ -93,7 +93,7 @@ The module:
 - publishes session events and serves `events_get`; see
   [session events](docs/harness-session-events.md);
 - declares a `routing/v1` runner entry and asks routing for an account
-  (`route.account_for`). When per-run reuse is enabled, it reuses an eligible choice
+  (`route.account_for`). By default it reuses an eligible choice
   for the same provider and model for the life of the run;
 - calls tool providers (`tool-provider/v1`) for the plan's catalogs and tool calls,
   step-transform providers for `pre_user` hooks, and Fusiform (`catalog.get`,
