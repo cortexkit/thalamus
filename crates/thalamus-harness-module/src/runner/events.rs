@@ -4213,7 +4213,10 @@ impl Runner {
         let now = self.now();
         let reseal = self.reseal_next(session_ref, now);
         let change = self.change_visit(&session);
-        let mut next = backfill.and(reseal).and(change);
+        let mut next = backfill
+            .and(reseal)
+            .and(change)
+            .and(Next::At(work.send_expiry));
         for (reason, need) in [
             ("now/media", backfill),
             ("now/reseal", reseal),
@@ -4248,31 +4251,83 @@ impl Runner {
         (next, backfill == Next::Now)
     }
 
+    /// Only poll for sends an observation can advance. Live runs already get polled,
+    /// including when a send is queued behind one. With no live run, an unchosen
+    /// ordered send can start one via `idle_start`, but a steer needs a run and a
+    /// ride needs a model request carrying a tool result. Neither comes from polling
+    /// an idle session. Observation records its delivery choice before handoff, so
+    /// chosen and legacy deliveries still need polling: a visit can offer or retry
+    /// them, fold a host receipt, or requeue a steer whose run ended.
+    /// An otherwise waiting send with an expiry needs observation only when it's due.
     fn sweep_work(
         &self,
         session_ref: &str,
         session: &super::sweep::SweepSession,
     ) -> Result<SweepWork, Error> {
+        use cortexkit_role_llm_runner::delivery_order::Mode;
+
+        let now = self.now();
         self.store.snapshot(session_ref, |tx| {
             let runs: Vec<RunRecord> = tx.live_runs_on(&session.lineage)?;
             let sends: Vec<SendRecord> = tx.live_sends_on(&session.lineage)?;
-            let outstanding = !tx.deferred_interrupts()?.is_empty()
+            let mut outstanding = !tx.deferred_interrupts()?.is_empty()
                 || runs
                     .iter()
-                    .any(|r| r.lineage == session.lineage && !r.terminal())
-                || sends.iter().any(|s| {
-                    s.lineage == session.lineage
-                        && s.state == SendState::Accepted
-                        && (s.delivered.is_none() || s.reconcile_deadline_ms.is_some())
-                });
+                    .any(|r| r.lineage == session.lineage && !r.terminal());
+            let mut boundary_sends = BTreeSet::new();
+            let mut send_expiry = None;
+            let mut describe = None;
+            if !outstanding {
+                for send in &sends {
+                    // The live-send index includes accepted pending deliveries and
+                    // deliveries with a reconciliation deadline on this lineage.
+                    let Some(order) = send.ordered.as_ref().filter(|order| {
+                        send.delivery.is_empty()
+                            && send.reconcile_deadline_ms.is_none()
+                            && order.landed_as.is_none()
+                            && !order.staged
+                    }) else {
+                        outstanding = true;
+                        break;
+                    };
+                    if !order.withdraw_requested {
+                        let starts = order.modes.contains(&Mode::IdleStart)
+                            && super::delivery::choose(
+                                order,
+                                false,
+                                false,
+                                false,
+                                describe.get_or_insert_with(|| {
+                                    self.delivery_describe(&session.harness)
+                                }),
+                            ) == Some(Mode::IdleStart);
+                        if starts || order.expires_at_ms.is_some_and(|at| now >= at) {
+                            outstanding = true;
+                            break;
+                        }
+                        if let Some(at) = order.expires_at_ms {
+                            send_expiry =
+                                Some(send_expiry.map_or(at, |earliest: u64| earliest.min(at)));
+                        }
+                    }
+                    if session.parked() {
+                        boundary_sends.insert(send.send_id.as_str());
+                    }
+                }
+            }
             let commands = tx.commands_pending()?;
             let quiescent = if session.parked() {
                 self.cut_work_pending(session_ref).ok().and_then(|cut| {
                     if cut {
                         Some(false)
                     } else {
-                        Self::quiescent_in(tx, session.restore_recovery.unwrap_or(false), commands)
-                            .ok()
+                        Self::quiescent_in(
+                            tx,
+                            session.restore_recovery.unwrap_or(false),
+                            commands,
+                            &boundary_sends,
+                        )
+                        .ok()
                     }
                 })
             } else {
@@ -4280,6 +4335,7 @@ impl Runner {
             };
             Ok(SweepWork {
                 outstanding,
+                send_expiry,
                 commands,
                 quiescent,
                 waiting_for_restart: runs.iter().any(RunRecord::is_waiting_for_restart),
@@ -4853,6 +4909,7 @@ const UNTIMED_MS: u64 = 60_000;
 #[derive(Clone, Copy, Default)]
 struct SweepWork {
     outstanding: bool,
+    send_expiry: Option<u64>,
     commands: bool,
     quiescent: Option<bool>,
     waiting_for_restart: bool,

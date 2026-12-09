@@ -4,6 +4,7 @@ use super::{decode, encode, params, OptionalExtension, Tx};
 use crate::sqlite_integer::{optional_sql_i64, read_optional_u64, read_u64, read_usize, sql_i64};
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
 
 impl super::entries::Entry {
     pub(crate) fn runner_entry(&self) -> Option<cortexkit_role_llm_runner::display::RunnerEntry> {
@@ -1164,19 +1165,32 @@ impl Tx<'_> {
     }
     /// Parking must not hide unresolved deliveries retained across a lineage move.
     pub(crate) fn has_unsettled_sends(&self) -> rusqlite::Result<bool> {
-        let mut query = self.tx.prepare("SELECT json_extract(record,'$.state'),json_extract(record,'$.delivered'),json_extract(record,'$.reconcile_deadline_ms'),json_type(record,'$.delivered') FROM harness_runner_send WHERE session_ref=?1")?;
+        self.has_unsettled_sends_except(&BTreeSet::new())
+    }
+
+    /// The caller can exclude sends it proved were waiting for a delivery boundary
+    /// within this same transaction. All other sends still count across lineages.
+    pub(crate) fn has_unsettled_sends_except(
+        &self,
+        boundary_sends: &BTreeSet<&str>,
+    ) -> rusqlite::Result<bool> {
+        let mut query = self.tx.prepare("SELECT json_extract(record,'$.state'),json_extract(record,'$.delivered'),json_extract(record,'$.reconcile_deadline_ms'),json_type(record,'$.delivered'),send_id FROM harness_runner_send WHERE session_ref=?1")?;
         let rows = query.query_map([self.session_ref], |row| {
             Ok((
                 row.get::<_, Option<String>>(0)?,
                 row.get::<_, Option<String>>(1)?,
                 read_optional_u64(row, 2)?,
                 row.get::<_, Option<String>>(3)?,
+                !boundary_sends.is_empty() && boundary_sends.contains(row.get_ref(4)?.as_str()?),
             ))
         })?;
         for row in rows {
-            let (state, delivered, reconciliation, delivered_type) = row?;
+            let (state, delivered, reconciliation, delivered_type, waits_for_boundary) = row?;
             if reconciliation.is_some() {
                 return Ok(true);
+            }
+            if waits_for_boundary {
+                continue;
             }
             match state.as_deref() {
                 Some("retracted" | "superseded" | "expired") => continue,

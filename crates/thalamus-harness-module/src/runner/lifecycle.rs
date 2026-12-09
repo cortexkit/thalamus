@@ -2,6 +2,7 @@
 use super::pi_attach::{Model, OpenRequest, PiAttachment};
 use super::record_patch::RecordPatch;
 use super::*;
+use std::collections::BTreeSet;
 
 const IDLE_MS: u64 = 60_000;
 const RUN_IDLE_MS: u64 = 300_000;
@@ -793,7 +794,7 @@ impl Runner {
                         .session_projection::<(Value, Value)>(&["$.restore_recovery", "$.lineage"])?
                         .is_some_and(|(restored, _)| restored == true),
                 };
-                Self::quiescent_in(tx, restored, tx.commands_pending()?)
+                Self::quiescent_in(tx, restored, tx.commands_pending()?, &BTreeSet::new())
             })
         };
         proven().unwrap_or(false)
@@ -801,10 +802,13 @@ impl Runner {
 
     /// Parking needs more than an empty set of current-lineage live runs and sends:
     /// older lineages may still have unresolved work, and the window must be usable.
+    /// Only the sweep checking whether to wake an already parked host may skip sends
+    /// that wait for an event it cannot produce.
     pub(super) fn quiescent_in(
         tx: &store::Tx<'_>,
         restored: bool,
         commands_pending: bool,
+        boundary_sends: &BTreeSet<&str>,
     ) -> rusqlite::Result<bool> {
         if restored || commands_pending {
             return Ok(false);
@@ -816,7 +820,7 @@ impl Runner {
             && tx.window_is_open()?
             && !tx.window_session_is_legacy()?
             && tx.runs_settled()?
-            && !tx.has_unsettled_sends()?
+            && !tx.has_unsettled_sends_except(boundary_sends)?
             && !tx.sources_in_flight()?
             && tx.pending_call_mids()?.is_empty()
             && tx.prepared_cut::<Value>()?.is_none()
