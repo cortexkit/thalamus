@@ -18,6 +18,9 @@ test("each_output_field_is_lowered_to_the_cap_and_messages_are_shared_not_copied
   assert.equal(google.config.maxOutputTokens, 65_536);
   const rest = { contents: [], generationConfig: { maxOutputTokens: 65_536 } };
   assert.deepEqual(capPayload(rest, 1_000)!.generationConfig, { maxOutputTokens: 1_000 });
+  const interactions = { input: [], generation_config: { max_output_tokens: 65_536, temperature: 1 } };
+  assert.deepEqual(capPayload(interactions, 1_000)!.generation_config, { max_output_tokens: 1_000, temperature: 1 });
+  assert.equal(interactions.generation_config.max_output_tokens, 65_536);
   const bedrock = { messages, inferenceConfig: { maxTokens: 64_000, temperature: 0.5 } };
   assert.deepEqual(capPayload(bedrock, 4_096)!.inferenceConfig, { maxTokens: 4_096, temperature: 0.5 });
 });
