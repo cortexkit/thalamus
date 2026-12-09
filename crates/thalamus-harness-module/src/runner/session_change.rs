@@ -689,6 +689,27 @@ impl Runner {
         }))
     }
 
+    /// The entry ordinal of the message that started the session's active run, when the
+    /// runner has stored it. A host that places its own prompt cache markers at that
+    /// message tests a view change against it (llm-runner §10.2 riding points).
+    pub(crate) fn run_start_ordinal(&self, session_ref: &str) -> Result<Option<u64>, Refusal> {
+        let Some(run_id) = self.active_run_id(session_ref) else {
+            return Ok(None);
+        };
+        let Some(session) = self.session(session_ref)? else {
+            return Ok(None);
+        };
+        Ok(self.store.snapshot(session_ref, |tx| {
+            let Some(start) = tx
+                .run_state::<RunRecord>(&run_id)?
+                .and_then(|run| run.start_message)
+            else {
+                return Ok(None);
+            };
+            tx.entry_ordinal(&session.lineage, &start)
+        })?)
+    }
+
     /// A tool change the host installs before delivering the next run's prompt.
     pub(super) fn tool_change_at_run_start<'a>(
         &self,

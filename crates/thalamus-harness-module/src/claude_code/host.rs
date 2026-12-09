@@ -58,6 +58,7 @@ mod live_forward;
 use live_forward::forward_live;
 mod session_keys;
 use session_keys::SessionKeys;
+mod mid_run;
 mod resume_merges;
 mod run_start;
 use resume_merges::ResumeMerges;
@@ -1514,7 +1515,7 @@ impl ClaudeCodeHost {
         at_ms: u64,
         thinking: crate::runner::ThinkingMode,
         account: Option<&str>,
-    ) -> Result<Option<(crate::neutral::plan::HostPlan, u32, Option<u64>)>, String> {
+    ) -> Result<Option<super::gateway::StepAnswer>, String> {
         let runner = self.runner().ok_or("the runner isn't attached")?;
         let surface = runner
             .surface_in_effect(session_ref)
@@ -1543,7 +1544,19 @@ impl ClaudeCodeHost {
             )
             .await
         {
-            Ok(step) => Ok(step.map(|step| (step.plan, step.render_epoch, step.view_version))),
+            Ok(step) => Ok(step.map(|step| {
+                let expired = format!(
+                    "{:?}",
+                    cortexkit_role_compaction::ride::RideCause::CacheExpired
+                );
+                super::gateway::StepAnswer {
+                    cache_expired: step.rode.contains(&expired),
+                    plan: step.plan,
+                    render_epoch: step.render_epoch,
+                    view_version: step.view_version,
+                    history: step.history,
+                }
+            })),
             Err(refusal) => {
                 tracing::warn!(target: "claude_code", session = %session_ref, code = %refusal.code,
                     refusal_message = %refusal.message, "a model step was refused");
@@ -3731,8 +3744,26 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         at_ms: u64,
         thinking: crate::runner::ThinkingMode,
         account: Option<&str>,
-    ) -> Result<Option<(crate::neutral::plan::HostPlan, u32, Option<u64>)>, String> {
+    ) -> Result<Option<super::gateway::StepAnswer>, String> {
         ClaudeCodeHost::compaction_step(self, session_ref, at_ms, thinking, account).await
+    }
+
+    async fn apply_mid_run(
+        &self,
+        session_ref: &str,
+        history: Option<&crate::neutral::session::HistoryChange>,
+        cache_expired: bool,
+        newest: &str,
+    ) -> bool {
+        match ClaudeCodeHost::apply_mid_run(self, session_ref, history, cache_expired, newest).await
+        {
+            Ok(applied) => applied,
+            Err(refusal) => {
+                tracing::warn!(target: "claude_code", session = %session_ref, code = %refusal.code,
+                    error = %refusal.message, "a mid-run plan apply could not be tested; the request goes out on the surface in effect");
+                false
+            }
+        }
     }
 
     async fn media_step_ask(&self, session_ref: &str, body: &Value) -> Value {
@@ -3872,6 +3903,13 @@ impl Host for ClaudeCodeHost {
     /// the session's process starts. The gateway renders each model request from the plan
     /// last applied, so a change to the system text alone needs no restart.
     fn reinstalls_in_place(&self) -> bool {
+        true
+    }
+
+    /// The gateway renders every model request's system text and tools from the surface
+    /// in effect, so a surface applied between two steps of a run reaches the next request.
+    /// Mid-run apply only takes changes whose tool names the process already lists.
+    fn mid_run_apply(&self, _launch: &crate::runner::host::Launch) -> bool {
         true
     }
 

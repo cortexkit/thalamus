@@ -107,14 +107,17 @@ impl GatewaySessions for Host {
         _at_ms: u64,
         _thinking: crate::runner::ThinkingMode,
         _account: Option<&str>,
-    ) -> Result<Option<(HostPlan, u32, Option<u64>)>, String> {
+    ) -> Result<Option<super::super::StepAnswer>, String> {
         let epoch = self.epoch.lock().unwrap().unwrap_or(1);
-        self.step
-            .lock()
-            .unwrap()
-            .clone()
-            .transpose()
-            .map(|plan| plan.map(|plan| (plan, epoch, Some(1))))
+        self.step.lock().unwrap().clone().transpose().map(|plan| {
+            plan.map(|plan| super::super::StepAnswer {
+                plan,
+                render_epoch: epoch,
+                view_version: Some(1),
+                history: None,
+                cache_expired: false,
+            })
+        })
     }
 
     async fn render_failed(

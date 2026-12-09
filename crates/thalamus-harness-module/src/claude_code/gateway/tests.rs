@@ -153,6 +153,12 @@ struct Sessions {
     media_answers: Mutex<VecDeque<Value>>,
     /// The limit each media refusal ended its run with.
     media_refusals: Mutex<Vec<String>>,
+    /// The history change each compaction step reports.
+    step_history: Mutex<Option<crate::neutral::session::HistoryChange>>,
+    /// The rendering a mid-run apply switches the session to; `None` applies nothing.
+    mid_run_surface: Mutex<Option<Rendering>>,
+    /// Every mid-run apply asked: history change, cache expiry, newest message.
+    mid_run_asks: Mutex<Vec<(Option<crate::neutral::session::HistoryChange>, bool, String)>>,
 }
 
 impl Sessions {
@@ -345,17 +351,41 @@ impl GatewaySessions for Sessions {
         _at_ms: u64,
         _thinking: crate::runner::ThinkingMode,
         account: Option<&str>,
-    ) -> Result<Option<(crate::neutral::plan::HostPlan, u32, Option<u64>)>, String> {
+    ) -> Result<Option<super::StepAnswer>, String> {
         self.step_accounts
             .lock()
             .unwrap()
             .push(account.map(str::to_owned));
-        self.step
-            .lock()
-            .unwrap()
-            .clone()
-            .transpose()
-            .map(|plan| plan.map(|plan| (plan, 1, None)))
+        self.step.lock().unwrap().clone().transpose().map(|plan| {
+            plan.map(|plan| super::StepAnswer {
+                plan,
+                render_epoch: 1,
+                view_version: None,
+                history: self.step_history.lock().unwrap().clone(),
+                cache_expired: false,
+            })
+        })
+    }
+
+    async fn apply_mid_run(
+        &self,
+        _session_ref: &str,
+        history: Option<&crate::neutral::session::HistoryChange>,
+        cache_expired: bool,
+        newest: &str,
+    ) -> bool {
+        self.mid_run_asks.lock().unwrap().push((
+            history.cloned(),
+            cache_expired,
+            newest.to_owned(),
+        ));
+        match self.mid_run_surface.lock().unwrap().take() {
+            Some(rendering) => {
+                *self.rendering.lock().unwrap() = Some(rendering);
+                true
+            }
+            None => false,
+        }
     }
 
     async fn compaction_refused(&self, _session_ref: &str, code: &str, why: &str) {
@@ -2413,6 +2443,55 @@ async fn a_compacted_requests_step_knows_the_account_it_goes_out_on() {
     );
 }
 
+/// A later request whose new view keeps no cached history asks the module to apply the
+/// session's pending plan change; when one applies, the request goes out once, planned
+/// and rendered under the new surface. A step without a history change asks nothing.
+#[tokio::test]
+async fn a_riding_step_applies_the_pending_plan_and_goes_out_under_it() {
+    let captured = &main_requests()[3];
+    for riding in [false, true] {
+        let rig = rig().await;
+        compacting(&rig.sessions, captured);
+        let before = rig.sessions.rendering.lock().unwrap().clone().unwrap();
+        let after = Rendering {
+            system: "the system text of the applied plan".into(),
+            generation: Some(before.generation.unwrap_or(0) + 1),
+            ..before.clone()
+        };
+        if riding {
+            *rig.sessions.step_history.lock().unwrap() =
+                Some(crate::neutral::session::HistoryChange {
+                    from_first: true,
+                    items_after: 3,
+                    first_ordinal: Some(0),
+                });
+        }
+        *rig.sessions.mid_run_surface.lock().unwrap() = Some(after.clone());
+        let answer = rig.send_captured(captured, |_| {}).await;
+        assert_eq!(answer.status, StatusCode::OK);
+        assert_eq!(rig.received(), 1);
+        let sent =
+            String::from_utf8_lossy(&rig.provider.received.lock().unwrap()[0].body).into_owned();
+        let asks = rig.sessions.mid_run_asks.lock().unwrap().clone();
+        if riding {
+            assert_eq!(asks.len(), 1, "{asks:?}");
+            assert!(asks[0].0.as_ref().is_some_and(|history| history.from_first));
+            assert!(!asks[0].2.is_empty(), "the newest message is named");
+            assert!(sent.contains("the system text of the applied plan"));
+            assert_eq!(
+                *rig.sessions.forwarded.lock().unwrap(),
+                [after.generation.unwrap()]
+            );
+            // Planned and stepped again under the applied surface.
+            assert_eq!(rig.sessions.step_accounts.lock().unwrap().len(), 2);
+        } else {
+            assert!(asks.is_empty(), "{asks:?}");
+            assert!(!sent.contains("the system text of the applied plan"));
+            assert_eq!(rig.sessions.step_accounts.lock().unwrap().len(), 1);
+        }
+    }
+}
+
 /// A compaction step that is refused, by the runner or by the gateway, is answered at
 /// once with an invalid-request error naming the refusal, which Claude Code doesn't
 /// retry; nothing reaches the provider. A refusal the gateway makes itself is told to the
@@ -2671,7 +2750,9 @@ pub(crate) async fn measured_compaction_step(
         .map_or(0, |since| {
             u64::try_from(since.as_millis()).unwrap_or(u64::MAX)
         });
-    let (plan, render_epoch, _) = sessions
+    let super::StepAnswer {
+        plan, render_epoch, ..
+    } = sessions
         .compaction_step(session, at_ms, render::thinking_mode(body), None)
         .await
         .map_err(|code| format!("the runner refused the step: {code}"))?
