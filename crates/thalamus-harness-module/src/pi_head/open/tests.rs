@@ -13,6 +13,7 @@ mod forks;
 mod intake;
 mod length_refusal;
 mod moved;
+mod release_compat;
 mod reopen;
 mod senders_refresh;
 mod tool_versions;
@@ -1757,6 +1758,18 @@ async fn start_real_pi_configured(
     configure: impl FnOnce(&mut Value),
 ) -> RealPi {
     let pi = std::env::var("PI_BIN").expect("PI_BIN names the pi binary");
+    start_real_pi_binary(f, Path::new(&pi), extra, cwd, model, raw, configure).await
+}
+
+async fn start_real_pi_binary(
+    f: &Fixture,
+    pi: &Path,
+    extra: &[std::ffi::OsString],
+    cwd: Option<&Path>,
+    model: (&str, &str),
+    raw: bool,
+    configure: impl FnOnce(&mut Value),
+) -> RealPi {
     // The module's warnings, such as a refused Pi request, print with the test output.
     let _ = tracing_subscriber::fmt()
         .with_max_level(tracing::Level::WARN)
@@ -1827,7 +1840,7 @@ async fn start_real_pi_configured(
         uuid::Uuid::new_v4().simple()
     );
     #[cfg(unix)]
-    let mut command = Command::new(&pi);
+    let mut command = Command::new(pi);
     #[cfg(unix)]
     command.env_clear();
     #[cfg(windows)]
@@ -1838,7 +1851,7 @@ async fn start_real_pi_configured(
             .expect("node.exe on PATH");
         windows_pi_command(
             &node,
-            Path::new(&pi),
+            pi,
             &root.path().join("home"),
             &root.path().join("tmp"),
         )

@@ -285,8 +285,8 @@ attests `thalamus-harness`.
 
 Every head attaches to the module through the holder process that runs Pi; there is no
 discovery file or direct attach listener. A Pi without a connection to its holder stays
-unattached. Hosted heads use Pi 1.8.0 and also accept 1.7.0, 1.6.1 and 1.6.0 for rollback.
-In all three versions, Pi's compaction and cache warming must be switched off.
+unattached. Hosted heads use Pi 1.9.0 and also accept 1.8.0, 1.7.0, 1.6.1 and 1.6.0 for rollback.
+Pi's compaction and cache warming must be switched off in every admitted version.
 
 A Pi tool call the module keys is keyed `<Pi session id>/<assistant entry id>/<call id>`,
 by the module and the extension alike. A call a session moved in from another runner
@@ -402,7 +402,7 @@ for a plugin that reads `AUTH_PLUGIN_STATE_DIR`:
 ```
 
 On Windows, `pi` names the installed npm package's `dist\bundle\cli.js`, and `node`
-names the folder containing `node.exe` (Node 22.19 or newer for Pi 1.8.0). The keeper
+names the folder containing `node.exe` (Node 22.19 or newer for Pi 1.9.0). The keeper
 runs the JavaScript entry directly with `node.exe`; `.cmd` and `.bat` shims are refused
 at configuration validation. For example:
 
@@ -520,7 +520,7 @@ changing the source. It reads OpenCode's `opencode/opencode.db` under `$XDG_DATA
 (default `~/.local/share`) or Pi's `sessions/` under `$PI_CODING_AGENT_DIR`
 (default `~/.pi/agent`). The caller names the chat by harness and native session id,
 not by file path. Import supports main chats written by OpenCode 2.4.x releases and
-version 3 Pi journals with entry types known to Pi 1.8.0.
+version 3 Pi journals with entry types known to Pi 1.9.0 (unchanged from 1.8.0).
 
 | Operation | Who can call it | What it does |
 |---|---|---|

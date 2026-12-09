@@ -170,6 +170,9 @@ enabled and the ask allows read-only head tools, and nothing is written to the h
 
 A Pi head runs the same runner with a different host:
 
+- **Release and rollback.** New deployments use Pi 1.9.0. Pi 1.8.0 remains
+  accepted for binary rollback on the same version 3 session journal. Network session
+  moves still require matching Pi releases with proven move support.
 - **Start.** `ck-thalamus-harness pi-head add` lists a head. The module starts each
   listed head headless, as `pi --mode rpc` on its session file with the Thalamus
   extension loaded, under a holder (`<data>/holders/pi-<name>.json`) that alone holds

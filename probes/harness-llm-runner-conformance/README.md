@@ -4,7 +4,7 @@
 `ck-thalamus-harness`, running as the `thalamus-harness` module and hosting its sessions
 on a stock OpenCode **2.4.6** server, or, with `KIT_HOST=claude-code`, on real Claude
 Code **2.1.337** (see [Claude Code](#claude-code)), or, with `KIT_HOST=pi`, on real
-Pi **1.8.0** for [send-created sessions](#pi). It is an opt-in, Linux-only test
+Pi **1.9.0** for [send-created sessions](#pi). It is an opt-in, Linux-only test
 (`#[ignore]`d, and compiled only on Linux), not a CI job. `real_runner_preflight_spawn` only checks
 that the module and its private daemon start.
 

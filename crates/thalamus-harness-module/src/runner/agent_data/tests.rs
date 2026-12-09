@@ -46,7 +46,7 @@ async fn file_move_versions_require_evidence_for_the_current_native_session() {
         f.runner.file_move_version(&head).await.unwrap_err().code,
         RefusalCode::IncompatibleVersion
     );
-    for version in ["1.7.0", "1.8.0"] {
+    for version in ["1.7.0", "1.8.0", "1.9.0"] {
         f.runner
             .note_pi_move_version(&head.session_ref, &head.native, version);
         assert_eq!(

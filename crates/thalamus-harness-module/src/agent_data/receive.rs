@@ -1156,7 +1156,7 @@ async fn import_key(
 /// The Pi releases whose same-version moves passed the real move tests. Pi releases the
 /// host accepts only for rollback (1.6.x) are not among them, so a computer running one
 /// declares no Pi format and a move is refused before anything freezes.
-const PI_MOVE_VERSIONS: &[&str] = &["1.7.0", "1.8.0"];
+const PI_MOVE_VERSIONS: &[&str] = &["1.7.0", "1.8.0", "1.9.0"];
 
 /// Claude Code releases whose same-version moves passed the real move tests.
 const CLAUDE_MOVE_VERSIONS: &[&str] = &["2.1.332", "2.1.335", "2.1.336", "2.1.337"];

@@ -98,7 +98,7 @@ impl Rig {
     fn new() -> Self {
         let root = tempfile::tempdir().unwrap();
         let pi =
-            fs::canonicalize(std::env::var_os("PI_BIN").expect("set PI_BIN to Pi 1.8.0")).unwrap();
+            fs::canonicalize(std::env::var_os("PI_BIN").expect("set PI_BIN to Pi 1.9.0")).unwrap();
         let node = process::Command::new("which").arg("node").output().unwrap();
         assert!(node.status.success());
         let node = PathBuf::from(String::from_utf8(node.stdout).unwrap().trim());
@@ -112,7 +112,7 @@ impl Rig {
             "{}",
             String::from_utf8_lossy(&version.stderr)
         );
-        assert_eq!(String::from_utf8_lossy(&version.stdout).trim(), "1.8.0");
+        assert_eq!(String::from_utf8_lossy(&version.stdout).trim(), "1.9.0");
         let home = PathBuf::from(std::env::var_os("HOME").unwrap());
         configure_auth(&home);
         let data = root.path();
@@ -328,7 +328,7 @@ async fn reopen(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Pi 1.8.0 in PI_BIN, Node and the holder image"]
+#[ignore = "needs Pi 1.9.0 in PI_BIN, Node and the holder image"]
 async fn real_pi_imports_the_active_path_and_applies_views() {
     if let Some(source) = isolated(
         "runner::import::tests_real::pi::real_pi_imports_the_active_path_and_applies_views",

@@ -239,7 +239,7 @@ async fn real_pi_moves_between_folders_and_renders_the_same_next_request() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs Pi 1.7.0 in PI_BIN, Node and python3; loopback stand-in model"]
+#[ignore = "needs Pi in PI_BIN, Node and python3; loopback stand-in model"]
 async fn real_pi_move_with_registered_name_preserves_next_request() {
     pi_move_and_return(false, true).await;
 }

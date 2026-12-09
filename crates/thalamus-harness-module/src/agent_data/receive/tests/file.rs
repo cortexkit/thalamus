@@ -283,7 +283,7 @@ async fn file_move_refuses_mismatched_and_unproven_pairs() {
             // module would launch instead.
             let required = match (kind, receiver == old) {
                 (super::super::Kind::ClaudeCode, true) => "2.1.337",
-                (super::super::Kind::Pi, true) => "1.8.0",
+                (super::super::Kind::Pi, true) => "1.9.0",
                 _ => pin,
             };
             assert_eq!(
@@ -296,24 +296,28 @@ async fn file_move_refuses_mismatched_and_unproven_pairs() {
 }
 
 #[tokio::test]
-async fn file_move_activates_a_pi_1_8_cut_on_a_pi_1_8_host() {
-    let rig = FileCut::new(super::super::Kind::Pi, "1.8.0", Some("1.8.0"), false).await;
-    rig.call("import").await.unwrap();
-    assert!(!rig.target.exists(), "import must only stage the cut");
-    rig.call("activate").await.unwrap();
-    assert_eq!(fs::read(&rig.target).unwrap(), rig.bytes);
+async fn file_move_activates_a_pi_cut_on_a_matching_pi_host() {
+    for version in ["1.8.0", "1.9.0"] {
+        let rig = FileCut::new(super::super::Kind::Pi, version, Some(version), false).await;
+        rig.call("import").await.unwrap();
+        assert!(!rig.target.exists(), "import must only stage the cut");
+        rig.call("activate").await.unwrap();
+        assert_eq!(fs::read(&rig.target).unwrap(), rig.bytes);
+    }
 }
 
 #[tokio::test]
-async fn file_move_rejects_a_pi_1_7_cut_against_the_pi_1_8_receiver_format() {
-    let rig = FileCut::new(super::super::Kind::Pi, "1.7.0", Some("1.8.0"), false).await;
-    let error = rig.call("import").await.unwrap_err();
-    assert_eq!(error.code, RefusalCode::IncompatibleVersion);
-    assert_eq!(
-        error.detail.unwrap(),
-        json!({"found":"pi/1.7.0/1","required":"pi/1.8.0/1"})
-    );
-    assert!(!rig.target.exists());
+async fn file_move_rejects_a_pi_cut_against_a_different_pi_receiver_format() {
+    for (writer, receiver) in [("1.7.0", "1.8.0"), ("1.8.0", "1.9.0"), ("1.9.0", "1.8.0")] {
+        let rig = FileCut::new(super::super::Kind::Pi, writer, Some(receiver), false).await;
+        let error = rig.call("import").await.unwrap_err();
+        assert_eq!(error.code, RefusalCode::IncompatibleVersion);
+        assert_eq!(
+            error.detail.unwrap(),
+            json!({"found":format!("pi/{writer}/1"),"required":format!("pi/{receiver}/1")})
+        );
+        assert!(!rig.target.exists());
+    }
 }
 
 #[tokio::test]
