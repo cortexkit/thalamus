@@ -409,24 +409,49 @@ fn user_text(value: &Value) -> Option<&str> {
 }
 
 #[cfg(test)]
-thread_local! {
-    static TRUNCATE_AFTER_HEADER: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+static TRUNCATE_AFTER_HEADER: std::sync::Mutex<Vec<PathBuf>> = std::sync::Mutex::new(Vec::new());
+
+#[cfg(test)]
+pub(in crate::runner::import) struct TruncateAfterHeader(PathBuf);
+
+#[cfg(test)]
+impl TruncateAfterHeader {
+    pub(in crate::runner::import) fn arm(path: PathBuf) -> Self {
+        TRUNCATE_AFTER_HEADER.lock().unwrap().push(path.clone());
+        Self(path)
+    }
+}
+
+#[cfg(test)]
+impl Drop for TruncateAfterHeader {
+    fn drop(&mut self) {
+        TRUNCATE_AFTER_HEADER
+            .lock()
+            .unwrap()
+            .retain(|p| p != &self.0);
+    }
 }
 
 #[cfg(test)]
 fn truncate_after_header(path: &Path) {
-    TRUNCATE_AFTER_HEADER.with(|hook| {
-        let mut hook = hook.borrow_mut();
-        if hook.as_deref() == Some(path) {
-            hook.take();
-            File::options()
-                .write(true)
-                .open(path)
-                .unwrap()
-                .set_len(0)
-                .unwrap();
+    let armed = {
+        let mut paths = TRUNCATE_AFTER_HEADER.lock().unwrap();
+        match paths.iter().position(|p| p == path) {
+            Some(index) => {
+                paths.swap_remove(index);
+                true
+            }
+            None => false,
         }
-    });
+    };
+    if armed {
+        File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_len(0)
+            .unwrap();
+    }
 }
 
 #[cfg(test)]
@@ -596,7 +621,7 @@ mod tests {
                 .unwrap();
         }
         let next_path = journal(&dir, "next.jsonl", header(NEXT), &[]);
-        TRUNCATE_AFTER_HEADER.with(|hook| hook.replace(Some(next_path.clone())));
+        let _truncate = TruncateAfterHeader::arm(next_path.clone());
         let first = serde_json::to_value(list(root.path(), None, 1)).unwrap();
         assert_eq!(first["sessions"][0]["session"], ID);
         assert_eq!(first["sessions"][0]["folder"], "/newer-file");

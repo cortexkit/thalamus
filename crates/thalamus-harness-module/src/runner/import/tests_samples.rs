@@ -1,11 +1,17 @@
 //! Record the import wire examples from the handlers using disposable source stores.
+//! Set `THALAMUS_IMPORT_OPS_SAMPLES` to an output directory to write the v1 recording
+//! instead of checking it against the published bytes.
 
-use super::app;
-use crate::runner::{stand_in::fixture_for, Refusal, Runner};
-use cortexkit_role_compaction::view::View;
+use super::{app, list::pi::TruncateAfterHeader};
+use crate::runner::{
+    harness_move::LIST_PAGE, stand_in, stand_in::fixture_for, Binding, Refusal, Runner,
+};
+use base64::{engine::general_purpose::STANDARD, Engine};
+use cortexkit_role_compaction::view::{Edit, EditOp, View};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::{fs, path::Path};
+use std::{collections::BTreeMap, fs, path::Path, process::Command, sync::atomic::Ordering};
+use subc_protocol::{scope::ScopeKind, Principal};
 
 async fn call(runner: &Runner, request: &Value) -> Result<Value, Refusal> {
     let request = app::decode(&serde_json::to_vec(request).unwrap())?;
@@ -220,4 +226,482 @@ async fn import_record_samples_v2_1() {
         write_json(output, "list-page.request.json", &page_request);
         write_json(output, "list-page.reply.json", &page);
     }
+}
+
+const CHAT: &str = "b41066f2-a457-4af0-b448-84966ac0baeb";
+const UNKNOWN: &str = "049fd751-99bd-4aba-8a6c-193f7b0a7e7d";
+const OTHER: &str = "00000000-0000-4000-8000-000000000001";
+const FOLDER: &str = "/home/example/work/sample";
+const SOURCE: &str = "/home/example/.pi/agent/sessions";
+const CREATED: &str = "2026-12-08T09:43:20Z";
+const UPDATED: &str = "2026-12-08T10:00:00Z";
+const FLOOR: u64 = 4821;
+
+type Reply = Result<Value, Refusal>;
+
+fn request(method: &str, params: Value) -> Value {
+    json!({"method":method,"params":params})
+}
+
+fn install(key: &str, session: &str) -> Value {
+    request(
+        app::INSTALL,
+        json!({"request_key":key,"import_id":"import-example",
+        "source":{"harness":"pi","session":session},"tag_floor":FLOOR}),
+    )
+}
+
+fn install_view(key: &str, route: &Value, view: Value, checkpoint: u64) -> Value {
+    request(
+        app::INSTALL_VIEW,
+        json!({"request_key":key,"session_id_new":route,
+        "view":view,"tag_checkpoint":checkpoint}),
+    )
+}
+
+fn sealed(edits: Vec<Edit>) -> Value {
+    json!(View::seal(1, edits))
+}
+
+async fn management(f: &stand_in::Fixture, request: &Value) -> Reply {
+    let bytes = serde_json::to_vec(request).unwrap();
+    let op = app::operation(&bytes).unwrap();
+    let principal = match op {
+        app::Op::ListSources | app::Op::ListPage => Principal::Reserved {
+            module_id: "magic-context".into(),
+        },
+        _ => stand_in::owner().principal.unwrap(),
+    };
+    app::admit(op, Some(&principal), false, false)?;
+    app::serve(&f.runner, app::decode(&bytes)?, false).await
+}
+
+fn bound(route: &Value) -> Binding {
+    let mut binding = stand_in::owner();
+    binding.identity.harness = "pi".into();
+    binding.identity.session = route.as_str().unwrap().into();
+    binding.stamp.as_mut().unwrap().kind = ScopeKind::Head;
+    binding.set_folder(FOLDER);
+    binding
+}
+
+fn refusal(request: &Value, reply: Reply) -> Value {
+    json!({"method":request["method"], "reply":reply.unwrap_err()})
+}
+
+fn header(session: &str, title: &str, time: &str) -> Value {
+    json!({"type":"session","version":3,"id":session,"name":title,"cwd":FOLDER,"timestamp":time})
+}
+
+fn user(mid: &str) -> Value {
+    json!({"type":"message","id":mid,"parentId":null,"timestamp":CREATED,
+        "message":{"role":"user","timestamp":1,"content":[{"type":"text","text":"Example question"}]}})
+}
+
+fn write_journal(path: &Path, header: &Value, rows: &[Value]) {
+    let bytes: String = std::iter::once(header)
+        .chain(rows)
+        .map(|row| format!("{row}\n"))
+        .collect();
+    fs::write(path, bytes).unwrap();
+}
+
+fn source_journals(project: &Path) {
+    fs::create_dir_all(project).unwrap();
+    write_journal(
+        &project.join("example.jsonl"),
+        &header(CHAT, "Imported example", CREATED),
+        &[
+            user("u1"),
+            json!({"type":"message","id":"cc-d","parentId":"u1","timestamp":UPDATED,
+            "message":{"role":"assistant","timestamp":2,"stopReason":"stop","content":[
+                {"type":"text","text":"First answer part"},
+                {"type":"thinking","thinking":"Example reasoning","thinkingSignature":"example"},
+                {"type":"text","text":"Last answer part"}
+            ]}}),
+        ],
+    );
+    let mut unknown = header(
+        UNKNOWN,
+        "Unrecognized journal entry",
+        "2026-12-08T09:26:40Z",
+    );
+    unknown["parentSession"] = json!("parent-example.jsonl");
+    write_journal(
+        &project.join("unknown.jsonl"),
+        &unknown,
+        &[
+            user("u2"),
+            json!({"type":"new_kind","id":"e3a9d8b7","parentId":"u2",
+            "timestamp":"2026-12-08T09:59:59.999Z"}),
+        ],
+    );
+    write_journal(
+        &project.join("other.jsonl"),
+        &header(OTHER, "Another example", CREATED),
+        &[user("u1")],
+    );
+    fs::write(project.join("empty.jsonl"), []).unwrap();
+    fs::write(project.join("no-header.jsonl"), format!("{}\n", user("u2"))).unwrap();
+}
+
+async fn refused_install(f: &stand_in::Fixture, project: &Path, installed: &Value) -> Vec<Value> {
+    let other_path = project.join("other.jsonl");
+    let other_header = header(OTHER, "Another example", CREATED);
+    let mut old = other_header.clone();
+    old["version"] = json!(2);
+    write_journal(&other_path, &old, &[]);
+    let op = install("old-version", OTHER);
+    let mut refusals = vec![refusal(&op, management(f, &op).await)];
+
+    let op = install("unknown-entry", UNKNOWN);
+    refusals.push(refusal(&op, management(f, &op).await));
+
+    let mut orphan = user("f57b9e2c");
+    orphan["parentId"] = json!("missing-parent");
+    write_journal(&other_path, &other_header, &[orphan]);
+    let op = install("invalid-journal", OTHER);
+    refusals.push(refusal(&op, management(f, &op).await));
+
+    write_journal(&other_path, &other_header, &[user("u1")]);
+    let duplicate = project.join("duplicate.jsonl");
+    fs::copy(&other_path, &duplicate).unwrap();
+    let op = install("duplicate-session", OTHER);
+    refusals.push(refusal(&op, management(f, &op).await));
+    fs::remove_file(duplicate).unwrap();
+
+    let op = install("unreadable", OTHER);
+    let params: app::Install = serde_json::from_value(op["params"].clone()).unwrap();
+    let digest = app::request_digest(&params).unwrap();
+    // Install classifies the staged copy. Truncate it after the header to fail the
+    // rest of that read without racing a writer or changing the source journal.
+    let image = f
+        ._dir
+        .path()
+        .join("imports/staging")
+        .join(digest)
+        .join("image");
+    let _truncate = TruncateAfterHeader::arm(image);
+    refusals.push(refusal(&op, management(f, &op).await));
+
+    let op = install("second-key", CHAT);
+    let already = refusal(&op, management(f, &op).await);
+    assert_eq!(
+        already["reply"]["detail"]["session_ref"],
+        installed["session_ref_new"]
+    );
+    refusals.push(already);
+
+    let route = format!("ses_{}", OTHER.replace('-', ""));
+    let reference = bound(&json!(route)).session_ref().unwrap();
+    let occupied = f
+        .runner
+        .move_hosts
+        .import_pi_path(f._dir.path(), &reference)
+        .unwrap();
+    fs::create_dir_all(occupied.parent().unwrap()).unwrap();
+    fs::write(&occupied, b"already occupied").unwrap();
+    let op = install("occupied", OTHER);
+    refusals.push(refusal(&op, management(f, &op).await));
+    assert_eq!(fs::read(&occupied).unwrap(), b"already occupied");
+    fs::remove_file(occupied).unwrap();
+
+    refusals
+}
+
+fn host_start(model: &str) -> Value {
+    let mut plan = crate::runner::tests::worker_plan();
+    plan["compaction_item"] = json!({"provider":"magic-context","preset":"head"});
+    json!({"send_id":"sample-start","plan":plan,"model":{"provider":"anthropic","model":model}})
+}
+
+async fn refused_view_at_start(f: &stand_in::Fixture) -> Value {
+    let reply = management(f, &install("install-for-rejected-view", OTHER))
+        .await
+        .unwrap();
+    let installed = &reply["installed"];
+    let route = &installed["session_id_new"];
+    let drop = Edit::new(
+        1,
+        EditOp::Drop {
+            mid: "u1".into(),
+            part: None,
+        },
+    );
+    let op = install_view(
+        "rejected-at-start",
+        route,
+        sealed(vec![drop]),
+        installed["tag_highest"].as_u64().unwrap(),
+    );
+    assert_eq!(management(f, &op).await.unwrap(), json!({"installed":true}));
+    let start = host_start("claude-opus-5-5");
+    refusal(
+        &request("harness.host_start", start.clone()),
+        f.call(&bound(route), "harness.host_start", start).await,
+    )
+}
+
+type Recording = BTreeMap<&'static str, Vec<u8>>;
+
+fn record_json(recording: &mut Recording, name: &'static str, value: &Value) {
+    let mut bytes = serde_json::to_vec_pretty(value).unwrap();
+    bytes.push(b'\n');
+    assert!(recording.insert(name, bytes).is_none());
+}
+
+async fn capture(f: &stand_in::Fixture, project: &Path) -> Recording {
+    let mut recording = Recording::new();
+    let op = request(app::LIST_SOURCES, json!({"harness":"pi","limit":2}));
+    let mut reply = management(f, &op).await.unwrap();
+    let location = reply["source"].get_mut("location").unwrap();
+    assert_eq!(
+        *location,
+        json!(project.parent().unwrap().to_string_lossy())
+    );
+    *location = json!(SOURCE);
+    record_json(&mut recording, "list-sources.request.json", &op);
+    record_json(
+        &mut recording,
+        "list-sources.reply.json",
+        &json!({"result":reply}),
+    );
+
+    let op = install("install-example", CHAT);
+    let reply = management(f, &op).await.unwrap();
+    record_json(&mut recording, "install.request.json", &op);
+    record_json(
+        &mut recording,
+        "install.reply.json",
+        &json!({"result":reply}),
+    );
+    let installed = &reply["installed"];
+    let route = &installed["session_id_new"];
+    let checkpoint = installed["tag_highest"].as_u64().unwrap();
+
+    let page = request(
+        LIST_PAGE,
+        json!({"list_id":installed["list"]["id"],"offset":0,"limit":1048576}),
+    );
+    let reply = management(f, &page).await.unwrap();
+    assert_eq!(reply["list_id"], installed["list"]["id"]);
+    let bytes = STANDARD
+        .decode(reply["data_base64"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(json!(bytes.len()), installed["list"]["bytes"]);
+    assert_eq!(json!(v1_sha256(&bytes)), installed["list"]["sha256"]);
+    record_json(&mut recording, "list-page.request.json", &page);
+    // Magic Context gets the bare page; the import operations use a result envelope.
+    record_json(&mut recording, "list-page.reply.json", &reply);
+    recording.insert("list.json", bytes);
+
+    let mut refusals = refused_install(f, project, installed).await;
+    let view = sealed(vec![]);
+    let op = install_view("wrong-checkpoint", route, view.clone(), checkpoint - 1);
+    refusals.push(refusal(&op, management(f, &op).await));
+
+    let start = host_start("claude-sonnet-5");
+    let start_request = request("harness.host_start", start.clone());
+    let binding = bound(route);
+    refusals.push(refusal(
+        &start_request,
+        f.call(&binding, "harness.host_start", start.clone()).await,
+    ));
+
+    let other_path = project.join("other.jsonl");
+    let bytes = fs::read(&other_path).unwrap();
+    // An unterminated last line is treated as an in-progress append.
+    fs::write(&other_path, bytes.strip_suffix(b"\n").unwrap()).unwrap();
+    let op = install("source-changed", OTHER);
+    refusals.push(refusal(&op, management(f, &op).await));
+    fs::write(other_path, bytes).unwrap();
+
+    let mut invalid = view.clone();
+    invalid["checksum"] = json!("0".repeat(64));
+    let op = install_view("invalid-view", route, invalid, checkpoint);
+    refusals.push(refusal(&op, management(f, &op).await));
+
+    let op = install_view("install-example-view", route, view.clone(), checkpoint);
+    let reply = management(f, &op).await.unwrap();
+    record_json(&mut recording, "install-view.request.json", &op);
+    record_json(
+        &mut recording,
+        "install-view.reply.json",
+        &json!({"result":reply}),
+    );
+
+    let cut = sealed(vec![Edit::new(
+        1,
+        EditOp::Cut {
+            through: "u1".into(),
+        },
+    )]);
+    let op = install_view("different-view", route, cut, checkpoint);
+    refusals.push(refusal(&op, management(f, &op).await));
+    refusals.push(refused_view_at_start(f).await);
+
+    f.call(&binding, "harness.host_start", start.clone())
+        .await
+        .unwrap();
+    f.call(
+        &binding,
+        "session.adopt",
+        json!({"send_id":"sample-adopt","plan":start["plan"]}),
+    )
+    .await
+    .unwrap();
+    let op = install_view("already-adopted", route, view, checkpoint);
+    refusals.push(refusal(&op, management(f, &op).await));
+    record_json(&mut recording, "refusals.json", &json!(refusals));
+    recording
+}
+
+fn v1_sha256(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
+
+fn project_v1_list(mut list: Value) -> Value {
+    // The v2.1 samples pin the full rows. V1 predates the parts array (including
+    // its edit_id and digest), the source-parts map, and Pi's row metadata.
+    for row in list["messages"].as_array_mut().unwrap() {
+        let row = row.as_object_mut().unwrap();
+        for added in ["parts", "source_parts", "pi"] {
+            row.remove(added);
+        }
+    }
+    list
+}
+
+fn check_approved(root: &Path, recording: &Recording) {
+    let mut names: Vec<_> = fs::read_dir(root)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+        .filter(|name| name.ends_with(".json"))
+        .collect();
+    names.sort();
+    assert_eq!(names, recording.keys().copied().collect::<Vec<_>>());
+    for (name, bytes) in recording {
+        let mut actual: Value = serde_json::from_slice(bytes).unwrap();
+        let mut approved: Value =
+            serde_json::from_slice(&fs::read(root.join(name)).unwrap()).unwrap();
+        match *name {
+            // The list id derives from the request; the hash, length and page data
+            // describe the exact serialized bytes, not just their decoded JSON.
+            "install.reply.json" => {
+                let approved = &mut approved["result"]["installed"]["list"];
+                let actual = &actual["result"]["installed"]["list"];
+                for key in ["id", "bytes", "sha256"] {
+                    *approved.get_mut(key).unwrap() = actual[key].clone();
+                }
+            }
+            "list-page.request.json" => {
+                approved["params"]["list_id"] = actual["params"]["list_id"].clone()
+            }
+            "list.json" => actual = project_v1_list(actual),
+            "list-page.reply.json" => {
+                approved["list_id"] = actual["list_id"].clone();
+                let approved_page = STANDARD
+                    .decode(approved["data_base64"].as_str().unwrap())
+                    .unwrap();
+                let actual_page = STANDARD
+                    .decode(actual["data_base64"].as_str().unwrap())
+                    .unwrap();
+                assert_eq!(approved_page, fs::read(root.join("list.json")).unwrap());
+                assert_eq!(
+                    project_v1_list(serde_json::from_slice(&actual_page).unwrap()),
+                    serde_json::from_slice::<Value>(&approved_page).unwrap(),
+                    "approved v1 list in the page"
+                );
+                approved["data_base64"] = actual["data_base64"].clone();
+            }
+            "refusals.json" => {
+                let expected = approved.as_array_mut().unwrap();
+                let received = actual.as_array().unwrap();
+                assert_eq!(received.len(), expected.len());
+                for (expected, received) in expected.iter_mut().zip(received) {
+                    // Readers use codes and structured details, not the human message.
+                    assert!(!received["reply"]["message"].as_str().unwrap().is_empty());
+                    expected["reply"]["message"] = received["reply"]["message"].clone();
+                }
+            }
+            _ => {}
+        }
+        assert_eq!(actual, approved, "approved sample: {name}");
+    }
+}
+
+fn publish_or_check(root: &Path, mut recording: Recording) {
+    let sums: String = recording
+        .iter()
+        .map(|(name, bytes)| format!("{}  {name}\n", v1_sha256(bytes)))
+        .collect();
+    recording.insert("SHA256SUMS", sums.into_bytes());
+    if let Some(dir) = std::env::var_os("THALAMUS_IMPORT_OPS_SAMPLES") {
+        let dir = Path::new(&dir);
+        fs::create_dir_all(dir).unwrap();
+        for (name, bytes) in recording {
+            fs::write(dir.join(name), bytes).unwrap();
+        }
+    } else {
+        for (name, bytes) in recording {
+            let path = root.join("recorded").join(name);
+            assert_eq!(
+                bytes,
+                fs::read(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display())),
+                "recorded sample: {name}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn import_samples_match_approved_wire_examples() {
+    // Re-exec just this test with a private Pi source. No process-wide environment
+    // mutation in the test runner, and no lookup of a person's actual journals.
+    const CHILD: &str = "THALAMUS_IMPORT_SAMPLES_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let isolated = tempfile::tempdir().unwrap();
+        let agent = isolated.path().join("agent");
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let test = format!("{module}::import_samples_match_approved_wire_examples");
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &test, "--nocapture"])
+            .env(CHILD, &agent)
+            .env("PI_CODING_AGENT_DIR", &agent)
+            .env("HOME", isolated.path())
+            .status()
+            .unwrap();
+        assert!(status.success(), "isolated sample recorder: {status}");
+        assert!(agent.join("checked").is_file(), "isolated test did not run");
+        return;
+    }
+    let agent = std::env::var_os(CHILD).unwrap();
+    assert_eq!(std::env::var_os("PI_CODING_AGENT_DIR").unwrap(), agent);
+    fs::create_dir(&agent).unwrap();
+    let project = Path::new(&agent).join("sessions/project");
+    source_journals(&project);
+
+    let f = stand_in::fixture_for("pi");
+    f.runner.set_harness_move_root(f._dir.path().to_owned());
+    f.host.compaction.store(true, Ordering::SeqCst);
+    *f.host.limits.lock().unwrap() = Some((100_000, Some(10_000)));
+    let recording = capture(&f, &project).await;
+    for (name, bytes) in &recording {
+        let text = std::str::from_utf8(bytes).unwrap();
+        assert!(
+            !text.contains(agent.to_str().unwrap()),
+            "unscrubbed path in {name}"
+        );
+        assert!(
+            !text.contains(f._dir.path().to_str().unwrap()),
+            "unscrubbed path in {name}"
+        );
+    }
+    let root = Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/test-vectors/thalamus-import-samples-v1"
+    ));
+    check_approved(root, &recording);
+    publish_or_check(root, recording);
+    fs::write(Path::new(&agent).join("checked"), []).unwrap();
 }
