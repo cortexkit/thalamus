@@ -91,9 +91,11 @@ export function capPayload(payload: unknown, cap: number): Json | undefined {
   }
   // OpenAI Responses, Azure and Codex.
   request = lowered(request, "max_output_tokens", cap, RESPONSES_MIN_OUTPUT_TOKENS);
-  // Google: the SDK's flattened `config`, or the REST `generationConfig`.
+  // Google: the SDK's flattened `config`, the REST `generationConfig`, and the
+  // Interactions API's `generation_config`.
   request = nested(request, "config", (config) => lowered(config, "maxOutputTokens", cap));
   request = nested(request, "generationConfig", (config) => lowered(config, "maxOutputTokens", cap));
+  request = nested(request, "generation_config", (config) => lowered(config, "max_output_tokens", cap));
   // Bedrock Converse, with a Claude model's manual thinking in its extra fields.
   request = nested(request, "inferenceConfig", (config) => lowered(config, "maxTokens", cap));
   const inference = count(object(request.inferenceConfig)?.maxTokens);
