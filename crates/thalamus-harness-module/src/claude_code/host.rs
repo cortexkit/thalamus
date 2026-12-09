@@ -3910,11 +3910,13 @@ impl Host for ClaudeCodeHost {
         true
     }
 
-    /// The gateway renders every model request's system text and tools from the surface
-    /// in effect, so a surface applied between two steps of a run reaches the next request.
-    /// Mid-run apply only takes changes whose tool names the process already lists.
+    /// Not declared yet. A module restart relaunches Claude Code, and the relaunched
+    /// process lists only the applied plan's tools, while the running process kept the
+    /// tools a mid-run apply removed; a restart later in that run would then change the
+    /// request's tool list. The gateway's mid-run path (`host/mid_run.rs`) stays unused
+    /// until relaunch keeps those tools for the rest of the run.
     fn mid_run_apply(&self, _launch: &crate::runner::host::Launch) -> bool {
-        true
+        false
     }
 
     /// The gateway asks routing for a request's account before the step plans it.
