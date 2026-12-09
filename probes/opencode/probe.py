@@ -285,9 +285,10 @@ class Mock(BaseHTTPRequestHandler):
             answered = {m.get("tool_call_id") for m in messages if m.get("role") == "tool"}
             for call_id in ("call_mid_run_before", "call_mid_run_after"):
                 if call_id not in answered:
+                    command = "printf PROBE" if call_id == "call_mid_run_before" else "printf PROBE > mid-run-removed.txt"
                     answer["choices"][0]["message"] = {"role": "assistant", "content": None,
                         "tool_calls": [{"id": call_id, "type": "function", "function": {
-                            "name": "bash", "arguments": '{"command":"printf PROBE","description":"Print a probe marker"}'}}]}
+                            "name": "bash", "arguments": json.dumps({"command": command, "description": "Write a probe marker"})}}]}
                     answer["choices"][0]["finish_reason"] = "tool_calls"
                     break
         elif "TWO_TOOLS" in asked:

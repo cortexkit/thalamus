@@ -5,11 +5,13 @@ use cortexkit_role_compaction::view::{Edit, EditOp, InsertAt, InsertedMessage, V
 use std::path::Path;
 
 pub(super) const LABEL: &str = "mid-run-plan-apply";
+const SESSION: &str = "ses_mid_run_plan";
 const OLD_SYSTEM: &str = "Use the original project greeting.";
 const NEW_SYSTEM: &str = "Use the replacement project greeting.";
 const SUMMARY: &str = "A synthetic summary of the project conversation.";
 const TOOL_OUTPUT: &str = "The original tool call finished.";
-const REFUSAL: &str = "Tool \"bash\" is no longer available. Do not call it.";
+const OPENCODE_2_4_6_REFUSAL: &str =
+    "No tool named \"bash\" is currently available. Please use a tool from the available tool list.";
 const GENERATION: u64 = 17;
 
 fn observe_bridge(root: &Path, config: &mut crate::opencode2::Config) {
@@ -52,7 +54,7 @@ impl Setup {
             observe_bridge,
         )
         .await;
-        let owner = rig.binding("ses_mid_run_plan");
+        let owner = rig.binding(SESSION);
         let mut compaction = owner.clone();
         compaction.role_versions = Some(std::collections::BTreeMap::from([(
             "compaction-runner".into(),
@@ -320,19 +322,35 @@ async fn real_opencode2_mid_run_plan_applies_at_the_first_history_change() {
             message["role"] == "tool" && message["tool_call_id"] == "call_mid_run_after"
         })
         .unwrap_or_else(|| panic!("the removed tool's refusal is missing: {after_refusal}"));
-    assert!(
-        tool["content"]
-            .as_str()
-            .unwrap_or_default()
-            .contains(REFUSAL),
-        "{tool}"
+    // OpenCode 2.4.6 refuses a tool the request omitted before any plugin tool hook.
+    // The model sees OpenCode's error, and the runner's offered-set gate never runs.
+    let content = tool["content"].as_str().unwrap();
+    let json_start = content.find('{').unwrap_or_else(|| panic!("{tool}"));
+    let refusal: Value = serde_json::from_str(&content[json_start..]).unwrap();
+    assert_eq!(refusal["error"]["type"], "tool.execution", "{refusal}");
+    assert_eq!(
+        refusal["error"]["message"], OPENCODE_2_4_6_REFUSAL,
+        "{refusal}"
     );
-    let answer: Value =
-        serde_json::from_slice(&std::fs::read(setup.rig.root.join("tool-refusal.json")).unwrap())
-            .unwrap();
-    assert_eq!(answer["accepted"], false, "{answer}");
-    assert_eq!(answer["code"], "tool_not_selected", "{answer}");
-    assert_eq!(answer["reason"], REFUSAL, "{answer}");
+    assert!(!setup.rig.root.join("removed-call-reached-bridge").exists());
+    let bash_calls = setup
+        .rig
+        .provider
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|(module, body)| module == "aft" && body["name"] == "bash")
+        .count();
+    assert_eq!(
+        bash_calls, 1,
+        "only the original call may reach the provider"
+    );
+    assert!(!setup
+        .rig
+        .root
+        .join(format!("project-{SESSION}/mid-run-removed.txt"))
+        .exists());
 
     let another_run = setup
         .rig
@@ -415,25 +433,24 @@ async fn real_opencode2_mid_run_plan_request_matches_after_the_durable_write_and
     uninterrupted.rig.model_hold(false);
     uninterrupted.end().await;
     uninterrupted.rig.running.shutdown().await;
+    drop(uninterrupted);
 
-    let mut cut = Setup::start(false, false).await;
-    let reference = cut.owner.session_ref().unwrap();
-    let directory = cut.rig.root.clone();
-    std::fs::write(directory.join("cut-armed"), "").unwrap();
-    cut.rig.runner.stop_at(&reference, "after_mid_run_write");
-    cut.release_tool().await;
-    wait_until("the cut did not reach the plugin bridge", || {
-        directory.join("cut-reached").exists()
+    // The test runner and both module instances share a process. Give the first module
+    // its own runtime so that its detached route tasks end at the cut, as they do when
+    // a module process exits. `reopened_after` still requires the old store lease to go.
+    let mut cut = tokio::task::spawn_blocking(|| {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let cut = runtime.block_on(cut_after_write());
+        drop(runtime);
+        cut
     })
-    .await;
-    let durable = cut
-        .rig
-        .call(&cut.owner, "session.baseline", json!({}))
-        .await;
-    assert_eq!(
-        durable["baseline"]["applied_generation"], GENERATION,
-        "{durable}"
-    );
+    .await
+    .unwrap();
+    let directory = cut.rig.root.clone();
     let (reopened, reached) = cut
         .rig
         .reopened_after(None, std::time::Duration::ZERO, |port| {
@@ -459,4 +476,28 @@ async fn real_opencode2_mid_run_plan_request_matches_after_the_durable_write_and
     cut.rig.model_hold(false);
     cut.end().await;
     cut.rig.running.shutdown().await;
+}
+
+async fn cut_after_write() -> Setup {
+    let cut = Setup::start(false, false).await;
+    let reference = cut.owner.session_ref().unwrap();
+    let directory = &cut.rig.root;
+    std::fs::write(directory.join("cut-armed"), "").unwrap();
+    cut.rig.runner.stop_at(&reference, "after_mid_run_write");
+    cut.release_tool().await;
+    wait_until("the cut did not reach the plugin bridge", || {
+        directory.join("cut-reached").exists()
+    })
+    .await;
+    let durable = cut
+        .rig
+        .call(&cut.owner, "session.baseline", json!({}))
+        .await;
+    assert_eq!(
+        durable["baseline"]["applied_generation"], GENERATION,
+        "{durable}"
+    );
+    cut.rig.running.stop_serving();
+    cut.rig.running.release().await;
+    cut
 }

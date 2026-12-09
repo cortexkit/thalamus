@@ -5,19 +5,17 @@ import { createClient, linkFromEnv, outboxDirOf, setupWith } from "__THALAMUS_PL
 const directory = "__OBSERVATION_DIR__";
 
 async function observe(url, options) {
+  if (url.endsWith("/oc2/tools/execute") && JSON.parse(options.body).call_id === "call_mid_run_after") {
+    writeFileSync(join(directory, "removed-call-reached-bridge"), "");
+  }
   const reply = await fetch(url, options);
   if (!reply.ok) return reply;
-  if (url.endsWith("/oc2/tools/execute")) {
-    const request = JSON.parse(options.body);
-    if (request.call_id === "call_mid_run_after") {
-      const { accepted, code, reason } = await reply.clone().json();
-      writeFileSync(join(directory, "tool-refusal.json"), JSON.stringify({ accepted, code, reason }));
-    }
-  } else if (url.endsWith("/oc2/surface") && existsSync(join(directory, "cut-armed"))) {
+  if (url.endsWith("/oc2/surface") && existsSync(join(directory, "cut-armed"))) {
     const answer = await reply.clone().json();
     if (answer.accepted === false && answer.reason === "shim_unavailable") {
       // The write seam returns without rendering. Lose that reply like a stopped
       // process would, and let the shipping client retry after the module reopens.
+      await reply.body?.cancel();
       writeFileSync(join(directory, "cut-reached"), "");
       while (!options.signal?.aborted && !existsSync(join(directory, "cut-release"))) {
         await new Promise(resolve => setTimeout(resolve, 25));
