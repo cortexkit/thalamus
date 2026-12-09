@@ -4,11 +4,13 @@
 //! request of the run shows it didn't take the change, is started again with `--resume`
 //! on the right tools; a required change that can't be put on the process ends the run
 //! `host_relaunch_failed` with nothing sent on the tools it replaces.
+use super::compaction::raw_bodies;
 use super::rendering::{carrying, changed_plan, system_texts, tool_names, CHANGED_TEXT};
-use super::{model, plan, settle, Rig, SYSTEM};
+use super::{model, plan, plan_with, settle, Rig, SYSTEM};
+use crate::claude_code::gateway::{FORWARDED, HELD};
 use crate::claude_code::host::{FAILED_RELAUNCHES, STALE_LISTS, SUPPRESSED_RELISTS};
 use cortexkit_role_llm_runner::errors::run_error_classes::HOST_RELAUNCH_FAILED;
-use serde_json::{json, Value};
+use serde_json::{json, value::RawValue, Value};
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
@@ -472,6 +474,142 @@ async fn real_claude_code_takes_an_added_tool_without_a_relaunch() {
     let baseline = rig.call(&binding, "session.baseline", json!({})).await;
     assert_eq!(baseline["baseline"]["applied_generation"], 1, "{baseline}");
     assert!(baseline["baseline"].get("pending").is_none(), "{baseline}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.337 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_removes_then_adds_a_tool_without_relaunch_and_resumes_with_same_tools() {
+    let label = "cc-remove-then-add-tool";
+    let script = json!({"hold-after-add": [{"text":"Done.","hold":60,
+        "hold_file":"{out}/release-after-add"}]});
+    let mut rig = Rig::start_with(label, None, &script).await;
+    let _gateway = rig.through_gateway().await;
+    let binding = rig.binding(label);
+    let reference = binding.session_ref().unwrap();
+    let opening = rig
+        .turn(
+            &binding,
+            json!({"prompt":"[[script:plain]] open with three tools","send_id":"open",
+                "model":model(),"plan":plan_with(&["echo", "knowhow", "shout"])}),
+        )
+        .await;
+    assert_eq!(opening["state"], "completed", "{opening}");
+    let opened = raw_bodies(&rig);
+    assert_eq!(opened.len(), 1);
+    let request: Value = serde_json::from_str(&opened[0]).unwrap();
+    assert_eq!(tool_names(&request), ["echo", "knowhow", "shout"]);
+    assert_eq!(rig.host.process_starts(&reference), 1);
+
+    let refresh = |tools: &[&str], generation: u64| {
+        json!({"plan":plan_with(tools),"generation":generation,
+            "policy":"immediately","required":false})
+    };
+    let accepted = rig
+        .call(
+            &binding,
+            "session.refresh",
+            refresh(&["echo", "knowhow"], 1),
+        )
+        .await;
+    assert_eq!(accepted["accepted_generation"], 1, "{accepted}");
+    let removed = rig
+        .turn(
+            &binding,
+            json!({"prompt":"[[script:plain]] run after removal","send_id":"remove"}),
+        )
+        .await;
+    assert_eq!(removed["state"], "completed", "{removed}");
+    let request = rig.wait_for_request("run after removal").await;
+    assert_eq!(tool_names(&request), ["echo", "knowhow"]);
+    let baseline = rig.call(&binding, "session.baseline", json!({})).await;
+    assert_eq!(baseline["baseline"]["applied_generation"], 1, "{baseline}");
+    assert_eq!(rig.host.process_starts(&reference), 1, "removal relaunched");
+
+    let accepted = rig
+        .call(
+            &binding,
+            "session.refresh",
+            refresh(&["echo", "find_note", "knowhow"], 2),
+        )
+        .await;
+    assert_eq!(accepted["accepted_generation"], 2, "{accepted}");
+
+    rig.runner.set_resume_after_restart(true);
+    let due_at = raw_bodies(&rig).len();
+    let run = rig
+        .start_run(
+            &binding,
+            json!({"prompt":"[[script:hold-after-add]] run after addition","send_id":"add"}),
+        )
+        .await;
+    let request = rig.wait_for_request("run after addition").await;
+    assert_eq!(
+        rig.host.process_starts(&reference),
+        1,
+        "addition relaunched"
+    );
+    assert_eq!(tool_names(&request), ["echo", "find_note", "knowhow"]);
+    let baseline = rig.call(&binding, "session.baseline", json!({})).await;
+    assert_eq!(baseline["baseline"]["applied_generation"], 2, "{baseline}");
+    assert!(baseline["baseline"].get("pending").is_none(), "{baseline}");
+    assert!(
+        !HELD
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(session, _)| session == &reference),
+        "the gateway held a request during the tool changes"
+    );
+    {
+        let forwarded = FORWARDED.lock().unwrap();
+        let written_tools: Vec<_> = forwarded
+            .iter()
+            .filter(|(session, _, _)| session == &reference)
+            .map(|(_, written, _)| tool_names(&serde_json::from_slice(written).unwrap()))
+            .collect();
+        assert_eq!(written_tools.len(), 3, "{written_tools:?}");
+        assert_eq!(written_tools[1], ["echo", "knowhow", "shout"]);
+        // The running CLI offers the new tool but still retains shout. Only the
+        // forwarded array must be in name order and exclude the removed tool.
+        let mut offered = written_tools[2].clone();
+        offered.sort_unstable();
+        assert_eq!(offered, ["echo", "find_note", "knowhow", "shout"]);
+    }
+
+    let due = &raw_bodies(&rig)[due_at];
+    rig.watcher.abort();
+    rig.runner.shutdown().await.unwrap();
+    rig.reopen().await;
+    let _resumed_gateway = rig.through_gateway().await;
+    rig.runner.set_resume_after_restart(true);
+    rig.runner.background_recovery().await;
+    let resumed = tokio::time::timeout(std::time::Duration::from_secs(30), async {
+        loop {
+            if let Some(resumed) = raw_bodies(&rig).into_iter().nth(due_at + 1) {
+                break resumed;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the restarted module did not re-request the held answer");
+    assert!(resumed.contains("run after addition"));
+    assert_eq!(raw_tools(due), raw_tools(&resumed));
+    rig.release("release-after-add");
+    let ended = settle(&rig.runner, &binding, &run, 30).await;
+    assert_eq!(ended["state"], "completed", "{ended}");
+}
+
+fn raw_tools(body: &str) -> &str {
+    #[derive(serde::Deserialize)]
+    struct Request<'a> {
+        #[serde(borrow)]
+        tools: &'a RawValue,
+    }
+    serde_json::from_str::<Request<'_>>(body)
+        .unwrap()
+        .tools
+        .get()
 }
 
 #[cfg(unix)]

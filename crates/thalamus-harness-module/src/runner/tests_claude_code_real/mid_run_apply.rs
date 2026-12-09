@@ -83,7 +83,14 @@ struct Surface {
     new_system: bool,
     old_system: bool,
     new_echo: bool,
-    saved_shout_bytes: bool,
+    shout: Shout,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Shout {
+    Absent,
+    Unchanged,
+    Changed,
 }
 
 impl Surface {
@@ -96,8 +103,11 @@ impl Surface {
             new_system: system.contains(CHANGED_TEXT),
             old_system: system.contains(SYSTEM),
             new_echo: echo["description"] == ECHO_UPDATED,
-            saved_shout_bytes: tool_entry(body, "shout")
-                .is_some_and(|tool| Some(tool) == tool_entry(before, "shout")),
+            shout: match tool_entry(body, "shout") {
+                None => Shout::Absent,
+                Some(tool) if Some(tool) == tool_entry(before, "shout") => Shout::Unchanged,
+                Some(_) => Shout::Changed,
+            },
         }
     }
 
@@ -106,9 +116,12 @@ impl Surface {
             new_system: applied,
             old_system: !applied,
             new_echo: applied,
-            // Claude Code retains its saved tool listing. The MCP lane refuses shout
-            // once the plan removes it, while the gateway leaves its wire bytes alone.
-            saved_shout_bytes: true,
+            // Claude Code keeps its saved listing, but the model sees the applied plan.
+            shout: if applied {
+                Shout::Absent
+            } else {
+                Shout::Unchanged
+            },
         }
     }
 }
@@ -160,10 +173,7 @@ async fn real_claude_code_leaves_a_plan_pending_after_an_inside_run_edit() {
         .await;
     assert_eq!(status["state"], "completed", "{status}");
     let next = Surface::read(&raw_bodies(rig)[next_at], before);
-    assert!(
-        next.new_system && !next.old_system && next.new_echo,
-        "next run's first surface: {next:?}"
-    );
+    assert_eq!(next, Surface::expected(true), "next run's first surface");
     assert_eq!(generation(rig, owner).await, 1);
 }
 
