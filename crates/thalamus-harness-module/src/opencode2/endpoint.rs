@@ -1212,6 +1212,59 @@ impl Endpoint {
                     } else {
                         false
                     };
+                    // A later request of a run on a session that declares `mid_run_apply`:
+                    // where it keeps no cached history from the run's earlier requests (a new
+                    // view rewrote far enough back, or the provider's cache is proven expired),
+                    // a pending change that is eligible applies now (llm-runner §10.2). The
+                    // runner makes it durable first; the compaction step then runs again on
+                    // the new surface, riding `surface_change`, before the request goes out.
+                    let mut applied_mid_run = false;
+                    if !first && !resuming && surface["install"] != true {
+                        let riding = planned.as_ref().and_then(|planned| {
+                            if planned.history.as_ref().is_some_and(|history| {
+                                crate::runner::plan_notes::rides(history, markers)
+                            }) {
+                                Some(crate::runner::Riding::History)
+                            } else if planned.rode.iter().any(|cause| {
+                                *cause
+                                    == format!(
+                                        "{:?}",
+                                        cortexkit_role_compaction::ride::RideCause::CacheExpired
+                                    )
+                            }) {
+                                Some(crate::runner::Riding::CacheExpired)
+                            } else {
+                                None
+                            }
+                        });
+                        let run = self.runner.active_run_id(reference);
+                        let step = value["newest"].as_str().filter(|mid| !mid.is_empty());
+                        if let (Some(riding), Some(run), Some(step)) = (riding, run, step) {
+                            let applied = self
+                                .runner
+                                .apply_mid_run(reference, &run, step, riding)
+                                .await
+                                .map_err(|_| "shim_unavailable")?;
+                            if let Some(applied) = applied {
+                                applied_mid_run = true;
+                                surface = applied.surface;
+                                surface["managed"] = json!(true);
+                                self.runner
+                                    .answer_run_cache(reference, super::HARNESS, &mut surface)
+                                    .map_err(|_| "shim_unavailable")?;
+                                let again = self
+                                    .step_plan(reference, session, &mut surface, &value)
+                                    .await;
+                                let waits = self.runner.take_step_waits(reference);
+                                set_up |= waits.setup_ms.is_some();
+                                phases.provider(waits);
+                                planned = match again? {
+                                    Ok(planned) => planned,
+                                    Err(refused) => return Ok(refused),
+                                };
+                            }
+                        }
+                    }
                     if history_rewritten {
                         let offered = if discover_at_start {
                             None
@@ -1314,7 +1367,7 @@ impl Endpoint {
                         &self.runner,
                         reference,
                         &mut surface,
-                        (!(discover_at_start || history_rewritten || resuming)
+                        (!(discover_at_start || history_rewritten || resuming || applied_mid_run)
                             && value["held"].is_object())
                         .then_some(&value["held"]),
                         plan_of(&planned),
