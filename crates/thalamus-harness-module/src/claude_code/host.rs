@@ -3758,10 +3758,13 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         match ClaudeCodeHost::apply_mid_run(self, session_ref, history, cache_expired, newest).await
         {
             Ok(applied) => applied,
+            // The apply may have failed after its durable write. Planning the request
+            // again renders whichever surface is durable, so the request never goes out on
+            // a surface the store no longer holds.
             Err(refusal) => {
                 tracing::warn!(target: "claude_code", session = %session_ref, code = %refusal.code,
-                    error = %refusal.message, "a mid-run plan apply could not be tested; the request goes out on the surface in effect");
-                false
+                    error = %refusal.message, "a mid-run plan apply failed; the request is planned again from the surface in effect");
+                true
             }
         }
     }

@@ -645,8 +645,9 @@ pub trait GatewaySessions: Send + Sync {
     /// the request keeps no cached history from the run's earlier requests: `history`
     /// says where a new view changed it, `cache_expired` that the provider's cache is
     /// proven gone (llm-runner §10.2, mid-run apply). `newest` is the id of the newest
-    /// stored message the request carries. Answers whether a change applied; the request
-    /// is then rendered again under the new surface.
+    /// stored message the request carries. Answers whether the request must be planned
+    /// again: a change applied, or the apply failed and may have written the new surface.
+    /// Planning again renders whichever surface is durable.
     async fn apply_mid_run(
         &self,
         _session_ref: &str,

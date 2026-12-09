@@ -304,6 +304,27 @@ async fn mid_run_waits_when_the_run_has_not_sent_its_first_request_or_is_stale()
     assert!(run.apply(&f, Riding::History).await.is_some());
 }
 
+/// An OpenCode 2 request with nothing to ask for goes out without asking the runner, so
+/// a run's first request may leave no request mark. A later request is still inside the
+/// run once it carries a reply the run stored after its starting message.
+#[tokio::test]
+async fn mid_run_applies_after_a_first_request_that_never_asked() {
+    let f = fixture();
+    let run = start(&f, worker_plan(), true).await;
+    let at = f.clock.load(Ordering::SeqCst);
+    f.host.push(json!({"id": STEP, "type": "assistant", "finish": "tool-calls",
+        "time": {"created": at, "completed": at}, "content": [{"type": "tool",
+        "id": "prior", "name": "bash", "state": {"status": "running", "input": {"command": "first"}}}]}));
+    f.observe(&run.reference).await;
+    refresh(&f, without_bash(), rungs::ON_HISTORY_REBUILD).await;
+    let applied = run
+        .apply(&f, Riding::History)
+        .await
+        .expect("a later request applies though the first never asked");
+    assert_eq!(applied.generation, 1);
+    assert_eq!(run.applied_events(&f).len(), 1);
+}
+
 #[tokio::test]
 async fn mid_run_waits_for_an_added_tool() {
     let f = fixture();

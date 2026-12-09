@@ -594,14 +594,7 @@ impl Runner {
         {
             return skip("fork_session");
         }
-        if session
-            .change
-            .last_request
-            .as_ref()
-            .and_then(|mark| mark.run_id.as_deref())
-            != Some(run_id)
-            || self.active_run_id(session_ref).as_deref() != Some(run_id)
-        {
+        if self.active_run_id(session_ref).as_deref() != Some(run_id) {
             return skip("not_inside_active_run");
         }
         // A catalog-only install has no pending plan. Unlike a run-start install, this
@@ -636,12 +629,26 @@ impl Runner {
         if pending.step_items != session.step_items || pending.compaction_added.is_some() {
             return skip("changes_more_than_tools_and_system_text");
         }
-        let Some(step_ordinal) = self
-            .store
-            .snapshot(session_ref, |tx| tx.entry_ordinal(&session.lineage, step))?
-        else {
+        // A request is inside its run once the newest message it carries is newer than
+        // the message that started the run: a stored reply or tool result of an earlier
+        // step. This holds whether or not the run's earlier requests asked the runner (an
+        // OpenCode 2 request with nothing to ask for goes out without asking).
+        let (step_ordinal, start_ordinal) = self.store.snapshot(session_ref, |tx| {
+            let start = match tx
+                .run_state::<RunRecord>(run_id)?
+                .and_then(|run| run.start_message)
+            {
+                Some(start) => tx.entry_ordinal(&session.lineage, &start)?,
+                None => None,
+            };
+            Ok((tx.entry_ordinal(&session.lineage, step)?, start))
+        })?;
+        let Some(step_ordinal) = step_ordinal else {
             return skip("step_message_not_stored");
         };
+        if !start_ordinal.is_some_and(|start| step_ordinal > start) {
+            return skip("not_inside_active_run");
+        }
         if session
             .change
             .mid_run
