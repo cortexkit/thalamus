@@ -3277,10 +3277,13 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         // makes the signed thinking before it unusable. The runner then moves the
         // session's signed floor, the newest entry at or before which every request
         // strips signed thinking.
-        let forwarded = match super::gateway::render_tool_definitions(request.body, &definitions)
-            .and_then(|body| {
-                serde_json::from_slice::<Value>(&body).map_err(|error| error.to_string())
-            }) {
+        let forwarded = match super::gateway::render_tool_definitions(
+            request.body,
+            &definitions,
+            &super::gateway::offered_plan_names(request.sent),
+        )
+        .and_then(|body| serde_json::from_slice::<Value>(&body).map_err(|error| error.to_string()))
+        {
             Ok(forwarded) => forwarded,
             Err(why) => return unavailable(&why),
         };
@@ -3910,13 +3913,13 @@ impl Host for ClaudeCodeHost {
         true
     }
 
-    /// Not declared yet. A module restart relaunches Claude Code, and the relaunched
-    /// process lists only the applied plan's tools, while the running process kept the
-    /// tools a mid-run apply removed; a restart later in that run would then change the
-    /// request's tool list. The gateway's mid-run path (`host/mid_run.rs`) stays unused
-    /// until relaunch keeps those tools for the rest of the run.
+    /// The gateway renders every model request's system text and tools from the surface
+    /// in effect, so a surface applied between two steps of a run reaches the next request.
+    /// Mid-run apply only takes changes whose tool names the process already lists. The
+    /// gateway offers exactly the plan's tools in the plan's order, as a relaunched process
+    /// lists them, so a restart later in the run sends the same tools.
     fn mid_run_apply(&self, _launch: &crate::runner::host::Launch) -> bool {
-        false
+        true
     }
 
     /// The gateway asks routing for a request's account before the step plans it.

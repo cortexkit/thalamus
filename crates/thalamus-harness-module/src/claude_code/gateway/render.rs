@@ -328,8 +328,12 @@ pub(super) fn render(
     }
 
     let body = edits.apply(body).map_err(walk)?;
-    let body =
-        super::render_tool_definitions(&body, &rendering.tools).map_err(Unrendered::Malformed)?;
+    let body = super::render_tool_definitions(
+        &body,
+        &rendering.tools,
+        &super::tool_definitions::offered_plan_names(sent),
+    )
+    .map_err(Unrendered::Malformed)?;
     let body = match rendering.cache_ttl {
         Some(ttl) => apply_cache_ttl(&body, ttl).map_err(walk)?.unwrap_or(body),
         None => body,
