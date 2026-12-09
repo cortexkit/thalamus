@@ -388,6 +388,11 @@ pub async fn start(
 ) -> Result<Running, crate::Error> {
     host.reap_abandoned_auth_checks().await;
     runner.declare_cache_policy(HARNESS, &host.config.hosts.cache_policy);
+    // anthropic-auth keeps the cache warm on this host; from 2.20.0 it warms a run's cache
+    // only while the run waits on a tool call when the run asks so (`keep_warm:
+    // "tool_waits"`, using the plugin's `tool_wait()`). The deployment that places this
+    // build places anthropic-auth 2.20.0 or later with it.
+    runner.declare_cache_tool_waits(HARNESS);
     let heads = servers::start(runner, &host).await;
     let catalog_host = host.clone();
     let serves = runner

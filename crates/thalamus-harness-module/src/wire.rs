@@ -807,6 +807,9 @@ async fn start_pi(
     );
     if let Some(hosted) = &config.hosted_heads {
         runner.declare_cache_policy(crate::pi_head::HARNESS, &hosted.cache_policy);
+        // As on OpenCode 2: anthropic-auth 2.20.0 and later, placed with this build, warm a
+        // run's cache only during its tool waits when the run asks so.
+        runner.declare_cache_tool_waits(crate::pi_head::HARNESS);
     }
     if let Some(loader) = config
         .hosted_heads
