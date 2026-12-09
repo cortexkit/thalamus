@@ -537,6 +537,8 @@ struct ListPart {
     call_id: Option<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     signed: bool,
+    edit_id: String,
+    digest: cortexkit_role_compaction::Digest,
 }
 
 impl ListPart {
@@ -564,6 +566,8 @@ impl ListPart {
             empty,
             call_id,
             signed: kind == "reasoning" && signed,
+            edit_id: part.id.clone(),
+            digest: part.digest.clone(),
         }
     }
 }
@@ -659,6 +663,9 @@ fn prepare(
         check,
     } = match dest.harness {
         "pi" => pi::snapshot(hosts, location, native, &image)?,
+        // Only OpenCode 2.4.x sources are admitted. If a writer version whose rows
+        // the import route normalizes (such as 2.0.x) is admitted, the sealed part
+        // digests must instead come from the installed rows.
         _ => opencode2::snapshot(hosts, location, root, native, &image)?,
     };
     let known = import_known(dest.harness, &mut rows.values).map_err(map_error)?;
@@ -895,7 +902,7 @@ fn already_installed(reference: &str) -> Refusal {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::{
         management::OpenModel,
@@ -913,7 +920,7 @@ mod tests {
     use uuid::Uuid;
 
     const PI_ID: &str = "B41066F2-A457-4AF0-B448-84966AC0BAEB";
-    const OC_ID: &str = "ses_00000000000000000000000000000001";
+    pub(in crate::runner::import) const OC_ID: &str = "ses_00000000000000000000000000000001";
 
     #[derive(Default)]
     struct Hosts {
@@ -1023,14 +1030,14 @@ mod tests {
         }
     }
 
-    struct Rig {
+    pub(in crate::runner::import) struct Rig {
         f: Fixture,
         location: PathBuf,
         hosts: Arc<Hosts>,
     }
 
     impl Rig {
-        fn new() -> Self {
+        pub(in crate::runner::import) fn new() -> Self {
             Self::for_harness("opencode2")
         }
 
@@ -1044,8 +1051,18 @@ mod tests {
             }
         }
 
-        fn root(&self) -> &Path {
+        pub(in crate::runner::import) fn root(&self) -> &Path {
             self.f._dir.path()
+        }
+
+        #[cfg(feature = "test-support")]
+        pub(in crate::runner::import) fn recording_source(&self) -> Connection {
+            opencode_source(&self.location)
+        }
+
+        #[cfg(feature = "test-support")]
+        pub(in crate::runner::import) fn runner(&self) -> &Runner {
+            &self.f.runner
         }
 
         fn restart(&mut self) {
@@ -1057,7 +1074,7 @@ mod tests {
             Destination::new(self.root(), request, &request_digest(request).unwrap())
         }
 
-        async fn serve(&self, request: Install) -> Reply {
+        pub(in crate::runner::import) async fn serve(&self, request: Install) -> Reply {
             self.serve_check(request, || {}).await
         }
 
@@ -1230,6 +1247,14 @@ mod tests {
                     parts.iter().zip(entry.parts).zip(sealed.parts).enumerate()
                 {
                     assert_eq!(part.id, sealed.id, "{} part {index}", entry.mid);
+                    assert_eq!(part.digest, sealed.digest, "{} part {index}", entry.mid);
+                    assert_eq!(descriptor["edit_id"], part.id, "{} part {index}", entry.mid);
+                    assert_eq!(
+                        descriptor["digest"],
+                        json!(part.digest),
+                        "{} part {index}",
+                        entry.mid
+                    );
                     let kind = match part.body {
                         PartBody::Text { .. } => "text",
                         PartBody::Reasoning { .. } => "reasoning",
@@ -1248,6 +1273,19 @@ mod tests {
                 assert_eq!(row["numbers"], json!(tags), "{}", entry.mid);
             }
         }
+    }
+
+    // The part parity tests compare edit targets to served entries independently of
+    // these assertions about the draft positions and the rest of the list shape.
+    fn without_edit_targets(mut rows: Value) -> Value {
+        for row in rows.as_array_mut().unwrap() {
+            for part in row["parts"].as_array_mut().unwrap() {
+                let part = part.as_object_mut().unwrap();
+                part.remove("edit_id");
+                part.remove("digest");
+            }
+        }
+        rows
     }
 
     fn request(harness: &str, native: &str, key: &str) -> Install {
@@ -1294,9 +1332,9 @@ mod tests {
         let dest = rig.dest(&call());
         let reply = rig.serve(call()).await.unwrap();
         let bytes = fs::read(dest.list()).unwrap();
-        let list: Value = serde_json::from_slice(&bytes).unwrap();
+        let mut list: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(
-            list["messages"],
+            without_edit_targets(list["messages"].take()),
             json!([
                 {"entry":1,"mid":"u1","source_mid":"u1","pi":{"type":"message","role":"user"},
                  "numbers":[{"part":0,"number":42}],"parts":[{"part":"u1:0","kind":"text"}]},
@@ -1316,7 +1354,7 @@ mod tests {
         let text = std::str::from_utf8(&bytes).unwrap();
         assert!(text.contains(concat!(
             r#""source_mid":"u1","pi":{"type":"message","role":"user"},"numbers":[{"number":42,"part":0}],"parts":"#,
-            r#"[{"part":"u1:0","kind":"text"}]"#,
+            r#"[{"part":"u1:0","kind":"text""#,
         )));
         let rows = rig
             .hosts
@@ -1349,7 +1387,8 @@ mod tests {
             fs::read(journal).unwrap()
         );
         assert!(!dest.staging.exists());
-        let list: Value = serde_json::from_slice(&fs::read(dest.list()).unwrap()).unwrap();
+        let mut list: Value = serde_json::from_slice(&fs::read(dest.list()).unwrap()).unwrap();
+        list["messages"] = without_edit_targets(list["messages"].take());
         assert_eq!(
             list,
             json!({"source_runner_entries":false,"tag_floor":41,
@@ -1687,7 +1726,14 @@ mod tests {
         conn
     }
 
-    fn add_oc_row(conn: &Connection, seq: i64, id: &str, kind: &str, mut data: Value, split: bool) {
+    pub(in crate::runner::import) fn add_oc_row(
+        conn: &Connection,
+        seq: i64,
+        id: &str,
+        kind: &str,
+        mut data: Value,
+        split: bool,
+    ) {
         if split {
             let parts = data["content"].take();
             data["content"] = json!([]);
@@ -1745,9 +1791,9 @@ mod tests {
         let dest = rig.dest(&call());
         let reply = rig.serve(call()).await.unwrap();
         let bytes = fs::read(dest.list()).unwrap();
-        let list: Value = serde_json::from_slice(&bytes).unwrap();
+        let mut list: Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(
-            list["messages"],
+            without_edit_targets(list["messages"].take()),
             json!([
                 {"entry":1,"mid":"msg_user","source_mid":"msg_user","numbers":[{"part":0,"number":42}],"parts":[
                      {"part":"msg_user:0","kind":"text"},
@@ -1818,9 +1864,9 @@ mod tests {
         let call = || request("opencode2", OC_ID, "install-switch");
         let dest = rig.dest(&call());
         rig.serve(call()).await.unwrap();
-        let list: Value = serde_json::from_slice(&fs::read(dest.list()).unwrap()).unwrap();
+        let mut list: Value = serde_json::from_slice(&fs::read(dest.list()).unwrap()).unwrap();
         assert_eq!(
-            list["messages"],
+            without_edit_targets(list["messages"].take()),
             json!([
                 {"entry":1,"mid":"msg_same","source_mid":"msg_same","numbers":[{"part":1,"number":42}],"parts":[
                     {"part":"msg_same:0","kind":"reasoning","signed":true},
@@ -1892,7 +1938,8 @@ mod tests {
         let dest = rig.dest(&call());
         rig.serve(call()).await.unwrap();
         let list: Value = serde_json::from_slice(&fs::read(dest.list()).unwrap()).unwrap();
-        let messages = list["messages"].as_array().unwrap();
+        let messages = without_edit_targets(list["messages"].clone());
+        let messages = messages.as_array().unwrap();
         assert_eq!(
             messages
                 .iter()
