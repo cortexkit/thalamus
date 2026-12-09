@@ -279,6 +279,17 @@ class Mock(BaseHTTPRequestHandler):
                     break
             else:
                 answer["choices"][0]["message"]["content"] = "Done."
+        elif ("MID_RUN_PLAN_PROBE" in asked
+              or last.get("role") == "tool" and last.get("tool_call_id", "").startswith("call_mid_run_")):
+            # Call bash twice, even if the second request stops offering it.
+            answered = {m.get("tool_call_id") for m in messages if m.get("role") == "tool"}
+            for call_id in ("call_mid_run_before", "call_mid_run_after"):
+                if call_id not in answered:
+                    answer["choices"][0]["message"] = {"role": "assistant", "content": None,
+                        "tool_calls": [{"id": call_id, "type": "function", "function": {
+                            "name": "bash", "arguments": '{"command":"printf PROBE","description":"Print a probe marker"}'}}]}
+                    answer["choices"][0]["finish_reason"] = "tool_calls"
+                    break
         elif "TWO_TOOLS" in asked:
             # Two calls in the current turn, followed by an ordinary model answer:
             # the next request must include both tool results.
