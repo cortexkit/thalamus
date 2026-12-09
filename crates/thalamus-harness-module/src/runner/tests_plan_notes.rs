@@ -167,7 +167,7 @@ async fn a_first_request_rewriting_the_first_message_applies_the_change() {
     deferred(&f, 1).await;
     assert!(!f
         .runner
-        .reconcile_on_first_change(&reference, &first("m1"), RunStart::Runner)
+        .reconcile_on_first_change(&reference, &first("m1"), RunStart::Runner, false)
         .await
         .unwrap());
     assert!(
@@ -176,9 +176,48 @@ async fn a_first_request_rewriting_the_first_message_applies_the_change() {
     );
     assert!(f
         .runner
-        .reconcile_on_first_change(&reference, &first("m9"), RunStart::Runner)
+        .reconcile_on_first_change(&reference, &first("m9"), RunStart::Runner, false)
         .await
         .unwrap());
+    assert!(boundary(&f, &reference).await, "the change didn't apply");
+    assert_eq!(applied_generation(&f).await, 1);
+}
+
+/// A first request whose history a new view changes far enough back that its route keeps
+/// no cached history is a riding point: it applies an `on_history_rebuild` change, but
+/// not an `on_prefix_rebuild` one, whose rung needs the whole prefix rebuilt.
+#[tokio::test]
+async fn a_riding_first_request_applies_only_a_history_rung_change() {
+    let (f, reference) = idle_session().await;
+    let first = First::Transcript {
+        mid: Some("m1".into()),
+    };
+    f.runner
+        .record_request_first(&reference, first.clone())
+        .await
+        .unwrap();
+    deferred(&f, 1).await;
+    f.runner
+        .reconcile_on_first_change(&reference, &first, RunStart::Runner, true)
+        .await
+        .unwrap();
+    assert!(
+        !boundary(&f, &reference).await,
+        "a riding point applied an on_prefix_rebuild change"
+    );
+    edit_session(&f, &reference, |session| {
+        session.change.pending.as_mut().unwrap().policy =
+            cortexkit_role_llm_runner::rungs::ON_HISTORY_REBUILD.into();
+    });
+    f.runner
+        .reconcile_on_first_change(&reference, &first, RunStart::Runner, true)
+        .await
+        .unwrap();
+    let session = f.runner.session(&reference).unwrap().unwrap();
+    assert_eq!(
+        session.change.reconcile.as_ref().map(|r| r.reason.as_str()),
+        Some("history_rides")
+    );
     assert!(boundary(&f, &reference).await, "the change didn't apply");
     assert_eq!(applied_generation(&f).await, 1);
 }
@@ -486,12 +525,12 @@ async fn plan_note_undo_restores_after_delivery_and_waits_for_reconcile() {
     };
     assert!(!f
         .runner
-        .reconcile_on_first_change(&reference, &first, RunStart::Host)
+        .reconcile_on_first_change(&reference, &first, RunStart::Host, false)
         .await
         .unwrap());
     assert!(f
         .runner
-        .reconcile_on_first_change(&reference, &cut, RunStart::Host)
+        .reconcile_on_first_change(&reference, &cut, RunStart::Host, false)
         .await
         .unwrap());
     assert_eq!(
@@ -626,7 +665,7 @@ async fn plan_note_undo_replays_suffix_next_run_if_a_view_cannot_reconcile() {
 
     assert!(!f
         .runner
-        .reconcile_on_first_change(&reference, &first, RunStart::Host)
+        .reconcile_on_first_change(&reference, &first, RunStart::Host, false)
         .await
         .unwrap());
     let replay_start = note_run(&f, &reference, "replay").await;

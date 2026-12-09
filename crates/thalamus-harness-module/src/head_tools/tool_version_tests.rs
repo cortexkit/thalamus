@@ -794,7 +794,12 @@ async fn reconcile_discovery_skips_mid_run_unsaved_requests_and_claude_code() {
     assert!(!route_point(&hosted, "p/mid_run").await);
     assert!(!hosted
         .runner
-        .reconcile_on_first_change(&hosted.reference, &first("changed"), RunStart::Runner)
+        .reconcile_on_first_change(
+            &hosted.reference,
+            &first("changed"),
+            RunStart::Runner,
+            false
+        )
         .await
         .unwrap());
     assert_eq!(plan_reads(&hosted), before);
@@ -809,7 +814,7 @@ async fn reconcile_discovery_skips_mid_run_unsaved_requests_and_claude_code() {
         .unwrap();
     assert!(hosted
         .runner
-        .reconcile_on_first_change(&hosted.reference, &first("changed"), RunStart::Host)
+        .reconcile_on_first_change(&hosted.reference, &first("changed"), RunStart::Host, false)
         .await
         .unwrap());
     hosted
@@ -842,7 +847,7 @@ async fn reconcile_discovery_skips_mid_run_unsaved_requests_and_claude_code() {
         .await;
     assert!(!hosted
         .runner
-        .reconcile_on_first_change(&hosted.reference, &first("changed"), RunStart::Host)
+        .reconcile_on_first_change(&hosted.reference, &first("changed"), RunStart::Host, false)
         .await
         .unwrap());
     assert!(hosted

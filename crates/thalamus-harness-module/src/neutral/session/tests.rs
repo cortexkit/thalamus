@@ -2366,3 +2366,115 @@ async fn a_rides_log_line_names_the_plan_and_view_of_its_estimate() {
         ]
     );
 }
+
+/// A view that puts a summary first and drops reply `a{dropped}`, if any.
+fn summarised_dropping(version: u64, dropped: Option<u64>) -> View {
+    use cortexkit_role_compaction::read::Role;
+    use cortexkit_role_compaction::view::{InsertAt, InsertedMessage};
+    let mut edits = vec![Edit::new(
+        version,
+        EditOp::Insert {
+            at: InsertAt::Start,
+            message: InsertedMessage::new("head", Role::User, vec!["summary".into()]),
+        },
+    )];
+    edits.extend(dropped.map(|n| {
+        Edit::new(
+            version,
+            EditOp::Drop {
+                mid: format!("a{n}"),
+                part: None,
+            },
+        )
+    }));
+    View::seal(version, edits)
+}
+
+/// The history change the step after handing `view` over reports, on a session whose
+/// applied view is `summarised(1)`.
+async fn change_after(view: View) -> Option<super::HistoryChange> {
+    let (_dir, compaction) = compaction();
+    let provider = Provider::default().answer("compaction.setup", vec![json!({"answer": "ready"})]);
+    let model = opus();
+    let entries = measured(30);
+    hand_over(&compaction, summarised_dropping(1, None), &entries).await;
+    let first = compaction
+        .before_step("s1", &facts(), &provider, &warm(&model), &entries, None)
+        .await
+        .unwrap();
+    assert_eq!(first.view_version, Some(1));
+    hand_over(&compaction, view, &entries).await;
+    let plan = compaction
+        .before_step("s1", &facts(), &provider, &warm(&model), &entries, None)
+        .await
+        .unwrap();
+    assert_eq!(plan.view_version, Some(2));
+    plan.history
+}
+
+#[tokio::test]
+async fn a_step_whose_view_stays_reports_no_history_change() {
+    let (_dir, compaction) = compaction();
+    let provider = Provider::default().answer("compaction.setup", vec![json!({"answer": "ready"})]);
+    let model = opus();
+    let entries = measured(3);
+    hand_over(&compaction, summarised(1), &entries).await;
+    let applied = compaction
+        .before_step("s1", &facts(), &provider, &warm(&model), &entries, None)
+        .await
+        .unwrap();
+    assert!(
+        applied.history.is_some(),
+        "the first view changes the history"
+    );
+    let stayed = compaction
+        .before_step("s1", &facts(), &provider, &warm(&model), &entries, None)
+        .await
+        .unwrap();
+    assert_eq!(stayed.history, None, "an unchanged view only appends");
+}
+
+#[tokio::test]
+async fn a_new_view_that_changes_the_first_message_changes_the_history_from_it() {
+    // Version 2 drops the summary version 1 put first: the request's first message differs.
+    let change = change_after(View::seal(
+        2,
+        vec![Edit::new(
+            2,
+            EditOp::Drop {
+                mid: "u1".into(),
+                part: None,
+            },
+        )],
+    ))
+    .await
+    .unwrap();
+    assert!(change.from_first);
+}
+
+#[tokio::test]
+async fn a_new_view_counts_the_plan_items_after_its_first_change() {
+    // 32 items under version 1: the summary, `u1` and `a1` to `a30`. Dropping `a10`
+    // leaves `a11` to `a30` after the change; dropping `a11`, `a12` to `a30`.
+    let twenty = change_after(summarised_dropping(2, Some(10)))
+        .await
+        .unwrap();
+    assert!(!twenty.from_first);
+    assert_eq!(twenty.items_after, 20);
+    assert_eq!(
+        twenty.first_ordinal,
+        Some(12),
+        "`a11` follows `u1` at ordinal 1"
+    );
+    let nineteen = change_after(summarised_dropping(2, Some(11)))
+        .await
+        .unwrap();
+    assert_eq!(nineteen.items_after, 19);
+    use crate::runner::plan_notes::{rides, Markers};
+    assert!(rides(&twenty, Markers::Lookback));
+    assert!(!rides(&nineteen, Markers::Lookback));
+    assert!(
+        !rides(&twenty, Markers::Unseen),
+        "markers the runner can't see may keep a prefix"
+    );
+}

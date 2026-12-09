@@ -778,7 +778,7 @@ impl Endpoint {
                     Ok(first) => {
                         discover |= self
                             .runner
-                            .reconcile_on_first_change(reference, &first, RunStart::Host)
+                            .reconcile_on_first_change(reference, &first, RunStart::Host, false)
                             .await
                             .map_err(|_| "shim_unavailable")?;
                         // Kept for the next run even when no model request asks the module

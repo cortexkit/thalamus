@@ -91,6 +91,9 @@ pub struct Endpoint {
 struct Planned {
     plan: crate::neutral::plan::HostPlan,
     rode: Vec<String>,
+    /// Where the request's history first differs from the previous request's, when a new
+    /// view applied at this step.
+    history: Option<crate::neutral::session::HistoryChange>,
 }
 
 fn plan_of(planned: &Option<Planned>) -> Option<&crate::neutral::plan::HostPlan> {
@@ -521,6 +524,7 @@ impl Endpoint {
                 Ok(Ok(Some(Planned {
                     plan: step.plan,
                     rode: step.rode,
+                    history: step.history,
                 })))
             }
             Ok(None) => Ok(Ok(None)),
@@ -1089,6 +1093,14 @@ impl Endpoint {
                 let form = provider.zip(model).and_then(|(provider, model)| {
                     crate::runner::plan_notes::note_form(self.host.note_protocol(provider), model)
                 });
+                // Who places the route's prompt cache markers: on a Claude route
+                // anthropic-auth does, where the module can't see them.
+                let markers = match provider.map(|provider| self.host.note_protocol(provider)) {
+                    Some(crate::runner::plan_notes::Protocol::AnthropicMessages) => {
+                        crate::runner::plan_notes::Markers::Unseen
+                    }
+                    _ => crate::runner::plan_notes::Markers::Lookback,
+                };
                 // At a run's first request, a pending change whose reconcile point a route
                 // change (or a route without a note form) reaches is offered with the
                 // surface below.
@@ -1175,16 +1187,25 @@ impl Endpoint {
                         Err(refused) => return Ok(refused),
                     };
                     // A run's first request that already rewrites from the history's first
-                    // message is the pending change's reconcile point: it is offered with
-                    // this request, and the compaction step runs again on the new surface,
-                    // which rides with `surface_change` before the request goes out.
+                    // message, or that a new view changes far enough back that its route
+                    // keeps no cached history, is the pending change's reconcile point: it
+                    // is offered with this request, and the compaction step runs again on
+                    // the new surface, which rides with `surface_change` before the request
+                    // goes out.
                     let history_rewritten = if first && surface["install"] != true {
                         let rendered = self.first_of(reference, plan_of(&planned))?;
+                        let rides = planned
+                            .as_ref()
+                            .and_then(|planned| planned.history.as_ref())
+                            .is_some_and(|history| {
+                                crate::runner::plan_notes::rides(history, markers)
+                            });
                         self.runner
                             .reconcile_on_first_change(
                                 reference,
                                 &rendered,
                                 crate::runner::plan_notes::RunStart::Runner,
+                                rides,
                             )
                             .await
                             .map_err(|_| "shim_unavailable")?

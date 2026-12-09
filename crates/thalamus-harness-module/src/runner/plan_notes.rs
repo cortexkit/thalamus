@@ -71,11 +71,43 @@ pub(crate) enum RunStart {
     Host,
 }
 
+/// Who places the prompt cache markers on a request's route. That decides how far back a
+/// difference in a request's history can be and still leave a cached prefix to read
+/// (llm-runner §10.2 riding points).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Markers {
+    /// Another party places them where the runner can't see (anthropic-auth on a Claude
+    /// route through OpenCode 2 or Pi). Only a difference at the first history message is
+    /// known to keep no cached history.
+    Unseen,
+    /// The provider finds a cached prefix by looking back at most
+    /// [`LOOKBACK_ENDINGS`] message endings, so a difference further back keeps none.
+    Lookback,
+}
+
+/// How many message endings a provider without explicit markers looks back for a cached
+/// prefix.
+pub(crate) const LOOKBACK_ENDINGS: usize = 20;
+
+/// Whether a request whose history first differs from the previous request's as `history`
+/// says keeps no cached history on a route whose markers `markers` describes: a riding
+/// point for a pending plan change.
+pub(crate) fn rides(history: &crate::neutral::session::HistoryChange, markers: Markers) -> bool {
+    history.from_first
+        || match markers {
+            Markers::Unseen => false,
+            Markers::Lookback => history.items_after >= LOOKBACK_ENDINGS,
+        }
+}
+
 /// Why a pending change applied when it did, as the log and the `plan_applied` event
 /// name it.
 pub(crate) mod reasons {
     /// The run's first request already rewrote from the history's first message.
     pub const HISTORY_REWRITTEN: &str = "history_rewritten";
+    /// The run's first request changed its history far enough back that no cached
+    /// history survives on its route ([`super::rides`]).
+    pub const HISTORY_RIDES: &str = "history_rides";
     /// The request went to another model or route than the session's previous one.
     pub const ROUTE_CHANGED: &str = "route_changed";
     /// A different effort or thinking mode invalidated the cached prefix.
@@ -934,7 +966,10 @@ impl Runner {
 
     /// At a run's first model request, once the history it renders is known: a pending
     /// change that hasn't reached its reconcile point does now when the request differs
-    /// from the session's previous one at or before its first history message. Returns
+    /// from the session's previous one at or before its first history message, or when
+    /// `rides` says it differs far enough back that its route keeps no cached history
+    /// ([`rides`]). The latter meets only `notes_until_rebuild` and `on_history_rebuild`:
+    /// the cached system text and tools before the history still hold. Returns
     /// whether the caller should reconsider the surface for an owner change or catalog
     /// discovery at this point.
     /// `start` says who knows that this is a run's start ([`RunStart`]).
@@ -943,6 +978,7 @@ impl Runner {
         session_ref: &str,
         first: &First,
         start: RunStart,
+        rides: bool,
     ) -> Result<bool, Refusal> {
         let _guard = self.lock(session_ref).await;
         let Some(mut session) = self.session(session_ref)? else {
@@ -953,8 +989,9 @@ impl Runner {
             .last_request
             .as_ref()
             .and_then(|mark| mark.first.as_ref());
+        let rewritten = previous.is_some_and(|previous| first.rewrites_from(previous));
         if (start == RunStart::Runner && self.run_requested(session_ref, &session.change))
-            || !previous.is_some_and(|previous| first.rewrites_from(previous))
+            || !(rewritten || rides)
         {
             return Ok(false);
         }
@@ -964,14 +1001,22 @@ impl Runner {
         };
         if pending.policy == cortexkit_role_llm_runner::rungs::IMMEDIATELY
             || session.change.reconcile.is_some()
+            || (!rewritten
+                && pending.policy != NOTES_UNTIL_REBUILD
+                && pending.policy != cortexkit_role_llm_runner::rungs::ON_HISTORY_REBUILD)
         {
             return Ok(discovers);
         }
         let now = self.now();
+        let reason = if rewritten {
+            reasons::HISTORY_REWRITTEN
+        } else {
+            reasons::HISTORY_RIDES
+        };
         tracing::info!(target: "runner", session = %session_ref, generation = pending.generation,
-            "a run's first request rewrites from the history's first message; the pending plan change applies with it");
+            %reason, "a run's first request keeps no cached history; the pending plan change applies with it");
         session.change.reconcile = Some(Reconcile {
-            reason: reasons::HISTORY_REWRITTEN.into(),
+            reason: reason.into(),
             at_ms: now,
         });
         self.store
