@@ -485,12 +485,12 @@ async fn real_claude_code_applies_a_plan_mid_run_at_a_history_cut() {
         owner,
         run,
         before,
-        next: from,
+        next: riding_at,
         ..
     } = &step;
     let reference = owner.session_ref().unwrap();
     step.release_echo();
-    let raw = step.request_under_view(*from).await;
+    let raw = step.request_under_view(*riding_at).await;
     let request: Value = serde_json::from_str(&raw).unwrap();
     assert!(!request["messages"].to_string().contains(OLD_PROMPT));
     let during = rig.call(owner, "session.baseline", json!({})).await;
@@ -501,7 +501,9 @@ async fn real_claude_code_applies_a_plan_mid_run_at_a_history_cut() {
     let ended = settle(&rig.runner, owner, run, 30).await;
     let requests = rig.requests();
     let removed = cortexkit_role_llm_runner::plan_notes::tool_removal("shout");
-    let removal_at_gate = requests.get(from + 3).is_some_and(|body| {
+    // The stand-in issues the stale call in its answer to the riding request. The
+    // immediately following request delivers that call's refusal back to the model.
+    let removal_at_gate = requests.get(riding_at + 1).is_some_and(|body| {
         result_texts(body)
             .iter()
             .any(|text| text.contains(&removed))
