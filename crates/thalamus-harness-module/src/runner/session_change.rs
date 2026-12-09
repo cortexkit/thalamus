@@ -4,7 +4,8 @@
 //! A refresh normally fetches the new plan's items as admission does. An effort-only
 //! refresh can reuse the last accepted surface. Sender and reader grants, model
 //! selection and cache policy can change on acceptance; the model-facing text and tool
-//! definitions wait for a run boundary and for the selected policy to allow the change.
+//! definitions wait for the selected policy to allow the change, ordinarily at a run
+//! boundary. A declaring host can use an eligible change at a riding point in a run.
 //!
 //! A host may install tools in place, either before the next prompt or on the run's
 //! first request. The runner commits the offered plan after the host confirms it.
@@ -36,6 +37,70 @@ use serde_json::{json, Map, Value};
 /// within seconds; an older repeat is answered as a new request would be.
 const REMEMBERED: usize = 16;
 
+pub(super) const MID_RUN_APPLY: &str = "mid_run_apply";
+#[cfg(test)]
+const BEFORE_MID_RUN_WRITE: &str = "before_mid_run_write";
+#[cfg(test)]
+const AFTER_MID_RUN_WRITE: &str = "after_mid_run_write";
+
+/// Why a later request of a run keeps no cached history from its previous requests.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Riding {
+    /// The host checked the history change with the riding test for its route.
+    History,
+    /// The host has proof the provider's cache expired, not just a cache miss.
+    CacheExpired,
+}
+
+impl Riding {
+    fn reason(self) -> &'static str {
+        use super::plan_notes::reasons;
+        match self {
+            Self::History => reasons::MID_RUN_HISTORY,
+            Self::CacheExpired => reasons::MID_RUN_CACHE_EXPIRED,
+        }
+    }
+}
+
+/// The durable generation and surface the host should use for this step.
+#[derive(Debug, PartialEq)]
+pub struct MidRunApplied {
+    pub generation: u64,
+    /// Same shape as the surface in effect, with no install offer.
+    pub surface: Value,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub(crate) struct MidRunRecord {
+    pub generation: u64,
+    pub run_id: String,
+    pub step: String,
+    reason: String,
+    /// Names removed during this run and not since restored. Only the run that saw the
+    /// old surface needs the specific removal message at the tool gate.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removed: Vec<String>,
+}
+
+/// A session advertises this at admission only when both the runner and its host can
+/// serve it. `role.describe` already points readers at the admission baseline.
+pub(super) fn declare_mid_run_apply(
+    baseline: &mut Baseline,
+    harness: &str,
+    host: &dyn host::Host,
+    launch: &host::Launch,
+) {
+    if super::declares_group(
+        harness,
+        cortexkit_role_llm_runner::capabilities::SESSION_CHANGE,
+    ) && host.mid_run_apply(launch)
+    {
+        baseline
+            .session_capabilities
+            .insert(MID_RUN_APPLY.into(), Value::Bool(true));
+    }
+}
+
 /// The rungs this runner supports, for tools and system text alike. Every deferred rung
 /// uses the reconcile rules in [`super::plan_notes`] for changes to model-facing text
 /// and tools.
@@ -58,6 +123,10 @@ pub(crate) struct ChangeState {
     pub plan_without_effort: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending: Option<PendingPlan>,
+    /// The last mid-run apply, independent of later run-boundary changes. Stored inline
+    /// so the tool gate can read its run and removed names without hydrating the record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mid_run: Option<Box<MidRunRecord>>,
     /// Recent accepted refreshes, oldest first.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub refreshes: Vec<AcceptedRefresh>,
@@ -475,6 +544,151 @@ pub(super) fn identity_without_effort(plan: &Map<String, Value>) -> Result<Strin
 }
 
 impl Runner {
+    /// Apply a pending plan before a later request of `run_id`. `step` is the id of the
+    /// newest stored message the request carries; it stays the same on retry. The host
+    /// checks for a riding point on the old surface first. After `Some`, it plans
+    /// compaction again on the returned surface before sending the request.
+    ///
+    /// Code-mode programs run their own model requests outside the runner. Only their
+    /// tool executions reach Thalamus, not model-step planning.
+    pub async fn apply_mid_run(
+        &self,
+        session_ref: &str,
+        run_id: &str,
+        step: &str,
+        riding: Riding,
+    ) -> Result<Option<MidRunApplied>, Refusal> {
+        let _guard = self.lock(session_ref).await;
+        let skip = |reason: &str| {
+            tracing::debug!(target: "runner", session = %session_ref, run_id, step, reason,
+                "skipping mid-run plan apply");
+            Ok(None)
+        };
+        let Some(session) = self.session(session_ref)? else {
+            return skip("no_session");
+        };
+        if session
+            .baseline
+            .session_capabilities
+            .get(MID_RUN_APPLY)
+            .and_then(Value::as_bool)
+            != Some(true)
+            || !super::declares_group(
+                &session.harness,
+                cortexkit_role_llm_runner::capabilities::SESSION_CHANGE,
+            )
+            || !self
+                .host_for(&session)
+                .is_ok_and(|host| host.mid_run_apply(&session.launch))
+        {
+            return skip("not_declared");
+        }
+        let native = session
+            .host
+            .as_ref()
+            .map(|host| host.native_id.0.as_str())
+            .unwrap_or(&session.session);
+        if [session.session.as_str(), native].iter().any(|id| {
+            super::fork::pi::is_fork_session(id) || super::fork::claude_code::is_fork_session(id)
+        }) || (session.harness == host::OPENCODE2 && self.fork_child(native))
+        {
+            return skip("fork_session");
+        }
+        if session
+            .change
+            .last_request
+            .as_ref()
+            .and_then(|mark| mark.run_id.as_deref())
+            != Some(run_id)
+            || self.active_run_id(session_ref).as_deref() != Some(run_id)
+        {
+            return skip("not_inside_active_run");
+        }
+        // A catalog-only install has no pending plan. Unlike a run-start install, this
+        // path never looks up or merges a discovery candidate into a plan change.
+        let Some(pending) = session.change.pending.clone() else {
+            return skip("no_pending_plan");
+        };
+        if !matches!(
+            pending.policy.as_str(),
+            cortexkit_role_llm_runner::plan_notes::NOTES_UNTIL_REBUILD | rungs::ON_HISTORY_REBUILD
+        ) {
+            return skip("riding_point_does_not_meet_policy");
+        }
+        if !session.launch.no_tools
+            && pending
+                .tools
+                .iter()
+                .flat_map(|(_, names)| names)
+                .any(|name| !session.baseline.tool_names.contains(name))
+        {
+            return skip("offers_new_tool");
+        }
+        if pending.required
+            && pending.tools_changed
+            && self.tool_change_at_run_start(&session).is_some()
+        {
+            return skip("needs_relaunch");
+        }
+        if pending.rich_ui != super::rich_ui::of_frozen(&session.frozen) {
+            return skip("rich_ui_stamp_changes");
+        }
+        if pending.step_items != session.step_items || pending.compaction_added.is_some() {
+            return skip("changes_more_than_tools_and_system_text");
+        }
+        let Some(step_ordinal) = self
+            .store
+            .snapshot(session_ref, |tx| tx.entry_ordinal(&session.lineage, step))?
+        else {
+            return skip("step_message_not_stored");
+        };
+        if session
+            .change
+            .mid_run
+            .as_ref()
+            .is_some_and(|last| last.run_id == run_id && last.step == step)
+        {
+            return skip("already_applied_at_step");
+        }
+        let removed = session
+            .change
+            .mid_run
+            .iter()
+            .filter(|last| last.run_id == run_id)
+            .flat_map(|last| &last.removed)
+            .chain(session.baseline.tool_names.iter())
+            .filter(|name| !session.launch.no_tools && !pending.baseline.tool_names.contains(name))
+            .cloned()
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let applied = MidRunRecord {
+            generation: pending.generation,
+            run_id: run_id.to_owned(),
+            step: step.to_owned(),
+            reason: riding.reason().to_owned(),
+            removed,
+        };
+        let declared_before = billing::declared_part(&session);
+        let session = self
+            .commit_change(
+                session_ref,
+                session,
+                &pending,
+                false,
+                Some(run_id.to_owned()),
+                None,
+                declared_before,
+                None,
+                Some((applied, step_ordinal)),
+            )
+            .map_err(|error| Refusal::transient(&error.to_string()))?;
+        Ok(Some(MidRunApplied {
+            generation: pending.generation,
+            surface: self.surface_for_active_run(session_ref, &session)?,
+        }))
+    }
+
     /// A tool change the host installs before delivering the next run's prompt.
     pub(super) fn tool_change_at_run_start<'a>(
         &self,
@@ -1356,6 +1570,7 @@ impl Runner {
             None,
             declared_before,
             None,
+            None,
         )?;
         self.set_up_added_provider(session_ref, &pending).await;
         Ok(true)
@@ -1527,7 +1742,8 @@ impl Runner {
         }
     }
 
-    /// Put `pending` in effect on `session`, whose host now runs it, and record it.
+    /// Put `pending` in effect on `session` and record it. At a run boundary the host has
+    /// already installed it; inside a run the durable surface is what the host will render.
     /// `restarted` says whether its host was restarted on it; `run_id` names the run it
     /// applies to, when the runner knows it. `answer`, when the change answers a plugin's
     /// request, is kept in the same write ([`super::store::Tx::keep_answer_here`]).
@@ -1546,24 +1762,30 @@ impl Runner {
         answer: Option<&Value>,
         declared_before: billing::DeclaredPart,
         catalog: Option<&super::tool_discovery::Candidate>,
-    ) -> Result<(), crate::Error> {
+        mid_run: Option<(MidRunRecord, u64)>,
+    ) -> Result<SessionRecord, crate::Error> {
         let system_changed = session.launch.bootstrap.system.as_deref()
             != pending.system.as_deref().map(String::as_str);
         // A change that leaves the tools and system text as they were sends the model
         // the same prefix, so the frozen prefix stays and no ride reaches the
         // compaction provider; a flush still rebuilds the prefix.
         let surface_changed = pending.tools_changed || system_changed;
-        let drop_prefix = surface_changed || session.change.flush_requested;
+        let drop_prefix = surface_changed || (mid_run.is_none() && session.change.flush_requested);
         // Whether the change retires the signed reasoning before it (llm-runner §11.1.1),
         // judged against the tools in effect before they are replaced below.
-        let moves_floor = !self
-            .host_for(&session)
-            .is_ok_and(|host| host.observes_offered_tools())
-            && super::signed_floor::change_moves(
-                &session,
-                pending,
-                self.session_binds_reasoning(&session),
-            );
+        let bound = self.session_binds_reasoning(&session);
+        let drops_sent_notes = mid_run.is_some()
+            && session
+                .change
+                .notes
+                .iter()
+                .any(|note| note.lost_at_ms.is_none());
+        let moves_floor = (mid_run.is_some()
+            || !self
+                .host_for(&session)
+                .is_ok_and(|host| host.observes_offered_tools()))
+            && ((drops_sent_notes && bound)
+                || super::signed_floor::change_moves(&session, pending, bound));
         session.launch.bootstrap.make_mut().system = pending.system.as_deref().cloned();
         session.launch.selections = pending.selections.clone();
         crate::native_tools::tool_routes::freeze(session.frozen.make_mut(), &pending.routes);
@@ -1631,18 +1853,30 @@ impl Runner {
         if pending.tools_digest.is_some() {
             session.change.tools_digest = pending.tools_digest.clone();
         }
-        let reason = super::plan_notes::apply_reason(&session.change, pending);
+        let reason = mid_run.as_ref().map_or_else(
+            || super::plan_notes::apply_reason(&session.change, pending),
+            |(applied, _)| applied.reason.clone(),
+        );
         session.change.pending = None;
-        session.change.flush_requested = false;
+        if mid_run.is_none() {
+            session.change.flush_requested = false;
+        }
         // The notes stood in for the change until now; the new surface carries it.
         session.change.notes.clear();
         session.change.noted = None;
         session.change.replayed_notes.clear();
         session.change.reconcile = None;
         session.change.pending_since_ms = None;
-        session.change.ride_due |= surface_changed;
+        session.change.ride_due |= surface_changed || mid_run.is_some();
+        if let Some((applied, _)) = &mid_run {
+            session.change.mid_run = Some(Box::new(applied.clone()));
+        }
         let now = self.now();
         let tools_digest = super::signed_floor::offered_tools(&session).digest();
+        #[cfg(test)]
+        if mid_run.is_some() && self.stops_at(session_ref, BEFORE_MID_RUN_WRITE) {
+            return Err("the module stopped before applying the plan".into());
+        }
         let floored = self.store.write(session_ref, |tx| {
             if drop_prefix {
                 tx.drop_system_prefix()?;
@@ -1653,8 +1887,16 @@ impl Runner {
             // The floor goes in this same write, so no request ever carries the new tools
             // without it. A change that moves none keeps the floor's digest that of the
             // tools in effect.
-            let floored =
-                moves_floor && super::signed_floor::record(tx, &session, tools_digest.clone())?;
+            let floored = moves_floor
+                && match &mid_run {
+                    Some((applied, ordinal)) => super::signed_floor::record_at(
+                        tx,
+                        applied.step.clone(),
+                        *ordinal,
+                        tools_digest.clone(),
+                    )?,
+                    None => super::signed_floor::record(tx, &session, tools_digest.clone())?,
+                };
             if !floored {
                 super::signed_floor::keep_digest(tx, tools_digest.clone())?;
             }
@@ -1662,20 +1904,26 @@ impl Runner {
             if let Some(catalog) = catalog {
                 catalog.commit(tx)?;
             }
-            tx.event(
-                json!({"event": "plan_applied", "generation": pending.generation,
-                "restarted": restarted, "reason": reason, "run_id": run_id}),
-            );
+            let mut event = json!({"event": "plan_applied", "generation": pending.generation,
+                "restarted": restarted, "reason": reason, "run_id": run_id});
+            if let Some((applied, _)) = &mid_run {
+                event["step"] = json!(applied.step);
+            }
+            tx.event(event);
             if let Some(answer) = answer {
                 tx.keep_answer_here(answer, session.plan_identity.as_deref(), now)?;
             }
             Ok(floored.then(|| tx.signed_floor()).transpose()?.flatten())
         })?;
+        #[cfg(test)]
+        if mid_run.is_some() && self.stops_at(session_ref, AFTER_MID_RUN_WRITE) {
+            return Err("the module stopped after applying the plan".into());
+        }
         self.publish_billing_change(Some(declared_before), &session)?;
         if let Some(floor) = floored {
             tracing::info!(target: "runner", session = %session_ref, generation = pending.generation,
                 through = %floor.through_mid,
-                "a plan change changed the model's tools; signed reasoning before it is left out from now on");
+                "a plan change invalidated earlier signed reasoning; it is left out from now on");
         }
         // Whether the session's replies are served cleaned is remembered per session;
         // the next read asks the record again.
@@ -1691,8 +1939,10 @@ impl Runner {
         // request.
         self.store.window_changed(session_ref);
         tracing::info!(target: "runner", session = %session_ref, generation = pending.generation,
-            restarted, reason = %reason, run_id = ?run_id, "applied a mid-session plan change");
-        Ok(())
+            restarted, reason = %reason, run_id = ?run_id,
+            step = mid_run.as_ref().map(|(applied, _)| applied.step.as_str()),
+            "applied a mid-session plan change");
+        Ok(session)
     }
 
     /// Advance a metadata-only plan at a run's start, while the caller holds the
@@ -1742,6 +1992,7 @@ impl Runner {
             run_id,
             None,
             declared_before,
+            None,
             None,
         )
         .map_err(|error| Refusal::transient(&error.to_string()))?;
@@ -1847,15 +2098,13 @@ impl Runner {
         })
     }
 
-    /// The session's surface in effect, offering no pending change: what a later model
-    /// request of a run that already started gets, since a change applies only at a run
-    /// boundary.
+    /// The session's surface in effect, offering no pending change.
     pub(crate) async fn surface_in_effect(&self, session_ref: &str) -> Result<Value, Refusal> {
         let _guard = self.lock(session_ref).await;
         let session = self
             .session(session_ref)?
             .ok_or_else(|| Refusal::invalid("session_id"))?;
-        self.structured_surface(session_ref, surface(&session))
+        self.surface_for_active_run(session_ref, &session)
     }
 
     /// [`Self::surface_in_effect`] read from the session's record without taking its lock:
@@ -1865,7 +2114,37 @@ impl Runner {
         let session = self
             .session(session_ref)?
             .ok_or_else(|| Refusal::invalid("session_id"))?;
-        self.structured_surface(session_ref, surface(&session))
+        self.surface_for_active_run(session_ref, &session)
+    }
+
+    fn surface_for_active_run(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+    ) -> Result<Value, Refusal> {
+        let mut answer = self.structured_surface(session_ref, surface(session))?;
+        if session
+            .change
+            .mid_run
+            .as_ref()
+            .is_some_and(|applied| !applied.removed.is_empty())
+        {
+            let removed = self.mid_run_removed_tools(session_ref)?;
+            if !removed.is_empty() {
+                answer["mid_run_removed_tools"] = json!(removed);
+            }
+        }
+        Ok(answer)
+    }
+
+    /// Removed names are visible to the gate only while the run that saw them offered
+    /// is active. The applied record itself is kept for restart and audit.
+    pub(crate) fn mid_run_removed_tools(&self, session_ref: &str) -> Result<Vec<String>, Refusal> {
+        Ok(self
+            .store
+            .snapshot(session_ref, |tx| tx.lifetime())?
+            .map(|lifetime| lifetime.mid_run_removed)
+            .unwrap_or_default())
     }
 
     /// The run a host is starting: the one pending run whose starting prompt the host
@@ -2112,6 +2391,7 @@ impl Runner {
                 Some(&applied),
                 declared_before,
                 catalog.as_ref(),
+                None,
             )
             .map_err(|error| Refusal::transient(&error.to_string()))?;
             if let Some(names) = pi_names {
@@ -2359,5 +2639,7 @@ pub(super) fn registration_difference(
     None
 }
 
+#[cfg(test)]
+mod mid_run_tests;
 #[cfg(test)]
 mod tests;

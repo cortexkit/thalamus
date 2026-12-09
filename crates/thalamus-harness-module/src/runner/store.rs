@@ -1384,12 +1384,20 @@ impl Tx<'_> {
                         json_extract(s.record,'$.host.native_id'),
                         json_extract(s.record,'$.change.pending.failure.withheld'),
                         CASE WHEN json_extract(s.record,'$.change.pending.policy')='notes_until_rebuild'
-                             THEN json_extract(s.record,'$.change.pending.removed') END
+                              THEN json_extract(s.record,'$.change.pending.removed') END,
+                         CASE WHEN EXISTS(
+                             SELECT 1 FROM harness_runner_run r
+                             WHERE r.session_ref=s.session_ref
+                               AND r.run_id=json_extract(s.record,'$.change.mid_run.run_id')
+                               AND json_extract(r.summary,'$.state')='active'
+                               AND json_extract(r.summary,'$.lineage')=json_extract(s.record,'$.lineage')
+                         ) THEN json_extract(s.record,'$.change.mid_run.removed') END
                  FROM harness_runner_session s WHERE s.session_ref=?1",
                 [self.session_ref],
                 |r| {
                     let withheld: Option<String> = r.get(4)?;
                     let removed: Option<String> = r.get(5)?;
+                    let mid_run_removed: Option<String> = r.get(6)?;
                     Ok(crate::bridge::shim_v4::Lifetime {
                         retired: r.get(0)?,
                         ended: r.get(1)?,
@@ -1399,6 +1407,9 @@ impl Tx<'_> {
                             .and_then(|text| serde_json::from_str(&text).ok())
                             .unwrap_or_default(),
                         removed: removed
+                            .and_then(|text| serde_json::from_str(&text).ok())
+                            .unwrap_or_default(),
+                        mid_run_removed: mid_run_removed
                             .and_then(|text| serde_json::from_str(&text).ok())
                             .unwrap_or_default(),
                     })

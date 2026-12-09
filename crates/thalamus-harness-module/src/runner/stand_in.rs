@@ -202,6 +202,8 @@ pub(crate) struct StandInHost {
     /// as the OpenCode 2, Pi and Claude Code hosts do: a plan change applies at a run's
     /// start once the host confirms it. Off by default.
     pub in_place: std::sync::atomic::AtomicBool,
+    pub mid_run_apply: std::sync::atomic::AtomicBool,
+    pub required_relaunch: std::sync::atomic::AtomicBool,
     /// The runner session each runner key serves.
     references: Mutex<BTreeMap<String, String>>,
     runner: Mutex<Option<Weak<Runner>>>,
@@ -282,6 +284,8 @@ impl StandInHost {
             pause_next_stop: Mutex::default(),
             history_ids_listed: std::sync::atomic::AtomicUsize::new(0),
             in_place: std::sync::atomic::AtomicBool::new(false),
+            mid_run_apply: std::sync::atomic::AtomicBool::new(false),
+            required_relaunch: std::sync::atomic::AtomicBool::new(false),
             references: Mutex::default(),
             runner: Mutex::new(None),
             during_next_state: Mutex::new(None),
@@ -516,6 +520,14 @@ impl host::Host for StandInHost {
     }
     fn reinstalls_in_place(&self) -> bool {
         self.in_place.load(Ordering::SeqCst)
+    }
+
+    fn mid_run_apply(&self, _launch: &host::Launch) -> bool {
+        self.mid_run_apply.load(Ordering::SeqCst)
+    }
+
+    fn tools_at_run_start(&self, required: bool, _tools: &Value, _previous: &Value) -> bool {
+        required && self.required_relaunch.load(Ordering::SeqCst)
     }
     fn fork_host(&self) -> Option<&dyn crate::runner::fork::ForkHost> {
         self.forks

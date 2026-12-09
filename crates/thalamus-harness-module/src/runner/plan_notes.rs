@@ -108,6 +108,10 @@ pub(crate) mod reasons {
     /// The run's first request changed its history far enough back that no cached
     /// history survives on its route ([`super::rides`]).
     pub const HISTORY_RIDES: &str = "history_rides";
+    /// An in-run request's history change keeps no cached history on its route.
+    pub const MID_RUN_HISTORY: &str = "mid_run_history";
+    /// The host proved the provider's cache was lost between requests of this run.
+    pub const MID_RUN_CACHE_EXPIRED: &str = "mid_run_cache_expired";
     /// The request went to another model or route than the session's previous one.
     pub const ROUTE_CHANGED: &str = "route_changed";
     /// A different effort or thinking mode invalidated the cached prefix.
@@ -275,8 +279,7 @@ pub(crate) struct RequestMark {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub first: Option<First>,
     /// The run it belonged to. A run whose request is already kept here has started its
-    /// requests, so nothing about its surface or notes changes any more: after a module
-    /// restart its next request is not taken for its first.
+    /// requests: after a module restart its next request is not taken for its first.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_id: Option<String>,
     /// The actual selection used for compaction; kept across runner restarts so

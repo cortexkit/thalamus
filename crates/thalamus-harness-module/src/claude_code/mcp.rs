@@ -128,6 +128,10 @@ pub trait PlanTools: Send + Sync {
     /// The session's tool definitions as its plan holds them (`name`, `description`,
     /// `input_schema`, and the `reply` bounds a tool declares).
     async fn list(&self) -> Result<Vec<Value>, &'static str>;
+    /// Whether this run previously offered a tool that its current plan removed.
+    fn removed_mid_run(&self, _name: &str) -> Result<bool, &'static str> {
+        Ok(false)
+    }
     /// The key of the call the model names `tool_use`, or the text the call is refused
     /// with, unrun. Asked before the plan is, so a call that already has a record is
     /// answered from it even when its tool is gone.
@@ -695,7 +699,7 @@ enum End {
 
 enum PreparedCall {
     Stopped,
-    Structured(Value),
+    Answer(Value),
     Dispatch {
         call: Value,
         new_key: Option<String>,
@@ -843,7 +847,7 @@ impl Admitted {
             }) => (call, new_key, tool),
             _ if !registration.begin() => return status(StatusCode::ACCEPTED),
             Ok(PreparedCall::Stopped) => return status(StatusCode::ACCEPTED),
-            Ok(PreparedCall::Structured(answer)) => {
+            Ok(PreparedCall::Answer(answer)) => {
                 return json_response(&rpc_result(&id, reply::result(&answer, &Value::Null)));
             }
             Err(reason) => return json_response(&rpc_result(&id, reply::refusal(reason))),
@@ -912,7 +916,7 @@ impl Admitted {
                     release.notified().await;
                 }
             }
-            return Ok(PreparedCall::Structured(answer));
+            return Ok(PreparedCall::Answer(answer));
         }
         if let Some(key) = &new_key {
             self.tools.check_new_dispatch(key)?;
@@ -929,6 +933,13 @@ impl Admitted {
             // A recorded call of a tool the plan no longer offers is still answered from
             // its record, within the default timeout.
             None if keyed.recorded => json!({"name": name}),
+            None if self.tools.removed_mid_run(name)? => {
+                return Ok(PreparedCall::Answer(json!({
+                    "accepted": false,
+                    "code": TOOL_NOT_SELECTED,
+                    "reason": cortexkit_role_llm_runner::plan_notes::tool_removal(name),
+                })));
+            }
             None => return Err(TOOL_NOT_SELECTED),
         };
         Ok(PreparedCall::Dispatch {

@@ -101,6 +101,7 @@ pub(crate) use send::SEND_RECORDED_BARRIER;
 pub(crate) mod send_events;
 mod session_change;
 pub(crate) use session_change::HOST_TOOLS;
+pub use session_change::{MidRunApplied, Riding};
 pub(crate) mod serves;
 mod session_lock;
 pub mod signed_floor;
