@@ -28,6 +28,7 @@ impl Reseed<'_> {
         self,
         conn: &rusqlite::Connection,
         session_ref: &str,
+        imported: bool,
     ) -> rusqlite::Result<()> {
         // Repeat the rendered-number check inside the transaction: a shown number
         // cannot move even if another write was queued while we decided the omission.
@@ -41,7 +42,14 @@ impl Reseed<'_> {
                 "omission crosses a rendered part number".into(),
             ));
         }
-        seed_message_numbers(conn, session_ref, self.lineage, self.messages, true)?;
+        seed_message_numbers(
+            conn,
+            session_ref,
+            self.lineage,
+            self.messages,
+            true,
+            imported,
+        )?;
         Ok(())
     }
 }

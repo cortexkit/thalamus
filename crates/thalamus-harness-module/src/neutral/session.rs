@@ -264,7 +264,7 @@ impl Facts {
         conditions
     }
 
-    fn rules(&self) -> ProviderRules {
+    pub(crate) fn rules(&self) -> ProviderRules {
         super::setup::rules(&self.model.model, self.preserved_reasoning)
     }
 
@@ -276,7 +276,7 @@ impl Facts {
 
     /// A legacy floor adopts the new view's binding rule only when that view takes
     /// effect. Validate candidates against the floor they would actually render with.
-    fn check_floor_for_view(
+    pub(crate) fn check_floor_for_view(
         &self,
         rules: &ProviderRules,
     ) -> cortexkit_compaction_view::rules::Floor<'_> {
@@ -290,7 +290,10 @@ impl Facts {
         crate::runner::signed_floor::check_floor(floor)
     }
 
-    fn promoted_floor(&self, rules: &ProviderRules) -> Option<crate::runner::signed_floor::Floor> {
+    pub(crate) fn promoted_floor(
+        &self,
+        rules: &ProviderRules,
+    ) -> Option<crate::runner::signed_floor::Floor> {
         self.signed_floor.as_ref()?.promoted(rules)
     }
 
@@ -467,7 +470,7 @@ pub enum MarkerWrite {
 pub type ProviderReads = Arc<dyn Fn(&str) + Send + Sync>;
 
 pub struct Compaction {
-    store: CompactionStore,
+    pub(crate) store: CompactionStore,
     away: crate::absent::AwayClock,
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Sessions whose stored state this process has loaded once. A notice recorded as

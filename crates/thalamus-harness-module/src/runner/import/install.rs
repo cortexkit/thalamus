@@ -444,7 +444,7 @@ fn commit(
         "list": {"served_by": "destination", "id": dest.list_id, "messages": ranges.len(),
                  "bytes": list_bytes, "sha256": prepared.digests.list}
     }}));
-    runner.store.write("", |tx| {
+    let committed = runner.store.write("", |tx| {
         if occupied(tx.tx, &dest.reference)? {
             return Ok(Err(destination_exists()));
         }
@@ -462,9 +462,8 @@ fn commit(
             "INSERT INTO thalamus_import_range (session_ref_new, mid, low, high) VALUES (?1,?2,?3,?4)",
         )?;
         for (mid, range) in ranges {
-            if let Some((low, high)) = range {
-                insert.execute(params![dest.reference, mid, sql_i64(*low)?, sql_i64(*high)?])?;
-            }
+            let (low, high) = range.unzip();
+            insert.execute(params![dest.reference, mid, low.map(sql_i64).transpose()?, high.map(sql_i64).transpose()?])?;
         }
         exactly_one(tx.tx.execute(
             "UPDATE thalamus_import_claim SET phase='installed' WHERE request_key=?1 AND phase='prepared'",
@@ -472,7 +471,11 @@ fn commit(
         )?)?;
         receipt_reply(tx.tx, &request.request_key, digest, &reply)?;
         Ok(reply)
-    }).map_err(internal)?
+    }).map_err(internal)?;
+    if committed.is_ok() {
+        runner.store.note_installed_import(&dest.reference);
+    }
+    committed
 }
 
 fn exactly_one(count: usize) -> rusqlite::Result<()> {
@@ -811,6 +814,14 @@ mod tests {
         }
         fn import_pi_path(&self, data: &Path, reference: &str) -> io::Result<PathBuf> {
             crate::runner_assembly::test_move_hosts().import_pi_path(data, reference)
+        }
+
+        fn import_pi_host_paths(
+            &self,
+            data: &Path,
+            reference: &str,
+        ) -> io::Result<crate::runner::host::PrivateHostPaths> {
+            crate::runner_assembly::test_move_hosts().import_pi_host_paths(data, reference)
         }
         fn import_pi_rows(&self, path: &Path, native: &str) -> Result<Vec<Value>, String> {
             crate::runner_assembly::test_move_hosts().import_pi_rows(path, native)

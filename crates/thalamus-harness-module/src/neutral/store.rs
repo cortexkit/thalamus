@@ -72,6 +72,7 @@ pub struct Loaded {
 
 #[derive(Default)]
 struct ExtraWrites<'a> {
+    imported: bool,
     omissions: OmissionWrite<'a>,
     floor: Option<&'a crate::runner::signed_floor::Floor>,
 }
@@ -257,6 +258,23 @@ impl CompactionStore {
         operation: impl FnOnce(&mut ViewsSlot, &Arc<Mutex<ViewsSlot>>) -> R,
     ) -> R {
         self.with_slot_from(session_ref, self.slot(session_ref), operation)
+    }
+
+    /// Keep a reader from caching pre-admission Views while the runner commits the
+    /// new session and its first view together. A failed transaction publishes nothing.
+    pub(crate) fn commit_admission<E>(
+        &self,
+        session_ref: &str,
+        admit: impl FnOnce() -> Result<Views, E>,
+    ) -> Result<(), E> {
+        self.with_slot(session_ref, |slot, _| {
+            let views = admit()?;
+            slot.cached = Some(CachedViews {
+                views: Arc::new(views),
+                legacy_requests: Vec::new(),
+            });
+            Ok(())
+        })
     }
 
     fn with_slot_from<R>(
@@ -561,6 +579,7 @@ impl CompactionStore {
             ExtraWrites {
                 omissions,
                 floor: loaded.promote_floor.as_ref(),
+                imported: loaded.stored.views.import_tag_floor.is_some(),
             },
         )?;
         loaded.promote_floor = None;
@@ -636,7 +655,7 @@ impl CompactionStore {
             insert_numbers(tx, session_ref, at_ms, numbers)?;
             omissions::insert(tx, session_ref, extra.omissions.parts)?;
             if let Some(reseed) = extra.omissions.reseed {
-                reseed.write(tx, session_ref)?;
+                reseed.write(tx, session_ref, extra.imported)?;
             }
             if let Some(floor) = extra.floor {
                 crate::runner::store::signed_floor::write_floor_binding(tx, session_ref, floor)?;

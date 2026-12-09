@@ -1,10 +1,11 @@
 //! Import of a person's existing chats into Thalamus.
 
+pub(super) mod admission;
 pub(crate) mod app;
 mod install;
 mod list;
 pub(crate) mod store;
-mod view;
+pub(super) mod view;
 
 pub(crate) use store::MIGRATIONS;
 

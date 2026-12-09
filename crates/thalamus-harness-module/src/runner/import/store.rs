@@ -1,5 +1,8 @@
 use cortexkit_store::Migration;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::BTreeMap;
+
+use crate::{runner::store::message_numbers::Numbers, sqlite_integer::sql_i64};
 
 pub(crate) const MIGRATIONS: &[Migration] = &[Migration {
     version: 1,
@@ -50,12 +53,92 @@ CREATE TABLE thalamus_import_installed (
 CREATE TABLE thalamus_import_range (
     session_ref_new TEXT NOT NULL REFERENCES thalamus_import_installed(session_ref_new) ON DELETE CASCADE,
     mid TEXT NOT NULL,
-    low INTEGER NOT NULL CHECK (low > 0),
-    high INTEGER NOT NULL CHECK (high >= low),
+    low INTEGER,
+    high INTEGER,
+    CHECK ((low IS NULL AND high IS NULL) OR
+           (low IS NOT NULL AND high IS NOT NULL AND low > 0 AND high >= low)),
     PRIMARY KEY (session_ref_new, mid)
 ) WITHOUT ROWID;
 ",
 }];
+
+pub(crate) fn admitted_refs(conn: &Connection) -> rusqlite::Result<Vec<String>> {
+    let mut statement = conn.prepare(
+        "SELECT i.session_ref_new FROM thalamus_import_installed i
+         JOIN harness_runner_session s ON s.session_ref=i.session_ref_new",
+    )?;
+    let refs = statement.query_map([], |row| row.get(0))?.collect();
+    refs
+}
+
+pub(in crate::runner) fn installed_refs(conn: &Connection) -> rusqlite::Result<Vec<String>> {
+    let mut statement = conn.prepare("SELECT session_ref_new FROM thalamus_import_installed")?;
+    let refs = statement.query_map([], |row| row.get(0))?.collect();
+    refs
+}
+
+pub(crate) fn tag_floor(conn: &Connection, reference: &str) -> rusqlite::Result<Option<u64>> {
+    conn.query_row(
+        "SELECT tag_floor FROM thalamus_import_installed WHERE session_ref_new=?1
+         AND EXISTS (SELECT 1 FROM harness_runner_session WHERE session_ref=?1)",
+        [reference],
+        |row| crate::sqlite_integer::read_u64(row, 0),
+    )
+    .optional()
+}
+
+pub(crate) fn ranges(
+    conn: &Connection,
+    reference: &str,
+) -> rusqlite::Result<BTreeMap<String, Numbers>> {
+    let mut statement =
+        conn.prepare("SELECT mid,low,high FROM thalamus_import_range WHERE session_ref_new=?1")?;
+    let rows = statement.query_map([reference], |row| Ok((row.get(0)?, read_range(row, 1)?)))?;
+    rows.collect()
+}
+
+pub(in crate::runner) fn fill_ranges(
+    conn: &Connection,
+    reference: &str,
+    lineage: &str,
+    from: u64,
+    through: u64,
+) -> rusqlite::Result<BTreeMap<String, Numbers>> {
+    let mut statement = conn.prepare_cached(
+        "SELECT r.mid,r.low,r.high FROM harness_runner_entry e
+         JOIN thalamus_import_range r ON r.session_ref_new=e.session_ref AND r.mid=e.mid
+         WHERE e.session_ref=?1 AND e.lineage=?2 AND e.ordinal BETWEEN ?3 AND ?4",
+    )?;
+    let rows = statement.query_map(
+        params![reference, lineage, sql_i64(from)?, sql_i64(through)?],
+        |row| Ok((row.get(0)?, read_range(row, 1)?)),
+    )?;
+    rows.collect()
+}
+
+pub(crate) fn range(
+    conn: &Connection,
+    reference: &str,
+    mid: &str,
+) -> rusqlite::Result<Option<Numbers>> {
+    #[cfg(test)]
+    RANGE_LOOKUPS.set(RANGE_LOOKUPS.get() + 1);
+    conn.prepare_cached(
+        "SELECT low,high FROM thalamus_import_range WHERE session_ref_new=?1 AND mid=?2",
+    )?
+    .query_row(params![reference, mid], |row| read_range(row, 0))
+    .optional()
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static RANGE_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+fn read_range(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<Option<(u64, u64)>> {
+    use crate::sqlite_integer::read_optional_u64;
+    Ok(read_optional_u64(row, column)?.zip(read_optional_u64(row, column + 1)?))
+}
 
 pub(super) fn key_conflicts(
     conn: &Connection,

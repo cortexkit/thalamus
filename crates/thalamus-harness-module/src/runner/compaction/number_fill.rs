@@ -592,6 +592,23 @@ impl Runner {
         {
             return Err("the runner's index misses a message the fill counts".into());
         }
+        // A live codec count can include parts that the import list did not number.
+        // The walk's floor check must use the installed counts before it writes a row.
+        let imported = if self.store.has_import(session_ref) {
+            self.store
+                .read(session_ref, |tx| {
+                    crate::runner::import::store::fill_ranges(
+                        tx.tx,
+                        session_ref,
+                        &lineage,
+                        from,
+                        through,
+                    )
+                })
+                .map_err(|error| error.to_string())?
+        } else {
+            Default::default()
+        };
         #[cfg(test)]
         self.number_fill
             .gate
@@ -617,7 +634,9 @@ impl Runner {
             crate::neutral::Known::default()
         };
         for entry in entries {
-            let count = if entry.origin == "host" {
+            let count = if let Some(range) = imported.get(&entry.mid) {
+                range.map_or(0, |(low, high)| high - low + 1)
+            } else if entry.origin == "host" {
                 let value: serde_json::Value = serde_json::from_str(&entry.raw)
                     .map_err(|_| "a message the fill counts isn't JSON".to_owned())?;
                 let count = if known.omitted.contains_key(&entry.mid) {

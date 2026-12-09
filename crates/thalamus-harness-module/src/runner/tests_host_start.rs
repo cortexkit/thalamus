@@ -147,6 +147,10 @@ async fn a_pi_head_refuses_host_start_and_records_nothing() {
         .unwrap_err();
     assert_eq!(refusal.code, errors::INVALID_PARAMS);
     assert_eq!(refusal.detail, Some(json!({"field": "method"})));
+    assert_eq!(
+        serde_json::to_string(&refusal).unwrap(),
+        r#"{"code":"invalid_params","message":"pi doesn't serve harness.host_start","detail":{"field":"method"}}"#
+    );
     assert!(f
         .runner
         .session(&binding.session_ref().unwrap())

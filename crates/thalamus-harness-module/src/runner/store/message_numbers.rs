@@ -281,14 +281,21 @@ impl Tx<'_> {
         through: Option<u64>,
         count: Option<u64>,
     ) -> rusqlite::Result<Option<u64>> {
-        let (Some(through), Some(count)) = (through, count) else {
+        let imported = self.imported_message_numbers(mid)?;
+        let (numbers, next) = if let Some(numbers) = imported {
+            (numbers, numbers.map(|(_, high)| high).or(through))
+        } else if let (Some(through), Some(count)) = (through, count) {
+            (
+                (count > 0).then(|| (through + 1, through + count)),
+                Some(through + count),
+            )
+        } else {
             self.tx.execute(
                 "DELETE FROM harness_runner_message_numbers WHERE session_ref=?1 AND ordinal=?2",
                 params![self.session_ref, sql_i64(ordinal)?],
             )?;
             return Ok(None);
         };
-        let numbers = (count > 0).then(|| (through + 1, through + count));
         self.tx.execute(
             "INSERT OR REPLACE INTO harness_runner_message_numbers(session_ref,ordinal,mid,low,high) VALUES (?1,?2,?3,?4,?5)",
             params![
@@ -299,7 +306,11 @@ impl Tx<'_> {
                 optional_sql_i64(numbers.map(|(_, high)| high))?
             ],
         )?;
-        Ok(Some(through + count))
+        Ok(next)
+    }
+
+    pub(super) fn imported_message_numbers(&self, mid: &str) -> rusqlite::Result<Option<Numbers>> {
+        imported_numbers(self.tx, self.session_ref, mid, self.imported)
     }
 
     /// What the table holds for each of `mids`, found by the ordinal the lifetime index
@@ -350,7 +361,30 @@ impl Tx<'_> {
         mapped: &[(String, Numbers)],
         overwrite: bool,
     ) -> rusqlite::Result<usize> {
-        seed_message_numbers(self.tx, self.session_ref, lineage, mapped, overwrite)
+        seed_message_numbers(
+            self.tx,
+            self.session_ref,
+            lineage,
+            mapped,
+            overwrite,
+            self.imported,
+        )
+    }
+}
+
+#[cfg(test)]
+mod import_tests;
+
+fn imported_numbers(
+    conn: &rusqlite::Connection,
+    session_ref: &str,
+    mid: &str,
+    imported: bool,
+) -> rusqlite::Result<Option<Numbers>> {
+    if imported {
+        super::super::import::store::range(conn, session_ref, mid)
+    } else {
+        Ok(None)
     }
 }
 
@@ -362,6 +396,7 @@ pub(crate) fn seed_message_numbers(
     lineage: &str,
     mapped: &[(String, Numbers)],
     overwrite: bool,
+    imported: bool,
 ) -> rusqlite::Result<usize> {
     let mut at = Vec::with_capacity(mapped.len());
     let mut index = conn.prepare_cached(
@@ -394,13 +429,10 @@ pub(crate) fn seed_message_numbers(
             .filter(|(ordinal, _)| !mapped_at.contains(ordinal))
             .collect()
     };
-    let write = if overwrite {
-        "INSERT OR REPLACE INTO harness_runner_message_numbers(session_ref,ordinal,mid,low,high) VALUES (?1,?2,?3,?4,?5)"
-    } else {
-        "INSERT INTO harness_runner_message_numbers(session_ref,ordinal,mid,low,high) VALUES (?1,?2,?3,?4,?5)
+    let replace = "INSERT OR REPLACE INTO harness_runner_message_numbers(session_ref,ordinal,mid,low,high) VALUES (?1,?2,?3,?4,?5)";
+    let seed = "INSERT INTO harness_runner_message_numbers(session_ref,ordinal,mid,low,high) VALUES (?1,?2,?3,?4,?5)
              ON CONFLICT(session_ref,ordinal) DO UPDATE SET mid=excluded.mid, low=excluded.low, high=excluded.high
-             WHERE mid<>excluded.mid"
-    };
+              WHERE mid<>excluded.mid";
     let mut written = 0;
     let rows = at
         .iter()
@@ -411,8 +443,14 @@ pub(crate) fn seed_message_numbers(
                 .map(|(ordinal, mid)| (*ordinal, mid.as_str(), None)),
         );
     for (ordinal, mid, numbers) in rows {
+        let recorded = imported_numbers(conn, session_ref, mid, imported)?;
+        let numbers = recorded.unwrap_or(numbers);
         written += conn.execute(
-            write,
+            if overwrite || recorded.is_some() {
+                replace
+            } else {
+                seed
+            },
             params![
                 session_ref,
                 sql_i64(ordinal)?,

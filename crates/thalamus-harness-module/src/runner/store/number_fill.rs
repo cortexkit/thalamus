@@ -90,6 +90,9 @@ pub(crate) enum Next {
 /// One message the fill counted: its ordinal, id, and numbers.
 pub(crate) type Counted = (u64, String, Numbers);
 
+#[cfg(test)]
+mod import_tests;
+
 impl Tx<'_> {
     /// The session's fill state, as stored.
     pub(crate) fn number_fill_state(&self) -> rusqlite::Result<Option<FillState>> {
@@ -479,11 +482,14 @@ impl Tx<'_> {
         Ok(true)
     }
 
-    fn put_counted(&self, counted: &[Counted]) -> rusqlite::Result<()> {
+    fn put_counted(&self, counted: &[Counted]) -> rusqlite::Result<Option<u64>> {
         let mut put = self.tx.prepare_cached(
             "INSERT OR REPLACE INTO harness_runner_message_numbers(session_ref,ordinal,mid,low,high) VALUES (?1,?2,?3,?4,?5)",
         )?;
+        let mut high = None;
         for (ordinal, mid, numbers) in counted {
+            let numbers = self.imported_message_numbers(mid)?.unwrap_or(*numbers);
+            high = numbers.map(|(_, high)| high).or(high);
             put.execute(params![
                 self.session_ref,
                 sql_i64(*ordinal)?,
@@ -492,7 +498,7 @@ impl Tx<'_> {
                 optional_sql_i64(numbers.map(|(_, high)| high))?
             ])?;
         }
-        Ok(())
+        Ok(high)
     }
 
     /// Store the rows of a step down ([`Next::Down`]): `counted`, oldest first, numbered
@@ -544,12 +550,7 @@ impl Tx<'_> {
         if !standing || !self.fill_still_holds(lineage, counted)? {
             return Ok(false);
         }
-        self.put_counted(counted)?;
-        let high = counted
-            .iter()
-            .filter_map(|(_, _, numbers)| numbers.map(|(_, high)| high))
-            .next_back()
-            .unwrap_or(after);
+        let high = self.put_counted(counted)?.unwrap_or(after);
         state.forward = Some((newest.0, high));
         self.put_number_fill_state(&state)?;
         Ok(true)

@@ -1514,7 +1514,10 @@ impl Runner {
         let Some(session) = self.session(session_ref)? else {
             return Ok(After::Idle);
         };
-        if !self.implements_compaction_for(&session.harness) || session.compaction.is_none() {
+        if (session.awaiting_adopt && self.store.has_import(session_ref))
+            || !self.implements_compaction_for(&session.harness)
+            || session.compaction.is_none()
+        {
             return Ok(After::Idle);
         }
         // The notice owed is stored first, before anything here that can fail reads the
@@ -2022,6 +2025,9 @@ impl Runner {
             .session(session_ref)?
             .ok_or_else(|| Refusal::invalid("session_id"))?;
         drop(loading);
+        if session.awaiting_adopt && self.store.has_import(session_ref) {
+            return Err(super::import::admission::session_moving());
+        }
         if session.compaction.is_none() {
             session.compaction = session
                 .change
@@ -2397,6 +2403,10 @@ impl Runner {
         session: &SessionRecord,
         facts: &Facts,
     ) -> Result<(), Refusal> {
+        // An import's first view landed with its session, not at a model step.
+        if self.store.has_import(session_ref) {
+            return Ok(());
+        }
         let compaction = self
             .compaction()
             .ok_or_else(|| unavailable("this module holds no compaction state"))?;

@@ -2303,6 +2303,13 @@ impl Runner {
             || OPS_PI.contains(&method)
             || compaction::COMPACTION_RUNNER_OPS.contains(&method)
     }
+
+    pub(crate) fn serves_route_method(&self, harness: &str, session: &str, method: &str) -> bool {
+        self.serves_method(harness, method)
+            || (harness == host::PI
+                && method == HOST_START_EXTENSION
+                && self.store.has_import(&route_session_ref(harness, session)))
+    }
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn build(
         store: Arc<cortexkit_store::SqliteStore>,
@@ -3010,8 +3017,19 @@ impl Runner {
                 .dispatch_method_boxed(binding, method, params, deadline, provider_notice)
                 .await;
         }
-        if !self.serves_method(binding.harness(), method) {
+        if !self.serves_route_method(binding.harness(), &binding.identity.session, method) {
             return Err(self.unserved_method(binding, method)?);
+        }
+        if matches!(
+            method,
+            ops::SESSION_SEND | HOST_START_EXTENSION | ops::SESSION_ADOPT
+        ) {
+            if let Some(imported) = self.unadopted_import(&binding.session_ref()?)? {
+                if method == ops::SESSION_SEND {
+                    return Err(import::admission::session_moving());
+                }
+                imported.check_owner_and_view(binding)?;
+            }
         }
         // Release uses the session's first starter, not a grant from the enclosing
         // scope. The release transaction checks that owner under the session lock.

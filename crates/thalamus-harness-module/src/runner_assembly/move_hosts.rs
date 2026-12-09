@@ -152,6 +152,29 @@ impl MoveHosts for Adapters {
         }
     }
 
+    fn import_pi_host_paths(
+        &self,
+        data: &Path,
+        reference: &str,
+    ) -> std::io::Result<crate::runner::host::PrivateHostPaths> {
+        #[cfg(any(unix, windows))]
+        return crate::pi_hosted::sessions::plan_paths(data, reference).map(|paths| {
+            crate::runner::host::PrivateHostPaths {
+                holder_id: paths.host_id,
+                session_dir: paths
+                    .session_file
+                    .parent()
+                    .expect("Pi journal directory")
+                    .to_owned(),
+            }
+        });
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = (data, reference);
+            Err(std::io::ErrorKind::Unsupported.into())
+        }
+    }
+
     fn import_pi_rows(&self, path: &Path, native: &str) -> Result<Vec<Value>, String> {
         thalamus_harness_pi::content::Journal::new(path, native)
             .path()

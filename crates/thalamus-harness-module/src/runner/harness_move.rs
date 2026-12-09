@@ -481,7 +481,7 @@ impl Runner {
         }
     }
 
-    fn move_root(&self) -> Result<&std::path::Path, Refusal> {
+    pub(super) fn move_root(&self) -> Result<&std::path::Path, Refusal> {
         self.harness_move_root
             .get()
             .map(PathBuf::as_path)

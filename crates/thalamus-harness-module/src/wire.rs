@@ -377,7 +377,11 @@ fn open_compaction(
 ) -> Result<(), Error> {
     let compaction = crate::runner::Compacting {
         sessions: crate::neutral::session::Compaction::new(
-            crate::neutral::store::CompactionStore::open(store.clone())?,
+            crate::neutral::store::CompactionStore::open_with_number_floor(
+                store.clone(),
+                crate::runner::import::store::admitted_refs,
+                crate::runner::import::store::tag_floor,
+            )?,
         ),
         routes: Arc::new(crate::neutral::route::Routes::new(
             connection_file.clone(),
@@ -2737,7 +2741,7 @@ async fn serve_control<R: AsyncRead + Unpin>(
                         // A session is served only the methods listed for its harness.
                         if runner
                             .as_ref()
-                            .is_some_and(|runner| !runner.serves_method(&identity.harness, &method))
+                            .is_some_and(|runner| !runner.serves_route_method(&identity.harness, &identity.session, &method))
                         {
                             send(
                                 tx,
@@ -2759,6 +2763,7 @@ async fn serve_control<R: AsyncRead + Unpin>(
                             continue;
                         }
                         let harness = identity.harness.clone();
+                        let route_session = identity.session.clone();
                         let runner_binding = crate::runner::Binding {
                             identity,
                             principal: binding
@@ -2782,7 +2787,7 @@ async fn serve_control<R: AsyncRead + Unpin>(
                                 }
                                 let answer = match served_once_started(waited).await {
                                     Ok((runner, _, _))
-                                        if runner.serves_method(&harness, &checked) =>
+                                        if runner.serves_route_method(&harness, &route_session, &checked) =>
                                     {
                                         return Some((runner, frame));
                                     }
@@ -3758,7 +3763,9 @@ mod runner_wire_tests {
                     can_install,
                 ),
             ] {
-                let expected = if allowed {
+                let expected = if allowed && method == "import.install_view" {
+                    "not_installed"
+                } else if allowed {
                     "unavailable"
                 } else {
                     "caller_forbidden"
@@ -3766,7 +3773,7 @@ mod runner_wire_tests {
                 import_wire_refusal(&mut client, &mut replies, method, params, expected).await;
             }
             let expected = if can_page {
-                "unavailable"
+                "transient"
             } else {
                 "compaction_not_permitted"
             };

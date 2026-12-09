@@ -481,6 +481,7 @@ pub(crate) struct Store {
     native_sessions: Arc<Mutex<native_sessions::Index>>,
     refusal_health: Arc<Mutex<refusal_health::Index>>,
     session_facts: Arc<Mutex<session_facts::Cache>>,
+    imported: Arc<std::sync::RwLock<std::collections::HashSet<String>>>,
     /// How many times the event log was read, so tests can prove an idle subscription
     /// costs nothing.
     event_reads: Arc<AtomicU64>,
@@ -503,6 +504,7 @@ type LaunchCommits = std::cell::RefCell<Vec<Box<dyn super::host::LaunchLease>>>;
 
 pub(crate) struct Tx<'a> {
     launch_commits: Option<&'a LaunchCommits>,
+    imported: bool,
     pub(super) tx: &'a Transaction<'a>,
     pub(super) session_ref: &'a str,
     events: Vec<Value>,
@@ -596,6 +598,7 @@ impl<'a> Tx<'a> {
     pub(crate) fn detached(tx: &'a Transaction<'a>, session_ref: &'a str) -> Self {
         Tx {
             launch_commits: None,
+            imported: false,
             tx,
             session_ref,
             events: Vec::new(),
@@ -1545,6 +1548,7 @@ impl Store {
             store.with_conn_fenced(|tx| {
                 Tx {
                     launch_commits: None,
+                    imported: false,
                     tx,
                     session_ref: &session_ref,
                     events: Vec::new(),
@@ -1582,6 +1586,7 @@ impl Store {
         }
         let native_sessions = Arc::new(Mutex::new(native_sessions::Index::load(&store)?));
         let refusal_health = Arc::new(Mutex::new(refusal_health::Index::load(&store)?));
+        let imported = store.with_read(super::import::store::installed_refs)?;
         let opened = Self {
             cuts: crate::agent_data::cuts::Cuts::open(store.clone())?,
             db: store,
@@ -1591,6 +1596,7 @@ impl Store {
             native_sessions,
             refusal_health,
             session_facts: Default::default(),
+            imported: Arc::new(std::sync::RwLock::new(imported.into_iter().collect())),
             routing: Arc::default(),
             discovery_runner: std::sync::Weak::new(),
             payer: Arc::default(),
@@ -1618,6 +1624,20 @@ impl Store {
         opened.drop_unnamed_parts()?;
         opened.load_parts()?;
         Ok(opened)
+    }
+
+    pub(super) fn note_installed_import(&self, reference: &str) {
+        self.imported
+            .write()
+            .expect("import records cache")
+            .insert(reference.to_owned());
+    }
+
+    pub(super) fn has_import(&self, reference: &str) -> bool {
+        self.imported
+            .read()
+            .expect("import records cache")
+            .contains(reference)
     }
     pub fn with_high_water(mut self, handle: Arc<thalamus_high_water::HighWater>) -> Self {
         self.high_water = Some(handle);
@@ -1790,6 +1810,7 @@ impl Store {
                 let _holding = Holding::writer();
                 let mut handle = Tx {
                     launch_commits: Some(&launch_commits),
+                    imported: self.has_import(session_ref),
                     tx,
                     session_ref,
                     events: Vec::new(),
@@ -1982,6 +2003,7 @@ impl Store {
                 let _holding = Holding::writer();
                 let mut handle = Tx {
                     launch_commits: None,
+                    imported: self.has_import(session_ref),
                     tx,
                     session_ref,
                     events: Vec::new(),
@@ -2337,6 +2359,7 @@ impl Store {
     pub(super) fn reading<'a>(&'a self, tx: &'a Transaction<'a>, session_ref: &'a str) -> Tx<'a> {
         Tx {
             launch_commits: None,
+            imported: self.has_import(session_ref),
             tx,
             session_ref,
             events: Vec::new(),
