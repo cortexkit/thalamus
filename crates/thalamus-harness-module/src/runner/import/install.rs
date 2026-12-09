@@ -2180,7 +2180,7 @@ pub(super) mod tests {
                 .code,
             "not_found"
         );
-        for (index, version) in [None, Some("2.3.8"), Some("2.4.6-a"), Some("2.5.0")]
+        for (index, version) in [None, Some("2.3.8"), Some("2.4.6-a"), Some("2.6.0")]
             .into_iter()
             .enumerate()
         {

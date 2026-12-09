@@ -105,10 +105,20 @@ fn sessions(
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
+/// The OpenCode 2 releases whose chats import: those whose stored messages, and the
+/// draft Magic Context 0.49 numbered its tags in, were compared with Thalamus's mapping on
+/// a real server (2.4.x; 2.5.0's message schema and draft renderer are unchanged from
+/// 2.4.6). A chat another release wrote is refused as unproven.
+const PROVEN_RELEASES: [&str; 2] = ["2.4.", "2.5."];
+
 pub(crate) fn classify(writer_version: Option<&str>) -> Result<(), Unsupported> {
-    let supported = writer_version
-        .and_then(|version| version.strip_prefix("2.4."))
-        .is_some_and(|patch| !patch.is_empty() && patch.bytes().all(|byte| byte.is_ascii_digit()));
+    let supported = writer_version.is_some_and(|version| {
+        PROVEN_RELEASES.iter().any(|release| {
+            version.strip_prefix(release).is_some_and(|patch| {
+                !patch.is_empty() && patch.bytes().all(|byte| byte.is_ascii_digit())
+            })
+        })
+    });
     if supported {
         Ok(())
     } else {
@@ -134,7 +144,7 @@ mod tests {
             ('main_b', NULL, NULL, '/work/b', 2, 200, '2.3.2'),
             ('pre', NULL, 'Prerelease', '/work/c', 3, 199, '2.4.6-alpha'),
             ('null', NULL, 'Unknown', '/work/d', 4, 198, NULL),
-            ('future', NULL, 'Future', '/work/e', 5, 197, '2.5.0'),
+            ('future', NULL, 'Future', '/work/e', 5, 197, '2.6.0'),
             ('child', 'main_a', 'Child', '/work/f', 6, 201, '2.4.6');
         INSERT INTO session_message VALUES
             ('main_a', 'user', 1, '{}'),
@@ -142,6 +152,22 @@ mod tests {
             ('main_a', 'model-switched', 3, '{}'),
             ('main_a', 'assistant', 4, '{}'),
             ('main_a', 'location-switched', 5, 'not json');";
+
+    #[test]
+    fn import_list_opencode_classifies_by_proven_release() {
+        for version in ["2.4.0", "2.4.6", "2.5.0", "2.5.12"] {
+            assert!(classify(Some(version)).is_ok(), "{version}");
+        }
+        for version in [
+            None,
+            Some("2.3.2"),
+            Some("2.4.6-alpha"),
+            Some("2.5."),
+            Some("2.6.0"),
+        ] {
+            assert!(classify(version).is_err(), "{version:?}");
+        }
+    }
 
     #[test]
     fn import_list_opencode_pages_main_sessions_without_reading_message_data() {
