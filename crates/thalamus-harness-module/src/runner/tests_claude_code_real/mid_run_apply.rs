@@ -2,6 +2,7 @@
 
 use super::compaction::{provider, raw_bodies};
 use super::rendering::{changed_plan, CHANGED_TEXT};
+use super::tools::result_texts;
 use super::*;
 use crate::runner::test_providers::{attach_to_runner, Mc};
 use crate::runner::Binding;
@@ -117,7 +118,13 @@ impl Surface {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Claude Code 2.1.337 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_leaves_a_plan_pending_after_an_inside_run_edit() {
-    let step = prepare("cc-mid-run-plan-suffix", FirstChange::InsideRun, false).await;
+    let step = prepare(
+        "cc-mid-run-plan-suffix",
+        FirstChange::InsideRun,
+        PlanChange::Refresh,
+        false,
+    )
+    .await;
     let ReadyStep {
         rig,
         owner,
@@ -177,6 +184,12 @@ enum FirstChange {
     InsideRun,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PlanChange {
+    Refresh,
+    Keep,
+}
+
 struct ReadyStep {
     rig: Rig,
     _gateway: crate::claude_code::gateway::Gateway,
@@ -194,7 +207,12 @@ async fn generation(rig: &Rig, owner: &Binding) -> u64 {
         .unwrap()
 }
 
-async fn prepare(label: &str, first_change: FirstChange, record: bool) -> ReadyStep {
+async fn prepare(
+    label: &str,
+    first_change: FirstChange,
+    plan_change: PlanChange,
+    record: bool,
+) -> ReadyStep {
     let rig = Rig::start_with(label, None, &script()).await;
     let mc = Arc::new(Mc::default());
     attach_to_runner(&rig.runner, &rig.store, &mc);
@@ -250,24 +268,26 @@ async fn prepare(label: &str, first_change: FirstChange, record: bool) -> ReadyS
     let before = raw_bodies(&rig).pop().unwrap();
     assert_eq!(Surface::read(&before, &before), Surface::expected(false));
 
-    rig.provider
-        .texts
-        .lock()
-        .unwrap()
-        .insert("prefrontal-core".into(), CHANGED_TEXT.into());
-    rig.provider.tool_descriptions.lock().unwrap().insert(
-        ("prefrontal-core".into(), "echo".into()),
-        ECHO_UPDATED.into(),
-    );
-    let refresh = rig
-        .call(
-            &owner,
-            "session.refresh",
-            json!({"plan":managed(changed_plan(&["echo"])),"generation":1,
+    if plan_change == PlanChange::Refresh {
+        rig.provider
+            .texts
+            .lock()
+            .unwrap()
+            .insert("prefrontal-core".into(), CHANGED_TEXT.into());
+        rig.provider.tool_descriptions.lock().unwrap().insert(
+            ("prefrontal-core".into(), "echo".into()),
+            ECHO_UPDATED.into(),
+        );
+        let refresh = rig
+            .call(
+                &owner,
+                "session.refresh",
+                json!({"plan":managed(changed_plan(&["echo"])),"generation":1,
                 "policy":"notes_until_rebuild","system_note":"The system text changed."}),
-        )
-        .await;
-    assert_eq!(refresh["accepted_generation"], 1, "{refresh}");
+            )
+            .await;
+        assert_eq!(refresh["accepted_generation"], 1, "{refresh}");
+    }
     assert_eq!(generation(&rig, &owner).await, 0);
 
     let current = full_entries(&rig, &provider).await;
@@ -347,25 +367,46 @@ impl ReadyStep {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Claude Code 2.1.337 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_resumes_the_same_request_after_a_mid_run_plan_write() {
+    restart_during_held_answer("cc-mid-run-plan-restart", PlanChange::Refresh).await;
+}
+
+/// Hold and restart the same compacted step without a pending plan, to isolate what
+/// resuming the compaction view itself does to the request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.337 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_resumes_the_same_compacted_request_without_a_plan_change() {
+    restart_during_held_answer("cc-mid-run-plan-restart-control", PlanChange::Keep).await;
+}
+
+async fn restart_during_held_answer(label: &str, plan_change: PlanChange) {
     const AFTER_MID_RUN_WRITE: &str = "after_mid_run_write";
-    let mut step = prepare(
-        "cc-mid-run-plan-restart",
-        FirstChange::SettledHistory,
-        false,
-    )
-    .await;
+    let mut step = prepare(label, FirstChange::SettledHistory, plan_change, false).await;
+    let refresh = plan_change == PlanChange::Refresh;
+    let expected_generation = u64::from(refresh);
     let reference = step.owner.session_ref().unwrap();
     step.rig.runner.set_resume_after_restart(true);
-    step.rig.runner.stop_at(&reference, AFTER_MID_RUN_WRITE);
+    if refresh {
+        step.rig.runner.stop_at(&reference, AFTER_MID_RUN_WRITE);
+    }
     step.release_echo();
     let due = step.request_under_view(step.next).await;
-    assert!(
-        !step.rig.runner.stops_at(&reference, AFTER_MID_RUN_WRITE),
-        "the stop seam was not reached"
+    if refresh {
+        assert!(
+            !step.rig.runner.stops_at(&reference, AFTER_MID_RUN_WRITE),
+            "the stop seam was not reached"
+        );
+    }
+    assert_eq!(
+        generation(&step.rig, &step.owner).await,
+        expected_generation
     );
-    assert_eq!(generation(&step.rig, &step.owner).await, 1);
-    assert_eq!(Surface::read(&due, &step.before), Surface::expected(true));
+    assert_eq!(
+        Surface::read(&due, &step.before),
+        Surface::expected(refresh)
+    );
 
+    let refused = &crate::claude_code::gateway::REFUSED;
+    let refused_before = refused.lock().unwrap().len();
     step.rig.watcher.abort();
     step.rig.runner.shutdown().await.unwrap();
     step.rig.reopen().await;
@@ -374,6 +415,25 @@ async fn real_claude_code_resumes_the_same_request_after_a_mid_run_plan_write() 
     step.rig.runner.set_resume_after_restart(true);
     step.rig.runner.background_recovery().await;
 
+    let refusal = || {
+        refused
+            .lock()
+            .unwrap()
+            .iter()
+            .skip(refused_before)
+            .find(|(session, _, why)| {
+                session == &reference && why.contains("compaction_unavailable")
+            })
+            .map(|(_, code, why)| (*code, why.clone()))
+    };
+    until(
+        || raw_bodies(&step.rig).len() > step.next + 1 || refusal().is_some(),
+        "the resumed request or a gateway compaction refusal",
+    )
+    .await;
+    if let Some((code, why)) = refusal() {
+        panic!("the gateway refused the resumed request ({code}): {why}");
+    }
     let resumed = step.request_under_view(step.next + 1).await;
     let common = due
         .bytes()
@@ -385,7 +445,10 @@ async fn real_claude_code_resumes_the_same_request_after_a_mid_run_plan_write() 
         (due.len(), due.len()),
         "the resumed request must match byte for byte (first difference at byte {common})"
     );
-    assert_eq!(generation(&step.rig, &step.owner).await, 1);
+    assert_eq!(
+        generation(&step.rig, &step.owner).await,
+        expected_generation
+    );
     step.rig.release("release-stale-call");
     let ended = settle(&step.rig.runner, &step.owner, &step.run, 30).await;
     assert_eq!(ended["state"], "completed", "{ended}");
@@ -400,13 +463,23 @@ async fn real_claude_code_resumes_the_same_request_after_a_mid_run_plan_write() 
                 && event["run_id"] == step.run
         })
         .count();
-    assert_eq!(applied, 1, "recovery did not apply the plan again");
+    assert_eq!(
+        applied,
+        usize::from(refresh),
+        "plan applications in this run"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Claude Code 2.1.337 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_applies_a_plan_mid_run_at_a_history_cut() {
-    let step = prepare("cc-mid-run-plan-cut", FirstChange::SettledHistory, true).await;
+    let step = prepare(
+        "cc-mid-run-plan-cut",
+        FirstChange::SettledHistory,
+        PlanChange::Refresh,
+        true,
+    )
+    .await;
     let ReadyStep {
         rig,
         owner,
@@ -429,14 +502,9 @@ async fn real_claude_code_applies_a_plan_mid_run_at_a_history_cut() {
     let requests = rig.requests();
     let removed = cortexkit_role_llm_runner::plan_notes::tool_removal("shout");
     let removal_at_gate = requests.get(from + 3).is_some_and(|body| {
-        body["messages"]
-            .as_array()
-            .unwrap()
+        result_texts(body)
             .iter()
-            .flat_map(|message| message["content"].as_array().into_iter().flatten())
-            .any(|block| {
-                block["type"] == "tool_result" && block["content"].to_string().contains(&removed)
-            })
+            .any(|text| text.contains(&removed))
     });
     assert_eq!(
         rig.host.process_starts(&reference),

@@ -979,6 +979,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_claude_code_real::mid_run_apply::real_claude_code_applies_a_plan_mid_run_at_a_history_cut",
     "thalamus-harness-module runner::tests_claude_code_real::mid_run_apply::real_claude_code_leaves_a_plan_pending_after_an_inside_run_edit",
     "thalamus-harness-module runner::tests_claude_code_real::mid_run_apply::real_claude_code_resumes_the_same_request_after_a_mid_run_plan_write",
+    "thalamus-harness-module runner::tests_claude_code_real::mid_run_apply::real_claude_code_resumes_the_same_compacted_request_without_a_plan_change",
     "thalamus-harness-module runner::tests_claude_code_real::live::real_claude_code_a_senders_message_names_it_when_it_starts",
     "thalamus-harness-module runner::tests_claude_code_real::live::real_claude_code_a_cut_and_retried_response_leaves_only_the_stored_answer",
     "thalamus-harness-module runner::tests_claude_code_real::live::real_claude_code_a_running_calls_start_reaches_subscribers_while_it_runs",
