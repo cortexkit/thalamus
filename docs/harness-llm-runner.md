@@ -539,23 +539,35 @@ there is one, and otherwise places the note according to the provider's message-
 
   | What happened last for the run | `provider_code` | `class` | `routing_code` | Timing |
   |---|---|---|---|---|
-  | Routing refused the request an account and the module sent nothing: `account_pool_exhausted`, `account_pool_reserve_limited`, `account_hold`, `account_quota_unknown`, `no_eligible_account` | `account_limit_exhausted` | `transient` | routing's code | as routing named it |
-  | The same, with `account_selection_unavailable`, `pin_generation_conflict`, `store_error`, `internal_error` | `account_selection_refused` | `transient` | routing's code | as routing named it |
-  | The same, with any other code, including one this module doesn't know | `account_selection_final` | `permanent` | routing's code | as routing named it |
+  | Routing refused the request an account and the module sent nothing: `account_pool_exhausted`, `account_pool_reserve_limited`, `account_hold`, `account_quota_unknown`, `no_eligible_account` | `account_limit_exhausted` | `transient` | routing's code | routing's wait, as `retry_after_secs` |
+  | The same, with `account_selection_unavailable`, `pin_generation_conflict`, `store_error`, `internal_error` | `account_selection_refused` | `transient` | routing's code | routing's wait, as `retry_after_secs` |
+  | The same, with any other code, including one this module doesn't know | `account_selection_final` | `permanent` | routing's code | routing's wait, as `retry_after_secs` |
   | Routing couldn't be reached, didn't answer in time or answered something unreadable, and the module sent nothing | `account_selection_refused` | `transient` | absent | absent |
   | The same, on a run that held no account yet, while the module held the request to ask again (see "When routing doesn't answer" below) | `account_selection_refused` | `transient` | `account_selection_unavailable` | absent |
   | Routing answered `auth_required` (the only usable account needs a new sign-in) and the module sent nothing | `auth_required` | `auth_required` | `auth_required` | absent |
-  | The account the run was admitted on reached its usage limit: an accepted auth-plugin `exhausted` report for that admission, or a Claude Code gateway 429 with evidence of a usage limit | `account_limit_exhausted` | `transient` | absent | the reset time the report or the gateway carried |
+  | The account the run was admitted on reached its usage limit: an accepted auth-plugin `exhausted` report for that admission, or a Claude Code gateway 429 with evidence of a usage limit | `account_limit_exhausted` | `transient` | absent | the provider's reset the report or the gateway carried, as `resets_at_ms` |
 
   An ordinary Claude Code gateway 429 is not reported as account exhaustion. If the run
   ends on that attempt, the runner reports a timed backoff for its routed account.
 
   Routing's `retry_after_s` (or `retry_after_secs`) becomes `retry_after_secs`, when to
-  ask again; without one, a hold's `until_ms` becomes `retry_after_secs` too, the whole
-  seconds from routing's answer to that time, rounded up. Its `reset_at_ms` (or
-  `resets_at_ms`), the account's own reset, becomes `resets_at_ms`. A
-  time routing didn't name is absent, never zero. `status` is absent, except for the
-  gateway's 429. The message is one fixed sentence per code. The error stays the host's
+  ask again. Without one, a hold's `until_ms`, else routing's `reset_at_ms` (or
+  `resets_at_ms`), becomes `retry_after_secs` too: the whole seconds from routing's
+  answer to that time, rounded up. Routing's times say when to ask again, which can be
+  routing's own recheck, so none of them becomes the run error's `resets_at_ms`. On an
+  `account_limit_exhausted` error, `resets_at_ms` is only the provider's own reset of the
+  limit, from an auth plugin's `exhausted` report or the Claude Code gateway's 429. A
+  time nobody named is absent, never zero. `status` is absent, except for the
+  gateway's 429.
+
+  An `account_limit_exhausted` error also names the usage limit that stopped the run in
+  `limit_window` when the module knows it: routing's `detail.limit_window`, an auth
+  plugin's `exhausted` report (`5h` is `five_hour`, `7d` is `seven_day`), the gateway's
+  429 (`five_hour`, `seven_day` or `credit`), or an OpenCode Go limit that OpenCode 2
+  reports with Console's `limitName` (`5 hour`, `weekly` or `monthly`, as `five_hour`,
+  `seven_day` or `monthly`). Absent means the window is unknown. Routing's window on a
+  refusal that maps to another code stays out of the run error. The message is one
+  fixed sentence per code. The error stays the host's
   when anything shows the run went on after the account event: a later account routing
   chose, an auth plugin's `served` report for the session, or a stored finished answer
   of the run. Claude Code's gateway withholds a request on a routing refusal. OpenCode 2
@@ -981,10 +993,10 @@ anchored to an entry and the session's history version. A rewrite of history (a 
 a resync, a store restore) raises the history version, and a cursor whose anchor moved
 is `cursor_expired`. `session.head` carries the history identity, the latest run's
 state, usage and the caller's own sender grant. A latest run that ended `error` has
-`last_run_error`: the `class`, `retry_after_secs`, `resets_at_ms` and `provider_code` of
-the error `run.status` serves for it, from the same record, so a reader can tell an
-account wait (`account_limit_exhausted`, `account_selection_refused`) from a failure on
-the head alone.
+`last_run_error`: the `class`, `retry_after_secs`, `resets_at_ms`, `provider_code` and
+`limit_window` of the error `run.status` serves for it, from the same record, so a
+reader can tell an account wait (`account_limit_exhausted`, `account_selection_refused`)
+from a failure on the head alone.
 
 A tool call is named by its `call_key` wherever it is served: display rows, display
 facts, notices, send receipts and live events. On OpenCode 2 it is
