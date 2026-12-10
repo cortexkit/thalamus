@@ -22,6 +22,12 @@ async fn real_pi_records_payer_refusal_fallback_2_18_0() {
 async fn replay_case(shape: Shape, case: &str) {
     let replay = Replay::start(shape, "pi", case);
     let f = fixture();
+    // The reporter reads the runner's queue to send each report after the last one landed.
+    std::fs::write(
+        replay.folder.path().join("payer-queue-path"),
+        f._dir.path().join("store.db").to_str().unwrap(),
+    )
+    .unwrap();
     let payer_root = tempfile::tempdir().unwrap();
     let payer =
         crate::payer::Payer::open_declaring(payer_root.path(), None, ["pi"].into()).unwrap();
