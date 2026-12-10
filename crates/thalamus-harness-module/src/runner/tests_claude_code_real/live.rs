@@ -1037,6 +1037,49 @@ async fn resume_cut_step(name: &str, with_compaction: bool) {
                     .contains("Continue from where you left off.")),
         "{read}"
     );
+    if matches!(super::real_claude_version(), "2.1.337" | "2.1.341") {
+        use crate::claude_code::journal::{restart_continuation::CONTINUE, Journal};
+        use crate::runner::store::harness_content::ContentLocator;
+        let rows = super::session_rows(&rig, &binding);
+        assert!(rows.iter().any(|row| {
+            row["type"] == "user"
+                && row["isMeta"] == true
+                && row["message"]["content"][0]["text"] == CONTINUE
+        }));
+        let Some(ContentLocator::ClaudeCode { file, .. }) =
+            rig.runner.session(&reference).unwrap().unwrap().content
+        else {
+            panic!("the resumed session has no Claude Code journal");
+        };
+        let mut reader = Journal::new(&file).recognizing_restart_continuations(true);
+        reader.refresh().unwrap();
+        let hash = rows
+            .iter()
+            .filter(|row| row["type"] == "api-request")
+            .filter_map(|row| row["tail"].as_array().and_then(|tail| tail.last()))
+            .filter_map(Value::as_str)
+            .find(|hash| reader.proves_restart_merge(hash))
+            .expect("the reader did not prove a merge from a journaled request hash");
+        let merged_blob = |row: &Value| row["type"] == "api-request-blob" && row["hash"] == hash;
+        let blob_written = rows.iter().any(merged_blob);
+        if blob_written {
+            // Some turns store the merged blob. Check that the reader can still prove
+            // the merge from the original message and its journaled hash alone.
+            let copy = rig.root.join("resume-without-merged-blob.jsonl");
+            let original = std::fs::read_to_string(file).unwrap();
+            let lines = original
+                .split_inclusive('\n')
+                .filter(|line| !merged_blob(&serde_json::from_str(line).unwrap()))
+                .collect::<String>();
+            std::fs::write(&copy, lines).unwrap();
+            let mut reader = Journal::new(&copy).recognizing_restart_continuations(true);
+            reader.refresh().unwrap();
+            assert!(reader.proves_restart_merge(hash), "no-blob hash {hash}");
+        }
+        eprintln!(
+            "Claude Code resume-merge proof: aliased hash={hash}, native blob={blob_written}"
+        );
+    }
 }
 
 /// A response cut mid-stream by an overload error, after some of its words streamed, is

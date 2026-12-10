@@ -86,7 +86,7 @@ and rolling forward again can't recover them. A rollback to a build that predate
   that session one prompt-cache rewrite. Claude Code reads its exclusions from the
   session file again.
 
-The rollback executable for Claude Code 2.1.337 is 2.1.336. An older rollback from
+The rollback executable for Claude Code 2.1.341 is 2.1.337. An older rollback from
 2.1.335 to 2.1.332 renames a historical message carrying text sent while the turn
 was running. The delivery receipt still points at the old name.
 

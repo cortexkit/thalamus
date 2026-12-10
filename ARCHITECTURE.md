@@ -277,11 +277,11 @@ A Pi head runs the same runner with a different host:
   request despite `x-should-retry: false`. If every attempt is refused, nothing reaches
   the model and the run ends `compaction_unavailable`. A session whose plan names no
   provider is forwarded as before.
-- **Release and rollback.** New deployments use Claude Code 2.1.337, with 2.1.336
+- **Release and rollback.** New deployments use Claude Code 2.1.341, with 2.1.337
   kept for rollback. An older rollback from 2.1.335 to 2.1.332 can rewrite the cached
   conversation prefix once. An agent-data move exports the session journal with the
   version that wrote it. A destination can import a Claude Code 2.1.332, 2.1.335,
-  2.1.336 or 2.1.337 journal only if it runs that exact release.
+  2.1.336, 2.1.337 or 2.1.341 journal only if it runs that exact release.
 - **Keep-warm.** When a session's cache request asks for warming, the gateway keeps its
   prompt cache alive between turns, as anthropic-auth does on the other hosts. It
   resends the last real request with no answer requested, on the same account, before the

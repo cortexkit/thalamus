@@ -24,16 +24,19 @@ async fn real_claude_code_upgrade_from_2_1_332_keeps_request_bytes_except_billin
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.337 in THALAMUS_CLAUDE_CODE_BIN and 2.1.336 in THALAMUS_CC_MID_TURN_RESUME_BIN"]
-async fn real_claude_code_2_1_337_upgrade_and_rollback_keep_request_bytes_except_billing_stamp() {
-    if real_claude_version() != "2.1.337" {
-        return;
-    }
-    let old = executable("THALAMUS_CC_MID_TURN_RESUME_BIN", "2.1.336");
-    let new = executable("THALAMUS_CLAUDE_CODE_BIN", "2.1.337");
+#[ignore = "needs Claude Code 2.1.341 or 2.1.337 in THALAMUS_CLAUDE_CODE_BIN and its rollback binary in THALAMUS_CC_MID_TURN_RESUME_BIN"]
+async fn real_claude_code_upgrade_and_rollback_keep_request_bytes_except_billing_stamp() {
+    let new_version = real_claude_version();
+    let old_version = match new_version {
+        "2.1.341" => "2.1.337",
+        "2.1.337" => "2.1.336",
+        _ => return,
+    };
+    let old = executable("THALAMUS_CC_MID_TURN_RESUME_BIN", old_version);
+    let new = executable("THALAMUS_CLAUDE_CODE_BIN", new_version);
     for (writer, writer_version, reader, reader_version) in [
-        (&old, "2.1.336", &new, "2.1.337"),
-        (&new, "2.1.337", &old, "2.1.336"),
+        (&old, old_version, &new, new_version),
+        (&new, new_version, &old, old_version),
     ] {
         let (control_seed, control) = resumed(writer, writer).await;
         let (cross_version_seed, cross_version) = resumed(writer, reader).await;
@@ -41,9 +44,9 @@ async fn real_claude_code_2_1_337_upgrade_and_rollback_keep_request_bytes_except
             control_seed == cross_version_seed,
             "the two seed runs sent different bytes on {writer_version}"
         );
-        assert!(
-            without_billing_stamp(&control, writer_version)
-                == without_billing_stamp(&cross_version, reader_version),
+        assert_eq!(
+            without_billing_stamp(&control, writer_version),
+            without_billing_stamp(&cross_version, reader_version),
             "{writer_version} → {reader_version} changed other provider request bytes"
         );
     }

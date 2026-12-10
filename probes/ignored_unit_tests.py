@@ -821,7 +821,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::tools_tests::real_opencode2_fork_tools_timeout_keeps_the_completed_request",
     "thalamus-harness-module runner::tests_opencode2_real::tool_routes::real_opencode2_tool_routes_reach_the_model_and_readers",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_a_gone_or_undeletable_fork_child_is_settled",
-    # THALAMUS_CLAUDE_CODE_BIN (Claude Code 2.1.337, staged by probes/claude-code-linux/
+    # THALAMUS_CLAUDE_CODE_BIN (Claude Code 2.1.341, staged by probes/claude-code-linux/
     # fetch.sh) and python3 (probes/claude-code-linux/standin.py as the model): the module
     # starts each session's headless Claude Code with a private HOME and config folder and
     # a placeholder key, runs a plan tool, takes a steer into a running turn, stops a turn,
@@ -1079,7 +1079,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_claude_code_real::steer_samples::real_claude_code_records_steer_frame_samples",
     "thalamus-harness-module runner::tests_claude_code_real::mid_turn::real_claude_code_mid_turn_carrier_on_rollback",
     "thalamus-harness-module runner::tests_claude_code_real::mid_turn::upgrade::real_claude_code_upgrade_from_2_1_332_keeps_request_bytes_except_billing_stamp",
-    "thalamus-harness-module runner::tests_claude_code_real::mid_turn::upgrade::real_claude_code_2_1_337_upgrade_and_rollback_keep_request_bytes_except_billing_stamp",
+    "thalamus-harness-module runner::tests_claude_code_real::mid_turn::upgrade::real_claude_code_upgrade_and_rollback_keep_request_bytes_except_billing_stamp",
     "thalamus-harness-module runner::tests_claude_code_real::mid_turn_samples::real_claude_code_records_merged_mid_turn_reader_bodies",
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_ends_a_run_cut_at_its_output_cap_without_going_on",
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_ends_a_run_its_context_guard_refuses_as_context_overflow",

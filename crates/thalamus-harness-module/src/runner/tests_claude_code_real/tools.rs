@@ -477,7 +477,7 @@ async fn real_claude_code_takes_an_added_tool_without_a_relaunch() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.337 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs the pinned Claude Code in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_removes_then_adds_a_tool_without_relaunch_and_resumes_with_same_tools() {
     let label = "cc-remove-then-add-tool";
     let script = json!({"hold-after-add": [{"text":"Done.","hold":60,

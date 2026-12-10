@@ -1430,6 +1430,9 @@ async fn real_claude_code_without_a_compaction_provider_forwards_as_before() {
         "2.1.337" => include_str!("uncompacted-requests-2.1.332.json")
             .replace("cc_version=2.1.332.32e;", "cc_version=2.1.337.32a;")
             .into(),
+        "2.1.341" => include_str!("uncompacted-requests-2.1.332.json")
+            .replace("cc_version=2.1.332.32e;", "cc_version=2.1.341.6f5;")
+            .into(),
         version => panic!("no request capture for {version}"),
     };
     let captured: Vec<String> = serde_json::from_str(&capture).unwrap();

@@ -340,7 +340,7 @@ async fn real_claude_code_marks_its_ask_for_visible_output_as_host_text() {
         .collect();
     let reminder = match real_claude_version() {
         "2.1.330" => NO_VISIBLE_OUTPUT.to_owned(),
-        "2.1.331" | "2.1.332" | "2.1.335" | "2.1.336" | "2.1.337" => {
+        "2.1.331" | "2.1.332" | "2.1.335" | "2.1.336" | "2.1.337" | "2.1.341" => {
             format!("<system-reminder>\n{NO_VISIBLE_OUTPUT}\n</system-reminder>")
         }
         version => panic!("no visible-output wire expectation for {version}"),

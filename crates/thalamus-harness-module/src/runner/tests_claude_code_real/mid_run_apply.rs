@@ -129,7 +129,7 @@ impl Surface {
 /// A suffix edit leaves the settled prefix in place, so the active run keeps its
 /// generation. A prefix flush between runs gives the pending plan a reconcile point.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.337 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs the pinned Claude Code in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_leaves_a_plan_pending_after_an_inside_run_edit() {
     let step = prepare(
         "cc-mid-run-plan-suffix",
@@ -375,7 +375,7 @@ impl ReadyStep {
 /// Stop the apply at its durable write, then shut down the rig before the stand-in
 /// answers the step. Recovery must render exactly the bytes due before shutdown.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.337 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs the pinned Claude Code in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_resumes_the_same_request_after_a_mid_run_plan_write() {
     restart_during_held_answer("cc-mid-run-plan-restart", PlanChange::Refresh).await;
 }
@@ -383,7 +383,7 @@ async fn real_claude_code_resumes_the_same_request_after_a_mid_run_plan_write() 
 /// Hold and restart the same compacted step without a pending plan, to isolate what
 /// resuming the compaction view itself does to the request.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.337 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs the pinned Claude Code in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_resumes_the_same_compacted_request_without_a_plan_change() {
     restart_during_held_answer("cc-mid-run-plan-restart-control", PlanChange::Keep).await;
 }
@@ -481,7 +481,7 @@ async fn restart_during_held_answer(label: &str, plan_change: PlanChange) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.337 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+#[ignore = "needs the pinned Claude Code in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_applies_a_plan_mid_run_at_a_history_cut() {
     let step = prepare(
         "cc-mid-run-plan-cut",
