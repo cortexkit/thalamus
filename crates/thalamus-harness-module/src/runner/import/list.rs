@@ -160,6 +160,11 @@ impl Page {
 
 type Cursor<'a> = Option<(u64, &'a str)>;
 
+/// The title the import listing shows for a chat, from its stored title or, when that
+/// cleans to nothing, its first user message: one leading `<!-- … -->` comment removed
+/// (OpenCode 2 chats migrated from OpenCode 1 keep their whole first prompt as the title,
+/// behind such a comment), the first non-empty line trimmed, and at most 80 characters,
+/// ending in `…` when cut. `None` when nothing is left.
 fn clean_title(text: &str) -> Option<String> {
     const LIMIT: usize = 80;
 
