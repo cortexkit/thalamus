@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { copyFile, mkdtemp, readFile, rm } from "node:fs/promises";
+import { copyFile, mkdir, mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -8,10 +8,15 @@ import { pathToFileURL } from "node:url";
 async function privateExtension(t) {
   const dir = await mkdtemp(join(tmpdir(), "pi-kit-auth-"));
   t.after(() => rm(dir, { recursive: true, force: true }));
-  const extension = join(dir, "index.mjs");
+  // The rig's layout: the package under auth/@cortexkit/, its state files in auth/kit-state/.
+  const pkg = join(dir, "auth", "@cortexkit", "pi-anthropic-auth");
+  const state = join(dir, "auth", "kit-state");
+  await mkdir(pkg, { recursive: true });
+  await mkdir(state, { recursive: true });
+  const extension = join(pkg, "index.mjs");
   await copyFile(new URL("./pi-plan-notes-auth.mjs", import.meta.url), extension);
   const { default: standIn } = await import(pathToFileURL(extension).href);
-  return { dir, standIn };
+  return { pkg, state, standIn };
 }
 
 test("reports only plan-note support and inserts the listed system messages at their anchors", async (t) => {
@@ -19,8 +24,7 @@ test("reports only plan-note support and inserts the listed system messages at t
   const routing = Symbol.for("cortexkit.routing");
   let beforeProviderRequest;
   standIn({ on(name, handler) {
-    assert.equal(name, "before_provider_request");
-    beforeProviderRequest = handler;
+    if (name === "before_provider_request") beforeProviderRequest = handler;
   }, getCommands: () => [] });
 
   const reported = [];
@@ -64,10 +68,10 @@ test("reports only plan-note support and inserts the listed system messages at t
 });
 
 test("records the observed Pi commands without adding them to the model request", async (t) => {
-  const { dir, standIn } = await privateExtension(t);
+  const { pkg, state, standIn } = await privateExtension(t);
   let hook;
   standIn({
-    on: (_, handler) => { hook = handler; },
+    on: (name, handler) => { if (name === "before_provider_request") hook = handler; },
     getCommands: () => [{ name: "review-status", description: "host menu only" }],
   });
   const payload = { model: "script-4", messages: [] };
@@ -75,7 +79,9 @@ test("records the observed Pi commands without adding them to the model request"
     model: { provider: "conformance", id: "script-4" },
     sessionManager: { getSessionId: () => "session-4" },
   }), undefined);
-  const observed = JSON.parse(await readFile(join(dir, "session-4.commands.json"), "utf8"));
+  const observed = JSON.parse(await readFile(join(state, "session-4.commands.json"), "utf8"));
   assert.deepEqual(observed, [{ name: "review-status" }]);
+  // Nothing lands in the package, whose content is part of the hosted Pi's revision.
+  await assert.rejects(readFile(join(pkg, "session-4.commands.json"), "utf8"), { code: "ENOENT" });
   assert.deepEqual(payload, { model: "script-4", messages: [] });
 });

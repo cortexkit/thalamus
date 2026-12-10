@@ -136,7 +136,7 @@ jobs:
         run: |
           npm ci --ignore-scripts --no-audit --no-fund --prefix pi-extension/thalamus
           npm run --prefix pi-extension/thalamus typecheck
-          node --test pi-extension/thalamus/test/*.test.ts probes/pi-step-cost/*.test.mjs
+          node --test pi-extension/thalamus/test/*.test.ts probes/pi-step-cost/*.test.mjs probes/harness-llm-runner-conformance/tests/support/*.test.mjs
 
       - name: OpenCode 2 plugin type check and unit tests
         if: ${{ !cancelled() }}

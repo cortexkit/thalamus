@@ -11,6 +11,9 @@ use serde_json::{json, Value};
 use super::rig::{error, json_file, private_dir};
 
 const AUTH_FIXTURE: &str = "home/auth/@cortexkit/pi-anthropic-auth";
+// The stand-in's prompt and command-menu files, kept outside the package: its content
+// is part of a hosted Pi's launch revision (see pi-plan-notes-auth.mjs).
+const AUTH_STATE: &str = "home/auth/kit-state";
 const MESSAGES_PROVIDER: &str = "conformance-messages";
 
 pub(super) fn native_adopt_case(case: &str) -> bool {
@@ -103,7 +106,7 @@ pub(super) fn list_native_head(
     if let Some(prompt) = prompt {
         // The native extension takes the prompt once Pi has attached. The kit's
         // held provider call, not a timer, keeps the active adoption case in flight.
-        std::fs::write(root.join(AUTH_FIXTURE).join(format!("{name}.turn")), prompt)
+        std::fs::write(root.join(AUTH_STATE).join(format!("{name}.turn")), prompt)
             .map_err(error)?;
     }
     let output = Command::new(harness)
@@ -152,7 +155,7 @@ pub fn runner_commands(root: &Path, name: &str) -> Result<Vec<String>, HarnessEr
         })
         .ok_or_else(|| error("recorded Pi session has no native id"))?;
     let file = root
-        .join(AUTH_FIXTURE)
+        .join(AUTH_STATE)
         .join(format!("{native}.commands.json"));
     let raw = std::fs::read(&file).map_err(|why| {
         error(format!(
@@ -461,6 +464,7 @@ fn stage_build(root: &Path, repo: &Path, address: &str, commit: &str) -> Result<
     let auth = root.join(AUTH_FIXTURE);
     let user_agent = root.join("home/.pi/agent");
     private_dir(&auth)?;
+    private_dir(&root.join(AUTH_STATE))?;
     private_dir(&user_agent)?;
     json_file(
         &user_agent.join("settings.json"),

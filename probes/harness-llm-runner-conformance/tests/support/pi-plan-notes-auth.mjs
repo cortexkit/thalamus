@@ -2,6 +2,11 @@
 import { existsSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 
 const routing = Symbol.for("cortexkit.routing");
+// The rig's files for this stand-in (a staged prompt, the observed command menu) live
+// beside the package, not in it. Thalamus digests the anthropic-auth package's content
+// into a hosted Pi's launch revision, and an idle Pi whose revision changed is stopped,
+// so a file written into the package would stop the idle Pi between two steps.
+const state = new URL("../../kit-state/", import.meta.url);
 
 function textOf(content) {
   if (typeof content === "string") return content;
@@ -14,7 +19,7 @@ export default function planNotesAuthStandIn(pi) {
   pi.on("session_start", (_event, { sessionManager }) => {
     const session = sessionManager.getSessionId();
     if (!/^[A-Za-z0-9_-]+$/.test(session)) return;
-    const turn = new URL(`${session}.turn`, import.meta.url);
+    const turn = new URL(`${session}.turn`, state);
     if (!existsSync(turn)) return;
     // The holder runs Pi without an interactive terminal. Submit the staged prompt
     // through Pi itself after the extension attaches and installs the plan's tools.
@@ -33,8 +38,8 @@ export default function planNotesAuthStandIn(pi) {
     // At the model boundary Pi has installed the commands for the session. Capture
     // the native menu in the test harness instead of reconstructing it from the plan.
     if (/^[A-Za-z0-9_-]+$/.test(session)) {
-      const menu = new URL(`${session}.commands.json`, import.meta.url);
-      const next = new URL(`${session}.commands.next`, import.meta.url);
+      const menu = new URL(`${session}.commands.json`, state);
+      const next = new URL(`${session}.commands.next`, state);
       writeFileSync(next, JSON.stringify(pi.getCommands().map(({ name }) => ({ name }))));
       renameSync(next, menu);
     }
