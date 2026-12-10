@@ -4,6 +4,7 @@
 use super::*;
 use cortexkit_role_tool_provider::{CALL_YIELD_V1, HELD_REPLY_V1, TOOL_RESULT_V1_CAPABILITY};
 use std::{path::Path, sync::atomic::Ordering};
+use subc_client_rs::CatalogEntry;
 use subc_protocol::{BindIdentity, ErrorBody, RouteTarget};
 use tokio::time::timeout;
 
@@ -48,12 +49,18 @@ pub(super) async fn execution_modes(
 
 type CatalogSnapshot = Option<Result<Value, Outcome>>;
 
+pub(super) fn kept_catalog(modules: Vec<CatalogEntry>) -> Value {
+    // Newer daemons also list installed modules that aren't running; older ones omit
+    // state and list only running modules.
+    project_catalog(modules.into_iter().filter(CatalogEntry::is_running))
+}
+
 /// The part of the daemon catalog the module reads: each module's id, the capabilities it
 /// provides, its role names, and each tool provider's tool names and execution modes.
 /// Everything else in an entry, tool schemas above all, is dropped before the snapshot is
 /// cached, so the cache holds a few kilobytes instead of every provider's parsed schemas.
 /// Each entry is converted on its own, so only one module's schemas are parsed at a time.
-pub(super) fn kept_catalog<T: serde::Serialize>(modules: Vec<T>) -> Value {
+pub(super) fn project_catalog(modules: impl IntoIterator<Item = impl serde::Serialize>) -> Value {
     let kept: Vec<Value> = modules
         .into_iter()
         .filter_map(|module| serde_json::to_value(module).ok())

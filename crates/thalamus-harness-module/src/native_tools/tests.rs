@@ -631,7 +631,7 @@ fn cached_catalog_drops_schemas_and_reads_the_same() {
         {"module_id": "prefrontal", "roles": [{"role": "management_surface"}]},
         {"module_id": "broken"},
     ]);
-    let kept = subc_route::kept_catalog(whole.as_array().unwrap().clone());
+    let kept = subc_route::project_catalog(whole.as_array().unwrap());
     let whole = json!({"modules": whole});
     let text = kept.to_string();
     assert!(
@@ -662,6 +662,54 @@ fn cached_catalog_drops_schemas_and_reads_the_same() {
     assert_eq!(
         subc_route::provider_modules(&roles).unwrap(),
         subc_route::provider_modules(&whole_roles).unwrap()
+    );
+}
+
+#[test]
+fn cached_catalog_excludes_non_running_providers() {
+    let entry = |module_id: &str| {
+        json!({
+            "module_id": module_id,
+            "control_ops": [],
+            "capabilities": {"provides": ["tool-result/v1", "system-text-default/v1"], "requires": []},
+            "roles": [{
+                "role": "tool_provider",
+                "identity_scope": [],
+                "concurrency": "module_managed",
+                "emits_push": false,
+                "sub_supervises": false,
+                "tools": [{"name": "read", "execution_mode": "pure", "schema": {"type": "object"}}],
+            }],
+        })
+    };
+    let mut running = entry("running-provider");
+    running["state"] = json!("running");
+    let legacy = entry("legacy-provider");
+    let mut stopped = entry("stopped-provider");
+    stopped["state"] = json!("stopped");
+    let catalog: subc_client_rs::CatalogList = serde_json::from_value(json!({
+        "generation": 1,
+        "modules": [running, legacy, stopped],
+    }))
+    .unwrap();
+    let kept = subc_route::kept_catalog(catalog.modules);
+    let expected = ["running-provider", "legacy-provider"];
+
+    assert_eq!(subc_route::provider_modules(&kept).unwrap(), expected);
+    assert_eq!(
+        subc_route::system_text_default_providers(&kept).unwrap(),
+        expected
+    );
+    assert_eq!(
+        subc_route::providers_of(&kept, "tool-result/v1").unwrap(),
+        expected
+    );
+    assert_eq!(
+        subc_route::declared_execution_modes(&kept)
+            .into_iter()
+            .map(|(module, _, _)| module)
+            .collect::<Vec<_>>(),
+        expected
     );
 }
 
