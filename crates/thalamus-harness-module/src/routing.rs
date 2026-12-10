@@ -584,11 +584,12 @@ pub(crate) struct Selection {
     /// earlier, which expired before it started ([`admission_id`]).
     pub expired: bool,
     /// When to ask again, in seconds after this answer: routing's `retry_after_s` (or the
-    /// same as a float, `retry_after_secs`), else a hold's `until_ms` counted from the
-    /// answer.
+    /// same as a float, `retry_after_secs`), else a hold's `until_ms` or routing's
+    /// `reset_at_ms` counted from the answer.
     pub retry_after_secs: Option<f64>,
-    /// Routing's absolute reset in Unix milliseconds: `reset_at_ms` (also read as
-    /// `resets_at_ms`) and nothing synthesized by the relay.
+    /// Routing's absolute time to ask again in Unix milliseconds: `reset_at_ms` (also read
+    /// as `resets_at_ms`) and nothing synthesized by the relay. Routing may have picked it
+    /// as its own recheck, so it is never the provider's reset.
     pub resets_at_ms: Option<u64>,
     /// The usage limit routing's quota refusal named (`detail.limit_window`): an open
     /// string the run error carries on as it came.
@@ -820,13 +821,16 @@ impl Selection {
 
 /// The times a routing refusal's `detail` names, as [`Selection`] keeps them, the answer
 /// having arrived at `now_ms`. The two members mean different things to a caller:
-/// `retry_after_secs` is a relative delay, while `resets_at_ms` is the absolute reset
-/// time. The selection keeps both; the plugin reply prefers the reset. A hold's `until_ms`
-/// says when to ask again. Without an explicit delay, it becomes the wait from this
-/// answer to that time, rounded up to whole seconds and never below zero. It never
-/// stands for the account's reset. A value that isn't a finite, non-negative number is
-/// left out.
+/// `retry_after_secs` is a relative delay, while `resets_at_ms` is routing's absolute time
+/// to ask again. The selection keeps both; the plugin reply prefers the absolute time.
+/// Without an explicit delay, a hold's `until_ms`, else `reset_at_ms`, becomes the wait
+/// from this answer to that time, rounded up to whole seconds and never below zero.
+/// Neither stands for the provider's reset: routing may have picked either as its own
+/// recheck. A value that isn't a finite, non-negative number is left out.
 fn refusal_timing(detail: &Value, now_ms: u64) -> (Option<f64>, Option<u64>) {
+    let resets_at_ms = ["reset_at_ms", "resets_at_ms"]
+        .iter()
+        .find_map(|name| detail[*name].as_u64());
     let retry_after_secs = detail["retry_after_s"]
         .as_u64()
         .map(|secs| secs as f64)
@@ -838,12 +842,9 @@ fn refusal_timing(detail: &Value, now_ms: u64) -> (Option<f64>, Option<u64>) {
         })
         .filter(|secs| secs.is_finite() && *secs >= 0.0)
         .or_else(|| {
-            let until = detail["until_ms"].as_u64()?;
+            let until = detail["until_ms"].as_u64().or(resets_at_ms)?;
             Some(until.saturating_sub(now_ms).div_ceil(1000) as f64)
         });
-    let resets_at_ms = ["reset_at_ms", "resets_at_ms"]
-        .iter()
-        .find_map(|name| detail[*name].as_u64());
     (retry_after_secs, resets_at_ms)
 }
 
@@ -856,13 +857,16 @@ fn refusal_timing(detail: &Value, now_ms: u64) -> (Option<f64>, Option<u64>) {
 /// memory only, until the run's admissions are released.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum AccountEvent {
-    /// Routing refused the request an account, with its code verbatim and the times
-    /// its refusal named.
+    /// Routing refused the request an account, with its code verbatim and how long to wait
+    /// before asking again.
     Refused {
         code: String,
         provider_code: &'static str,
+        /// Routing's wait: its `retry_after_s`, else its `until_ms` or `reset_at_ms` counted
+        /// from the answer. Routing's times say when to ask again, which can be its own
+        /// recheck rather than the provider's reset, so none of them is the run error's
+        /// `resets_at_ms`: readers word that one as the limit's reset.
         retry_after_secs: Option<f64>,
-        resets_at_ms: Option<u64>,
         /// The usage limit routing's refusal named (`detail.limit_window`), copied onto
         /// the run error as it came.
         limit_window: Option<String>,
@@ -950,14 +954,13 @@ impl AccountEvent {
                     code,
                     provider_code,
                     retry_after_secs,
-                    resets_at_ms,
                     limit_window,
                     ..
                 } => (
                     *provider_code,
                     Some(code.clone()),
                     *retry_after_secs,
-                    *resets_at_ms,
+                    None,
                     None,
                     limit_window.clone(),
                 ),
@@ -1478,8 +1481,7 @@ impl Relay {
                 {
                     Some(AccountEvent::Capacity(pause))
                 } else {
-                    let (retry_after_secs, resets_at_ms) =
-                        selection.refusal_times(waits_for_capacity);
+                    let (retry_after_secs, _) = selection.refusal_times(waits_for_capacity);
                     let provider_code = if code == AUTH_REQUIRED {
                         AUTH_REQUIRED
                     } else {
@@ -1489,8 +1491,13 @@ impl Relay {
                         code: code.clone(),
                         provider_code,
                         retry_after_secs,
-                        resets_at_ms,
-                        limit_window: selection.limit_window.clone(),
+                        // The contract names the window only on an account limit; routing
+                        // also sends it on quota refusals that map to another code
+                        // (`pin_unavailable`, `no_route`), where it stays out.
+                        limit_window: selection.limit_window.clone().filter(|_| {
+                            provider_code
+                                == cortexkit_role_llm_runner::errors::provider_codes::ACCOUNT_LIMIT_EXHAUSTED
+                        }),
                         withheld,
                     })
                 }

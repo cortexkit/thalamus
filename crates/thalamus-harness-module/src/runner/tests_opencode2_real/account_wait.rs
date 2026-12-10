@@ -252,16 +252,17 @@ async fn real_opencode2_refused_request_that_then_fails_keeps_the_hosts_error() 
 }
 
 /// Routing refuses the request an account, and the plugin asked to be told: it gets the
-/// refusal with the contract's code, routing's own code and the reset time, and sends
-/// nothing. The model is never asked, and the run ends as an account wait built from
-/// routing's answer, never from the text the plugin failed its request with. The head
-/// says the same.
+/// refusal with the contract's code, routing's own code and routing's time to ask again,
+/// and sends nothing. The model is never asked, and the run ends as an account wait built
+/// from routing's answer, never from the text the plugin failed its request with: its
+/// wait is routing's, and routing's time is not the provider's reset, so the run error
+/// carries no `resets_at_ms`. The head says the same.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_refusal_told_to_the_plugin_sends_nothing_and_ends_as_an_account_wait() {
     let (rig, fake, folder) = routed_rig_asking("real-opencode2-refusal-told", true, false).await;
     *fake.answer.lock().unwrap() = Err(json!({"code": "account_pool_exhausted",
-        "detail": {"reset_at_ms": RESETS_AT}}));
+        "detail": {"retry_after_s": 90, "reset_at_ms": RESETS_AT}}));
     let binding = rig.binding("ses_waitrefused01");
     let status = rig
         .turn(&binding, send("WITHHELD_TURN now.", "told", true))
@@ -272,7 +273,7 @@ async fn real_opencode2_a_refusal_told_to_the_plugin_sends_nothing_and_ends_as_a
         json!({"class": "transient",
             "message": "the account's usage limit is reached; continue the work once it resets",
             "provider_code": "account_limit_exhausted",
-            "routing_code": "account_pool_exhausted", "resets_at_ms": RESETS_AT}),
+            "routing_code": "account_pool_exhausted", "retry_after_secs": 90.0}),
         "{status}"
     );
     let seen = seen(&folder);
@@ -296,7 +297,7 @@ async fn real_opencode2_a_refusal_told_to_the_plugin_sends_nothing_and_ends_as_a
     let head = rig.call(&binding, "session.head", json!({})).await;
     assert_eq!(
         head["last_run_error"],
-        json!({"class": "transient", "resets_at_ms": RESETS_AT,
+        json!({"class": "transient", "retry_after_secs": 90.0,
             "provider_code": "account_limit_exhausted"}),
         "the head names another ending than the run's own status: {head}, after {status}"
     );

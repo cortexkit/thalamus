@@ -773,10 +773,12 @@ async fn read_end(
 
 /// A run whose request routing refused an account, and which the host then failed for
 /// want of one, ends with routing's answer as its error, never the host's text: the
-/// mapped code, routing's code verbatim, the times routing named and the usage limit it
-/// named. `run.status` and the head say the same, from the same record. Nothing of the
-/// host's error is left in it. With `THALAMUS_RECORD_DIR` set (a folder relative to the
-/// repository root), both bodies are written there for readers to decode.
+/// mapped code, routing's code verbatim, routing's wait and the usage limit it named.
+/// Routing's `reset_at_ms` is when to ask again, which can be its own recheck, so it is
+/// not the run error's `resets_at_ms`. `run.status` and the head say the same, from the
+/// same record. Nothing of the host's error is left in it. With `THALAMUS_RECORD_DIR` set
+/// (a folder relative to the repository root), both bodies are written there for readers
+/// to decode.
 #[tokio::test]
 async fn a_withheld_refusal_builds_the_runs_error_from_routings_answer() {
     let (f, binding, session, fake) = started(false).await;
@@ -802,16 +804,14 @@ async fn a_withheld_refusal_builds_the_runs_error_from_routings_answer() {
         json!({"class": "transient",
             "message": "the account's usage limit is reached; continue the work once it resets",
             "provider_code": "account_limit_exhausted", "retry_after_secs": 120.0,
-            "resets_at_ms": 4_102_444_800_000u64, "routing_code": "account_pool_exhausted",
-            "limit_window": "seven_day"})
+            "routing_code": "account_pool_exhausted", "limit_window": "seven_day"})
     );
     let (status, head) = read_end(&f, &binding, &ended.run_id).await;
     assert_eq!(status["error"], error, "{status}");
     assert_eq!(
         head["last_run_error"],
         json!({"class": "transient", "retry_after_secs": 120.0,
-            "resets_at_ms": 4_102_444_800_000u64, "provider_code": "account_limit_exhausted",
-            "limit_window": "seven_day"}),
+            "provider_code": "account_limit_exhausted", "limit_window": "seven_day"}),
         "{head}"
     );
     if let Some(dir) = std::env::var_os("THALAMUS_RECORD_DIR") {
@@ -860,13 +860,29 @@ async fn refusals_and_unreachable_routing_build_errors_only_when_withheld() {
                 "routing_code": "route_state_unavailable", "retry_after_secs": 60.0}),
         ),
         // A hold names when to ask again, counted from the answer (the runner's clock is
-        // 60 s before FAILED_AT when routing answers); the account's reset stays apart.
+        // 60 s before FAILED_AT when routing answers). Routing's `reset_at_ms` is its own
+        // time to ask again, not the provider's reset, so the run error doesn't carry it.
         (
             json!({"code": "account_hold", "detail": {"until_ms": FAILED_AT - 29_500,
                 "reset_at_ms": 4_102_444_800_000u64}}),
             json!({"class": "transient", "provider_code": "account_limit_exhausted",
-                "routing_code": "account_hold", "retry_after_secs": 31.0,
-                "resets_at_ms": 4_102_444_800_000u64}),
+                "routing_code": "account_hold", "retry_after_secs": 31.0}),
+        ),
+        // Routing naming only its time to ask again: that becomes the wait. The usage
+        // limit it names goes on the account limit.
+        (
+            json!({"code": "account_pool_exhausted", "detail": {"reset_at_ms": FAILED_AT - 45_000,
+                "limit_window": "seven_day"}}),
+            json!({"class": "transient", "provider_code": "account_limit_exhausted",
+                "routing_code": "account_pool_exhausted", "retry_after_secs": 15.0,
+                "limit_window": "seven_day"}),
+        ),
+        // A quota refusal that maps to another code keeps the window out of the run error.
+        (
+            json!({"code": "pin_unavailable", "detail": {"reason": "quota_exhausted",
+                "limit_window": "five_hour", "retry_after_s": 60}}),
+            json!({"class": "permanent", "provider_code": "account_selection_final",
+                "routing_code": "pin_unavailable", "retry_after_secs": 60.0}),
         ),
         // Unreachable: the fake answers a refusal naming no code as a call nothing answered.
         (
@@ -897,7 +913,13 @@ async fn refusals_and_unreachable_routing_build_errors_only_when_withheld() {
             for (key, value) in expected.as_object().unwrap() {
                 assert_eq!(&error[key], value, "{refusal}: {key}: {error}");
             }
-            for absent in ["status", "retry_after_secs", "resets_at_ms", "routing_code"] {
+            for absent in [
+                "status",
+                "retry_after_secs",
+                "resets_at_ms",
+                "routing_code",
+                "limit_window",
+            ] {
                 if expected.get(absent).is_none() {
                     assert!(error.get(absent).is_none(), "{refusal}: {absent}: {error}");
                 }

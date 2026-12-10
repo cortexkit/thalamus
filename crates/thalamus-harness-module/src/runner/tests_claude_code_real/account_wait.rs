@@ -82,10 +82,11 @@ fn assert_account_error(status: &Value, expected: &Value) {
 }
 
 /// Three runs of one session, each refused an account by routing: the pool exhausted
-/// with a reset time, a selection routing can't make now with a time to ask again, and a
+/// with a time to ask again, a selection routing can't make now with a wait, and a
 /// refusal waiting can't change. Each ends `error` with the code the contract's table
-/// maps routing's code to, routing's code and the times it named; no request reached the
-/// model. The head carries the same code and times.
+/// maps routing's code to, routing's code and its wait (never routing's time as the
+/// provider's reset); no request reached the model. The head carries the same code and
+/// wait.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_runs_refused_an_account_end_with_routings_answer() {
@@ -96,9 +97,12 @@ async fn real_claude_code_runs_refused_an_account_end_with_routings_answer() {
     let cases = [
         (
             "limit-with-reset",
-            json!({"code": "account_pool_exhausted", "detail": {"reset_at_ms": resets_at_ms}}),
+            // Routing's `reset_at_ms` is its time to ask again, not the provider's reset:
+            // the run error keeps routing's wait and leaves the reset out.
+            json!({"code": "account_pool_exhausted",
+                "detail": {"retry_after_s": 90, "reset_at_ms": resets_at_ms}}),
             json!({"class": "transient", "provider_code": "account_limit_exhausted",
-                "routing_code": "account_pool_exhausted", "resets_at_ms": resets_at_ms}),
+                "routing_code": "account_pool_exhausted", "retry_after_secs": 90.0}),
         ),
         (
             "selection-refused-with-retry",

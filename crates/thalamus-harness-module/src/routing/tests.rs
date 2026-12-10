@@ -4409,8 +4409,9 @@ fn routing_codes_map_to_run_error_codes_as_the_contract_table_says() {
 }
 
 /// The run error each account event builds: our own sentence, never another's text; the
-/// contract's class for its code; routing's code only for a refusal; each time routing or
-/// the limit named in its own member, and none it didn't name; and the usage limit a
+/// contract's class for its code; routing's code only for a refusal; a refusal's wait as
+/// `retry_after_secs` and never as a reset, since routing's times say when to ask again;
+/// a limit's reset as the limit named it, and none it didn't name; and the usage limit a
 /// refusal or a limit named, as `limit_window`.
 #[test]
 fn each_account_event_builds_its_run_error() {
@@ -4420,22 +4421,19 @@ fn each_account_event_builds_its_run_error() {
             code: "account_pool_exhausted".into(),
             provider_code: "account_limit_exhausted",
             retry_after_secs: Some(120.0),
-            resets_at_ms: Some(4_102_444_800_000),
             limit_window: Some("seven_day".into()),
             withheld: true,
         }),
         json!({"class": "transient",
             "message": "the account's usage limit is reached; continue the work once it resets",
             "provider_code": "account_limit_exhausted", "retry_after_secs": 120.0,
-            "resets_at_ms": 4_102_444_800_000u64, "routing_code": "account_pool_exhausted",
-            "limit_window": "seven_day"})
+            "routing_code": "account_pool_exhausted", "limit_window": "seven_day"})
     );
     assert_eq!(
         error(AccountEvent::Refused {
             code: "account_selection_unavailable".into(),
             provider_code: "account_selection_refused",
             retry_after_secs: Some(30.0),
-            resets_at_ms: None,
             limit_window: None,
             withheld: true,
         }),
@@ -4449,7 +4447,6 @@ fn each_account_event_builds_its_run_error() {
             code: "route_state_unavailable".into(),
             provider_code: "account_selection_final",
             retry_after_secs: Some(60.0),
-            resets_at_ms: None,
             limit_window: None,
             withheld: true,
         }),
@@ -4480,7 +4477,6 @@ fn each_account_event_builds_its_run_error() {
             code: "auth_required".into(),
             provider_code: "auth_required",
             retry_after_secs: None,
-            resets_at_ms: None,
             limit_window: None,
             withheld: true,
         }),
@@ -4512,10 +4508,10 @@ fn each_account_event_builds_its_run_error() {
 }
 
 /// The times a refusal names are read under either spelling, each kept in its own member:
-/// when to ask again in seconds, the account's reset as a time of day. A hold's `until_ms`
-/// is when to ask again, counted in whole seconds from the answer and rounded up, never
-/// the account's reset; a `retry_after_s` beside it wins. Values that aren't finite,
-/// non-negative numbers are left out.
+/// when to ask again in seconds, and routing's time to ask again as a time of day. A
+/// hold's `until_ms`, else `reset_at_ms`, becomes the wait when no delay is named, counted
+/// in whole seconds from the answer and rounded up; a `retry_after_s` beside it wins.
+/// Values that aren't finite, non-negative numbers are left out.
 #[test]
 fn refusal_timing_reads_each_spelling_into_its_own_member() {
     assert_eq!(
@@ -4548,10 +4544,15 @@ fn refusal_timing_reads_each_spelling_into_its_own_member() {
         refusal_timing(&json!({"until_ms": 50}), 100),
         (Some(0.0), None)
     );
-    // A hold that names the account's reset too sets both members.
+    // A hold that names routing's time too sets both members; `until_ms` gives the wait.
     assert_eq!(
         refusal_timing(&json!({"until_ms": 5_100, "reset_at_ms": 9_000}), 100),
         (Some(5.0), Some(9_000))
+    );
+    // Only routing's time: the wait counts to it (8_900 ms rounds up to 9 s).
+    assert_eq!(
+        refusal_timing(&json!({"reset_at_ms": 9_000}), 100),
+        (Some(9.0), Some(9_000))
     );
     assert_eq!(
         refusal_timing(&json!({"until_ms": 5_100, "retry_after_s": 2}), 100),
@@ -4598,7 +4599,6 @@ async fn account_events_build_a_run_error_only_when_they_explain_its_end() {
             code: "account_pool_exhausted".into(),
             provider_code: "account_limit_exhausted",
             retry_after_secs: Some(30.0),
-            resets_at_ms: Some(9_000),
             limit_window: Some("seven_day".into()),
             withheld: true,
         })
@@ -4614,7 +4614,6 @@ async fn account_events_build_a_run_error_only_when_they_explain_its_end() {
             code: "account_hold".into(),
             provider_code: "account_limit_exhausted",
             retry_after_secs: Some(5.0),
-            resets_at_ms: None,
             limit_window: None,
             withheld: true,
         })
@@ -4644,7 +4643,6 @@ async fn account_events_build_a_run_error_only_when_they_explain_its_end() {
             code: "auth_required".into(),
             provider_code: "auth_required",
             retry_after_secs: None,
-            resets_at_ms: None,
             limit_window: None,
             withheld: true,
         })
