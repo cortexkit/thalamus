@@ -22,7 +22,7 @@ type Hook = (event: unknown, ctx: unknown) => unknown;
 
 const safe = () => ({ compaction: { enabled: false }, cacheWarming: "off" });
 const testPiVersion = manifest.devDependencies["@earendil-works/pi-coding-agent"];
-const defaultPiVersion = "1.9.0";
+const defaultPiVersion = "1.9.1";
 // A launch token as the Pi heads module makes one.
 const LAUNCH = "ab".repeat(32);
 const HOLDER = { link: { origin: "http://127.0.0.1:4555", token: randomBytes(32).toString("hex") } };
@@ -122,7 +122,7 @@ async function refused(f: ReturnType<typeof fixture>, reason: RegExp) {
 }
 
 test("supported_versions_attach_with_project_metadata_and_the_launch_token_without_persona", async () => {
-  assert.deepEqual(SUPPORTED_VERSIONS, new Set(["1.6.0", "1.6.1", "1.7.0", "1.8.0", defaultPiVersion]));
+  assert.deepEqual(SUPPORTED_VERSIONS, new Set(["1.6.0", "1.6.1", "1.7.0", "1.8.0", "1.9.0", defaultPiVersion]));
   for (const version of SUPPORTED_VERSIONS) {
     const f = fixture({ version });
     await Promise.all([f.start(), f.start()]);
