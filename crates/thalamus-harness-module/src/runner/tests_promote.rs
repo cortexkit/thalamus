@@ -1075,6 +1075,10 @@ async fn pi_defers_without_an_idle_host_and_schedules_a_bounded_follow_up() {
         "deferral must wake the sweep"
     );
 
+    // Finish the event pruning queued when the session was admitted. A sweep
+    // skips a session while a background prune batch holds its lock.
+    f.runner.start_event_prune().await;
+
     let observed = f.host.observations.load(Ordering::SeqCst);
     f.runner.sweep().await;
     assert!(f.host.observations.load(Ordering::SeqCst) > observed);
