@@ -305,9 +305,10 @@ async fn real_opencode2_a_refusal_told_to_the_plugin_sends_nothing_and_ends_as_a
 }
 
 /// Routing chooses the account; the provider answers 429 and the plugin reports the
-/// account `exhausted` for the run's held admission, with its reset time. The run ends
-/// on that 429, and its error says the account's usage limit is reached, with the
-/// report's reset time, never OpenCode's rate-limit text. The head says the same.
+/// account `exhausted` for the run's held admission, with its reset time and its `5h`
+/// window. The run ends on that 429, and its error says the account's usage limit is
+/// reached, with the report's reset time and the window as `five_hour`, never OpenCode's
+/// rate-limit text. The head says the same.
 /// The head's daemon stamp also reaches the declaring router on the account question.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
@@ -327,7 +328,8 @@ async fn real_opencode2_run_ending_on_a_reported_limit_ends_as_an_account_wait()
         status["error"],
         json!({"class": "transient",
             "message": "the account's usage limit is reached; continue the work once it resets",
-            "provider_code": "account_limit_exhausted", "resets_at_ms": RESETS_AT}),
+            "provider_code": "account_limit_exhausted", "resets_at_ms": RESETS_AT,
+            "limit_window": "five_hour"}),
         "{status}"
     );
     let seen = seen(&folder);
@@ -339,7 +341,7 @@ async fn real_opencode2_run_ending_on_a_reported_limit_ends_as_an_account_wait()
     assert_eq!(
         head["last_run_error"],
         json!({"class": "transient", "resets_at_ms": RESETS_AT,
-            "provider_code": "account_limit_exhausted"}),
+            "provider_code": "account_limit_exhausted", "limit_window": "five_hour"}),
         "{head}"
     );
     let send_status = rig
