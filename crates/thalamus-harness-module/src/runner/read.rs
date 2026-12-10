@@ -510,6 +510,13 @@ pub(crate) fn host_error(error: &Value) -> RunError {
         if code.is_some() {
             run.provider_detail_code = Some(name.to_owned());
         }
+        if code == Some(cortexkit_role_llm_runner::errors::provider_codes::ACCOUNT_LIMIT_EXHAUSTED)
+        {
+            run.limit_window = error["data"]["response_body"]
+                .as_str()
+                .and_then(opencode_go_limit_window)
+                .map(str::to_owned);
+        }
         run
     };
     run.status = error["data"]["status"]
@@ -519,6 +526,27 @@ pub(crate) fn host_error(error: &Value) -> RunError {
         .as_u64()
         .map(|wait| wait as f64 / 1000.0);
     run
+}
+
+/// The usage limit an OpenCode Go refusal names: OpenCode Console's error body
+/// `{"error":{"type":"GoUsageLimitError",…},"metadata":{"limitName":…}}`, which OpenCode 2
+/// keeps as the session error's `response.body` (its `goLimit` in
+/// `core/src/session/to-session-error.ts` reads the same member for its message). Only the
+/// three names Console uses are mapped (`5 hour`, `weekly` and `monthly`, to `five_hour`,
+/// `seven_day` and `monthly`); any other body or name gives none, which readers take as
+/// an unknown window.
+fn opencode_go_limit_window(body: &str) -> Option<&'static str> {
+    use cortexkit_role_llm_runner::run::limit_windows;
+    let body: Value = serde_json::from_str(body).ok()?;
+    if body["error"]["type"] != "GoUsageLimitError" {
+        return None;
+    }
+    match body["metadata"]["limitName"].as_str()? {
+        "5 hour" => Some(limit_windows::FIVE_HOUR),
+        "weekly" => Some(limit_windows::SEVEN_DAY),
+        "monthly" => Some(limit_windows::MONTHLY),
+        _ => None,
+    }
 }
 
 /// The error type OpenCode 2 gives a turn whose plugin hook threw: no status, no response
@@ -3144,7 +3172,8 @@ mod loop_tests {
 
     /// An OpenCode 2 error reaches a run's error with the class readers decide a retry on,
     /// the contract's provider code where it names one, the provider's message, HTTP
-    /// status and requested wait, and OpenCode's own type as the finer diagnostic.
+    /// status and requested wait, and OpenCode's own type as the finer diagnostic; an
+    /// OpenCode Go limit also names its window when Console's body does.
     #[test]
     fn opencode2_errors_get_their_retry_class_and_contract_code() {
         let failed = |error: Value| {
@@ -3171,6 +3200,29 @@ mod loop_tests {
             limit.provider_detail_code.as_deref(),
             Some("provider.go-limit")
         );
+        assert_eq!(limit.limit_window, None, "no body names no window");
+        // OpenCode Console's Go refusal names its limit; OpenCode 2 keeps the body.
+        let go = |name: &str| {
+            let body = json!({"type":"error","error":{"type":"GoUsageLimitError",
+                "message":"Subscription quota exceeded. You can continue using free models."},
+                "metadata":{"workspace":"wrk_fixture","limitName":name}});
+            failed(
+                json!({"type":"provider.go-limit","message":"Go limit","status":429,
+                "response":{"body":body.to_string()}}),
+            )
+            .limit_window
+        };
+        assert_eq!(go("5 hour").as_deref(), Some("five_hour"));
+        assert_eq!(go("weekly").as_deref(), Some("seven_day"));
+        assert_eq!(go("monthly").as_deref(), Some("monthly"));
+        assert_eq!(go("daily"), None, "a name Console doesn't use");
+        // Only an account limit carries a window, whatever its body says.
+        let rate = failed(
+            json!({"type":"provider.rate-limit","message":"slow","status":429,
+            "response":{"body":json!({"error":{"type":"GoUsageLimitError"},
+                "metadata":{"limitName":"weekly"}}).to_string()}}),
+        );
+        assert_eq!(rate.limit_window, None);
         let filtered = failed(json!({"type":"provider.content-filter","message":"blocked"}));
         assert_eq!(filtered.class, "permanent");
         assert_eq!(filtered.provider_code, "content_filter");
