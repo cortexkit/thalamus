@@ -344,6 +344,30 @@ impl Receipts {
         receipt_record(&self.store, id)
     }
 
+    /// Which of `ids` are still in flight to a host: handed to it, or given an unknown
+    /// outcome. Only each delivery's state is read, by its key, so a caller with thousands
+    /// of settled deliveries reads full receipts ([`Self::record`]) only for the few still
+    /// in flight. An id left out is settled or unknown here; one included can still read
+    /// as nothing through [`Self::record`] when its session is being moved.
+    pub fn in_flight_among<'a>(
+        &self,
+        ids: impl IntoIterator<Item = &'a str>,
+    ) -> Result<std::collections::BTreeSet<String>> {
+        read_committed(&self.store, |connection| {
+            let mut query = connection.prepare_cached(
+                "SELECT 1 FROM harness_delivery WHERE id = ?1 \
+                 AND state IN ('handed_to_host', 'outcome_unknown')",
+            )?;
+            let mut found = std::collections::BTreeSet::new();
+            for id in ids {
+                if query.exists([id])? {
+                    found.insert(id.to_owned());
+                }
+            }
+            Ok(found)
+        })
+    }
+
     /// Which of `message_ids` a landed receipt of `session` names as the host message it
     /// landed as, under host encoding `encoding`. Each is looked up through the index of
     /// deliveries by the message they wrote (`harness_delivery_message`), so the cost

@@ -1096,6 +1096,18 @@ impl Tx<'_> {
     pub(crate) fn live_sends<T: DeserializeOwned>(&self) -> rusqlite::Result<Vec<T>> {
         self.record_rows("SELECT record FROM harness_runner_send WHERE session_ref=?1 AND json_extract(record,'$.lineage')=(SELECT json_extract(record,'$.lineage') FROM harness_runner_session WHERE session_ref=?1) AND json_extract(record,'$.state')='accepted' AND (COALESCE(json_extract(record,'$.delivered.as'),'pending')='pending' OR json_extract(record,'$.reconcile_deadline_ms') IS NOT NULL) ORDER BY seq",Kind::Send)
     }
+    /// Every send's id and delivery id, oldest first, without decoding the send records:
+    /// a session that has run for months holds thousands, and a caller after the few still
+    /// in flight looks their deliveries up first
+    /// ([`thalamus_harness::ledger::Receipts::in_flight_among`]).
+    pub(crate) fn send_deliveries(&self) -> rusqlite::Result<Vec<(String, String)>> {
+        let mut query = self.tx.prepare_cached(
+            "SELECT json_extract(record,'$.send_id'), json_extract(record,'$.delivery_id') \
+             FROM harness_runner_send WHERE session_ref=?1 ORDER BY seq",
+        )?;
+        let rows = query.query_map([self.session_ref], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect()
+    }
     /// The oldest live send with an unsettled interrupt target. A held turn can have
     /// any number of queued sends, so use the live-send index and project just one ID,
     /// without decoding the queue's records into Rust.

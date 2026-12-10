@@ -528,3 +528,38 @@ async fn held_ends_a_parked_steer_whose_turn_ended_starts_its_own_run() {
     f.observe(&key()).await;
     assert_eq!(held_by_host(&f, "parked steer"), (1, 0), "delivered twice");
 }
+
+/// Ending a held host's runs visits every session it held. A session with nothing in
+/// flight is passed over without decoding its finished runs or reading its settled
+/// receipts: a session that has run for months holds thousands of each, and reading them
+/// all held the store writer for up to a second per session when the shared server was
+/// replaced. A finished run whose record can't be decoded proves the first (decoding it
+/// would fail the pass); the ledger's count of receipt reads proves the second.
+#[tokio::test]
+async fn held_ends_pass_over_a_session_with_nothing_in_flight_without_decoding_its_history() {
+    let f = held_fixture();
+    f.call(&owner(), "session.send", send("done prompt", "done"))
+        .await
+        .unwrap();
+    f.handover_finished(&key()).await;
+    f.observe(&key()).await;
+    f.host.answer(&f.host.only(), "done");
+    f.observe(&key()).await;
+    let finished = stored_send(&f, "done");
+    assert_eq!(run(&f, &finished.run_id).state, "completed");
+    let conn = rusqlite::Connection::open(f._dir.path().join("store.db")).unwrap();
+    conn.execute(
+        "UPDATE harness_runner_run SET record='not a run record' WHERE session_ref=?1",
+        [key()],
+    )
+    .unwrap();
+    thalamus_harness::test_support::take_ledger_receipt_reads();
+
+    let ended = end_through(&f, false).await;
+
+    assert!(ended.is_empty(), "{ended:?}");
+    assert_eq!(
+        thalamus_harness::test_support::take_ledger_receipt_reads(),
+        0
+    );
+}

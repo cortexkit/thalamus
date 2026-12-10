@@ -330,6 +330,18 @@ impl Runner {
                 if shared.is_some_and(|host| !host.runs(session)) {
                     return Ok(ended);
                 }
+                // The loops below change only a run still pending or active and a send this
+                // stop withdrew or never handed over. A session that has run for months can
+                // hold thousands of finished runs and sends, and decoding them all here held
+                // the store writer for up to a second per session when a shared server was
+                // replaced. So a session with none of those is passed over after one indexed
+                // read.
+                if withdrawn.is_empty()
+                    && !stopping_for_update
+                    && tx.live_runs::<serde_json::Value>()?.is_empty()
+                {
+                    return Ok(ended);
+                }
                 let mut proven = BTreeSet::new();
                 if let Some(ledger) = &ledger {
                     for id in withdrawn {
@@ -450,9 +462,17 @@ impl Runner {
         let Some(native) = session.host.as_ref().map(|host| host.id.0.clone()) else {
             return Ok(withdrawn);
         };
-        let sends: Vec<SendRecord> = self.store.snapshot(session_ref, |tx| tx.sends())?;
-        for send in sends {
-            let id = DeliveryId(send.delivery_id.clone());
+        let sends = self
+            .store
+            .snapshot(session_ref, |tx| tx.send_deliveries())?;
+        let in_flight = self
+            .receipts
+            .in_flight_among(sends.iter().map(|(_, delivery)| delivery.as_str()))?;
+        for (send_id, delivery_id) in sends {
+            if !in_flight.contains(&delivery_id) {
+                continue;
+            }
+            let id = DeliveryId(delivery_id.clone());
             let Some(receipt) = self.receipts.record(&id)? else {
                 continue;
             };
@@ -468,18 +488,18 @@ impl Runner {
             };
             match next.withdraw_unstored(&native, &ids.message_id.0).await {
                 Ok(PromptDisposition::Withdrawn) => {
-                    tracing::info!(target: "runner", session_ref, send = %send.send_id,
+                    tracing::info!(target: "runner", session_ref, send = %send_id,
                         "a prompt the ended host never took in was withdrawn; its send is handed over again");
-                    withdrawn.insert(send.delivery_id);
+                    withdrawn.insert(delivery_id);
                 }
                 Ok(PromptDisposition::Stored) => {
-                    tracing::info!(target: "runner", session_ref, send = %send.send_id,
+                    tracing::info!(target: "runner", session_ref, send = %send_id,
                         "the next host holds a prompt the ended host was handed; its receipt lands");
                     self.land_from_history(&id, ids)?;
                 }
                 Ok(PromptDisposition::Unknown) => {}
                 Err(error) => {
-                    tracing::warn!(target: "runner", session_ref, send = %send.send_id, %error,
+                    tracing::warn!(target: "runner", session_ref, send = %send_id, %error,
                         "whether the ended host took a prompt in can't be told; its outcome is unknown");
                 }
             }
@@ -531,7 +551,8 @@ impl Runner {
     /// Every delivery of `session_ref`'s sends that is still in flight to a host that has
     /// ended, but for those in `withdrawn` (which provably never reached it), gets an
     /// unknown outcome. Answers the delivery ids whose outcome is unknown now, those
-    /// already so included.
+    /// already so included. Each delivery's state is looked up first, so a session with
+    /// thousands of settled deliveries holds the ledger only for the few still in flight.
     fn settle_handed(
         &self,
         session_ref: &str,
@@ -541,24 +562,36 @@ impl Runner {
             contract::DeliveryId,
             ledger::{ReceiptState, Timestamp},
         };
-        let sends: Vec<SendRecord> = self.store.snapshot(session_ref, |tx| tx.sends())?;
+        let sends = self
+            .store
+            .snapshot(session_ref, |tx| tx.send_deliveries())?;
+        let in_flight = self.receipts.in_flight_among(
+            sends
+                .iter()
+                .map(|(_, delivery)| delivery.as_str())
+                .filter(|delivery| !withdrawn.contains(*delivery)),
+        )?;
+        if in_flight.is_empty() {
+            return Ok(BTreeSet::new());
+        }
         let mut ledger = self.ledger.lock().map_err(|_| "ledger mutex poisoned")?;
         let mut unknown = BTreeSet::new();
-        for send in sends {
-            if withdrawn.contains(&send.delivery_id) {
-                continue;
-            }
-            let id = DeliveryId(send.delivery_id.clone());
+        // In the order the sends came.
+        for (_, delivery_id) in sends
+            .into_iter()
+            .filter(|(_, delivery)| in_flight.contains(delivery))
+        {
+            let id = DeliveryId(delivery_id.clone());
             let Some(receipt) = ledger.record(&id)? else {
                 continue;
             };
             match receipt.state {
                 ReceiptState::HandedToHost => {
                     ledger.transition(&id, ReceiptState::OutcomeUnknown, Timestamp(self.now()))?;
-                    unknown.insert(send.delivery_id);
+                    unknown.insert(delivery_id);
                 }
                 ReceiptState::OutcomeUnknown => {
-                    unknown.insert(send.delivery_id);
+                    unknown.insert(delivery_id);
                 }
                 _ => {}
             }
