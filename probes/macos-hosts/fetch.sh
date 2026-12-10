@@ -50,7 +50,7 @@ OC_ARCHIVE="opencode-cli-darwin-arm64-$OC_VERSION.tgz"
 mkdir -p "$BUNDLE"
 BUNDLE=$(cd "$BUNDLE" && pwd)
 NODE_VERSION=24.11.1
-PI_VERSION=1.9.0
+PI_VERSION=1.9.1
 PI_ARCHIVE="pi-$PI_VERSION-dependencies.tar.gz"
 CC_INTEGRITY='sha512-SVQmG05M7G/Lrbr3qUXDQXaV6+jEHudR9rSdsGjM0/zBjbZJh/mC812DwT3rHCA8rGlPC+HLfTwbvqmNQWNJZw=='
 

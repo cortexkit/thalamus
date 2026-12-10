@@ -104,7 +104,7 @@ Each server runs with a private home, configuration, data and temporary folder, 
 
 Pi runs headless, one process per session. Listed heads start with the module and are kept running; a head that exits is started again after one second, waiting longer each time while starts keep failing, up to a minute. When your deployment configures hosted heads, the module also starts Pi on demand for new sessions, up to `pi.sessions_max` at once, and stops an on-demand Pi after `pi.idle_stop_minutes` without work. The next message starts it again on the same session journal.
 
-Hosted heads use Pi 1.9.0, and also accept 1.8.0, 1.7.0, 1.6.1 and 1.6.0 for rollback.
+Hosted heads use Pi 1.9.1, with 1.9.0 for rollback, and still accept 1.8.0, 1.7.0, 1.6.1 and 1.6.0.
 
 ### Claude Code
 
@@ -116,7 +116,7 @@ Claude Code sessions stop on every module restart and start again on their sessi
 
 All three harnesses run on Linux, macOS and Windows, but the published releases don't include Windows builds yet: on Windows, `ck setup` reports the release as incomplete. On Linux and macOS the module can also reconnect to an upgraded daemon in place, keeping its hosts and sessions, unless its settings changed.
 
-On Windows, the module keeps each harness process and everything it starts in a Windows Job Object, so closing the job ends them even if the module exits. Claude Code runs as its native Windows executable, and OpenCode 2 as its Windows build. Pi runs through `node.exe` and Pi's npm package (`dist\bundle\cli.js`), and needs Node 22.19 or newer for Pi 1.9.0. The vault connection the harnesses use is a named pipe on Windows instead of a socket.
+On Windows, the module keeps each harness process and everything it starts in a Windows Job Object, so closing the job ends them even if the module exits. Claude Code runs as its native Windows executable, and OpenCode 2 as its Windows build. Pi runs through `node.exe` and Pi's npm package (`dist\bundle\cli.js`), and needs Node 22.19 or newer for Pi 1.9.1. The vault connection the harnesses use is a named pipe on Windows instead of a socket.
 
 ## Security
 
