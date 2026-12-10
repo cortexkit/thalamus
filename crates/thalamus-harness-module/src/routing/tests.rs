@@ -4410,7 +4410,8 @@ fn routing_codes_map_to_run_error_codes_as_the_contract_table_says() {
 
 /// The run error each account event builds: our own sentence, never another's text; the
 /// contract's class for its code; routing's code only for a refusal; each time routing or
-/// the limit named in its own member, and none it didn't name.
+/// the limit named in its own member, and none it didn't name; and the usage limit a
+/// refusal or a limit named, as `limit_window`.
 #[test]
 fn each_account_event_builds_its_run_error() {
     let error = |event: AccountEvent| serde_json::to_value(event.run_error()).unwrap();
@@ -4420,12 +4421,14 @@ fn each_account_event_builds_its_run_error() {
             provider_code: "account_limit_exhausted",
             retry_after_secs: Some(120.0),
             resets_at_ms: Some(4_102_444_800_000),
+            limit_window: Some("seven_day".into()),
             withheld: true,
         }),
         json!({"class": "transient",
             "message": "the account's usage limit is reached; continue the work once it resets",
             "provider_code": "account_limit_exhausted", "retry_after_secs": 120.0,
-            "resets_at_ms": 4_102_444_800_000u64, "routing_code": "account_pool_exhausted"})
+            "resets_at_ms": 4_102_444_800_000u64, "routing_code": "account_pool_exhausted",
+            "limit_window": "seven_day"})
     );
     assert_eq!(
         error(AccountEvent::Refused {
@@ -4433,6 +4436,7 @@ fn each_account_event_builds_its_run_error() {
             provider_code: "account_selection_refused",
             retry_after_secs: Some(30.0),
             resets_at_ms: None,
+            limit_window: None,
             withheld: true,
         }),
         json!({"class": "transient",
@@ -4446,6 +4450,7 @@ fn each_account_event_builds_its_run_error() {
             provider_code: "account_selection_final",
             retry_after_secs: Some(60.0),
             resets_at_ms: None,
+            limit_window: None,
             withheld: true,
         }),
         json!({"class": "permanent",
@@ -4476,6 +4481,7 @@ fn each_account_event_builds_its_run_error() {
             provider_code: "auth_required",
             retry_after_secs: None,
             resets_at_ms: None,
+            limit_window: None,
             withheld: true,
         }),
         json!({"class": "auth_required",
@@ -4486,15 +4492,18 @@ fn each_account_event_builds_its_run_error() {
         error(AccountEvent::Limit {
             resets_at_ms: Some(9_000),
             status: Some(429),
+            limit_window: Some("five_hour"),
         }),
         json!({"class": "transient",
             "message": "the account's usage limit is reached; continue the work once it resets",
-            "provider_code": "account_limit_exhausted", "status": 429, "resets_at_ms": 9_000})
+            "provider_code": "account_limit_exhausted", "status": 429, "resets_at_ms": 9_000,
+            "limit_window": "five_hour"})
     );
     assert_eq!(
         error(AccountEvent::Limit {
             resets_at_ms: None,
             status: None,
+            limit_window: None,
         }),
         json!({"class": "transient",
             "message": "the account's usage limit is reached; continue the work once it resets",
@@ -4574,9 +4583,8 @@ async fn account_events_build_a_run_error_only_when_they_explain_its_end() {
             selection.admission
         }
     };
-    *fake.answer.lock().unwrap() = Err(
-        json!({"code": "account_pool_exhausted", "detail": {"reset_at_ms": 9_000, "retry_after_s": 30}}),
-    );
+    *fake.answer.lock().unwrap() = Err(json!({"code": "account_pool_exhausted",
+            "detail": {"reset_at_ms": 9_000, "retry_after_s": 30, "limit_window": "seven_day"}}));
     ask(false).await;
     assert_eq!(
         relay.account_wait("s", "r"),
@@ -4591,6 +4599,7 @@ async fn account_events_build_a_run_error_only_when_they_explain_its_end() {
             provider_code: "account_limit_exhausted",
             retry_after_secs: Some(30.0),
             resets_at_ms: Some(9_000),
+            limit_window: Some("seven_day".into()),
             withheld: true,
         })
     );
@@ -4606,6 +4615,7 @@ async fn account_events_build_a_run_error_only_when_they_explain_its_end() {
             provider_code: "account_limit_exhausted",
             retry_after_secs: Some(5.0),
             resets_at_ms: None,
+            limit_window: None,
             withheld: true,
         })
     );
@@ -4635,6 +4645,7 @@ async fn account_events_build_a_run_error_only_when_they_explain_its_end() {
             provider_code: "auth_required",
             retry_after_secs: None,
             resets_at_ms: None,
+            limit_window: None,
             withheld: true,
         })
     );
@@ -4687,6 +4698,7 @@ async fn a_usage_limit_builds_the_run_error_with_the_time_it_carried() {
         Some(AccountEvent::Limit {
             resets_at_ms: Some(9_000),
             status: Some(429),
+            limit_window: Some("five_hour"),
         })
     );
     relay.report(
@@ -4699,6 +4711,7 @@ async fn a_usage_limit_builds_the_run_error_with_the_time_it_carried() {
         Some(AccountEvent::Limit {
             resets_at_ms: None,
             status: None,
+            limit_window: Some("seven_day"),
         })
     );
     relay.answered("s", "r");
@@ -4712,7 +4725,7 @@ async fn a_usage_limit_builds_the_run_error_with_the_time_it_carried() {
                 method: None,
                 provider: None,
             },
-            limit_window: None,
+            limit_window: Some("credit"),
             resets_at: Some((7_000, ResetSource::Header)),
             headers: BTreeMap::new(),
         },
@@ -4722,6 +4735,7 @@ async fn a_usage_limit_builds_the_run_error_with_the_time_it_carried() {
         Some(AccountEvent::Limit {
             resets_at_ms: Some(7_000),
             status: Some(429),
+            limit_window: Some("credit"),
         })
     );
 }

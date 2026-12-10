@@ -590,6 +590,9 @@ pub(crate) struct Selection {
     /// Routing's absolute reset in Unix milliseconds: `reset_at_ms` (also read as
     /// `resets_at_ms`) and nothing synthesized by the relay.
     pub resets_at_ms: Option<u64>,
+    /// The usage limit routing's quota refusal named (`detail.limit_window`): an open
+    /// string the run error carries on as it came.
+    pub limit_window: Option<String>,
     /// Routing refused the request because it doesn't know the provider id it was asked
     /// about (`invalid_request` naming `provider`): it weighed no account at all. An
     /// auth plugin is told no refusal for it ([`Self::refusal`]).
@@ -712,6 +715,7 @@ impl Selection {
             capacity: None,
             retry_after_secs: None,
             resets_at_ms: None,
+            limit_window: None,
             unknown_provider: false,
             expired: false,
             selection_wait: None,
@@ -859,6 +863,9 @@ pub(crate) enum AccountEvent {
         provider_code: &'static str,
         retry_after_secs: Option<f64>,
         resets_at_ms: Option<u64>,
+        /// The usage limit routing's refusal named (`detail.limit_window`), copied onto
+        /// the run error as it came.
+        limit_window: Option<String>,
         /// The module kept the request from being sent. When it didn't (a host plugin
         /// that, given no account, sends on one of its own), whatever ends the run
         /// afterwards is not this refusal's doing.
@@ -878,6 +885,9 @@ pub(crate) enum AccountEvent {
     Limit {
         resets_at_ms: Option<u64>,
         status: Option<u16>,
+        /// The usage limit the report or the refusal's headers named, in the run error's
+        /// names (`five_hour`, `seven_day`, `credit`); none when they named none.
+        limit_window: Option<&'static str>,
     },
 }
 
@@ -934,46 +944,60 @@ impl AccountEvent {
     pub(crate) fn run_error(&self) -> cortexkit_role_llm_runner::run::RunError {
         use cortexkit_role_llm_runner::errors::provider_codes as codes;
         use cortexkit_role_llm_runner::run::RunError;
-        let (provider_code, routing_code, retry_after_secs, resets_at_ms, status) = match self {
-            Self::Refused {
-                code,
-                provider_code,
-                retry_after_secs,
-                resets_at_ms,
-                ..
-            } => (
-                *provider_code,
-                Some(code.clone()),
-                *retry_after_secs,
-                *resets_at_ms,
-                None,
-            ),
-            Self::Capacity(pause) => (
-                codes::CONCURRENCY_FULL,
-                Some("no_route".into()),
-                None,
-                Some(pause.resets_at_ms),
-                None,
-            ),
-            Self::Unreachable { .. } => (codes::ACCOUNT_SELECTION_REFUSED, None, None, None, None),
-            Self::Selection(_) => (
-                codes::ACCOUNT_SELECTION_REFUSED,
-                Some(SELECTION_UNAVAILABLE.to_owned()),
-                None,
-                None,
-                None,
-            ),
-            Self::Limit {
-                resets_at_ms,
-                status,
-            } => (
-                codes::ACCOUNT_LIMIT_EXHAUSTED,
-                None,
-                None,
-                *resets_at_ms,
-                *status,
-            ),
-        };
+        let (provider_code, routing_code, retry_after_secs, resets_at_ms, status, limit_window) =
+            match self {
+                Self::Refused {
+                    code,
+                    provider_code,
+                    retry_after_secs,
+                    resets_at_ms,
+                    limit_window,
+                    ..
+                } => (
+                    *provider_code,
+                    Some(code.clone()),
+                    *retry_after_secs,
+                    *resets_at_ms,
+                    None,
+                    limit_window.clone(),
+                ),
+                Self::Capacity(pause) => (
+                    codes::CONCURRENCY_FULL,
+                    Some("no_route".into()),
+                    None,
+                    Some(pause.resets_at_ms),
+                    None,
+                    None,
+                ),
+                Self::Unreachable { .. } => (
+                    codes::ACCOUNT_SELECTION_REFUSED,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
+                Self::Selection(_) => (
+                    codes::ACCOUNT_SELECTION_REFUSED,
+                    Some(SELECTION_UNAVAILABLE.to_owned()),
+                    None,
+                    None,
+                    None,
+                    None,
+                ),
+                Self::Limit {
+                    resets_at_ms,
+                    status,
+                    limit_window,
+                } => (
+                    codes::ACCOUNT_LIMIT_EXHAUSTED,
+                    None,
+                    None,
+                    *resets_at_ms,
+                    *status,
+                    limit_window.map(str::to_owned),
+                ),
+            };
         let (class, message) = match provider_code {
             codes::CONCURRENCY_FULL => (
                 "transient",
@@ -1000,6 +1024,7 @@ impl AccountEvent {
         error.retry_after_secs = retry_after_secs;
         error.resets_at_ms = resets_at_ms;
         error.status = status;
+        error.limit_window = limit_window;
         if let Some(code) = routing_code {
             error = error.with_routing_code(code);
         }
@@ -1465,6 +1490,7 @@ impl Relay {
                         provider_code,
                         retry_after_secs,
                         resets_at_ms,
+                        limit_window: selection.limit_window.clone(),
                         withheld,
                     })
                 }
@@ -1798,6 +1824,16 @@ impl Relay {
                 .map(str::to_owned),
             _ => None,
         };
+        // Carried onto the run error as routing sent it, but only when it passes the same
+        // token check as the refusal reason above (`usable_provider_code`: 1-64 lowercase
+        // letters, digits, `.`, `_` or `-`); anything else is dropped as malformed.
+        let limit_window = match &result {
+            Ok(Err(AccountForError::Refused(error))) => error["detail"]["limit_window"]
+                .as_str()
+                .filter(|window| usable_provider_code(window))
+                .map(str::to_owned),
+            _ => None,
+        };
         // Routing's answer for a provider id it doesn't know. Logged as a warning each
         // time: every such line is a provider name this relay should have sent under its
         // catalog id (`Runner::admit_selection` does that for the run's own model), and
@@ -2045,6 +2081,7 @@ impl Relay {
             capacity,
             retry_after_secs,
             resets_at_ms,
+            limit_window,
             unknown_provider,
             expired,
             selection_wait: None,
@@ -2452,6 +2489,7 @@ impl Relay {
                         status: report["status"]
                             .as_u64()
                             .and_then(|status| u16::try_from(status).ok()),
+                        limit_window: Some(limit_window),
                     }),
                 );
                 tracing::info!(target: "routing", session_ref = session,
@@ -2626,6 +2664,7 @@ impl Relay {
             Some(AccountEvent::Limit {
                 resets_at_ms: limit.resets_at.map(|(at_ms, _)| at_ms),
                 status: Some(429),
+                limit_window: limit.limit_window,
             }),
         );
         self.store_starts();

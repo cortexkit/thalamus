@@ -1089,6 +1089,9 @@ fn last_run_error(run: &RunMeta) -> Option<cortexkit_role_llm_runner::read::Last
     if let Some(resets_at_ms) = error.resets_at_ms {
         head = head.with_resets_at_ms(resets_at_ms);
     }
+    if let Some(window) = error.limit_window {
+        head = head.with_limit_window(window);
+    }
     Some(head)
 }
 

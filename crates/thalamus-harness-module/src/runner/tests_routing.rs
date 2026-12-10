@@ -773,8 +773,10 @@ async fn read_end(
 
 /// A run whose request routing refused an account, and which the host then failed for
 /// want of one, ends with routing's answer as its error, never the host's text: the
-/// mapped code, routing's code verbatim and the times routing named. `run.status` and the
-/// head say the same, from the same record. Nothing of the host's error is left in it.
+/// mapped code, routing's code verbatim, the times routing named and the usage limit it
+/// named. `run.status` and the head say the same, from the same record. Nothing of the
+/// host's error is left in it. With `THALAMUS_RECORD_DIR` set (a folder relative to the
+/// repository root), both bodies are written there for readers to decode.
 #[tokio::test]
 async fn a_withheld_refusal_builds_the_runs_error_from_routings_answer() {
     let (f, binding, session, fake) = started(false).await;
@@ -783,7 +785,8 @@ async fn a_withheld_refusal_builds_the_runs_error_from_routings_answer() {
         &fake,
         &session,
         json!({"code": "account_pool_exhausted",
-            "detail": {"retry_after_s": 120, "reset_at_ms": 4_102_444_800_000u64}}),
+            "detail": {"retry_after_s": 120, "reset_at_ms": 4_102_444_800_000u64,
+                "limit_window": "seven_day"}}),
         true,
     )
     .await;
@@ -799,16 +802,27 @@ async fn a_withheld_refusal_builds_the_runs_error_from_routings_answer() {
         json!({"class": "transient",
             "message": "the account's usage limit is reached; continue the work once it resets",
             "provider_code": "account_limit_exhausted", "retry_after_secs": 120.0,
-            "resets_at_ms": 4_102_444_800_000u64, "routing_code": "account_pool_exhausted"})
+            "resets_at_ms": 4_102_444_800_000u64, "routing_code": "account_pool_exhausted",
+            "limit_window": "seven_day"})
     );
     let (status, head) = read_end(&f, &binding, &ended.run_id).await;
     assert_eq!(status["error"], error, "{status}");
     assert_eq!(
         head["last_run_error"],
         json!({"class": "transient", "retry_after_secs": 120.0,
-            "resets_at_ms": 4_102_444_800_000u64, "provider_code": "account_limit_exhausted"}),
+            "resets_at_ms": 4_102_444_800_000u64, "provider_code": "account_limit_exhausted",
+            "limit_window": "seven_day"}),
         "{head}"
     );
+    if let Some(dir) = std::env::var_os("THALAMUS_RECORD_DIR") {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, body) in [("run-status.json", &status), ("session-head.json", &head)] {
+            std::fs::write(dir.join(name), serde_json::to_vec_pretty(body).unwrap()).unwrap();
+        }
+    }
     // The run held no admission, so routing hears nothing of it.
     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     assert!(
@@ -1576,11 +1590,16 @@ async fn a_reported_limit_builds_the_error_without_adding_backoff() {
         error,
         json!({"class": "transient",
             "message": "the account's usage limit is reached; continue the work once it resets",
-            "provider_code": "account_limit_exhausted", "resets_at_ms": FAILED_AT + 30_000})
+            "provider_code": "account_limit_exhausted", "resets_at_ms": FAILED_AT + 30_000,
+            "limit_window": "five_hour"})
     );
     let (_, head) = read_end(&f, &binding, &ended.run_id).await;
     assert_eq!(
         head["last_run_error"]["provider_code"], "account_limit_exhausted",
+        "{head}"
+    );
+    assert_eq!(
+        head["last_run_error"]["limit_window"], "five_hour",
         "{head}"
     );
     let o = observed(&fake, 3).await;
