@@ -5,7 +5,7 @@
 //! A session's OpenCode 2 id comes from the runner's session record.
 use cortexkit_role_harness::HarnessError;
 use cortexkit_role_llm_runner_conformance::{Reply, RunnerRoute};
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use serde_json::{json, Value};
 use std::{
     collections::BTreeMap,
@@ -14,6 +14,8 @@ use std::{
 use thalamus_harness_module::process_identity::ProcessIdentity;
 use thalamus_harness_opencode::v2::Client;
 use thalamus_holder::proxy::ProxyGrant;
+
+use super::host::Host;
 
 fn error(e: impl std::fmt::Display) -> HarnessError {
     HarnessError::new(e.to_string())
@@ -40,7 +42,10 @@ pub fn bound_name(session: &str) -> String {
 }
 
 pub fn session(root: &Path, name: &str) -> Result<Value, HarnessError> {
-    let reference = session_ref(name)?;
+    session_for_ref(root, &session_ref(name)?)
+}
+
+fn session_for_ref(root: &Path, reference: &str) -> Result<Value, HarnessError> {
     let conn = Connection::open_with_flags(
         root.join("data/cortexkit/thalamus-harness/store.db"),
         OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -57,9 +62,13 @@ pub fn session(root: &Path, name: &str) -> Result<Value, HarnessError> {
 }
 
 pub fn session_ref(name: &str) -> Result<String, HarnessError> {
+    session_ref_for_host(name, Host::selected())
+}
+
+fn session_ref_for_host(name: &str, host: Host) -> Result<String, HarnessError> {
     let name = bound_name(name);
     let binding = thalamus_harness_module::runner::Binding {
-        identity: subc_protocol::BindIdentity::new(harness(), &name),
+        identity: subc_protocol::BindIdentity::new(host.harness(), &name),
         principal: None,
         stamp: None,
         role_versions: None,
@@ -1037,7 +1046,10 @@ fn retention_queue_hold_is_session_local_and_released_without_store_writes() {
 /// numbered them: the send's id and its record as stored. A send is there once the module
 /// accepted it, before anything reaches the host. A store not yet created holds none.
 pub fn sends(root: &Path, name: &str) -> Result<Vec<(String, Value)>, HarnessError> {
-    let reference = session_reference(name)?;
+    sends_for_ref(root, &session_reference(name)?)
+}
+
+fn sends_for_ref(root: &Path, reference: &str) -> Result<Vec<(String, Value)>, HarnessError> {
     let path = root.join("data/cortexkit/thalamus-harness/store.db");
     if !path.exists() {
         return Ok(Vec::new());
@@ -1088,48 +1100,257 @@ fn message_text(message: &Value) -> String {
         .join("\n")
 }
 
+/// A Claude Code or Pi message's content is either text or a list of typed blocks.
+pub(super) fn content_text(content: &Value) -> String {
+    match content {
+        Value::String(text) => text.clone(),
+        Value::Array(blocks) => blocks
+            .iter()
+            .filter(|block| block["type"] == "text")
+            .filter_map(|block| block["text"].as_str())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
+    }
+}
+
 /// Every notice a module sent into kit session `name`, as the stores keep it: each send
 /// in the module's store whose record names its sender and carries the `notice` mark, with
 /// that sender and the notice's text. The text is the send's prompt while the module still
-/// keeps it (until the host holds the message), else the text of the messages OpenCode 2
-/// stored for that send's delivery. Nothing here is read from a runner reply.
+/// keeps it, else the text the selected host stored for that send's delivery in its
+/// native history. Nothing here is read from a runner reply.
 pub async fn provider_notices(
     root: &Path,
     name: &str,
+    selected: Host,
     grants: &ReadGrants,
 ) -> Result<Vec<Value>, HarnessError> {
-    let notices: Vec<(String, Value)> = sends(root, name)?
+    let reference = session_ref_for_host(name, selected)?;
+    let notices: Vec<(String, Value)> = sends_for_ref(root, &reference)?
         .into_iter()
         .filter(|(_, record)| record["sender"].is_string() && record["marks"]["notice"] == true)
         .collect();
-    if notices.is_empty() {
-        return Ok(Vec::new());
-    }
-    // A session the host doesn't hold yet has no stored messages to read.
-    let stored = match host(root, name, grants).await {
-        Ok((client, native)) => messages(&client, &native).await?,
-        Err(_) => Vec::new(),
+    let missing: Vec<&str> = notices
+        .iter()
+        .filter(|(_, record)| !record["prompt"].is_string())
+        .filter_map(|(_, record)| record["delivery_id"].as_str())
+        .collect();
+    let stored = if missing.is_empty() {
+        BTreeMap::new()
+    } else {
+        match selected {
+            Host::OpenCode2 => match host(root, name, grants).await {
+                Ok((client, native)) => {
+                    opencode_notice_texts(&messages(&client, &native).await?, &missing)
+                }
+                Err(_) => BTreeMap::new(),
+            },
+            Host::ClaudeCode => super::claude_code::delivered_notice_texts(
+                root,
+                &session_for_ref(root, &reference)?,
+                &missing,
+            )?,
+            Host::Pi => super::pi::delivered_notice_texts(
+                root,
+                &session_for_ref(root, &reference)?,
+                &missing,
+            )?,
+        }
     };
     Ok(notices
         .into_iter()
         .map(|(send_id, record)| {
-            let text = match record["prompt"].as_str() {
-                Some(prompt) => prompt.to_owned(),
-                None => stored
-                    .iter()
-                    .filter(|message| {
-                        record["delivery_id"].is_string()
-                            && message["metadata"][DELIVERY_KEY]["delivery_id"]
-                                == record["delivery_id"]
-                    })
-                    .map(message_text)
-                    .collect::<Vec<_>>()
-                    .join("\n"),
-            };
+            let text = record["prompt"]
+                .as_str()
+                .or_else(|| {
+                    stored
+                        .get(record["delivery_id"].as_str()?)
+                        .map(String::as_str)
+                })
+                .unwrap_or_default();
             json!({"send_id": send_id, "sender": record["sender"],
                 "notice": record["marks"]["notice"], "text": text})
         })
         .collect())
+}
+
+fn opencode_notice_texts(messages: &[Value], deliveries: &[&str]) -> BTreeMap<String, String> {
+    deliveries
+        .iter()
+        .map(|&id| {
+            let text = messages
+                .iter()
+                .filter(|message| message["metadata"][DELIVERY_KEY]["delivery_id"] == id)
+                .map(message_text)
+                .collect::<Vec<_>>()
+                .join("\n");
+            (id.to_owned(), text)
+        })
+        .collect()
+}
+
+/// The native message id named by the ledger receipt for this exact delivery.
+pub(super) fn delivery_message_ids(
+    root: &Path,
+    deliveries: &[&str],
+) -> Result<BTreeMap<String, String>, HarnessError> {
+    let conn = Connection::open_with_flags(
+        root.join("data/cortexkit/thalamus-harness/store.db"),
+        OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .map_err(error)?;
+    let mut statement = conn
+        .prepare("SELECT json_extract(receipt, '$.host_metadata.message_id') FROM harness_delivery WHERE id=?1")
+        .map_err(error)?;
+    let mut result = BTreeMap::new();
+    for &id in deliveries {
+        if let Some(mid) = statement
+            .query_row([id], |row| row.get::<_, Option<String>>(0))
+            .optional()
+            .map_err(error)?
+            .flatten()
+        {
+            result.insert(id.to_owned(), mid);
+        }
+    }
+    Ok(result)
+}
+
+#[cfg(test)]
+mod provider_notice_tests {
+    use super::*;
+
+    const SESSION: &str = "cf-call_yield_stop_never_withdraws-1";
+    const DELIVERY: &str = "llmr:notice:join";
+    const TEXT: &str = "Late result for call msg_4/tool_5\nDone.";
+
+    fn store(root: &Path, host: Host, session: Value) -> Connection {
+        let path = root.join("data/cortexkit/thalamus-harness/store.db");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE harness_runner_session (session_ref TEXT PRIMARY KEY, record TEXT);
+             CREATE TABLE harness_runner_send (session_ref TEXT, seq INTEGER, send_id TEXT, record TEXT);
+             CREATE TABLE harness_delivery (id TEXT PRIMARY KEY, receipt TEXT);",
+        )
+        .unwrap();
+        let reference = session_ref_for_host(SESSION, host).unwrap();
+        conn.execute(
+            "INSERT INTO harness_runner_session VALUES (?1, ?2)",
+            [&reference, &session.to_string()],
+        )
+        .unwrap();
+        for (index, send_id, delivery, prompt, notice) in [
+            (1, "late-result", DELIVERY, None, true),
+            (
+                2,
+                "queued",
+                "llmr:queued:join",
+                Some("Still in the store."),
+                true,
+            ),
+            (3, "plain", "llmr:plain:join", Some("Not a notice."), false),
+            (4, "not-landed", "llmr:missing:join", None, true),
+        ] {
+            conn.execute(
+                "INSERT INTO harness_runner_send VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params![
+                    reference,
+                    index,
+                    send_id,
+                    json!({"sender":"conformance-tools", "delivery_id":delivery,
+                        "marks":{"notice":notice}, "prompt":prompt})
+                    .to_string(),
+                ],
+            )
+            .unwrap();
+        }
+        conn
+    }
+
+    fn write_rows(file: &Path, rows: &[Value]) {
+        use std::io::Write;
+
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        let mut file = std::fs::File::create(file).unwrap();
+        for row in rows {
+            writeln!(file, "{row}").unwrap();
+        }
+    }
+
+    async fn assert_notices(root: &Path, host: Host) {
+        assert_eq!(
+            provider_notices(root, SESSION, host, &ReadGrants::default())
+                .await
+                .unwrap(),
+            [
+                json!({"send_id":"late-result", "sender":"conformance-tools", "notice":true, "text":TEXT}),
+                json!({"send_id":"queued", "sender":"conformance-tools", "notice":true, "text":"Still in the store."}),
+                json!({"send_id":"not-landed", "sender":"conformance-tools", "notice":true, "text":""}),
+            ],
+        );
+    }
+
+    #[tokio::test]
+    async fn claude_code_provider_notice_after_prompt_cleared() {
+        let root = tempfile::tempdir().unwrap();
+        let _conn = store(
+            root.path(),
+            Host::ClaudeCode,
+            json!({"host":{"native_id":"cc"}}),
+        );
+        let uuid = "89402a41-774d-40d0-886c-919e942302ae";
+        let user = |uuid, content| json!({"type":"user", "uuid":uuid, "message":{"role":"user", "content":content}});
+        write_rows(
+            &root.path().join("data/cortexkit/thalamus-harness/claude-code/sessions/cc/config/projects/project/cc.jsonl"),
+            &[
+                user("another-input", json!("An unrelated Claude Code prompt.")),
+                user(uuid, json!([{"type":"text", "text":TEXT}, {"type":"image"}])),
+                json!({"type":"assistant", "uuid":uuid, "message":{"role":"assistant", "content":"not a user prompt"}}),
+            ],
+        );
+        assert_notices(root.path(), Host::ClaudeCode).await;
+    }
+
+    #[tokio::test]
+    async fn pi_provider_notice_after_prompt_cleared() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("pi/session.jsonl");
+        let conn = store(
+            root.path(),
+            Host::Pi,
+            json!({"content":{"harness":"pi", "file":file}}),
+        );
+        conn.execute(
+            "INSERT INTO harness_delivery VALUES (?1, ?2)",
+            [DELIVERY, r#"{"host_metadata":{"message_id":"right-mid"}}"#],
+        )
+        .unwrap();
+        let user = |mid, text| json!({"id":mid, "type":"message", "message":{"role":"user", "content":text}});
+        write_rows(
+            &file,
+            &[
+                user("other-mid", "An unrelated Pi prompt."),
+                user("right-mid", TEXT),
+                json!({"id":"custom-mid", "type":"custom_message", "customType":"other-extension",
+                    "details":{"delivery_id":DELIVERY}, "content":"not a Thalamus notice"}),
+            ],
+        );
+        assert_notices(root.path(), Host::Pi).await;
+
+        conn.execute("DELETE FROM harness_delivery", []).unwrap();
+        write_rows(
+            &file,
+            &[
+                user("right-mid", "Not a match without the receipt."),
+                json!({"id":"wrong-notice", "type":"custom_message", "customType":"thalamus-notice",
+                    "details":{"delivery_id":"another-delivery"}, "content":"another delivery"}),
+                json!({"id":"right-notice", "type":"custom_message", "customType":"thalamus-notice",
+                    "details":{"delivery_id":DELIVERY}, "content":TEXT}),
+            ],
+        );
+        assert_notices(root.path(), Host::Pi).await;
+    }
 }
 
 /// The person types `prompt` into the session on the shared server, as their attached

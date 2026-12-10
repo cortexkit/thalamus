@@ -3205,7 +3205,7 @@ impl LlmRunnerSubject for Subject {
             observation
         };
         observation.notices =
-            native::provider_notices(&root, session, &self.native_read_grants).await?;
+            native::provider_notices(&root, session, self.host, &self.native_read_grants).await?;
         Ok(observation)
     }
     /// The module's store rows for the session, and how many plan fetches (`tool.catalog`

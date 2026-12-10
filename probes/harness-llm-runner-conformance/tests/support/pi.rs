@@ -1,8 +1,11 @@
 //! Pi fixtures for the private-daemon kit. Most cases use an on-demand worker;
 //! adoption lists a separate native journal before the runner has any sends.
 
-use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+    process::Command,
+};
 
 use cortexkit_role_harness::HarnessError;
 use cortexkit_role_llm_runner::baseline::Baseline;
@@ -181,6 +184,47 @@ pub(super) fn journal(root: &Path, session: &Value) -> Result<Vec<Value>, Harnes
     text.lines()
         .map(|line| serde_json::from_str(line).map_err(error))
         .collect()
+}
+
+/// Pi gives a notice submitted through the extension's notice command its delivery
+/// id. An ordinary prompt has no such metadata in Pi's journal, but its delivery
+/// ledger receipt names the native row that Pi stored. Neither lookup uses text or
+/// position to guess which of the session's prompts came from the send.
+pub(super) fn delivered_notice_texts(
+    root: &Path,
+    session: &Value,
+    deliveries: &[&str],
+) -> Result<BTreeMap<String, String>, HarnessError> {
+    if session["content"]["file"].is_null() {
+        return Ok(BTreeMap::new());
+    }
+    let rows = journal(root, session)?;
+    let ids = super::native::delivery_message_ids(root, deliveries)?;
+    let mut result = BTreeMap::new();
+    for &id in deliveries {
+        let content = rows
+            .iter()
+            .find(|row| {
+                row["type"] == "custom_message"
+                    && row["customType"] == "thalamus-notice"
+                    && row["details"]["delivery_id"] == id
+            })
+            .map(|row| &row["content"])
+            .or_else(|| {
+                let mid = ids.get(id)?;
+                rows.iter()
+                    .find(|row| {
+                        row["id"] == mid.as_str()
+                            && row["type"] == "message"
+                            && row["message"]["role"] == "user"
+                    })
+                    .map(|row| &row["message"]["content"])
+            });
+        if let Some(content) = content {
+            result.insert(id.to_owned(), super::native::content_text(content));
+        }
+    }
+    Ok(result)
 }
 
 pub(super) fn tool_result<'a>(row: &'a Value, call: &str) -> Option<(bool, Option<&'a str>)> {

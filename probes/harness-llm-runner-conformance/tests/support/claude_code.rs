@@ -5,7 +5,11 @@
 use cortexkit_role_harness::HarnessError;
 use cortexkit_role_llm_runner::user_commands::FrozenUserCommand;
 use serde_json::{json, Value};
-use std::path::{Path, PathBuf};
+use std::{
+    collections::BTreeMap,
+    io::ErrorKind,
+    path::{Path, PathBuf},
+};
 
 fn error(e: impl std::fmt::Display) -> HarnessError {
     HarnessError::new(e.to_string())
@@ -14,12 +18,8 @@ fn error(e: impl std::fmt::Display) -> HarnessError {
 /// The private folder the module runs kit session `name`'s Claude Code in.
 fn session_folder(root: &Path, name: &str) -> Result<PathBuf, HarnessError> {
     let record = super::native::session(root, name)?;
-    let id = record["host"]["native_id"]
-        .as_str()
+    let folder = recorded_session_folder(root, &record)
         .ok_or_else(|| error("the session has no Claude Code session yet"))?;
-    let folder = root
-        .join("data/cortexkit/thalamus-harness/claude-code/sessions")
-        .join(id);
     if !folder.is_dir() {
         return Err(error(format!(
             "the session's Claude Code folder {} doesn't exist",
@@ -27,6 +27,14 @@ fn session_folder(root: &Path, name: &str) -> Result<PathBuf, HarnessError> {
         )));
     }
     Ok(folder)
+}
+
+fn recorded_session_folder(root: &Path, record: &Value) -> Option<PathBuf> {
+    let id = record["host"]["native_id"].as_str()?;
+    Some(
+        root.join("data/cortexkit/thalamus-harness/claude-code/sessions")
+            .join(id),
+    )
 }
 
 /// The custom commands Claude Code would list in its menu from `dir`: each Markdown file,
@@ -83,27 +91,68 @@ pub fn runner_commands(
     super::native::runner_command_names(&menu, frozen)
 }
 
-/// Claude Code's session file for kit session `name`: `<config>/projects/<project slug>/
-/// <session id>.jsonl` in its private folder.
-fn session_file(root: &Path, name: &str) -> Result<PathBuf, HarnessError> {
-    let folder = session_folder(root, name)?;
+/// Claude Code writes `<config>/projects/<project slug>/<session id>.jsonl` in its
+/// private folder once it has conversation rows to record.
+fn session_file(folder: &Path) -> Result<Option<PathBuf>, HarnessError> {
     let id = folder
         .file_name()
         .map(|id| format!("{}.jsonl", id.to_string_lossy()))
         .ok_or_else(|| error("the session folder has no name"))?;
     let projects = folder.join("config/projects");
-    for project in
-        std::fs::read_dir(&projects).map_err(|e| error(format!("{}: {e}", projects.display())))?
-    {
+    let entries = match std::fs::read_dir(&projects) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(error(format!("{}: {e}", projects.display()))),
+    };
+    for project in entries {
         let file = project.map_err(error)?.path().join(&id);
         if file.is_file() {
-            return Ok(file);
+            return Ok(Some(file));
         }
     }
-    Err(error(format!(
-        "Claude Code wrote no session file {id} under {}",
-        projects.display()
-    )))
+    Ok(None)
+}
+
+/// Claude Code stores the delivery's stdin UUID on its user row. Match that UUID,
+/// not the order or contents of other user prompts or gateway request records.
+pub(super) fn delivered_notice_texts(
+    root: &Path,
+    record: &Value,
+    deliveries: &[&str],
+) -> Result<BTreeMap<String, String>, HarnessError> {
+    use thalamus_harness_module::claude_code::host::delivery_uuid;
+
+    let mut result = BTreeMap::new();
+    let Some(folder) = recorded_session_folder(root, record) else {
+        return Ok(result);
+    };
+    let Some(file) = session_file(&folder)? else {
+        return Ok(result);
+    };
+    let mut by_uuid = BTreeMap::new();
+    for &id in deliveries {
+        let delivery = serde_json::from_value(Value::String(id.to_owned())).map_err(error)?;
+        by_uuid.insert(delivery_uuid(&delivery), id);
+    }
+    let raw =
+        std::fs::read_to_string(&file).map_err(|e| error(format!("{}: {e}", file.display())))?;
+    // The writer may still be appending the last row.
+    for line in raw
+        .split_inclusive('\n')
+        .filter(|line| line.ends_with('\n'))
+    {
+        let row: Value = serde_json::from_str(line).map_err(error)?;
+        if row["type"] != "user" || row["message"]["role"] != "user" {
+            continue;
+        }
+        if let Some(id) = row["uuid"].as_str().and_then(|uuid| by_uuid.get(uuid)) {
+            result.insert(
+                (*id).to_owned(),
+                super::native::content_text(&row["message"]["content"]),
+            );
+        }
+    }
+    Ok(result)
 }
 
 /// A notice is a module's message the runner delivers with a tool call's result (it
@@ -120,7 +169,14 @@ pub fn notices_stored_output(
     arguments: &Value,
 ) -> Result<(String, u32, String, String), HarnessError> {
     use thalamus_harness_module::claude_code::journal::Journal;
-    let mut journal = Journal::new(session_file(root, name)?);
+    let folder = session_folder(root, name)?;
+    let file = session_file(&folder)?.ok_or_else(|| {
+        error(format!(
+            "Claude Code wrote no session file in {}",
+            folder.display()
+        ))
+    })?;
+    let mut journal = Journal::new(file);
     journal.refresh().map_err(error)?;
     let entries = journal.entries(true).map_err(error)?;
     let mids: Vec<&str> = entries.iter().map(|entry| entry.mid.as_str()).collect();

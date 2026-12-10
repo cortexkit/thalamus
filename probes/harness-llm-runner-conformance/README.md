@@ -85,10 +85,11 @@ a held call back. Their sessions' plans tag `conformance_echo` `call.yield/v1` a
 the provider as a sender, so the runner may send its notices. The provider declares
 `call-yield/v1` through a `catalog.update`, keeps every `tool.yield` and `tool.withdraw`
 it receives, and answers a yield `accepted`. The held call then ends on a held reply
-marked `yielded`. A blocked fixture withholds both until the case releases it. Stored
-sends and notices are read from the module's store and OpenCode 2's messages
-(`tests/support/call_yield.rs`). Each yield answer and each send first seen in the store
-gets a position in one observation log.
+marked `yielded`. A blocked fixture withholds the yield answer and the held reply until
+the case releases it. The adapter reads sends from the module's store and looks up a
+notice's text in the selected host's native history after the module clears the stored
+prompt (`tests/support/native.rs`). Each yield answer and each send first seen in the
+store gets a position in one observation log.
 
 The owner's scope also admits `conformance-sender` as a carrier to the harness, so a case
 can open a non-owner's route under the owner's plain scope. The output-reference plans
