@@ -55,8 +55,7 @@ impl Unsupported {
 pub(crate) struct JournalCheck {
     pub(crate) unsupported: Option<Unsupported>,
     message_count: u64,
-    name: Option<String>,
-    first_user: Option<String>,
+    title: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -161,6 +160,38 @@ impl Page {
 
 type Cursor<'a> = Option<(u64, &'a str)>;
 
+fn clean_title(text: &str) -> Option<String> {
+    const LIMIT: usize = 80;
+
+    let text = text.trim_start();
+    let text = text
+        .strip_prefix("<!--")
+        .and_then(|comment| comment.split_once("-->"))
+        .map_or(text, |(_, rest)| rest);
+    let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let mut chars = line.char_indices();
+    if let Some((end, _)) = chars.nth(LIMIT - 1).filter(|_| chars.next().is_some()) {
+        let mut title = line[..end].to_owned();
+        title.push('…');
+        Some(title)
+    } else {
+        Some(line.to_owned())
+    }
+}
+
+fn text_content(content: &Value) -> Option<String> {
+    if let Some(text) = content.as_str() {
+        return Some(text.to_owned());
+    }
+    let parts: Vec<_> = content
+        .as_array()?
+        .iter()
+        .filter(|part| part["type"] == "text")
+        .filter_map(|part| part["text"].as_str())
+        .collect();
+    (!parts.is_empty()).then(|| parts.join("\n"))
+}
+
 fn nonnegative_integer(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<u64> {
     let value: i64 = row.get(column)?;
     u64::try_from(value).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(column, value))
@@ -208,6 +239,39 @@ fn source_root(var: &str, fallback: &Path) -> Option<PathBuf> {
         None => std::env::home_dir()?.join(fallback),
     };
     std::path::absolute(root).ok()
+}
+
+#[test]
+fn import_list_cleans_the_first_nonempty_title_line() {
+    for (input, expected) in [
+        (
+            " \n<!-- migrated from OpenCode session ses_old at yesterday -->\n\n  Build a demo  \nMore details",
+            Some("Build a demo"),
+        ),
+        ("# Heading\nParagraph", Some("# Heading")),
+        ("**Bold**\nParagraph", Some("**Bold**")),
+        ("Title <!-- keep me -->", Some("Title <!-- keep me -->")),
+        ("<!-- strip me --> <!-- keep me -->", Some("<!-- keep me -->")),
+        ("<!-- unfinished comment", Some("<!-- unfinished comment")),
+        ("\n \t\r\n", None),
+        ("<!-- comment only -->\n ", None),
+    ] {
+        assert_eq!(clean_title(input).as_deref(), expected, "{input:?}");
+    }
+}
+
+#[test]
+fn import_list_caps_titles_at_80_unicode_scalars() {
+    let exact = "é".repeat(80);
+    assert_eq!(clean_title(&exact), Some(exact.clone()));
+    assert_eq!(
+        clean_title(&"a".repeat(81)),
+        Some(format!("{}…", "a".repeat(79)))
+    );
+    assert_eq!(
+        clean_title(&format!("{exact}界")),
+        Some(format!("{}…", "é".repeat(79)))
+    );
 }
 
 #[test]

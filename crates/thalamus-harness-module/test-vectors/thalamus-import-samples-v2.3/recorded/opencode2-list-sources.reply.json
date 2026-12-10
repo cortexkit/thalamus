@@ -1,0 +1,38 @@
+{
+  "result": {
+    "next": null,
+    "sessions": [
+      {
+        "created_at_ms": 1796723000000,
+        "folder": "/home/example/work/sample",
+        "installed": null,
+        "message_count": 0,
+        "session": "ses_00000000000000000000000000000001",
+        "subagent": "no",
+        "supported": true,
+        "title": "# Review the example",
+        "unsupported": null,
+        "updated_at_ms": 1796724000000,
+        "writer_version": "2.4.6"
+      },
+      {
+        "created_at_ms": 1796723000000,
+        "folder": "/home/example/work/sample",
+        "installed": null,
+        "message_count": 1,
+        "session": "ses_00000000000000000000000000000002",
+        "subagent": "no",
+        "supported": true,
+        "title": "**Read the example**",
+        "unsupported": null,
+        "updated_at_ms": 1796723000000,
+        "writer_version": "2.4.6"
+      }
+    ],
+    "source": {
+      "location": "/home/example/.local/share/opencode/opencode.db",
+      "skipped": 0,
+      "state": "ok"
+    }
+  }
+}

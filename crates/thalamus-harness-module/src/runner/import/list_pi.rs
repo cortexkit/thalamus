@@ -1,6 +1,6 @@
 use super::{
-    classify_pi, source_root, Code, Cursor, JournalCheck, Page, Session, State, Subagent,
-    Unsupported,
+    clean_title, source_root, text_content, Code, Cursor, JournalCheck, Page, Session, State,
+    Subagent, Unsupported,
 };
 use serde_json::Value;
 use std::cmp::Reverse;
@@ -162,18 +162,18 @@ impl Candidate {
         let journal = if self.version == Some(3) && self.size.is_none() {
             JournalCheck::refused(Code::Unreadable)
         } else {
-            classify_pi(
+            classify_journal(
                 &self.path,
                 &self.row.session,
                 self.version,
                 self.size.unwrap_or_default(),
+                Some(&self.row.title),
             )
         };
         self.row.message_count = journal.message_count;
         self.row.title = journal
-            .name
-            .or_else(|| (!self.row.title.is_empty()).then(|| std::mem::take(&mut self.row.title)))
-            .or(journal.first_user)
+            .title
+            .or_else(|| clean_title(&self.row.title))
             .unwrap_or_default();
         if let Some(unsupported) = journal
             .unsupported
@@ -252,17 +252,28 @@ pub(crate) fn classify(
     header_version: Option<u64>,
     size: u64,
 ) -> JournalCheck {
+    classify_journal(path, header_id, header_version, size, None)
+}
+
+fn classify_journal(
+    path: &Path,
+    header_id: &str,
+    header_version: Option<u64>,
+    size: u64,
+    header_name: Option<&str>,
+) -> JournalCheck {
     if header_version != Some(3) {
         return JournalCheck::refused(Code::UnprovenVersion);
     }
-    scan(path, header_id, size).unwrap_or_else(|_| JournalCheck::refused(Code::Unreadable))
+    scan(path, header_id, size, header_name)
+        .unwrap_or_else(|_| JournalCheck::refused(Code::Unreadable))
 }
 
 #[derive(Default)]
 struct Scan {
     parents: HashMap<String, Option<String>>,
     messages: HashSet<String>,
-    user_texts: HashMap<String, u64>,
+    users: HashMap<String, u64>,
     names: HashMap<String, u64>,
     leaf: Option<String>,
     unknown: Option<Unsupported>,
@@ -284,7 +295,7 @@ impl Scan {
             .insert(id.to_owned(), value["parentId"].as_str().map(str::to_owned));
         // Offsets keep message and title text out of the scan's retained state.
         self.messages.remove(id);
-        self.user_texts.remove(id);
+        self.users.remove(id);
         self.names.remove(id);
         match kind {
             Some("session_info") if session_name(value).is_some() => {
@@ -293,9 +304,7 @@ impl Scan {
             Some("message") => match value["message"]["role"].as_str() {
                 Some("user") => {
                     self.messages.insert(id.to_owned());
-                    if user_text(value).is_some() {
-                        self.user_texts.insert(id.to_owned(), offset);
-                    }
+                    self.users.insert(id.to_owned(), offset);
                 }
                 Some("assistant") => {
                     self.messages.insert(id.to_owned());
@@ -306,7 +315,12 @@ impl Scan {
         }
     }
 
-    fn finish(self, reader: &mut BufReader<File>, header_id: &str) -> io::Result<JournalCheck> {
+    fn finish(
+        self,
+        reader: &mut BufReader<File>,
+        header_id: &str,
+        header_name: Option<&str>,
+    ) -> io::Result<JournalCheck> {
         let mut result = JournalCheck::default();
         let mut name = None;
         let mut first_user = None;
@@ -319,7 +333,7 @@ impl Scan {
             seen.insert(id);
             result.message_count += u64::from(self.messages.contains(id));
             name = name.or_else(|| self.names.get(id).copied());
-            first_user = self.user_texts.get(id).copied().or(first_user);
+            first_user = self.users.get(id).copied().or(first_user);
             next = self.parents[id].as_deref();
             if next
                 .is_some_and(|parent| seen.contains(parent) || !self.parents.contains_key(parent))
@@ -332,18 +346,34 @@ impl Scan {
             }
         }
         result.unsupported = self.unknown.or(invalid);
-        if let Some(offset) = name {
-            let value = read_entry_at(reader, offset)?;
-            result.name = session_name(&value).map(str::to_owned);
-        } else if let Some(offset) = first_user {
-            let value = read_entry_at(reader, offset)?;
-            result.first_user = user_text(&value).map(str::to_owned);
+        if let Some(header_name) = header_name {
+            let stored_name = name
+                .map(|offset| read_entry_at(reader, offset))
+                .transpose()?;
+            let mut title = clean_title(
+                stored_name
+                    .as_ref()
+                    .and_then(session_name)
+                    .unwrap_or(header_name),
+            );
+            if let Some(offset) = first_user.filter(|_| title.is_none()) {
+                let value = read_entry_at(reader, offset)?;
+                title = text_content(&value["message"]["content"])
+                    .as_deref()
+                    .and_then(clean_title);
+            }
+            result.title = Some(title.unwrap_or_default());
         }
         Ok(result)
     }
 }
 
-fn scan(path: &Path, header_id: &str, size: u64) -> io::Result<JournalCheck> {
+fn scan(
+    path: &Path,
+    header_id: &str,
+    size: u64,
+    header_name: Option<&str>,
+) -> io::Result<JournalCheck> {
     let file = File::open(path)?;
     check_size(&file, size)?;
     let mut reader = BufReader::new(file);
@@ -379,7 +409,7 @@ fn scan(path: &Path, header_id: &str, size: u64) -> io::Result<JournalCheck> {
         ));
     }
     check_size(reader.get_ref(), size)?;
-    let result = scan.finish(&mut reader, header_id)?;
+    let result = scan.finish(&mut reader, header_id, header_name)?;
     check_size(reader.get_ref(), size)?;
     Ok(result)
 }
@@ -392,22 +422,7 @@ fn read_entry_at(reader: &mut BufReader<File>, offset: u64) -> io::Result<Value>
 }
 
 fn session_name(value: &Value) -> Option<&str> {
-    value["name"].as_str().filter(|name| !name.is_empty())
-}
-
-fn user_text(value: &Value) -> Option<&str> {
-    let content = &value["message"]["content"];
-    content
-        .as_str()
-        .filter(|text| !text.is_empty())
-        .or_else(|| {
-            content.as_array()?.iter().find_map(|block| {
-                (block["type"] == "text")
-                    .then(|| block["text"].as_str())
-                    .flatten()
-                    .filter(|text| !text.is_empty())
-            })
-        })
+    value["name"].as_str()
 }
 
 #[cfg(test)]
@@ -493,7 +508,7 @@ mod tests {
         let mut h = header(ID);
         h["parentSession"] = json!("/path/to/parent.jsonl");
         let mut entries = vec![
-            json!({"type":"message","id":"root","parentId":null,"message":{"role":"user","content":[{"type":"image"},{"type":"text","text":"First text"}]}}),
+            json!({"type":"message","id":"root","parentId":null,"message":{"role":"user","content":[{"type":"image"},{"type":"text","text":"<!-- prompt marker -->"},{"type":"text","text":"  First text  \nMore details"}]}}),
             json!({"type":"message","id":"off","parentId":"root","message":{"role":"assistant"}}),
             json!({"type":"session_info","id":"off-name","parentId":"off","name":"Abandoned name"}),
             json!({"type":"custom","id":"custom","parentId":"root"}),
@@ -530,12 +545,34 @@ mod tests {
         );
 
         entries.push(
-            json!({"type":"session_info","id":"named","parentId":"leaf","name":"Active name"}),
+            json!({"type":"session_info","id":"named","parentId":"leaf","name":"  **Active name**  \nMore details"}),
         );
+        h["name"] = json!("Header title");
+        journal(&dir, "chat.jsonl", h.clone(), &entries);
+        let reply = serde_json::to_value(list(root.path(), None, 10)).unwrap();
+        assert_eq!(reply["sessions"][0]["title"], "**Active name**");
+        assert_eq!(reply["sessions"][0]["updated_at_ms"], CREATED_MS);
+
+        entries.push(json!({"type":"session_info","id":"blank","parentId":"named","name":"<!-- cleared title -->"}));
         journal(&dir, "chat.jsonl", h, &entries);
         let reply = serde_json::to_value(list(root.path(), None, 10)).unwrap();
-        assert_eq!(reply["sessions"][0]["title"], "Active name");
-        assert_eq!(reply["sessions"][0]["updated_at_ms"], CREATED_MS);
+        assert_eq!(reply["sessions"][0]["title"], "First text");
+    }
+
+    #[test]
+    fn import_list_pi_does_not_skip_the_first_user_message_without_text() {
+        let (root, dir) = rig();
+        journal(
+            &dir,
+            "chat.jsonl",
+            header(ID),
+            &[
+                json!({"type":"message","id":"u1","parentId":null,"message":{"role":"user","content":[{"type":"image"}]}}),
+                json!({"type":"message","id":"u2","parentId":"u1","message":{"role":"user","content":"Do not use this message"}}),
+            ],
+        );
+        let reply = serde_json::to_value(list(root.path(), None, 10)).unwrap();
+        assert_eq!(reply["sessions"][0]["title"], "");
     }
 
     #[test]

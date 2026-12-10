@@ -1,6 +1,7 @@
 //! Record the import wire examples from the handlers using disposable source stores.
 //! Set `THALAMUS_IMPORT_OPS_SAMPLES` to an output directory to write the current
 //! recording of the v1 examples instead of checking its pinned bytes.
+//! Set `THALAMUS_TEST_IMPORT_SAMPLES_V2_3_DIR` to write the listing examples.
 
 use super::{app, list::pi::TruncateAfterHeader};
 use crate::runner::{
@@ -676,13 +677,13 @@ fn check_approved(root: &Path, recording: &Recording) {
     }
 }
 
-fn publish_or_check(root: &Path, mut recording: Recording) {
+fn publish_or_check(root: &Path, mut recording: Recording, output_var: &str) {
     let sums: String = recording
         .iter()
         .map(|(name, bytes)| format!("{}  {name}\n", v1_sha256(bytes)))
         .collect();
     recording.insert("SHA256SUMS", sums.into_bytes());
-    if let Some(dir) = std::env::var_os("THALAMUS_IMPORT_OPS_SAMPLES") {
+    if let Some(dir) = std::env::var_os(output_var) {
         let dir = Path::new(&dir);
         fs::create_dir_all(dir).unwrap();
         for (name, bytes) in recording {
@@ -752,6 +753,112 @@ async fn import_samples_match_approved_wire_examples() {
         env!("CARGO_MANIFEST_DIR"),
         "/test-vectors/thalamus-import-samples-v2.2/recorded"
     ));
-    publish_or_check(recorded, recording);
+    publish_or_check(recorded, recording, "THALAMUS_IMPORT_OPS_SAMPLES");
     fs::write(Path::new(&agent).join("checked"), []).unwrap();
+}
+
+fn listing_sources(root: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
+    let pi = root.join("agent/sessions");
+    let project = pi.join("project");
+    fs::create_dir_all(&project).unwrap();
+    write_journal(
+        &project.join("named.jsonl"),
+        &header(CHAT, "Old name", UPDATED),
+        &[
+            user("u1"),
+            json!({"type":"session_info", "id":"named", "parentId":"u1", "timestamp":UPDATED,
+                "name":format!("# Notes: {}\nMore details", "界".repeat(80))}),
+        ],
+    );
+    write_journal(
+        &project.join("unnamed.jsonl"),
+        &header(OTHER, " <!-- cleared name --> ", CREATED),
+        &[user("u2")],
+    );
+
+    let opencode = root.join("data/opencode/opencode.db");
+    fs::create_dir_all(opencode.parent().unwrap()).unwrap();
+    let conn = rusqlite::Connection::open(&opencode).unwrap();
+    conn.execute_batch(crate::opencode2::stored_media::TEST_SCHEMA)
+        .unwrap();
+    conn.execute_batch(r#"
+        CREATE TABLE session_v2 (
+            id TEXT PRIMARY KEY, parent_id TEXT, title TEXT, directory TEXT,
+            time_created INTEGER, time_updated INTEGER, version TEXT
+        );
+        INSERT INTO session_v2 VALUES
+            ('ses_00000000000000000000000000000001', NULL,
+             ' <!-- migrated from OpenCode session ses_old at 2026-12-08 -->
+               # Review the example
+               More details', '/home/example/work/sample', 1796723000000, 1796724000000, '2.4.6'),
+            ('ses_00000000000000000000000000000002', NULL, NULL,
+             '/home/example/work/sample', 1796723000000, 1796723000000, '2.4.6');
+        INSERT INTO session_message(id,session_id,type,seq,time_created,time_updated,data) VALUES
+            ('msg_demo','ses_00000000000000000000000000000002','user',1,1796723000000,1796723000000,'{"content":[]}');
+        INSERT INTO session_part(message_id,session_id,ordinal,type,time_created,time_updated,data) VALUES
+            ('msg_demo','ses_00000000000000000000000000000002',0,'text',1796723000000,1796723000000,
+             '{"type":"text","text":" **Read the example**\nMore details"}');
+    "#).unwrap();
+    (pi, opencode)
+}
+
+#[tokio::test]
+async fn import_record_listing_samples_v2_3() {
+    const CHILD: &str = "THALAMUS_IMPORT_LISTING_SAMPLES_TEST_CHILD";
+    let Some(root) = std::env::var_os(CHILD) else {
+        // Set source discovery paths in a child so other tests cannot see them.
+        let isolated = tempfile::tempdir().unwrap();
+        let root = isolated.path();
+        let (_, module) = module_path!().split_once("::").unwrap();
+        let test = format!("{module}::import_record_listing_samples_v2_3");
+        let status = Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &test, "--nocapture"])
+            .env(CHILD, root)
+            .env("HOME", root)
+            .env("PI_CODING_AGENT_DIR", root.join("agent"))
+            .env("XDG_DATA_HOME", root.join("data"))
+            .status()
+            .unwrap();
+        assert!(
+            status.success(),
+            "isolated listing sample recorder: {status}"
+        );
+        assert!(root.join("checked").is_file(), "isolated test did not run");
+        return;
+    };
+
+    let root = Path::new(&root);
+    let (pi, opencode) = listing_sources(root);
+    let f = fixture_for("pi");
+    let mut recording = Recording::new();
+    for (harness, path, location, request_file, reply_file) in [
+        (
+            "opencode2",
+            opencode,
+            "/home/example/.local/share/opencode/opencode.db",
+            "opencode2-list-sources.request.json",
+            "opencode2-list-sources.reply.json",
+        ),
+        (
+            "pi",
+            pi,
+            SOURCE,
+            "pi-list-sources.request.json",
+            "pi-list-sources.reply.json",
+        ),
+    ] {
+        let op = request(app::LIST_SOURCES, json!({"harness":harness,"limit":2}));
+        let mut reply = management(&f, &op).await.unwrap();
+        assert_eq!(reply["source"]["location"], json!(path));
+        assert_eq!(reply["sessions"].as_array().unwrap().len(), 2);
+        reply["source"]["location"] = json!(location);
+        record_json(&mut recording, request_file, &op);
+        record_json(&mut recording, reply_file, &json!({"result":reply}));
+    }
+    let recorded = Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/test-vectors/thalamus-import-samples-v2.3/recorded"
+    ));
+    publish_or_check(recorded, recording, "THALAMUS_TEST_IMPORT_SAMPLES_V2_3_DIR");
+    fs::write(root.join("checked"), []).unwrap();
 }

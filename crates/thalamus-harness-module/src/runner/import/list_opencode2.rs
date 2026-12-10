@@ -1,8 +1,10 @@
 use super::{
-    classify_opencode2, nonnegative_integer, source_root, Code, Cursor, Page, Session, State,
-    Subagent, Unsupported,
+    classify_opencode2, clean_title, nonnegative_integer, source_root, text_content, Code, Cursor,
+    Page, Session, State, Subagent, Unsupported,
 };
 use crate::{host_db, runner::host::ServerRole};
+use rusqlite::OptionalExtension;
+use serde_json::Value;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
@@ -76,6 +78,45 @@ const PAGE_QUERY: &str = "
         ORDER BY time_updated DESC, id LIMIT ?3
     ) AS page ORDER BY time_updated DESC, id";
 
+const FIRST_USER_QUERY: &str = "
+    SELECT id, data FROM session_message INDEXED BY session_message_session_type_seq_idx
+    WHERE session_id = ?1 AND type = 'user' ORDER BY seq LIMIT 1";
+
+const USER_TEXT_PARTS_QUERY: &str = "
+    SELECT data FROM session_part
+    WHERE session_id = ?1 AND message_id = ?2 AND type = 'text' ORDER BY ordinal";
+
+fn first_user_text(conn: &rusqlite::Connection, session: &str) -> rusqlite::Result<Option<String>> {
+    let first = conn
+        .prepare_cached(FIRST_USER_QUERY)?
+        .query_row([session], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .optional()?;
+    let Some((id, data)) = first else {
+        return Ok(None);
+    };
+    // User prompts normally store text directly; content arrays can also be split into parts.
+    let value = serde_json::from_str::<Value>(&data).unwrap_or(Value::Null);
+    if let Some(text) = value["text"].as_str() {
+        return Ok(Some(text.to_owned()));
+    }
+    if let Some(text) = text_content(&value["content"]) {
+        return Ok(Some(text));
+    }
+    let mut parts = conn.prepare_cached(USER_TEXT_PARTS_QUERY)?;
+    let mut rows = parts.query((session, id))?;
+    let mut text = Vec::new();
+    while let Some(row) = rows.next()? {
+        let data: String = row.get(0)?;
+        let part = serde_json::from_str::<Value>(&data).unwrap_or(Value::Null);
+        if let Some(part) = part["text"].as_str() {
+            text.push(part.to_owned());
+        }
+    }
+    Ok((!text.is_empty()).then(|| text.join("\n")))
+}
+
 fn sessions(
     conn: &rusqlite::Connection,
     after: Cursor<'_>,
@@ -90,7 +131,11 @@ fn sessions(
         let unsupported = classify_opencode2(writer_version.as_deref()).err();
         Ok(Session {
             session: row.get(0)?,
-            title: row.get::<_, Option<String>>(1)?.unwrap_or_default(),
+            title: row
+                .get::<_, Option<String>>(1)?
+                .as_deref()
+                .and_then(clean_title)
+                .unwrap_or_default(),
             folder: row.get::<_, Option<String>>(2)?.unwrap_or_default(),
             created_at_ms: nonnegative_integer(row, 3)?,
             updated_at_ms: nonnegative_integer(row, 4)?,
@@ -102,7 +147,17 @@ fn sessions(
             installed: None,
         })
     })?;
-    Ok(rows.collect::<rusqlite::Result<_>>()?)
+    let mut rows = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+    // The extra row only signals another page; it does not need a fallback title.
+    for row in rows.iter_mut().take(usize::from(limit)) {
+        if row.title.is_empty() {
+            row.title = first_user_text(conn, &row.session)?
+                .as_deref()
+                .and_then(clean_title)
+                .unwrap_or_default();
+        }
+    }
+    Ok(rows)
 }
 
 /// The OpenCode 2 releases whose chats import: those whose stored messages, and the
@@ -130,28 +185,28 @@ pub(crate) fn classify(writer_version: Option<&str>) -> Result<(), Unsupported> 
 mod tests {
     use super::*;
     use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-    use serde_json::{json, Value};
+    use serde_json::json;
 
     const SCHEMA: &str = "
         CREATE TABLE session_v2 (
             id TEXT PRIMARY KEY, parent_id TEXT, title TEXT, directory TEXT,
             time_created INTEGER, time_updated INTEGER, version TEXT
         );
-        CREATE TABLE session_message (session_id TEXT, type TEXT, seq INTEGER, data TEXT);
-        CREATE INDEX session_message_session_type_seq_idx ON session_message(session_id, type, seq);
         INSERT INTO session_v2 VALUES
-            ('main_a', NULL, 'Example', '/work/a', 1, 200, '2.4.6'),
+            ('main_a', NULL, '  <!-- migrated from OpenCode session ses_old at yesterday -->
+              Example
+              More details', '/work/a', 1, 200, '2.4.6'),
             ('main_b', NULL, NULL, '/work/b', 2, 200, '2.3.2'),
             ('pre', NULL, 'Prerelease', '/work/c', 3, 199, '2.4.6-alpha'),
             ('null', NULL, 'Unknown', '/work/d', 4, 198, NULL),
             ('future', NULL, 'Future', '/work/e', 5, 197, '2.6.0'),
             ('child', 'main_a', 'Child', '/work/f', 6, 201, '2.4.6');
-        INSERT INTO session_message VALUES
-            ('main_a', 'user', 1, '{}'),
-            ('main_a', 'system', 2, '{}'),
-            ('main_a', 'model-switched', 3, '{}'),
-            ('main_a', 'assistant', 4, '{}'),
-            ('main_a', 'location-switched', 5, 'not json');";
+        INSERT INTO session_message(id,session_id,type,seq,time_created,time_updated,data) VALUES
+            ('u1', 'main_a', 'user', 1, 1, 1, 'not json'),
+            ('s2', 'main_a', 'system', 2, 1, 1, '{}'),
+            ('m3', 'main_a', 'model-switched', 3, 1, 1, '{}'),
+            ('a4', 'main_a', 'assistant', 4, 1, 1, '{}'),
+            ('l5', 'main_a', 'location-switched', 5, 1, 1, 'not json');";
 
     #[test]
     fn import_list_opencode_classifies_by_proven_release() {
@@ -174,6 +229,8 @@ mod tests {
         let rig = tempfile::tempdir().unwrap();
         let db_path = rig.path().join("opencode.db");
         let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(crate::opencode2::stored_media::TEST_SCHEMA)
+            .unwrap();
         conn.execute_batch(SCHEMA).unwrap();
         let mut plan = conn
             .prepare(&format!("EXPLAIN QUERY PLAN {PAGE_QUERY}"))
@@ -227,6 +284,53 @@ mod tests {
             );
         }
         assert_eq!(second["next"], Value::Null);
+    }
+
+    #[test]
+    fn import_list_opencode_empty_cleaned_titles_use_only_the_first_user_message() {
+        let rig = tempfile::tempdir().unwrap();
+        let db_path = rig.path().join("opencode.db");
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute_batch(crate::opencode2::stored_media::TEST_SCHEMA)
+            .unwrap();
+        conn.execute_batch(SCHEMA).unwrap();
+        conn.execute_batch(r#"
+            DROP INDEX session_part_session_message_idx;
+            UPDATE session_v2 SET title = '  <!-- just a marker -->  ' WHERE id = 'main_a';
+            UPDATE session_message SET data = '{"content":[]}' WHERE id = 'u1';
+            INSERT INTO session_message(id,session_id,type,seq,time_created,time_updated,data) VALUES
+                ('later', 'main_a', 'user', 6, 1, 1, '{"text":"Not the first message"}'),
+                ('before', 'main_b', 'assistant', 1, 1, 1, '{"text":"Not a user message"}'),
+                ('inline', 'main_b', 'user', 2, 1, 1, '{"text":"  # Inline title\nMore details"}'),
+                ('only_file', 'pre', 'user', 1, 1, 1, '{"content":[{"type":"file"}]}'),
+                ('later_pre', 'pre', 'user', 2, 1, 1, '{"text":"Not the first message"}');
+            UPDATE session_v2 SET title = '' WHERE id = 'pre';
+            INSERT INTO session_part(message_id,session_id,ordinal,type,time_created,time_updated,data) VALUES
+                ('u1','main_a',3,'text',1,1,'{"type":"text","text":"More details"}'),
+                ('u1','main_a',2,'text',1,1,'{"type":"text","text":" **First split prompt** "}'),
+                ('u1','main_a',1,'file',1,1,'{"type":"file","text":"Not a text part"}'),
+                ('u1','main_a',0,'text',1,1,'{"type":"text","text":"<!-- prompt marker -->"}');
+        "#).unwrap();
+
+        let mut plan = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {USER_TEXT_PARTS_QUERY}"))
+            .unwrap();
+        let steps: Vec<String> = plan
+            .query_map(("main_a", "u1"), |row| row.get(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect();
+        assert!(
+            steps
+                .iter()
+                .any(|step| step.contains("USING INDEX") && step.contains("message_id=?")),
+            "{steps:?}"
+        );
+
+        let reply = serde_json::to_value(list(&db_path, None, None, 3)).unwrap();
+        assert_eq!(reply["sessions"][0]["title"], "**First split prompt**");
+        assert_eq!(reply["sessions"][1]["title"], "# Inline title");
+        assert_eq!(reply["sessions"][2]["title"], "");
     }
 
     #[test]
