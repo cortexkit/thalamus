@@ -333,7 +333,7 @@ pub fn environment(folder: &Path) -> BTreeMap<String, String> {
 }
 
 #[cfg(unix)]
-fn private_directories(folder: &Path) -> [(&'static str, PathBuf); 6] {
+fn private_directories(folder: &Path) -> [(&'static str, PathBuf); 7] {
     let home = folder.join("home");
     [
         ("HOME", home.clone()),
@@ -342,11 +342,16 @@ fn private_directories(folder: &Path) -> [(&'static str, PathBuf); 6] {
         ("XDG_STATE_HOME", home.join(".local/state")),
         ("XDG_CACHE_HOME", home.join(".cache")),
         ("TMPDIR", folder.join("tmp")),
+        // Claude Code on macOS keeps its own files (the copies of a prompt's images
+        // among them) under `/tmp/claude-<uid>` whatever TMPDIR says, unless this names
+        // another folder. The image notes then name a path in the session's folder, which
+        // the image-note rule takes out (`journal::image_note`).
+        ("CLAUDE_CODE_TMPDIR", folder.join("tmp")),
     ]
 }
 
 #[cfg(windows)]
-fn private_directories(folder: &Path) -> [(&'static str, PathBuf); 5] {
+fn private_directories(folder: &Path) -> [(&'static str, PathBuf); 6] {
     let home = folder.join("home");
     [
         ("USERPROFILE", home.clone()),
@@ -354,6 +359,7 @@ fn private_directories(folder: &Path) -> [(&'static str, PathBuf); 5] {
         ("LOCALAPPDATA", home.join("AppData").join("Local")),
         ("TEMP", folder.join("tmp")),
         ("TMP", folder.join("tmp")),
+        ("CLAUDE_CODE_TMPDIR", folder.join("tmp")),
     ]
 }
 
@@ -826,7 +832,11 @@ pub(crate) mod tests {
     fn the_environment_is_built_from_nothing() {
         let env = spec(false).environment();
         #[cfg(unix)]
-        let platform = [("HOME", "home"), ("TMPDIR", "tmp")];
+        let platform = [
+            ("HOME", "home"),
+            ("TMPDIR", "tmp"),
+            ("CLAUDE_CODE_TMPDIR", "tmp"),
+        ];
         #[cfg(windows)]
         let platform = [
             ("USERPROFILE", "home"),
@@ -834,6 +844,7 @@ pub(crate) mod tests {
             ("LOCALAPPDATA", "home/AppData/Local"),
             ("TEMP", "tmp"),
             ("TMP", "tmp"),
+            ("CLAUDE_CODE_TMPDIR", "tmp"),
         ];
         for (name, file) in platform.into_iter().chain([
             ("CLAUDE_CONFIG_DIR", "config"),
