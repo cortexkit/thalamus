@@ -147,10 +147,10 @@ fn referenced(body: &[u8]) -> Result<BTreeSet<String>, String> {
     Ok(names)
 }
 
-/// Offer the plan's tools in the plan's order. An offered tool removed from the plan stays
-/// when a historical `tool_reference` names it, so the provider can accept that history; the
-/// tool lane still refuses later calls. Move whole tool entries and leave every other byte as
-/// it is.
+/// Offer the plan's tools in name order. An offered tool removed from the plan stays, in
+/// name order among them, when a historical `tool_reference` names it, so the provider can
+/// accept that history; the tool lane still refuses later calls. Move whole tool entries and
+/// leave every other byte as it is.
 fn membership(
     body: &[u8],
     definitions: &BTreeMap<String, Value>,
