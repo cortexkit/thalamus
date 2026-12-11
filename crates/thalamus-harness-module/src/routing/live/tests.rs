@@ -168,6 +168,7 @@ fn live(connections: Vec<Result<Arc<dyn Connection>, Failure>>) -> (Arc<Live>, A
             cached: Arc::new(Mutex::new(Cached::default())),
             connecting: tokio::sync::Mutex::new(()),
             discovering: tokio::sync::Mutex::new(()),
+            scoped: pool::Pool::default(),
         }),
         calls,
     )
@@ -178,6 +179,279 @@ fn refused(code: &str) -> Failure {
 /// The daemon's refusal `code`, before routing's handler saw the call.
 fn daemon(code: &str) -> Failure {
     Failure::Daemon(json!({"code":code,"detail":null}))
+}
+
+fn scope(owner: &str, reference: &str, epoch: u64) -> SessionScope {
+    SessionScope {
+        owner: subc_protocol::Principal::Reserved {
+            module_id: owner.into(),
+        },
+        scope_ref: reference.into(),
+        epoch,
+        project_id: Some("first-project".into()),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn routing_scope_pool_keys_owner_and_epoch_but_not_project_and_closes_at_idle() {
+    let head = Fake::new("router");
+    let worker = Fake::new("router");
+    let later = Fake::new("router");
+    let operator = Fake::new("router");
+    let reopened = Fake::new("router");
+    let (live, connects) = live(vec![
+        Ok(head.clone()),
+        Ok(worker.clone()),
+        Ok(operator.clone()),
+        Ok(later.clone()),
+        Ok(reopened.clone()),
+    ]);
+    let initial = scope("head-owner", "ref", 3);
+    let worker_scope = scope("worker-owner", "ref", 3);
+    let new_epoch = scope("head-owner", "ref", 4);
+    let new_project = SessionScope {
+        project_id: Some("second-project".into()),
+        ..initial.clone()
+    };
+    let params = json!({"conversation_key": "unchanged", "admission_id": "same-question"});
+    live.call_scoped(&initial, "router", "route.account_for", params.clone())
+        .await
+        .unwrap();
+    live.call_scoped(&worker_scope, "router", "route.account_for", params.clone())
+        .await
+        .unwrap();
+    live.call("router", "route.account_for", params.clone())
+        .await
+        .unwrap();
+    live.call_scoped(&new_project, "router", "route.account_for", params.clone())
+        .await
+        .unwrap();
+    live.call_scoped(&new_epoch, "router", "route.account_for", params.clone())
+        .await
+        .unwrap();
+    assert_eq!(connects.load(Ordering::SeqCst), 4);
+    for (peer, owners, epoch) in [
+        (&head, Some("head-owner"), 3),
+        (&worker, Some("worker-owner"), 3),
+        (&later, Some("head-owner"), 4),
+        (&operator, None, 0),
+    ] {
+        let requests = peer.requests.lock().unwrap();
+        assert_eq!(requests.len(), if Arc::ptr_eq(peer, &head) { 2 } else { 1 });
+        for request in requests.iter() {
+            match owners {
+                Some(owner) => {
+                    let selector = request
+                        .options
+                        .scope
+                        .as_ref()
+                        .expect("scope on managed call");
+                    assert_eq!(
+                        selector.owner,
+                        subc_protocol::Principal::Reserved {
+                            module_id: owner.into()
+                        }
+                    );
+                    assert_eq!(selector.scope_ref, "ref");
+                    assert_eq!(selector.scope_epoch, Some(epoch));
+                }
+                None => assert!(request.options.scope.is_none()),
+            }
+            assert_eq!(
+                request.binding,
+                BindIdentity::new(crate::MODULE_ID, "account-routing")
+            );
+            assert_eq!(
+                request.target,
+                RouteTarget::ManagementSurface {
+                    module_id: "router".into()
+                }
+            );
+            assert!(request.options.consumer_identity.is_none());
+            assert_eq!(
+                request.body,
+                json!({"method":"route.account_for", "params":params})
+            );
+        }
+    }
+    let closed = Arc::downgrade(&head);
+    drop(head);
+    tokio::time::advance(Duration::from_secs(59)).await;
+    assert!(closed.upgrade().is_some());
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+    assert!(
+        closed.upgrade().is_none(),
+        "idle consumer must close without another call"
+    );
+    live.call_scoped(
+        &initial,
+        "router",
+        "route.account_observe",
+        json!({"kind":"run_finished"}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(connects.load(Ordering::SeqCst), 5);
+    assert_eq!(
+        reopened.requests.lock().unwrap()[0].options.scope,
+        Some(initial.selector())
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn routing_scope_pool_waits_at_cap_and_only_reclaims_lru_idle() {
+    let peers: Vec<_> = (0..65).map(|_| Fake::new("router")).collect();
+    let first = Arc::downgrade(&peers[0]);
+    let second = Arc::downgrade(&peers[1]);
+    let (live, connects) = live(
+        peers
+            .into_iter()
+            .map(|peer| Ok(peer as Arc<dyn Connection>))
+            .collect(),
+    );
+    let scope_at = |n: usize| scope("owner", &format!("session-{n}"), 1);
+    let mut leases = Vec::new();
+    for n in 0..64 {
+        leases.push(
+            live.scoped
+                .acquire(live.connector.as_ref(), &scope_at(n))
+                .await
+                .unwrap(),
+        );
+    }
+    live.call_scoped(&scope_at(63), "router", "route.account_for", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(
+        connects.load(Ordering::SeqCst),
+        64,
+        "a concurrent call shares its scope connection"
+    );
+    let started = tokio::time::Instant::now();
+    assert_eq!(
+        live.call_scoped(&scope_at(64), "router", "route.account_for", json!({}))
+            .await,
+        Err(CallFailure::Unreachable)
+    );
+    assert_eq!(started.elapsed(), TIMEOUT);
+    assert_eq!(
+        connects.load(Ordering::SeqCst),
+        64,
+        "no active connection was closed"
+    );
+    let waiting_scope = scope_at(64);
+    let mut waiting =
+        std::pin::pin!(live.call_scoped(&waiting_scope, "router", "route.account_for", json!({})));
+    assert!(futures_util::poll!(&mut waiting).is_pending());
+    let released_at = tokio::time::Instant::now();
+    for index in [1, 0] {
+        let mut idle = leases.remove(index);
+        idle.keep();
+    }
+    waiting.await.unwrap();
+    assert_eq!(
+        released_at.elapsed(),
+        Duration::ZERO,
+        "a waiting call wakes when capacity opens"
+    );
+    assert_eq!(connects.load(Ordering::SeqCst), 65);
+    assert!(
+        second.upgrade().is_none(),
+        "least recently used idle connection closed"
+    );
+    assert!(
+        first.upgrade().is_some(),
+        "more recently used idle connection survived"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn routing_scope_pool_failures_keep_provider_and_consumer_invalidation_separate() {
+    let discovery = Fake::new("old-router");
+    let head = Fake::new("old-router");
+    let worker = Fake::new("old-router");
+    let renewed = Fake::new("new-router");
+    let (live, connects) = live(vec![
+        Ok(discovery.clone()),
+        Ok(head.clone()),
+        Ok(worker.clone()),
+        Ok(renewed.clone()),
+    ]);
+    let a = scope("head", "a", 1);
+    let b = scope("worker", "b", 1);
+    assert_eq!(live.discover().await.as_deref(), Ok("old-router"));
+    head.replies
+        .lock()
+        .unwrap()
+        .push_back(Reply::Fail(daemon("scope_ended")));
+    assert_eq!(
+        live.call_scoped(&a, "old-router", "route.account_for", json!({}))
+            .await,
+        Err(CallFailure::Unreachable)
+    );
+    assert!(
+        discovery.requests.lock().unwrap().is_empty(),
+        "no unscoped fallback"
+    );
+
+    worker
+        .replies
+        .lock()
+        .unwrap()
+        .push_back(Reply::Fail(daemon("module_removed")));
+    assert!(matches!(
+        live.call_scoped(&b, "old-router", "route.account_observe", json!({}))
+            .await,
+        Err(CallFailure::Daemon(_))
+    ));
+    *discovery.module.lock().unwrap() = "new-router".into();
+    assert_eq!(live.discover().await.as_deref(), Ok("new-router"));
+    assert_eq!(discovery.discoveries.load(Ordering::SeqCst), 2);
+
+    head.replies.lock().unwrap().push_back(Reply::Hang);
+    assert_eq!(
+        live.call_scoped(&a, "new-router", "route.account_for", json!({}))
+            .await,
+        Err(CallFailure::Unreachable)
+    );
+    live.call_scoped(&b, "new-router", "route.account_for", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(
+        connects.load(Ordering::SeqCst),
+        3,
+        "worker survived the head's timeout"
+    );
+    live.call_scoped(&a, "new-router", "route.account_for", json!({}))
+        .await
+        .unwrap();
+    assert_eq!(connects.load(Ordering::SeqCst), 4);
+    assert_eq!(
+        renewed.requests.lock().unwrap()[0].options.scope,
+        Some(a.selector())
+    );
+    assert_eq!(
+        worker.requests.lock().unwrap()[1].options.scope,
+        Some(b.selector())
+    );
+}
+
+#[tokio::test]
+async fn routing_scope_pool_needs_launch_attestation_even_for_a_known_provider() {
+    let (mut live, connects) = live(vec![]);
+    Arc::get_mut(&mut live).unwrap().attested = false;
+    assert_eq!(
+        live.call_scoped(
+            &scope("owner", "ref", 1),
+            "router",
+            "route.account_for",
+            json!({})
+        )
+        .await,
+        Err(CallFailure::Unreachable)
+    );
+    assert_eq!(connects.load(Ordering::SeqCst), 0);
 }
 
 async fn describe_finished(live: &Live) {

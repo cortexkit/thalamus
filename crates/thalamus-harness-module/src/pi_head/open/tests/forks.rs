@@ -600,6 +600,7 @@ async fn fork_with_routed_parent(
                 None,
                 Some(id.into()),
                 true,
+                None,
                 tokio::time::Instant::now() + std::time::Duration::from_secs(5),
                 || 100,
             )

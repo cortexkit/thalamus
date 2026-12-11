@@ -1232,6 +1232,7 @@ fn person_run(
         run_id: run_id.to_owned(),
         lineage: session.lineage.clone(),
         send_id: String::new(),
+        scope: session.launch.scope.clone(),
         state: "active".into(),
         reason: None,
         error: None,

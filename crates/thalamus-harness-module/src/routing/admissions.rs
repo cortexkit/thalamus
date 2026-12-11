@@ -52,6 +52,7 @@ impl OpenAdmissions {
                 let admitted = Admitted {
                     gateway_attempt: None,
                     run: row.get(1)?,
+                    session: Some(session.clone()),
                     id: row.get(2)?,
                     module: row.get(3)?,
                     provider: row.get(4)?,

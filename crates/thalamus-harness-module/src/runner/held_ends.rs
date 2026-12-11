@@ -721,6 +721,7 @@ fn hand_over_withdrawn(
                     run_id: send.run_id.clone(),
                     lineage: session.lineage.clone(),
                     send_id: send.send_id.clone(),
+                    scope: session.launch.scope.clone(),
                     state: "pending".into(),
                     reason: None,
                     error: None,

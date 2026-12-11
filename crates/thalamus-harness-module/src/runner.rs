@@ -1878,6 +1878,10 @@ pub(crate) struct RunRecord {
     pub run_id: String,
     pub lineage: String,
     pub send_id: String,
+    /// Delivery authority fixed when this run was recorded. Older runs have no
+    /// scope even if their session now has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope: Option<crate::management::SessionScope>,
     /// `pending` until its prompt lands, then `active`, then a terminal state.
     pub state: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

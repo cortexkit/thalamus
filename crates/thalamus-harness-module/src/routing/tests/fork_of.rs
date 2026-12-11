@@ -25,6 +25,7 @@ async fn admit_head(relay: &Arc<Relay>, id: &str, head: bool) {
             None,
             Some(id.into()),
             head,
+            None,
             tokio::time::Instant::now() + TIMEOUT,
             || 100,
         )

@@ -427,6 +427,7 @@ impl Runner {
                             run.route_decision_id.as_deref(),
                             None,
                             head_scope,
+                            run.scope.as_ref(),
                             deadline,
                             || self.now(),
                         )
@@ -581,6 +582,7 @@ impl Runner {
                     run.route_decision_id.as_deref(),
                     Some(crate::routing::admission_id(session, request_id, attempt)),
                     head_scope,
+                    run.scope.as_ref(),
                     deadline,
                     || self.now(),
                 )

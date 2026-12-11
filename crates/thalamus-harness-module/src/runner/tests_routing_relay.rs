@@ -25,6 +25,16 @@ impl Router {
 
 #[async_trait::async_trait]
 impl crate::routing::Provider for Router {
+    async fn call_scoped(
+        &self,
+        _scope: &crate::management::SessionScope,
+        module: &str,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, crate::routing::CallFailure> {
+        self.call(module, method, params).await
+    }
+
     fn capabilities(&self, _: &str) -> Option<BTreeSet<String>> {
         self.capabilities.clone()
     }
@@ -300,6 +310,7 @@ async fn plugin_backoff_is_capability_gated_and_a_repeated_report_queues_once() 
                 None,
                 Some("synthetic-admission".into()),
                 false,
+                None,
                 Instant::now() + crate::routing::TIMEOUT,
                 || FAILED_AT,
             )

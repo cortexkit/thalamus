@@ -3,6 +3,7 @@
 //! outside a run leaves account selection to the host. A refusal, a hold or a router that
 //! can't answer never does, since an account the host picked itself would bypass
 //! routing's decision and routing would never hear of it.
+use crate::management::SessionScope;
 use async_trait::async_trait;
 use serde_json::{json, Value};
 use std::{
@@ -167,6 +168,17 @@ const REFUSABLE_METHODS: &[&str] = &["apikey"];
 #[async_trait]
 pub(crate) trait Provider: Send + Sync {
     async fn call(&self, module: &str, method: &str, params: Value) -> Result<Value, CallFailure>;
+    /// Ask under the durable run's delivery authority. Providers without scoped
+    /// transport must not issue an unscoped call on its behalf.
+    async fn call_scoped(
+        &self,
+        _scope: &SessionScope,
+        _module: &str,
+        _method: &str,
+        _params: Value,
+    ) -> Result<Value, CallFailure> {
+        Err(CallFailure::Unreachable)
+    }
     /// The routing module to ask, or why there is none to ask.
     async fn discover(&self) -> Result<String, Undiscovered>;
     /// The optional groups routing's `role.describe` says it reads, including names
@@ -187,6 +199,19 @@ pub(crate) trait Provider: Send + Sync {
     /// if no read is pending, or when it fails; the caller bounds this wait.
     async fn wait_capabilities(&self, module: &str) -> Option<BTreeSet<String>> {
         self.capabilities(module)
+    }
+}
+
+async fn call(
+    provider: &dyn Provider,
+    scope: Option<&SessionScope>,
+    module: &str,
+    method: &str,
+    params: Value,
+) -> Result<Value, CallFailure> {
+    match scope {
+        Some(scope) => provider.call_scoped(scope, module, method, params).await,
+        None => provider.call(module, method, params).await,
     }
 }
 
@@ -501,6 +526,7 @@ struct Admitted {
     head_turn: bool,
     account: Choice,
     run: String,
+    session: Option<String>,
     /// The provider asked about, not necessarily the provider id in the answer's
     /// account. An answer is reused only for this same requested provider and model.
     provider: String,
@@ -1043,6 +1069,9 @@ struct Queued {
     event_id: String,
     kind: String,
     params: Value,
+    /// The run lookup key for rows still in memory. A restored row names its run
+    /// in the unchanged wire parameters, but does not name its session.
+    session: Option<String>,
 }
 
 /// When a stop's wait for the outbox ends ([`Relay::drain`]); none while the module
@@ -1724,6 +1753,7 @@ impl Relay {
             decision_id,
             admission_id,
             false,
+            None,
             tokio::time::Instant::now() + TIMEOUT,
             now,
         )
@@ -1745,6 +1775,7 @@ impl Relay {
         decision_id: Option<&str>,
         admission_id: Option<String>,
         head_scope: bool,
+        scope: Option<&SessionScope>,
         deadline: tokio::time::Instant,
         now: impl Fn() -> u64,
     ) -> Selection {
@@ -1812,11 +1843,15 @@ impl Relay {
                 params["decision_id"] = json!(decision);
             }
             let head_turn = params["head_turn"] == true;
-            let answer = self
-                .provider
-                .call(&module, "route.account_for", params)
-                .await
-                .map_err(CallFailure::into_account_error)?;
+            let answer = call(
+                self.provider.as_ref(),
+                scope,
+                &module,
+                "route.account_for",
+                params,
+            )
+            .await
+            .map_err(CallFailure::into_account_error)?;
             Ok::<_, AccountForError>((module, answer, head_turn))
         })
         .await;
@@ -1913,6 +1948,7 @@ impl Relay {
                             head_turn,
                             account: choice.clone(),
                             run: run.into(),
+                            session: Some(session.into()),
                             provider: provider.into(),
                             model: model.into(),
                             module,
@@ -2175,6 +2211,7 @@ impl Relay {
             event_id,
             kind: kind.to_owned(),
             params: fields,
+            session: admission.session.clone(),
         };
         let now_ms = self.outbox.now_ms();
         let advertised = self
@@ -3120,7 +3157,7 @@ async fn send_observations(
             biased;
             result = tokio::time::timeout(
                 TIMEOUT,
-                transport.call(module, "route.account_observe", observation.params.clone()),
+                call(transport.as_ref(), row.scope.as_deref(), module, "route.account_observe", observation.params.clone()),
             ) => result,
             () = drain_deadline(&mut stopping) => return,
         };
@@ -3420,6 +3457,7 @@ impl Relay {
                 provider: None,
             },
             run: run_id.to_owned(),
+            session: None,
             provider: String::new(),
             model: String::new(),
             module: module.to_owned(),

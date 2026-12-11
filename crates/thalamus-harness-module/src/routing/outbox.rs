@@ -8,7 +8,7 @@
 //! The relay holds only the outbox's oldest rows in memory, at most [`QUEUE_CAPACITY`]
 //! of them, in the order they were stored. Rows stored while that many are held stay in
 //! the store alone and are read back, in order, once the ones held are sent.
-use super::{admissions::Change, Queued, QUEUE_CAPACITY};
+use super::{admissions::Change, Queued, SessionScope, QUEUE_CAPACITY};
 #[cfg(test)]
 use crate::sqlite_integer::read_u64;
 use crate::Error;
@@ -45,6 +45,52 @@ pub(super) struct Row {
     /// aren't JSON, or a text column isn't text. Such a row is never sent.
     pub unreadable: bool,
     pub stored_at_ms: u64,
+    /// Resolved from the run record when the sender takes the row, not persisted in the outbox.
+    pub scope: Option<Arc<SessionScope>>,
+}
+
+fn run_scope(
+    conn: &rusqlite::Connection,
+    observation: &Queued,
+) -> rusqlite::Result<Option<SessionScope>> {
+    // Account-state reports without a run, and observations of pre-upgrade or
+    // erased runs, have no run carrier. Never use the session's current scope:
+    // it may already have rolled to a different owner or epoch.
+    let Some(run) = observation.params["run_id"].as_str() else {
+        return Ok(None);
+    };
+    let scope: Option<String> = if let Some(session) = &observation.session {
+        conn.query_row(
+            "SELECT json_extract(summary,'$.scope') FROM harness_runner_run WHERE session_ref=?1 AND run_id=?2",
+            params![session, run],
+            |row| row.get::<_, Option<String>>(0),
+        ).optional()?.flatten()
+    } else {
+        // The on-disk outbox predates scoped delivery and has no session key. Run
+        // IDs include the session when generated; refuse to guess on a collision.
+        let mut stmt = conn.prepare_cached("SELECT json_extract(summary,'$.scope') FROM harness_runner_run WHERE run_id=?1 LIMIT 2")?;
+        let mut rows = stmt.query([run])?;
+        let scope = rows
+            .next()?
+            .map(|row| row.get::<_, Option<String>>(0))
+            .transpose()?
+            .flatten();
+        if rows.next()?.is_some() {
+            return Err(rusqlite::Error::InvalidQuery);
+        }
+        scope
+    };
+    scope
+        .map(|scope| {
+            serde_json::from_str(&scope).map_err(|error| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    0,
+                    rusqlite::types::Type::Text,
+                    Box::new(error),
+                )
+            })
+        })
+        .transpose()
 }
 
 /// What storing an observation did.
@@ -196,6 +242,28 @@ impl Outbox {
             .unwrap_or_else(|p| p.into_inner())
             .upgrade();
         let running = events.as_ref().is_some_and(|p| p.is_running());
+        let (seq, scoped) = self.store.with_conn_fenced(|tx| {
+            let scoped = run_scope(tx, observation)?.is_some();
+            let inserted = tx.execute(
+                "INSERT OR IGNORE INTO harness_runner_routing_outbox(event_id,module,kind,params,stored_at_ms) VALUES (?1,?2,?3,?4,?5)",
+                params![
+                    observation.event_id,
+                    observation.module,
+                    observation.kind,
+                    observation.params.to_string(),
+                    now_ms as i64
+                ],
+            )?;
+            let seq = tx.last_insert_rowid();
+            // The bus has no run carrier. Even a twin of a direct scoped send
+            // could reach routing first and be applied without the scope the daemon supplies.
+            if inserted == 1 && running && !scoped {
+                crate::fact_events::route(tx, &observation.event_id, "route.account_observe", &observation.params)?;
+            }
+            let seq = (inserted == 1).then_some(seq);
+            change.apply(tx, seq)?;
+            Ok((seq, scoped))
+        })?;
         let stream = advertised && running;
         if !advertised {
             pending.stream_range_open = false;
@@ -211,33 +279,12 @@ impl Outbox {
             };
             tracing::info!(target: "routing", mode = if stream { "stream_only" } else { "direct" }, reason, "routing observation delivery mode changed");
         }
-        let seq = self.store.with_conn_fenced(|tx| {
-            let inserted = tx.execute(
-                "INSERT OR IGNORE INTO harness_runner_routing_outbox(event_id,module,kind,params,stored_at_ms) VALUES (?1,?2,?3,?4,?5)",
-                params![
-                    observation.event_id,
-                    observation.module,
-                    observation.kind,
-                    observation.params.to_string(),
-                    now_ms as i64
-                ],
-            )?;
-            let seq = tx.last_insert_rowid();
-            // No attached, running drainer means no bus stream copy. Temporary
-            // credential failures do not detach a drainer or disable queueing.
-            if inserted == 1 && running {
-                crate::fact_events::route(tx, &observation.event_id, "route.account_observe", &observation.params)?;
-            }
-            let seq = (inserted == 1).then_some(seq);
-            change.apply(tx, seq)?;
-            Ok(seq)
-        })?;
         let Some(seq) = seq else {
             return Ok(Pushed::Repeat);
         };
         // A fact publisher's acknowledgement does not tell us routing has applied
         // a plugin's limit. Keep the stream copy, but wait for the direct reply.
-        if require_router_reply {
+        if scoped || require_router_reply {
             pending.stream_range_open = false;
         } else if advertised {
             // Ignored duplicate inserts can consume sequence numbers. Only a mode
@@ -261,6 +308,7 @@ impl Outbox {
                 parked: None,
                 unreadable: false,
                 stored_at_ms: now_ms,
+                scope: None,
             });
             pending.last_seq = seq;
         } else {
@@ -310,10 +358,12 @@ impl Outbox {
                                 module: module.unwrap_or_default(),
                                 kind: kind.unwrap_or_default(),
                                 params: params.unwrap_or(Value::Null),
+                                session: None,
                             },
                             parked: text(row, 5)?,
                             unreadable,
                             stored_at_ms: row.get::<_, i64>(6).unwrap_or(0).max(0) as u64,
+                            scope: None,
                         })
                     })?
                     .collect()
@@ -324,11 +374,21 @@ impl Outbox {
             }
             pending.rows.extend(rows);
         }
-        Ok(match pending.rows.front() {
-            Some(row) => Next::Send(row.clone()),
-            None if pending.closed => Next::Done,
-            None => Next::Wait,
-        })
+        let Some(mut row) = pending.rows.front().cloned() else {
+            return Ok(if pending.closed {
+                Next::Done
+            } else {
+                Next::Wait
+            });
+        };
+        drop(pending);
+        if !row.unreadable && row.observation.params["run_id"].is_string() {
+            row.scope = self
+                .store
+                .with_read(|conn| run_scope(conn, &row.observation))?
+                .map(Arc::new);
+        }
+        Ok(Next::Send(row))
     }
 
     /// Delete `row`, the one [`Outbox::next`] gave, once routing has it or refused it, and
@@ -482,6 +542,9 @@ impl Outbox {
     }
 
     pub(super) fn stream_deadline(&self, row: &Row) -> Option<tokio::time::Instant> {
+        if row.scope.is_some() {
+            return None;
+        }
         self.lock()
             .stream_ranges
             .iter()
@@ -553,6 +616,84 @@ mod tests {
     use super::*;
 
     #[test]
+    fn routing_scope_outbox_never_publishes_a_scoped_twin_and_sends_orphan_unscoped() {
+        use serde_json::json;
+        let store = crate::routing::tests::scratch_store("route-scoped-bus");
+        let outbox = Outbox::open(store.clone(), None).unwrap();
+        let publisher =
+            crate::fact_events::Publisher::open(store.clone(), crate::session_events::ROUTE_FACT)
+                .unwrap();
+        publisher.set_running_for_test(true);
+        outbox.attach_events(&publisher);
+        let scope = SessionScope {
+            owner: subc_protocol::Principal::Reserved {
+                module_id: "head-owner".into(),
+            },
+            scope_ref: "head-ref".into(),
+            epoch: 2,
+            project_id: Some("head-project".into()),
+        };
+        let record = json!({"scope":scope,"state":"completed"}).to_string();
+        store.with_conn_fenced(|tx| tx.execute(
+            "INSERT INTO harness_runner_run(session_ref,run_id,seq,record,summary) VALUES ('head','kept-run',1,?1,?1)",
+            [&record],
+        )).unwrap();
+        for (id, kind, body) in [
+            ("finish", "run_finished", json!({"run_id":"kept-run"})),
+            (
+                "exhausted",
+                "account_limit_exhausted",
+                json!({"limit_window":"five_hour"}),
+            ),
+        ] {
+            outbox
+                .push(
+                    &Queued {
+                        session: Some("head".into()),
+                        module: "router".into(),
+                        event_id: id.into(),
+                        kind: kind.into(),
+                        params: body,
+                    },
+                    100,
+                    true,
+                    false,
+                    Change::None,
+                )
+                .unwrap();
+        }
+        let Next::Send(head) = outbox.next().unwrap() else {
+            panic!("missing scoped row")
+        };
+        assert_eq!(head.scope.as_deref(), Some(&scope));
+        assert!(outbox.stream_deadline(&head).is_none());
+        assert_eq!(
+            publisher.snapshot()["pending"],
+            1,
+            "only the account-state report gets a bus twin"
+        );
+        drop(outbox);
+
+        store
+            .with_conn_fenced(|tx| {
+                tx.execute("DELETE FROM harness_runner_run WHERE run_id='kept-run'", [])
+            })
+            .unwrap();
+        let replayed = Outbox::open(store, None).unwrap();
+        let Next::Send(orphan) = replayed.next().unwrap() else {
+            panic!("missing orphaned row")
+        };
+        assert_eq!(orphan.scope, None);
+        assert_eq!(orphan.observation.params, json!({"run_id":"kept-run"}));
+        replayed.remove(&orphan).unwrap();
+        let Next::Send(account_state) = replayed.next().unwrap() else {
+            panic!("missing account-state row")
+        };
+        assert_eq!(account_state.scope, None);
+        assert_eq!(account_state.observation.event_id, "exhausted");
+    }
+
+    #[test]
     fn stream_sequence_ranges_grow_with_mode_changes_not_duplicate_sequence_gaps() {
         let store = crate::routing::tests::scratch_store("route-stream-sequence-ranges");
         let outbox = Outbox::open(store, None).unwrap();
@@ -561,6 +702,7 @@ mod tests {
             module: "router".into(),
             kind: "attempt".into(),
             params: serde_json::json!({}),
+            session: None,
         };
         let now = outbox.now_ms();
         assert_eq!(
@@ -612,6 +754,7 @@ mod tests {
                         event_id: id.into(),
                         kind: "attempt".into(),
                         params: serde_json::json!({"event_id":id,"kind":"attempt"}),
+                        session: None,
                     },
                     100,
                     false,
@@ -660,6 +803,7 @@ mod tests {
             event_id: "admission:1:attempt".into(),
             kind: "attempt".into(),
             params: serde_json::json!({"event_id":"admission:1:attempt","kind":"attempt","admission_id":"admission"}),
+            session: None,
         };
         assert_eq!(
             outbox
@@ -734,6 +878,7 @@ mod tests {
                         module: "router".into(),
                         kind: "run_finished".into(),
                         params: serde_json::json!({}),
+                        session: None,
                     },
                     100,
                     false,
