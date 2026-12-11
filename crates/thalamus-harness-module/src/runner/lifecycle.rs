@@ -733,6 +733,9 @@ impl Runner {
                     }
                 }
                 for mut run in runs.into_iter().filter(|run| !run.terminal()) {
+                    if run.is_spend_paused() {
+                        continue;
+                    }
                     if run.state == "pending" && queued.contains(&run.send_id) {
                         continue;
                     }

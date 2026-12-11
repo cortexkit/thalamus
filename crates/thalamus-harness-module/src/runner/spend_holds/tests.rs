@@ -73,7 +73,7 @@ async fn budget_hold_survives_loss_between_the_hold_commit_and_routing_observati
         .route_account_reply(
             &session,
             &json!({
-                "op":"account_for", "provider":"anthropic", "model":"opus", "refusals": true,
+                "op":"account_for", "provider":"anthropic", "model":"opus", "refusals": true, "step":"main",
             }),
         )
         .await;
@@ -231,7 +231,17 @@ async fn budget_hold_is_recorded_before_a_decision_started_run_reuses_its_choice
     let replay = ask(&f.runner, &session, "admit", Some("cached-step")).await;
     assert_eq!(replay["ask"], recorded.admission_id);
     assert_eq!(run(&f.runner, &session).budget_hold, Some(recorded));
-    assert_eq!(f.runner.store.write_transactions(), before);
+    assert_eq!(
+        f.runner.store.write_transactions(),
+        before + 1,
+        "the first held main step records only its ordinal and empty estimate"
+    );
+    ask(&f.runner, &session, "admit", Some("cached-step")).await;
+    assert_eq!(
+        f.runner.store.write_transactions(),
+        before + 1,
+        "a retry does not rewrite the check"
+    );
     assert_eq!(fake.account_requests().len(), 1);
     assert!(f.runner.store.next_budget_release().unwrap().is_none());
 }

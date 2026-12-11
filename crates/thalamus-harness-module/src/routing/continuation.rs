@@ -21,6 +21,7 @@ impl Relay {
         candidates: Option<&Value>,
         head_scope: bool,
         scope: Option<&SessionScope>,
+        fence: Option<SelectionFence>,
         deadline: Instant,
         now: impl Fn() -> u64,
     ) -> Option<Selection> {
@@ -95,6 +96,7 @@ impl Relay {
                                 now(),
                                 scope,
                                 budget_hold.clone(),
+                                fence,
                             )
                             .await;
                         // Even a losing offer may have reserved a hold. The runner compares it
@@ -103,8 +105,14 @@ impl Relay {
                             .as_ref()
                             .filter(|_| !matches!(selection.admission, Admission::Chosen(_)))
                         {
-                            let _ =
-                                self.commit_budget_hold(session, &run_id, scope, Some(hold), false);
+                            let _ = self.commit_budget_hold(
+                                session,
+                                &run_id,
+                                scope,
+                                Some(hold),
+                                None,
+                                None,
+                            );
                         }
                         selection
                     }
@@ -178,6 +186,7 @@ impl Relay {
         now_ms: u64,
         scope: Option<&SessionScope>,
         budget_hold: Option<PlacedHold>,
+        fence: Option<SelectionFence>,
     ) -> Selection {
         let valid_for = offer.valid_until_ms.saturating_sub(now_ms);
         if valid_for == 0 {
@@ -217,12 +226,14 @@ impl Relay {
                 offer,
                 scope.as_ref(),
                 budget_hold.as_ref(),
+                fence,
             )
         })
         .await
         .unwrap_or_else(|_| Selection::of(Admission::Unavailable("store")))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn commit_offer(
         &self,
         session: &str,
@@ -231,6 +242,7 @@ impl Relay {
         offer: ContinueOffer,
         scope: Option<&SessionScope>,
         budget_hold: Option<&PlacedHold>,
+        fence: Option<SelectionFence>,
     ) -> Selection {
         let run = &question.run_id;
         let stale = || Selection::of(Admission::Unavailable("stale_continuation"));
@@ -245,9 +257,17 @@ impl Relay {
         {
             return stale();
         }
-        if let Err(why) = self.commit_budget_hold(session, run, scope, budget_hold, true) {
-            return Selection::of(Admission::Unavailable(why));
-        }
+        let committed_revision = match self.commit_budget_hold(
+            session,
+            run,
+            scope,
+            budget_hold,
+            Some(&offer.credential_id),
+            fence,
+        ) {
+            Ok(revision) => revision,
+            Err(why) => return Selection::of(Admission::Unavailable(why)),
+        };
         previous.account.account_id = offer.account;
         previous.account.credential_id = offer.credential_id;
         previous.decision_id = Some(offer.decision_id);
@@ -288,6 +308,7 @@ impl Relay {
         latest.insert(session.into(), previous.clone());
         let mut selection = Selection::of(Admission::Chosen(previous.account));
         selection.admission_id = Some(previous.id);
+        selection.spend_revision = committed_revision;
         selection
     }
 }

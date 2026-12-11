@@ -35,12 +35,15 @@ struct StoredChoice {
     choice: Choice,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     decision_id: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    side: bool,
 }
 
 fn encode_account(admission: &Admitted) -> rusqlite::Result<String> {
     serde_json::to_string(&StoredChoice {
         choice: admission.account.clone(),
         decision_id: admission.decision_id.clone(),
+        side: admission.side,
     })
     .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
 }
@@ -90,11 +93,12 @@ impl OpenAdmissions {
                     // After a restart we cannot know whether the host sent the
                     // request. Finish it normally rather than claiming it did not go out.
                     used: true,
+                    side: account.side,
                 };
                 let key = (session.clone(), admitted.run.clone());
                 if row.get::<_, Option<bool>>(10)?.unwrap_or(false) {
                     open.ended.insert(key.clone());
-                } else {
+                } else if !admitted.side {
                     open.latest.insert(session, admitted.clone());
                 }
                 if row.get::<_, bool>(9)? {

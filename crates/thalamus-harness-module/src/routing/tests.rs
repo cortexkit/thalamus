@@ -82,6 +82,11 @@ pub(crate) fn scratch_store(label: &str) -> Arc<cortexkit_store::SqliteStore> {
     )
 }
 
+type VerdictGate = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
+
 pub(crate) struct Fake {
     pub calls: Mutex<Vec<(String, String, Value)>>,
     pub scoped_calls: Mutex<Vec<(SessionScope, String, Value)>>,
@@ -91,6 +96,10 @@ pub(crate) struct Fake {
     pub capabilities: Mutex<Option<BTreeSet<String>>>,
     pub(crate) budget_discoveries: std::sync::atomic::AtomicUsize,
     pub(crate) budget_discovery_stalled: std::sync::atomic::AtomicBool,
+    pub(crate) budget_route_stalled: std::sync::atomic::AtomicBool,
+    pub(crate) budget_missing: std::sync::atomic::AtomicBool,
+    pub(crate) verdict_reply: Mutex<Result<Value, CallFailure>>,
+    pub(crate) verdict_gate: Mutex<Option<VerdictGate>>,
     pub(crate) budget_release_reply: Mutex<Result<Value, CallFailure>>,
     /// Discovery fails as when the daemon can't be reached.
     pub unreachable: std::sync::atomic::AtomicBool,
@@ -118,6 +127,10 @@ impl Fake {
             capabilities: Mutex::new(Some(BTreeSet::from(["account_warm_credential".into()]))),
             budget_discoveries: Default::default(),
             budget_discovery_stalled: Default::default(),
+            budget_route_stalled: Default::default(),
+            budget_missing: Default::default(),
+            verdict_reply: Mutex::new(Ok(json!({"decision": "allow"}))),
+            verdict_gate: Mutex::new(None),
             budget_release_reply: Mutex::new(Ok(json!({"released": false}))),
             unreachable: std::sync::atomic::AtomicBool::new(false),
             account_pending: std::sync::atomic::AtomicBool::new(false),
@@ -138,6 +151,20 @@ impl Fake {
             .filter(|(_, method, _)| method == "route.account_for")
             .map(|(_, _, body)| body.clone())
             .collect()
+    }
+
+    pub(crate) async fn account_asks(&self, count: usize) {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let changed = self.changed.notified();
+                if self.account_requests().len() >= count {
+                    return;
+                }
+                changed.await;
+            }
+        })
+        .await
+        .expect("routing question arrived");
     }
     pub(crate) async fn observations(&self, count: usize) -> Vec<Value> {
         tokio::time::timeout(Duration::from_secs(3), async {
@@ -170,6 +197,9 @@ impl Provider for Fake {
         method: &str,
         params: Value,
     ) -> Result<Value, CallFailure> {
+        if method == "budget.verdict" && self.budget_route_stalled.load(Ordering::SeqCst) {
+            return std::future::pending().await;
+        }
         self.scoped_calls
             .lock()
             .unwrap()
@@ -195,6 +225,9 @@ impl Provider for Fake {
         if self.budget_discovery_stalled.load(Ordering::SeqCst) {
             return std::future::pending().await;
         }
+        if self.budget_missing.load(Ordering::SeqCst) {
+            return Err(CallFailure::Unreachable);
+        }
         Ok("spending-tracker".into())
     }
     async fn call(&self, module: &str, method: &str, params: Value) -> Result<Value, CallFailure> {
@@ -205,6 +238,14 @@ impl Provider for Fake {
         self.changed.notify_one();
         if method == "budget.release" {
             self.budget_release_reply.lock().unwrap().clone()
+        } else if method == "budget.verdict" {
+            let reply = self.verdict_reply.lock().unwrap().clone();
+            let gate = self.verdict_gate.lock().unwrap().take();
+            if let Some((entered, release)) = gate {
+                let _ = entered.send(());
+                let _ = release.await;
+            }
+            reply
         } else if method == "route.account_observe" {
             if self.observation_pending.load(Ordering::Relaxed) {
                 return std::future::pending().await;

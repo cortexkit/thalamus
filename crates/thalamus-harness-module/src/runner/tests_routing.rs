@@ -736,6 +736,7 @@ async fn refuse(
             true,
             false,
             false,
+            super::SpendAsk::Legacy,
             crate::routing::TIMEOUT,
             None::<std::future::Pending<()>>,
             |_| withheld,

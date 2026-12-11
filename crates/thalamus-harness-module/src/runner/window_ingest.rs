@@ -1235,6 +1235,7 @@ fn person_run(
         scope: session.launch.scope.clone(),
         agent_id: None,
         budget_hold: None,
+        spend_checks: None,
         state: "active".into(),
         reason: None,
         error: None,

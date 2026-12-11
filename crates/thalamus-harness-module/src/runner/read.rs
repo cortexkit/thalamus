@@ -1046,7 +1046,12 @@ impl RunMeta {
 
     fn restart_wait(&self) -> Option<cortexkit_role_llm_runner::awaits::RunAwaits> {
         (!self.terminal())
-            .then(|| self.restart.as_ref()?.awaits())
+            .then(|| {
+                self.restart
+                    .as_ref()
+                    .filter(|restart| restart.spend_pause().is_none())?
+                    .awaits()
+            })
             .flatten()
     }
 

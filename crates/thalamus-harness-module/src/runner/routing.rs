@@ -1,7 +1,20 @@
 use super::*;
-use crate::routing::Admission;
+use crate::routing::{Admission, SelectionFence};
 use std::future::Future;
 use thalamus_harness::ledger::ReceiptState;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SpendAsk {
+    Legacy,
+    Side,
+    Main,
+}
+
+fn stopped(stop: super::spend_check::Stop) -> crate::routing::Selection {
+    let mut selection = crate::routing::Selection::of(Admission::NoRun);
+    selection.spend_stop = Some(stop.refusal());
+    selection
+}
 
 /// How often one account request asks routing: under its admission's attempt, and once
 /// more under the next when routing answers that admission expired.
@@ -126,13 +139,26 @@ impl Runner {
                         value["mode"] == "continue",
                         waits_for_capacity,
                         waits_for_selection,
+                        if !refusals {
+                            SpendAsk::Legacy
+                        } else if value["step"] == "main" {
+                            SpendAsk::Main
+                        } else {
+                            SpendAsk::Side
+                        },
                         reply_wait,
                         None::<std::future::Pending<()>>,
                         |selection| refusals && selection.refusal(waits_for_capacity).is_some(),
                     )
                     .await;
                 let mut reply = json!({"choice": selection.admission.choice()});
-                if let Some(refused) = selection.refusal(waits_for_capacity).filter(|_| refusals) {
+                if let Some(refused) = selection
+                    .spend_stop
+                    .as_ref()
+                    .cloned()
+                    .or_else(|| selection.refusal(waits_for_capacity))
+                    .filter(|_| refusals)
+                {
                     reply["refused"] = refused;
                 } else if let Some(ask) = selection.admission_id {
                     reply["ask"] = json!(ask);
@@ -242,6 +268,7 @@ impl Runner {
             false,
             false,
             false,
+            SpendAsk::Legacy,
             crate::routing::TIMEOUT,
             None::<std::future::Pending<()>>,
             |_| withholds,
@@ -276,6 +303,7 @@ impl Runner {
             false,
             true,
             false,
+            SpendAsk::Legacy,
             crate::routing::TIMEOUT,
             Some(abort),
             |_| true,
@@ -308,6 +336,7 @@ impl Runner {
         continues: bool,
         waits_for_capacity: bool,
         waits_for_selection: bool,
+        spend_ask: SpendAsk,
         reply_wait: std::time::Duration,
         abort: Option<impl Future<Output = ()> + Send>,
         withholds: impl FnOnce(&crate::routing::Selection) -> bool,
@@ -329,11 +358,8 @@ impl Runner {
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .clone();
-        let Some(relay) = relay else {
+        if relay.is_none() && spend_ask == SpendAsk::Legacy {
             return Selection::of(Admission::NoRouter);
-        };
-        if provider.is_empty() || model.is_empty() {
-            return Selection::of(Admission::Refused("invalid_request".into()));
         }
         let run = match self.admitted_run(session) {
             Ok(Some(run)) => run,
@@ -343,6 +369,23 @@ impl Runner {
                 return unreadable();
             }
         };
+        if spend_ask != SpendAsk::Legacy {
+            if run.cancel_requested {
+                return stopped(super::spend_check::Stop::RunEnded);
+            }
+            if let Some(stop) = run.spend_stop() {
+                return stopped(stop);
+            }
+            if spend_ask == SpendAsk::Main && run.spend_request_is_old(request_id) {
+                return stopped(super::spend_check::Stop::RunEnded);
+            }
+        }
+        let Some(relay) = relay else {
+            return Selection::of(Admission::NoRouter);
+        };
+        if provider.is_empty() || model.is_empty() {
+            return Selection::of(Admission::Refused("invalid_request".into()));
+        }
         // Whether the session is a head, which the router is told (`head_turn`).
         let head_scope = match self.session(session) {
             Ok(Some(record)) => record.head_scope,
@@ -379,6 +422,12 @@ impl Runner {
             None
         };
         let (relay, run, decision_choice) = (&relay, &run, &decision_choice);
+        let fence = SelectionFence {
+            revision: run.spend_revision(),
+            side: spend_ask == SpendAsk::Side,
+            held: run.budget_hold.is_some(),
+        };
+        let protected_side = fence.side && fence.held;
         let ask = |deadline| async move {
             if let Some((choice, id)) = decision_choice {
                 let mut selection = Selection::of(Admission::Chosen(choice.clone()));
@@ -392,7 +441,7 @@ impl Runner {
                     return selection;
                 }
             }
-            let continuation = if continues {
+            let continuation = if continues && !protected_side {
                 relay
                     .continue_account(
                         session,
@@ -402,6 +451,7 @@ impl Runner {
                         candidates,
                         head_scope,
                         run.scope.as_ref(),
+                        Some(fence),
                         deadline,
                         || self.now(),
                     )
@@ -423,6 +473,7 @@ impl Runner {
                         candidates,
                         request_id,
                         head_scope,
+                        fence,
                         deadline,
                     )
                     .await
@@ -435,7 +486,7 @@ impl Runner {
                         )
                         .await;
                     relay
-                        .select_with_hint_until(
+                        .select_with_fence_until(
                             session,
                             &run.run_id,
                             provider,
@@ -447,13 +498,22 @@ impl Runner {
                             None,
                             head_scope,
                             run.scope.as_ref(),
+                            Some(fence),
                             deadline,
                             || self.now(),
                         )
                         .await
                 }
             };
-            relay.remember_selection(session, &run.run_id, requested_provider, model, &selection);
+            if spend_ask == SpendAsk::Legacy {
+                relay.remember_selection(
+                    session,
+                    &run.run_id,
+                    requested_provider,
+                    model,
+                    &selection,
+                );
+            }
             selection
         };
         let holds_account = || {
@@ -480,6 +540,45 @@ impl Runner {
                 selection
             }
         };
+        if spend_ask != SpendAsk::Legacy {
+            let revision = selection
+                .spend_revision
+                .unwrap_or_else(|| run.spend_revision());
+            let credential = selection.admission.credential_id();
+            let valid = if spend_ask == SpendAsk::Main && credential.is_some() {
+                self.check_spend(
+                    session,
+                    &run.run_id,
+                    revision,
+                    credential,
+                    request_id,
+                    deadline,
+                    relay,
+                )
+                .await
+            } else {
+                self.store
+                    .snapshot(session, |tx| {
+                        Ok(self.spend_current(tx, &run.run_id, revision)?.map(|_| ()))
+                    })
+                    .unwrap_or(Err(super::spend_check::Stop::RunEnded))
+            };
+            if let Err(stop) = valid {
+                return stopped(stop);
+            }
+            if !protected_side && !selection.side_admission {
+                relay.remember_selection(
+                    session,
+                    &run.run_id,
+                    requested_provider,
+                    model,
+                    &selection,
+                );
+            }
+        }
+        if protected_side || selection.side_admission {
+            return selection;
+        }
         // Noted before the run is read again below: a run that ended meanwhile is
         // released there, which drops the note with it.
         let withheld = withholds(&selection);
@@ -508,12 +607,20 @@ impl Runner {
             }
             Ok(_) => {
                 relay.run_finished(session, &run.run_id);
-                Selection::of(Admission::NoRun)
+                if spend_ask == SpendAsk::Legacy {
+                    Selection::of(Admission::NoRun)
+                } else {
+                    stopped(super::spend_check::Stop::RunEnded)
+                }
             }
             Err(error) => {
                 relay.run_finished(session, &run.run_id);
                 tracing::warn!(target: "routing", session_ref = session, %error, "account_for could not read the run it asked for");
-                unreadable()
+                if spend_ask == SpendAsk::Legacy {
+                    unreadable()
+                } else {
+                    stopped(super::spend_check::Stop::RunEnded)
+                }
             }
         }
     }
@@ -535,6 +642,7 @@ impl Runner {
         candidates: Option<&Value>,
         request_id: &str,
         head_scope: bool,
+        fence: SelectionFence,
         deadline: tokio::time::Instant,
     ) -> crate::routing::Selection {
         // A restarted module has unknown capabilities again. Replaying an admission
@@ -590,7 +698,7 @@ impl Runner {
         let mut asked = 0;
         loop {
             let selection = relay
-                .select_with_hint_until(
+                .select_with_fence_until(
                     session,
                     &run.run_id,
                     provider,
@@ -602,6 +710,7 @@ impl Runner {
                     Some(crate::routing::admission_id(session, request_id, attempt)),
                     head_scope,
                     run.scope.as_ref(),
+                    Some(fence),
                     deadline,
                     || self.now(),
                 )
@@ -663,29 +772,26 @@ impl Runner {
     /// whose prompt the host hasn't taken can't have sent anything yet, and when two runs
     /// qualify the request's run is unknown: neither case names a run to admit for.
     pub(crate) fn admitted_run(&self, session: &str) -> Result<Option<RunRecord>, crate::Error> {
-        let (active, pending) = self.store.snapshot(session, |tx| {
-            let runs = tx.live_runs::<RunRecord>()?;
-            if let Some(active) = runs.iter().rev().find(|r| r.state == "active") {
-                return Ok((Some(active.clone()), Vec::new()));
-            }
-            let mut pending = Vec::new();
-            for run in runs.into_iter().filter(|r| r.state == "pending") {
-                if let Some(send) = tx.send::<SendRecord>(&run.send_id)? {
-                    pending.push((run, send.delivery_id));
-                }
-            }
-            Ok((None, pending))
-        })?;
-        if active.is_some() {
-            return Ok(active);
+        self.store.snapshot(session, |tx| self.admitted_run_in(tx))
+    }
+
+    pub(super) fn admitted_run_in(
+        &self,
+        tx: &store::Tx<'_>,
+    ) -> rusqlite::Result<Option<RunRecord>> {
+        let mut runs = tx.live_runs::<RunRecord>()?;
+        if let Some(active) = runs.iter().rposition(|r| r.state == "active") {
+            return Ok(Some(runs.swap_remove(active)));
         }
-        let mut taken = Vec::new();
-        for (run, delivery) in pending {
+        let mut taken = None;
+        for run in runs {
+            let Some(send) = tx.send::<SendRecord>(&run.send_id)? else {
+                continue;
+            };
             // Handed over, or already landed in a request the runner hasn't taken in yet:
             // either way the host holds the prompt and its run is about to start.
-            let held = self
-                .receipts
-                .record(&DeliveryId(delivery))?
+            let held = tx
+                .delivery_receipt(&send.delivery_id)?
                 .is_some_and(|receipt| {
                     matches!(
                         receipt.state,
@@ -693,13 +799,13 @@ impl Runner {
                     )
                 });
             if held {
-                taken.push(run);
+                if taken.is_some() {
+                    return Ok(None);
+                }
+                taken = Some(run);
             }
         }
-        Ok(match <[RunRecord; 1]>::try_from(taken) {
-            Ok([run]) => Some(run),
-            Err(_) => None,
-        })
+        Ok(taken)
     }
 }
 

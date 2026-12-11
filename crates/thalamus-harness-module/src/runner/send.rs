@@ -3408,6 +3408,7 @@ impl Runner {
                         scope: session.launch.scope.clone(),
                         agent_id: send.agent_id.clone(),
                         budget_hold: None,
+                        spend_checks: None,
                         state: "error".into(),
                         reason: None,
                         error: Some(serde_json::to_value(error).expect("run error is JSON")),
@@ -3448,6 +3449,7 @@ impl Runner {
                         scope: session.launch.scope.clone(),
                         agent_id: send.agent_id.clone(),
                         budget_hold: None,
+                        spend_checks: None,
                         state: "pending".into(),
                         reason: None,
                         error: None,
@@ -4328,19 +4330,38 @@ impl Runner {
         let run: Option<RunRecord> = self
             .store
             .read(&session_ref, |tx| tx.run(&request.run_id))?;
-        let Some(mut run) = run.filter(|r| r.lineage == session.lineage && r.state == "active")
-        else {
+        let Some(mut run) = run.filter(|r| {
+            r.lineage == session.lineage && (r.state == "active" || r.is_spend_paused())
+        }) else {
             return Ok(json!("not_active"));
         };
+        if run.is_spend_paused() {
+            self.store
+                .write(&session_ref, |tx| self.cancel_spend_pause_in(tx, &mut run))?;
+            self.wake.notify_one();
+            return Ok(json!("ack"));
+        }
         if self.cancel_restart_wait(&session_ref, &mut run)? {
             return Ok(json!("ack"));
         }
         if self.stop_unknown_run(&session_ref, &session, &mut run)? {
             return Ok(json!("ack"));
         }
-        run.cancel_requested = true;
-        self.store
-            .write(&session_ref, |tx| tx.put_run(&run.run_id.clone(), &run))?;
+        let paused = self.store.write(&session_ref, |tx| {
+            let Some(mut current) = tx.run::<RunRecord>(&run.run_id)? else {
+                return Ok(false);
+            };
+            if self.cancel_spend_pause_in(tx, &mut current)? {
+                return Ok(true);
+            }
+            current.cancel_requested = true;
+            tx.put_run(&run.run_id, &current)?;
+            Ok(false)
+        })?;
+        if paused {
+            self.wake.notify_one();
+            return Ok(json!("ack"));
+        }
         if let Some(host) = &session.host {
             let _move_activity =
                 self.move_activity(&session_ref, crate::agent_data::freeze::Work::Write)?;

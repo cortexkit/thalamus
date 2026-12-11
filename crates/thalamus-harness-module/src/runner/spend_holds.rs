@@ -1,5 +1,5 @@
 use super::*;
-use crate::routing::{PlacedHold, Relay};
+use crate::routing::{PlacedHold, Relay, SelectionFence};
 use std::time::Duration;
 
 #[cfg(test)]
@@ -22,56 +22,91 @@ impl Runner {
         run: &str,
         scope: Option<&crate::management::SessionScope>,
         next: Option<&PlacedHold>,
-        chosen: bool,
-    ) -> Result<bool, crate::Error> {
+        credential: Option<&str>,
+        fence: Option<SelectionFence>,
+    ) -> Result<Option<u64>, crate::Error> {
+        let revision = fence.map(|fence| fence.revision);
+        let side = fence.is_some_and(|fence| fence.side);
         if next.is_none() {
-            if !chosen {
-                return Ok(true);
+            if credential.is_none() {
+                return Ok(Some(0));
             }
             // Read after routing answers, so a concurrently installed hold is not
             // missed. Subscriptions never enter the writer for this update.
-            let current = self
-                .store
-                .snapshot(session, |tx| tx.run_state::<RunRecord>(run))?;
-            if current.is_none_or(|current| current.budget_hold.is_none()) {
-                return Ok(true);
+            let fast = self.store.snapshot(session, |tx| {
+                let current = match revision {
+                    Some(revision) => match self.spend_current(tx, run, revision)? {
+                        Ok(current) => Some(current),
+                        Err(_) => return Ok(Some(None)),
+                    },
+                    None => tx.run_state::<RunRecord>(run)?,
+                };
+                Ok(match current {
+                    Some(current) if !side && current.budget_hold.is_some() => None,
+                    Some(current) => Some(Some(current.spend_revision())),
+                    None => Some(Some(0)),
+                })
+            })?;
+            if let Some(result) = fast {
+                return Ok(result);
             }
         }
         self.store.write(session, |tx| {
-            let current = tx.run_state::<RunRecord>(run)?;
-            let session = tx.session::<SessionRecord>()?;
-            let live = current.as_ref().is_some_and(|current| {
-                !current.terminal()
-                    && !current.cancel_requested
-                    && session
-                        .as_ref()
-                        .is_some_and(|session| session.lineage == current.lineage)
-            });
+            let current: Option<RunRecord> = tx.run_state(run)?;
+            let live = if let Some(revision) = revision {
+                self.spend_current(tx, run, revision)?.is_ok()
+            } else {
+                let session = tx.session::<SessionRecord>()?;
+                current.as_ref().is_some_and(|current| {
+                    !current.terminal()
+                        && !current.cancel_requested
+                        && !current.is_spend_paused()
+                        && session
+                            .as_ref()
+                            .is_some_and(|session| session.lineage == current.lineage)
+                })
+            };
             let owns = |hold: &PlacedHold| {
                 current
                     .as_ref()
                     .and_then(|current| current.budget_hold.as_ref())
                     .is_some_and(|owned| owned.hold_id == hold.hold_id)
             };
-            if !live || !chosen {
+            // Title and summary traffic can use another account. Its reservation is not
+            // the main run's reservation, and its credential must not supersede a main check.
+            if side && live && credential.is_some() {
+                if let Some(incidental) = next.filter(|hold| !owns(hold)) {
+                    tx.owe_budget_release(incidental, scope)?;
+                }
+                return Ok(revision);
+            }
+            let Some(credential) = credential.filter(|_| live) else {
                 if let Some(losing) = next.filter(|hold| !owns(hold)) {
                     tx.owe_budget_release(losing, scope)?;
                 }
-                return Ok(live);
-            }
-            if next.is_some_and(owns) {
-                return Ok(true);
-            }
+                return Ok(None);
+            };
+            let keep_hold = next.is_some_and(owns);
             let mut current = current.expect("the live run was read in this transaction");
             if current.budget_hold.is_none() && next.is_none() {
-                return Ok(true);
+                return Ok(Some(current.spend_revision()));
             }
-            if let Some(replaced) = &current.budget_hold {
-                tx.owe_budget_release(replaced, current.scope.as_ref())?;
+            if !keep_hold {
+                if let Some(replaced) = &current.budget_hold {
+                    tx.owe_budget_release(replaced, current.scope.as_ref())?;
+                }
+                current.budget_hold = next.cloned();
             }
-            current.budget_hold = next.cloned();
-            tx.put_run_state(&current.run_id, &current)?;
-            Ok(true)
+            let checks = current.spend_checks.get_or_insert_with(Default::default);
+            if !keep_hold || checks.credential_id.as_deref() != Some(credential) {
+                checks.revision = checks
+                    .revision
+                    .checked_add(1)
+                    .ok_or(rusqlite::Error::InvalidQuery)?;
+                checks.credential_id = current.budget_hold.as_ref().map(|_| credential.to_owned());
+                tx.put_run_state(run, &current)?;
+            }
+            Ok(Some(current.spend_revision()))
         })
     }
 

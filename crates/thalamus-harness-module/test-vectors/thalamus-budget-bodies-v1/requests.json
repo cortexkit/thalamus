@@ -1,0 +1,14 @@
+{
+  "head": {
+    "verdict": {"request_id":"13c2725f-49cd-8eed-a254-88c33422a975","kind":"model","est_cost_nanos":86000,"hold_id":"hold-a","agent_id":"head-agent","credential_id":"key-a"},
+    "release": {"hold_id":"hold-a"}
+  },
+  "worker": {
+    "verdict": {"request_id":"110790c6-c1f1-8c4c-b8ab-052d69892203","kind":"model","est_cost_nanos":86000,"hold_id":"hold-a","agent_id":"worker-agent","credential_id":"key-a"},
+    "release": {"hold_id":"hold-a"}
+  },
+  "scopeless": {
+    "verdict": {"request_id":"2d7f131a-29fe-8cef-bd6d-e3559803092b","kind":"model","est_cost_nanos":86000,"hold_id":"hold-a","credential_id":"key-a"},
+    "release": {"hold_id":"hold-a"}
+  }
+}

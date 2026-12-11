@@ -163,7 +163,6 @@ impl Runner {
     /// Price the predecessor captured by the spend-check transaction. Call only once
     /// the transaction and session lock have been released, with the time still left
     /// in the shared pre-send budget.
-    #[allow(dead_code)] // The spend checker calls this before looking up the budget owner.
     pub(in crate::runner) async fn price_held_step(
         &self,
         step: &HeldStepUsage,

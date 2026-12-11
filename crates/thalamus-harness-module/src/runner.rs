@@ -97,6 +97,7 @@ pub(crate) mod run_params;
 mod run_request_facts;
 mod scenario_copy;
 mod send;
+pub(crate) mod spend_check;
 mod spend_holds;
 #[cfg(all(test, unix))]
 pub(crate) use send::SEND_RECORDED_BARRIER;
@@ -1898,6 +1899,8 @@ pub(crate) struct RunRecord {
     pub agent_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget_hold: Option<crate::routing::PlacedHold>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    spend_checks: Option<spend_check::Checks>,
     /// `pending` until its prompt lands, then `active`, then a terminal state.
     pub state: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

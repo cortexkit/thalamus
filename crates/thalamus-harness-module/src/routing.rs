@@ -18,6 +18,7 @@ use std::{
 
 mod admissions;
 mod budget;
+pub(crate) use budget::VERDICT_WAIT;
 mod continuation;
 mod live;
 pub(crate) mod outbox;
@@ -380,6 +381,17 @@ pub enum Admission {
 }
 
 impl Admission {
+    pub(crate) fn credential_id(&self) -> Option<&str> {
+        match self {
+            Self::Chosen(choice)
+            | Self::Hold {
+                account: Some(choice),
+                ..
+            } => Some(&choice.credential_id),
+            _ => None,
+        }
+    }
+
     /// The admission in the relay shape the auth plugins read: the chosen account, or
     /// the account a hold is on with how long to wait, and null for everything else. A
     /// plugin given null and nothing else keeps its own choice; a refusal travels beside
@@ -528,6 +540,7 @@ pub(crate) enum GatewayAttempt {
 struct Admitted {
     id: String,
     used: bool,
+    side: bool,
     gateway_attempt: Option<GatewayAttempt>,
     /// Whether the admitted request was marked as the head's own turn.
     head_turn: bool,
@@ -611,6 +624,9 @@ enum AccountForError {
 pub(crate) struct Selection {
     pub admission: Admission,
     pub admission_id: Option<String>,
+    pub spend_revision: Option<u64>,
+    pub spend_stop: Option<Value>,
+    pub side_admission: bool,
     pub refused: Option<String>,
     refusal_reason: Option<String>,
     capacity: Option<CapacityRefusal>,
@@ -636,6 +652,13 @@ pub(crate) struct Selection {
     /// asks again rather than sending on a credential of its own: when to, and since when
     /// the run has waited ([`Relay::next_selection_wait`]).
     selection_wait: Option<SelectionWait>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct SelectionFence {
+    pub revision: u64,
+    pub side: bool,
+    pub held: bool,
 }
 
 /// A routing reservation and the admission that placed it. A continuation can change
@@ -751,9 +774,13 @@ pub(crate) fn warm_credential<'a>(session: &str, value: Option<&'a Value>) -> Op
 /// before saving it, without reserving capacity again or retrying against an outdated
 /// conversation-to-account binding.
 pub(crate) fn admission_id(session: &str, request_id: &str, attempt: u32) -> String {
+    request_uuid([session, request_id, &attempt.to_string()])
+}
+
+pub(crate) fn request_uuid<const N: usize>(parts: [&str; N]) -> String {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
-    for part in [session, request_id, &attempt.to_string()] {
+    for part in parts {
         hash.update((part.len() as u64).to_be_bytes());
         hash.update(part.as_bytes());
     }
@@ -771,6 +798,9 @@ impl Selection {
         Self {
             admission,
             admission_id: None,
+            spend_revision: None,
+            spend_stop: None,
+            side_admission: false,
             refused: None,
             refusal_reason: None,
             capacity: None,
@@ -1437,7 +1467,9 @@ impl Relay {
             .held
             .iter()
             .rev()
-            .find(|admitted| admitted.provider == provider && admitted.model == model)
+            .find(|admitted| {
+                !admitted.side && admitted.provider == provider && admitted.model == model
+            })
             .map(|admitted| (admitted.account.clone(), admitted.id.clone()))
     }
 
@@ -1824,6 +1856,43 @@ impl Relay {
         deadline: tokio::time::Instant,
         now: impl Fn() -> u64,
     ) -> Selection {
+        self.select_with_fence_until(
+            session,
+            run,
+            provider,
+            model,
+            hold_wait_max_s,
+            warm_credential,
+            candidates,
+            decision_id,
+            admission_id,
+            head_scope,
+            scope,
+            None,
+            deadline,
+            now,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn select_with_fence_until(
+        self: &Arc<Self>,
+        session: &str,
+        run: &str,
+        provider: &str,
+        model: &str,
+        hold_wait_max_s: Option<u64>,
+        warm_credential: Option<&str>,
+        candidates: Option<&Value>,
+        decision_id: Option<&str>,
+        admission_id: Option<String>,
+        head_scope: bool,
+        scope: Option<&SessionScope>,
+        fence: Option<SelectionFence>,
+        deadline: tokio::time::Instant,
+        now: impl Fn() -> u64,
+    ) -> Selection {
         let counters = &self.counters.account_for;
         let run_key = (session.to_owned(), run.to_owned());
         let no_choice_logged = self
@@ -1962,6 +2031,8 @@ impl Relay {
             _ => (None, None),
         };
         let mut recorded_id = None;
+        let mut committed_revision = None;
+        let mut side_admission = false;
         let (outcome, counter, admission) = match result {
             // Routing answered an admission id it committed earlier and that expired
             // unstarted: the caller asks again under a new one.
@@ -1989,12 +2060,23 @@ impl Relay {
                             counters.malformed.fetch_add(1, Ordering::Relaxed);
                             return Selection::of(Admission::Unavailable("malformed"));
                         };
-                        if let Err(why) =
-                            self.commit_budget_hold(session, run, scope, budget_hold.as_ref(), true)
-                        {
-                            counters.unavailable.fetch_add(1, Ordering::Relaxed);
-                            return Selection::of(Admission::Unavailable(why));
-                        }
+                        side_admission = fence.is_some_and(|fence| {
+                            fence.side && (fence.held || budget_hold.is_some())
+                        });
+                        committed_revision = match self.commit_budget_hold(
+                            session,
+                            run,
+                            scope,
+                            budget_hold.as_ref(),
+                            Some(credential_id),
+                            fence,
+                        ) {
+                            Ok(revision) => revision,
+                            Err(why) => {
+                                counters.unavailable.fetch_add(1, Ordering::Relaxed);
+                                return Selection::of(Admission::Unavailable(why));
+                            }
+                        };
                         let choice = Choice {
                             account_id: account_id.to_owned(),
                             credential_id: credential_id.to_owned(),
@@ -2004,6 +2086,7 @@ impl Relay {
                         let admitted = Admitted {
                             id: id.clone(),
                             used: false,
+                            side: side_admission,
                             gateway_attempt: None,
                             head_turn,
                             account: choice.clone(),
@@ -2047,9 +2130,10 @@ impl Relay {
                             .unwrap_or_else(|p| p.into_inner());
                         // An answer still in flight when its run ends or its session
                         // retires cannot install a new fork-account pin.
-                        if runs
-                            .get(&run_key)
-                            .is_some_and(|flag| Arc::ptr_eq(flag, &no_choice_logged))
+                        if !admitted.side
+                            && runs
+                                .get(&run_key)
+                                .is_some_and(|flag| Arc::ptr_eq(flag, &no_choice_logged))
                         {
                             self.latest
                                 .lock()
@@ -2179,6 +2263,9 @@ impl Relay {
         Selection {
             admission,
             admission_id: recorded_id,
+            spend_revision: committed_revision,
+            spend_stop: None,
+            side_admission,
             refused,
             refusal_reason,
             capacity,
@@ -3551,6 +3638,7 @@ impl Relay {
             gateway_attempt: None,
             id: admission_id.to_owned(),
             used: false,
+            side: false,
             head_turn: false,
             account: Choice {
                 account_id: String::new(),

@@ -1,0 +1,76 @@
+use super::*;
+
+#[test]
+fn budget_check_verdict_uuid_has_length_prefixed_parts_and_ordinal() {
+    assert_eq!(
+        verdict_id("example-admission", "run_example", 2, "key-a"),
+        "13c2725f-49cd-8eed-a254-88c33422a975"
+    );
+    assert_ne!(
+        verdict_id("ab", "c", 2, "key-a"),
+        verdict_id("a", "bc", 2, "key-a")
+    );
+}
+
+#[tokio::test]
+async fn budget_check_samples_record_body_and_carrier_for_head_worker_and_scopeless_runs() {
+    let vectors: Value = serde_json::from_str(include_str!(
+        "../../../../test-vectors/thalamus-budget-bodies-v1/requests.json"
+    ))
+    .unwrap();
+    for (name, agent, worker, scoped) in [
+        ("head", Some("head-agent"), None, true),
+        ("worker", None, Some("worker-agent"), true),
+        ("scopeless", None, None, false),
+    ] {
+        let mut binding = stand_in::owner();
+        let stamp = binding.stamp.as_mut().unwrap();
+        if agent.is_some() {
+            stamp.kind = subc_protocol::scope::ScopeKind::Head;
+        }
+        stamp.attributes.agent_id = agent.map(str::to_owned);
+        stamp.attributes.on_behalf_of_agent = worker.map(str::to_owned);
+        let rig = Rig::start(binding, false, true).await;
+        if !scoped {
+            rig.rewrite(|run| run.scope = None);
+        }
+        rig.first_step().await;
+        assert_eq!(rig.main("two").await["choice"]["credential_id"], "key-a");
+        let run = rig.stored();
+        assert_eq!(run.scope.is_some(), scoped);
+        let wire = rig.calls("budget.verdict");
+        let [body] = wire.as_slice() else {
+            panic!("expected one verdict: {wire:?}")
+        };
+        let request_id = verdict_id(
+            &run.budget_hold.as_ref().unwrap().admission_id,
+            &run.run_id,
+            2,
+            "key-a",
+        );
+        assert_eq!(body["request_id"], request_id);
+        let mut recorded = body.clone();
+        recorded["request_id"] = vectors[name]["verdict"]["request_id"].clone();
+        assert_eq!(recorded, vectors[name]["verdict"]);
+
+        let relay = rig.f.runner.store.routing.read().unwrap().clone().unwrap();
+        assert!(
+            relay
+                .release_budget_hold(run.scope.as_ref(), "hold-a", VERDICT_WAIT)
+                .await
+        );
+        assert_eq!(
+            rig.calls("budget.release"),
+            [vectors[name]["release"].clone()]
+        );
+        let seen = rig.fake.scoped_calls.lock().unwrap();
+        for method in ["budget.verdict", "budget.release"] {
+            let carriers = seen
+                .iter()
+                .filter(|(_, op, _)| op == method)
+                .map(|(scope, _, _)| scope)
+                .collect::<Vec<_>>();
+            assert_eq!(carriers, run.scope.iter().collect::<Vec<_>>());
+        }
+    }
+}

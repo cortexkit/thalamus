@@ -78,8 +78,6 @@ impl Tx<'_> {
 
     /// Fetch n-1 only if it is the newest stored step in this snapshot. Selecting any
     /// earlier record would let a late step fill the gap for the wrong check ordinal.
-    // Called by the spend-check transaction when it takes the ordinal.
-    #[allow(dead_code)]
     pub(in crate::runner) fn previous_held_step(
         &self,
         run_id: &str,
