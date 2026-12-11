@@ -16,7 +16,7 @@ use std::{collections::HashMap, sync::Mutex, time::Duration};
 
 /// Whether a module the daemon wouldn't open a route to is expected back.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Absence {
+pub enum Absence {
     /// Starting, restarting, reloading or briefly unreachable: ask again.
     Away,
     /// Not installed, removed, disabled, failed for good, or refused for what the call
@@ -39,7 +39,7 @@ pub(crate) enum Absence {
 /// and `false` there is gone. An older daemon leaves the member out, and then the module
 /// is taken to be coming back: a module that is down for good costs one wait of the
 /// budget, which is better than cutting the turns of one that was only restarting.
-pub(crate) fn absence(code: &str, detail: &Value) -> Absence {
+pub fn absence(code: &str, detail: &Value) -> Absence {
     if code == subc_protocol::error_codes::TARGET_UNAVAILABLE
         && detail["expected_back"] == Value::Bool(false)
     {
@@ -56,11 +56,11 @@ pub(crate) fn absence(code: &str, detail: &Value) -> Absence {
 /// first away answer in an unbroken run of them. It is shorter than the five minutes a
 /// host's plugin waits out an outage of this module, so the request ends here, with the
 /// error that names what was missing, before the plugin gives up with its own.
-pub(crate) const AWAY_BUDGET: Duration = Duration::from_secs(240);
+pub const AWAY_BUDGET: Duration = Duration::from_secs(240);
 
 /// Since when each session has been waiting on each module that is away.
 #[derive(Default)]
-pub(crate) struct AwayClock {
+pub struct AwayClock {
     since: Mutex<HashMap<(String, String), tokio::time::Instant>>,
 }
 
@@ -68,7 +68,7 @@ impl AwayClock {
     /// `module` was away for `session` just now. Whether the session may still wait on
     /// it: true until [`AWAY_BUDGET`] has passed since the first such answer that no
     /// [`Self::answered`] followed.
-    pub(crate) fn waits(&self, session: &str, module: &str) -> bool {
+    pub fn waits(&self, session: &str, module: &str) -> bool {
         let now = tokio::time::Instant::now();
         let mut since = self.since.lock().unwrap_or_else(|p| p.into_inner());
         let first = *since
@@ -79,7 +79,7 @@ impl AwayClock {
 
     /// `module` answered `session` (with anything at all): a later absence starts a new
     /// wait.
-    pub(crate) fn answered(&self, session: &str, module: &str) {
+    pub fn answered(&self, session: &str, module: &str) {
         self.since
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -87,7 +87,7 @@ impl AwayClock {
     }
 
     /// Time left before the next away answer must become the caller's usual failure.
-    pub(crate) fn remaining(&self, session: &str, module: &str) -> Duration {
+    pub fn remaining(&self, session: &str, module: &str) -> Duration {
         self.since
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -97,7 +97,7 @@ impl AwayClock {
     }
 
     /// Forget `session`, which ended.
-    pub(crate) fn forget(&self, session: &str) {
+    pub fn forget(&self, session: &str) {
         self.since
             .lock()
             .unwrap_or_else(|p| p.into_inner())

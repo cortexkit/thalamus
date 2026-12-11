@@ -1,0 +1,25 @@
+[package]
+name = "thalamus-harness-support"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Shared types and utilities for the Thalamus harness"
+
+[dependencies]
+thalamus-harness = { path = "../thalamus-harness" }
+rusqlite = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+subc-protocol = { workspace = true }
+tempfile = { workspace = true }
+tokio = { workspace = true }
+uuid = { version = "1", features = ["v4"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+broca-owner-only = { git = "https://github.com/cortexkit/broca.git", rev = "75959eec1d6bb3c07f22c91cb09a1244f919fda2" }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["test-util"] }

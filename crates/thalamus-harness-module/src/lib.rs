@@ -35,7 +35,6 @@ pub fn supervisor_entry() -> Option<i32> {
     )
 }
 
-mod absent;
 pub mod logging;
 
 #[cfg(test)]
@@ -61,8 +60,6 @@ pub mod health;
 pub mod high_water;
 pub mod holder_launch;
 pub(crate) mod host_db;
-pub mod management;
-mod module_identity;
 pub mod module_secrets;
 pub mod move_sessions;
 pub mod moved_rows;
@@ -74,7 +71,6 @@ pub(crate) mod payer;
 pub mod pi_head;
 pub mod pi_hosted;
 pub mod preflight;
-mod private_fs;
 pub mod reclaim_lines;
 pub mod removals;
 pub mod restore_install;
@@ -92,7 +88,8 @@ mod stream_digest;
 pub mod vault_relay;
 pub mod wire;
 
-pub const MODULE_ID: &str = "thalamus-harness";
+pub(crate) use thalamus_harness_support::{absent, module_identity, private_fs, sqlite_integer};
+pub use thalamus_harness_support::{management, now, Error, MODULE_ID};
 
 /// The module id of the runner that hosts sessions of `harness`: this module hosts every
 /// harness's sessions (OpenCode 2, Pi and Claude Code). A session's llm-runner reference
@@ -100,50 +97,6 @@ pub const MODULE_ID: &str = "thalamus-harness";
 /// about a session (its turn events, step hints) names it the same way.
 pub fn runner_module(_harness: &str) -> &'static str {
     MODULE_ID
-}
-pub type Error = Box<dyn std::error::Error + Send + Sync>;
-
-mod sqlite_integer {
-    use rusqlite::{Error, Result, Row};
-    use std::num::TryFromIntError;
-
-    pub(crate) fn sql_i64(value: impl TryInto<i64, Error = TryFromIntError>) -> Result<i64> {
-        value
-            .try_into()
-            .map_err(|err| Error::ToSqlConversionFailure(Box::new(err)))
-    }
-
-    pub(crate) fn optional_sql_i64(value: Option<u64>) -> Result<Option<i64>> {
-        value.map(sql_i64).transpose()
-    }
-
-    fn unsigned<T: TryFrom<i64>>(value: i64, column: usize) -> Result<T> {
-        T::try_from(value).map_err(|_| Error::IntegralValueOutOfRange(column, value))
-    }
-
-    pub(crate) fn read_u64(row: &Row<'_>, column: usize) -> Result<u64> {
-        unsigned(row.get(column)?, column)
-    }
-
-    pub(crate) fn read_optional_u64(row: &Row<'_>, column: usize) -> Result<Option<u64>> {
-        row.get::<_, Option<i64>>(column)?
-            .map(|value| unsigned(value, column))
-            .transpose()
-    }
-
-    pub(crate) fn read_usize(row: &Row<'_>, column: usize) -> Result<usize> {
-        unsigned(row.get(column)?, column)
-    }
-}
-
-pub fn now() -> thalamus_harness::ledger::Timestamp {
-    thalamus_harness::ledger::Timestamp(
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis()
-            .min(i64::MAX as u128) as u64,
-    )
 }
 
 #[cfg(test)]

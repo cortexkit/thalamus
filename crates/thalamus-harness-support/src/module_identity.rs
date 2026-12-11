@@ -1,15 +1,12 @@
 // Accept both the current and former module IDs so stored principals remain usable.
 // Compare aliases at read time; never rewrite stored identities.
-pub(crate) const PREFRONTAL_IDS: [&str; 2] = ["prefrontal", "prefrontal-core"];
+pub const PREFRONTAL_IDS: [&str; 2] = ["prefrontal", "prefrontal-core"];
 
-pub(crate) fn same_module(left: &str, right: &str) -> bool {
+pub fn same_module(left: &str, right: &str) -> bool {
     left == right || (PREFRONTAL_IDS.contains(&left) && PREFRONTAL_IDS.contains(&right))
 }
 
-pub(crate) fn same_principal(
-    left: &subc_protocol::Principal,
-    right: &subc_protocol::Principal,
-) -> bool {
+pub fn same_principal(left: &subc_protocol::Principal, right: &subc_protocol::Principal) -> bool {
     match (left, right) {
         (
             subc_protocol::Principal::Reserved { module_id: left },
@@ -19,12 +16,12 @@ pub(crate) fn same_principal(
     }
 }
 
-pub(crate) fn is_prefrontal(principal: &subc_protocol::Principal) -> bool {
+pub fn is_prefrontal(principal: &subc_protocol::Principal) -> bool {
     matches!(principal, subc_protocol::Principal::Reserved { module_id }
         if PREFRONTAL_IDS.contains(&module_id.as_str()))
 }
 
-pub(crate) fn same_principal_text(left: &str, right: &str) -> bool {
+pub fn same_principal_text(left: &str, right: &str) -> bool {
     match (
         left.strip_prefix("reserved:"),
         right.strip_prefix("reserved:"),
@@ -34,12 +31,9 @@ pub(crate) fn same_principal_text(left: &str, right: &str) -> bool {
     }
 }
 
-// Contract helpers compare strings exactly. Use a plan's spelling only for the check,
-// preferring an exact entry so two differently granted aliases cannot borrow grants.
-pub(crate) fn matching_module<'a>(
-    caller: &'a str,
-    modules: impl IntoIterator<Item = &'a str>,
-) -> &'a str {
+// For grant checks, use the matching plan entry's module ID because the contract helpers
+// compare IDs exactly. Prefer an exact entry so differently granted aliases cannot borrow grants.
+pub fn matching_module<'a>(caller: &'a str, modules: impl IntoIterator<Item = &'a str>) -> &'a str {
     let mut alias = None;
     for module in modules {
         if module == caller {
@@ -52,7 +46,7 @@ pub(crate) fn matching_module<'a>(
     alias.unwrap_or(caller)
 }
 
-pub(crate) fn canonical_for_check(module: &str) -> &str {
+pub fn canonical_for_check(module: &str) -> &str {
     if PREFRONTAL_IDS.contains(&module) {
         PREFRONTAL_IDS[0]
     } else {
@@ -60,7 +54,7 @@ pub(crate) fn canonical_for_check(module: &str) -> &str {
     }
 }
 
-pub(crate) fn sender_plan_for_check(plan: &mut serde_json::Map<String, serde_json::Value>) {
+pub fn sender_plan_for_check(plan: &mut serde_json::Map<String, serde_json::Value>) {
     if let Some(senders) = plan
         .get_mut("senders")
         .and_then(serde_json::Value::as_array_mut)

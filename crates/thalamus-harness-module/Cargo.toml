@@ -53,6 +53,7 @@ thalamus-high-water = { path = "../thalamus-high-water" }
 thalamus-harness = { path = "../thalamus-harness" }
 thalamus-harness-pi = { path = "../thalamus-harness-pi" }
 thalamus-harness-opencode = { path = "../thalamus-harness-opencode" }
+thalamus-harness-support = { path = "../thalamus-harness-support" }
 uuid = { version = "1", features = ["v4", "serde"] }
 rand = { workspace = true }
 hyper = { workspace = true }

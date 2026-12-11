@@ -2537,6 +2537,7 @@ dependencies = [
  "thalamus-harness",
  "thalamus-harness-opencode",
  "thalamus-harness-pi",
+ "thalamus-harness-support",
  "thalamus-high-water",
  "thalamus-holder",
  "thalamus-host-supervisor",
@@ -2575,6 +2576,22 @@ dependencies = [
  "serde_json",
  "thalamus-harness",
  "tokio",
+]
+
+[[package]]
+name = "thalamus-harness-support"
+version = "0.1.0"
+dependencies = [
+ "broca-owner-only",
+ "libc",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "subc-protocol",
+ "tempfile",
+ "thalamus-harness",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]

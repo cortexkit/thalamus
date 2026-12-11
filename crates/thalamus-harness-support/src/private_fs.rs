@@ -5,11 +5,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
-pub(crate) fn regular(metadata: &fs::Metadata) -> bool {
+pub fn regular(metadata: &fs::Metadata) -> bool {
     metadata.is_file() && not_reparse(metadata)
 }
 
-pub(crate) fn directory(metadata: &fs::Metadata) -> bool {
+pub fn directory(metadata: &fs::Metadata) -> bool {
     metadata.is_dir() && not_reparse(metadata)
 }
 
@@ -26,7 +26,7 @@ fn not_reparse(_metadata: &fs::Metadata) -> bool {
 }
 
 /// Do not follow a link at the final component or block opening a substituted FIFO.
-pub(crate) fn open_regular(path: &Path) -> io::Result<File> {
+pub fn open_regular(path: &Path) -> io::Result<File> {
     let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
@@ -52,7 +52,7 @@ pub(crate) fn open_regular(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-pub(crate) fn create_dir(path: &Path) -> io::Result<()> {
+pub fn create_dir(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;
@@ -63,7 +63,7 @@ pub(crate) fn create_dir(path: &Path) -> io::Result<()> {
 }
 
 /// Create a random private directory without relying on its parent's permissions.
-pub(crate) fn temp_dir_in(directory: &Path) -> io::Result<TempDir> {
+pub fn temp_dir_in(directory: &Path) -> io::Result<TempDir> {
     loop {
         let path = directory.join(format!("spool-{}", uuid::Uuid::new_v4()));
         match create_dir(&path) {
@@ -74,10 +74,10 @@ pub(crate) fn temp_dir_in(directory: &Path) -> io::Result<TempDir> {
     }
 }
 
-pub(crate) struct TempDir(PathBuf);
+pub struct TempDir(PathBuf);
 
 impl TempDir {
-    pub(crate) fn path(&self) -> &Path {
+    pub fn path(&self) -> &Path {
         &self.0
     }
 }
@@ -88,7 +88,7 @@ impl Drop for TempDir {
     }
 }
 
-pub(crate) fn create_file(path: &Path) -> io::Result<File> {
+pub fn create_file(path: &Path) -> io::Result<File> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
@@ -106,7 +106,7 @@ pub(crate) fn create_file(path: &Path) -> io::Result<File> {
 }
 
 /// Stage a file beside its destination with private permissions at creation.
-pub(crate) fn temp_file_in(directory: &Path) -> io::Result<tempfile::NamedTempFile<File>> {
+pub fn temp_file_in(directory: &Path) -> io::Result<tempfile::NamedTempFile<File>> {
     #[cfg(unix)]
     {
         tempfile::NamedTempFile::new_in(directory)
