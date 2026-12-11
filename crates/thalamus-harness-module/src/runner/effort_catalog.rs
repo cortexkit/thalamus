@@ -1,4 +1,4 @@
-//! Cache the Fusiform model catalog's effort and reasoning facts together.
+//! Cache facts from Fusiform, the model catalog service, and invalidate them together.
 
 use super::{
     plan_notes::RunStart, Refusal, RunRecord, Runner, SendRecord, SendState, SessionRecord,
@@ -13,6 +13,10 @@ use std::{
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
+
+mod rates;
+#[cfg(test)]
+pub(super) use rates::budget_pricing_tests::PricingCatalog;
 
 const FACT: &str = "capability.effort_change_cache";
 const PRESERVED_REASONING: &str = "capability.preserved_reasoning";
@@ -249,6 +253,7 @@ struct State {
     version: Option<i64>,
     revision: u64,
     rows: HashMap<String, HashMap<String, ModelRow>>,
+    rates: HashMap<String, HashMap<String, Arc<rates::Rates>>>,
 }
 
 impl State {
@@ -284,6 +289,7 @@ impl State {
 
     fn clear(&mut self) {
         self.revision = self.revision.wrapping_add(1);
+        self.rates.clear();
     }
 
     fn invalidate(&mut self, version: Option<i64>) {
@@ -291,6 +297,11 @@ impl State {
             self.clear();
             self.version = version;
         }
+    }
+
+    fn is_current_reply(&self, revision: u64, version: i64) -> bool {
+        self.version.is_none_or(|seen| version >= seen)
+            && (self.revision == revision || self.version == Some(version))
     }
 }
 
@@ -329,15 +340,12 @@ impl Catalog {
     }
 
     async fn call<T: DeserializeOwned>(&self, name: &str, arguments: Value) -> Option<T> {
-        let body = json!({"name": name, "arguments": arguments})
-            .to_string()
-            .into_bytes();
-        let reply = self
-            .transport
-            .request(body, READ_BUDGET)
-            .await
-            .ok()
-            .and_then(|reply| serde_json::from_slice(&reply).ok());
+        let body = tool_call_body(name, arguments);
+        self.catalog_answer(self.transport.request(body, READ_BUDGET).await.ok())
+    }
+
+    fn catalog_answer<T: DeserializeOwned>(&self, reply: Option<Vec<u8>>) -> Option<T> {
+        let reply = reply.and_then(|reply| serde_json::from_slice(&reply).ok());
         self.outage.observe("Fusiform", reply.is_some());
         reply
     }
@@ -424,11 +432,7 @@ impl Catalog {
         let mut state = self.state.lock().unwrap();
         // A poll or event can invalidate an in-flight read. Never give a run a true
         // answer from before the latest known catalog version.
-        if state
-            .version
-            .is_some_and(|seen| reply.catalog_version < seen)
-            || (state.revision != revision && state.version != Some(reply.catalog_version))
-        {
+        if !state.is_current_reply(revision, reply.catalog_version) {
             return ModelRead::Unanswered {
                 preserved_reasoning: state
                     .row(provider, model)
@@ -468,6 +472,12 @@ impl Catalog {
             }
         });
     }
+}
+
+fn tool_call_body(name: &str, arguments: Value) -> Vec<u8> {
+    json!({"name": name, "arguments": arguments})
+        .to_string()
+        .into_bytes()
 }
 
 impl Runner {

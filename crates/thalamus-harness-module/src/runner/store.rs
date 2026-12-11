@@ -253,6 +253,7 @@ pub(crate) mod entries;
 pub(crate) mod entry_codec;
 pub(super) mod event_prune;
 pub(crate) mod handed_back_calls;
+mod held_steps;
 pub(in crate::runner) mod retention;
 pub(crate) mod retention_fence;
 // Fork answer records, kept apart from the head's own records.
@@ -301,6 +302,8 @@ pub(crate) mod truncate;
 pub(crate) mod unread_rows;
 pub(crate) mod uploads;
 pub(crate) mod window;
+
+pub(super) use held_steps::HeldStepUsage;
 
 /// The store library reports a failed transaction by its text alone. A message the
 /// harness changed under a served id must reach the runner's refusal by name, so the

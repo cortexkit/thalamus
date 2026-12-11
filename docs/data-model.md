@@ -91,6 +91,7 @@ versions as JSON, without opening a store.
 | `thalamus_delivery_session_index` | `thalamus-harness-module` | [Delivery lookup by host session for retirement](../crates/thalamus-harness-module/src/runner/store/delivery_session_index.sql). |
 | `thalamus_import` | `thalamus-harness-module` | Chat import claims, installed receipts and ranges. |
 | `thalamus_budget_release` | `thalamus-harness-module` | [Pending budget releases](../crates/thalamus-harness-module/src/runner/store/budget_release.sql). A release commits with a run ending or hold replacement and survives run and session erasure. |
+| `thalamus_held_steps` | `thalamus-harness-module` | [Held model steps](../crates/thalamus-harness-module/src/runner/store/held_steps.sql). A held run's step facts and placement admission commit with the step and are removed by session erasure. Older builds ignore the namespace. |
 
 Version 1 of the first three chains reproduces the schema of the squash point: the 59 chains as builds `d298bf681`
 through `fed625f31` record them (`fed625f31` is the placed release of that chain set). An

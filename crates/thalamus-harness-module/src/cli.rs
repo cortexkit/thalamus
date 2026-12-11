@@ -678,6 +678,7 @@ mod tests {
                     ("thalamus_retirement_erase", 1_u32),
                     ("thalamus_delivery_session_index", 1_u32),
                     ("thalamus_budget_release", 1_u32),
+                    ("thalamus_held_steps", 1_u32),
                     ("thalamus_import", 1_u32),
                 ]
                 .into_iter()

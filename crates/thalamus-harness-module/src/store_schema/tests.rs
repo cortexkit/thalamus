@@ -32,7 +32,7 @@ fn old_rows(conn: &Connection) -> Vec<(String, u32, i64)> {
                                   'thalamus_stream_discard', 'thalamus_media_boundary',
                                   'thalamus_legacy_discard', 'thalamus_tool_call_prune',
                                   'thalamus_retirement_erase', 'thalamus_delivery_session_index',
-                                  'thalamus_import', 'thalamus_budget_release')
+                                  'thalamus_import', 'thalamus_budget_release', 'thalamus_held_steps')
          ORDER BY namespace, version",
     )
     .unwrap()
@@ -102,6 +102,7 @@ fn new_chains() -> BTreeMap<String, u32> {
         ("thalamus_delivery_session_index".into(), 1),
         ("thalamus_import".into(), 1),
         ("thalamus_budget_release".into(), 1),
+        ("thalamus_held_steps".into(), 1),
     ])
 }
 
@@ -114,7 +115,7 @@ fn budget_release_chain_does_not_change_the_previous_builds_chains() {
     let store = crate::removals::open(&descriptor).unwrap();
     let previous: Vec<_> = super::CHAINS
         .iter()
-        .filter(|(name, _)| *name != "thalamus_budget_release")
+        .take_while(|(name, _)| *name != "thalamus_budget_release")
         .collect();
     for (name, chain) in &previous {
         thalamus_high_water::restore_install::apply(&store, name, chain).unwrap();
@@ -122,7 +123,8 @@ fn budget_release_chain_does_not_change_the_previous_builds_chains() {
     store.with_conn_fenced(|_| Ok(())).unwrap();
     let versions_before = store.with_read(|conn| Ok(versions(conn))).unwrap();
     let schema_before = store.with_read(|conn| Ok(stored_schema(conn))).unwrap();
-    super::migrate(&store).unwrap();
+    let (name, chain) = super::CHAINS[previous.len()];
+    thalamus_high_water::restore_install::apply(&store, name, chain).unwrap();
     store.with_conn_fenced(|tx| {
         tx.execute("INSERT INTO harness_runner_budget_release(hold_id, expires_at_ms) VALUES ('old-hold', 1000)", [])?;
         Ok(())
@@ -150,6 +152,50 @@ fn budget_release_chain_does_not_change_the_previous_builds_chains() {
 }
 
 #[test]
+fn held_steps_chain_does_not_change_the_previous_builds_chains() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("store.db");
+    let hello = tests::ack(&path);
+    let descriptor = serde_json::from_value(hello.storage.unwrap()).unwrap();
+    let store = crate::removals::open(&descriptor).unwrap();
+    let previous = super::CHAINS
+        .iter()
+        .take_while(|(name, _)| *name != "thalamus_held_steps");
+    for (name, chain) in previous.clone() {
+        thalamus_high_water::restore_install::apply(&store, name, chain).unwrap();
+    }
+    store.with_conn_fenced(|_| Ok(())).unwrap();
+    let before = store.with_read(|conn| Ok(versions(conn))).unwrap();
+    let schema = store.with_read(|conn| Ok(stored_schema(conn))).unwrap();
+    super::migrate(&store).unwrap();
+    store.with_conn_fenced(|tx| {
+        tx.execute("INSERT INTO harness_runner_held_step VALUES ('s','m','ref','r',1,'p','m','{}','a')", [])?;
+        Ok(())
+    }).unwrap();
+    // The rollback build checks only its own namespaces. Those migrations still open
+    // the store without changing either their existing schema or the new step data.
+    for (name, chain) in previous {
+        thalamus_high_water::restore_install::apply(&store, name, chain).unwrap();
+    }
+    let mut after = store.with_read(|conn| Ok(versions(conn))).unwrap();
+    assert_eq!(after.remove("thalamus_held_steps"), Some(1));
+    assert_eq!(after, before);
+    let mut schema_after = store.with_read(|conn| Ok(stored_schema(conn))).unwrap();
+    schema_after.retain(|(_, name, _)| !name.starts_with("harness_runner_held_step"));
+    assert_eq!(schema_after, schema);
+    assert_eq!(
+        store
+            .with_read(|conn| conn.query_row(
+                "SELECT admission_id FROM harness_runner_held_step",
+                [],
+                |row| row.get::<_, String>(0)
+            ))
+            .unwrap(),
+        "a"
+    );
+}
+
+#[test]
 fn a_previous_store_upgrades_to_an_indexed_delivery_retirement_lookup() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("store.db");
@@ -160,6 +206,7 @@ fn a_previous_store_upgrades_to_an_indexed_delivery_retirement_lookup() {
     previous.remove("thalamus_delivery_session_index");
     previous.remove("thalamus_import");
     previous.remove("thalamus_budget_release");
+    previous.remove("thalamus_held_steps");
     for (name, chain) in super::CHAINS {
         if previous.contains_key(name) {
             thalamus_high_water::restore_install::apply(&store, name, chain).unwrap();
@@ -229,6 +276,7 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
             name.contains("harness_runner_routing_admissions")
                 || name.starts_with("harness_runner_legacy_discard")
                 || name.starts_with("harness_runner_stream_discard")
+                || name.starts_with("harness_runner_held_step")
                 || name.starts_with("runner_move_")
                 || name.starts_with("thalamus_import_")
                 || matches!(
@@ -256,6 +304,8 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
         [
             "harness_delivery_session",
             "harness_runner_budget_release_due",
+            "harness_runner_held_step_number",
+            "harness_runner_held_step_ref",
             "harness_runner_legacy_discard_attempted",
             "harness_runner_routing_admissions_session",
             "harness_runner_stream_discard_confirmed",
@@ -265,6 +315,7 @@ async fn a_squash_point_store_adopts_the_new_chains_without_touching_old_rows() 
             "runner_move_freeze_cut",
             "runner_move_receive_cut",
             "harness_runner_budget_release",
+            "harness_runner_held_step",
             "harness_runner_imported_display",
             "harness_runner_imported_media",
             "harness_runner_legacy_discard",
