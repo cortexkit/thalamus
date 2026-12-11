@@ -17,6 +17,7 @@ use std::{
 };
 
 mod admissions;
+mod continuation;
 mod live;
 pub(crate) mod outbox;
 #[cfg(test)]
@@ -525,6 +526,7 @@ struct Admitted {
     /// Whether the admitted request was marked as the head's own turn.
     head_turn: bool,
     account: Choice,
+    decision_id: Option<String>,
     run: String,
     session: Option<String>,
     /// The provider asked about, not necessarily the provider id in the answer's
@@ -1085,7 +1087,8 @@ pub(crate) struct Relay {
     admissions: Mutex<admissions::ByRun>,
     account_reuse: AtomicBool,
     /// Held across every outbox push, so observations are stored in the order they
-    /// were decided. A selection never takes it. Lock order is `order`, then
+    /// were decided. Ordinary selections never take it; continuation offers commit
+    /// their switch under it before replying. Lock order is `order`, then
     /// `admissions`, then `starts`/`limited`/outbox internals, never the reverse.
     /// A start is queued before its admission is published. An observer drains
     /// starts after it has read the admission and before it pushes.
@@ -1947,6 +1950,9 @@ impl Relay {
                             gateway_attempt: None,
                             head_turn,
                             account: choice.clone(),
+                            decision_id: answer["reason"]["decision_id"]
+                                .as_str()
+                                .map(str::to_owned),
                             run: run.into(),
                             session: Some(session.into()),
                             provider: provider.into(),
@@ -1958,11 +1964,8 @@ impl Relay {
                         // handed on, not when the plugin reports the request served: that
                         // report comes when the reply ends, and routing lets a
                         // reservation lapse that isn't started within a minute. The start
-                        // also binds the run to the admission in routing's records. (When
-                        // routing has offered a run another account to go on with after
-                        // its own hit a limit, the start is what marks that offer taken;
-                        // this relay asks for no such offer yet.) What the start says is
-                        // that the account was handed on, which is all routing needs;
+                        // also binds the run to the admission in routing's records. It
+                        // says only that the account was handed on;
                         // which account then served the request is told by the served
                         // report ([`Relay::report`]).
                         //
@@ -2196,10 +2199,35 @@ impl Relay {
         admission: &Admitted,
         sequence: &str,
         kind: &str,
-        mut fields: Value,
+        fields: Value,
         require_router_reply: bool,
         start_session: Option<&str>,
     ) {
+        let change = match (kind, start_session) {
+            ("admission_started", Some(session)) => admissions::Change::Start(session, admission),
+            ("run_finished", _) => admissions::Change::Finish(admission),
+            ("account_limit_exhausted", _) => admissions::Change::Limited(admission),
+            _ => admissions::Change::None,
+        };
+        self.persist_observation(
+            admission,
+            sequence,
+            kind,
+            fields,
+            require_router_reply,
+            change,
+        );
+    }
+
+    fn persist_observation(
+        &self,
+        admission: &Admitted,
+        sequence: &str,
+        kind: &str,
+        mut fields: Value,
+        require_router_reply: bool,
+        change: admissions::Change<'_>,
+    ) -> bool {
         let counters = &self.counters.observations;
         counters.total.fetch_add(1, Ordering::Relaxed);
         let event_id = format!("{}:{sequence}:{kind}", admission.id);
@@ -2220,12 +2248,6 @@ impl Relay {
             .is_some_and(|names| {
                 names.contains(cortexkit_role_routing::capabilities::ROUTE_FACT_STREAM)
             });
-        let change = match (kind, start_session) {
-            ("admission_started", Some(session)) => admissions::Change::Start(session, admission),
-            ("run_finished", _) => admissions::Change::Finish(admission),
-            ("account_limit_exhausted", _) => admissions::Change::Limited(admission),
-            _ => admissions::Change::None,
-        };
         let stored = self.outbox.push(
             &observation,
             now_ms,
@@ -2247,10 +2269,12 @@ impl Relay {
                         .unwrap_or_else(|p| p.into_inner())
                         .insert(admission.id.clone());
                 }
+                true
             }
             Err(error) => {
                 counters.unstored.fetch_add(1, Ordering::Relaxed);
                 tracing::warn!(target: "routing", module = %observation.module, event_id = %observation.event_id, admission_id = %admission.id, kind = %observation.kind, %error, "account observation could not be stored; dropped");
+                false
             }
         }
     }
@@ -2378,9 +2402,12 @@ impl Relay {
         // delayed report see that release removed its admission. The map lock is
         // released before any outbox write so selections never wait on the writer.
         let mut admissions = self.admissions.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(recorded) = admissions
+        let Some((exhausted, recorded)) = admissions
             .get_mut(&(session.into(), admission.run.clone()))
-            .and_then(|record| record.held.iter_mut().find(|a| a.id == admission.id))
+            .and_then(|record| {
+                let recorded = record.held.iter_mut().find(|a| a.id == admission.id)?;
+                Some((&mut record.exhausted, recorded))
+            })
         else {
             counters.ignored_run_ended.fetch_add(1, Ordering::Relaxed);
             if outcome != "served" {
@@ -2390,6 +2417,14 @@ impl Relay {
         };
         if outcome == "served" {
             recorded.used = true;
+            if !another_account
+                && exhausted
+                    .as_ref()
+                    .is_some_and(|(id, _)| id == &admission.id)
+            {
+                // A later success on the same account supersedes its quota evidence.
+                *exhausted = None;
+            }
         }
         drop(admissions);
         let seq = sequence.to_string();
@@ -2515,15 +2550,25 @@ impl Relay {
                 }
                 // Older host accessors strip the continue marker. A confirmed limit
                 // still ends reuse before the plugin's next question.
-                if self.account_reuse_enabled() {
-                    if let Some(record) = self
-                        .admissions
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .get_mut(&(session.to_owned(), admission.run.clone()))
-                    {
+                if let Some(record) = self
+                    .admissions
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get_mut(&(session.to_owned(), admission.run.clone()))
+                {
+                    if self.account_reuse_enabled() {
                         record.forget_credential(&admission.account.credential_id);
                     }
+                    let mut exhausted = continuation::ExhaustedAccount::new(
+                        &admission.account.credential_id,
+                        &admission.account.account_id,
+                        limit_window,
+                        self.outbox.now_ms(),
+                    );
+                    exhausted.pool = fields["pool"].as_str().map(str::to_owned);
+                    exhausted.resets_at_ms = fields["resets_at_ms"].as_u64();
+                    exhausted.retry_after_s = report["retry_after_s"].as_u64();
+                    record.exhausted = Some((admission.id.clone(), exhausted));
                 }
                 self.set_account_event(
                     session,
@@ -3456,6 +3501,7 @@ impl Relay {
                 method: None,
                 provider: None,
             },
+            decision_id: None,
             run: run_id.to_owned(),
             session: None,
             provider: String::new(),

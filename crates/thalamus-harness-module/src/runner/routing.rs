@@ -369,12 +369,15 @@ impl Runner {
         let reuse_enabled = relay.account_reuse_enabled();
         // Until general reuse ships, keep the existing exception for a run started
         // with a routing decision when the plugin supplies no candidate view.
-        let decision_choice =
-            if !reuse_enabled && candidates.is_none() && run.route_decision_id.is_some() {
-                relay.recorded_choice(session, &run.run_id, provider, model)
-            } else {
-                None
-            };
+        let decision_choice = if !continues
+            && !reuse_enabled
+            && candidates.is_none()
+            && run.route_decision_id.is_some()
+        {
+            relay.recorded_choice(session, &run.run_id, provider, model)
+        } else {
+            None
+        };
         let (relay, run, decision_choice) = (&relay, &run, &decision_choice);
         let ask = |deadline| async move {
             if let Some((choice, id)) = decision_choice {
@@ -389,10 +392,26 @@ impl Runner {
                     return selection;
                 }
             }
-            // A continue ask deliberately goes to routing as a plain ask: routing
-            // already avoids the exhausted login from the plugin's report.
-            let selection = match request_id {
-                Some(request_id) => {
+            let continuation = if continues {
+                relay
+                    .continue_account(
+                        session,
+                        &run.run_id,
+                        provider,
+                        model,
+                        candidates,
+                        head_scope,
+                        run.scope.as_ref(),
+                        deadline,
+                        || self.now(),
+                    )
+                    .await
+            } else {
+                None
+            };
+            let selection = match (continuation, request_id) {
+                (Some(selection), _) => selection,
+                (None, Some(request_id)) => {
                     self.select_derived(
                         relay,
                         session,
@@ -408,7 +427,7 @@ impl Runner {
                     )
                     .await
                 }
-                None => {
+                (None, None) => {
                     let hint = relay
                         .warm_hint_until(
                             crate::routing::warm_credential(session, warm_credential),

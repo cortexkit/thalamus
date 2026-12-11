@@ -645,7 +645,14 @@ async fn replay_capture(capture: &Value, groups: &[&str], legacy_auth_failed: bo
                     .find(|item| item["request"] == "route.account_for")
                     .unwrap();
                 assert_eq!(question["body"]["candidates"], args["candidates"]);
-                for member in ["mode", "request_id", "exhausted", "selection_id"] {
+                // These published captures replay against routers without account_continue.
+                for member in [
+                    "mode",
+                    "request_id",
+                    "exhausted",
+                    "selection_id",
+                    "previous_decision_id",
+                ] {
                     assert!(
                         question["body"].get(member).is_none(),
                         "unexpected {member}"
@@ -724,4 +731,271 @@ async fn antigravity_319_host_calls_are_replayed_through_the_relay() {
         }
         vector(name, json!(traces));
     }
+}
+
+const CONTINUE: &str = cortexkit_role_routing::capabilities::ACCOUNT_CONTINUE;
+
+async fn continuation_rig(
+    decision_started: bool,
+    capability: bool,
+) -> (
+    super::super::super::stand_in::Fixture,
+    String,
+    Arc<Fake>,
+    Arc<cortexkit_store::SqliteStore>,
+    Value,
+) {
+    let f = super::super::super::tests::fixture();
+    let binding = super::super::super::tests::owner();
+    let session = binding.session_ref().unwrap();
+    let fake = Fake::new();
+    let store = crate::routing::tests::scratch_store("continuation-relay");
+    let relay = Relay::open(fake.clone(), store.clone(), None).unwrap();
+    f.runner.set_routing(relay);
+    f.runner.set_account_reuse(!decision_started);
+    *fake.capabilities.lock().unwrap() = Some(if capability {
+        [CONTINUE.into()].into()
+    } else {
+        BTreeSet::new()
+    });
+    if decision_started {
+        f.call(
+            &binding,
+            "session.send",
+            json!({"prompt":"hello", "send_id":"decided", "route_decision_id":"plan-d1",
+                "model":{"provider":"anthropic", "model":"opus"}}),
+        )
+        .await
+        .unwrap();
+        f.handover_finished(&session).await;
+        f.observe(&session).await;
+    } else {
+        *fake.answer.lock().unwrap() =
+            Ok(json!({"account":{"account_id":"a", "credential_id":"c"},
+            "reason":{"decision_id":"account-d1"}}));
+        send(&f, &binding, &session, "first").await;
+    }
+    let first = f
+        .runner
+        .route_account_reply(&session, &account_for("first-step"))
+        .await;
+    assert_eq!(first["choice"]["account_id"], "a");
+    let asks = fake.account_requests();
+    assert_eq!(
+        asks.len(),
+        1,
+        "the first step of a decision-started run keeps its admission"
+    );
+    assert_eq!(asks[0]["admission_id"], first["ask"]);
+    (f, session, fake, store, first["ask"].clone())
+}
+
+async fn exhausted(
+    f: &super::super::super::stand_in::Fixture,
+    session: &str,
+    account: &str,
+    credential: &str,
+    seq: u64,
+) {
+    f.runner
+        .route_account_reply(
+            session,
+            &report(
+                seq,
+                json!({
+                    "outcome":"exhausted", "account_id":account, "credential_id":credential,
+                    "window":"5h", "pool":"opus", "resets_at":FAILED_AT + 60_000,
+                    "retry_after_s":60,
+                }),
+            ),
+        )
+        .await;
+}
+
+fn continuation_ask() -> Value {
+    let mut ask = continuing(account_for("continue"));
+    ask["refusals"] = json!(true);
+    ask
+}
+
+#[tokio::test]
+async fn routing_continuation_for_decision_run_bypasses_cache_with_fresh_selection_ids() {
+    let (f, session, fake, _, admission) = continuation_rig(true, true).await;
+    let run = f.runner.active_run_id(&session).unwrap();
+    exhausted(&f, &session, "a", "c", 1).await;
+    let ask = continuation_ask();
+    for (kind, code) in [
+        ("hold", "spend_limit_reached"),
+        ("hold", "spend_limit_reached"),
+        ("refuse", "pin_unavailable"),
+    ] {
+        *fake.answer.lock().unwrap() = Ok(json!({"kind":kind, "routing_code":code, "detail":{}}));
+        let reply = f.runner.route_account_reply(&session, &ask).await;
+        assert_eq!(
+            reply["choice"],
+            Value::Null,
+            "continuation reused the recorded choice: {reply}"
+        );
+        assert_eq!(reply["refused"]["routing_code"], code);
+        assert!(reply.get("ask").is_none());
+    }
+    let questions = fake.account_requests();
+    assert_eq!(questions.len(), 4);
+    let observed = questions[1]["exhausted"]["observed_at_ms"]
+        .as_u64()
+        .unwrap();
+    assert!(observed > 0);
+    let mut ids = BTreeSet::new();
+    for mut body in questions.into_iter().skip(1) {
+        let id = body
+            .as_object_mut()
+            .unwrap()
+            .remove("selection_id")
+            .unwrap();
+        let id = id.as_str().unwrap();
+        assert!(uuid::Uuid::parse_str(id).is_ok());
+        assert!(ids.insert(id.to_owned()));
+        assert_eq!(
+            body,
+            json!({"mode":"continue", "run_id":run, "admission_id":admission,
+            "conversation_key":session, "previous_decision_id":"plan-d1", "exhausted":{
+                "account":"a", "credential_id":"c", "limit_window":"five_hour", "pool":"opus",
+                "resets_at_ms":FAILED_AT + 60_000, "retry_after_s":60, "observed_at_ms":observed,
+            }})
+        );
+    }
+}
+
+#[tokio::test]
+async fn routing_continuation_uses_live_legacy_ask_without_capability_or_evidence() {
+    for (capability, credential, served) in [
+        (false, "c", false),
+        (true, "wrong", false),
+        (true, "c", true),
+    ] {
+        let (f, session, fake, _, admission) = continuation_rig(true, capability).await;
+        exhausted(&f, &session, "a", credential, 1).await;
+        if served {
+            f.runner
+                .route_account_reply(
+                    &session,
+                    &report(
+                        2,
+                        json!({
+                            "outcome":"served", "account_id":"a", "credential_id":"c",
+                        }),
+                    ),
+                )
+                .await;
+        }
+        *fake.answer.lock().unwrap() = chosen("b");
+        let reply = f
+            .runner
+            .route_account_reply(&session, &continuation_ask())
+            .await;
+        assert_eq!(reply["choice"]["account_id"], "b");
+        assert_ne!(reply["ask"], admission);
+        let asks = fake.account_requests();
+        assert_eq!(asks.len(), 2);
+        assert_eq!(
+            asks[1],
+            json!({"provider":"anthropic", "model":"opus", "admission_id":reply["ask"],
+            "conversation_key":session, "decision_id":"plan-d1"})
+        );
+    }
+}
+
+fn offer(valid_until_ms: u64) -> Result<Value, Value> {
+    Ok(
+        json!({"kind":"offer", "account":"b", "credential_id":"c2", "decision_id":"d2", "valid_until_ms":valid_until_ms}),
+    )
+}
+
+#[tokio::test]
+async fn routing_continuation_rejects_expired_or_out_of_view_offers() {
+    let (f, session, fake, _, _) = continuation_rig(false, true).await;
+    exhausted(&f, &session, "a", "c", 1).await;
+    let mut ask = continuation_ask();
+    ask["candidates"] = candidates(&[("b", "c2")]);
+    *fake.answer.lock().unwrap() = offer(0);
+    let expired = f.runner.route_account_reply(&session, &ask).await;
+    assert_eq!(expired, json!({"choice": null}));
+
+    // Both public IDs must match the same row of the candidate view.
+    ask["candidates"] = candidates(&[("b", "other-credential"), ("other-account", "c2")]);
+    *fake.answer.lock().unwrap() = offer(f.runner.now() + 60_000);
+    let out_of_view = f.runner.route_account_reply(&session, &ask).await;
+    assert_eq!(out_of_view, json!({"choice": null}));
+    let asks = fake.account_requests();
+    assert_eq!(asks.len(), 3);
+    assert_eq!(asks[1]["mode"], "continue");
+    assert_eq!(asks[2]["mode"], "continue");
+    assert_ne!(asks[1]["selection_id"], asks[2]["selection_id"]);
+}
+
+#[tokio::test]
+async fn routing_continuation_switch_is_durable_before_the_reply() {
+    let (f, session, fake, store, admission) = continuation_rig(false, true).await;
+    let run = f.runner.active_run_id(&session).unwrap();
+    exhausted(&f, &session, "a", "c", 1).await;
+    *fake.answer.lock().unwrap() = offer(f.runner.now() + 60_000);
+    let mut ask = continuation_ask();
+    ask["candidates"] = candidates(&[("b", "c2")]);
+    let reply = f.runner.route_account_reply(&session, &ask).await;
+    assert_eq!(reply["choice"]["credential_id"], "c2");
+    assert_eq!(reply["ask"], admission);
+
+    // Inspect the durable row as soon as the choice is returned, without flushing starts.
+    let admission = admission.as_str().unwrap();
+    let (stored_id, stored_account, limited): (String, String, bool) = store
+        .with_read(|conn| {
+            conn.query_row(
+                "SELECT admission_id,account,limited FROM harness_runner_routing_admissions
+            WHERE run_id=?1",
+                [&run],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+        })
+        .unwrap();
+    assert_eq!(stored_id, admission);
+    let old_reader: crate::routing::Choice = serde_json::from_str(&stored_account).unwrap();
+    assert_eq!(old_reader.credential_id, "c2");
+    let stored_account: Value = serde_json::from_str(&stored_account).unwrap();
+    assert_eq!(stored_account["decision_id"], "d2");
+    assert!(!limited);
+
+    let starts = fake.observations(3).await;
+    assert_eq!(
+        kinds(&starts),
+        [
+            "admission_started",
+            "account_limit_exhausted",
+            "admission_started"
+        ]
+    );
+    assert_eq!(starts[2]["admission_id"], admission);
+    assert_eq!(starts[2]["run_id"], run);
+    assert_eq!(starts[2]["served_account_id"], "b");
+    assert_eq!(starts[2]["credential_id"], "c2");
+    assert_eq!(
+        f.runner
+            .route_account_reply(&session, &account_for("reuse-of-b"))
+            .await,
+        reply
+    );
+    assert_eq!(fake.account_requests().len(), 2);
+
+    exhausted(&f, &session, "b", "c2", 2).await;
+    *fake.answer.lock().unwrap() =
+        Ok(json!({"kind":"hold", "routing_code":"account_pool_exhausted", "detail":{}}));
+    let held = f
+        .runner
+        .route_account_reply(&session, &continuation_ask())
+        .await;
+    assert_eq!(held["choice"], Value::Null);
+    let asks = fake.account_requests();
+    assert_eq!(asks[1]["previous_decision_id"], "account-d1");
+    assert_eq!(asks[2]["previous_decision_id"], "d2");
+    assert_eq!(asks[2]["admission_id"], admission);
+    assert_eq!(asks[2]["exhausted"]["credential_id"], "c2");
 }

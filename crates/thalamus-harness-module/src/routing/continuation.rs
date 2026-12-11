@@ -1,0 +1,258 @@
+use super::*;
+pub(super) use cortexkit_role_routing::account_continue::ExhaustedAccount;
+use cortexkit_role_routing::{
+    account_continue::{ContinueAnswer, ContinueOffer, ContinueRequest},
+    capabilities::{ACCOUNT_CONTINUE, ACCOUNT_HEAD_TURN},
+};
+use tokio::time::Instant;
+
+impl Relay {
+    /// Ask about the account named by the matched quota report. Plugins forward
+    /// `mode: "continue"` without the quota evidence. Without a matching report or
+    /// router support, the runner makes its usual account-selection request without
+    /// `mode` or `selection_id`. Never follow a typed continuation with a plain ask.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn continue_account(
+        self: &Arc<Self>,
+        session: &str,
+        run: &str,
+        provider: &str,
+        model: &str,
+        candidates: Option<&Value>,
+        head_scope: bool,
+        scope: Option<&SessionScope>,
+        deadline: Instant,
+        now: impl Fn() -> u64,
+    ) -> Option<Selection> {
+        let (previous, exhausted) = self.exhausted_account(session, run, provider, model)?;
+        let previous_decision = previous
+            .decision_id
+            .as_deref()
+            .filter(|id| !id.is_empty())?;
+        let (module, mut capabilities) = tokio::time::timeout_at(deadline, self.provider.target())
+            .await
+            .ok()?
+            .ok()?;
+        if module != previous.module {
+            return None;
+        }
+        if capabilities.is_none() {
+            let bound = deadline.min(Instant::now() + WARM_HINT_WAIT);
+            capabilities = tokio::time::timeout_at(bound, self.provider.wait_capabilities(&module))
+                .await
+                .ok()
+                .flatten();
+        }
+        let capabilities = capabilities.filter(|caps| caps.contains(ACCOUNT_CONTINUE))?;
+        let mut question = ContinueRequest::new(
+            run,
+            &previous.id,
+            session,
+            previous_decision,
+            exhausted,
+            uuid::Uuid::new_v4().to_string(),
+        );
+        question.head_turn = head_scope && capabilities.contains(ACCOUNT_HEAD_TURN);
+
+        self.wait_for_prior_observations(session, run, deadline)
+            .await;
+        let counters = &self.counters.account_for;
+        counters.total.fetch_add(1, Ordering::Relaxed);
+        let answer = tokio::time::timeout_at(
+            deadline,
+            call(
+                self.provider.as_ref(),
+                scope,
+                &module,
+                "route.account_for",
+                serde_json::to_value(&question).expect("a continuation question serializes"),
+            ),
+        )
+        .await;
+        let selection = match answer {
+            Ok(Ok(answer)) => match serde_json::from_value(answer) {
+                Ok(ContinueAnswer::Offer(offer)) => {
+                    self.take_offer(session, question, previous, offer, candidates, now())
+                        .await
+                }
+                Ok(ContinueAnswer::Hold(hold)) => {
+                    let mut selection = refusal(hold.routing_code, &hold.detail, now());
+                    if selection.retry_after_secs.is_none() {
+                        selection.retry_after_secs = hold
+                            .until_ms
+                            .map(|until| until.saturating_sub(now()).div_ceil(1000) as f64);
+                    }
+                    selection
+                }
+                Ok(ContinueAnswer::Refuse(refused)) => {
+                    refusal(refused.routing_code, &refused.detail, now())
+                }
+                _ => Selection::of(Admission::Unavailable("malformed")),
+            },
+            Ok(Err(CallFailure::Refused(body))) if body["code"].is_string() => refusal(
+                body["code"].as_str().unwrap_or_default().into(),
+                &body["detail"],
+                now(),
+            ),
+            Ok(Err(_)) => Selection::of(Admission::Unavailable("unreachable")),
+            Err(_) => Selection::of(Admission::Unavailable("timeout")),
+        };
+        match selection.admission {
+            Admission::Chosen(_) => &counters.chosen,
+            Admission::Refused(_) => &counters.refused,
+            Admission::Unavailable("malformed") => &counters.malformed,
+            Admission::Unavailable("timeout") => &counters.timeout,
+            _ => &counters.unavailable,
+        }
+        .fetch_add(1, Ordering::Relaxed);
+        Some(selection)
+    }
+
+    fn exhausted_account(
+        &self,
+        session: &str,
+        run: &str,
+        provider: &str,
+        model: &str,
+    ) -> Option<(Admitted, ExhaustedAccount)> {
+        let admissions = self.admissions.lock().unwrap_or_else(|p| p.into_inner());
+        let record = admissions.get(&(session.into(), run.into()))?;
+        let (id, exhausted) = record.exhausted.as_ref()?;
+        let latest = self.latest.lock().unwrap_or_else(|p| p.into_inner());
+        let latest = latest.get(session)?;
+        if latest.run != run || latest.id != *id {
+            return None;
+        }
+        let previous = record.held.iter().find(|a| {
+            a.id == *id
+                && a.provider == provider
+                && a.model == model
+                && a.account.account_id == exhausted.account
+                && a.account.credential_id == exhausted.credential_id
+        })?;
+        Some((previous.clone(), exhausted.clone()))
+    }
+
+    async fn take_offer(
+        self: &Arc<Self>,
+        session: &str,
+        question: ContinueRequest,
+        previous: Admitted,
+        offer: ContinueOffer,
+        candidates: Option<&Value>,
+        now_ms: u64,
+    ) -> Selection {
+        let valid_for = offer.valid_until_ms.saturating_sub(now_ms);
+        if valid_for == 0 {
+            return Selection::of(Admission::Unavailable("expired"));
+        }
+        if offer.account.is_empty()
+            || offer.credential_id.is_empty()
+            || offer.decision_id.is_empty()
+            || offer.account == question.exhausted.account
+            || offer.credential_id == question.exhausted.credential_id
+            || candidates
+                .filter(|view| !view.is_null())
+                .is_some_and(|view| {
+                    !view["accounts"].as_array().is_some_and(|accounts| {
+                        accounts.iter().any(|a| {
+                            a["account_id"] == offer.account
+                                && a["credential_id"] == offer.credential_id
+                        })
+                    })
+                })
+        {
+            return Selection::of(Admission::Unavailable("malformed"));
+        }
+        let relay = self.clone();
+        let session = session.to_owned();
+        let started = Instant::now();
+        tokio::task::spawn_blocking(move || {
+            let _order = relay.order.lock().unwrap_or_else(|p| p.into_inner());
+            if started.elapsed() >= Duration::from_millis(valid_for) {
+                return Selection::of(Admission::Unavailable("expired"));
+            }
+            relay.commit_offer(&session, &question, previous, offer)
+        })
+        .await
+        .unwrap_or_else(|_| Selection::of(Admission::Unavailable("store")))
+    }
+
+    fn commit_offer(
+        &self,
+        session: &str,
+        question: &ContinueRequest,
+        mut previous: Admitted,
+        offer: ContinueOffer,
+    ) -> Selection {
+        let run = &question.run_id;
+        let stale = || Selection::of(Admission::Unavailable("stale_continuation"));
+        let Some((current, evidence)) =
+            self.exhausted_account(session, run, &previous.provider, &previous.model)
+        else {
+            return stale();
+        };
+        if current.id != previous.id
+            || current.decision_id != previous.decision_id
+            || evidence != question.exhausted
+        {
+            return stale();
+        }
+        previous.account.account_id = offer.account;
+        previous.account.credential_id = offer.credential_id;
+        previous.decision_id = Some(offer.decision_id);
+        previous.gateway_attempt = None;
+        // The original admission already served the run. Abandoning this offer must
+        // not release that admission and its earlier reservations as unused.
+        previous.used = true;
+        self.store_starts();
+        if !self.persist_observation(
+            &previous,
+            &question.selection_id,
+            "admission_started",
+            json!({"run_id": run, "served_account_id": previous.account.account_id,
+                "credential_id": previous.account.credential_id}),
+            false,
+            admissions::Change::Continue(&previous),
+        ) {
+            return Selection::of(Admission::Unavailable("store"));
+        }
+        self.limited
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&previous.id);
+        let mut admissions = self.admissions.lock().unwrap_or_else(|p| p.into_inner());
+        let Some(record) = admissions.get_mut(&(session.into(), run.clone())) else {
+            return stale();
+        };
+        record.held.retain(|a| a.id != previous.id);
+        record.held.push(previous.clone());
+        record.exhausted = None;
+        let mut latest = self.latest.lock().unwrap_or_else(|p| p.into_inner());
+        if !latest
+            .get(session)
+            .is_some_and(|a| a.id == previous.id && a.run == *run)
+        {
+            return stale();
+        }
+        latest.insert(session.into(), previous.clone());
+        let mut selection = Selection::of(Admission::Chosen(previous.account));
+        selection.admission_id = Some(previous.id);
+        selection
+    }
+}
+
+fn refusal(code: String, detail: &Value, now_ms: u64) -> Selection {
+    let mut selection = Selection::of(Admission::Refused(code.clone()));
+    selection.refused = Some(code);
+    selection.refusal_reason = detail["reason"]
+        .as_str()
+        .filter(|reason| usable_provider_code(reason))
+        .map(str::to_owned);
+    (selection.retry_after_secs, selection.resets_at_ms) = refusal_timing(detail, now_ms);
+    selection.limit_window = detail["limit_window"]
+        .as_str()
+        .filter(|window| usable_provider_code(window))
+        .map(str::to_owned);
+    selection
+}
