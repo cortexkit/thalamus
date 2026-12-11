@@ -23,6 +23,8 @@ pub(crate) use budget::VERDICT_WAIT;
 mod continuation;
 mod live;
 pub(crate) mod outbox;
+mod spend_reask;
+pub(crate) use spend_reask::{Reasked, ReaskedChoice};
 #[cfg(test)]
 pub(crate) mod tests;
 

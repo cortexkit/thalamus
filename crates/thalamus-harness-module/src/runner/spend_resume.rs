@@ -1,0 +1,567 @@
+use super::spend_check::{BudgetDenial, SpendPause, SpendPauseRef, Stop};
+use super::*;
+use crate::routing::{Choice, Reasked, ReaskedChoice, Relay, VERDICT_WAIT};
+use cortexkit_role_budget::{SpendLimitReached, Verdict, VerdictRequest};
+use std::collections::BTreeSet;
+use std::sync::atomic::Ordering;
+
+#[cfg(test)]
+mod tests;
+
+const FIRST_MS: u64 = 30_000;
+const MAX_MS: u64 = 300_000;
+
+pub(super) struct Reasks {
+    process: String,
+    in_flight: Arc<Mutex<BTreeSet<String>>>,
+}
+
+impl Default for Reasks {
+    fn default() -> Self {
+        Self {
+            process: uuid::Uuid::new_v4().to_string(),
+            in_flight: Default::default(),
+        }
+    }
+}
+
+/// A claim is recorded before calling out; the task owns it until the answer is applied.
+/// On process restart the call is gone and the new process may ask immediately.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(super) struct ReaskSchedule {
+    id: String,
+    process: String,
+    tick_ms: u64,
+    delay_ms: u64,
+    resets_seen: BTreeSet<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    selection_id: Option<String>,
+}
+
+impl ReaskSchedule {
+    pub(super) fn new(runner: &Runner, now: u64) -> Self {
+        Self {
+            id: uuid::Uuid::new_v4().to_string(),
+            process: runner.spend_reasks.process.clone(),
+            tick_ms: now.saturating_add(FIRST_MS),
+            delay_ms: FIRST_MS,
+            resets_seen: BTreeSet::new(),
+            selection_id: None,
+        }
+    }
+
+    fn unfired_reset(&self, reset: Option<u64>) -> Option<u64> {
+        reset.filter(|at| !self.resets_seen.contains(at))
+    }
+
+    fn due(&self, process: &str, now: u64, reset: Option<u64>) -> u64 {
+        if self.process != process {
+            // The previous writer no longer owns the store, but its request can
+            // still be queued remotely. Startup retries the claim with its existing
+            // admission, verdict request, or interrupted continuation selection ID.
+            return now;
+        }
+        self.tick_ms
+            .min(self.unfired_reset(reset).unwrap_or(u64::MAX))
+    }
+
+    fn claim(&mut self, process: &str, now: u64, reset: Option<u64>) {
+        self.process = process.to_owned();
+        if let Some(reset) = self.unfired_reset(reset).filter(|at| *at <= now) {
+            self.resets_seen.insert(reset);
+        }
+        if self.tick_ms <= now {
+            self.delay_ms = self.delay_ms.saturating_mul(2).min(MAX_MS);
+            self.tick_ms = now.saturating_add(self.delay_ms);
+        }
+    }
+}
+
+struct Flight(Arc<Mutex<BTreeSet<String>>>, String);
+
+impl Drop for Flight {
+    fn drop(&mut self) {
+        self.0
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .remove(&self.1);
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub(super) struct ResumeGrant {
+    denied_request: Option<String>,
+    refusal: Value,
+    pub(super) armed: bool,
+    pub(super) request: Option<String>,
+    kind: Grant,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Grant {
+    Routing {
+        choice: Choice,
+        admission_id: String,
+    },
+    Verdict {
+        ordinal: u64,
+        question: VerdictRequest,
+    },
+}
+
+impl ResumeGrant {
+    fn new(pause: SpendPauseRef<'_>, kind: Grant) -> Self {
+        Self {
+            denied_request: pause.plugin_request_id().map(str::to_owned),
+            refusal: pause.refusal(),
+            armed: false,
+            request: None,
+            kind,
+        }
+    }
+
+    fn applicable(&self, request: Option<&str>, main: bool, plugin: bool) -> Result<bool, Stop> {
+        if !self.armed
+            || plugin
+                && request
+                    .zip(self.denied_request.as_deref())
+                    .is_some_and(|(request, denied)| request == denied)
+            || (!main && self.request.is_none())
+        {
+            return Err(Stop::Paused(self.refusal.clone()));
+        }
+        Ok(main
+            && self
+                .request
+                .as_deref()
+                .is_none_or(|bound| request == Some(bound)))
+    }
+
+    pub(super) fn bound_to(&self, request: &str) -> bool {
+        self.armed && self.request.as_deref() == Some(request)
+    }
+
+    pub(super) fn permits_verdict(
+        &self,
+        request: &str,
+        ordinal: u64,
+        question: &VerdictRequest,
+    ) -> bool {
+        self.bound_to(request)
+            && matches!(&self.kind, Grant::Verdict { ordinal: allowed, question: grant }
+                if *allowed == ordinal && grant.request_id == question.request_id
+                    && grant.credential_id == question.credential_id)
+    }
+}
+
+impl Runner {
+    /// The watcher has already fenced this session. Only the claim needs the store;
+    /// the provider call runs on a separate task, without the session lock.
+    pub(super) fn schedule_spend_reask(&self, session: &str) -> Result<Option<u64>, Error> {
+        if self.restart_shutdown.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        let Some(run) = self.admitted_run(session)? else {
+            return Ok(None);
+        };
+        let Some(restart) = run.restart.as_ref() else {
+            return Ok(None);
+        };
+        let Some(pause) = restart.spend_pause() else {
+            return Ok(None);
+        };
+        let now = self.now();
+        let process = &self.spend_reasks.process;
+        let reset = Some(pause.limit().limit.resets_at_ms);
+        let due = restart
+            .reask
+            .as_ref()
+            .map_or(now, |schedule| schedule.due(process, now, reset));
+        if due > now {
+            return Ok(Some(due));
+        }
+        let relay = self
+            .store
+            .routing
+            .read()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        let Some(relay) = relay else {
+            return Ok(Some(now.saturating_add(FIRST_MS)));
+        };
+        let Some(runner) = self.self_ref.upgrade() else {
+            return Ok(None);
+        };
+        let claimed = self.store.write(session, |tx| {
+            let Some(mut current) = self.admitted_run_in(tx)? else {
+                return Ok(None);
+            };
+            if current.run_id != run.run_id || current.cancel_requested {
+                return Ok(None);
+            }
+            let Some(restart) = current.restart.as_mut() else {
+                return Ok(None);
+            };
+            let Some(pause) = restart.spend_pause() else {
+                return Ok(None);
+            };
+            let reset = Some(pause.limit().limit.resets_at_ms);
+            let pause = pause.owned();
+            let schedule = restart.reask.get_or_insert_with(|| {
+                let mut schedule = ReaskSchedule::new(self, now);
+                schedule.process.clear();
+                Box::new(schedule)
+            });
+            if schedule.due(process, now, reset) > now {
+                return Ok(None);
+            }
+            let flights = &self.spend_reasks.in_flight;
+            if !flights
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(schedule.id.clone())
+            {
+                return Ok(None);
+            }
+            let flight = Flight(flights.clone(), schedule.id.clone());
+            schedule.claim(process, now, reset);
+            let selection_id = match &pause {
+                SpendPause::Routing(pause) if pause.denial.question["mode"] == "continue" => Some(
+                    schedule
+                        .selection_id
+                        .get_or_insert_with(|| uuid::Uuid::new_v4().to_string())
+                        .clone(),
+                ),
+                _ => None,
+            };
+            tx.put_run_state(&current.run_id, &current)?;
+            Ok(Some((flight, pause, selection_id)))
+        })?;
+        if let Some((flight, pause, selection_id)) = claimed {
+            let session = session.to_owned();
+            let weak = Arc::downgrade(&runner);
+            let clock = runner.clock.clone();
+            tokio::spawn(async move {
+                let result = ask(
+                    &relay,
+                    &session,
+                    &run,
+                    &pause,
+                    selection_id.as_deref(),
+                    &clock,
+                )
+                .await;
+                if let Some(runner) = weak.upgrade() {
+                    if let Err(error) =
+                        runner.apply_spend_reask(&relay, &session, &run, &flight.1, result)
+                    {
+                        tracing::warn!(target: "budget", session, %error, "could not record the spend re-ask answer");
+                    }
+                    drop(flight);
+                    runner.store.written.mark(&session);
+                    runner.wake.notify_one();
+                }
+            });
+        }
+        // The outstanding call will wake the watcher. Keep a backstop in case it is
+        // finishing while the watcher is updating its due set.
+        Ok(Some(now.saturating_add(FIRST_MS)))
+    }
+
+    fn apply_spend_reask(
+        &self,
+        relay: &Relay,
+        session: &str,
+        asked: &RunRecord,
+        pause_id: &str,
+        answer: Answer,
+    ) -> Result<(), Error> {
+        let current = |tx: &store::Tx<'_>| -> rusqlite::Result<Option<RunRecord>> {
+            Ok(self.admitted_run_in(tx)?.filter(|run| {
+                run.run_id == asked.run_id
+                    && !run.cancel_requested
+                    && run.is_spend_paused()
+                    && run
+                        .restart
+                        .as_ref()
+                        .and_then(|restart| restart.reask.as_ref())
+                        .is_some_and(|schedule| {
+                            schedule.id == pause_id && schedule.process == self.spend_reasks.process
+                        })
+            }))
+        };
+        let now = self.now();
+        match answer {
+            Answer::None => self.store.write(session, |tx| {
+                if let Some(mut run) = current(tx)? {
+                    if settle_selection_claim(&mut run) {
+                        tx.put_run_state(&run.run_id, &run)?;
+                    }
+                }
+                Ok(())
+            })?,
+            Answer::Denied(pause) => self.store.write(session, |tx| {
+                if let Some(mut run) = current(tx)? {
+                    let selection_settled = settle_selection_claim(&mut run);
+                    let restart = run.restart.as_mut().expect("current pause");
+                    let previous = restart.spend_pause().expect("current pause");
+                    if previous.refusal() != pause.as_ref().refusal() {
+                        let detail = pause.as_ref().limit().clone();
+                        restart.update_spend_pause(pause);
+                        self.publish_spend_pause_in(tx, &run, detail)?;
+                    } else if selection_settled {
+                        tx.put_run_state(&run.run_id, &run)?;
+                    }
+                }
+                Ok(())
+            })?,
+            Answer::Verdict(question, ordinal) => self.store.write(session, |tx| {
+                if let Some(mut run) = current(tx)? {
+                    allow(&mut run, now, Grant::Verdict { ordinal, question })?;
+                    tx.put_run_state(&run.run_id, &run)?;
+                }
+                Ok(())
+            })?,
+            Answer::Routing(choice) => {
+                relay.commit_reasked_choice(session, &asked.run_id, &choice, || {
+                    self.store.write(session, |tx| {
+                        if let Some(mut run) = current(tx)? {
+                            super::spend_holds::install_selection_hold(
+                                tx,
+                                &mut run,
+                                choice.hold.as_ref(),
+                                &choice.choice().credential_id,
+                            )?;
+                            allow(
+                                &mut run,
+                                now,
+                                Grant::Routing {
+                                    choice: choice.choice().clone(),
+                                    admission_id: choice.id().into(),
+                                },
+                            )?;
+                            let inserted = choice.store_start(tx.tx, now)?;
+                            tx.put_run_state(&run.run_id, &run)?;
+                            return Ok((true, inserted));
+                        }
+                        let run: Option<RunRecord> = tx.run_state(&asked.run_id)?;
+                        let held = run.as_ref().and_then(|run| run.budget_hold.as_ref());
+                        if let Some(hold) = choice
+                            .hold
+                            .as_ref()
+                            .filter(|hold| held.is_none_or(|held| held.hold_id != hold.hold_id))
+                        {
+                            tx.owe_budget_release(hold, asked.scope.as_ref())?;
+                        }
+                        let inserted = if choice.is_held(tx.tx)? {
+                            0
+                        } else {
+                            choice.store_late_finish(tx.tx, now, pause_id)?
+                        };
+                        Ok((false, inserted))
+                    })
+                })?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Bind an armed grant to the resumed main request. Claude Code supplies its
+    /// messages digest as the request key; the sign-in plugins supply their request ID.
+    /// Repeating the bound key keeps the same grant, until another logical step starts.
+    pub(super) fn claim_spend_resume(
+        &self,
+        session: &str,
+        run: &RunRecord,
+        request: Option<&str>,
+        main: bool,
+        plugin: bool,
+    ) -> Result<Option<Grant>, Stop> {
+        if let Some(stop) = run.spend_stop() {
+            return Err(stop);
+        }
+        let Some(grant) = run
+            .restart
+            .as_ref()
+            .and_then(|restart| restart.spend_grant.as_ref())
+        else {
+            return Ok(None);
+        };
+        let applicable = grant.applicable(request, main, plugin)?;
+        if main && run.spend_request_is_old(request) {
+            return Err(Stop::RunEnded);
+        }
+        if !applicable {
+            return Ok(None);
+        }
+        let request = request.ok_or_else(|| Stop::Paused(grant.refusal.clone()))?;
+        if grant.request.is_some() {
+            return Ok(Some(grant.kind.clone()));
+        }
+        self.store
+            .write(session, |tx| {
+                let Some(mut current) = self.admitted_run_in(tx)? else {
+                    return Ok(Err(Stop::RunEnded));
+                };
+                if current.run_id != run.run_id || current.cancel_requested {
+                    return Ok(Err(Stop::RunEnded));
+                }
+                if let Some(stop) = current.spend_stop() {
+                    return Ok(Err(stop));
+                }
+                let Some(grant) = current
+                    .restart
+                    .as_mut()
+                    .and_then(|restart| restart.spend_grant.as_mut())
+                else {
+                    return Ok(Err(Stop::RunEnded));
+                };
+                match grant.applicable(Some(request), main, plugin) {
+                    Err(stop) => return Ok(Err(stop)),
+                    Ok(false) => return Ok(Ok(None)),
+                    Ok(true) => {}
+                }
+                let kind = grant.kind.clone();
+                if grant.request.is_none() {
+                    if let Grant::Verdict { ordinal, question } = &kind {
+                        current.alias_spend_step(*ordinal, question, request)?;
+                    }
+                    current
+                        .restart
+                        .as_mut()
+                        .and_then(|restart| restart.spend_grant.as_mut())
+                        .expect("claimed grant")
+                        .request = Some(request.into());
+                    tx.put_run_state(&current.run_id, &current)?;
+                }
+                Ok(Ok(Some(kind)))
+            })
+            .unwrap_or(Err(Stop::RunEnded))
+    }
+
+    /// Claim the resumed main-thread step for the digest of Claude Code's `messages`.
+    /// `None` means perform normal checks. A verdict grant skips only the check for
+    /// its ordinal and lease credential; the stored step is aliased even when the
+    /// lease differs, so checking the new credential keeps the ordinal and estimate.
+    #[allow(
+        dead_code,
+        reason = "the module spend-gate caller is not installed yet"
+    )]
+    pub(crate) fn claim_claude_spend_resume(
+        &self,
+        session: &str,
+        run_id: &str,
+        messages_digest: &str,
+    ) -> Result<Option<Grant>, Stop> {
+        let run = self
+            .admitted_run(session)
+            .ok()
+            .flatten()
+            .filter(|run| run.run_id == run_id && !run.cancel_requested)
+            .ok_or(Stop::RunEnded)?;
+        if run.spend_request_is_old(Some(messages_digest)) {
+            return Err(Stop::RunEnded);
+        }
+        self.claim_spend_resume(session, &run, Some(messages_digest), true, false)
+    }
+}
+
+fn settle_selection_claim(run: &mut RunRecord) -> bool {
+    run.restart
+        .as_mut()
+        .and_then(|restart| restart.reask.as_mut())
+        .and_then(|schedule| schedule.selection_id.take())
+        .is_some()
+}
+
+fn allow(run: &mut RunRecord, now: u64, kind: Grant) -> rusqlite::Result<()> {
+    let restart = run.restart.as_mut().expect("current pause");
+    let pause = restart.spend_pause().expect("current pause");
+    restart.allow_spend(now, ResumeGrant::new(pause, kind));
+    // A routing answer begun before this pause must not win after the allow.
+    let checks = run.spend_checks.get_or_insert_with(Default::default);
+    checks.revision = checks
+        .revision
+        .checked_add(1)
+        .ok_or(rusqlite::Error::InvalidQuery)?;
+    Ok(())
+}
+
+enum Answer {
+    None,
+    Denied(SpendPause),
+    Verdict(VerdictRequest, u64),
+    Routing(Box<ReaskedChoice>),
+}
+
+async fn ask(
+    relay: &Relay,
+    session: &str,
+    run: &RunRecord,
+    pause: &SpendPause,
+    selection_id: Option<&str>,
+    clock: &Clock,
+) -> Answer {
+    match pause {
+        SpendPause::Verdict(pause) => match relay
+            .budget_verdict(
+                run.scope.as_ref(),
+                &pause.question,
+                tokio::time::Instant::now() + VERDICT_WAIT,
+            )
+            .await
+        {
+            Some(Verdict::Allow { .. }) => Answer::Verdict(pause.question.clone(), pause.ordinal),
+            Some(Verdict::Refuse { limit, .. }) => {
+                Answer::Denied(SpendPause::Verdict(super::spend_check::VerdictPause {
+                    spend_limit: SpendLimitReached::new(limit),
+                    budget_verdict: BudgetDenial::Refuse,
+                    ..pause.clone()
+                }))
+            }
+            Some(Verdict::Pending { limit, card_id, .. }) => {
+                Answer::Denied(SpendPause::Verdict(super::spend_check::VerdictPause {
+                    spend_limit: SpendLimitReached::new(limit).with_card_id(card_id),
+                    budget_verdict: BudgetDenial::Pending,
+                    ..pause.clone()
+                }))
+            }
+            _ => Answer::None,
+        },
+        SpendPause::Routing(pause) => {
+            let mut question = pause.denial.question.clone();
+            if let Some(selection_id) = selection_id {
+                question["selection_id"] = json!(selection_id);
+            }
+            let route = run.model.as_ref();
+            let provider = pause.denial.question["provider"]
+                .as_str()
+                .or_else(|| route.map(|route| route.provider.as_str()))
+                .unwrap_or_default();
+            let model = pause.denial.question["model"]
+                .as_str()
+                .or_else(|| route.map(|route| route.model.as_str()))
+                .unwrap_or_default();
+            match relay
+                .reask_spend_routing(
+                    session,
+                    &run.run_id,
+                    run.scope.as_ref(),
+                    (provider, model),
+                    question,
+                    || clock(),
+                )
+                .await
+            {
+                Some(Reasked::Chosen(choice)) => Answer::Routing(choice),
+                Some(Reasked::Denied(spend_limit)) => {
+                    let mut pause = pause.clone();
+                    pause.denial.spend_limit = spend_limit;
+                    Answer::Denied(SpendPause::Routing(pause))
+                }
+                None => Answer::None,
+            }
+        }
+    }
+}

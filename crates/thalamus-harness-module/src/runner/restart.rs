@@ -1,4 +1,5 @@
 use super::spend_check::{RoutingPause, SpendPause, SpendPauseRef, VerdictPause};
+use super::spend_resume::{ReaskSchedule, ResumeGrant};
 use super::{store, Error, RunRecord, Runner, SendRecord, SessionRecord};
 use cortexkit_role_llm_runner::awaits::{AwaitParty, RunAwaits};
 use serde::{Deserialize, Serialize};
@@ -38,6 +39,10 @@ pub(super) struct Restart {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     routing_spend: Option<Box<RoutingPause>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) reask: Option<Box<ReaskSchedule>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) spend_grant: Option<Box<ResumeGrant>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     since_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     trigger: Option<String>,
@@ -74,6 +79,14 @@ impl Restart {
             kind: RestartKind::Restart,
             spend: None,
             routing_spend: None,
+            reask: None,
+            spend_grant: previous
+                .and_then(|previous| previous.spend_grant.clone())
+                .filter(|grant| grant.request.is_none())
+                .map(|mut grant| {
+                    grant.armed = false;
+                    grant
+                }),
             since_ms: Some(now),
             trigger: None,
             awaiting_step: false,
@@ -103,6 +116,8 @@ impl Restart {
             kind: RestartKind::Spend,
             spend,
             routing_spend,
+            reask: None,
+            spend_grant: None,
             since_ms: Some(now),
             trigger: None,
             awaiting_step: false,
@@ -118,6 +133,30 @@ impl Restart {
             .as_ref()
             .map(SpendPause::Verdict)
             .or_else(|| self.routing_spend.as_deref().map(SpendPause::Routing))
+    }
+
+    pub(super) fn update_spend_pause(&mut self, pause: SpendPause) {
+        match pause {
+            SpendPause::Verdict(pause) => self.spend = Some(pause),
+            SpendPause::Routing(pause) => self.routing_spend = Some(Box::new(pause)),
+        }
+    }
+
+    pub(super) fn allow_spend(&mut self, now: u64, grant: ResumeGrant) {
+        self.kind = RestartKind::Restart;
+        self.since_ms = Some(now);
+        self.trigger = None;
+        self.awaiting_step = false;
+        self.spend = None;
+        self.routing_spend = None;
+        self.reask = None;
+        self.spend_grant = Some(Box::new(grant));
+    }
+
+    fn arm_spend_grant(&mut self) {
+        if let Some(grant) = &mut self.spend_grant {
+            grant.armed = true;
+        }
     }
 
     fn is_spend(&self) -> bool {
@@ -461,6 +500,7 @@ impl Runner {
                             .as_deref()
                             .is_some_and(|trigger| triggers.contains(&trigger))
                 }) {
+                    restart.arm_spend_grant();
                     restart.resumed();
                     tx.put_run_state(&run.run_id, &run)?;
                     return Ok(true);
@@ -537,6 +577,9 @@ impl Runner {
                     )
                     .clone();
                 let awaiting_step = restart.awaiting_step;
+                if !host.restart_waits_for_step() {
+                    restart.arm_spend_grant();
+                }
                 tx.put_run_state(&run.run_id, &run)?;
                 if session.harness == crate::runner::host::OPENCODE2 {
                     let mut stored = tx

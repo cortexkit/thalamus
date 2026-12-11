@@ -4107,7 +4107,13 @@ impl Runner {
             // The snapshot is only a gate. The offer still checks the durable pause
             // under the session fence, including after releasing it to awaken a host.
             match self.try_restart_turn(session_ref, &mut _guard).await {
-                Ok(true) if spend_paused => return (Next::At(None), false),
+                Ok(true) if spend_paused => {
+                    let due = self.schedule_spend_reask(session_ref).unwrap_or_else(|error| {
+                        tracing::warn!(target: "budget", session_ref, %error, "could not schedule the spend re-ask");
+                        Some(self.now().saturating_add(30_000))
+                    });
+                    return (Next::At(due), false);
+                }
                 Ok(true) => {
                     stats.reason("now/restart");
                     return (Next::Now, false);

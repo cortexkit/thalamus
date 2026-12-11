@@ -202,7 +202,8 @@ while_paused!(
 async fn budget_check_watcher_and_restart_leave_pause_and_pending_send_untouched() {
     let mut rig = Rig::start(stand_in::owner(), false, true).await;
     rig.pause().await;
-    let before = rig.restart_json();
+    let mut before = rig.restart_json();
+    let initial_schedule = before.as_object_mut().unwrap().remove("reask").unwrap();
     rig.f.clock.store(9_000_000, SeqCst);
     let queued = rig
         .f
@@ -232,7 +233,14 @@ async fn budget_check_watcher_and_restart_leave_pause_and_pending_send_untouched
         .unwrap();
     assert_eq!(queued["state"], "pending", "{queued}");
     assert!(queued.get("run_id").is_none(), "{queued}");
-    assert_eq!(rig.restart_json(), before);
+    let mut after = rig.restart_json();
+    let current_schedule = after.as_object_mut().unwrap().remove("reask").unwrap();
+    assert_eq!(after, before);
+    assert_eq!(current_schedule["id"], initial_schedule["id"]);
+    assert!(
+        current_schedule["tick_ms"].as_u64().unwrap()
+            > initial_schedule["tick_ms"].as_u64().unwrap()
+    );
     assert_eq!(rig.f.host.restart_offers.load(SeqCst), 0);
     assert!(rig.stored().is_spend_paused());
     assert_eq!(rig.main("two").await["refused"]["code"], "spend_limit");

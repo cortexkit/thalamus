@@ -99,6 +99,7 @@ mod scenario_copy;
 mod send;
 pub(crate) mod spend_check;
 mod spend_holds;
+pub(crate) mod spend_resume;
 #[cfg(all(test, unix))]
 pub(crate) use send::SEND_RECORDED_BARRIER;
 pub(crate) mod send_events;
@@ -1990,6 +1991,7 @@ pub struct Runner {
     sweep_skips: Mutex<BTreeMap<String, SweepSkip>>,
     /// Which sessions the watcher's sweep visits on a tick ([`SweepSets`]).
     sweep_sets: Mutex<SweepSets>,
+    spend_reasks: spend_resume::Reasks,
     fork_base_reconciliation: Mutex<fork::BaseReconciliation>,
     send_gates: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
     observation_errors: Mutex<BTreeMap<String, String>>,
@@ -2409,6 +2411,7 @@ impl Runner {
             locks: Mutex::new(BTreeMap::new()),
             sweep_skips: Default::default(),
             sweep_sets: Default::default(),
+            spend_reasks: Default::default(),
             fork_base_reconciliation: Default::default(),
             send_gates: Mutex::new(BTreeMap::new()),
             observation_errors: Mutex::new(BTreeMap::new()),

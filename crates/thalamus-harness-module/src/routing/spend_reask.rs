@@ -1,0 +1,253 @@
+use super::*;
+use cortexkit_role_routing::account_continue::ContinueAnswer;
+use rusqlite::{params, Connection};
+
+pub(crate) enum Reasked {
+    Denied(cortexkit_role_budget::SpendLimitReached),
+    Chosen(Box<ReaskedChoice>),
+}
+
+pub(crate) struct ReaskedChoice {
+    admitted: Admitted,
+    continuation: Option<String>,
+    pub(crate) hold: Option<PlacedHold>,
+}
+
+impl ReaskedChoice {
+    pub(crate) fn choice(&self) -> &Choice {
+        &self.admitted.account
+    }
+
+    pub(crate) fn id(&self) -> &str {
+        &self.admitted.id
+    }
+
+    pub(crate) fn is_held(&self, tx: &Connection) -> rusqlite::Result<bool> {
+        tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM harness_runner_routing_admissions
+             WHERE module=?1 AND admission_id=?2 AND run_id=?3)",
+            params![self.admitted.module, self.id(), self.admitted.run],
+            |row| row.get(0),
+        )
+    }
+
+    pub(crate) fn store_start(&self, tx: &Connection, now: u64) -> rusqlite::Result<usize> {
+        let session = self.admitted.session.as_deref().expect("run has a session");
+        let (sequence, fields, change) = if let Some(sequence) = &self.continuation {
+            (
+                sequence.as_str(),
+                json!({"run_id": self.admitted.run, "served_account_id": self.choice().account_id,
+                    "credential_id": self.choice().credential_id}),
+                admissions::Change::Continue(&self.admitted),
+            )
+        } else {
+            (
+                "handed",
+                json!({"run_id": self.admitted.run}),
+                admissions::Change::Start(session, &self.admitted),
+            )
+        };
+        self.store_observation(tx, now, sequence, "admission_started", fields, change)
+    }
+
+    pub(crate) fn store_late_finish(
+        &self,
+        tx: &Connection,
+        now: u64,
+        pause_id: &str,
+    ) -> rusqlite::Result<usize> {
+        self.store_observation(
+            tx,
+            now,
+            pause_id,
+            "run_finished",
+            json!({"run_id": self.admitted.run}),
+            admissions::Change::None,
+        )
+    }
+
+    fn store_observation(
+        &self,
+        tx: &Connection,
+        now: u64,
+        sequence: &str,
+        kind: &str,
+        mut fields: Value,
+        change: admissions::Change<'_>,
+    ) -> rusqlite::Result<usize> {
+        let id = self.id();
+        let event_id = format!("{id}:{sequence}:{kind}");
+        fields["kind"] = json!(kind);
+        fields["admission_id"] = json!(id);
+        fields["event_id"] = json!(event_id);
+        let inserted = tx.execute(
+            "INSERT OR IGNORE INTO harness_runner_routing_outbox
+             (event_id,module,kind,params,stored_at_ms) VALUES (?1,?2,?3,?4,?5)",
+            params![
+                event_id,
+                self.admitted.module,
+                kind,
+                fields.to_string(),
+                now as i64
+            ],
+        )?;
+        change.apply(tx, (inserted == 1).then(|| tx.last_insert_rowid()))?;
+        Ok(inserted)
+    }
+}
+
+impl Relay {
+    pub(crate) async fn reask_spend_routing(
+        &self,
+        session: &str,
+        run: &str,
+        scope: Option<&SessionScope>,
+        (provider, model): (&str, &str),
+        question: Value,
+        now: impl Fn() -> u64,
+    ) -> Option<Reasked> {
+        let continuation = if question["mode"] == "continue" {
+            Some(question["selection_id"].as_str()?.to_owned())
+        } else {
+            None
+        };
+        let answer = tokio::time::timeout(TIMEOUT, async {
+            let module = self.provider.discover().await.ok()?;
+            let answer = call(
+                self.provider.as_ref(),
+                scope,
+                &module,
+                "route.account_for",
+                question.clone(),
+            )
+            .await;
+            Some((module, answer))
+        })
+        .await
+        .ok()
+        .flatten();
+        self.routing_outage.observe("routing", matches!(&answer, Some((_, Ok(_))))
+            || matches!(&answer, Some((_, Err(CallFailure::Refused(body)))) if body["code"].is_string()));
+        let (module, answer) = answer?;
+        let denied = |code: &str, detail: &Value| {
+            (code == cortexkit_role_budget::SPEND_LIMIT_REACHED)
+                .then(|| {
+                    serde_json::from_value(detail.clone())
+                        .ok()
+                        .map(Reasked::Denied)
+                })
+                .flatten()
+        };
+        let answer = match answer {
+            Ok(answer) => answer,
+            Err(CallFailure::Refused(body)) => {
+                return denied(body["code"].as_str()?, &body["detail"])
+            }
+            Err(_) => return None,
+        };
+        let id = question["admission_id"].as_str()?;
+        let (account, decision_id) = if continuation.is_some() {
+            match serde_json::from_value(answer.clone()).ok()? {
+                ContinueAnswer::Hold(hold) => return denied(&hold.routing_code, &hold.detail),
+                ContinueAnswer::Refuse(refused) => {
+                    return denied(&refused.routing_code, &refused.detail)
+                }
+                ContinueAnswer::Offer(offer) => {
+                    let exhausted = &question["exhausted"];
+                    if offer.valid_until_ms <= now()
+                        || offer.account.is_empty()
+                        || offer.credential_id.is_empty()
+                        || offer.decision_id.is_empty()
+                        || exhausted["account"] == offer.account
+                        || exhausted["credential_id"] == offer.credential_id
+                    {
+                        return None;
+                    }
+                    // A continuation doesn't carry the method or provider again.
+                    let previous = self
+                        .recorded_choice(session, run, provider, model)
+                        .map(|(choice, _)| choice);
+                    (
+                        Choice {
+                            account_id: offer.account,
+                            credential_id: offer.credential_id,
+                            method: previous.as_ref().and_then(|choice| choice.method.clone()),
+                            provider: previous.and_then(|choice| choice.provider),
+                        },
+                        Some(offer.decision_id),
+                    )
+                }
+                _ => return None,
+            }
+        } else {
+            if answer["admission"]["state"] == "expired"
+                || !matches_account_answer(&answer, id, question["decision_id"].as_str())
+            {
+                return None;
+            }
+            let account = &answer["account"];
+            (
+                Choice {
+                    account_id: account["account_id"].as_str()?.to_owned(),
+                    credential_id: account["credential_id"].as_str()?.to_owned(),
+                    method: account["method"].as_str().map(str::to_owned),
+                    provider: account["provider"].as_str().map(str::to_owned),
+                },
+                answer["reason"]["decision_id"].as_str().map(str::to_owned),
+            )
+        };
+        let hold = PlacedHold::from_answer(&answer, id).ok()?;
+        Some(Reasked::Chosen(Box::new(ReaskedChoice {
+            admitted: Admitted {
+                id: id.into(),
+                used: continuation.is_some(),
+                side: false,
+                gateway_attempt: None,
+                head_turn: question["head_turn"] == true,
+                account,
+                decision_id,
+                run: run.into(),
+                session: Some(session.into()),
+                provider: provider.into(),
+                model: model.into(),
+                module,
+                origin: (provider == "anthropic").then(|| "upstream".into()),
+            },
+            continuation,
+            hold,
+        })))
+    }
+
+    /// Keep a normal finish from overtaking a resumed admission between its commit and
+    /// publication in the relay's in-memory index.
+    pub(crate) fn commit_reasked_choice(
+        &self,
+        session: &str,
+        run: &str,
+        choice: &ReaskedChoice,
+        commit: impl FnOnce() -> Result<(bool, usize), crate::Error>,
+    ) -> Result<bool, crate::Error> {
+        let _order = self.order.lock().unwrap_or_else(|p| p.into_inner());
+        self.store_starts();
+        let installed = self.outbox.commit_external(commit)?;
+        if installed {
+            let admitted = &choice.admitted;
+            let mut admissions = self.admissions.lock().unwrap_or_else(|p| p.into_inner());
+            let record = admissions
+                .entry((session.to_owned(), run.to_owned()))
+                .or_default();
+            record.held.retain(|held| held.id != admitted.id);
+            record.held.push(admitted.clone());
+            record.exhausted = None;
+            self.latest
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .insert(session.into(), admitted.clone());
+            self.limited
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&admitted.id);
+        }
+        Ok(installed)
+    }
+}

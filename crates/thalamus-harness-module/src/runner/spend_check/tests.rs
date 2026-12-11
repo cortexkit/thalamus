@@ -5,6 +5,7 @@ use std::{sync::atomic::Ordering::SeqCst, time::Duration};
 use tokio::sync::oneshot;
 
 mod restart_guards;
+mod resume;
 mod routing_pause;
 mod samples;
 

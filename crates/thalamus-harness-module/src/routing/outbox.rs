@@ -54,8 +54,8 @@ fn run_scope(
     observation: &Queued,
 ) -> rusqlite::Result<Option<SessionScope>> {
     // Account-state reports without a run, and observations of pre-upgrade or
-    // erased runs, have no run carrier. Never use the session's current scope:
-    // it may already have rolled to a different owner or epoch.
+    // erased runs (including late finishes for retired runs), have no saved run
+    // scope. Never use the session's current scope: its owner or epoch may differ.
     let Some(run) = observation.params["run_id"].as_str() else {
         return Ok(None);
     };
@@ -222,6 +222,23 @@ impl Outbox {
 
     pub(super) fn attach_events(&self, publisher: &Arc<crate::fact_events::Publisher>) {
         *self.events.write().unwrap_or_else(|p| p.into_inner()) = Arc::downgrade(publisher);
+    }
+
+    /// Do not let a normal push advance the memory cursor past rows committed by the
+    /// runner's transaction. External rows use direct delivery in the same FIFO.
+    pub(super) fn commit_external<T>(
+        &self,
+        commit: impl FnOnce() -> Result<(T, usize), Error>,
+    ) -> Result<T, Error> {
+        let mut pending = self.lock();
+        let (result, inserted) = commit()?;
+        if inserted != 0 {
+            pending.spilled = true;
+            pending.stream_range_open = false;
+            self.held.fetch_add(inserted as u64, Ordering::Relaxed);
+            self.stored.notify_one();
+        }
+        Ok(result)
     }
 
     /// Store `observation` behind every row stored before it, in one short transaction

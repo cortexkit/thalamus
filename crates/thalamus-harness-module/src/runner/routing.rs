@@ -384,17 +384,27 @@ impl Runner {
                 return unreadable();
             }
         };
-        if spend_ask != SpendAsk::Legacy {
+        let grant = if spend_ask != SpendAsk::Legacy {
             if run.cancel_requested {
                 return stopped(super::spend_check::Stop::RunEnded);
             }
-            if let Some(stop) = run.spend_stop() {
-                return stopped(stop);
-            }
+            let grant = match self.claim_spend_resume(
+                session,
+                &run,
+                request_id,
+                spend_ask == SpendAsk::Main,
+                true,
+            ) {
+                Ok(grant) => grant,
+                Err(stop) => return stopped(stop),
+            };
             if spend_ask == SpendAsk::Main && run.spend_request_is_old(request_id) {
                 return stopped(super::spend_check::Stop::RunEnded);
             }
-        }
+            grant
+        } else {
+            None
+        };
         let Some(relay) = relay else {
             return Selection::of(Admission::NoRouter);
         };
@@ -436,7 +446,7 @@ impl Runner {
         } else {
             None
         };
-        let (relay, run, decision_choice) = (&relay, &run, &decision_choice);
+        let (relay, run, decision_choice, grant) = (&relay, &run, &decision_choice, &grant);
         let fence = SelectionFence {
             revision: run.spend_revision(),
             side: spend_ask == SpendAsk::Side,
@@ -444,6 +454,15 @@ impl Runner {
         };
         let protected_side = fence.side && fence.held;
         let ask = |deadline| async move {
+            if let Some(super::spend_resume::Grant::Routing {
+                choice,
+                admission_id,
+            }) = grant
+            {
+                let mut selection = Selection::of(Admission::Chosen(choice.clone()));
+                selection.admission_id = Some(admission_id.clone());
+                return selection;
+            }
             if let Some((choice, id)) = decision_choice {
                 let mut selection = Selection::of(Admission::Chosen(choice.clone()));
                 selection.admission_id = Some(id.clone());

@@ -37,6 +37,29 @@ impl RunRecord {
                 .is_some_and(|step| step.ordinal != state.ordinal)
         })
     }
+
+    pub(super) fn alias_spend_step(
+        &mut self,
+        ordinal: u64,
+        question: &VerdictRequest,
+        request: &str,
+    ) -> rusqlite::Result<()> {
+        let checks = self
+            .spend_checks
+            .as_mut()
+            .filter(|checks| checks.ordinal == ordinal)
+            .ok_or(rusqlite::Error::InvalidQuery)?;
+        let step = checks
+            .steps
+            .values()
+            .find(|step| {
+                step.ordinal == ordinal && step.questions.contains_key(&question.request_id)
+            })
+            .cloned()
+            .ok_or(rusqlite::Error::InvalidQuery)?;
+        checks.steps.insert(request.into(), step);
+        Ok(())
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
@@ -63,7 +86,7 @@ pub(super) enum SpendPause<V = VerdictPause, R = RoutingPause> {
 pub(super) type SpendPauseRef<'a> = SpendPause<&'a VerdictPause, &'a RoutingPause>;
 
 impl SpendPause {
-    fn as_ref(&self) -> SpendPauseRef<'_> {
+    pub(super) fn as_ref(&self) -> SpendPauseRef<'_> {
         match self {
             Self::Verdict(pause) => SpendPause::Verdict(pause),
             Self::Routing(pause) => SpendPause::Routing(pause),
@@ -79,10 +102,24 @@ impl<'a> SpendPauseRef<'a> {
         }
     }
 
-    fn refusal(&self) -> Value {
+    pub(super) fn refusal(&self) -> Value {
         match self {
             Self::Routing(pause) => pause.denial.refusal(),
             Self::Verdict(pause) => pause.refusal(),
+        }
+    }
+
+    pub(super) fn plugin_request_id(&self) -> Option<&'a str> {
+        match self {
+            Self::Routing(pause) => pause.plugin_request_id.as_deref(),
+            Self::Verdict(pause) => pause.plugin_request_id.as_deref(),
+        }
+    }
+
+    pub(super) fn owned(&self) -> SpendPause {
+        match self {
+            Self::Routing(pause) => SpendPause::Routing((*pause).clone()),
+            Self::Verdict(pause) => SpendPause::Verdict((*pause).clone()),
         }
     }
 }
@@ -101,13 +138,13 @@ impl VerdictPause {
     }
 }
 
-pub(super) enum Stop {
+pub(crate) enum Stop {
     RunEnded,
     Paused(Value),
 }
 
 impl Stop {
-    pub(super) fn refusal(self) -> Value {
+    pub(crate) fn refusal(self) -> Value {
         match self {
             Self::RunEnded => json!({"code": "run_ended"}),
             Self::Paused(refusal) => refusal,
@@ -131,20 +168,32 @@ impl Runner {
         run: &mut RunRecord,
         pause: SpendPause,
     ) -> rusqlite::Result<Stop> {
-        use cortexkit_role_llm_runner::live::{self, LiveEvent, RunEnded};
-
         let detail = pause.as_ref().limit().clone();
         let stop = Stop::Paused(pause.as_ref().refusal());
-        let restart = super::restart::Restart::for_spend(tx, run, self.now(), pause)?;
+        let now = self.now();
+        let mut restart = super::restart::Restart::for_spend(tx, run, now, pause)?;
+        restart.reask = Some(Box::new(super::spend_resume::ReaskSchedule::new(self, now)));
+        run.restart = Some(restart);
+        self.publish_spend_pause_in(tx, run, detail)?;
+        Ok(stop)
+    }
+
+    pub(super) fn publish_spend_pause_in(
+        &self,
+        tx: &mut store::Tx<'_>,
+        run: &RunRecord,
+        detail: SpendLimitReached,
+    ) -> rusqlite::Result<()> {
+        use cortexkit_role_llm_runner::live::{self, LiveEvent, RunEnded};
+
         let mut event =
             RunEnded::new(&run.run_id, live::run_reasons::SPEND_LIMIT).with_spend_limit(detail);
-        if let Some(wait) = restart.awaits() {
+        if let Some(wait) = run.restart.as_ref().and_then(|restart| restart.awaits()) {
             event = event.with_awaits(wait);
         }
-        run.restart = Some(restart);
         tx.put_run_state(&run.run_id, run)?;
         tx.event(json!({"event": LiveEvent::RunPaused(event)}));
-        Ok(stop)
+        Ok(())
     }
 
     /// Validate against the same snapshot used to read or change the check. A
@@ -200,6 +249,11 @@ impl Runner {
                 if state
                     .and_then(|state| state.credential_id.as_deref())
                     .is_some_and(|current| current != credential_id)
+                    && !run
+                        .restart
+                        .as_ref()
+                        .and_then(|restart| restart.spend_grant.as_ref())
+                        .is_some_and(|grant| grant.bound_to(&key))
                 {
                     return Ok(Err(Stop::RunEnded));
                 }
@@ -278,7 +332,7 @@ impl Runner {
                             .ok_or(rusqlite::Error::InvalidQuery)?;
                         state.credential_id = Some(credential_id.to_owned());
                         state.ordinal = ordinal;
-                        let step = state.steps.entry(key).or_insert_with(|| StepCheck {
+                        let step = state.steps.entry(key.clone()).or_insert_with(|| StepCheck {
                             ordinal,
                             estimate,
                             questions: BTreeMap::new(),
@@ -295,6 +349,19 @@ impl Runner {
         let Some(question) = question else {
             return Ok(());
         };
+        if run
+            .restart
+            .as_ref()
+            .and_then(|restart| restart.spend_grant.as_ref())
+            .is_some_and(|grant| grant.permits_verdict(&key, ordinal, &question))
+        {
+            return self
+                .store
+                .snapshot(session, |tx| {
+                    Ok(self.spend_current(tx, run_id, revision)?.map(|_| ()))
+                })
+                .map_err(check_store_error)?;
+        }
         let answer = relay
             .budget_verdict(run.scope.as_ref(), &question, deadline)
             .await;

@@ -86,24 +86,8 @@ impl Runner {
                 }
                 return Ok(None);
             };
-            let keep_hold = next.is_some_and(owns);
             let mut current = current.expect("the live run was read in this transaction");
-            if current.budget_hold.is_none() && next.is_none() {
-                return Ok(Some(current.spend_revision()));
-            }
-            if !keep_hold {
-                if let Some(replaced) = &current.budget_hold {
-                    tx.owe_budget_release(replaced, current.scope.as_ref())?;
-                }
-                current.budget_hold = next.cloned();
-            }
-            let checks = current.spend_checks.get_or_insert_with(Default::default);
-            if !keep_hold || checks.credential_id.as_deref() != Some(credential) {
-                checks.revision = checks
-                    .revision
-                    .checked_add(1)
-                    .ok_or(rusqlite::Error::InvalidQuery)?;
-                checks.credential_id = current.budget_hold.as_ref().map(|_| credential.to_owned());
+            if install_selection_hold(tx, &mut current, next, credential)? {
                 tx.put_run_state(run, &current)?;
             }
             Ok(Some(current.spend_revision()))
@@ -135,6 +119,36 @@ impl Runner {
             }))
         });
     }
+}
+
+pub(super) fn install_selection_hold(
+    tx: &store::Tx<'_>,
+    run: &mut RunRecord,
+    next: Option<&PlacedHold>,
+    credential: &str,
+) -> rusqlite::Result<bool> {
+    if run.budget_hold.is_none() && next.is_none() {
+        return Ok(false);
+    }
+    let keep = next
+        .zip(run.budget_hold.as_ref())
+        .is_some_and(|(next, current)| next.hold_id == current.hold_id);
+    if !keep {
+        if let Some(replaced) = &run.budget_hold {
+            tx.owe_budget_release(replaced, run.scope.as_ref())?;
+        }
+        run.budget_hold = next.cloned();
+    }
+    let checks = run.spend_checks.get_or_insert_with(Default::default);
+    if keep && checks.credential_id.as_deref() == Some(credential) {
+        return Ok(false);
+    }
+    checks.revision = checks
+        .revision
+        .checked_add(1)
+        .ok_or(rusqlite::Error::InvalidQuery)?;
+    checks.credential_id = run.budget_hold.as_ref().map(|_| credential.to_owned());
+    Ok(true)
 }
 
 /// No session lock or store writer is held across owner discovery, route opening or the reply.
