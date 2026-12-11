@@ -1,6 +1,6 @@
 //! The payer store's file: `<module data folder>/payer/payer.db`, written by this module
 //! alone and read by Astrocyte. See the payer store section of `docs/data-model.md`
-//! for the version 1 schema and deletion rule.
+//! for the payer facts and deletion rule.
 //!
 //! It is a store of its own, beside the runner's `store.db`: Astrocyte opens it read-only
 //! and closes it after every read, so it never meets the runner's long-lived connections,
@@ -17,13 +17,14 @@ use std::{
 use thalamus_high_water::{HighWater, Scrub};
 
 pub(crate) const NAMESPACE: &str = "payer";
-pub(crate) const VERSION: u32 = 1;
+pub(crate) const VERSION: u32 = 2;
 
 /// The contract's tables, word for word, and the two meta rows written when the store is
 /// created: the schema version, and the store's first incarnation, a random id.
-pub(crate) const MIGRATIONS: &[Migration] = &[Migration {
-    version: VERSION,
-    statements: "CREATE TABLE payer_meta (
+pub(crate) const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 1,
+        statements: "CREATE TABLE payer_meta (
   key   TEXT PRIMARY KEY,
   value TEXT NOT NULL
 );
@@ -54,7 +55,13 @@ CREATE TABLE payer_record (
 );
 INSERT INTO payer_meta(key, value) VALUES ('schema_version', '1');
 INSERT INTO payer_meta(key, value) VALUES ('incarnation', lower(hex(randomblob(16))));",
-}];
+    },
+    Migration {
+        version: VERSION,
+        statements: "ALTER TABLE payer_record ADD COLUMN admission_id TEXT;
+UPDATE payer_meta SET value='2' WHERE key='schema_version';",
+    },
+];
 
 /// The payer store's one counter family: every `payer_record` row inserted is counted on
 /// it, so the restore check sees a copy older than the rows it handed out.
@@ -229,8 +236,9 @@ pub(crate) fn insert(
             let new = tx.execute(
                 "INSERT OR IGNORE INTO payer_record(attempt_id, harness, session, request_kind,
                     step_ref, recorded_at_ms, provider, model, charge_basis, auth_selection,
-                    account_ref, outcome, provider_request_id, provider_response_id, usage_json)
-                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+                    account_ref, outcome, provider_request_id, provider_response_id, usage_json,
+                    admission_id)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16)",
                 params![
                     row.attempt_id,
                     row.harness,
@@ -247,6 +255,7 @@ pub(crate) fn insert(
                     row.provider_request_id,
                     row.provider_response_id,
                     row.usage_json,
+                    row.admission_id,
                 ],
             )?;
             written += new;

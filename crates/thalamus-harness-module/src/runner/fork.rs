@@ -756,6 +756,8 @@ pub(crate) fn fork_answer_row(fork: &ForkRecord, bill: ForkBill<'_>) -> crate::p
         request_kind: kinds::FORK_ANSWER.to_owned(),
         credential_id: bill.credential_id,
         account_id: bill.account_id,
+        admission_id: None,
+        step_token: None,
         provider: bill.provider.to_owned(),
         model: bill.model.to_owned(),
         provider_request_id: bill.provider_request_id,

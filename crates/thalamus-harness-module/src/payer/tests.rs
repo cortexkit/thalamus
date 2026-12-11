@@ -717,7 +717,7 @@ fn row(id: &str, session: &str) -> Row {
 /// The contract's tables exist exactly as it states them, and the store is created with
 /// its schema version and an incarnation.
 #[test]
-fn the_store_is_created_with_the_contracts_tables_and_an_incarnation() {
+fn the_payer_store_is_created_with_schema_two_and_an_incarnation() {
     let dir = tempfile::tempdir().unwrap();
     let (db, high_water) = payer_in(dir.path());
     let incarnation = store::incarnation(&db).unwrap();
@@ -731,7 +731,7 @@ fn the_store_is_created_with_the_contracts_tables_and_an_incarnation() {
             )
         })
         .unwrap();
-    assert_eq!(version, "1");
+    assert_eq!(version, "2");
     assert_eq!(
         store::insert(&db, &high_water, &[row("a", "ses_1"), row("a", "ses_1")], 7).unwrap(),
         store::Inserted {
@@ -772,6 +772,65 @@ fn the_store_is_created_with_the_contracts_tables_and_an_incarnation() {
         store::incarnation(&db).unwrap(),
         incarnation,
         "a clean reopen keeps the incarnation"
+    );
+}
+
+#[test]
+fn payer_schema_two_migrates_schema_one_and_records_the_held_row_sample() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = store::path(dir.path());
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let old = cortexkit_store::open_sqlite(&cortexkit_store::StorageDescriptor {
+        module_id: crate::MODULE_ID.into(),
+        storage_namespace: format!("{}-payer", crate::MODULE_ID),
+        isolation: cortexkit_store::Isolation::Module,
+        backend: cortexkit_store::StorageBackend::Sqlite {
+            path: path.to_string_lossy().into_owned(),
+        },
+    })
+    .unwrap();
+    old.migrate(store::NAMESPACE, &store::MIGRATIONS[..1])
+        .unwrap();
+    old.with_conn_fenced(|tx| {
+        tx.execute_batch(include_str!(
+            "../../test-vectors/payer-schema-v2/schema-one-row.sql"
+        ))
+    })
+    .unwrap();
+    let incarnation = store::incarnation(&old).unwrap();
+    drop(old);
+
+    let (db, high_water) = payer_in(dir.path());
+    assert_eq!(store::incarnation(&db).unwrap(), incarnation);
+    let mut held = row("held", "ses_1");
+    held.charge_basis = Some("metered_api".into());
+    held.admission_id = Some("placement-for-hold".into());
+    assert_eq!(store::insert(&db, &high_water, &[held], 23).unwrap().new, 1);
+    let sample = db.with_read(|conn| {
+        let version: String = conn.query_row("SELECT value FROM payer_meta WHERE key='schema_version'", [], |r| r.get(0))?;
+        let mut query = conn.prepare("SELECT seq, attempt_id, harness, session, request_kind, step_ref,
+            recorded_at_ms, provider, model, charge_basis, auth_selection, account_ref, outcome,
+            provider_request_id, provider_response_id, usage_json, admission_id FROM payer_record ORDER BY seq")?;
+        let rows = query.query_map([], |r| {
+            let mut item = serde_json::Map::new();
+            for (index, key) in r.as_ref().column_names().enumerate() {
+                let value = if key == "seq" || key == "recorded_at_ms" {
+                    json!(r.get::<_, i64>(index)?)
+                } else {
+                    json!(r.get::<_, Option<String>>(index)?)
+                };
+                item.insert(key.to_owned(), value);
+            }
+            Ok(Value::Object(item))
+        })?.collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(json!({"schema_version":version, "payer_record":rows}))
+    }).unwrap();
+    assert_eq!(
+        sample,
+        serde_json::from_str::<Value>(include_str!(
+            "../../test-vectors/payer-schema-v2/payer-records.json"
+        ))
+        .unwrap()
     );
 }
 

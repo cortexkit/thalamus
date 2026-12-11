@@ -28,6 +28,7 @@ pub(crate) mod names {
     pub const ATTEMPT_ID: &str = "attempt_id";
     pub const REQUEST_KIND: &str = "request_kind";
     pub const CREDENTIAL_ID: &str = "credential_id";
+    pub const STEP_TOKEN: &str = "step_token";
     pub const ACCOUNT_ID: &str = "account_id";
     pub const PROVIDER: &str = "provider";
     pub const MODEL: &str = "model";
@@ -171,6 +172,12 @@ pub(crate) struct Report {
     pub credential_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_id: Option<String>,
+    /// Runner-owned match key. The wire reader never accepts an admission ID from a plugin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission_id: Option<String>,
+    /// Opaque to the reporter; accepted only for Claude Code and validated at intake.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step_token: Option<String>,
     pub provider: String,
     pub model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -356,6 +363,8 @@ impl Report {
                 request_kind: text(names::REQUEST_KIND)?,
                 credential_id: text(names::CREDENTIAL_ID)?,
                 account_id: optional(names::ACCOUNT_ID),
+                admission_id: None,
+                step_token: optional(names::STEP_TOKEN),
                 provider: text(names::PROVIDER)?,
                 model: text(names::MODEL)?,
                 provider_request_id: optional(names::PROVIDER_REQUEST_ID),
@@ -478,6 +487,8 @@ pub(crate) struct Row {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_ref: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub admission_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub outcome: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_request_id: Option<String>,
@@ -504,6 +515,7 @@ impl Row {
             charge_basis: report.charge_basis.clone(),
             auth_selection: report.credential_id.clone(),
             account_ref: report.account_id.clone(),
+            admission_id: None,
             outcome: Some(report.outcome.clone()),
             provider_request_id: report.provider_request_id.clone(),
             provider_response_id: report.provider_response_id.clone(),

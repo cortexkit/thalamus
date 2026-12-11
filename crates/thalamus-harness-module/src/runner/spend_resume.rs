@@ -444,10 +444,6 @@ impl Runner {
     /// `None` means perform normal checks. A verdict grant skips only the check for
     /// its ordinal and lease credential; the stored step is aliased even when the
     /// lease differs, so checking the new credential keeps the ordinal and estimate.
-    #[allow(
-        dead_code,
-        reason = "the module spend-gate caller is not installed yet"
-    )]
     pub(crate) fn claim_claude_spend_resume(
         &self,
         session: &str,
@@ -460,6 +456,9 @@ impl Runner {
             .flatten()
             .filter(|run| run.run_id == run_id && !run.cancel_requested)
             .ok_or(Stop::RunEnded)?;
+        if let Some(stop) = run.spend_stop() {
+            return Err(stop);
+        }
         if run.spend_request_is_old(Some(messages_digest)) {
             return Err(Stop::RunEnded);
         }

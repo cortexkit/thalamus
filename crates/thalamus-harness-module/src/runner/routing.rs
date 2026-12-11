@@ -4,10 +4,14 @@ use std::future::Future;
 use thalamus_harness::ledger::ReceiptState;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum SpendAsk {
+enum SpendAsk<'a> {
     Legacy,
     Side,
     Main,
+    Claude {
+        run_id: &'a str,
+        messages_digest: &'a str,
+    },
 }
 
 fn stopped(stop: super::spend_check::Stop) -> crate::routing::Selection {
@@ -327,6 +331,48 @@ impl Runner {
         .admission
     }
 
+    /// Select the account for a Claude Code main-thread step. The digest binds a
+    /// resumed routing grant but is not part of the routing request. The verdict
+    /// belongs to the later spend gate, which knows which lease was actually picked.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn admit_claude_main(
+        &self,
+        session: &str,
+        run_id: &str,
+        messages_digest: &str,
+        provider: &str,
+        model: &str,
+        hold_wait_max_s: Option<u64>,
+        continues: bool,
+        abort: impl Future<Output = ()> + Send,
+    ) -> crate::claude_code::spend_gate::MainAdmission {
+        let selection = self
+            .admit_selection(
+                session,
+                provider,
+                model,
+                hold_wait_max_s,
+                None,
+                None,
+                None,
+                continues,
+                true,
+                false,
+                SpendAsk::Claude {
+                    run_id,
+                    messages_digest,
+                },
+                crate::routing::TIMEOUT,
+                Some(abort),
+                |_| true,
+            )
+            .await;
+        crate::claude_code::spend_gate::MainAdmission {
+            admission: selection.admission,
+            admission_id: selection.admission_id,
+        }
+    }
+
     /// [`Self::admit_account`] with the times and code of routing's refusal kept beside
     /// the admission, for a caller that passes them on. `withholds` decides from routing's
     /// answer whether the caller sends nothing on it. `reply_wait` bounds how long routing
@@ -351,7 +397,7 @@ impl Runner {
         continues: bool,
         waits_for_capacity: bool,
         waits_for_selection: bool,
-        spend_ask: SpendAsk,
+        spend_ask: SpendAsk<'_>,
         reply_wait: std::time::Duration,
         abort: Option<impl Future<Output = ()> + Send>,
         withholds: impl FnOnce(&crate::routing::Selection) -> bool,
@@ -384,7 +430,17 @@ impl Runner {
                 return unreadable();
             }
         };
-        let grant = if spend_ask != SpendAsk::Legacy {
+        let grant = if let SpendAsk::Claude {
+            run_id,
+            messages_digest,
+        } = spend_ask
+        {
+            match self.claim_claude_spend_resume(session, run_id, messages_digest) {
+                Ok(grant) if run.run_id == run_id => grant,
+                Ok(_) => return stopped(super::spend_check::Stop::RunEnded),
+                Err(stop) => return stopped(stop),
+            }
+        } else if spend_ask != SpendAsk::Legacy {
             if run.cancel_requested {
                 return stopped(super::spend_check::Stop::RunEnded);
             }
@@ -666,7 +722,7 @@ impl Runner {
         &self,
         session: &str,
         run: &RunRecord,
-        spend_ask: SpendAsk,
+        spend_ask: SpendAsk<'_>,
         request_id: Option<&str>,
         mut selection: crate::routing::Selection,
     ) -> crate::routing::Selection {
@@ -679,7 +735,7 @@ impl Runner {
             return crate::routing::Selection::of(Admission::Unavailable("malformed"));
         };
         let revision = run.spend_revision();
-        let outcome = if spend_ask == SpendAsk::Main {
+        let outcome = if matches!(spend_ask, SpendAsk::Main | SpendAsk::Claude { .. }) {
             self.store.write(session, |tx| {
                 let mut current = match self.spend_current(tx, &run.run_id, revision)? {
                     Ok(run) => run,

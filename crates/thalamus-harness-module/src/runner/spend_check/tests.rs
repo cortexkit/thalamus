@@ -4,6 +4,7 @@ use crate::runner::effort_catalog::{Catalog, PricingCatalog};
 use std::{sync::atomic::Ordering::SeqCst, time::Duration};
 use tokio::sync::oneshot;
 
+mod claude_gate;
 mod restart_guards;
 mod resume;
 mod routing_pause;
@@ -101,10 +102,10 @@ struct Rig {
 
 impl Rig {
     async fn start(owner: Binding, decision: bool, held: bool) -> Self {
-        let f = if owner.identity.harness == host::PI {
-            stand_in::fixture_for(host::PI)
-        } else {
-            stand_in::fixture()
+        let f = match owner.identity.harness.as_str() {
+            host::PI => stand_in::fixture_for(host::PI),
+            host::CLAUDE_CODE => stand_in::fixture_for(host::CLAUDE_CODE),
+            _ => stand_in::fixture(),
         };
         let session = owner.session_ref().unwrap();
         let fake = Fake::new();

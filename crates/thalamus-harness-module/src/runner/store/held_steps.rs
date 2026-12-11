@@ -44,6 +44,28 @@ pub(in crate::runner) struct HeldStepUsage {
 }
 
 impl Tx<'_> {
+    pub(super) fn held_step_admission(&self, mid: &str) -> rusqlite::Result<Option<String>> {
+        self.tx
+            .prepare_cached(
+                "SELECT admission_id FROM harness_runner_held_step WHERE session_ref=?1 AND mid=?2",
+            )?
+            .query_row(params![self.session_ref, mid], |row| row.get(0))
+            .optional()
+    }
+
+    pub(super) fn held_step_admission_by_ref(
+        &self,
+        step_ref: &str,
+    ) -> rusqlite::Result<Option<String>> {
+        self.tx
+            .prepare_cached(
+                "SELECT admission_id FROM harness_runner_held_step WHERE session_ref=?1 AND step_ref=?2
+                 GROUP BY step_ref HAVING COUNT(*)=1",
+            )?
+            .query_row(params![self.session_ref, step_ref], |row| row.get(0))
+            .optional()
+    }
+
     pub(super) fn record_held_step(&self, step: &RecordedStep<'_>) -> rusqlite::Result<()> {
         let admission_id: Option<String> = self
             .tx
