@@ -22,9 +22,9 @@ async fn prompt(pi: &mut RealPi, text: &str) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "needs Pi 1.9.1 (PI_BIN), Pi 1.9.0 (PI_ROLLBACK_BIN), Node, python3 and the holder image"]
+#[ignore = "needs Pi 1.10.0 (PI_BIN), Pi 1.9.1 (PI_ROLLBACK_BIN), Node, python3 and the holder image"]
 async fn real_pi_reopens_each_release_journal_without_changing_request_bytes() {
-    let releases = [("1.9.0", "PI_ROLLBACK_BIN"), ("1.9.1", "PI_BIN")].map(|(version, key)| {
+    let releases = [("1.9.1", "PI_ROLLBACK_BIN"), ("1.10.0", "PI_BIN")].map(|(version, key)| {
         let binary = std::fs::canonicalize(std::env::var_os(key).expect(key)).unwrap();
         let output = Command::new("node")
             .arg(&binary)

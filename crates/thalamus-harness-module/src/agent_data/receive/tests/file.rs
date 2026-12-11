@@ -283,7 +283,7 @@ async fn file_move_refuses_mismatched_and_unproven_pairs() {
             // module would launch instead.
             let required = match (kind, receiver == old) {
                 (super::super::Kind::ClaudeCode, true) => "2.1.341",
-                (super::super::Kind::Pi, true) => "1.9.1",
+                (super::super::Kind::Pi, true) => "1.10.0",
                 _ => pin,
             };
             assert_eq!(
@@ -297,7 +297,7 @@ async fn file_move_refuses_mismatched_and_unproven_pairs() {
 
 #[tokio::test]
 async fn file_move_activates_a_pi_cut_on_a_matching_pi_host() {
-    for version in ["1.8.0", "1.9.0", "1.9.1"] {
+    for version in ["1.8.0", "1.9.0", "1.9.1", "1.10.0"] {
         let rig = FileCut::new(super::super::Kind::Pi, version, Some(version), false).await;
         rig.call("import").await.unwrap();
         assert!(!rig.target.exists(), "import must only stage the cut");
@@ -314,6 +314,8 @@ async fn file_move_rejects_a_pi_cut_against_a_different_pi_receiver_format() {
         ("1.9.0", "1.8.0"),
         ("1.9.0", "1.9.1"),
         ("1.9.1", "1.9.0"),
+        ("1.9.1", "1.10.0"),
+        ("1.10.0", "1.9.1"),
     ] {
         let rig = FileCut::new(super::super::Kind::Pi, writer, Some(receiver), false).await;
         let error = rig.call("import").await.unwrap_err();
