@@ -202,7 +202,9 @@ Pi head's session journal, and each Claude Code session's journal,
 `claude-code/sessions/<id>/config/projects/<project>/<session-id>.jsonl` in the module's
 data folder. The module's own store holds message indexes and digests, uploads,
 compaction views (which include summaries of the conversation), published event
-bodies and message bodies Pi reported before its journal held them. Keep all of
+bodies and message bodies Pi reported before its journal held them. Import also writes
+module-owned copies: `imports/staging/` can contain a staged native image, and
+`imports/<list-id>.entries.json` contains mapped conversation parts. Keep all of
 them out of diagnostic bundles.
 
 OpenCode full transcript windows fail without returning a partial window after 256 MiB

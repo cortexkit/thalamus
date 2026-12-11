@@ -520,12 +520,13 @@ Thalamus can copy a person's OpenCode 2 or Pi chat into a hosted session without
 changing the source. It reads OpenCode's `opencode/opencode.db` under `$XDG_DATA_HOME`
 (default `~/.local/share`) or Pi's `sessions/` under `$PI_CODING_AGENT_DIR`
 (default `~/.pi/agent`). The caller names the chat by harness and native session id,
-not by file path. Import supports main chats written by OpenCode 2.4.x releases and
-version 3 Pi journals with entry types known to Pi 1.9.1 (unchanged from 1.8.0 and 1.9.0).
+not by file path. Import supports main chats written by OpenCode 2.4.x and 2.5.x releases
+and version 3 Pi journals with entry types known to Pi 1.9.1 (unchanged from 1.8.0 and
+1.9.0).
 
 | Operation | Who can call it | What it does |
 |---|---|---|
-| `import.list_sources` | Magic Context or the operator | Lists `opencode2` or `pi` chats, newest first. It says whether each chat can be imported and whether it is already installed. An `after` cursor continues the listing; `limit` is 1–500 (default 200). For Pi, `source.skipped` counts files that are not session journals. |
+| `import.list_sources` | Magic Context or the operator | Lists `opencode2` or `pi` chats, newest first. It says whether each chat can be imported and whether it is already installed. An `after` cursor continues the listing; `limit` is 1–500 (default 200). For Pi, `source.skipped` counts regular `.jsonl` files without a readable session header and id. Files with other extensions, directories and symlinks do not increment it. |
 | `import.install` | prefrontal | Copies one chat into Thalamus, preserving OpenCode's session, message and part ids or Pi's journal bytes. It returns the new route and session reference, a list id with the list's byte count and SHA-256, and the highest number assigned to a history part. Numbering starts just above `tag_floor`; `tag_highest` is `null` if nothing was numbered. |
 | `harness_move.list_page` | Magic Context | On the management surface, reads the installed chat's list by `list_id`, byte `offset` and `limit`. The list gives each mapped message's id, ordinal and numbered part positions. Magic Context checks the assembled bytes against the byte count and SHA-256 from install. This does not require a bound session and does not serve harness-switch lists on the management surface. |
 | `import.install_view` | prefrontal | Saves the view that Magic Context prepared for the installed chat, with or without a cut. `tag_checkpoint` must match `tag_highest`, or `tag_floor` if no parts were numbered. |
@@ -536,9 +537,11 @@ Host start refuses to proceed before a view is saved and applies it before histo
 numbered. After a lost install or install-view reply, retry the same request with the
 same `request_key`; do not reuse the key for a different request.
 
-See the [import wire examples](../crates/thalamus-harness-module/test-vectors/thalamus-import-samples-v1/)
-for the approved request and reply shapes and the `recorded/` directory for examples
-captured from Thalamus's handlers.
+See the [v2.3 listing examples](../crates/thalamus-harness-module/test-vectors/thalamus-import-samples-v2.3/)
+and [v2.2 recorded install, list and view examples](../crates/thalamus-harness-module/test-vectors/thalamus-import-samples-v2.2/recorded/)
+for the approved request and reply shapes, captured from Thalamus's handlers. The
+[v1 examples](../crates/thalamus-harness-module/test-vectors/thalamus-import-samples-v1/)
+are historical: their lists predate `parts`, `source_parts` and Pi row metadata.
 
 ### Other management operations
 

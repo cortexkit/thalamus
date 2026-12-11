@@ -69,8 +69,8 @@ only what the snapshot still holds. The restore epoch invalidates earlier cursor
 
 ## 2. Migration chains
 
-The main store has eleven migration chains. Each has a namespace and records its
-applied versions in `cortexkit_schema_version`. A start applies all eleven chains,
+The main store has twelve migration chains. Each has a namespace and records its
+applied versions in `cortexkit_schema_version`. A start applies all twelve chains,
 regardless of which features are configured. There are no down migrations. A build
 refuses a version ahead of a chain it knows and otherwise ignores unknown namespaces.
 `ck-thalamus-harness --migration-chains` prints the chains and their highest
@@ -89,6 +89,7 @@ versions as JSON, without opening a store.
 | `thalamus_tool_call_prune` | `thalamus-harness-module` | [Tool-call tombstone expiry index](../crates/thalamus-harness-module/src/runner/store/tool_call_prune.sql). |
 | `thalamus_retirement_erase` | `thalamus-harness-module` | [Pending session erasure and re-admission fence](../crates/thalamus-harness-module/src/runner/store/retirement_erase.sql). |
 | `thalamus_delivery_session_index` | `thalamus-harness-module` | [Delivery lookup by host session for retirement](../crates/thalamus-harness-module/src/runner/store/delivery_session_index.sql). |
+| `thalamus_import` | `thalamus-harness-module` | [Import receipts, claims, installed chats and numbered-part ranges](../crates/thalamus-harness-module/src/runner/import/store.rs) |
 
 Version 1 of the first three chains reproduces the schema of the squash point: the 59 chains as builds `d298bf681`
 through `fed625f31` record them (`fed625f31` is the placed release of that chain set). An
