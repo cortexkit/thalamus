@@ -151,7 +151,9 @@ from real Claude Code 2.1.318 are in
   run; `session.adopt` then confirms the same plan. An exact repeat replays the first
   reply, and an identical start sent while the first is still under way waits for it
   and replays its reply too: starts and sends of one session are taken one at a time.
-  Claude Code heads start the same way; Pi heads never do (their Pi attaches itself).
+  Claude Code heads start the same way. Listed Pi heads do not (their Pi attaches itself).
+  An imported Pi head follows the [imported-head flow](module-surface.md#importing-a-chat):
+  prefrontal calls `harness.host_start` after saving its view.
 - **Refused starts.** A refused start records nothing. When the refusal comes after the
   host launched the session (Claude Code couldn't declare it for billing, say), the
   launch is undone: a host session the launch created is deleted, and one the host
@@ -230,20 +232,28 @@ session still holds a reference to the ended route.
 
 The owner changes a session's plan with `session.refresh {plan, policy, generation}`.
 The runner fetches the new plan's items as admission does and holds them as the
-pending change. Its policy says when it applies: `immediately`, or, for
-`on_prefix_rebuild`, `on_history_rebuild` and `on_system_rebuild` alike, at the next
-reconcile point: the first run whose first model request already rewrites the prompt
-from the history's first message, starts on another provider or model, or comes six
-hours after the oldest change still pending was accepted. Until then each request
-keeps the system text and tools in effect byte for byte, so the provider's prompt cache
-holds. An undo or restore is not a reconcile point by itself: it keeps the first
-message. `session.refresh_policy` moves the change to another policy, and
-`session.flush_prefix` applies it at the next run boundary, not between requests in
-an active run. On OpenCode 2 and Pi the plugin or extension installs the new tools and
-system text in place at the first model request of the next run. The change takes effect
-after the plugin or extension confirms the install. A failed install leaves the change
-pending and `session.baseline` reports the failure; a `required` change that fails ends
-the starting run `error` with `host_relaunch_failed`.
+pending change. Its policy says when it applies: `immediately`, or at a reconcile point.
+A full-prefix rebuild reconciles every deferred policy. At a run's first model request,
+this includes a request that rewrites the prompt from the history's first message, starts
+on another provider or model, or follows a proven cache lapse. For `on_history_rebuild`
+and `notes_until_rebuild`, a run's first request that keeps no cached history also
+reconciles, even if its first history message is unchanged. The deferred plan change
+applies to that request. The other deferred policies do not reconcile for this
+history-only case. Until then each request keeps the system text and tools in effect byte
+for byte, so the provider's prompt cache holds. An undo or restore is not a
+reconcile point by itself: it keeps the first message. `session.refresh_policy` moves the
+change to another policy, and `session.flush_prefix` applies it at the next run boundary,
+not between requests in an active run. On OpenCode 2 and Pi the plugin or extension
+installs the new tools and system text in place at the first model request of the next run.
+Pi uses only this run-boundary path. A session whose admission baseline advertises
+`baseline.session_capabilities.mid_run_apply` can apply an eligible `on_history_rebuild`
+or `notes_until_rebuild` change on OpenCode 2 or Claude Code at a later request of the
+active run, when no cached history survives. Mid-run apply cannot add a tool name the
+process does not already list, change step transforms or compaction, or make a required
+tool change that needs relaunch. On OpenCode 2 and Pi, the change takes effect after the
+plugin or extension confirms the install. A failed install leaves the change pending and
+`session.baseline` reports the failure; a `required` change that fails ends the starting
+run `error` with `host_relaunch_failed`.
 
 A change may add a `compaction_item` to a session that has none. The item waits with
 the rest of the change and applies at the same run start; from then on the session is
@@ -421,10 +431,12 @@ there is one, and otherwise places the note according to the provider's message-
   neither a `notice` nor words spoken for an agent, the runner first stores the send. It
   then asks each provider that declares `call-yield/v1` to hand back the session's
   waiting calls whose tool carries the `call.yield/v1` tag (`tool.yield`, reason
-  `person_message`). A provider that accepts answers the waiting call with a held reply
-  marked `yielded`, whose content says where the work stands. The call ends at once on
-  that content, and the person's message goes in at the next step boundary beside it; no
-  host step is cut short. The call is stored as handed back, and it is never run again.
+  `person_message`). While that steer is still waiting to reach its run, the runner also
+  hands back an eligible call that starts after the send. This watch ends when the steer
+  delivery settles or the run ends. A provider that accepts answers the waiting call with a
+  held reply marked `yielded`, whose content says where the work stands. The call ends at
+  once on that content, and the person's message goes in at the next step boundary beside
+  it; no host step is cut short. The call is stored as handed back, and it is never run again.
   When its real result reaches the provider's late-results feed, the result reaches the
   session as a notice from that provider naming the call, and a restarted module still
   delivers it. A queued message, a notice, a relayed peer message or a message from an
@@ -435,9 +447,10 @@ there is one, and otherwise places the note according to the provider's message-
   `invalid_params` naming `plan.senders[i].yields`, whether the plan comes with the session's
   first send, a `session.refresh` or a Pi head's start, before the plan's providers are
   asked for anything. A send carrying `yield: true` from an attested, marked sender,
-  steering first (`"steer"`, or a list starting with it), hands back the session's waiting
-  calls exactly as the person's steer does, with `tool.yield` reason `urgent_notice`; it
-  may also carry `notice: true` or `speaks_for`. From any other sender, or with any other
+  steering first (`"steer"`, or a list starting with it), hands back the session's calls
+  already waiting, as the person's steer does on arrival, with `tool.yield` reason
+  `urgent_notice`. Unlike the person's steer, it does not watch for calls that start later;
+  it may also carry `notice: true` or `speaks_for`. From any other sender, or with any other
   delivery, `yield: true` is refused `invalid_params` naming `yield` before anything is
   written. A call already asked to hand back, for either reason, is never asked again.
   With no call waiting, the send is an ordinary steer. A handed-back call's late result
@@ -557,7 +570,8 @@ there is one, and otherwise places the note according to the provider's message-
   routing's own recheck, so none of them becomes the run error's `resets_at_ms`. On an
   `account_limit_exhausted` error, `resets_at_ms` is only the provider's own reset of the
   limit, from an auth plugin's `exhausted` report or the Claude Code gateway's 429. A
-  time nobody named is absent, never zero. `status` is absent, except for the
+  time nobody named is absent, never zero. For an account event synthesized from routing,
+  an auth-plugin report or the Claude Code gateway, `status` is absent, except for the
   gateway's 429.
 
   An `account_limit_exhausted` error also names the usage limit that stopped the run in
@@ -566,8 +580,11 @@ there is one, and otherwise places the note according to the provider's message-
   429 (`five_hour`, `seven_day` or `credit`), or an OpenCode Go limit that OpenCode 2
   reports with Console's `limitName` (`5 hour`, `weekly` or `monthly`, as `five_hour`,
   `seven_day` or `monthly`). Absent means the window is unknown. Routing's window on a
-  refusal that maps to another code stays out of the run error. The message is one
-  fixed sentence per code. The error stays the host's
+  refusal that maps to another code stays out of the run error. An event synthesized from
+  those sources has one fixed sentence per code. An OpenCode Go limit error that no
+  routing or account report replaces instead keeps the host's message, any HTTP status it
+  supplied, and class `provider_unavailable`; its provider code is
+  `account_limit_exhausted`. The error stays the host's
   when anything shows the run went on after the account event: a later account routing
   chose, an auth plugin's `served` report for the session, or a stored finished answer
   of the run. Claude Code's gateway withholds a request on a routing refusal. OpenCode 2
@@ -828,9 +845,10 @@ reports from the plugin or gateway.
   empty by default, so nothing is declared. Undeclared, a plan's `cache` is refused naming
   `plan.cache` and a send's top-level `cache` naming `cache`, as before the group existed.
   Claude Code declares it for Anthropic whenever its host runs: the gateway applies
-  the run's policy directly. Claude Code also declares `cache_tool_waits`, so its sessions
-  may ask for `keep_warm: tool_waits`. OpenCode 2 and Pi don't declare it yet, and refuse
-  that mode as they refuse any `cache` they can't take (naming `plan.cache` or `cache`).
+  the run's policy directly. Claude Code also declares `cache_tool_waits` whenever its host
+  runs. OpenCode 2 and Pi declare it beside `cache_policy` only while their configuration
+  lists a provider. Their `keep_warm: tool_waits` support requires anthropic-auth 2.20.0 or
+  later. A session may ask for the mode when its host declares it.
 - **Claude Code warming.** The gateway warms the way anthropic-auth does on the other
   hosts. A warm resends the session's last real request unchanged up to its last cache
   marker. It sets `max_tokens` to 0, drops `stream`, drops a fixed thinking budget, and
@@ -875,9 +893,10 @@ reports from the plugin or gateway.
   The runner itself warms nothing for a run without a request. The bridge plugin or the
   Pi extension hands the value to the auth plugin through the routing handle's
   synchronous `cache()`, which is also `null` before the module has answered any request
-  of the session since the host started, and always for a fork's session (`session.fork_prepare`), which never warms its head's cache. On OpenCode 2
-  the handle's `tool_wait()` answers `{since}`, the time the oldest plan tool
-  call of the session still running in the module was handed to it, or `null`.
+  of the session since the host started, and always for a fork's session
+  (`session.fork_prepare`), which never warms its head's cache. On OpenCode 2 and Pi the
+  handle's `tool_wait()` answers `{since}`, the time the oldest plan tool call of the
+  session still running in the module was handed to it, or `null`.
 - **Reports.** The auth plugin reports through the handle's `report`:
   `{kind: "cache_touch", at, ttl_ms, source}`, with the lifetime the provider applied in
   milliseconds or `"implicit"` and `source` `response` or `warm`, and
@@ -916,10 +935,13 @@ served from the copy the runner keeps until it does). A body that no longer has 
 never served under the same id. Only finished messages are entries.
 
 Each run copies the session's rich UI stamp (`dialect`, `catalog_digest`) when it starts;
-its replies keep that stamp even after a plan change. A pending system-text answer can
-update the stamp of the same provider item before the rest of its plan applies when
-the runner's per-item text-byte hashes match and the resulting effective answers' stamps
-agree; the run-start transaction durably records only those stamps, not a plan application.
+this is its initial stamp. A mid-run apply durably records a changed stamp after the last
+stored entry before the apply. Later replies of the same run use the new stamp; earlier
+replies keep the old one. Readers can receive a `rich_ui_changed` live control for the
+change. A pending system-text answer can update the stamp of the same provider item before
+the rest of its plan applies when the runner's per-item text-byte hashes match and the
+resulting effective answers' stamps agree; the run-start transaction durably records only
+those stamps, not a plan application.
 The stamp describes the text already taught to the model, so identical text needs no
 rebuild; older records without per-item hashes keep their stamp until a change applies.
 
@@ -1117,10 +1139,11 @@ preset or params, is refused with `invalid_params` naming `plan.compaction_item`
 
 An entry for a user message whose send was marked `speaks_for` carries
 `speaks_for {agent_id, name?}`, copied from the stored send, so the provider reads the
-words as that agent's, never the person's. It goes only to a provider whose catalog entry
-listed `compaction-entry-speaks-for/v1` when the runner last called Setup: each Setup
-reads the daemon's catalog again and keeps the answer, across module restarts, until the
-next Setup; a catalog that can't be read counts as no declaration. Any other provider gets
+words as that agent's, never the person's. It goes only to a provider whose running catalog
+entry listed `compaction-entry-speaks-for/v1` when the runner last called Setup. Installed
+but stopped modules are ignored. Each Setup reads the daemon's catalog again and keeps the
+answer, across module restarts, until the next Setup; a catalog that can't be read counts
+as no declaration. Any other provider gets
 entries byte for byte as before. The member is in no checksum, so marks stored before
 entries carried them are served on old messages too, with no digest, history version or
 view changing, and gaining one sends no notice.
