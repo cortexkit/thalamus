@@ -3,8 +3,6 @@ use serde_json::value::RawValue;
 
 /// Build an import envelope from the message object (including its `id` and `type`)
 /// and the `session_part.data` values in ordinal order.
-// Used by the import install path once it is wired to read the source database.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn hydrate(message: &str, part_rows: &[String]) -> Result<String, crate::Error> {
     if part_rows.is_empty() {
         return Ok(message.to_owned());

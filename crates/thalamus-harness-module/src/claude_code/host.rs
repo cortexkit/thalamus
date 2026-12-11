@@ -3916,8 +3916,10 @@ impl Host for ClaudeCodeHost {
     /// The gateway renders every model request's system text and tools from the surface
     /// in effect, so a surface applied between two steps of a run reaches the next request.
     /// Mid-run apply only takes changes whose tool names the process already lists. The
-    /// gateway offers exactly the plan's tools in the plan's order, as a relaunched process
-    /// lists them, so a restart later in the run sends the same tools.
+    /// gateway offers the current plan's tools in name order. A tool the process offered
+    /// under an earlier plan, but the current plan removes, is interleaved with them in name
+    /// order when a historical `tool_reference` names it. Its definition remains so the
+    /// provider accepts that history; the tool lane refuses a later call.
     fn mid_run_apply(&self, _launch: &crate::runner::host::Launch) -> bool {
         true
     }

@@ -708,8 +708,9 @@ impl Runner {
     }
 
     /// The entry ordinal of the message that started the session's active run, when the
-    /// runner has stored it. A host that places its own prompt cache markers at that
-    /// message tests a view change against it (llm-runner §10.2 riding points).
+    /// runner has stored it. Claude Code treats the ordinal as the boundary after its
+    /// settled-history cache marker, which sits before the run's starting message
+    /// (llm-runner §10.2 riding points).
     pub(crate) fn run_start_ordinal(&self, session_ref: &str) -> Result<Option<u64>, Refusal> {
         let Some(run_id) = self.active_run_id(session_ref) else {
             return Ok(None);

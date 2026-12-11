@@ -670,7 +670,7 @@ fn prepare(
         check,
     } = match dest.harness {
         "pi" => pi::snapshot(hosts, location, native, &image)?,
-        // Only OpenCode 2.4.x sources are admitted. If a writer version whose rows
+        // Only OpenCode 2.4.x and 2.5.x sources are admitted. If a writer version whose rows
         // the import route normalizes (such as 2.0.x) is admitted, the sealed part
         // digests must instead come from the installed rows.
         _ => opencode2::snapshot(hosts, location, root, native, &image)?,

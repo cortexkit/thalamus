@@ -160,10 +160,9 @@ fn sessions(
     Ok(rows)
 }
 
-/// The OpenCode 2 releases whose chats import: those whose stored messages, and the
-/// draft Magic Context 0.49 numbered its tags in, were compared with Thalamus's mapping on
-/// a real server (2.4.x; 2.5.0's message schema and draft renderer are unchanged from
-/// 2.4.6). A chat another release wrote is refused as unproven.
+/// Stable OpenCode 2.4.x and 2.5.x patch releases use the native storage families whose
+/// message schemas and numbered-tag mappings Thalamus supports. Any numeric patch in either
+/// family is admitted; a prerelease or another release is refused as unproven.
 const PROVEN_RELEASES: [&str; 2] = ["2.4.", "2.5."];
 
 pub(crate) fn classify(writer_version: Option<&str>) -> Result<(), Unsupported> {

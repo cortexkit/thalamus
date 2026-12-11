@@ -137,7 +137,7 @@ fn referenced(body: &[u8]) -> Result<BTreeSet<String>, String> {
         }
     }
     let mut names = BTreeSet::new();
-    // Most requests hold no reference at all; only those are parsed whole.
+    // Bodies without the literal `"tool_reference"` marker skip full JSON parsing.
     if body.windows(16).any(|w| w == b"\"tool_reference\"") {
         let messages: Value = serde_json::from_slice::<Value>(body)
             .map_err(|error| error.to_string())?["messages"]
@@ -147,8 +147,10 @@ fn referenced(body: &[u8]) -> Result<BTreeSet<String>, String> {
     Ok(names)
 }
 
-/// Offer the plan's tools in the plan's order and no plan tool the plan doesn't have
-/// (see [`render`]), moving whole tool entries and leaving every other byte as it is.
+/// Offer the plan's tools in the plan's order. An offered tool removed from the plan stays
+/// when a historical `tool_reference` names it, so the provider can accept that history; the
+/// tool lane still refuses later calls. Move whole tool entries and leave every other byte as
+/// it is.
 fn membership(
     body: &[u8],
     definitions: &BTreeMap<String, Value>,
