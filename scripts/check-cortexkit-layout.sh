@@ -2,7 +2,7 @@
 # Nothing under .cortexkit/ may be tracked except the allowed folders and files.
 #
 # The repository keeps private artifacts and tool state
-# under .cortexkit/, ignored by git, and tracks only release-notes/, skills/, rules/,
+# under .cortexkit/, ignored by git, and tracks only release-notes/, rules/,
 # WORKER.md and top-level project settings files (.cortexkit/<module>.jsonc, which the
 # daemon reads as project settings) there. The check lists every tracked file under .cortexkit/ and refuses any
 # outside that allowlist. Asking git only for tracked files that are also ignored is not
@@ -31,7 +31,7 @@ if ! all="$(git ls-files -- .cortexkit)"; then
   echo "BLIND: git ls-files failed" >&2
   exit 2
 fi
-tracked="$(printf '%s\n' "$all" | grep -vE '^\.cortexkit/(release-notes/|skills/|rules/|WORKER\.md$|[a-z0-9-]+\.jsonc$)' | grep -v '^$')"
+tracked="$(printf '%s\n' "$all" | grep -vE '^\.cortexkit/(release-notes/|rules/|WORKER\.md$|[a-z0-9-]+\.jsonc$)' | grep -v '^$')"
 if [ -n "$tracked" ]; then
   echo "tracked files under .cortexkit/ outside the allowlist:" >&2
   printf '  %s\n' $tracked >&2

@@ -13,7 +13,6 @@ bun.lockb
 # Ignore local CortexKit state; allow the tracked project files listed below.
 /.cortexkit/*
 !/.cortexkit/release-notes/
-!/.cortexkit/skills/
 !/.cortexkit/rules/
 !/.cortexkit/WORKER.md
 _bmad-output
