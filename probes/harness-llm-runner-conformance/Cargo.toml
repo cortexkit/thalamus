@@ -7,6 +7,11 @@ publish = false
 # The conformance kit uses the same published wire contract as the harness module.
 [workspace]
 
+# Kit cases check the staged host binaries by hashing them whole. Keep SHA-256 at
+# shipping optimisation, as the main workspace does, so that hashing stays cheap.
+[profile.dev.package.sha2]
+opt-level = 3
+
 [[bin]]
 name = "ck-thalamus-harness"
 path = "../../crates/thalamus-harness-module/src/main.rs"
