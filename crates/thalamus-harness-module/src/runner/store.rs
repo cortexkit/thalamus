@@ -242,6 +242,7 @@ impl Drop for WriteWatch {
     }
 }
 
+mod budget_release;
 pub(crate) mod call_identity;
 pub(crate) mod call_times;
 pub(crate) mod claude_paths;
@@ -462,6 +463,7 @@ pub(crate) struct Store {
     db: Arc<SqliteStore>,
     pub(super) cuts: crate::agent_data::cuts::Cuts,
     pub(crate) routing: Arc<std::sync::RwLock<Option<Arc<crate::routing::Relay>>>>,
+    pub(super) budget_release_wake: Arc<tokio::sync::Notify>,
     discovery_runner: std::sync::Weak<super::Runner>,
     /// The payer store, once the module opened it (`Runner::enable_payer`).
     pub(crate) payer: Arc<std::sync::RwLock<Option<Arc<crate::payer::Payer>>>>,
@@ -517,6 +519,7 @@ pub(crate) struct Tx<'a> {
     finished_runs: std::cell::RefCell<std::collections::BTreeMap<String, crate::routing::RunEnd>>,
     /// First transitions to a terminal state, in this transaction's write order.
     new_endings: std::cell::RefCell<Vec<String>>,
+    budget_release_added: std::cell::Cell<bool>,
     /// The model steps this transaction finished. Once it commits, the relay marks their
     /// admissions used and clears the account wait for runs that got an answer.
     finished_steps: std::cell::RefCell<FinishedSteps>,
@@ -608,6 +611,7 @@ impl<'a> Tx<'a> {
             step_hints: None,
             finished_runs: Default::default(),
             new_endings: Default::default(),
+            budget_release_added: Default::default(),
             finished_steps: Default::default(),
             high_water: None,
             lifetime_changed: Default::default(),
@@ -1582,6 +1586,7 @@ impl Store {
                     step_hints: None,
                     finished_runs: Default::default(),
                     new_endings: Default::default(),
+                    budget_release_added: Default::default(),
                     finished_steps: Default::default(),
                     high_water: None,
                     lifetime_changed: Default::default(),
@@ -1622,6 +1627,7 @@ impl Store {
             session_facts: Default::default(),
             imported: Arc::new(std::sync::RwLock::new(imported.into_iter().collect())),
             routing: Arc::default(),
+            budget_release_wake: Arc::default(),
             discovery_runner: std::sync::Weak::new(),
             payer: Arc::default(),
             cache_policy: Arc::default(),
@@ -1808,6 +1814,7 @@ impl Store {
         let changed = std::cell::RefCell::new(None);
         let line_changed = std::cell::Cell::new(false);
         let event_anchor = std::cell::Cell::new(false);
+        let budget_release_added = std::cell::Cell::new(false);
         let timing = WriterTiming::new(session_ref);
         let launch_commits = std::cell::RefCell::new(Vec::new());
         let mut frozen = None;
@@ -1856,6 +1863,7 @@ impl Store {
                     }),
                     finished_runs: Default::default(),
                     new_endings: Default::default(),
+                    budget_release_added: Default::default(),
                     finished_steps: Default::default(),
                     high_water: self.high_water.as_deref(),
                     lifetime_changed: Default::default(),
@@ -1900,6 +1908,7 @@ impl Store {
                         None
                     };
                 let touched = handle.session_record_changes.take();
+                budget_release_added.set(handle.budget_release_added.get());
                 let appended = handle.flush()?;
                 let session_records = self.session_record_commit(touched);
                 // Hold publication until the commit returns, in writer order. Readers
@@ -1939,6 +1948,9 @@ impl Store {
             refusal,
             session_records,
         ) = result?;
+        if budget_release_added.get() {
+            self.budget_release_wake.notify_one();
+        }
         if let Some(committed) = session_records {
             committed.publish();
         }
@@ -2013,6 +2025,7 @@ impl Store {
         let mut out = None;
         let line_changed = std::cell::Cell::new(false);
         let event_anchor = std::cell::Cell::new(false);
+        let budget_release_added = std::cell::Cell::new(false);
         let payer = self.payer.read().unwrap_or_else(|p| p.into_inner()).clone();
         let timing = WriterTiming::new(session_ref);
         // Within the erase: when the retirement's own work ends, and when the batched
@@ -2037,6 +2050,7 @@ impl Store {
                     step_hints: None,
                     finished_runs: Default::default(),
                     new_endings: Default::default(),
+                    budget_release_added: Default::default(),
                     finished_steps: Default::default(),
                     high_water: self.high_water.as_deref(),
                     lifetime_changed: Default::default(),
@@ -2066,6 +2080,7 @@ impl Store {
                     .unwrap_or_else(|p| p.into_inner());
                 let refusal = refusal_index.next_or_none(tx, session_ref, &endings);
                 let touched = handle.session_record_changes.take();
+                budget_release_added.set(handle.budget_release_added.get());
                 let appended = handle.flush()? || lifetime;
                 flushed.set(Some(std::time::Instant::now()));
                 let session_records = self.session_record_commit(touched);
@@ -2106,6 +2121,9 @@ impl Store {
         }
         drop(timing);
         result?;
+        if budget_release_added.get() {
+            self.budget_release_wake.notify_one();
+        }
         if line_changed.get() {
             self.lines_changed.raise(session_ref);
         }
@@ -2393,6 +2411,7 @@ impl Store {
             step_hints: None,
             finished_runs: Default::default(),
             new_endings: Default::default(),
+            budget_release_added: Default::default(),
             finished_steps: Default::default(),
             high_water: None,
             lifetime_changed: Default::default(),

@@ -69,26 +69,60 @@ impl Relay {
             ),
         )
         .await;
+        self.routing_outage.observe(
+            "routing",
+            matches!(&answer, Ok(Ok(_)))
+                || matches!(&answer, Ok(Err(CallFailure::Refused(body))) if body["code"].is_string()),
+        );
         let selection = match answer {
-            Ok(Ok(answer)) => match serde_json::from_value(answer) {
-                Ok(ContinueAnswer::Offer(offer)) => {
-                    self.take_offer(session, question, previous, offer, candidates, now())
-                        .await
-                }
-                Ok(ContinueAnswer::Hold(hold)) => {
-                    let mut selection = refusal(hold.routing_code, &hold.detail, now());
-                    if selection.retry_after_secs.is_none() {
-                        selection.retry_after_secs = hold
-                            .until_ms
-                            .map(|until| until.saturating_sub(now()).div_ceil(1000) as f64);
+            Ok(Ok(answer)) => {
+                let Ok(budget_hold) =
+                    PlacedHold::from_answer(&answer, hold_placement_id(&question))
+                else {
+                    counters.malformed.fetch_add(1, Ordering::Relaxed);
+                    return Some(Selection::of(Admission::Unavailable("malformed")));
+                };
+                match serde_json::from_value(answer) {
+                    Ok(ContinueAnswer::Offer(offer)) => {
+                        let run_id = question.run_id.clone();
+                        let selection = self
+                            .take_offer(
+                                session,
+                                question,
+                                previous,
+                                offer,
+                                candidates,
+                                now(),
+                                scope,
+                                budget_hold.clone(),
+                            )
+                            .await;
+                        // Even a losing offer may have reserved a hold. The runner compares it
+                        // with the run's current hold before queuing any release.
+                        if let Some(hold) = budget_hold
+                            .as_ref()
+                            .filter(|_| !matches!(selection.admission, Admission::Chosen(_)))
+                        {
+                            let _ =
+                                self.commit_budget_hold(session, &run_id, scope, Some(hold), false);
+                        }
+                        selection
                     }
-                    selection
+                    Ok(ContinueAnswer::Hold(hold)) => {
+                        let mut selection = refusal(hold.routing_code, &hold.detail, now());
+                        if selection.retry_after_secs.is_none() {
+                            selection.retry_after_secs = hold
+                                .until_ms
+                                .map(|until| until.saturating_sub(now()).div_ceil(1000) as f64);
+                        }
+                        selection
+                    }
+                    Ok(ContinueAnswer::Refuse(refused)) => {
+                        refusal(refused.routing_code, &refused.detail, now())
+                    }
+                    _ => Selection::of(Admission::Unavailable("malformed")),
                 }
-                Ok(ContinueAnswer::Refuse(refused)) => {
-                    refusal(refused.routing_code, &refused.detail, now())
-                }
-                _ => Selection::of(Admission::Unavailable("malformed")),
-            },
+            }
             Ok(Err(CallFailure::Refused(body))) if body["code"].is_string() => refusal(
                 body["code"].as_str().unwrap_or_default().into(),
                 &body["detail"],
@@ -133,6 +167,7 @@ impl Relay {
         Some((previous.clone(), exhausted.clone()))
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn take_offer(
         self: &Arc<Self>,
         session: &str,
@@ -141,6 +176,8 @@ impl Relay {
         offer: ContinueOffer,
         candidates: Option<&Value>,
         now_ms: u64,
+        scope: Option<&SessionScope>,
+        budget_hold: Option<PlacedHold>,
     ) -> Selection {
         let valid_for = offer.valid_until_ms.saturating_sub(now_ms);
         if valid_for == 0 {
@@ -166,13 +203,21 @@ impl Relay {
         }
         let relay = self.clone();
         let session = session.to_owned();
+        let scope = scope.cloned();
         let started = Instant::now();
         tokio::task::spawn_blocking(move || {
             let _order = relay.order.lock().unwrap_or_else(|p| p.into_inner());
             if started.elapsed() >= Duration::from_millis(valid_for) {
                 return Selection::of(Admission::Unavailable("expired"));
             }
-            relay.commit_offer(&session, &question, previous, offer)
+            relay.commit_offer(
+                &session,
+                &question,
+                previous,
+                offer,
+                scope.as_ref(),
+                budget_hold.as_ref(),
+            )
         })
         .await
         .unwrap_or_else(|_| Selection::of(Admission::Unavailable("store")))
@@ -184,6 +229,8 @@ impl Relay {
         question: &ContinueRequest,
         mut previous: Admitted,
         offer: ContinueOffer,
+        scope: Option<&SessionScope>,
+        budget_hold: Option<&PlacedHold>,
     ) -> Selection {
         let run = &question.run_id;
         let stale = || Selection::of(Admission::Unavailable("stale_continuation"));
@@ -197,6 +244,9 @@ impl Relay {
             || evidence != question.exhausted
         {
             return stale();
+        }
+        if let Err(why) = self.commit_budget_hold(session, run, scope, budget_hold, true) {
+            return Selection::of(Admission::Unavailable(why));
         }
         previous.account.account_id = offer.account;
         previous.account.credential_id = offer.credential_id;
@@ -240,6 +290,13 @@ impl Relay {
         selection.admission_id = Some(previous.id);
         selection
     }
+}
+
+fn hold_placement_id(question: &ContinueRequest) -> &str {
+    // Payer rows must match the owner's request_id for the original placement.
+    // Routing places a new hold under the original admission id, never selection_id.
+    // The `<admission_id>:continue-<n>` id only extends an already placed hold.
+    &question.admission_id
 }
 
 fn refusal(code: String, detail: &Value, now_ms: u64) -> Selection {

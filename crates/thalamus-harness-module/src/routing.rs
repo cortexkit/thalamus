@@ -17,6 +17,7 @@ use std::{
 };
 
 mod admissions;
+mod budget;
 mod continuation;
 mod live;
 pub(crate) mod outbox;
@@ -182,6 +183,11 @@ pub(crate) trait Provider: Send + Sync {
     }
     /// The routing module to ask, or why there is none to ask.
     async fn discover(&self) -> Result<String, Undiscovered>;
+    /// Discover the budget owner separately from routing. Requests to either remote
+    /// use the run's scoped connection, or the shared connection for unscoped runs.
+    async fn discover_budget(&self) -> Result<String, CallFailure> {
+        Err(CallFailure::Unreachable)
+    }
     /// The optional groups routing's `role.describe` says it reads, including names
     /// this build does not know. `None` means not read yet or a failed read: do not
     /// send optional members on that evidence.
@@ -630,6 +636,32 @@ pub(crate) struct Selection {
     /// asks again rather than sending on a credential of its own: when to, and since when
     /// the run has waited ([`Relay::next_selection_wait`]).
     selection_wait: Option<SelectionWait>,
+}
+
+/// A routing reservation and the admission that placed it. A continuation can change
+/// the account without changing the placement of a hold it returns again.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct PlacedHold {
+    pub hold_id: String,
+    pub expires_at_ms: u64,
+    pub admission_id: String,
+}
+
+impl PlacedHold {
+    fn from_answer(answer: &Value, admission_id: &str) -> Result<Option<Self>, ()> {
+        let Some(hold) = answer.get("budget_hold").filter(|hold| !hold.is_null()) else {
+            return Ok(None);
+        };
+        let hold_id = hold["hold_id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .ok_or(())?;
+        Ok(Some(Self {
+            hold_id: hold_id.into(),
+            expires_at_ms: hold["expires_at_ms"].as_u64().ok_or(())?,
+            admission_id: admission_id.into(),
+        }))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -1082,6 +1114,10 @@ type DrainDeadline = Option<tokio::time::Instant>;
 
 pub(crate) struct Relay {
     provider: Arc<dyn Provider>,
+    routing_outage: crate::remote_outage::Outage,
+    budget_outage: crate::remote_outage::Outage,
+    #[cfg(test)]
+    pub(crate) stop_after_hold_commit: AtomicBool,
     runner: std::sync::OnceLock<std::sync::Weak<crate::runner::Runner>>,
     latest: Mutex<BTreeMap<String, Admitted>>,
     admissions: Mutex<admissions::ByRun>,
@@ -1191,6 +1227,10 @@ impl Relay {
         });
         let relay = Arc::new(Self {
             provider,
+            routing_outage: Default::default(),
+            budget_outage: Default::default(),
+            #[cfg(test)]
+            stop_after_hold_commit: AtomicBool::new(false),
             runner: Default::default(),
             latest: Mutex::new(open.latest),
             admissions: Mutex::new(open.by_run),
@@ -1654,6 +1694,7 @@ impl Relay {
     /// routing then answers for that decision's provider and model, or refuses it by
     /// name (`unknown_decision`), and the runner never picks another account itself.
     /// Keep a chosen answer for the host's later requests in that run.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn select(
         self: &Arc<Self>,
@@ -1732,6 +1773,7 @@ impl Relay {
             .then(|| hint.to_owned())
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn select_with_hint(
         self: &Arc<Self>,
@@ -1858,6 +1900,11 @@ impl Relay {
             Ok::<_, AccountForError>((module, answer, head_turn))
         })
         .await;
+        self.routing_outage.observe(
+            "routing",
+            matches!(&result, Ok(Ok(_)))
+                || matches!(&result, Ok(Err(AccountForError::Refused(body))) if body["code"].is_string()),
+        );
         let refused = match &result {
             Ok(Err(AccountForError::Refused(error))) => error["code"].as_str().map(str::to_owned),
             _ => None,
@@ -1938,6 +1985,16 @@ impl Relay {
                     account["credential_id"].as_str(),
                 ) {
                     (Some(account_id), Some(credential_id)) => {
+                        let Ok(budget_hold) = PlacedHold::from_answer(&answer, &id) else {
+                            counters.malformed.fetch_add(1, Ordering::Relaxed);
+                            return Selection::of(Admission::Unavailable("malformed"));
+                        };
+                        if let Err(why) =
+                            self.commit_budget_hold(session, run, scope, budget_hold.as_ref(), true)
+                        {
+                            counters.unavailable.fetch_add(1, Ordering::Relaxed);
+                            return Selection::of(Admission::Unavailable(why));
+                        }
                         let choice = Choice {
                             account_id: account_id.to_owned(),
                             credential_id: credential_id.to_owned(),
@@ -2084,7 +2141,7 @@ impl Relay {
                 Admission::Unavailable("unreachable"),
             ),
             Ok(Err(AccountForError::Away(code))) => {
-                tracing::warn!(target: "routing", session_ref = session, run_id = run, provider, model,
+                tracing::debug!(target: "routing", session_ref = session, run_id = run, provider, model,
                     daemon_code = %code,
                     "the daemon refused the account request before routing saw it; no account was weighed, and the plugin is told no refusal");
                 (

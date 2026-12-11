@@ -70,7 +70,8 @@ impl Fake {
 }
 #[async_trait]
 impl Connection for Fake {
-    async fn resolve_provider(&self) -> Result<String, Failure> {
+    async fn resolve_provider(&self, role: &str) -> Result<String, Failure> {
+        assert_eq!(role, "routing/v1");
         self.discoveries.fetch_add(1, Ordering::SeqCst);
         if self.discovery_hangs.load(Ordering::SeqCst) {
             std::future::pending::<()>().await;

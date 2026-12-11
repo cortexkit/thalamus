@@ -76,6 +76,7 @@ pub mod pi_hosted;
 pub mod preflight;
 mod private_fs;
 pub mod reclaim_lines;
+mod remote_outage;
 pub mod removals;
 pub mod restore_install;
 pub mod retention_apply_command;

@@ -1,0 +1,405 @@
+use super::*;
+use crate::routing::{tests::Fake, CallFailure};
+use std::sync::atomic::Ordering::SeqCst;
+
+const EXPIRES: u64 = 2_000_000;
+
+async fn start(f: &stand_in::Fixture, binding: &Binding) -> String {
+    let session = binding.session_ref().unwrap();
+    f.call(
+        binding,
+        "session.send",
+        json!({
+            "prompt":"hello", "send_id":"first",
+            "model":{"provider":"anthropic","model":"opus"}
+        }),
+    )
+    .await
+    .unwrap();
+    f.handover_finished(&session).await;
+    f.observe(&session).await;
+    session
+}
+
+async fn ask(runner: &Runner, session: &str, mode: &str, request_id: Option<&str>) -> Value {
+    let mut request = json!({
+        "op":"account_for", "provider":"anthropic", "model":"opus", "mode":mode,
+        "refusals":true, "step":"main", "agent_id":"also-forged"
+    });
+    if let Some(id) = request_id {
+        request["request_id"] = json!(id);
+    }
+    let reply = runner.route_account_reply(session, &request).await;
+    assert!(reply["choice"]["credential_id"].is_string(), "{reply}");
+    reply
+}
+
+fn admit_with(fake: &Fake, hold_id: &str) {
+    *fake.answer.lock().unwrap() = Ok(json!({
+        "account":{"account_id":"a","credential_id":"a-key","method":"apikey"},
+        "reason":{"decision_id":"decision-a"},
+        "budget_hold":{"hold_id": hold_id,"expires_at_ms": EXPIRES}
+    }));
+}
+
+fn run(runner: &Runner, session: &str) -> RunRecord {
+    runner.admitted_run(session).unwrap().unwrap()
+}
+
+fn end(runner: &Runner, session: &str, id: &str, state: &str, reason: Option<&str>) {
+    runner
+        .store
+        .write(session, |tx| {
+            let mut run: RunRecord = tx.run_state(id)?.unwrap();
+            run.state = state.into();
+            run.reason = reason.map(str::to_owned);
+            run.ended_at = Some(runner.now());
+            tx.put_run_state(id, &run)
+        })
+        .unwrap();
+}
+
+#[tokio::test]
+async fn budget_hold_survives_loss_between_the_hold_commit_and_routing_observation() {
+    let mut f = stand_in::fixture();
+    let fake = Fake::new();
+    let relay = Relay::open(fake.clone(), f.store.clone(), None).unwrap();
+    f.runner.set_routing(relay.clone());
+    let session = start(&f, &stand_in::owner()).await;
+    admit_with(&fake, "hold-before-crash");
+    relay.stop_after_hold_commit.store(true, SeqCst);
+    let reply = f
+        .runner
+        .route_account_reply(
+            &session,
+            &json!({
+                "op":"account_for", "provider":"anthropic", "model":"opus", "refusals": true,
+            }),
+        )
+        .await;
+    assert!(reply["choice"].is_null(), "{reply}");
+    let id = run(&f.runner, &session).run_id;
+    assert!(relay
+        .recorded_choice(&session, &id, "anthropic", "opus")
+        .is_none());
+    assert!(!fake
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|(_, method, _)| method == "route.account_observe"));
+    drop(relay);
+    f.restart();
+    assert_eq!(
+        run(&f.runner, &session).budget_hold.unwrap().hold_id,
+        "hold-before-crash"
+    );
+    end(&f.runner, &session, &id, "cancelled", None);
+    assert_eq!(
+        f.runner
+            .store
+            .next_budget_release()
+            .unwrap()
+            .unwrap()
+            .hold_id,
+        "hold-before-crash"
+    );
+}
+
+#[tokio::test]
+async fn budget_hold_continues_keeps_replaces_and_clears_the_durable_hold() {
+    use cortexkit_role_routing::capabilities::ACCOUNT_CONTINUE;
+    let f = stand_in::fixture();
+    let fake = Fake::new();
+    let relay = Relay::new(fake.clone());
+    f.runner.set_routing(relay);
+    f.runner.set_account_reuse(false);
+    *fake.capabilities.lock().unwrap() = Some([ACCOUNT_CONTINUE.into()].into());
+    let session = start(&f, &stand_in::owner()).await;
+    admit_with(&fake, "hold-a");
+    let first = ask(&f.runner, &session, "admit", Some("first")).await;
+    let original = run(&f.runner, &session).budget_hold.unwrap();
+    assert_eq!(original.hold_id, "hold-a");
+    assert_eq!(first["ask"], original.admission_id);
+    let mut previous = "a";
+    let mut previous_key = "a-key";
+    for (index, account, key, hold) in [
+        (1, "b", "b-key", Some(("hold-a", EXPIRES + 100))),
+        (2, "c", "c-key", Some(("hold-c", EXPIRES + 200))),
+        (3, "d", "d-key", None),
+    ] {
+        f.runner
+            .route_account_reply(
+                &session,
+                &json!({"op":"report","sequence":index,"report":{
+                    "outcome":"exhausted","account_id":previous,"credential_id":previous_key,
+                    "window":"5h","pool":"opus","resets_at":EXPIRES,"retry_after_s":60
+                }}),
+            )
+            .await;
+        let mut offer = json!({"kind":"offer", "account":account,"credential_id":key,
+            "decision_id":format!("decision-{account}"), "valid_until_ms":EXPIRES});
+        if let Some((id, expiry)) = hold {
+            offer["budget_hold"] = json!({"hold_id":id,"expires_at_ms":expiry});
+        }
+        *fake.answer.lock().unwrap() = Ok(offer);
+        let reply = ask(&f.runner, &session, "continue", Some(key)).await;
+        assert_eq!(reply["choice"]["account_id"], account);
+        assert_eq!(fake.account_requests().last().unwrap()["mode"], "continue");
+        let recorded = run(&f.runner, &session).budget_hold;
+        let queue = || f.runner.store.next_budget_release().unwrap();
+        match index {
+            1 => {
+                assert_eq!(recorded, Some(original.clone()));
+                assert!(queue().is_none());
+            }
+            2 => {
+                let replacement = recorded.unwrap();
+                assert_eq!(replacement.hold_id, "hold-c");
+                assert_eq!(reply["ask"], replacement.admission_id);
+                let owed = queue().unwrap();
+                assert_eq!(owed.hold_id, "hold-a");
+                assert_eq!(owed.expires_at_ms, EXPIRES);
+                f.runner
+                    .store
+                    .settle_budget_release(&owed, true, f.runner.now())
+                    .unwrap();
+            }
+            _ => {
+                assert!(recorded.is_none());
+                assert_eq!(queue().unwrap().hold_id, "hold-c");
+            }
+        }
+        previous = account;
+        previous_key = key;
+    }
+}
+
+#[tokio::test]
+async fn budget_hold_records_only_the_starting_binding_agent() {
+    let f = stand_in::fixture();
+    let fake = Fake::new();
+    f.runner.set_routing(Relay::new(fake.clone()));
+    for (native, agent, worker, expected) in [
+        ("head", Some("head-agent"), None, Some("head-agent")),
+        ("worker", None, Some("worker-agent"), Some("worker-agent")),
+        ("operator", None, None, None),
+    ] {
+        let mut binding = stand_in::owner();
+        binding.identity.session = native.into();
+        let stamp = binding.stamp.as_mut().unwrap();
+        stamp.scope_ref = native.into();
+        if agent.is_some() {
+            stamp.kind = subc_protocol::scope::ScopeKind::Head;
+        }
+        stamp.attributes.agent_id = agent.map(str::to_owned);
+        stamp.attributes.on_behalf_of_agent = worker.map(str::to_owned);
+        let session = start(&f, &binding).await;
+        admit_with(&fake, native);
+        ask(&f.runner, &session, "admit", None).await;
+        assert_eq!(run(&f.runner, &session).agent_id.as_deref(), expected);
+    }
+}
+
+#[tokio::test]
+async fn budget_hold_is_recorded_before_a_decision_started_run_reuses_its_choice() {
+    let f = stand_in::fixture();
+    let fake = Fake::new();
+    let relay = Relay::new(fake.clone());
+    f.runner.set_routing(relay);
+    f.runner.set_account_reuse(false);
+    let binding = stand_in::owner();
+    let session = binding.session_ref().unwrap();
+    admit_with(&fake, "decision-hold");
+    fake.answer.lock().unwrap().as_mut().unwrap()["reason"]["decision_id"] =
+        json!("decision-start");
+    f.call(
+        &binding,
+        "session.send",
+        json!({
+            "prompt":"hello", "send_id":"first", "route_decision_id":"decision-start",
+            "model":{"provider":"anthropic","model":"opus"}
+        }),
+    )
+    .await
+    .unwrap();
+    f.handover_finished(&session).await;
+    f.observe(&session).await;
+    let recorded = run(&f.runner, &session).budget_hold.unwrap();
+    assert_eq!(recorded.hold_id, "decision-hold");
+    let before = f.runner.store.write_transactions();
+    let replay = ask(&f.runner, &session, "admit", Some("cached-step")).await;
+    assert_eq!(replay["ask"], recorded.admission_id);
+    assert_eq!(run(&f.runner, &session).budget_hold, Some(recorded));
+    assert_eq!(f.runner.store.write_transactions(), before);
+    assert_eq!(fake.account_requests().len(), 1);
+    assert!(f.runner.store.next_budget_release().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn budget_hold_terminal_release_commits_rolls_back_and_retries_after_restart() {
+    let mut f = stand_in::fixture();
+    let fake = Fake::new();
+    let relay = Relay::new(fake.clone());
+    f.runner.set_routing(relay.clone());
+    let session = start(&f, &stand_in::owner()).await;
+    admit_with(&fake, "hold-a");
+    ask(&f.runner, &session, "admit", None).await;
+    let run = run(&f.runner, &session);
+    assert!(f.runner.store.next_budget_release().unwrap().is_none());
+    let rolled_back = f.runner.store.write(&session, |tx| {
+        let mut ended: RunRecord = tx.run_state(&run.run_id)?.unwrap();
+        ended.state = "cancelled".into();
+        tx.put_run_state(&ended.run_id, &ended)?;
+        Err::<(), _>(rusqlite::Error::InvalidQuery)
+    });
+    assert!(rolled_back.is_err());
+    assert!(f.runner.store.next_budget_release().unwrap().is_none());
+    end(&f.runner, &session, &run.run_id, "cancelled", None);
+    let pending = f
+        .runner
+        .store
+        .next_budget_release()
+        .unwrap()
+        .expect("the terminal transaction durably queued the budget release");
+    assert_eq!(pending.scope, run.scope);
+
+    *fake.budget_release_reply.lock().unwrap() = Err(CallFailure::Unreachable);
+    release_once(&f.runner.store, &relay, &f.runner.clock)
+        .await
+        .unwrap();
+    let due = f.runner.now() + 30_000;
+    assert_eq!(
+        f.runner
+            .store
+            .next_budget_release()
+            .unwrap()
+            .unwrap()
+            .due_ms,
+        due
+    );
+    f.restart();
+    let next = Fake::new();
+    let relay = Relay::new(next.clone());
+    assert_eq!(
+        release_once(&f.runner.store, &relay, &f.runner.clock)
+            .await
+            .unwrap(),
+        Some(Duration::from_secs(30))
+    );
+    assert_eq!(next.budget_discoveries.load(SeqCst), 0);
+    f.clock.store(due, SeqCst);
+    release_once(&f.runner.store, &relay, &f.runner.clock)
+        .await
+        .unwrap();
+    assert_eq!(next.budget_discoveries.load(SeqCst), 1);
+    assert_eq!(
+        next.scoped_calls.lock().unwrap().as_slice(),
+        &[(
+            run.scope.unwrap(),
+            "budget.release".into(),
+            json!({"hold_id":"hold-a"})
+        )]
+    );
+    assert!(f.runner.store.next_budget_release().unwrap().is_none());
+    end(&f.runner, &session, &run.run_id, "cancelled", None);
+    assert!(f.runner.store.next_budget_release().unwrap().is_none());
+}
+
+#[tokio::test]
+async fn budget_hold_every_terminal_state_owes_release_and_expiry_stops_retries() {
+    let f = stand_in::fixture();
+    let fake = Fake::new();
+    let relay = Relay::new(fake.clone());
+    f.runner.set_routing(relay.clone());
+    for (native, state, reason) in [
+        ("complete", "completed", None),
+        ("error", "error", None),
+        ("interrupt", "interrupted", None),
+        ("expire", "interrupted", Some("restart_expired")),
+        ("loop", "interrupted", Some("restart_loop")),
+    ] {
+        let mut binding = stand_in::owner();
+        binding.identity.session = native.into();
+        let session = start(&f, &binding).await;
+        admit_with(&fake, native);
+        ask(&f.runner, &session, "admit", None).await;
+        end(
+            &f.runner,
+            &session,
+            &run(&f.runner, &session).run_id,
+            state,
+            reason,
+        );
+        let pending = f.runner.store.next_budget_release().unwrap().unwrap();
+        assert_eq!(pending.hold_id, native);
+        // The store does not need the session or run to dispatch its release.
+        f.store
+            .with_conn_fenced(|tx| {
+                tx.execute(
+                    "DELETE FROM harness_runner_run WHERE session_ref=?1",
+                    [&session],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            f.runner
+                .store
+                .next_budget_release()
+                .unwrap()
+                .unwrap()
+                .hold_id,
+            native
+        );
+        f.clock.store(EXPIRES, SeqCst);
+        release_once(&f.runner.store, &relay, &f.runner.clock)
+            .await
+            .unwrap();
+        assert!(f.runner.store.next_budget_release().unwrap().is_none());
+        f.clock.store(1_000_000, SeqCst);
+    }
+    assert_eq!(fake.budget_discoveries.load(SeqCst), 0);
+}
+
+#[tokio::test]
+async fn budget_holdless_routing_adds_no_store_transaction_or_budget_discovery() {
+    let f = stand_in::fixture();
+    let fake = Fake::new();
+    let relay = Relay::new(fake.clone());
+    f.runner.set_routing(relay.clone());
+    f.runner.set_account_reuse(false);
+    let session = start(&f, &stand_in::owner()).await;
+    let before = f.runner.store.write_transactions();
+    // No request ID, so the existing routing attempt journal does not write either.
+    assert_eq!(
+        ask(&f.runner, &session, "admit", None).await["choice"]["credential_id"],
+        "c"
+    );
+    assert_eq!(f.runner.store.write_transactions(), before);
+    assert_eq!(fake.account_requests().len(), 1);
+    // The in-process gateway question waits for capacity, but a successful holdless
+    // answer still has no budget-side work.
+    let gateway = f
+        .runner
+        .admit_account_until_capacity(
+            &session,
+            "anthropic",
+            "opus",
+            None,
+            None,
+            std::future::pending(),
+        )
+        .await;
+    assert!(matches!(gateway, crate::routing::Admission::Chosen(_)));
+    assert_eq!(f.runner.store.write_transactions(), before);
+    let run = run(&f.runner, &session);
+    assert!(run.budget_hold.is_none());
+    assert_eq!(run.agent_id, None);
+    end(&f.runner, &session, &run.run_id, "cancelled", None);
+    assert!(release_once(&f.runner.store, &relay, &f.runner.clock)
+        .await
+        .unwrap()
+        .is_none());
+    assert_eq!(fake.budget_discoveries.load(SeqCst), 0);
+}

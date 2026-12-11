@@ -722,6 +722,8 @@ fn hand_over_withdrawn(
                     lineage: session.lineage.clone(),
                     send_id: send.send_id.clone(),
                     scope: session.launch.scope.clone(),
+                    agent_id: send.agent_id.clone(),
+                    budget_hold: None,
                     state: "pending".into(),
                     reason: None,
                     error: None,

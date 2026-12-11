@@ -89,6 +89,9 @@ pub(crate) struct Fake {
     pub(crate) account_script: Mutex<VecDeque<AccountAnswer>>,
     pub module: Mutex<Option<String>>,
     pub capabilities: Mutex<Option<BTreeSet<String>>>,
+    pub(crate) budget_discoveries: std::sync::atomic::AtomicUsize,
+    pub(crate) budget_discovery_stalled: std::sync::atomic::AtomicBool,
+    pub(crate) budget_release_reply: Mutex<Result<Value, CallFailure>>,
     /// Discovery fails as when the daemon can't be reached.
     pub unreachable: std::sync::atomic::AtomicBool,
     account_pending: std::sync::atomic::AtomicBool,
@@ -113,6 +116,9 @@ impl Fake {
             account_script: Mutex::new(VecDeque::new()),
             module: Mutex::new(Some("router".into())),
             capabilities: Mutex::new(Some(BTreeSet::from(["account_warm_credential".into()]))),
+            budget_discoveries: Default::default(),
+            budget_discovery_stalled: Default::default(),
+            budget_release_reply: Mutex::new(Ok(json!({"released": false}))),
             unreachable: std::sync::atomic::AtomicBool::new(false),
             account_pending: std::sync::atomic::AtomicBool::new(false),
             account_release: Mutex::new(None),
@@ -184,13 +190,22 @@ impl Provider for Fake {
             .clone()
             .ok_or(Undiscovered::NoRouter)
     }
+    async fn discover_budget(&self) -> Result<String, CallFailure> {
+        self.budget_discoveries.fetch_add(1, Ordering::SeqCst);
+        if self.budget_discovery_stalled.load(Ordering::SeqCst) {
+            return std::future::pending().await;
+        }
+        Ok("spending-tracker".into())
+    }
     async fn call(&self, module: &str, method: &str, params: Value) -> Result<Value, CallFailure> {
         self.calls
             .lock()
             .unwrap()
             .push((module.into(), method.into(), params.clone()));
         self.changed.notify_one();
-        if method == "route.account_observe" {
+        if method == "budget.release" {
+            self.budget_release_reply.lock().unwrap().clone()
+        } else if method == "route.account_observe" {
             if self.observation_pending.load(Ordering::Relaxed) {
                 return std::future::pending().await;
             }

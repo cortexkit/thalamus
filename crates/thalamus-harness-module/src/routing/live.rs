@@ -50,7 +50,7 @@ fn failure(error: CallError) -> Failure {
 // than maintaining another implementation of the daemon's framing protocol.
 #[async_trait]
 trait Connection: Send + Sync {
-    async fn resolve_provider(&self) -> Result<String, Failure>;
+    async fn resolve_provider(&self, role: &str) -> Result<String, Failure>;
     async fn call(
         &self,
         target: RouteTarget,
@@ -62,10 +62,10 @@ trait Connection: Send + Sync {
 
 #[async_trait]
 impl Connection for DaemonConnection {
-    async fn resolve_provider(&self) -> Result<String, Failure> {
+    async fn resolve_provider(&self, role: &str) -> Result<String, Failure> {
         self.upgrade
             .replay(Budget::Attempt(TIMEOUT), true, |_| {
-                self.consumer.resolve_provider("routing/v1")
+                self.consumer.resolve_provider(role)
             })
             .await
             .map_err(failure)
@@ -266,7 +266,7 @@ impl Live {
             connection: connection.clone(),
             armed: true,
         };
-        let result = connection.resolve_provider().await;
+        let result = connection.resolve_provider("routing/v1").await;
         flight.armed = matches!(&result, Err(Failure::Transport));
         // Only a daemon that says no module provides routing means there is no router;
         // any other failure leaves routing unanswered, not absent.
@@ -292,6 +292,24 @@ impl Live {
 
 #[async_trait]
 impl Provider for Live {
+    async fn discover_budget(&self) -> Result<String, CallFailure> {
+        if !self.attested {
+            return Err(CallFailure::Unreachable);
+        }
+        let connection = self
+            .connection()
+            .await
+            .map_err(|_| CallFailure::Unreachable)?;
+        let mut flight = InFlight {
+            live: self,
+            connection: connection.clone(),
+            armed: true,
+        };
+        let result = connection.resolve_provider("budget/v1").await;
+        flight.armed = matches!(&result, Err(Failure::Transport));
+        result.map_err(|_| CallFailure::Unreachable)
+    }
+
     fn capabilities(&self, module: &str) -> Option<BTreeSet<String>> {
         advertisement::read(self, module, std::time::Instant::now())
     }

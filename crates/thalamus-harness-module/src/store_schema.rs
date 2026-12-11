@@ -39,6 +39,10 @@ const DELIVERY_SESSION_INDEX_MIGRATIONS: &[Migration] = &[Migration {
     version: 1,
     statements: include_str!("runner/store/delivery_session_index.sql"),
 }];
+const BUDGET_RELEASE_MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    statements: include_str!("runner/store/budget_release.sql"),
+}];
 /// Agent moves: cut, reply and freeze state, the receiver's staging journal and pending
 /// runner records, and the session-ref stream cursors.
 /// They first ship in the same build, so they share one chain.
@@ -57,7 +61,7 @@ const AGENT_DATA_MIGRATIONS: &[Migration] = &[Migration {
 
 pub(crate) const LEGACY_LEDGER: &str = "harness_ledger";
 
-pub(crate) const CHAINS: [(&str, &[Migration]); 12] = [
+pub(crate) const CHAINS: [(&str, &[Migration]); 13] = [
     (
         thalamus_high_water::NAMESPACE,
         thalamus_high_water::MIGRATIONS,
@@ -79,6 +83,7 @@ pub(crate) const CHAINS: [(&str, &[Migration]); 12] = [
         DELIVERY_SESSION_INDEX_MIGRATIONS,
     ),
     ("thalamus_import", crate::runner::import::MIGRATIONS),
+    ("thalamus_budget_release", BUDGET_RELEASE_MIGRATIONS),
 ];
 
 pub(crate) fn migrate(store: &SqliteStore) -> Result<(), VerifyError> {

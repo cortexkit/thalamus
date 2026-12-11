@@ -97,6 +97,7 @@ pub(crate) mod run_params;
 mod run_request_facts;
 mod scenario_copy;
 mod send;
+mod spend_holds;
 #[cfg(all(test, unix))]
 pub(crate) use send::SEND_RECORDED_BARRIER;
 pub(crate) mod send_events;
@@ -1424,6 +1425,14 @@ pub struct Binding {
     pub role_versions: Option<BTreeMap<String, String>>,
 }
 impl Binding {
+    fn spend_agent(&self) -> Option<String> {
+        let attributes = &self.stamp.as_ref()?.attributes;
+        attributes
+            .agent_id
+            .clone()
+            .or_else(|| attributes.on_behalf_of_agent.clone())
+    }
+
     /// Whether the caller opened this route as a compaction provider calling the runner
     /// (`compaction-runner/v1`), whose replies are the bare answer object.
     pub fn serves_compaction_provider(&self) -> bool {
@@ -1800,6 +1809,9 @@ pub(crate) struct SendRecord {
     /// even when that run starts later than the send (an ordered send).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route_decision_id: Option<String>,
+    /// The agent the daemon attributed this send to, even if it starts a run later.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
     /// A queued send has no run yet to keep the schema it requested.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub structured_request: Option<structured::Frozen>,
@@ -1882,6 +1894,10 @@ pub(crate) struct RunRecord {
     /// scope even if their session now has one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub scope: Option<crate::management::SessionScope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub budget_hold: Option<crate::routing::PlacedHold>,
     /// `pending` until its prompt lands, then `active`, then a terminal state.
     pub state: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2038,6 +2054,7 @@ pub struct Runner {
     /// The providers whose auth plugin reads a session's cache policy, and each session's
     /// cache clock as that plugin reported it ([`cache_policy`]).
     effort_catalog: std::sync::OnceLock<Arc<effort_catalog::Catalog>>,
+    budget_release_worker: std::sync::OnceLock<spend_holds::ReleaseWorker>,
     media_starts: effort_catalog::MediaStarts,
     opencode2_fork_providers: std::sync::OnceLock<Vec<String>>,
     submitted: Mutex<BTreeMap<(String, String), structured::Submission>>,
@@ -2428,6 +2445,7 @@ impl Runner {
             pi_move_versions: Default::default(),
             rescoped: Default::default(),
             effort_catalog: Default::default(),
+            budget_release_worker: Default::default(),
             media_starts: Default::default(),
             opencode2_fork_providers: Default::default(),
             lifecycle,

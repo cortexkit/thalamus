@@ -1233,6 +1233,8 @@ fn person_run(
         lineage: session.lineage.clone(),
         send_id: String::new(),
         scope: session.launch.scope.clone(),
+        agent_id: None,
+        budget_hold: None,
         state: "active".into(),
         reason: None,
         error: None,
