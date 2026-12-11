@@ -519,6 +519,7 @@ mod tests {
         use store::tool_call_records::{CallState, TOMBSTONE_KEPT_MS};
         let dir = tempfile::tempdir().unwrap();
         let (db, _ledger) = crate::tests::open(&dir.path().join("store.db"));
+        let raw = db.clone();
         let store = store::Store::open(db).unwrap();
         let outcome = json!({"outcome": "completed", "result": "RAN"});
         store
@@ -571,6 +572,31 @@ mod tests {
             .prune_tool_call_tombstones(now + TOMBSTONE_KEPT_MS)
             .unwrap();
         assert_eq!(state("msg_a/call_1"), Some((CallState::Tombstone, false)));
+        // A session frozen for a move refuses every delete of its rows (the move's SQL
+        // backstop): its tombstones wait for the move to end, and the prune doesn't fail.
+        raw.with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS runner_move_cut(cut_id TEXT PRIMARY KEY NOT NULL,
+                   refs TEXT NOT NULL, step TEXT NOT NULL);
+                 INSERT INTO runner_move_cut VALUES ('cut','[]','none');
+                 CREATE TABLE IF NOT EXISTS runner_move_freeze(session_ref TEXT PRIMARY KEY NOT NULL,
+                   cut_id TEXT NOT NULL, runner_session TEXT NOT NULL, native_session TEXT NOT NULL);
+                 INSERT INTO runner_move_freeze VALUES ('s','cut','s','s');
+                 CREATE TRIGGER block_frozen BEFORE DELETE ON harness_runner_tool_call
+                   WHEN OLD.session_ref IN ('s') BEGIN SELECT RAISE(ABORT, 'session_moving'); END;",
+            )
+        })
+        .unwrap();
+        store
+            .prune_tool_call_tombstones(now + TOMBSTONE_KEPT_MS + 1)
+            .unwrap();
+        assert_eq!(state("msg_a/call_1"), Some((CallState::Tombstone, false)));
+        raw.with_conn(|conn| {
+            conn.execute_batch(
+                "DROP TRIGGER block_frozen; DELETE FROM runner_move_freeze WHERE session_ref='s';",
+            )
+        })
+        .unwrap();
         store
             .prune_tool_call_tombstones(now + TOMBSTONE_KEPT_MS + 1)
             .unwrap();

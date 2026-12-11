@@ -590,8 +590,21 @@ impl Store {
     pub(crate) fn prune_tool_call_tombstones(&self, now: u64) -> Result<usize, Error> {
         let _timing = super::WriterTiming::new("");
         Ok(self.db.with_conn_fenced(|tx| {
+            // A session frozen for a move refuses every delete of its rows (the move's SQL
+            // backstop triggers), and one refused row would abort the whole prune. Leave a
+            // frozen session's tombstones until its move ends.
+            let frozen = tx
+                .query_row(
+                    "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='runner_move_freeze'",
+                    [],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .map_or("", |()| {
+                    " AND session_ref NOT IN (SELECT session_ref FROM runner_move_freeze)"
+                });
             tx.execute(
-                &format!("DELETE FROM harness_runner_tool_call WHERE {PRUNABLE_TOMBSTONE} AND changed_at<?1"),
+                &format!("DELETE FROM harness_runner_tool_call WHERE {PRUNABLE_TOMBSTONE} AND changed_at<?1{frozen}"),
                 params![now.saturating_sub(TOMBSTONE_KEPT_MS) as i64],
             )
         })?)
