@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 pub(in crate::runner::import) use thalamus_harness_pi::session_file::read_header;
 
-// Pi 1.8.0, 1.9.0 and 1.9.1 write these entry types under the version 3 header.
+// Pi 1.8.0, 1.9.0, 1.9.1 and 1.10.0 write these entry types under the version 3 header.
 // The header doesn't name the Pi release; don't infer a writer from its version.
 const ENTRY_TYPES: [&str; 11] = [
     "message",

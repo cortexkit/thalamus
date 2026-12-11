@@ -943,7 +943,7 @@ def main():
                         help="isolate loaded-entry failure, auth path changes and unchanged location reload")
     parser.add_argument("--pi", type=Path)
     parser.add_argument("--opencode-loader", action="store_true", help="fixed-loader cases 1 to 6")
-    parser.add_argument("--pi-loader", action="store_true", help="fixed-loader cases 7 and 8 on Pi 1.9.1")
+    parser.add_argument("--pi-loader", action="store_true", help="fixed-loader cases 7 and 8 on Pi 1.10.0")
     parser.add_argument("--loader-controls", action="store_true", help="guarded repeated bad versions and allow-only permissions")
     parser.add_argument("--pi-extension-suffix", choices=(".ts", ".mjs"), default=".ts")
     parser.add_argument("--output", type=Path, required=True)
@@ -967,7 +967,7 @@ def main():
     from loader_probe import opencode_loader, pi_loader
     try:
         for name, binary, run, expected in (("opencode", args.opencode, (lambda binary, output: opencode_loader(binary, output, args.loader_controls)) if args.opencode_loader else lambda binary, output: opencode(binary, output, args.opencode_startup_bad, any(link_modes), args.opencode_link_controls, args.opencode_location_control, args.opencode_safety_control), "opencode v2.3.2"),
-                                             ("pi", args.pi, (lambda binary, output: pi_loader(binary, output, args.loader_controls)) if args.pi_loader else lambda binary, output: pi(binary, output, args.pi_extension_suffix), "1.9.1" if args.pi_loader else "1.5.0")):
+                                             ("pi", args.pi, (lambda binary, output: pi_loader(binary, output, args.loader_controls)) if args.pi_loader else lambda binary, output: pi(binary, output, args.pi_extension_suffix), "1.10.0" if args.pi_loader else "1.5.0")):
             if binary is None:
                 continue
             binary = binary.resolve()

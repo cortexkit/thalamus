@@ -170,7 +170,7 @@ enabled and the ask allows read-only head tools, and nothing is written to the h
 
 A Pi head runs the same runner with a different host:
 
-- **Release and rollback.** New deployments use Pi 1.9.1. Pi 1.9.0 is the rollback
+- **Release and rollback.** New deployments use Pi 1.10.0. Pi 1.9.1 is the rollback
   release on the same version 3 session journal. Older supported releases, including
   Pi 1.8.0, remain accepted. Network session moves still require matching Pi releases
   with proven move support.

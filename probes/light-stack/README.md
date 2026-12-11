@@ -1,6 +1,6 @@
 # Own-interface host surface measurements
 
-The commands below stage Pi 1.9.1 and OpenCode 2.5.1 and exercise their terminal UIs.
+The commands below stage Pi 1.10.0 and OpenCode 2.5.1 and exercise their terminal UIs.
 
 From the repository root on a networked Linux machine with Node, npm and Python,
 run the commands below. The driver uses Python's `pty` and a pinned terminal-emulator
