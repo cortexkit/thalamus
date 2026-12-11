@@ -5,6 +5,7 @@
 //! routing's decision and routing would never hear of it.
 use crate::management::SessionScope;
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -626,6 +627,7 @@ pub(crate) struct Selection {
     pub admission_id: Option<String>,
     pub spend_revision: Option<u64>,
     pub spend_stop: Option<Value>,
+    pub spend_denial: Option<RoutingSpendDenial>,
     pub side_admission: bool,
     pub refused: Option<String>,
     refusal_reason: Option<String>,
@@ -652,6 +654,29 @@ pub(crate) struct Selection {
     /// asks again rather than sending on a credential of its own: when to, and since when
     /// the run has waited ([`Relay::next_selection_wait`]).
     selection_wait: Option<SelectionWait>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub(crate) struct RoutingSpendDenial {
+    pub question: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    pub spend_limit: cortexkit_role_budget::SpendLimitReached,
+}
+
+impl RoutingSpendDenial {
+    fn from_refusal(detail: &Value, question: Value, account_id: Option<String>) -> Option<Self> {
+        Some(Self {
+            question,
+            account_id,
+            spend_limit: serde_json::from_value(detail.clone()).ok()?,
+        })
+    }
+
+    pub(crate) fn refusal(&self) -> Value {
+        json!({"code": "spend_limit", "spend_limit": self.spend_limit,
+            "routing_code": cortexkit_role_budget::SPEND_LIMIT_REACHED})
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -800,6 +825,7 @@ impl Selection {
             admission_id: None,
             spend_revision: None,
             spend_stop: None,
+            spend_denial: None,
             side_admission: false,
             refused: None,
             refusal_reason: None,
@@ -872,6 +898,11 @@ impl Selection {
             return None;
         }
         let code = self.refused.as_deref()?;
+        // A spend denial is not a terminal account-selection error. Only the
+        // caller that can stop its model request is given the typed spend refusal.
+        if code == cortexkit_role_budget::SPEND_LIMIT_REACHED {
+            return None;
+        }
         match &self.admission {
             Admission::Refused(_) | Admission::Hold { account: None, .. } => {}
             _ => return None,
@@ -1174,6 +1205,7 @@ pub(crate) struct Relay {
     /// Give each active run one log flag. In-flight questions keep the flag after run
     /// end without putting the run back into the map when their replies arrive.
     no_choice_logged: Mutex<BTreeMap<(String, String), Arc<AtomicBool>>>,
+    legacy_spend_warned: Mutex<BTreeSet<String>>,
     hint_wait_warned: Mutex<BTreeSet<String>>,
     /// The held admissions routing has been told of as `account_limit_exhausted`, by
     /// admission id, until their run releases them. A run ending on a rate limit routing
@@ -1273,6 +1305,7 @@ impl Relay {
             stopping,
             counters,
             no_choice_logged: Mutex::new(BTreeMap::new()),
+            legacy_spend_warned: Mutex::new(BTreeSet::new()),
             hint_wait_warned: Mutex::new(BTreeSet::new()),
             limited: Mutex::new(open.limited),
             account_events: Mutex::new(BTreeMap::new()),
@@ -1915,6 +1948,7 @@ impl Relay {
         let id = admission_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         self.wait_for_prior_observations(session, run, deadline)
             .await;
+        let mut spend_denial = None;
         let result = tokio::time::timeout_at(deadline, async {
             let (module, mut capabilities) =
                 self.provider.target().await.map_err(|why| match why {
@@ -1962,10 +1996,20 @@ impl Relay {
                 scope,
                 &module,
                 "route.account_for",
-                params,
+                params.clone(),
             )
             .await
-            .map_err(CallFailure::into_account_error)?;
+            .map_err(CallFailure::into_account_error);
+            if let Err(AccountForError::Refused(body)) = &answer {
+                if body["code"] == cortexkit_role_budget::SPEND_LIMIT_REACHED {
+                    let account_id = self
+                        .recorded_choice(session, run, provider, model)
+                        .map(|(choice, _)| choice.account_id);
+                    spend_denial =
+                        RoutingSpendDenial::from_refusal(&body["detail"], params, account_id);
+                }
+            }
+            let answer = answer?;
             Ok::<_, AccountForError>((module, answer, head_turn))
         })
         .await;
@@ -2265,6 +2309,7 @@ impl Relay {
             admission_id: recorded_id,
             spend_revision: committed_revision,
             spend_stop: None,
+            spend_denial,
             side_admission,
             refused,
             refusal_reason,
@@ -3109,6 +3154,11 @@ impl Relay {
             .unwrap_or_else(|p| p.into_inner())
             .clone();
         if let Some(relay) = relay {
+            relay
+                .legacy_spend_warned
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(session);
             let mut runs = relay
                 .no_choice_logged
                 .lock()
@@ -3119,6 +3169,18 @@ impl Relay {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .remove(session);
+        }
+    }
+
+    pub(crate) fn warn_legacy_spend_denial(&self, session: &str) {
+        if self
+            .legacy_spend_warned
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(session.to_owned())
+        {
+            tracing::warn!(target: "routing", session_ref = session,
+                "the plugin does not accept refusals; its request proceeds on its own login despite a spend denial");
         }
     }
 }

@@ -1044,15 +1044,18 @@ impl RunMeta {
         Some(errors::ending_awaits(&self.run_error()?, self.ended_at?))
     }
 
-    fn restart_wait(&self) -> Option<cortexkit_role_llm_runner::awaits::RunAwaits> {
-        (!self.terminal())
-            .then(|| {
-                self.restart
-                    .as_ref()
-                    .filter(|restart| restart.spend_pause().is_none())?
-                    .awaits()
-            })
-            .flatten()
+    fn pause_wait(&self) -> Option<cortexkit_role_llm_runner::awaits::RunAwaits> {
+        if self.terminal() {
+            return None;
+        }
+        self.restart.as_ref()?.awaits()
+    }
+
+    fn spend_limit(&self) -> Option<&cortexkit_role_budget::SpendLimitReached> {
+        if self.terminal() {
+            return None;
+        }
+        Some(self.restart.as_ref()?.spend_pause()?.limit())
     }
 
     fn include_indeterminate_calls(&self, answer: &mut Value) {
@@ -2604,8 +2607,8 @@ impl Runner {
             } else {
                 run.state.clone()
             };
-            let (paused, reason, wait) = if let Some(wait) = run.restart_wait() {
-                (true, Some(super::restart::REASON.into()), Some(wait))
+            let (paused, reason, wait) = if let Some(wait) = run.pause_wait() {
+                (true, wait.reason.clone().map(String::from), Some(wait))
             } else if run.terminal() {
                 (false, run.reason.clone(), run.ending_awaits())
             } else {
@@ -2626,6 +2629,9 @@ impl Runner {
                 resume_not_before_ms: None,
                 awaits: wait,
             });
+            if let Some(detail) = run.spend_limit() {
+                meta = meta.with_last_run_spend_limit(detail.clone());
+            }
             if let Some(error) = last_run_error(&run) {
                 meta = meta.with_last_run_error(error);
             }
@@ -2790,9 +2796,15 @@ impl Runner {
         if let Some(reason) = &run.reason {
             status = status.with_reason(RunReason::from(reason.clone()));
         }
-        if let Some(wait) = run.restart_wait() {
+        if let Some(wait) = run.pause_wait() {
             status.state = "paused".into();
-            status = status.with_reason(RunReason::from(super::restart::REASON.to_owned()));
+            if let Some(detail) = run.spend_limit() {
+                status = status
+                    .with_reason(RunReason::SpendLimit)
+                    .with_spend_limit(detail.clone());
+            } else {
+                status = status.with_reason(RunReason::from(super::restart::REASON.to_owned()));
+            }
             status = status.with_awaits(wait);
         } else if run.terminal() {
             if let Some(wait) = run.ending_awaits() {
@@ -2882,7 +2894,7 @@ impl Runner {
         session: &SessionRecord,
         run: &RunMeta,
     ) -> Result<Value, Refusal> {
-        let pause = run.restart_wait();
+        let pause = run.pause_wait();
         let state = if pause.is_some() {
             "paused"
         } else if run.state == "pending" {
@@ -2892,7 +2904,12 @@ impl Runner {
         };
         let mut result = RunResult::new(&run.run_id, state);
         result.context_ceiling = run.context_ceiling.clone();
-        if pause.is_some() {
+        if let (Some(wait), Some(detail)) = (pause.as_ref(), run.spend_limit()) {
+            result = result
+                .with_reason(cortexkit_role_llm_runner::live::run_reasons::SPEND_LIMIT)
+                .with_spend_limit(detail.clone())
+                .with_awaits(wait.clone());
+        } else if pause.is_some() {
             result = result.with_reason(super::restart::REASON);
         } else if let Some(reason) = &run.reason {
             result = result.with_reason(reason);

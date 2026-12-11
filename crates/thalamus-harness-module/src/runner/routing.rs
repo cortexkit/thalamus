@@ -69,8 +69,9 @@ impl Runner {
     /// admission behind a choice, and, for a
     /// plugin that asked with `refusals: true`, `refused` when routing refused the
     /// request an account ([`crate::routing::Selection::refusal`]). A plugin that asks
-    /// that way sends nothing on a refusal, so the refusal is kept as what the run ends
-    /// on. Without the flag a refusal reads as null, and the plugin sends on an account
+    /// that way sends nothing on a refusal. A spend denial pauses a main step; other
+    /// terminal refusals are kept as what the run ends on. Without the flag a refusal
+    /// reads as null, and the plugin sends on an account
     /// of its own choosing.
     pub(crate) async fn route_account_reply(&self, session: &str, value: &Value) -> Value {
         if value["op"] == "unused" {
@@ -151,6 +152,20 @@ impl Runner {
                         |selection| refusals && selection.refusal(waits_for_capacity).is_some(),
                     )
                     .await;
+                if !refusals
+                    && selection.refused.as_deref()
+                        == Some(cortexkit_role_budget::SPEND_LIMIT_REACHED)
+                {
+                    if let Some(relay) = self
+                        .store
+                        .routing
+                        .read()
+                        .unwrap_or_else(|p| p.into_inner())
+                        .as_ref()
+                    {
+                        relay.warn_legacy_spend_denial(session);
+                    }
+                }
                 let mut reply = json!({"choice": selection.admission.choice()});
                 if let Some(refused) = selection
                     .spend_stop
@@ -540,6 +555,9 @@ impl Runner {
                 selection
             }
         };
+        if selection.refused.as_deref() == Some(cortexkit_role_budget::SPEND_LIMIT_REACHED) {
+            return self.apply_routing_spend_denial(session, run, spend_ask, request_id, selection);
+        }
         if spend_ask != SpendAsk::Legacy {
             let revision = selection
                 .spend_revision
@@ -623,6 +641,50 @@ impl Runner {
                 }
             }
         }
+    }
+
+    fn apply_routing_spend_denial(
+        &self,
+        session: &str,
+        run: &RunRecord,
+        spend_ask: SpendAsk,
+        request_id: Option<&str>,
+        mut selection: crate::routing::Selection,
+    ) -> crate::routing::Selection {
+        use super::spend_check::{RoutingPause, SpendPause, Stop};
+
+        if spend_ask == SpendAsk::Legacy {
+            return selection;
+        }
+        let Some(denial) = selection.spend_denial.take() else {
+            return crate::routing::Selection::of(Admission::Unavailable("malformed"));
+        };
+        let revision = run.spend_revision();
+        let outcome = if spend_ask == SpendAsk::Main {
+            self.store.write(session, |tx| {
+                let mut current = match self.spend_current(tx, &run.run_id, revision)? {
+                    Ok(run) => run,
+                    Err(stop) => return Ok(stop),
+                };
+                let pause = SpendPause::Routing(RoutingPause {
+                    plugin_request_id: request_id.map(str::to_owned),
+                    denial,
+                });
+                self.record_spend_pause_in(tx, &mut current, pause)
+            })
+        } else {
+            self.store.snapshot(session, |tx| {
+                Ok(match self.spend_current(tx, &run.run_id, revision)? {
+                    Ok(_) => Stop::Paused(denial.refusal()),
+                    Err(stop) => stop,
+                })
+            })
+        };
+        let stop = outcome.unwrap_or_else(|error| {
+            tracing::warn!(target: "routing", session_ref = session, %error, "could not read or record the run's spend denial");
+            Stop::RunEnded
+        });
+        stopped(stop)
     }
 
     /// Routing's answer for plugin request `request_id`, asked under the admission id

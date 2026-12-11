@@ -1,5 +1,5 @@
 use super::*;
-use crate::routing::{Relay, VERDICT_WAIT};
+use crate::routing::{Relay, RoutingSpendDenial, VERDICT_WAIT};
 use cortexkit_role_budget::{Kind, SpendLimitReached, Verdict, VerdictRequest, MAX_NANOS};
 use std::num::NonZeroU64;
 use tokio::time::Instant;
@@ -49,6 +49,45 @@ pub(super) struct VerdictPause {
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub(super) struct RoutingPause {
+    pub(super) plugin_request_id: Option<String>,
+    #[serde(flatten)]
+    pub(super) denial: RoutingSpendDenial,
+}
+
+pub(super) enum SpendPause<V = VerdictPause, R = RoutingPause> {
+    Verdict(V),
+    Routing(R),
+}
+
+pub(super) type SpendPauseRef<'a> = SpendPause<&'a VerdictPause, &'a RoutingPause>;
+
+impl SpendPause {
+    fn as_ref(&self) -> SpendPauseRef<'_> {
+        match self {
+            Self::Verdict(pause) => SpendPause::Verdict(pause),
+            Self::Routing(pause) => SpendPause::Routing(pause),
+        }
+    }
+}
+
+impl<'a> SpendPauseRef<'a> {
+    pub(super) fn limit(&self) -> &'a SpendLimitReached {
+        match self {
+            Self::Routing(pause) => &pause.denial.spend_limit,
+            Self::Verdict(pause) => &pause.spend_limit,
+        }
+    }
+
+    fn refusal(&self) -> Value {
+        match self {
+            Self::Routing(pause) => pause.denial.refusal(),
+            Self::Verdict(pause) => pause.refusal(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub(super) enum BudgetDenial {
     Refuse,
@@ -86,6 +125,28 @@ impl RunRecord {
 }
 
 impl Runner {
+    pub(super) fn record_spend_pause_in(
+        &self,
+        tx: &mut store::Tx<'_>,
+        run: &mut RunRecord,
+        pause: SpendPause,
+    ) -> rusqlite::Result<Stop> {
+        use cortexkit_role_llm_runner::live::{self, LiveEvent, RunEnded};
+
+        let detail = pause.as_ref().limit().clone();
+        let stop = Stop::Paused(pause.as_ref().refusal());
+        let restart = super::restart::Restart::for_spend(tx, run, self.now(), pause)?;
+        let mut event =
+            RunEnded::new(&run.run_id, live::run_reasons::SPEND_LIMIT).with_spend_limit(detail);
+        if let Some(wait) = restart.awaits() {
+            event = event.with_awaits(wait);
+        }
+        run.restart = Some(restart);
+        tx.put_run_state(&run.run_id, run)?;
+        tx.event(json!({"event": LiveEvent::RunPaused(event)}));
+        Ok(stop)
+    }
+
     /// Validate against the same snapshot used to read or change the check. A
     /// run may still be nonterminal after losing its place as the live run.
     pub(super) fn spend_current(
@@ -267,15 +328,11 @@ impl Runner {
                     spend_limit,
                     budget_verdict,
                 };
-                let stop = Stop::Paused(pause.refusal());
-                run.restart = Some(super::restart::Restart::for_spend(
+                Ok(Err(self.record_spend_pause_in(
                     tx,
-                    &run,
-                    self.now(),
-                    pause,
-                )?);
-                tx.put_run_state(run_id, &run)?;
-                Ok(Err(stop))
+                    &mut run,
+                    SpendPause::Verdict(pause),
+                )?))
             })
             .map_err(check_store_error)?
     }

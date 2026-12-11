@@ -825,8 +825,8 @@ async fn routing_continuation_for_decision_run_bypasses_cache_with_fresh_selecti
     exhausted(&f, &session, "a", "c", 1).await;
     let ask = continuation_ask();
     for (kind, code) in [
-        ("hold", "spend_limit_reached"),
-        ("hold", "spend_limit_reached"),
+        ("hold", "no_route"),
+        ("hold", "no_route"),
         ("refuse", "pin_unavailable"),
     ] {
         *fake.answer.lock().unwrap() = Ok(json!({"kind":kind, "routing_code":code, "detail":{}}));

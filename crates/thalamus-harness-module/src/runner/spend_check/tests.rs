@@ -5,6 +5,7 @@ use std::{sync::atomic::Ordering::SeqCst, time::Duration};
 use tokio::sync::oneshot;
 
 mod restart_guards;
+mod routing_pause;
 mod samples;
 
 #[tokio::test]
@@ -438,7 +439,10 @@ async fn budget_check_reselection_fences_the_old_reply_and_a_denial_on_b_wins() 
             assert!(on_b["choice"].is_null());
             assert_eq!(old, on_b);
             let state = rig.stored();
-            let pause = state.restart.as_ref().unwrap().spend_pause().unwrap();
+            let Some(SpendPause::Verdict(pause)) = state.restart.as_ref().unwrap().spend_pause()
+            else {
+                panic!("expected a stored verdict pause");
+            };
             assert_eq!(pause.question.credential_id.as_deref(), Some("key-b"));
         } else {
             assert_eq!(on_b["choice"]["credential_id"], "key-b");

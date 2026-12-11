@@ -59,6 +59,19 @@ impl Relay {
             .await;
         let counters = &self.counters.account_for;
         counters.total.fetch_add(1, Ordering::Relaxed);
+        let params = serde_json::to_value(&question).expect("a continuation question serializes");
+        let account_id = previous.account.account_id.clone();
+        let denied = |code: String, detail: &Value| {
+            let mut selection = refusal(code, detail, now());
+            if selection.refused.as_deref() == Some(cortexkit_role_budget::SPEND_LIMIT_REACHED) {
+                selection.spend_denial = RoutingSpendDenial::from_refusal(
+                    detail,
+                    params.clone(),
+                    Some(account_id.clone()),
+                );
+            }
+            selection
+        };
         let answer = tokio::time::timeout_at(
             deadline,
             call(
@@ -66,7 +79,7 @@ impl Relay {
                 scope,
                 &module,
                 "route.account_for",
-                serde_json::to_value(&question).expect("a continuation question serializes"),
+                params.clone(),
             ),
         )
         .await;
@@ -117,7 +130,7 @@ impl Relay {
                         selection
                     }
                     Ok(ContinueAnswer::Hold(hold)) => {
-                        let mut selection = refusal(hold.routing_code, &hold.detail, now());
+                        let mut selection = denied(hold.routing_code, &hold.detail);
                         if selection.retry_after_secs.is_none() {
                             selection.retry_after_secs = hold
                                 .until_ms
@@ -126,15 +139,14 @@ impl Relay {
                         selection
                     }
                     Ok(ContinueAnswer::Refuse(refused)) => {
-                        refusal(refused.routing_code, &refused.detail, now())
+                        denied(refused.routing_code, &refused.detail)
                     }
                     _ => Selection::of(Admission::Unavailable("malformed")),
                 }
             }
-            Ok(Err(CallFailure::Refused(body))) if body["code"].is_string() => refusal(
+            Ok(Err(CallFailure::Refused(body))) if body["code"].is_string() => denied(
                 body["code"].as_str().unwrap_or_default().into(),
                 &body["detail"],
-                now(),
             ),
             Ok(Err(_)) => Selection::of(Admission::Unavailable("unreachable")),
             Err(_) => Selection::of(Admission::Unavailable("timeout")),

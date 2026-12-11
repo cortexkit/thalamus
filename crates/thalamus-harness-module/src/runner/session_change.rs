@@ -2265,7 +2265,7 @@ impl Runner {
                     .live_runs::<RunRecord>()?
                     .into_iter()
                     .rev()
-                    .find(|run| run.state == "active")
+                    .find(|run| run.state == "active" || run.is_spend_paused())
                     .map(|run| run.run_id))
             })
             .ok()

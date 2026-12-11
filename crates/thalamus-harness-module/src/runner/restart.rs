@@ -1,3 +1,4 @@
+use super::spend_check::{RoutingPause, SpendPause, SpendPauseRef, VerdictPause};
 use super::{store, Error, RunRecord, Runner, SendRecord, SessionRecord};
 use cortexkit_role_llm_runner::awaits::{AwaitParty, RunAwaits};
 use serde::{Deserialize, Serialize};
@@ -31,7 +32,11 @@ pub(super) struct Restart {
     #[serde(default, skip_serializing_if = "RestartKind::is_restart")]
     kind: RestartKind,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    spend: Option<super::spend_check::VerdictPause>,
+    spend: Option<VerdictPause>,
+    // Older builds decode `spend` as a budget verdict, so store the exact routing
+    // request and its denial separately.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    routing_spend: Option<Box<RoutingPause>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     since_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -68,6 +73,7 @@ impl Restart {
             cuts,
             kind: RestartKind::Restart,
             spend: None,
+            routing_spend: None,
             since_ms: Some(now),
             trigger: None,
             awaiting_step: false,
@@ -79,7 +85,7 @@ impl Restart {
         tx: &store::Tx<'_>,
         run: &RunRecord,
         now: u64,
-        pause: super::spend_check::VerdictPause,
+        pause: SpendPause,
     ) -> rusqlite::Result<Self> {
         let through = cut_through(tx, run)?;
         let cuts = run
@@ -87,11 +93,16 @@ impl Restart {
             .as_ref()
             .filter(|previous| previous.through == through)
             .map_or(0, |previous| previous.cuts);
+        let (spend, routing_spend) = match pause {
+            SpendPause::Verdict(pause) => (Some(pause), None),
+            SpendPause::Routing(pause) => (None, Some(Box::new(pause))),
+        };
         Ok(Self {
             through,
             cuts,
             kind: RestartKind::Spend,
-            spend: Some(pause),
+            spend,
+            routing_spend,
             since_ms: Some(now),
             trigger: None,
             awaiting_step: false,
@@ -99,8 +110,14 @@ impl Restart {
         })
     }
 
-    pub(super) fn spend_pause(&self) -> Option<&super::spend_check::VerdictPause> {
-        self.spend.as_ref().filter(|_| self.is_spend())
+    pub(super) fn spend_pause(&self) -> Option<SpendPauseRef<'_>> {
+        if !self.is_spend() {
+            return None;
+        }
+        self.spend
+            .as_ref()
+            .map(SpendPause::Verdict)
+            .or_else(|| self.routing_spend.as_deref().map(SpendPause::Routing))
     }
 
     fn is_spend(&self) -> bool {
@@ -131,7 +148,7 @@ impl Restart {
         let mut wait = RunAwaits::new(AwaitParty::Runner, self.since_ms?);
         wait.reason = Some(
             if self.is_spend() {
-                "spend_limit"
+                cortexkit_role_llm_runner::live::run_reasons::SPEND_LIMIT
             } else {
                 REASON
             }

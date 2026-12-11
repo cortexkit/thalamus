@@ -1,5 +1,62 @@
 use super::*;
 
+#[tokio::test]
+async fn spend_pause_reader_samples_match_all_four_projections() {
+    macro_rules! sample {
+        ($file:literal) => {
+            serde_json::from_str::<Value>(include_str!(concat!(
+                "../../../../test-vectors/spend-pause-readers-v1/",
+                $file
+            )))
+            .unwrap()
+        };
+    }
+    let rig = Rig::start(stand_in::owner(), false, true).await;
+    let runner = &rig.f.runner;
+    let mut live = runner.subscribe(&rig.owner, &json!({})).await.unwrap();
+    rig.pause().await;
+    let params = json!({"run_id": rig.run});
+    let status = rig
+        .f
+        .call(&rig.owner, "run.status", params.clone())
+        .await
+        .unwrap();
+    let mut result = rig.f.call(&rig.owner, "run.result", params).await.unwrap();
+    let mut head = rig
+        .f
+        .call(&rig.owner, "session.head", json!({}))
+        .await
+        .unwrap();
+    let [mut event]: [Value; 1] = runner
+        .poll(&mut live)
+        .unwrap()
+        .into_iter()
+        .filter_map(|frame| {
+            (frame["event"]["type"] == "run_paused").then(|| frame["event"].clone())
+        })
+        .collect::<Vec<_>>()
+        .try_into()
+        .expect("one pause is streamed");
+    for id in [
+        &mut result["run_id"],
+        &mut event["run_id"],
+        &mut head["last_run_state"]["run_id"],
+    ] {
+        assert_eq!(*id, rig.run);
+        *id = json!("run_000000000000000000000001");
+    }
+    assert_eq!(head["usage"]["since"], rig.run);
+    head["usage"]["since"] = head["last_run_state"]["run_id"].clone();
+    assert!(head["incarnation"].as_str().is_some());
+    assert!(head["head"]["session"].as_str().is_some());
+    head["incarnation"] = json!("inc_00000000000000000000000000000001");
+    head["head"]["session"] = json!("0000000000000001");
+    assert_eq!(status, sample!("run-status.json"));
+    assert_eq!(result, sample!("run-result.json"));
+    assert_eq!(event, sample!("run-paused.json"));
+    assert_eq!(head, sample!("session-head.json"));
+}
+
 #[test]
 fn budget_check_verdict_uuid_has_length_prefixed_parts_and_ordinal() {
     assert_eq!(
