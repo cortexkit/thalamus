@@ -118,6 +118,10 @@ pub(crate) struct StandInHost {
     /// OpenCode 2 does for a turn it failed without storing a reply; unset, it reports no
     /// turn's ending and a run ends by its stored messages alone.
     pub failed_turn: Mutex<Option<Value>>,
+    /// The prompt of the turn `failed_turn` ended, when set: the host then reports that
+    /// failure only for a run whose newest prompt it is, as OpenCode 2 finds a kept turn's
+    /// ending by its prompt. Unset, every run is told of the failure.
+    pub failed_turn_prompt: Mutex<Option<String>>,
     /// Whether the host retries a failed reply in the same turn, as OpenCode 2.3.0 does
     /// (`Host::retries_failed_replies`). Off, a failed reply ends its run as a host that
     /// gives up at once would.
@@ -264,6 +268,7 @@ impl StandInHost {
             pause_next_message: Mutex::new(None),
             pause_next_refused_prompt: Mutex::new(None),
             failed_turn: Mutex::new(None),
+            failed_turn_prompt: Mutex::new(None),
             retries_failed: std::sync::atomic::AtomicBool::new(false),
             point_reads: std::sync::atomic::AtomicUsize::new(0),
             delivered_steers: std::sync::atomic::AtomicBool::new(false),
@@ -1190,9 +1195,14 @@ impl host::Host for StandInHost {
         _key: &str,
         _session: &SessionId,
         _deliveries: &[DeliveryId],
-        _latest_user: Option<&str>,
+        latest_user: Option<&str>,
     ) -> Option<host::TurnEnding> {
         let error = self.failed_turn.lock().unwrap().clone()?;
+        if let Some(prompt) = self.failed_turn_prompt.lock().unwrap().as_deref() {
+            if latest_user != Some(prompt) {
+                return None;
+            }
+        }
         Some(host::TurnEnding::Failed(Box::new(super::read::host_error(
             &super::read::opencode2_error(&error),
         ))))

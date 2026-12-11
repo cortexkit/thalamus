@@ -77,6 +77,16 @@ impl Restart {
 }
 
 impl RunRecord {
+    /// The hidden prompt that resumed this run's cut step, and the last entry kept before
+    /// the cut, once the replacement step has asked for its plan. From then on the run's
+    /// turn is the one the trigger started. The cut turn before it ended under the restart
+    /// (OpenCode 2 records it failed, "The operation was aborted.") and says nothing about
+    /// how this run ends.
+    pub(super) fn resumed_turn(&self) -> Option<(&str, Option<&str>)> {
+        let restart = self.restart.as_ref().filter(|r| r.since_ms.is_none())?;
+        Some((restart.trigger.as_deref()?, restart.through.as_deref()))
+    }
+
     pub(super) fn is_waiting_for_restart(&self) -> bool {
         self.restart
             .as_ref()
@@ -851,6 +861,75 @@ mod tests {
         assert!(!f.runner.waits_for_restart(&reference).unwrap());
         assert!(fenced("cut-reply"));
         assert!(!fenced("resumed-reply"));
+    }
+
+    /// OpenCode 2 ends a turn a restart cut with a failed `idle` row ("The operation was
+    /// aborted."), kept under the run's original prompt. Once the run's resumed step has
+    /// started, that failure belongs to the cut turn and must not end the run; a failure
+    /// of the turn the resume trigger started still does.
+    #[tokio::test]
+    async fn a_resumed_run_is_ended_by_its_resumed_turn_not_by_the_cut_one() {
+        let f = fixture();
+        f.host.restart_waits_for_step.store(true, Ordering::SeqCst);
+        let (binding, reference, run) = started(&f).await;
+        let run_id = run.as_str().unwrap().to_owned();
+        let cut_prompt = f
+            .runner
+            .store
+            .snapshot(&reference, |tx| {
+                let session = tx.session::<SessionRecord>()?.unwrap();
+                tx.latest_native_user_mid(&session.lineage, &run_id)
+            })
+            .unwrap()
+            .expect("the run's prompt is stored");
+        f.host.stop_turn(&f.host.only());
+        f.runner
+            .seal_session_restart(&reference, "host_exited")
+            .await
+            .unwrap();
+        let mut guard = Some(f.runner.lock(&reference).await);
+        assert!(f
+            .runner
+            .try_restart_turn(&reference, &mut guard)
+            .await
+            .unwrap());
+        drop(guard);
+        let trigger = f
+            .runner
+            .store
+            .read(&reference, |tx| {
+                let run = tx.live_runs::<RunRecord>()?.pop().unwrap();
+                Ok(run.restart.unwrap().trigger.unwrap())
+            })
+            .unwrap();
+        f.runner
+            .confirm_restart_step(&reference, &[&trigger])
+            .await
+            .unwrap();
+        *f.host.failed_turn.lock().unwrap() =
+            Some(json!({"type": "unknown", "message": "The operation was aborted."}));
+        *f.host.failed_turn_prompt.lock().unwrap() = Some(cut_prompt);
+        f.observe(&reference).await;
+        let status = f
+            .call(&binding, "run.status", json!({"run_id": run}))
+            .await
+            .unwrap();
+        assert_eq!(status["state"], "active", "{status}");
+
+        *f.host.failed_turn.lock().unwrap() =
+            Some(json!({"type": "unknown", "message": "the resumed turn failed"}));
+        *f.host.failed_turn_prompt.lock().unwrap() = Some(trigger);
+        f.host.stop_turn(&f.host.only());
+        f.observe(&reference).await;
+        let status = f
+            .call(&binding, "run.status", json!({"run_id": run}))
+            .await
+            .unwrap();
+        assert_eq!(status["state"], "error", "{status}");
+        assert_eq!(
+            status["error"]["message"], "the resumed turn failed",
+            "{status}"
+        );
     }
 
     #[tokio::test]

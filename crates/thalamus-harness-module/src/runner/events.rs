@@ -2646,13 +2646,24 @@ impl Runner {
             && super::run_params::of_session(&session.frozen)
                 .max_output_tokens
                 .is_some();
-        let (replies, entries, read, completed_steps, starts, latest_users, cut_runs, open_calls) =
+        let (
+            replies,
+            entries,
+            read,
+            completed_steps,
+            starts,
+            latest_users,
+            turn_prompts,
+            cut_runs,
+            open_calls,
+        ) =
             self.store.snapshot(session_ref, |tx| {
                 let mut replies = Vec::new();
                 let mut entries = Vec::new();
                 let mut steps = BTreeMap::new();
                 let mut starts = Vec::new();
                 let mut latest_users = BTreeMap::new();
+                let mut turn_prompts = BTreeMap::new();
                 let mut cut_runs = BTreeSet::new();
                 for run in runs.iter().filter(|r| r.lineage == session.lineage) {
                     let Some(facts) = tx.run_facts(&session.lineage, &run.run_id)? else {
@@ -2682,6 +2693,22 @@ impl Runner {
                         Some(mid) => tx.entry_ordinal(&session.lineage, mid)?,
                         None => None,
                     };
+                    // OpenCode 2 names each turn it kept the end of by its prompt, and a
+                    // resumed run's turn is the one its hidden trigger started. The run's
+                    // newest stored prompt names the cut turn instead, unless it was
+                    // stored after the cut (a steer into the resumed turn).
+                    if session.harness == crate::runner::host::OPENCODE2 {
+                        if let Some((trigger, through)) = run.resumed_turn() {
+                            let through = match through {
+                                Some(mid) => tx.entry_ordinal(&session.lineage, mid)?,
+                                None => None,
+                            };
+                            if !matches!((asked, through), (Some(asked), Some(through)) if asked > through)
+                            {
+                                turn_prompts.insert(run.run_id.clone(), trigger.to_owned());
+                            }
+                        }
+                    }
                     if let Some(mid) = latest_user {
                         latest_users.insert(run.run_id.clone(), mid);
                     }
@@ -2704,6 +2731,7 @@ impl Runner {
                     steps,
                     starts,
                     latest_users,
+                    turn_prompts,
                     cut_runs,
                     open_calls,
                 ))
@@ -2919,7 +2947,10 @@ impl Runner {
                     deliveries.push(DeliveryId(send.delivery_id));
                 }
             }
-            let latest_user = latest_users.get(&run.run_id).map(String::as_str);
+            let latest_user = turn_prompts
+                .get(&run.run_id)
+                .or_else(|| latest_users.get(&run.run_id))
+                .map(String::as_str);
             // A run a person started on a head has no send and so no delivery; a host that
             // tells a turn's end by the run's newest prompt is still asked about it.
             if deliveries.is_empty() && latest_user.is_none() {
