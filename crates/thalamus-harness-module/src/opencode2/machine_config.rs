@@ -144,33 +144,11 @@ fn preferences(root: PathBuf, user: Option<&str>) -> Vec<PathBuf> {
         .collect()
 }
 
+/// OpenCode reads the managed preferences of the effective account from the OS, not of
+/// the inherited USER variable.
 #[cfg(target_os = "macos")]
 fn user_name() -> io::Result<Option<String>> {
-    use std::{ffi::CStr, mem::MaybeUninit, ptr};
-
-    let mut entry = MaybeUninit::<libc::passwd>::uninit();
-    let mut result = ptr::null_mut();
-    let mut buffer = vec![0u8; 16 * 1024];
-    // OpenCode uses the effective account from the OS, not the inherited USER variable.
-    // getpwuid_r writes the entry and its strings into the caller's storage.
-    let status = unsafe {
-        libc::getpwuid_r(
-            libc::geteuid(),
-            entry.as_mut_ptr(),
-            buffer.as_mut_ptr().cast(),
-            buffer.len(),
-            &mut result,
-        )
-    };
-    if status != 0 {
-        return Err(io::Error::from_raw_os_error(status));
-    }
-    // A non-null result refers to the initialized entry; copy its name before dropping buffer.
-    Ok((!result.is_null()).then(|| {
-        unsafe { CStr::from_ptr((*result).pw_name) }
-            .to_string_lossy()
-            .into_owned()
-    }))
+    thalamus_harness::os_account::effective_user_name()
 }
 
 #[cfg(any(test, windows))]
@@ -187,18 +165,8 @@ fn windows_system_path(windows_directory: &str) -> Option<PathBuf> {
 
 #[cfg(windows)]
 fn system_windows_directory() -> io::Result<PathBuf> {
-    use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
-
-    let mut buffer = [0u16; 260];
-    // The buffer is writable for exactly the length passed to the OS.
-    let len =
-        unsafe { GetSystemWindowsDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
-    if len == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    (len < buffer.len())
-        .then(|| &buffer[..len])
-        .and_then(|directory| windows_system_path(&String::from_utf16_lossy(directory)))
+    let directory = thalamus_harness::os_account::system_windows_directory()?;
+    windows_system_path(&directory)
         .ok_or_else(|| io::Error::other("couldn't determine the Windows system drive"))
 }
 
