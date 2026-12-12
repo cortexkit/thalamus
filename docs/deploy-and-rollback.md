@@ -396,9 +396,11 @@ open the schema-2 `payer.db`.
 3. Stop the module with a terminal stop. Replace `<module data folder>/payer/payer.db`
    with the consistent schema-1 copy taken before placement. Keep the live payer
    store's `store.high-water` sidecar in place. On the next start, the restore check
-   gives the copy a fresh `payer_meta.incarnation`. It also moves `payer_record.seq`
-   past every number already handed out. Astrocyte therefore reads the restored copy
-   again instead of skipping reused sequence numbers.
+   compares the copy with the sidecar. If rows were written after the copy was taken,
+   it gives the copy a fresh `payer_meta.incarnation` and moves `payer_record.seq` past
+   every number already handed out, so Astrocyte reads the restored copy again instead
+   of skipping reused sequence numbers. If no rows were written since, the copy is
+   current and keeps its incarnation.
 4. Place and start the rollback build as above. **Payer rows written since the copy are
    lost.**
 
