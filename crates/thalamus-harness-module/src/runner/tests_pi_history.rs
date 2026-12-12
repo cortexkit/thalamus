@@ -257,6 +257,31 @@ async fn history_display_rows_use_the_pi_projection() {
     assert_eq!(rows[1]["row"]["text"], "text 1");
 }
 
+#[tokio::test]
+async fn history_display_preserves_the_inline_pi_image_row() {
+    use cortexkit_role_llm_runner::display::{self, DisplayPage};
+
+    let mut message = entry("photo", None, "user", "A photo", 0);
+    message["message"]["content"].as_array_mut().unwrap().push(json!({
+        "type": "image", "mimeType": "image/png",
+        "data": "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a8ioAAAAASUVORK5CYII="
+    }));
+    let expected = display::pi(&message, None).unwrap();
+    let rig = Rig::journal(vec![message], None).await;
+    let page: DisplayPage = serde_json::from_value(
+        rig.history(json!({"form": "display", "from_ordinal": 1, "limit": 1}))
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(page.messages[0].mid, "photo");
+    assert_eq!(
+        serde_json::to_vec(&page.messages[0].row).unwrap(),
+        serde_json::to_vec(&expected).unwrap(),
+        "display must keep the original Pi image's part key and reference fields"
+    );
+}
+
 /// A Pi head whose journal holds one step that used tools: a prompt (e0), a reply
 /// calling `call_0` and `call_1` (e1), each call's result (e2, e3) and the final reply
 /// (e4). One send rode `call_1`'s result, as a notice speaking for an agent.

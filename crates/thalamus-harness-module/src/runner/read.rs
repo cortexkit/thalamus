@@ -1427,6 +1427,22 @@ impl Runner {
         media: MediaMode,
         options: ReadOptions,
     ) -> Result<String, Refusal> {
+        self.page_with_display(session_ref, session, mode, limit, cap, media, options, None)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) async fn page_with_display(
+        &self,
+        session_ref: &str,
+        session: &SessionRecord,
+        mode: ReadMode<'_>,
+        limit: usize,
+        cap: usize,
+        media: MediaMode,
+        options: ReadOptions,
+        mut display: Option<&mut super::history::DisplayRows<'_>>,
+    ) -> Result<String, Refusal> {
         let head = self.store.last_cursor(session_ref)?;
         let catalog = self
             .store
@@ -1518,7 +1534,7 @@ impl Runner {
             tracing::warn!(target: "runner", reason = "read_entry_unreadable", ordinal = index, problem, "session.read page refused");
             Refusal::transient("a transcript entry cannot be read right now")
         };
-        let encode = |stored: &super::store::entries::Entry| -> Result<String, Refusal> {
+        let mut encode = |stored: &super::store::entries::Entry| -> Result<String, Refusal> {
             let index = stored.ordinal as usize;
             let mut parsed = parse_indexed(vec![(
                 stored.mid.clone(),
@@ -1646,7 +1662,7 @@ impl Runner {
             } else {
                 None
             };
-            serde_json::to_string(&Entry {
+            let entry = Entry {
                 ordinal: index as u64,
                 mid: &row.id,
                 role: beside.role.unwrap_or(&row.role),
@@ -1692,8 +1708,11 @@ impl Runner {
                         })
                         .collect()
                 }),
-            })
-            .map_err(|_| unreadable(index, "entry_not_json"))
+            };
+            if let Some(display) = display.as_deref_mut() {
+                display.project(self, session_ref, session, &entry, message);
+            }
+            serde_json::to_string(&entry).map_err(|_| unreadable(index, "entry_not_json"))
         };
         let start = match mode {
             ReadMode::Tail => None,
@@ -1871,7 +1890,7 @@ impl Runner {
                     errors::REPLY_TOO_LARGE,
                     "the message does not fit one transport frame",
                     Some(
-                        json!({"bytes": framed, "limit": FRAME_LIMIT, "subject": {"kind": "message", "session": session_ref, "ordinal": ordinal}}),
+                        json!({"bytes": framed, "limit": FRAME_LIMIT, "subject": {"kind": "message", "session": session.session, "ordinal": ordinal}}),
                     ),
                 ));
             }
@@ -1941,7 +1960,7 @@ impl Runner {
                     errors::REPLY_TOO_LARGE,
                     "the message does not fit one transport frame",
                     Some(
-                        json!({"bytes":size as u64 + FRAME_HEADER,"limit":FRAME_LIMIT,"subject":{"kind":"message","session":session_ref,"ordinal":index}}),
+                        json!({"bytes":size as u64 + FRAME_HEADER,"limit":FRAME_LIMIT,"subject":{"kind":"message","session":session.session,"ordinal":index}}),
                     ),
                 ));
             }
@@ -2449,7 +2468,7 @@ impl Runner {
             Refusal::new(
                 errors::REPLY_TOO_LARGE,
                 "the message's structure does not fit the descriptor budget",
-                Some(json!({"limit": DESCRIPTOR_MESSAGE_MAX, "subject": {"kind": "message", "session": session_ref, "ordinal": ordinal}})),
+                Some(json!({"limit": DESCRIPTOR_MESSAGE_MAX, "subject": {"kind": "message", "session": session.session, "ordinal": ordinal}})),
             )
         })?;
         if entry.host_frame.is_some() && served["content"] != base["content"] {

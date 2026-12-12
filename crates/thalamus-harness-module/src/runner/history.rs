@@ -11,7 +11,7 @@ use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use cortexkit_role_llm_runner::{
     display::{self, DisplayPage},
     history::{HistoryEntry, HistoryForm, HistoryMode, HistoryPage, HistoryRequest},
-    read::{ReadMessage, ReadMode},
+    read::{MediaMode, ReadMessage, ReadMode},
 };
 
 const PAGE_LIMIT: usize = 200;
@@ -102,8 +102,43 @@ struct Fitted {
 
 struct HistoryRead {
     entry: HistoryEntry,
-    role: String,
-    runner_entry: Option<display::RunnerEntry>,
+    row: Option<Result<display::DisplayRow, Refusal>>,
+}
+
+/// Rows projected from the original message, before encoding the intermediate page with
+/// media refs. The display profile supplies its own reference fields and part keys.
+pub(super) struct DisplayRows<'a> {
+    profile: &'a str,
+    limits: Option<&'a display::Limits>,
+    projected: BTreeMap<u64, Result<display::DisplayRow, Refusal>>,
+}
+
+impl DisplayRows<'_> {
+    pub(super) fn project(
+        &mut self,
+        runner: &Runner,
+        reference: &str,
+        session: &SessionRecord,
+        read: &super::read::Entry<'_>,
+        message: Value,
+    ) {
+        let mut entry = HistoryEntry::new(read.ordinal, read.mid, read.written_at, message);
+        entry.run.clone_from(&read.run);
+        let row = runner
+            .display_row(
+                reference,
+                session,
+                self.profile,
+                read.role,
+                &entry,
+                self.limits,
+            )
+            .map(|mut row| {
+                row.runner_entry.clone_from(&read.runner_entry);
+                row
+            });
+        self.projected.insert(read.ordinal, row);
+    }
 }
 
 /// What a test learns about the work the history reads on its thread did.
@@ -446,7 +481,7 @@ impl Runner {
                         errors::REPLY_TOO_LARGE,
                         "the message does not fit one transport frame",
                         Some(json!({"bytes": framed, "limit": FRAME_LIMIT,
-                            "subject": {"kind": "message", "session": reference, "ordinal": oldest.ordinal}})),
+                            "subject": {"kind": "message", "session": session.session, "ordinal": oldest.ordinal}})),
                     ));
                 }
             }
@@ -684,30 +719,11 @@ impl Runner {
                 (start, high)
             };
             let (read, blocked) = self
-                .history_run(reference, session, start..stop, forward, request)
+                .history_run(reference, session, start..stop, forward, request, profile)
                 .await?;
             let mut run = Vec::with_capacity(read.len());
-            for HistoryRead {
-                entry,
-                role,
-                runner_entry,
-            } in read
-            {
-                let row = match request.form() {
-                    HistoryForm::Display => {
-                        let mut row = self.display_row(
-                            reference,
-                            session,
-                            profile,
-                            &role,
-                            &entry,
-                            request.limits.as_ref(),
-                        )?;
-                        row.runner_entry = runner_entry;
-                        Some(row)
-                    }
-                    _ => None,
-                };
+            for HistoryRead { entry, row } in read {
+                let row = row.transpose()?;
                 let bytes = match &row {
                     Some(row) => serde_json::to_string(&display::DisplayEntry::from_history(
                         &entry,
@@ -756,8 +772,17 @@ impl Runner {
         ordinals: std::ops::Range<u64>,
         forward: bool,
         request: &HistoryRequest,
+        profile: &str,
     ) -> Result<(Vec<HistoryRead>, Option<Refusal>), Refusal> {
         let to = ordinals.end;
+        let display = request.form() == HistoryForm::Display;
+        // Descriptors can also replace text and arguments. Only the media bytes need
+        // replacing in the intermediate read; raw history keeps the caller's media mode.
+        let media = if display {
+            MediaMode::MediaRefs
+        } else {
+            request.media.unwrap_or_default()
+        };
         let mut out = Vec::new();
         let mut blocked = None;
         let mut next = ordinals.start;
@@ -767,22 +792,27 @@ impl Runner {
             // The read serializer, so bytes, run envelopes and digests cannot drift
             // between `session.read` and `session.history`. History entries carry no
             // run stamp or display facts, but do carry the display marks of the send that
-            // wrote them, and its sender where the runner declares `message_senders`. The
-            // internal read for display rows also supplies the runner-entry provenance.
+            // wrote them, and its sender where the runner declares `message_senders`.
+            let mut rows = display.then(|| DisplayRows {
+                profile,
+                limits: request.limits.as_ref(),
+                projected: BTreeMap::new(),
+            });
             let page = match self
-                .page(
+                .page_with_display(
                     reference,
                     session,
                     ReadMode::Range { from_ordinal: next },
                     (to - next) as usize,
                     MAX_BYTES_MAXIMUM as usize,
-                    request.media.unwrap_or_default(),
+                    media,
                     super::read::ReadOptions {
                         senders: super::declares_group(&session.harness, groups::MESSAGE_SENDERS),
                         marks: super::declares_group(&session.harness, groups::MESSAGE_MARKS),
-                        display_rows: request.form() == HistoryForm::Display,
+                        display_rows: display,
                         ..super::read::ReadOptions::default()
                     },
+                    rows.as_mut(),
                 )
                 .await
             {
@@ -814,8 +844,8 @@ impl Runner {
                 break;
             }
             for message in messages {
-                let submit_abort = request.form() == HistoryForm::Display
-                    && store::entry_codec::pi_delivery::empty_abort(&message["message"]);
+                let submit_abort =
+                    display && store::entry_codec::pi_delivery::empty_abort(&message["message"]);
                 let message: ReadMessage = serde_json::from_value(message)
                     .map_err(|_| Refusal::transient("history entry unavailable"))?;
                 if message.ordinal >= to {
@@ -837,17 +867,17 @@ impl Runner {
                         }
                     }
                 }
-                let role = message.role.clone().unwrap_or_default();
-                let runner_entry = message.runner_entry.clone();
                 let entry = HistoryEntry::from_read(message)
                     .ok_or_else(|| Refusal::transient("history entry has no creation time"))?;
+                // Only surface a projection error for a row the history run keeps.
+                let row = rows.as_mut().map(|rows| {
+                    rows.projected.remove(&entry.ordinal).unwrap_or_else(|| {
+                        Err(Refusal::transient("host display projection unavailable"))
+                    })
+                });
                 #[cfg(test)]
                 PROBE.with(|probe| probe.borrow_mut().entries += 1);
-                out.push(HistoryRead {
-                    entry,
-                    role,
-                    runner_entry,
-                });
+                out.push(HistoryRead { entry, row });
             }
         }
         Ok((out, blocked))
@@ -867,6 +897,9 @@ mod tests {
     use super::*;
     use crate::runner::stand_in::{fixture, owner, Fixture};
     use store::entries::{EntryInput, SourceCheckpoint};
+
+    // A 1x1 PNG.
+    const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a8ioAAAAASUVORK5CYII=";
 
     /// A finished OpenCode 2 reply saying `text`, written at `ordinal`.
     fn reply(mid: &str, ordinal: u64, text: &str) -> Value {
@@ -891,7 +924,7 @@ mod tests {
                         mid: &mid,
                         raw: &raw,
                         written_at: ordinal,
-                        role: "assistant",
+                        role: row["type"].as_str().unwrap(),
                         parent_mid: None,
                         origin: "host",
                         host_semantic_digest: "seed",
@@ -952,6 +985,71 @@ mod tests {
 
     async fn history(f: &Fixture, params: Value) -> Result<Value, Refusal> {
         f.call(&owner(), "session.history", params).await
+    }
+
+    fn image(data: &str) -> Value {
+        json!({"id": "photo", "type": "user", "time": {"created": 3}, "text": "A photo",
+            "files": [{"data": data, "mime": "image/png", "name": "photo.png", "source": {"type": "inline"}}]})
+    }
+
+    #[tokio::test]
+    async fn history_display_preserves_the_inline_opencode2_image_row() {
+        let f = seeded(2).await;
+        let message = image(PNG);
+        let expected = display::opencode_v2(&message, None).unwrap();
+        append(&f, message, 3);
+        let page: DisplayPage = serde_json::from_value(
+            history(
+                &f,
+                json!({"form": "display", "from_ordinal": 3, "limit": 1}),
+            )
+            .await
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(page.messages[0].mid, "photo");
+        assert_eq!(
+            serde_json::to_vec(&page.messages[0].row).unwrap(),
+            serde_json::to_vec(&expected).unwrap(),
+            "display must keep the original image's part key and reference fields"
+        );
+    }
+
+    #[tokio::test]
+    async fn history_display_serves_an_image_over_the_transport_frame() {
+        use base64::engine::general_purpose::STANDARD;
+
+        let f = seeded(2).await;
+        let data = STANDARD.encode(vec![7; FRAME_LIMIT as usize]);
+        append(&f, image(&data), 3);
+        let page = history(
+            &f,
+            json!({"form": "display", "from_ordinal": 3, "limit": 1}),
+        )
+        .await
+        .expect("display must not frame the inline image bytes");
+        assert_eq!(ordinals(&page), [3]);
+        let file = &page["messages"][0]["row"]["parts"][1];
+        assert_eq!(file["media"]["type"], "media_ref", "{file}");
+        assert_eq!(file["media"]["byte_size"], FRAME_LIMIT, "{file}");
+
+        let inline = history(
+            &f,
+            json!({"media": "inline", "from_ordinal": 3, "limit": 1}),
+        )
+        .await
+        .unwrap();
+        assert!(inline["messages"][0]["message"]["files"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("reason=not_requested"));
+        let blocks = history(
+            &f,
+            json!({"media": "blocks", "from_ordinal": 3, "limit": 1}),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(blocks.code, errors::REPLY_TOO_LARGE);
     }
 
     /// What the history reads on this thread did since the last call.
@@ -1071,7 +1169,10 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(refused.code, errors::REPLY_TOO_LARGE);
-        assert_eq!(refused.detail.unwrap()["subject"]["ordinal"], 11);
+        assert_eq!(
+            refused.detail.unwrap()["subject"],
+            json!({"kind": "message", "session": owner().identity.session, "ordinal": 11})
+        );
         let forward = history(&f, json!({"from_ordinal": 8, "limit": 10}))
             .await
             .unwrap();
@@ -1120,13 +1221,44 @@ mod tests {
             reply("seed-huge", 11, &"x".repeat(FRAME_LIMIT as usize)),
             11,
         );
-        let refused = history(&f, json!({"from_ordinal": 11, "limit": 1}))
-            .await
-            .unwrap_err();
-        assert_eq!(refused.code, errors::REPLY_TOO_LARGE);
-        let detail = refused.detail.unwrap();
-        assert_eq!(detail["limit"], FRAME_LIMIT);
-        assert_eq!(detail["subject"]["ordinal"], 11, "{detail}");
+        for (method, file) in [
+            ("session.history", "01-session-history.json"),
+            ("session.read", "02-session-read.json"),
+        ] {
+            let binding = owner();
+            let refused = f
+                .call(
+                    &binding,
+                    method,
+                    json!({"media": "inline", "from_ordinal": 11, "limit": 1}),
+                )
+                .await
+                .unwrap_err();
+            assert_eq!(refused.code, errors::REPLY_TOO_LARGE, "{method}");
+            let detail = refused.detail.as_ref().unwrap();
+            assert_eq!(detail["limit"], FRAME_LIMIT);
+            assert_eq!(
+                detail["subject"],
+                json!({"kind": "message", "session": binding.identity.session, "ordinal": 11}),
+                "{method}: {detail}"
+            );
+            // The error frame serializes Refusal itself, with no other body fields.
+            let body = format!("{}\n", serde_json::to_string_pretty(&refused).unwrap());
+            if let Some(dir) = std::env::var_os("THALAMUS_RECORD_DIR") {
+                let dir = std::path::Path::new(&dir);
+                std::fs::create_dir_all(dir).unwrap();
+                std::fs::write(dir.join(file), body).unwrap();
+            } else {
+                let dir = concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/test-vectors/refusal-subject-session-v1"
+                );
+                assert_eq!(
+                    body,
+                    std::fs::read_to_string(std::path::Path::new(dir).join(file)).unwrap()
+                );
+            }
+        }
     }
 
     /// Moves the session to a new line of its entries with the entry at `ordinal`
