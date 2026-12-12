@@ -929,6 +929,7 @@ pub struct Opencode2Host {
     /// them; health reads never start a server.
     login_outcomes: Mutex<Arc<[launcher::LoginOutcome]>>,
     auth_plugin_failure: Mutex<Option<String>>,
+    auth_plugin_trials: Mutex<Vec<auth_plugins::Trial>>,
     machine_config_block: Mutex<Option<(String, Value)>>,
     /// Whether a server is wanted: set when an operation first asks for one, cleared when
     /// the module shuts it down. Changed only under `server`'s lock. The watcher keeps a
@@ -1460,6 +1461,7 @@ impl Opencode2Host {
             catalog_client: tokio::sync::watch::Sender::new(None),
             login_outcomes: Mutex::new(Arc::from([])),
             auth_plugin_failure: Mutex::new(None),
+            auth_plugin_trials: Mutex::default(),
             machine_config_block: Mutex::new(None),
             wanted: std::sync::atomic::AtomicBool::new(false),
             shut_down: std::sync::atomic::AtomicBool::new(false),
@@ -2113,6 +2115,9 @@ impl Opencode2Host {
         server.take();
         self.publish_catalog(None);
         *self.adoption.lock().unwrap() = Adoption::NotClassified;
+        let trials = self.cancel_auth_plugin_trials();
+        drop(server);
+        auth_plugins::join_trials(trials).await;
     }
 
     /// Why the server's state is unknown, while it is.
@@ -2614,10 +2619,11 @@ impl Opencode2Host {
         tracing::info!(target: "opencode2", holder,
             "adopted the OpenCode 2 server an earlier module instance left under its holder");
         self.begin_drain(&attached.record);
+        let client = self.attached(server, attached);
         if self.role == ServerRole::Heads {
-            self.update_auth_plugins(&attached).await;
+            self.update_auth_plugins(&server.as_ref().expect("the server is attached").held.record);
         }
-        Ok(Reached::Client(self.attached(server, attached)))
+        Ok(Reached::Client(client))
     }
 
     /// Wait, for at most `within`, until the server's holder record reads Gone or there is
@@ -2714,6 +2720,15 @@ impl Opencode2Host {
         server: &mut Option<Server>,
         generation: u64,
     ) -> Result<Arc<Client>, Value> {
+        self.launch_until_stopped(server, generation, None).await
+    }
+
+    async fn launch_until_stopped(
+        &self,
+        server: &mut Option<Server>,
+        generation: u64,
+        mut stop: Option<&mut auth_plugins::Stop>,
+    ) -> Result<Arc<Client>, Value> {
         self.check_machine_config()?;
         self.loader.reset();
         #[cfg(test)]
@@ -2767,9 +2782,26 @@ impl Opencode2Host {
             own_compaction: true,
         };
         self.stopping_for_drain();
-        let prepared = launcher::prepare_held(host, bridge, resume, self.database_backup()).await;
+        let prepared = if let Some(stop) = stop.as_deref() {
+            launcher::prepare_held_until_stopped(
+                host,
+                bridge,
+                resume,
+                self.database_backup(),
+                Some(stop.clone()),
+            )
+            .await
+        } else {
+            launcher::prepare_held(host, bridge, resume, self.database_backup()).await
+        };
         if let Some(grant) = login_grant {
             grant.revoke();
+        }
+        if stop
+            .as_ref()
+            .is_some_and(|stop| stop.has_changed().is_err())
+        {
+            return Err(auth_plugins::stopped());
         }
         let mut prepared = prepared.map_err(|error| match error {
             launcher::HostError::DatabaseBackup(error) => self.mark_unknown(error.to_string()),
@@ -2828,6 +2860,14 @@ impl Opencode2Host {
         let image = crate::holder_launch::image().map_err(|error| unavailable(&error))?;
         // Preparation may spend time running sign-ins. Check again before starting the holder.
         self.check_machine_config()?;
+        // Once started, let the holder handshake publish its record, so even an
+        // interrupted trial can stop the holder by its authenticated identity.
+        if stop
+            .as_ref()
+            .is_some_and(|stop| stop.has_changed().is_err())
+        {
+            return Err(auth_plugins::stopped());
+        }
         let launched = self
             .secrets()?
             .launch_with_relay(
@@ -2858,39 +2898,45 @@ impl Opencode2Host {
                     HOLDER_EXITS.lock().unwrap().push((child.id(), status));
                 }
             });
-        // The holder records its server before letting it run.
         let deadline = tokio::time::Instant::now() + launcher::STARTUP_BUDGET;
-        let record = loop {
-            match self.holder_record() {
-                Ok(Some(record)) if record.host.is_some() => break record,
-                Ok(Some(record)) if record.stopped => {
-                    return Err(unavailable(
-                        &"the server's holder ended before the server ran",
-                    ))
+        let attaching = async {
+            // The holder records its server before letting it run.
+            let record = loop {
+                match self.holder_record() {
+                    Ok(Some(record)) if record.host.is_some() => break record,
+                    Ok(Some(record)) if record.stopped => {
+                        return Err(unavailable(
+                            &"the server's holder ended before the server ran",
+                        ))
+                    }
+                    _ => {}
                 }
-                _ => {}
-            }
-            if tokio::time::Instant::now() >= deadline {
-                return Err(unavailable(
-                    &"the server's holder never recorded the server",
-                ));
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                if tokio::time::Instant::now() >= deadline {
+                    return Err(unavailable(
+                        &"the server's holder never recorded the server",
+                    ));
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            };
+            let attached = held::Held::attach(
+                &self.secrets()?,
+                &record,
+                generation,
+                self.waits().0,
+                self.events.0.clone(),
+                Some(self.plugin_answerer()),
+                self.compat().as_ref(),
+            )
+            .await
+            .map_err(|error| unavailable(&error))?;
+            Ok((record, attached))
         };
-        let mut attached = held::Held::attach(
-            &self.secrets()?,
-            &record,
-            generation,
-            self.waits().0,
-            self.events.0.clone(),
-            Some(self.plugin_answerer()),
-            self.compat().as_ref(),
-        )
-        .await
-        .map_err(|error| unavailable(&error))?;
+        let (record, mut attached) = auth_plugins::unless_stopped(stop.as_deref_mut(), attaching)
+            .await
+            .ok_or_else(auth_plugins::stopped)??;
         let launched_pid = record.host.as_ref().map_or(0, |host| host.identity.pid);
         let client = attached.client.clone();
-        let ready = launcher::held_ready(
+        let readiness = launcher::held_ready(
             |path| {
                 let client = client.clone();
                 async move {
@@ -2905,8 +2951,10 @@ impl Opencode2Host {
             &prepared.plugin_dir,
             prepared.accessor_dir.as_deref(),
             deadline,
-        )
-        .await;
+        );
+        let ready = auth_plugins::unless_stopped(stop, readiness)
+            .await
+            .ok_or_else(auth_plugins::stopped)?;
         if let Err(error) = ready {
             // Never admitted: its holder stops it, and the next start finds its record.
             let _ = attached.stop("readiness_failed").await;
@@ -3165,6 +3213,7 @@ impl Opencode2Host {
         self.wanted
             .store(false, std::sync::atomic::Ordering::SeqCst);
         self.publish_catalog(None);
+        let trials = self.cancel_auth_plugin_trials();
         if let Some(current) = server.take() {
             self.stop_held(current).await;
         }
@@ -3172,6 +3221,8 @@ impl Opencode2Host {
         if self.role == ServerRole::Workers {
             self.health_for(None);
         }
+        drop(server);
+        auth_plugins::join_trials(trials).await;
     }
 
     /// Stop `current`'s server through its holder and wait, at most [`STOP_WITHIN`], for

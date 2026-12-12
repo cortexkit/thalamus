@@ -8,8 +8,45 @@ use std::collections::BTreeSet;
 use std::path::Path;
 use thalamus_harness::process_identity::ProcessIdentity;
 use thalamus_holder::record::{write_private_atomically, HolderRecord};
+use tokio::{sync::watch, task::JoinHandle};
 
 mod abandoned;
+
+const TRIAL_GENERATION: u64 = 1;
+
+pub(super) type Stop = watch::Receiver<()>;
+
+pub(super) struct Trial {
+    holder: ProcessIdentity,
+    stop: watch::Sender<()>,
+    task: JoinHandle<()>,
+}
+
+pub(super) async fn join_trials(tasks: Vec<JoinHandle<()>>) {
+    for task in tasks {
+        if let Err(error) = task.await {
+            tracing::warn!(target: "opencode2", %error, "the sign-in plugin trial task stopped unexpectedly");
+        }
+    }
+}
+
+pub(super) async fn unless_stopped<T>(
+    stop: Option<&mut Stop>,
+    work: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    match stop {
+        Some(stop) => tokio::select! {
+            biased;
+            _ = stop.changed() => None,
+            result = work => Some(result),
+        },
+        None => Some(work.await),
+    }
+}
+
+pub(super) fn stopped() -> Value {
+    refusal("host_unavailable", "the sign-in plugin trial was stopped")
+}
 
 #[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct Facts {
@@ -252,16 +289,18 @@ impl Opencode2Host {
         save(&path(&self.data_root, self.role.holder_id()), &recorded)
     }
 
-    pub(super) async fn update_auth_plugins(&self, held: &held::Held) {
+    // Called with the server lock held, so only one trial starts for a holder even
+    // if its attachment closes and the module adopts it again.
+    pub(super) fn update_auth_plugins(&self, record: &HolderRecord) {
         let Ok(facts) = launch_facts(&self.config, self.module.vault_relay.get().is_some()) else {
             return;
         };
-        let Some(old) = read(&self.data_root, &held.record) else {
+        let Some(old) = read(&self.data_root, record) else {
             // A server an earlier build launched has no sidecar. When it runs exactly the
             // launch this build would make, record that now, so a later sign-in plugin
             // update can be applied in place instead of replacing the server.
-            if crate::holder_launch::digest::launch_digest(&facts) == held.record.launch_digest {
-                if let Err(error) = self.write_launch_facts(&held.record, facts, State::Applied) {
+            if crate::holder_launch::digest::launch_digest(&facts) == record.launch_digest {
+                if let Err(error) = self.write_launch_facts(record, facts, State::Applied) {
                     tracing::warn!(target: "opencode2", %error, "could not record the adopted OpenCode 2 server's launch facts");
                 }
             }
@@ -270,7 +309,75 @@ impl Opencode2Host {
         if !old.needs_update(&facts) {
             return;
         }
-        let result = self.check_auth_plugins().await;
+        let Some(host) = self.this.get().and_then(std::sync::Weak::upgrade) else {
+            return;
+        };
+        let mut trials = self.auth_plugin_trials.lock().unwrap();
+        trials.retain(|trial| !trial.task.is_finished());
+        let holder = record.holder.identity.clone();
+        if trials.iter().any(|trial| trial.holder == holder) {
+            return;
+        }
+        let (stop, mut stopped) = watch::channel(());
+        let identity = holder.clone();
+        let task = tokio::spawn(async move {
+            let result = match host
+                .check_auth_plugins_until_stopped(Some(&mut stopped))
+                .await
+            {
+                Ok(Some(config)) => Ok(config),
+                Ok(None) => return,
+                Err(error) if stopped.has_changed().is_err() => {
+                    tracing::warn!(target: "opencode2", %error, "could not clean up the stopped sign-in plugin trial");
+                    return;
+                }
+                Err(error) => Err(error),
+            };
+            let server = host.server.lock().await;
+            if let Some(current) = server.as_ref().filter(|current| {
+                current.held.record.holder.identity == identity && current.held.ended().is_none()
+            }) {
+                host.apply_auth_plugins(&current.held.record, facts, result);
+            }
+        });
+        trials.push(Trial { holder, stop, task });
+    }
+
+    // Close the cancellation signals while the server lock still excludes adoption.
+    // The caller must release that lock before joining the tasks.
+    pub(super) fn cancel_auth_plugin_trials(&self) -> Vec<JoinHandle<()>> {
+        std::mem::take(&mut *self.auth_plugin_trials.lock().unwrap())
+            .into_iter()
+            .map(|Trial { stop, task, .. }| {
+                drop(stop);
+                task
+            })
+            .collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn wait_for_auth_plugin_trials(&self) {
+        tokio::time::timeout(std::time::Duration::from_secs(60), async {
+            while self
+                .auth_plugin_trials
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|trial| !trial.task.is_finished())
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the sign-in plugin trial did not finish");
+    }
+
+    fn apply_auth_plugins(
+        &self,
+        record: &HolderRecord,
+        facts: Value,
+        result: Result<Value, String>,
+    ) {
         let result = result.and_then(|config| {
             // Copy the exact configuration the launcher tested, including its encoded
             // plugin URIs. No live data or database is copied into the test server.
@@ -278,7 +385,7 @@ impl Opencode2Host {
             // A crash between the two renames must not leave old facts claiming that
             // the new config was never installed. Pending facts force a checked rewrite
             // on the next start, even when it asks for the original configuration.
-            self.write_launch_facts(&held.record, facts.clone(), State::Pending)
+            self.write_launch_facts(record, facts.clone(), State::Pending)
                 .map_err(|e| e.to_string())?;
             write_private_atomically(
                 &live,
@@ -296,7 +403,7 @@ impl Opencode2Host {
                     "interrupted after config rename before facts were marked applied".into(),
                 );
             }
-            self.write_launch_facts(&held.record, facts, State::Applied)
+            self.write_launch_facts(record, facts, State::Applied)
                 .map_err(|e| e.to_string())
         });
         if let Err(error) = result {
@@ -325,7 +432,17 @@ impl Opencode2Host {
         }
     }
 
+    #[cfg(test)]
     async fn check_auth_plugins(&self) -> Result<Value, String> {
+        self.check_auth_plugins_until_stopped(None)
+            .await
+            .map(|config| config.expect("a check without a stop signal runs to completion"))
+    }
+
+    async fn check_auth_plugins_until_stopped(
+        &self,
+        mut stop: Option<&mut Stop>,
+    ) -> Result<Option<Value>, String> {
         let root = self
             .data_root
             .join(format!("{}{}", abandoned::PREFIX, message_id()));
@@ -353,11 +470,13 @@ impl Opencode2Host {
             let _ = test.seams.machine_config.set(paths.clone());
         }
         let mut server = None;
-        let started = test.launch(&mut server, 1).await;
+        let started = test
+            .launch_until_stopped(&mut server, TRIAL_GENERATION, stop.as_deref_mut())
+            .await;
         let result = match started {
             Ok(client) => {
                 let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
-                let checked = tokio::time::timeout_at(deadline, async {
+                let check = tokio::time::timeout_at(deadline, async {
                     let config: Value = serde_json::from_slice(
                         &std::fs::read(test.state_dir.join("opencode.json"))
                             .map_err(|e| e.to_string())?,
@@ -395,16 +514,46 @@ impl Opencode2Host {
                         }
                         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                     }
-                })
-                .await;
-                checked.unwrap_or_else(|_| Err("plugins were not all active within 30 s".into()))
+                });
+                match unless_stopped(stop, check).await {
+                    None => Ok(None),
+                    Some(Err(_)) => Err("plugins were not all active within 30 s".into()),
+                    Some(Ok(result)) => result.map(Some),
+                }
             }
+            Err(_) if stop.is_some_and(|stop| stop.has_changed().is_err()) => Ok(None),
             Err(error) => Err(error.to_string()),
         };
+        let reason = "auth_plugin_check_complete";
         if let Some(server) = server.take() {
-            server.held.stop("auth_plugin_check_complete").await?;
+            server.held.stop(reason).await?;
             let _ = server.held.end(STOP_WITHIN).await;
             drop(server);
+        } else if let Some(record) =
+            test.holder_record()
+                .map_err(|e| e.to_string())?
+                .filter(|record| {
+                    thalamus_holder::record::absence(record)
+                        != thalamus_holder::record::Absence::Gone
+                })
+        {
+            // A cancelled launch can leave a private holder before readiness or even
+            // during its first attachment. Use a newer generation to stop it without
+            // a readiness probe, and receive the exit notice so the holder can leave.
+            let attached = thalamus_holder::attached::Attached::attach(
+                &test.secrets().map_err(|e| e.to_string())?,
+                &record,
+                TRIAL_GENERATION + 1,
+                test.waits().0,
+                test.events.0.clone(),
+                None,
+                test.compat().as_ref(),
+            )
+            .await?;
+            if attached.ended().is_none() {
+                attached.stop(reason).await?;
+                let _ = attached.end(STOP_WITHIN).await;
+            }
         }
         // Never erase the process inventory until the holder proves all its processes
         // gone. A failed cleanup is degraded, not permission to signal an unrelated pid.

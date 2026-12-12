@@ -1912,7 +1912,15 @@ fn logins_run_under_the_hosts_private_roots_once_each_and_failures_are_retried()
             plugin: None,
         }],
     };
-    login(&executable, &state_dir, &config, "2.3.2", &mut Vec::new()).unwrap();
+    login(
+        &executable,
+        &state_dir,
+        &config,
+        "2.3.2",
+        &mut Vec::new(),
+        None,
+    )
+    .unwrap();
     let seen_text = fs::read_to_string(&seen).unwrap();
     let lines: Vec<&str> = seen_text.lines().collect();
     assert_eq!(
@@ -1935,7 +1943,15 @@ fn logins_run_under_the_hosts_private_roots_once_each_and_failures_are_retried()
     fs::remove_file(&seen).unwrap();
     let old_output = state_dir.join("login-output.txt");
     fs::write(&old_output, b"old private output").unwrap();
-    login(&executable, &state_dir, &config, "2.3.2", &mut Vec::new()).unwrap();
+    login(
+        &executable,
+        &state_dir,
+        &config,
+        "2.3.2",
+        &mut Vec::new(),
+        None,
+    )
+    .unwrap();
     assert!(!seen.exists(), "a login that succeeded is not run again");
     assert!(
         !old_output.exists(),
@@ -1946,7 +1962,15 @@ fn logins_run_under_the_hosts_private_roots_once_each_and_failures_are_retried()
         method: "native-claude-vault".into(),
         plugin: None,
     });
-    login(&executable, &state_dir, &config, "2.3.2", &mut Vec::new()).unwrap();
+    login(
+        &executable,
+        &state_dir,
+        &config,
+        "2.3.2",
+        &mut Vec::new(),
+        None,
+    )
+    .unwrap();
     assert_eq!(
         fs::read_to_string(&seen).unwrap().lines().next().unwrap(),
         "auth login openai --method native-claude-vault --standalone",
@@ -1956,7 +1980,15 @@ fn logins_run_under_the_hosts_private_roots_once_each_and_failures_are_retried()
     config.logins[0].method = "browser".into();
     for _ in 0..2 {
         let mut outcomes = Vec::new();
-        login(&executable, &state_dir, &config, "2.3.2", &mut outcomes).unwrap();
+        login(
+            &executable,
+            &state_dir,
+            &config,
+            "2.3.2",
+            &mut outcomes,
+            None,
+        )
+        .unwrap();
         assert_eq!(outcomes.len(), 1);
         assert_eq!(outcomes[0].reason, Some("login_exited"));
         assert_eq!(outcomes[0].exit_status, Some(1));
@@ -2003,7 +2035,15 @@ fn a_login_loads_the_vault_accessor_before_the_auth_plugins() {
                 plugin: None,
             }],
         };
-        login(&executable, &state_dir, &config, "2.3.2", &mut Vec::new()).unwrap();
+        login(
+            &executable,
+            &state_dir,
+            &config,
+            "2.3.2",
+            &mut Vec::new(),
+            None,
+        )
+        .unwrap();
         fs::read_to_string(&seen).unwrap()
     };
     assert_eq!(
@@ -2127,7 +2167,15 @@ fn login_outcomes_name_plugins_and_retry_failures_across_starts() {
             .collect(),
     };
     let mut outcomes = Vec::new();
-    login(&executable, &state_dir, &config, "2.3.2", &mut outcomes).unwrap();
+    login(
+        &executable,
+        &state_dir,
+        &config,
+        "2.3.2",
+        &mut outcomes,
+        None,
+    )
+    .unwrap();
     assert_eq!(outcomes.len(), 3);
     assert!(outcomes[0].signed_in);
     assert!(outcomes[1].signed_in);
@@ -2142,7 +2190,15 @@ fn login_outcomes_name_plugins_and_retry_failures_across_starts() {
     assert!(adopted.iter().all(|outcome| outcome.signed_in));
     assert!(adopted.iter().all(|outcome| outcome.provider != "bad"));
     let mut resumed = Vec::new();
-    login(&executable, &state_dir, &config, "2.3.2", &mut resumed).unwrap();
+    login(
+        &executable,
+        &state_dir,
+        &config,
+        "2.3.2",
+        &mut resumed,
+        None,
+    )
+    .unwrap();
     assert_eq!(resumed.len(), 3);
     assert!(resumed[0].signed_in);
     assert_eq!(
@@ -2156,7 +2212,15 @@ fn login_outcomes_name_plugins_and_retry_failures_across_starts() {
     assert_eq!(done, serde_json::json!([["a", "vault"], ["b", "vault"]]));
     write_executable(&executable, b"#!/bin/sh\nexit 0\n".as_slice()).unwrap();
     let mut recovered = Vec::new();
-    login(&executable, &state_dir, &config, "2.3.2", &mut recovered).unwrap();
+    login(
+        &executable,
+        &state_dir,
+        &config,
+        "2.3.2",
+        &mut recovered,
+        None,
+    )
+    .unwrap();
     assert_eq!(recovered.len(), 3);
     assert!(recovered.iter().all(|outcome| outcome.signed_in));
 }
@@ -2197,7 +2261,15 @@ fn login_leaves_retired_timestamp_sidecars_untouched() {
                 .collect(),
         };
         let mut outcomes = Vec::new();
-        login(&executable, &state_dir, &config, "2.3.2", &mut outcomes).unwrap_or_else(|error| {
+        login(
+            &executable,
+            &state_dir,
+            &config,
+            "2.3.2",
+            &mut outcomes,
+            None,
+        )
+        .unwrap_or_else(|error| {
             panic!("display-only {scenario} sidecar blocked the login pass: {error}")
         });
         assert_eq!(outcomes.len(), 2, "{scenario}");

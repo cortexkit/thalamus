@@ -881,7 +881,9 @@ fn login(
     config: &HostConfig,
     version: &str,
     outcomes: &mut Vec<LoginOutcome>,
+    stop: Option<&tokio::sync::watch::Receiver<()>>,
 ) -> Result<(), HostError> {
+    check_preparation_stop(stop)?;
     // Earlier launchers wrote unredacted child output here, including on interrupted starts.
     match fs::remove_file(state_dir.join("login-output.txt")) {
         Ok(()) => {}
@@ -937,6 +939,7 @@ fn login(
     file.sync_all()?;
     drop(file);
     for each in pending {
+        check_preparation_stop(stop)?;
         // `--standalone`: the login runs on a private server that ends with the command.
         // Without it, OpenCode 2 runs the login through its background service, starting
         // one on a fixed port if none answers: that service outlives the login, keeps
@@ -987,9 +990,11 @@ fn login(
             if let Some(status) = child.try_wait()? {
                 break Some(status);
             }
-            if started.elapsed() > LOGIN_DEADLINE {
+            let cancelled = check_preparation_stop(stop);
+            if cancelled.is_err() || started.elapsed() > LOGIN_DEADLINE {
                 let _ = child.kill();
                 let _ = child.wait();
+                cancelled?;
                 break None;
             }
             std::thread::sleep(Duration::from_millis(50));
@@ -1531,8 +1536,45 @@ pub async fn prepare_held(
     resume: bool,
     before_database: impl FnOnce(&str) -> io::Result<()> + Send + 'static,
 ) -> Result<HeldLaunch, HostError> {
+    prepare_held_until_stopped(config, bridge, resume, before_database, None).await
+}
+
+fn preparation_stopped() -> HostError {
+    io::Error::new(
+        io::ErrorKind::Interrupted,
+        "OpenCode server preparation was stopped",
+    )
+    .into()
+}
+
+fn check_preparation_stop(
+    stop: Option<&tokio::sync::watch::Receiver<()>>,
+) -> Result<(), HostError> {
+    if stop.is_some_and(|stop| stop.has_changed().is_err()) {
+        return Err(preparation_stopped());
+    }
+    Ok(())
+}
+
+/// Prepare a held server, cancelling private preparation when the stop sender closes.
+/// Wait for blocking preparation to return so it cannot outlive cleanup of its tree.
+pub async fn prepare_held_until_stopped(
+    config: HostConfig,
+    bridge: BridgeLaunch,
+    resume: bool,
+    before_database: impl FnOnce(&str) -> io::Result<()> + Send + 'static,
+    mut stop: Option<tokio::sync::watch::Receiver<()>>,
+) -> Result<HeldLaunch, HostError> {
     let deadline = tokio::time::Instant::now() + STARTUP_BUDGET;
-    let probed = probe_version(&config, deadline).await?;
+    let probe = probe_version(&config, deadline);
+    let probed = match stop.as_mut() {
+        Some(stop) => tokio::select! {
+            biased;
+            _ = stop.changed() => return Err(preparation_stopped()),
+            probed = probe => probed?,
+        },
+        None => probe.await?,
+    };
     validate_bridge(&bridge)?;
     let plugin_dir = fs::canonicalize(&bridge.plugin)?;
     let accessor_dir = config
@@ -1555,8 +1597,17 @@ pub async fn prepare_held(
     }
     #[cfg(any(target_os = "linux", target_os = "macos", windows))]
     tokio::task::spawn_blocking(move || {
+        check_preparation_stop(stop.as_ref())?;
         before_database(&probed.version).map_err(HostError::DatabaseBackup)?;
-        prepare_held_sync(config, probed, bridge, resume, plugin_dir, accessor_dir)
+        prepare_held_sync(
+            config,
+            probed,
+            bridge,
+            resume,
+            plugin_dir,
+            accessor_dir,
+            stop.as_ref(),
+        )
     })
     .await
     .map_err(|e| HostError::Worker(e.to_string()))?
@@ -1570,7 +1621,9 @@ fn prepare_held_sync(
     resume: bool,
     plugin_dir: PathBuf,
     accessor_dir: Option<PathBuf>,
+    stop: Option<&tokio::sync::watch::Receiver<()>>,
 ) -> Result<HeldLaunch, HostError> {
+    check_preparation_stop(stop)?;
     let tree = prepare_tree(&config, Some(&bridge), resume, &probed.version)?;
     let mut command = Command::new(&tree.executable);
     host_environment(&mut command, &tree, &config);
@@ -1588,7 +1641,9 @@ fn prepare_held_sync(
         &config,
         &probed.version,
         &mut login_outcomes,
+        stop,
     )?;
+    check_preparation_stop(stop)?;
     // The whole environment the server would inherit, as a launch from here gives it.
     #[cfg(windows)]
     let inherited = identity::windows_launch_environment(&command, false)?.into_iter();
@@ -1855,7 +1910,14 @@ fn prepare_spawn_mode(
         // Logins run before the host serves, under its own private roots and its plugins'
         // variables, so they land in the database it serves from: on a first start, and on
         // a resume for any login added since that hasn't run in this folder yet.
-        login(&executable, &state_dir, &config, &version, &mut Vec::new())?;
+        login(
+            &executable,
+            &state_dir,
+            &config,
+            &version,
+            &mut Vec::new(),
+            None,
+        )?;
         let inherited_fds: Vec<_> = token_fd.iter().map(AsRawFd::as_raw_fd).collect();
         let spawned = identity::OwnedChild::spawn_watched_with(
             &mut command,

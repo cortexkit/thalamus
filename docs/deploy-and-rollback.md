@@ -195,8 +195,9 @@ one JSON object whose `placement` is:
     This build drains every OpenCode 2 server and listed Pi head whose launch settings
     changed. A change limited to the OpenCode 2 server's sign-in plugins is the
     exception: when the module recorded the server's launch settings beside its holder
-    record, it applies the change to the running server once a trial launch of a
-    separate server proves the new configuration loads, and the host is not listed.
+     record, adoption does not wait for a separate trial server to prove the new
+     configuration loads. A successful trial applies the change only if the same
+     holder is still attached. The host is not listed.
   - If a carried host needs a per-launch vault relay grant and its record lacks the
     marker, the check can list it in `replaced` with the prefix `drains, then replaced: `
     instead of keeping it or draining it for another reason. At startup the module can

@@ -39,6 +39,12 @@ args = sys.argv[1:]
 if args == ["--version"]:
     print(("opencode v" + version) if options.get("version_prefix", True) else version)
     sys.exit(0)
+if options.get("test_login") and args[:2] == ["auth", "login"] and "--standalone" in args:
+    if options["test_login"] == "hold":
+        (Path.cwd() / "login_pid").write_text(str(os.getpid()))
+        while True:
+            time.sleep(1)
+    sys.exit(0)
 assert args[0] == "serve"
 assert args[args.index("--hostname") + 1] == "127.0.0.1"
 port = int(args[args.index("--port") + 1])
@@ -100,9 +106,14 @@ def plugin_listing():
     config = json.loads(Path(os.environ["OPENCODE_CONFIG"]).read_text())
     for uri in config.get("plugin", []):
         directory = urllib.request.url2pathname(uri[len("file://"):])
+        if Path(directory).name == options.get("hide_plugin"):
+            misses = root / "plugin_hidden_count"
+            count = int(misses.read_text()) if misses.exists() else 0
+            misses.write_text(str(count + 1))
+            continue
         if state == "active":
             entry = {"id": options.get("plugin_id", "thalamus"),
-                     "source": {"type": "local", "path": directory + "/server.mjs"},
+                     "source": {"type": "local", "path": directory + "/" + options.get("plugin_entry", "server.mjs")},
                      "state": {"status": "active"}}
             served = root / "plugin_active_served"
             if not served.exists():

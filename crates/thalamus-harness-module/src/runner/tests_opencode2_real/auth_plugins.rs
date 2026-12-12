@@ -150,6 +150,7 @@ async fn real_opencode2_auth_plugins_update_and_rollback_keep_the_server() {
     let original: Value = serde_json::from_slice(&std::fs::read(&holder_path).unwrap()).unwrap();
     rig.config.hosts.plugins = vec![b.clone()];
     rig.restart_keeping_hosts(None).await.unwrap();
+    rig.running.host().wait_for_auth_plugin_trials().await;
     assert_eq!(server_api(&rig, "GET", "/api/info", None)["pid"], pid);
     test_servers(&report, "b", &pid);
     assert!(configured_plugin(&rig, &b));
@@ -165,9 +166,11 @@ async fn real_opencode2_auth_plugins_update_and_rollback_keep_the_server() {
     // A second start with B must use the accepted sidecar rather than test B again.
     let count = test_servers(&report, "b", &pid).len();
     rig.restart_keeping_hosts(None).await.unwrap();
+    rig.running.host().wait_for_auth_plugin_trials().await;
     assert_eq!(test_servers(&report, "b", &pid).len(), count);
     rig.config.hosts.plugins = vec![a.clone()];
     rig.restart_keeping_hosts(None).await.unwrap();
+    rig.running.host().wait_for_auth_plugin_trials().await;
     assert_eq!(server_api(&rig, "GET", "/api/info", None)["pid"], pid);
     test_servers(&report, "a", &pid);
     assert!(
@@ -210,6 +213,7 @@ async fn real_opencode2_auth_plugins_update_in_place_on_a_server_launched_before
     );
     rig.config.hosts.plugins = vec![b.clone()];
     rig.restart_keeping_hosts(None).await.unwrap();
+    rig.running.host().wait_for_auth_plugin_trials().await;
     assert_eq!(
         server_api(&rig, "GET", "/api/info", None)["pid"],
         pid,
@@ -240,6 +244,7 @@ async fn real_opencode2_auth_plugins_failed_load_keeps_config_and_names_health()
     let facts = std::fs::read(&sidecar_path).unwrap();
     rig.config.hosts.plugins = vec![bad.clone()];
     rig.restart_keeping_hosts(None).await.unwrap();
+    rig.running.host().wait_for_auth_plugin_trials().await;
     assert_eq!(server_api(&rig, "GET", "/api/info", None)["pid"], pid);
     test_servers(&report, "bad", &pid);
     assert_eq!(std::fs::read(&config_path).unwrap(), config);
@@ -275,6 +280,7 @@ async fn real_opencode2_auth_plugins_interrupted_commit_rewrites_the_earlier_con
     crate::opencode2::auth_plugins::interrupt_after_config_for_test(&rig.root);
     rig.config.hosts.plugins = vec![b.clone()];
     rig.restart_keeping_hosts(None).await.unwrap();
+    rig.running.host().wait_for_auth_plugin_trials().await;
     assert!(
         configured_plugin(&rig, &b),
         "seam did not reach the config rename"
@@ -286,6 +292,7 @@ async fn real_opencode2_auth_plugins_interrupted_commit_rewrites_the_earlier_con
     // holder's original launch. That digest must not hide the installed B config.
     rig.config.hosts.plugins = vec![a.clone()];
     rig.restart_keeping_hosts(None).await.unwrap();
+    rig.running.host().wait_for_auth_plugin_trials().await;
     test_servers(&report, "a", &pid);
     assert!(
         configured_plugin(&rig, &a),

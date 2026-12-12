@@ -1,6 +1,9 @@
 use super::*;
 use crate::holder_launch::compat::{Compat, Digests, Verdict};
 
+#[cfg(unix)]
+mod background;
+
 fn facts(plugin: &str) -> Value {
     json!({"executable":"binary", "env":{}, "providers":{}, "arguments":[],
         "disabled_builtins":[], "native_tools":false, "own_compaction":true,
