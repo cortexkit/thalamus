@@ -1,15 +1,18 @@
-//! Detect polling loops by counting consecutive calls with the same tool, arguments
-//! and result. A call clears the streak if it carries the same step ID as the
-//! previous call or is admitted while another call is still running.
+//! Detect repeated cycles of calls with the same tools, arguments and results.
+//! A call clears the history if it carries the same step ID as the previous call
+//! or is admitted while another call is still running.
 use super::{durable, HeadTools};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::{Arc, Mutex};
 
 pub(crate) const NEVER_EXECUTED: &str = "not_executed";
-const LIMIT: u8 = 20;
-const GUIDE_AT: u8 = 3;
+const MAX_PERIOD: usize = 8;
+const STOP_AT: usize = 19;
+const GUIDE_AT: usize = 3;
+const WINDOW: usize = STOP_AT * MAX_PERIOD;
+const GUIDANCE_PREFIX: &str = "\n\nTool repetition guidance: ";
 
 #[derive(Default)]
 pub(super) struct ToolLoops(Mutex<BTreeMap<String, RunStreak>>);
@@ -22,19 +25,38 @@ struct Call {
     arguments: String,
 }
 
-struct ResultCount {
+#[derive(PartialEq, Eq)]
+struct Entry {
     call: Call,
-    step: Option<String>,
     answer: [u8; 32],
-    count: u8,
 }
 
 #[derive(Default)]
 struct Streak {
-    previous: Option<ResultCount>,
+    entries: VecDeque<Entry>,
+    previous_step: Option<String>,
     in_flight: usize,
-    blocked: bool,
+    blocked_period: Option<usize>,
     overlap: bool,
+}
+
+impl Streak {
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.previous_step = None;
+    }
+
+    fn matching_period(&self, repeats: usize, next_call: Option<&Call>) -> Option<usize> {
+        let len = self.entries.len();
+        (1..=MAX_PERIOD).find(|&period| {
+            let Some(start) = len.checked_sub(repeats * period) else {
+                return false;
+            };
+            let next = len - period;
+            next_call.is_none_or(|call| *call == self.entries[next].call)
+                && (start..next).all(|i| self.entries[i] == self.entries[i + period])
+        })
+    }
 }
 
 pub(super) struct Ticket {
@@ -55,36 +77,40 @@ impl Ticket {
         // The guidance is for the model, not part of the provider's answer identity.
         let answer =
             Sha256::digest(serde_json::to_vec(result).expect("tool result is JSON")).into();
-        let count = streak.previous.as_ref().map_or(1, |previous| {
-            if previous.call == call && previous.answer == answer {
-                previous.count + 1
-            } else {
-                1
-            }
-        });
-        if count >= GUIDE_AT {
-            add_guidance(result, &call.name);
+        if streak.entries.len() == WINDOW {
+            streak.entries.pop_front();
         }
-        streak.previous = Some(ResultCount {
-            call,
-            step: self.step.take(),
-            answer,
-            count,
-        });
+        streak.entries.push_back(Entry { call, answer });
+        streak.previous_step = self.step.take();
+        match streak.matching_period(GUIDE_AT, None) {
+            Some(1) => add_guidance(result, &streak.entries.back().unwrap().call.name),
+            Some(period) => append_guidance(
+                result,
+                &format!(
+                    "{GUIDANCE_PREFIX}You made the same {period} tool calls with the same arguments in the same order 3 times in a row, and got the same results. \
+                     Repeating them is unlikely to help. Change your approach: use different arguments or another tool, or answer with what you have."
+                ),
+            ),
+            None => {}
+        }
     }
 }
 
 fn add_guidance(outcome: &mut Value, tool: &str) {
-    let guidance = || {
-        format!(
-            "\n\nTool repetition guidance: You called `{tool}` with the same arguments 3 times in a row. \
+    append_guidance(
+        outcome,
+        &format!(
+            "{GUIDANCE_PREFIX}You called `{tool}` with the same arguments 3 times in a row. \
              Repeating it is unlikely to help. Change your approach: use different arguments or another tool, \
              or answer with what you have."
-        )
-    };
+        ),
+    );
+}
+
+fn append_guidance(outcome: &mut Value, guidance: &str) {
     let append = |text: &mut Value| {
         let mut noted = text.as_str().expect("the result has text").to_owned();
-        noted.push_str(&guidance());
+        noted.push_str(guidance);
         *text = Value::String(noted);
     };
     match outcome["outcome"].as_str() {
@@ -95,7 +121,7 @@ fn add_guidance(outcome: &mut Value, tool: &str) {
             } else if result["output"].is_string() {
                 append(&mut result["output"]);
             } else if let Some(parts) = result.get_mut("content").and_then(Value::as_array_mut) {
-                parts.push(json!({"type":"text", "text":guidance()}));
+                parts.push(json!({"type":"text", "text":guidance}));
             }
         }
         // Hosts render the provider error's message, but may replace infrastructure
@@ -110,7 +136,7 @@ impl Drop for Ticket {
         if self.call.is_some() {
             let mut streak = self.streak.lock().unwrap();
             streak.in_flight -= 1;
-            streak.previous = None;
+            streak.clear();
         }
     }
 }
@@ -126,7 +152,7 @@ impl ToolLoops {
         run: Option<&str>,
         step: Option<&str>,
         call: Call,
-    ) -> Result<Option<Ticket>, String> {
+    ) -> Result<Option<Ticket>, (String, usize)> {
         let (run, state) = {
             let mut sessions = self.0.lock().unwrap();
             let known = sessions.get(reference);
@@ -137,33 +163,26 @@ impl ToolLoops {
                     sessions.insert(reference.to_owned(), (run.to_owned(), state.clone()));
                     (run.to_owned(), state)
                 }
-                (None, Some((known, state))) if state.lock().unwrap().blocked => {
-                    return Err(known.clone())
+                (None, Some((known, state))) => {
+                    return match state.lock().unwrap().blocked_period {
+                        Some(period) => Err((known.clone(), period)),
+                        None => Ok(None),
+                    };
                 }
                 (None, _) => return Ok(None),
             }
         };
         let mut streak = state.lock().unwrap();
-        if step.is_some()
-            && streak
-                .previous
-                .as_ref()
-                .is_some_and(|previous| previous.step.as_deref() == step)
-        {
-            streak.previous = None;
-        }
-        if streak.blocked
-            || streak
-                .previous
-                .as_ref()
-                .is_some_and(|previous| previous.call == call && previous.count == LIMIT - 1)
-        {
-            streak.blocked = true;
-            return Err(run);
+        if let Some(period) = streak.blocked_period {
+            return Err((run, period));
         }
         streak.overlap = streak.in_flight != 0;
-        if streak.overlap {
-            streak.previous = None;
+        if streak.overlap || (step.is_some() && streak.previous_step.as_deref() == step) {
+            streak.clear();
+        }
+        if let Some(period) = streak.matching_period(STOP_AT, Some(&call)) {
+            streak.blocked_period = Some(period);
+            return Err((run, period));
         }
         streak.in_flight += 1;
         Ok(Some(Ticket {
@@ -193,10 +212,10 @@ impl HeadTools {
             },
         ) {
             Ok(ticket) => Ok(ticket),
-            Err(run) => {
+            Err((run, period)) => {
                 let code = cortexkit_role_llm_runner::errors::provider_codes::TOOL_LOOP;
                 self.runner
-                    .end_guarded_run(reference, &run, code)
+                    .end_tool_loop_run(reference, &run, period)
                     .map_err(|_| json!({"accepted":false,"reason":"shim_unavailable"}))?;
                 Err(
                     json!({"accepted":false,"reason":NEVER_EXECUTED,"step_asks":code,"run_over":true}),
@@ -217,7 +236,11 @@ mod tests {
         }
     }
 
-    fn start(loops: &ToolLoops, step: &str, args: Value) -> Result<Option<Ticket>, String> {
+    fn start(
+        loops: &ToolLoops,
+        step: &str,
+        args: Value,
+    ) -> Result<Option<Ticket>, (String, usize)> {
         loops.admit("session", Some("run"), Some(step), call(args))
     }
 
@@ -346,5 +369,160 @@ mod tests {
             assert_eq!(answer, raw);
         }
         assert!(start(&loops, "21", json!({})).is_ok());
+    }
+
+    #[test]
+    fn tool_loop_five_call_cycle_notes_from_fifteen_and_refuses_call_96() {
+        let loops = ToolLoops::default();
+        for n in 1..=95 {
+            let mut answer = json!({"outcome":"completed","result":"same"});
+            start(&loops, &n.to_string(), json!((n - 1) % 5))
+                .unwrap()
+                .unwrap()
+                .answered(&mut answer);
+            let expected = if n < 15 {
+                "same"
+            } else {
+                "same\n\nTool repetition guidance: You made the same 5 tool calls with the same arguments in the same order 3 times in a row, and got the same results. Repeating them is unlikely to help. Change your approach: use different arguments or another tool, or answer with what you have."
+            };
+            assert_eq!(answer["result"], expected, "call {n}");
+        }
+        assert!(start(&loops, "96", json!(0)).is_err());
+    }
+
+    #[test]
+    fn tool_loop_one_different_answer_restarts_the_cycle_count() {
+        let loops = ToolLoops::default();
+        for n in 1..=74 {
+            // The final answer of the eighteenth repetition breaks the cycle.
+            let text = if n == 36 { "changed" } else { "same" };
+            let mut answer = json!({"outcome":"completed","result":text});
+            start(&loops, &n.to_string(), json!(n % 2))
+                .unwrap()
+                .unwrap()
+                .answered(&mut answer);
+            assert_eq!(
+                answer["result"]
+                    .as_str()
+                    .unwrap()
+                    .contains("same 2 tool calls"),
+                (6..36).contains(&n) || n >= 42,
+                "call {n}: {answer}"
+            );
+        }
+        assert!(matches!(start(&loops, "75", json!(1)), Err((_, 2))));
+        // A follow-up without an active run still reports the original period.
+        assert!(matches!(
+            loops.admit("session", None, None, call(json!(0))),
+            Err((_, 2))
+        ));
+    }
+
+    #[test]
+    fn tool_loop_prefers_period_one_when_both_calls_are_identical() {
+        let loops = ToolLoops::default();
+        for n in 1..=19 {
+            let mut answer = json!({"outcome":"completed","result":"same"});
+            start(&loops, &n.to_string(), json!({}))
+                .unwrap()
+                .unwrap()
+                .answered(&mut answer);
+            assert_eq!(
+                answer["result"],
+                format!("same{}", if n < 3 { "" } else { NOTE }),
+                "call {n}"
+            );
+        }
+        assert!(matches!(start(&loops, "20", json!({})), Err((_, 1))));
+    }
+
+    #[test]
+    fn tool_loop_overlapping_cycles_never_note_or_stop() {
+        let loops = ToolLoops::default();
+        let raw = json!({"outcome":"completed","result":"same"});
+        for n in 0..21 {
+            let first = start(&loops, &format!("{n}/a"), json!("A"))
+                .unwrap()
+                .unwrap();
+            let second = start(&loops, &format!("{n}/b"), json!("B"))
+                .unwrap()
+                .unwrap();
+            for ticket in [first, second] {
+                let mut answer = raw.clone();
+                ticket.answered(&mut answer);
+                assert_eq!(answer, raw);
+            }
+        }
+    }
+
+    #[test]
+    fn tool_loop_overlap_clears_a_ready_stop_before_checking() {
+        let loops = ToolLoops::default();
+        let raw = json!({"outcome":"completed","result":"same"});
+        for n in 1..=19 {
+            start(&loops, &n.to_string(), json!("A"))
+                .unwrap()
+                .unwrap()
+                .answered(&mut raw.clone());
+        }
+        let different = start(&loops, "20", json!("B")).unwrap().unwrap();
+        let overlapping = start(&loops, "21", json!("A")).unwrap().unwrap();
+        for ticket in [different, overlapping] {
+            let mut answer = raw.clone();
+            ticket.answered(&mut answer);
+            assert_eq!(answer, raw);
+        }
+    }
+
+    #[test]
+    fn tool_loop_mixed_pairs_only_trip_when_the_whole_cycle_repeats() {
+        let mixed = ["A", "B", "A", "B", "A", "C"];
+        for stable in [false, true] {
+            let loops = ToolLoops::default();
+            for n in 1..=if stable { 114 } else { 126 } {
+                let arg = mixed[(n - 1) % mixed.len()];
+                let text = if !stable && arg == "C" {
+                    n.to_string()
+                } else {
+                    "same".into()
+                };
+                let mut answer = json!({"outcome":"completed","result":text});
+                start(&loops, &n.to_string(), json!(arg))
+                    .unwrap()
+                    .unwrap()
+                    .answered(&mut answer);
+                let rendered = answer["result"].as_str().unwrap();
+                if stable && n >= 18 {
+                    assert!(rendered.contains("same 6 tool calls"), "call {n}: {answer}");
+                } else {
+                    assert_eq!(rendered, text, "call {n}");
+                }
+            }
+            if stable {
+                assert!(matches!(start(&loops, "115", json!("A")), Err((_, 6))));
+            }
+        }
+    }
+
+    #[test]
+    fn tool_loop_window_keeps_exactly_enough_for_the_longest_cycle() {
+        let loops = ToolLoops::default();
+        for n in 1..=160 {
+            let arg = if n <= 8 { n + 8 } else { n % 8 };
+            start(&loops, &n.to_string(), json!(arg))
+                .unwrap()
+                .unwrap()
+                .answered(&mut json!("same"));
+        }
+        assert_eq!(
+            loops.0.lock().unwrap()["session"]
+                .1
+                .lock()
+                .unwrap()
+                .entries
+                .len(),
+            152
+        );
+        assert!(matches!(start(&loops, "161", json!(1)), Err((_, 8))));
     }
 }

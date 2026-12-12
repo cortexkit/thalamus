@@ -378,23 +378,32 @@ there is one, and otherwise places the note according to the provider's message-
   Code reports that the arguments could not be parsed as JSON. OpenCode 2's Chat
   Completions driver can also fail calls that had complete arguments because it has
   no separate end-of-tool marker.
-- **Tool loops.** After 19 consecutive calls of the same tool with identical arguments
-  (JSON object member order does not matter) and byte-identical results, the runner
-  stops before dispatching the 20th and ends the run with `tool_loop`: “The same tool
-  call returned the same result 19 times in a row; the next call was not run.” It
-  counts only calls admitted after the previous result was known. Calls in the same
-  batch or calls that overlap do not build a streak.
+- **Tool loops.** The runner looks for cycles of 1–8 calls among the last 152
+  settled calls in the run. A cycle repeats the same tool names and arguments in
+  the same order, with byte-identical results at each position. JSON object member
+  order in the arguments does not matter. After 19 repetitions, the runner refuses
+  the next call if its tool and arguments would continue the cycle. It does not
+  dispatch that call and ends the run with a permanent `tool_loop` error. For one
+  repeated call the message is “The same tool call returned the same result 19 times
+  in a row; the next call was not run.” For a longer cycle it is “The same {k} tool
+  calls returned the same results 19 times in a row, in the same order; the next call
+  was not run.” Calls with the same known host step ID, or calls that overlap,
+  reset the streak. When no step ID is supplied, calls that run one after another
+  can't be grouped by a host step.
 
-  From the third identical result through the rest of the streak, the model receives
-  `Tool repetition guidance:` in the tool result. It says that the model called the
-  named tool with the same arguments 3 times in a row and advises using different
-  arguments or another tool, or answering with what it has. The runner compares results
+  After the third repetition and on every later result while the cycle continues,
+  the model receives `Tool repetition guidance:` in the tool result. The note names
+  the tool for a one-call cycle; for a longer cycle it says how many calls repeated
+  with the same arguments, order and results. Both advise using different arguments
+  or another tool, or answering with what the model already has. The runner prefers
+  the shortest matching cycle for both the note and the stop and compares raw results
   before adding the note. On OpenCode 2, Pi and Claude Code, the note is appended to
   a string result, an `output` string, or a provider error message. A `content[]`
   result gets one extra text part. Fallback JSON and scalar results, outcomes without
   a message, and infrastructure outcomes such as provider unavailability or an unknown
   outcome (including a closed provider route) get no note; they still count toward
-  the stop. The streak itself is not restored after a restart.
+  the stop. A new run starts with empty history, and the history is not restored
+  after a restart.
 - **Uploads** (OpenCode 2). `session.upload_begin`, `_append`, `_status` and `_commit`
   stage a file for a send, verified by size and SHA-256 before it can be sent. A send's
   uploads go into its prompt as OpenCode's inline files, refused by name when the model's

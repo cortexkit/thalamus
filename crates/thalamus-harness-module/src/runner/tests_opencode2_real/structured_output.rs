@@ -50,6 +50,57 @@ async fn real_opencode2_tool_repetition_guidance_reaches_the_model() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.5.1 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_tool_cycle_guidance_reaches_the_model_on_result_seven() {
+    let rig = Rig::start("oc2-cycle-guidance").await;
+    rig.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content":[{"type":"text","text":"OpenCode cycle result"}]}),
+    );
+    let status = rig
+        .turn(
+            &rig.binding("ses_cycle_guidance"),
+            json!({"prompt":"CYCLE_GUIDANCE_PROBE", "send_id":"cycle",
+                "model":model(), "plan":plan(&["aft"])}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let requests = rig.captures();
+    let results: Vec<_> = requests
+        .iter()
+        .rev()
+        .find_map(|request| {
+            let results: Vec<_> = request["body"]["messages"]
+                .as_array()?
+                .iter()
+                .filter(|m| m["role"] == "tool")
+                .collect();
+            results
+                .iter()
+                .any(|m| m["tool_call_id"] == "call_repetition_7")
+                .then_some(results)
+        })
+        .unwrap_or_else(|| panic!("no request carried the seventh result: {requests:?}"));
+    assert_eq!(results.len(), 7);
+    let note = "Tool repetition guidance: You made the same 2 tool calls with the same arguments in the same order 3 times in a row, and got the same results. Repeating them is unlikely to help. Change your approach: use different arguments or another tool, or answer with what you have.";
+    for (index, result) in results.into_iter().enumerate() {
+        let n = index + 1;
+        assert_eq!(result["tool_call_id"], format!("call_repetition_{n}"));
+        let content = result["content"].to_string();
+        assert!(content.contains("OpenCode cycle result"), "{result}");
+        if n < 6 {
+            assert!(!content.contains("Tool repetition guidance:"), "{result}");
+        } else {
+            assert!(content.contains(note), "{result}");
+        }
+        if n == 7 {
+            println!("OPENCODE2_CYCLE_RESULT_SEVEN {result}");
+        }
+    }
+    rig.running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_provider_step_pair() {
     let rig = Rig::start("oc2-provider-step-pair").await;

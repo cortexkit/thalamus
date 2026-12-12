@@ -604,6 +604,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::structured_output::real_opencode2_structured_output_freezes_tools_and_records_the_submit_lane",
     "thalamus-harness-module runner::tests_opencode2_real::structured_output::real_opencode2_provider_step_pair",
     "thalamus-harness-module runner::tests_opencode2_real::structured_output::real_opencode2_tool_repetition_guidance_reaches_the_model",
+    "thalamus-harness-module runner::tests_opencode2_real::structured_output::real_opencode2_tool_cycle_guidance_reaches_the_model_on_result_seven",
     # Each tag a user row shows names the row's own text by its place in the contract's
     # OpenCode 2 projection (skill text first, then the row's text, then files), for
     # prompts the runner sends and for a person's messages sent through the apps.

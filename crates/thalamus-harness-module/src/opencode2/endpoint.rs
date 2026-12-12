@@ -3602,6 +3602,80 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn tool_loop_keyed_three_call_cycle_records_guidance_and_refuses_call_58() {
+        check_three_call_cycle(true).await;
+    }
+
+    #[tokio::test]
+    async fn tool_loop_unkeyed_three_call_cycle_carries_guidance_and_refuses_call_58() {
+        check_three_call_cycle(false).await;
+    }
+
+    async fn check_three_call_cycle(keyed: bool) {
+        let f = request_fixture(json!({})).await;
+        let endpoint = endpoint_for(&f);
+        let reference = owner().session_ref().unwrap();
+        let run = f.runner.active_run_id(&reference).unwrap();
+        for i in 1..=58 {
+            let id = format!("cycle-{i}");
+            let key = format!("step-{i}/{id}");
+            let command = ["true", "printf A", "printf B"][(i - 1) % 3];
+            let mut request = json!({"session_id":f.host.only(),"request_id":uuid::Uuid::new_v4(),
+                "call_id":id,"tool":"bash","args":{"command":command}});
+            if keyed {
+                request["call_key"] = json!(key);
+            }
+            let (status, reply) = endpoint
+                .exchange(endpoint.token(), TOOLS_EXECUTE, request)
+                .await;
+            assert_eq!(status, StatusCode::OK, "{reply}");
+            if i == 58 {
+                assert_eq!(
+                    reply,
+                    json!({"accepted":false,"reason":"not_executed","step_asks":"tool_loop","run_over":true})
+                );
+                assert!(f
+                    .runner
+                    .tool_call_record(&reference, &key)
+                    .unwrap()
+                    .is_none());
+                break;
+            }
+            let mut parts = vec![json!({"type":"text","text":"RAN"})];
+            if i >= 9 {
+                parts.push(json!({"type":"text","text":"\n\nTool repetition guidance: You made the same 3 tool calls with the same arguments in the same order 3 times in a row, and got the same results. Repeating them is unlikely to help. Change your approach: use different arguments or another tool, or answer with what you have."}));
+            }
+            let expected = json!({"outcome":"completed","result":{"content":parts}});
+            assert_eq!(reply["result"], expected, "call {i}: {reply}");
+            if keyed {
+                let record = f
+                    .runner
+                    .tool_call_record(&reference, &key)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(record.outcome.as_ref(), Some(&expected), "call {i}");
+            }
+        }
+        let requests = f
+            .provider
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(_, body)| body["name"] == "bash")
+            .count();
+        assert_eq!(requests, 57);
+        let result = f
+            .call(&owner(), "run.result", json!({"run_id":run}))
+            .await
+            .unwrap();
+        assert_eq!(result["state"], "error", "{result}");
+        assert_eq!(result["error"]["class"], "permanent", "{result}");
+        assert_eq!(result["error"]["provider_code"], "tool_loop", "{result}");
+        assert_eq!(result["error"]["message"], "The same 3 tool calls returned the same results 19 times in a row, in the same order; the next call was not run.");
+    }
+
+    #[tokio::test]
     async fn run_request_guards_clear_for_a_user_prompt_across_restart() {
         let mut f = ended_at_output_cap().await;
         let endpoint = endpoint_for(&f);

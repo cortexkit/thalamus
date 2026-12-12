@@ -170,16 +170,27 @@ pub(super) fn record(
     Ok(())
 }
 
-fn end(tx: &mut store::Tx<'_>, run: &str, code: &'static str, now: u64) -> rusqlite::Result<bool> {
+fn end(
+    tx: &mut store::Tx<'_>,
+    run: &str,
+    code: &'static str,
+    period: Option<usize>,
+    now: u64,
+) -> rusqlite::Result<bool> {
     let Some(mut record) = tx.run_state::<RunRecord>(run)? else {
         return Ok(false);
     };
     if record.terminal() || record.cancel_requested {
         return Ok(false);
     }
-    let message = match code {
-        provider_codes::OUTPUT_LIMIT => OUTPUT_LIMIT_MESSAGE,
-        provider_codes::TOOL_LOOP => {
+    let cycle_message;
+    let message = match (code, period) {
+        (provider_codes::OUTPUT_LIMIT, _) => OUTPUT_LIMIT_MESSAGE,
+        (provider_codes::TOOL_LOOP, Some(period @ 2..)) => {
+            cycle_message = format!("The same {period} tool calls returned the same results 19 times in a row, in the same order; the next call was not run.");
+            &cycle_message
+        }
+        (provider_codes::TOOL_LOOP, _) => {
             "The same tool call returned the same result 19 times in a row; the next call was not run."
         }
         _ => return Err(rusqlite::Error::InvalidQuery),
@@ -289,7 +300,19 @@ impl Runner {
         let now = self.now();
         Ok(self
             .store
-            .write(session_ref, |tx| end(tx, run, code, now))?)
+            .write(session_ref, |tx| end(tx, run, code, None, now))?)
+    }
+
+    pub(crate) fn end_tool_loop_run(
+        &self,
+        session_ref: &str,
+        run: &str,
+        period: usize,
+    ) -> Result<bool, Refusal> {
+        let now = self.now();
+        Ok(self.store.write(session_ref, |tx| {
+            end(tx, run, provider_codes::TOOL_LOOP, Some(period), now)
+        })?)
     }
 
     /// Keep the stored length-stopped reply as the completed answer before refusing
