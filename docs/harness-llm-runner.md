@@ -655,9 +655,9 @@ owner is the Spending Tracker, discovered as a `budget/v1` provider. Thalamus ca
 `budget.verdict` with a model estimate, the hold id and the credential id. The estimate
 is a proxy: Thalamus prices the preceding held step's recorded usage. `allow` lets the
 step proceed. `refuse` and `pending` pause the run. A `pending` answer can put an approval
-card in the paused run's `spend_limit.card_id`. No estimate or no usable budget-owner
-answer is not an allowance, but does not stop an otherwise current request. In every
-case, a stopped step is neither sent nor billed.
+card in the paused run's `spend_limit.card_id`. Without an estimate or a usable answer
+from the budget owner, a step that is still current goes out unchecked. In every case, a
+stopped step is neither sent nor billed.
 
 The pause is durable. The run stays open with the same `run_id`. Its readers show the
 pause as follows:
@@ -858,8 +858,9 @@ for it. A plugin marks each ask for one of the run's own model steps with
 `step: "main"` (and `refusals: true`). It never marks a side request such as a title, a
 summary, a compaction call or a cache warm. For a new main step on a held account with an
 estimate, Thalamus asks the budget owner before the step goes out. A replay covered by an
-existing verdict grant does not ask again. No estimate or no usable answer is not an
-allowance, but does not stop an otherwise current request.
+existing verdict grant does not ask again (see
+[Runs paused at a spending limit](#runs-paused-at-a-spending-limit) for what goes out
+unchecked).
 
 A request stopped by a spending limit receives
 `{refused: {code: "account_selection_final", routing_code: "spend_limit", spend_limit}}`.
