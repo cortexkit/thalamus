@@ -291,7 +291,12 @@ impl Receiver {
                         if source.harness != kind.harness() {
                             return Err(held(raw));
                         }
-                        check_version(kind, &source.host_version, &version)?;
+                        check_version(
+                            kind,
+                            &source.host_version,
+                            &version,
+                            &runner.move_fallbacks,
+                        )?;
                         let folder = folder::find(self.registry.as_ref(), &source.agent_id).await?;
                         if folder.path != root {
                             return Err(held(raw));
@@ -328,7 +333,7 @@ impl Receiver {
                 .await?;
                 let digest = stage::download(&self.door, id, key, &path).await?;
                 let loaded = load(cuts, key, path, digest.clone(), kind).await?;
-                check_format(kind, &loaded.format, &version)?;
+                check_format(kind, &loaded.format, &version, &runner.move_fallbacks)?;
                 let folder = folder::find(self.registry.as_ref(), &loaded.source.agent_id).await?;
                 let pi_header = if kind == Kind::Pi {
                     let file = loaded.journal().clone();
@@ -422,7 +427,8 @@ impl Receiver {
                 let receiver_host = self.host(kind)?;
                 let host = receiver_host.connect().await?;
                 let version = host.version().await?;
-                if check_version(kind, &pending.version, &version).is_err() {
+                if check_version(kind, &pending.version, &version, &runner.move_fallbacks).is_err()
+                {
                     return Err(failed(
                         "receiver_host_version_changed",
                         format!(
@@ -1205,7 +1211,12 @@ pub(crate) async fn formats(receiver: Option<&Receiver>) -> Result<Formats, Erro
 
 /// Refuse a cut whose `format` this computer can't read: its reads for `kind` are the
 /// one format it writes with the host version it runs ([`write_format`]).
-pub(crate) fn check_format(kind: Kind, found: &str, running: &str) -> Result<(), ErrorBody> {
+pub(crate) fn check_format(
+    kind: Kind,
+    found: &str,
+    running: &str,
+    fallbacks: &MoveFallbacks,
+) -> Result<(), ErrorBody> {
     let reads = write_format(kind, running);
     if reads.as_deref() == Some(found) {
         return Ok(());
@@ -1215,8 +1226,8 @@ pub(crate) fn check_format(kind: Kind, found: &str, running: &str) -> Result<(),
         // advertising it as one this runtime can read.
         let proven = match kind {
             Kind::OpenCode => running,
-            Kind::Pi => crate::pi_head::open::DEFAULT_PI_VERSION,
-            Kind::ClaudeCode => crate::claude_code::process::PINNED_VERSION,
+            Kind::Pi => fallbacks.pi,
+            Kind::ClaudeCode => fallbacks.claude_code,
         };
         super::format(kind.harness(), proven, FRAME_VERSION)
     });
@@ -1231,12 +1242,27 @@ pub(crate) fn check_format(kind: Kind, found: &str, running: &str) -> Result<(),
 
 /// [`check_format`] for a conversation recorded at harness version `found` in this
 /// build's frame layout.
-pub(crate) fn check_version(kind: Kind, found: &str, running: &str) -> Result<(), ErrorBody> {
+pub(crate) fn check_version(
+    kind: Kind,
+    found: &str,
+    running: &str,
+    fallbacks: &MoveFallbacks,
+) -> Result<(), ErrorBody> {
     check_format(
         kind,
         &super::format(kind.harness(), found, FRAME_VERSION),
         running,
+        fallbacks,
     )
+}
+
+/// The host versions a move refusal suggests when the version a computer runs has no
+/// proven move format: the version each file host launches by default. The module's
+/// assembly gives them to the runner (`Runner::build`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct MoveFallbacks {
+    pub pi: &'static str,
+    pub claude_code: &'static str,
 }
 
 pub(crate) fn claude_move_version(path: &Path, native: &str) -> std::io::Result<Option<String>> {

@@ -144,8 +144,17 @@ impl StoreAssembly for Store {
     }
 }
 
-/// Build a runner on the module's hosts: the module's content adapters and the move
-/// adapters for the registered hosts. The runner crate's
+/// The host versions a move refusal suggests: the versions the module's Pi and Claude Code
+/// hosts launch by default.
+fn move_fallbacks() -> crate::agent_data::receive::MoveFallbacks {
+    crate::agent_data::receive::MoveFallbacks {
+        pi: crate::pi_head::open::DEFAULT_PI_VERSION,
+        claude_code: crate::claude_code::process::PINNED_VERSION,
+    }
+}
+
+/// Build a runner on the module's hosts: the module's content adapters, the move adapters
+/// for the registered hosts and the module's move version fallbacks. The runner crate's
 /// `Runner` is assembled here, where the module's hosts are known.
 pub trait RunnerAssembly: Sized {
     /// `plans` is the tool-provider route factory plan items are fetched through; without
@@ -226,6 +235,7 @@ impl UpgradeAssembly for crate::runner::Runner {
             upgrade,
             &ADAPTERS,
             move_hosts,
+            move_fallbacks(),
         )
     }
 }
@@ -264,6 +274,7 @@ impl RunnerAssembly for crate::runner::Runner {
             Default::default(),
             &ADAPTERS,
             move_hosts,
+            move_fallbacks(),
         )
     }
 

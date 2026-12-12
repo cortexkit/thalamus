@@ -806,7 +806,7 @@ impl Runner {
         })?;
         // Check that the source version supports moves. The receiver compares the
         // cut's version to its own executable's version before importing it.
-        receive::check_version(kind, &version, &version)?;
+        receive::check_version(kind, &version, &version, &self.move_fallbacks)?;
         Ok(Some(version))
     }
 }

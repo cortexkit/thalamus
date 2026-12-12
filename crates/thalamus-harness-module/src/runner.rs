@@ -2052,6 +2052,8 @@ pub struct Runner {
     harness_move_root: std::sync::OnceLock<std::path::PathBuf>,
     import_gate: Arc<Mutex<std::collections::HashSet<String>>>,
     move_hosts: Arc<dyn move_hosts::MoveHosts>,
+    /// The host versions a move refusal suggests (`agent_data::receive::check_format`).
+    pub(crate) move_fallbacks: crate::agent_data::receive::MoveFallbacks,
     pi_move_versions: Mutex<BTreeMap<String, (String, String)>>,
     /// Sessions whose recorded scope moved since their tool lane was frozen
     /// ([`Runner::rescoped`]).
@@ -2361,6 +2363,7 @@ impl Runner {
         daemon_upgrade: Arc<daemon_upgrade::Upgrade>,
         adapters: &'static dyn store::harness_content::ContentAdapters,
         move_hosts: Box<dyn move_hosts::MoveHosts>,
+        move_fallbacks: crate::agent_data::receive::MoveFallbacks,
     ) -> Result<Arc<Self>, Error> {
         #[cfg(all(feature = "runner-crash-hooks", debug_assertions))]
         crash_hook::arm_handoff();
@@ -2448,6 +2451,7 @@ impl Runner {
             harness_move_root: Default::default(),
             import_gate: Default::default(),
             move_hosts: move_hosts.into(),
+            move_fallbacks,
             pi_move_versions: Default::default(),
             rescoped: Default::default(),
             effort_catalog: Default::default(),
