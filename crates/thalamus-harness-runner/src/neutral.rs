@@ -190,7 +190,7 @@ pub fn host_parts_as_declared(entries: &[Entry], declared: bool) -> std::borrow:
 }
 
 /// Keep list emission off until read, display, and compaction readers are deployed.
-pub(crate) const SERVE_HOST_FRAME_LISTS: bool = cfg!(any(test, feature = "test-support"));
+pub(crate) const SERVE_HOST_FRAME_LISTS: bool = cfg!(any(test, feature = "test-support", feature = "test-seams"));
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FrameFacts {

@@ -134,7 +134,7 @@ impl Store {
             }) {
                 #[cfg(any(test, feature = "test-seams"))]
                 crate::runner::tests_sweep_cost::count("session projection cache hit", 1);
-                #[cfg(any(test, feature = "test-support"))]
+                #[cfg(any(test, feature = "test-support", feature = "test-seams"))]
                 if shadow_enabled() {
                     let fresh = tx.session_projection::<T>(paths).unwrap_or_else(|error| {
                         panic!("cached session facts for {reference} cannot be read from SQLite: {error}")
@@ -176,7 +176,7 @@ pub fn without_shadow() -> impl Drop {
     Reset
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(test, feature = "test-support", feature = "test-seams"))]
 pub(in crate::runner) fn shadow_enabled() -> bool {
     #[cfg(any(test, feature = "test-seams"))]
     return !MEASURING.get();

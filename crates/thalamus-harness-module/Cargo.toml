@@ -121,9 +121,10 @@ broca-owner-only = { git = "https://github.com/cortexkit/broca.git", rev = "7595
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_SystemInformation"] }
 
 [dev-dependencies]
-# The runner internals and test helpers the module's tests use, which the runner compiles
-# only with `test-support`.
-thalamus-harness-runner = { path = "../thalamus-harness-runner", features = ["test-support", "test-seams"] }
+# The runner's test-only code and test helpers the module's tests use (test-seams). The
+# runner's test-support code, which changes behaviour, follows this crate's own
+# test-support feature, as it did when the runner was part of this crate.
+thalamus-harness-runner = { path = "../thalamus-harness-runner", features = ["test-seams"] }
 thalamus-holder = { path = "../thalamus-holder", features = ["test-support"] }
 cortexkit-role-agent-data = { workspace = true, features = ["test-vectors"] }
 # The contract's published session_ref vectors, which head-backup stream names

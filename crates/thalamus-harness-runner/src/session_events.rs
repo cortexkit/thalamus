@@ -241,10 +241,10 @@ pub trait Registry: Send + Sync {
 
 /// A [`Registry`] that reports nothing: for tests that open a [`Publisher`] without the
 /// module's health report.
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(test, feature = "test-support", feature = "test-seams"))]
 pub struct Unreported;
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(test, feature = "test-support", feature = "test-seams"))]
 impl Registry for Unreported {
     fn session_events(&self, _publisher: &Arc<Publisher>) {}
 }

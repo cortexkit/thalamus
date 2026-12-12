@@ -27,7 +27,7 @@ compile_error!(
      (a release build)"
 );
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(test, feature = "test-support", feature = "test-seams"))]
 #[path = "../../../tests/support/tracing.rs"]
 pub mod test_tracing;
 
@@ -68,13 +68,13 @@ pub fn runner_module(_harness: &str) -> &'static str {
     MODULE_ID
 }
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(test, feature = "test-seams"))]
 pub mod step_cost;
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(test, feature = "test-seams"))]
 pub mod test_assembly;
 #[cfg(any(test, feature = "test-seams"))]
 pub mod test_seams;
 #[cfg(any(test, feature = "test-seams"))]
 use test_assembly::{RunnerAssembly, StoreAssembly};
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(test, feature = "test-seams"))]
 pub mod tests;

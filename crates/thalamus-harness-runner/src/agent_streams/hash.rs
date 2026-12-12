@@ -35,7 +35,7 @@ pub(crate) fn from_midstate(midstate: &Midstate, at: u64) -> Result<State, crate
 }
 
 /// Engram's `midstate` encoding of `state`. The stand-in door answers with it.
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(test, feature = "test-support", feature = "test-seams"))]
 pub fn midstate(state: &State) -> Midstate {
     let saved: serde_json::Value =
         serde_json::from_str(&save(state)).expect("a saved state is JSON");

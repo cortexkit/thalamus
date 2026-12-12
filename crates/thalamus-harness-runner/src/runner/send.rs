@@ -3164,7 +3164,7 @@ impl Runner {
         // While OpenCode or Claude is busy, hold it until the running turn ends.
         // Promotion can then join that turn without retiring a public run.
         let queue_waits = active.is_some();
-        #[cfg(any(test, feature = "test-support"))]
+        #[cfg(any(test, feature = "test-support", feature = "test-seams"))]
         let queue_waits = queue_waits || super::test_queue::held(session_ref);
         let held_for_update = drain.is_some() && !(delivery == "steer" && active.is_some());
         let ordered = if ordered.is_none()

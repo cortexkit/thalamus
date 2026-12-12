@@ -109,7 +109,7 @@ pub mod signed_floor;
 mod steer_rows;
 pub mod step_asks;
 pub mod step_events;
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(test, feature = "test-support", feature = "test-seams"))]
 pub mod test_queue;
 pub use step_events::causes::Facts as StepCauseFacts;
 mod step_transform;

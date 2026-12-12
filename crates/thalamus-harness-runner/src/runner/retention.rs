@@ -20,7 +20,7 @@ const DAY_MS: u64 = 86_400_000;
 const POLICY_RELEASE_REASON: &str = "policy_released";
 const POLICY_EXPIRY_REASON: &str = "policy_expired";
 
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(test, feature = "test-support", feature = "test-seams"))]
 pub const TEST_CLOCK_FILE_ENV: &str = "THALAMUS_TEST_RETENTION_CLOCK_FILE";
 
 /// The conformance adapter writes the latest request for the watcher to acknowledge.

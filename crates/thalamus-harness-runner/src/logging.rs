@@ -34,7 +34,7 @@ impl ProviderWaits {
 }
 
 /// Captures of what the runner logs, for its own tests and the harness module's.
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(test, feature = "test-support", feature = "test-seams"))]
 pub mod tests {
     use std::collections::BTreeMap;
     use std::sync::{Arc, Mutex};

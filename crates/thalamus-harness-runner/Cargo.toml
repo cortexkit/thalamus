@@ -6,9 +6,9 @@ publish = false
 description = "The Thalamus harness runner: sessions, the runner store and the areas it shares a transaction with, behind host traits the harness module implements"
 
 [features]
-# Test seams in the runner's own code, and the runner internals and test helpers the
-# harness module's real-host tests use. The module's `test-support` feature turns it on;
-# shipped builds never enable it.
+# The runner code that the module's `test-support` feature enabled before the runner had
+# its own crate (the conformance retention clock and other test-only behaviour). The
+# module's `test-support` feature turns it on; shipped builds never enable it.
 test-support = ["dep:rustix"]
 # Test-only: compiles the runner's named crash points (src/runner/crash_hook.rs). The
 # module's `runner-crash-hooks` feature turns it on; shipped builds never enable it.
@@ -18,7 +18,7 @@ runner-crash-hooks = []
 # module's dev-dependency turns it on, so neither a shipped build nor a `cargo build`
 # of the module (such as the holder image built with `test-support`) contains it.
 # Behaviour that would act unasked waits for `test_seams::switch_on`.
-test-seams = ["test-support", "dep:tracing-subscriber"]
+test-seams = ["dep:rustix", "dep:tracing-subscriber"]
 
 [dependencies]
 cortexkit-role-agent-data = { workspace = true }

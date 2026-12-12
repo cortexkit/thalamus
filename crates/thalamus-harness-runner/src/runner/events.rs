@@ -231,7 +231,7 @@ pub(super) fn observation_record_changed(
         || after.parked != before.parked
         || after.change.relaunch_abort != before.change.relaunch_abort
         || after.change.relaunch_abort_run != before.change.relaunch_abort_run;
-    #[cfg(any(test, feature = "test-support"))]
+    #[cfg(any(test, feature = "test-support", feature = "test-seams"))]
     if store::session_facts::shadow_enabled() {
         assert_eq!(
             changed,
@@ -1446,7 +1446,7 @@ impl Runner {
                 {
                     continue;
                 }
-                #[cfg(any(test, feature = "test-support"))]
+                #[cfg(any(test, feature = "test-support", feature = "test-seams"))]
                 if mode == cortexkit_role_llm_runner::delivery_order::Mode::IdleStart
                     && super::test_queue::held(session_ref)
                 {

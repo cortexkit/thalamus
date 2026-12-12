@@ -27,7 +27,7 @@ pub(crate) use runner_state::check_journaled;
 #[cfg(any(test, feature = "test-seams"))]
 pub(crate) use runner_state::measure_runner_state_append;
 pub mod sources;
-#[cfg(any(test, feature = "test-support"))]
+#[cfg(any(test, feature = "test-support", feature = "test-seams"))]
 pub mod stand_in;
 pub(crate) mod writer;
 
