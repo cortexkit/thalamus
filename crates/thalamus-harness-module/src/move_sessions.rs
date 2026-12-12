@@ -297,6 +297,18 @@ pub(crate) const TABLES: &[(&str, Treatment, SnapshotTreatment)] =
             NotMoved("open grants against the source module's routing identity"),
             Local,
         ),
+        // The source module releases its own budget holds and keeps the facts of the
+        // steps it sent under them. A run on the target places and prices its own.
+        (
+            "harness_runner_budget_release",
+            NotMoved("pending releases of the source module's budget holds"),
+            Local,
+        ),
+        (
+            "harness_runner_held_step",
+            NotMoved("step facts under the source module's budget holds"),
+            Local,
+        ),
         // This Stop still names a live process in the source module's containment.
         // Moving its terminal run must not strand the outstanding native interrupt.
         (
