@@ -1,7 +1,8 @@
 //! `session.promote` (llm-runner `send_promote`, §9.24) on the OpenCode 2 stand-in host:
 //! a queued delivery-list send joins the running turn as a steer, and every other send
 //! is answered as the contract says for its state, durably and without sending twice.
-use crate::runner::tests::{fixture, owner, send, Fixture};
+use crate::runner::stand_in::{fixture, owner, Fixture};
+use crate::runner::tests::send;
 use crate::runner::{stand_in::binding_as, Binding, RunRecord, SendRecord, SendState};
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;

@@ -282,6 +282,8 @@ fn head_plan(template: &cortexkit_role_llm_runner::delivery_order::Template) -> 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_head_exports_for_broca() {
+    // Exports go to the shared test folder only with the runner test seams switched on.
+    thalamus_harness_runner::test_seams::switch_on();
     let rig = Rig::start("real-opencode2-export").await;
     let session = "ses_exportforbroca01";
     let binding = rig.binding(session);

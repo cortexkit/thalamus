@@ -5,7 +5,8 @@
 //! run of its own, and only what the next server can't account for gets an unknown
 //! outcome. The OpenCode 2 stand-in plays both servers: its rows are the shared history,
 //! its inbox the shared inbox.
-use crate::runner::tests::{fixture, owner, send, Fixture};
+use crate::runner::stand_in::{fixture, owner, Fixture};
+use crate::runner::tests::send;
 use crate::runner::{
     held_ends::{HeldHost, NextHost, PromptDisposition},
     stand_in::StandInHost,

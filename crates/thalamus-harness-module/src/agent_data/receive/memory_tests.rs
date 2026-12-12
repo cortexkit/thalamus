@@ -107,11 +107,17 @@ fn receive_peak_is_bounded_and_preserves_native_bytes_and_cursors() {
         "opencode-snapshot",
         "claude-appends",
     ] {
+        // This test's own name, from where the file is included (the crate name dropped).
+        let name = format!(
+            "{}::receive_peak_is_bounded_and_preserves_native_bytes_and_cursors",
+            module_path!().split_once("::").unwrap().1
+        );
         let measure = |count| {
             let output = Command::new(std::env::current_exe().unwrap())
-                .args(["--exact", "agent_data::receive::memory_tests::receive_peak_is_bounded_and_preserves_native_bytes_and_cursors", "--nocapture"])
+                .args(["--exact", name.as_str(), "--nocapture"])
                 .env(CASE, format!("{mode}:{count}"))
-                .output().unwrap();
+                .output()
+                .unwrap();
             let out = String::from_utf8_lossy(&output.stdout);
             assert!(
                 output.status.success(),

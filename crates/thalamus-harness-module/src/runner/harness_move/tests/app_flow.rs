@@ -224,6 +224,8 @@ async fn app_harness_move_freeze_drains_already_accepted_sends() {
 
 #[tokio::test]
 async fn app_harness_move_broca_seals_and_aborts_across_restart() {
+    // Exports go to the shared test folder only with the runner test seams switched on.
+    thalamus_harness_runner::test_seams::switch_on();
     let (mut f, owner, mut request) = app_source(false).await;
     seed_broca_source_numbers(&f, &request.session_ref, 0);
     request.to = broca::HARNESS.into();

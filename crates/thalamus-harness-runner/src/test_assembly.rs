@@ -50,8 +50,51 @@ pub const TEST_MOVE_FALLBACKS: MoveFallbacks = MoveFallbacks {
 fn unavailable(what: &str) -> ! {
     panic!(
         "{what} reads a host's native store, which the runner crate's tests can't reach; \
-         a test that needs it belongs in the harness module"
+         a test that needs it belongs in the harness module, and one there that drives a \
+         stand-in runner calls use_module_assembly first"
     )
+}
+
+/// The harness module's real adapters, for its tests that build runners through this
+/// module (the stand-in host's fixtures do). Before the runner had its own crate those
+/// fixtures always had them; a module test that reads a host's native store through a
+/// stand-in runner installs them with [`use_module_assembly`].
+#[cfg(feature = "test-seams")]
+pub struct ModuleAssembly {
+    pub adapters: &'static dyn ContentAdapters,
+    pub move_hosts: fn(&BTreeMap<String, Arc<dyn Host>>) -> Box<dyn MoveHosts>,
+    pub fallbacks: MoveFallbacks,
+}
+
+#[cfg(feature = "test-seams")]
+static MODULE: std::sync::OnceLock<ModuleAssembly> = std::sync::OnceLock::new();
+
+/// Build every later runner and store of this process with the module's `assembly`. The
+/// first call wins, and nothing turns it off, as when every fixture had them.
+#[cfg(feature = "test-seams")]
+pub fn use_module_assembly(assembly: ModuleAssembly) {
+    let _ = MODULE.set(assembly);
+}
+
+/// The adapters, move hosts and fallback versions a runner built here gets: the module's
+/// once installed, the stand-ins otherwise.
+fn parts(
+    hosts: &BTreeMap<String, Arc<dyn Host>>,
+) -> (
+    &'static dyn ContentAdapters,
+    Box<dyn MoveHosts>,
+    MoveFallbacks,
+) {
+    #[cfg(feature = "test-seams")]
+    if let Some(module) = MODULE.get() {
+        return (
+            module.adapters,
+            (module.move_hosts)(hosts),
+            module.fallbacks,
+        );
+    }
+    let _ = hosts;
+    (&TEST_ADAPTERS, Box::new(TestMoveHosts), TEST_MOVE_FALLBACKS)
 }
 
 /// Content adapters for the runner crate's tests: none of them reaches a host.
@@ -241,7 +284,7 @@ pub trait StoreAssembly: Sized {
 impl StoreAssembly for Store {
     #[track_caller]
     fn open(store: Arc<SqliteStore>) -> Result<Self, crate::Error> {
-        Self::open_with_adapters(store, &TEST_ADAPTERS)
+        Self::open_with_adapters(store, parts(&BTreeMap::new()).0)
     }
 }
 
@@ -301,6 +344,7 @@ impl RunnerAssembly for Runner {
         plans: Option<Arc<dyn Provider>>,
         clock: Clock,
     ) -> Result<Arc<Self>, crate::Error> {
+        let (adapters, move_hosts, fallbacks) = parts(&hosts);
         Self::build(
             store,
             high_water,
@@ -309,9 +353,9 @@ impl RunnerAssembly for Runner {
             plans,
             clock,
             Default::default(),
-            &TEST_ADAPTERS,
-            Box::new(TestMoveHosts),
-            TEST_MOVE_FALLBACKS,
+            adapters,
+            move_hosts,
+            fallbacks,
         )
     }
 
@@ -323,6 +367,7 @@ impl RunnerAssembly for Runner {
         plans: Option<Arc<dyn Provider>>,
         upgrade: Arc<crate::runner::daemon_upgrade::Upgrade>,
     ) -> Result<Arc<Self>, crate::Error> {
+        let (adapters, move_hosts, fallbacks) = parts(&hosts);
         Self::build(
             store,
             high_water,
@@ -331,9 +376,9 @@ impl RunnerAssembly for Runner {
             plans,
             Arc::new(|| crate::now().0),
             upgrade,
-            &TEST_ADAPTERS,
-            Box::new(TestMoveHosts),
-            TEST_MOVE_FALLBACKS,
+            adapters,
+            move_hosts,
+            fallbacks,
         )
     }
 }

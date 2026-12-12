@@ -33,6 +33,8 @@ async fn export(
     runner: &crate::runner::Runner,
     binding: &crate::runner::Binding,
 ) -> Result<Value, crate::runner::Refusal> {
+    // Exports go to the shared test folder only with the runner test seams switched on.
+    thalamus_harness_runner::test_seams::switch_on();
     let params = json!({"session_ref": binding.session_ref().unwrap()});
     call_as(runner, binding, SESSION_EXPORT, params).await
 }

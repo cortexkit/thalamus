@@ -8,6 +8,7 @@ use std::sync::atomic::Ordering;
 
 #[tokio::test]
 async fn import_view_pi_start_gates_sends_and_applies_the_cut_before_adoption() {
+    crate::runner_assembly::use_for_stand_in();
     let chat = InstalledChat::new(PI);
     chat.f
         .host

@@ -3,7 +3,7 @@ use serde_json::json;
 
 #[tokio::test]
 async fn health_reports_live_routing_relay_counters_without_changing_readiness() {
-    let f = crate::runner::tests::fixture();
+    let f = crate::runner::stand_in::fixture();
     let health = crate::health::Health::default();
     health.runner(&f.runner);
     let before = health.report();

@@ -2975,6 +2975,8 @@ async fn follow_again(rig: &Rig, reference: &str) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs Claude Code 2.1.332 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
 async fn real_claude_code_pre_deploy_history_moves_to_provider_ids_in_one_write() {
+    // It interrupts a rewrite through the runner test seam that waits for this switch.
+    thalamus_harness_runner::test_seams::switch_on();
     use super::lineage::{RewriteStep, INTERRUPT_REWRITE, REWRITE_STEPS};
     let mut rig = Rig::start("real-claude-code-pre-deploy").await;
     let binding = rig.binding("cc-pre-deploy");

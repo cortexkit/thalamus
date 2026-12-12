@@ -1480,6 +1480,8 @@ async fn a_prefix_rewrite_cuts_a_long_line_without_reading_kept_bodies() {
 
 #[tokio::test]
 async fn a_prefix_rewrite_failure_after_intake_rolls_back_the_whole_session() {
+    // It interrupts a rewrite through the runner test seam that waits for this switch.
+    thalamus_harness_runner::test_seams::switch_on();
     use crate::runner::lineage::{RewriteStep, INTERRUPT_REWRITE};
     let rig = Rig::named("prefix-rollback").await;
     let _journal = running_on_a_journal(&rig).await;

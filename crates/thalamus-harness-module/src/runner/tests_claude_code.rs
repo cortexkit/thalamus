@@ -3422,6 +3422,8 @@ async fn everything_read(rig: &Rig, runs: &[&str]) -> Value {
 /// twice and no spend counted again; a restart after it changes nothing.
 #[tokio::test]
 async fn a_pre_deploy_history_moves_to_provider_ids_in_one_write() {
+    // It interrupts a rewrite through the runner test seam that waits for this switch.
+    thalamus_harness_runner::test_seams::switch_on();
     use super::lineage::{RewriteStep, INTERRUPT_REWRITE, REWRITE_STEPS};
     let (text, first, second) = pre_deploy_fixture();
     let mut rig = Rig::named(&text, Some("pre-deploy-upgrade")).await;

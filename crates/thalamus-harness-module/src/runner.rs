@@ -2,6 +2,29 @@
 //! module's real hosts, which stay in the module because they need those hosts.
 pub use thalamus_harness_runner::runner::*;
 
+/// The runner's stand-in host, whose fixtures here build their runners with the module's
+/// real content adapters and move hosts, as they did before the runner had its own crate
+/// ([`crate::runner_assembly::use_for_stand_in`]).
+#[cfg(test)]
+pub(crate) mod stand_in {
+    pub(crate) use thalamus_harness_runner::runner::stand_in::*;
+
+    pub(crate) fn fixture() -> Fixture {
+        crate::runner_assembly::use_for_stand_in();
+        thalamus_harness_runner::runner::stand_in::fixture()
+    }
+
+    pub(crate) fn fixture_for(harness: &'static str) -> Fixture {
+        crate::runner_assembly::use_for_stand_in();
+        thalamus_harness_runner::runner::stand_in::fixture_for(harness)
+    }
+
+    pub(crate) fn fixture_for_harness_move(harness: &'static str, target: &'static str) -> Fixture {
+        crate::runner_assembly::use_for_stand_in();
+        thalamus_harness_runner::runner::stand_in::fixture_for_harness_move(harness, target)
+    }
+}
+
 // The imports the runner's own module had, which the tests below take through `use super::*`.
 #[cfg(test)]
 #[allow(unused_imports)]

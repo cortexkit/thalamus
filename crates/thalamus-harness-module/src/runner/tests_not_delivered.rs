@@ -3,7 +3,8 @@
 //! counts the prompts it received: after the failure, later passes, a host restart and a
 //! module restart, it has received each prompt exactly once, or never with its send
 //! reading `not_delivered`. Never twice. What the runner can't prove stays `unknown`.
-use crate::runner::tests::{fixture, owner, send, Fixture};
+use crate::runner::stand_in::{fixture, owner, Fixture};
+use crate::runner::tests::send;
 use crate::runner::{store::Retired, SendRecord, DELIVERY_RECONCILE_WAIT_MS};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;

@@ -73,6 +73,21 @@ impl PiJournalFile for PiJournalReader {
     }
 }
 
+/// Give the stand-in runners the runner crate's test fixtures build in this test process
+/// the module's real adapters and move hosts, as they had before the runner had its own
+/// crate. A module test that drives a stand-in runner whose sessions are read from a
+/// host's native store calls this first.
+#[cfg(test)]
+pub(crate) fn use_for_stand_in() {
+    thalamus_harness_runner::test_assembly::use_module_assembly(
+        thalamus_harness_runner::test_assembly::ModuleAssembly {
+            adapters: &ADAPTERS,
+            move_hosts: |hosts| Box::new(move_hosts::Adapters::from_hosts(hosts)),
+            fallbacks: move_fallbacks(),
+        },
+    );
+}
+
 #[cfg(test)]
 pub(crate) fn test_move_hosts() -> &'static dyn crate::runner::move_hosts::MoveHosts {
     static MOVE_HOSTS: move_hosts::Adapters = move_hosts::Adapters::without_opencode2();

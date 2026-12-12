@@ -14,6 +14,8 @@ use thalamus_harness::ledger::{HoldLimit, Ledger};
 #[path = "../../thalamus-harness-module/tests/support/scratch.rs"]
 pub mod scratch;
 
+// Reads the payer store through a runner test seam, so only a test-seams build has it.
+#[cfg(any(test, feature = "test-seams"))]
 pub mod payer_refusal;
 
 /// A store and delivery ledger at `path`, opened as the module's start opens them: with

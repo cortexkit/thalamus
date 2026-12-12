@@ -291,6 +291,8 @@ async fn page_session_with_ids(runner_entries: bool, nonlexical: bool) -> (Rig, 
 
 #[tokio::test]
 async fn a_number_fill_step_uses_one_list_request_and_no_by_id_reads() {
+    // The rig reads its pages through the OpenCode 2 content adapter.
+    crate::runner_assembly::use_for_stand_in();
     let (rig, server, cut) = fill_with(Reply::Exact).await;
     {
         let calls = server.calls.lock().unwrap();
@@ -309,6 +311,8 @@ async fn a_number_fill_step_uses_one_list_request_and_no_by_id_reads() {
 
 #[tokio::test]
 async fn a_short_number_fill_page_continues_after_its_last_message() {
+    // The rig reads its pages through the OpenCode 2 content adapter.
+    crate::runner_assembly::use_for_stand_in();
     let (rig, server, cut) = fill_with(Reply::Short).await;
     {
         let calls = server.calls.lock().unwrap();
@@ -338,36 +342,50 @@ async fn falls_back(reply: Reply, missing: usize) {
 
 #[tokio::test]
 async fn a_wrong_id_number_fill_page_falls_back_and_counts() {
+    // The rig reads its pages through the OpenCode 2 content adapter.
+    crate::runner_assembly::use_for_stand_in();
     falls_back(Reply::WrongId, 63).await;
 }
 
 #[tokio::test]
 async fn a_refused_number_fill_cursor_falls_back_and_counts() {
+    // The rig reads its pages through the OpenCode 2 content adapter.
+    crate::runner_assembly::use_for_stand_in();
     falls_back(Reply::RefusedCursor, 64).await;
 }
 
 #[tokio::test]
 async fn a_number_fill_page_error_falls_back_and_counts() {
+    // The rig reads its pages through the OpenCode 2 content adapter.
+    crate::runner_assembly::use_for_stand_in();
     falls_back(Reply::Error, 64).await;
 }
 
 #[tokio::test]
 async fn an_empty_number_fill_page_falls_back_and_counts() {
+    // The rig reads its pages through the OpenCode 2 content adapter.
+    crate::runner_assembly::use_for_stand_in();
     falls_back(Reply::Empty, 64).await;
 }
 
 #[tokio::test]
 async fn an_extra_number_fill_page_message_falls_back_and_counts() {
+    // The rig reads its pages through the OpenCode 2 content adapter.
+    crate::runner_assembly::use_for_stand_in();
     falls_back(Reply::Extra, 64).await;
 }
 
 #[tokio::test]
 async fn a_bad_continuation_reads_only_the_number_fill_ids_still_missing() {
+    // The rig reads its pages through the OpenCode 2 content adapter.
+    crate::runner_assembly::use_for_stand_in();
     falls_back(Reply::ShortThenWrongId, 57).await;
 }
 
 #[tokio::test]
 async fn number_fill_pages_do_not_bypass_the_intake_digest() {
+    // The rig reads its pages through the OpenCode 2 content adapter.
+    crate::runner_assembly::use_for_stand_in();
     let (rig, cut) = page_session(false).await;
     let _server = Server::install(&rig, Reply::ChangedBody).await;
     let lineage = rig.runner.session(&rig.key).unwrap().unwrap().lineage;
@@ -390,6 +408,8 @@ async fn number_fill_pages_do_not_bypass_the_intake_digest() {
 /// seconds, as it does for a host that can't be read just now.
 #[tokio::test]
 async fn a_message_changed_in_the_host_store_makes_its_stretch_unknown() {
+    // The rig reads its pages through the OpenCode 2 content adapter.
+    crate::runner_assembly::use_for_stand_in();
     let (rig, cut) = page_session(false).await;
     let _server = Server::install(&rig, Reply::ChangedBody).await;
     rig.runner.number_fills().gate.allow(None);
@@ -423,6 +443,8 @@ async fn a_message_changed_in_the_host_store_makes_its_stretch_unknown() {
 
 #[tokio::test]
 async fn number_fill_pages_skip_runner_written_ordinals_and_anchor_on_a_host() {
+    // The rig reads its pages through the OpenCode 2 content adapter.
+    crate::runner_assembly::use_for_stand_in();
     let (rig, cut) = page_session(true).await;
     let lineage = rig.runner.session(&rig.key).unwrap().unwrap().lineage;
     let indexed = rig
@@ -502,6 +524,8 @@ fn interleaved_rows(rig: &Rig, cut: u64) -> Vec<Value> {
 
 #[tokio::test]
 async fn interleaved_host_control_rows_fill_without_fallbacks_or_by_id_reads() {
+    // The rig reads its pages through the OpenCode 2 content adapter.
+    crate::runner_assembly::use_for_stand_in();
     let (rig, cut) = page_session(false).await;
     let server = Server::install_rows(&rig, Reply::Exact, interleaved_rows(&rig, cut)).await;
     rig.runner.number_fills().gate.allow(None);
@@ -541,6 +565,8 @@ async fn interleaved_host_control_rows_fill_without_fallbacks_or_by_id_reads() {
 
 #[tokio::test]
 async fn a_number_fill_page_continues_after_its_last_host_only_row() {
+    // The rig reads its pages through the OpenCode 2 content adapter.
+    crate::runner_assembly::use_for_stand_in();
     let (rig, cut) = page_session(false).await;
     let server =
         Server::install_rows(&rig, Reply::ThroughControl, interleaved_rows(&rig, cut)).await;
@@ -563,6 +589,8 @@ async fn a_number_fill_page_continues_after_its_last_host_only_row() {
 
 #[tokio::test]
 async fn number_fill_pages_follow_seq_not_lexical_message_ids() {
+    // The rig reads its pages through the OpenCode 2 content adapter.
+    crate::runner_assembly::use_for_stand_in();
     let (rig, cut) = page_session_with_ids(false, true).await;
     let server = Server::install(&rig, Reply::Exact).await;
     rig.runner.number_fills().gate.allow(None);
@@ -583,6 +611,8 @@ async fn number_fill_pages_follow_seq_not_lexical_message_ids() {
 
 #[tokio::test]
 async fn a_number_fill_page_with_no_wanted_ids_falls_back_with_no_progress_reason() {
+    // The rig reads its pages through the OpenCode 2 content adapter.
+    crate::runner_assembly::use_for_stand_in();
     let (rig, _server, _) = fill_with(Reply::NoProgress).await;
     assert_eq!(rig.runner.number_fill_page_fallbacks(), 1);
     let reasons = rig
@@ -601,6 +631,8 @@ async fn a_number_fill_page_with_no_wanted_ids_falls_back_with_no_progress_reaso
 
 #[tokio::test]
 async fn wanted_ids_in_another_order_fall_back_with_the_index_order_reason() {
+    // The rig reads its pages through the OpenCode 2 content adapter.
+    crate::runner_assembly::use_for_stand_in();
     let (rig, _server, _) = fill_with(Reply::ReorderedWanted).await;
     assert_eq!(rig.runner.number_fill_page_fallbacks(), 1);
     let reasons = rig
@@ -626,6 +658,8 @@ async fn wanted_ids_in_another_order_fall_back_with_the_index_order_reason() {
 
 #[tokio::test]
 async fn a_wanted_row_missing_from_the_host_still_returns_content_missing() {
+    // The rig reads its pages through the OpenCode 2 content adapter.
+    crate::runner_assembly::use_for_stand_in();
     let (rig, cut) = page_session(false).await;
     let _server = Server::install(&rig, Reply::MissingWanted).await;
     let lineage = rig.runner.session(&rig.key).unwrap().unwrap().lineage;
@@ -719,6 +753,8 @@ async fn replay_once(rig: &Rig) -> Result<Vec<Value>, crate::Error> {
 
 #[tokio::test]
 async fn subscribe_replay_pages_skip_short_gaps_without_changing_frames() {
+    // The rig reads its pages through the OpenCode 2 content adapter.
+    crate::runner_assembly::use_for_stand_in();
     let (rig, expected) = replay_page(40, 2).await;
     let server = Server::install(&rig, Reply::Exact).await;
     assert_eq!(replay_once(&rig).await.unwrap(), expected);
@@ -733,6 +769,8 @@ async fn subscribe_replay_pages_skip_short_gaps_without_changing_frames() {
 
 #[tokio::test]
 async fn subscribe_replay_pages_fall_back_across_a_large_gap_without_changing_frames() {
+    // The rig reads its pages through the OpenCode 2 content adapter.
+    crate::runner_assembly::use_for_stand_in();
     let (rig, expected) = replay_page(2, 150).await;
     let server = Server::install(&rig, Reply::Exact).await;
     assert_eq!(replay_once(&rig).await.unwrap(), expected);
@@ -744,6 +782,8 @@ async fn subscribe_replay_pages_fall_back_across_a_large_gap_without_changing_fr
 
 #[tokio::test]
 async fn subscribe_replay_pages_reuse_digest_checked_cached_bodies() {
+    // The rig reads its pages through the OpenCode 2 content adapter.
+    crate::runner_assembly::use_for_stand_in();
     let (rig, expected) = replay_page(8, 2).await;
     let server = Server::install(&rig, Reply::Exact).await;
     assert_eq!(replay_once(&rig).await.unwrap(), expected);
@@ -757,6 +797,8 @@ async fn subscribe_replay_pages_reuse_digest_checked_cached_bodies() {
 
 #[tokio::test]
 async fn subscribe_replay_pages_refuse_changed_tool_bodies() {
+    // The rig reads its pages through the OpenCode 2 content adapter.
+    crate::runner_assembly::use_for_stand_in();
     let (rig, _) = replay_page(8, 2).await;
     let server = Server::install(&rig, Reply::ChangedBody).await;
     let error = replay_once(&rig).await.unwrap_err().to_string();

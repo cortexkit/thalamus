@@ -9,6 +9,7 @@ use std::sync::Arc;
 
 #[tokio::test]
 async fn harness_move_reads_during_computer_move_freeze() {
+    crate::runner_assembly::use_for_stand_in();
     let (f, binding, reference) = idle_export().await;
     let _producer = stream(&f, &Arc::new(StandInDoor::new()), &reference).await;
     let selection = json!({"from_ordinal":1,"limit":2});
@@ -33,6 +34,7 @@ async fn harness_move_reads_during_computer_move_freeze() {
 
 #[tokio::test]
 async fn prepared_freeze_survives_restart_replays_and_abort_reopens() {
+    crate::runner_assembly::use_for_stand_in();
     let (mut f, binding, reference) = idle_export().await;
     let door = Arc::new(StandInDoor::new());
     let producer = stream(&f, &door, &reference).await;
