@@ -675,16 +675,22 @@ pub(super) const OPERATOR_FAULTS: &[&str] = &[
 /// `transient`, which they do (llm-runner §9.5.1). Unless the host gave a more specific
 /// detail, `detail.host_error` names the host's code.
 pub(super) fn launch_refusal(reply: Value, offered: &[(String, Vec<String>)]) -> Refusal {
-    if crate::opencode2::machine_config::is_refusal(&reply) {
-        return Refusal::new(
-            errors::HOST_UNAVAILABLE,
-            reply["message"]
-                .as_str()
-                .expect("machine configuration refusal has a message"),
-            Some(reply["detail"].clone()),
-        );
-    }
     let error = reply["error"].as_str().unwrap_or_default().to_owned();
+    // An operator fault the host explained for a person, with its own message and a
+    // `detail` naming the `reason` (machine-wide OpenCode configuration, say), keeps both,
+    // so the refusal says exactly what to fix.
+    if OPERATOR_FAULTS.contains(&error.as_str()) && reply["detail"]["reason"].is_string() {
+        if let Some(message) = reply["message"]
+            .as_str()
+            .filter(|message| !message.trim().is_empty())
+        {
+            return Refusal::new(
+                errors::HOST_UNAVAILABLE,
+                message,
+                Some(reply["detail"].clone()),
+            );
+        }
+    }
     let with_host_message = |summary: &str| match reply["message"].as_str() {
         Some(message) if !message.trim().is_empty() => format!("{summary}: {message}"),
         _ => summary.to_owned(),
