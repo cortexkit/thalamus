@@ -101,6 +101,14 @@ The module:
   and whether its provider checks earlier reasoning against everything sent before it,
   so that reasoning must be left out once that earlier part changes.
 
+Spending limits join routing, the runner and the Spending Tracker's `budget/v1` service.
+Routing can attach a budget hold to a pay-per-use run, and the runner checks later main
+steps before they go out. A denied step
+[pauses the run](docs/harness-llm-runner.md#runs-paused-at-a-spending-limit) instead of
+ending it. An allowance uses ordinary restart recovery, and the run's end releases the
+hold. Claude Code's gateway makes the last check before forwarding. A matched held
+step's payer row stores the hold's `admission_id` for spend matching.
+
 For a Pi head, it also asks Prefrontal core for the head's plan when the head attaches
 (`runner_head.attach`). Flags, configuration and health are in the
 [module surface](docs/module-surface.md).
@@ -542,6 +550,9 @@ the [data model](docs/data-model.md) and [deploy and roll back](docs/deploy-and-
 - **Named refusal.** A role refusal carries a code and can name the field or subject it
   concerns. A refused session start does not admit a session or send, but can have
   contacted the host or a plan provider before the refusal.
+- **A spending limit pauses the step's run.** Routing's `spend_limit_reached`, or the
+  budget owner's `refuse` or `pending`, stops the main step before sending or billing.
+  The run stays open as `paused` with reason `spend_limit`.
 - **Uncertainty is never resent.** A delivery whose landing can't be established is
   `outcome_unknown`. Host history can prove it landed; confirmed host exit and no
   matching history after the recorded anchor can prove it was not sent. Receipts only
