@@ -284,6 +284,48 @@ async fn a_plan_view_without_a_recorded_model_estimates_offered_tools() {
 }
 
 #[tokio::test]
+async fn between_runs_the_head_selection_names_the_model_before_the_launch_model() {
+    // A head launched on one model and switched to another still reports its launch
+    // model as the host's model; sizing between runs follows the switch.
+    let f = in_place();
+    started(&f, worker_plan()).await;
+    let mut session = f.runner.session(&key()).unwrap().unwrap();
+    session.host_model = Some(crate::management::OpenModel {
+        provider: "anthropic".into(),
+        id: "claude-fable-5-2".into(),
+    });
+    f.runner
+        .store
+        .write(&key(), |tx| tx.put_session(&session, 1_000_000))
+        .unwrap();
+    assert_eq!(
+        f.runner.request_model(&key(), &session).unwrap(),
+        Some(cortexkit_role_compaction::setup::ModelRef::new(
+            "anthropic",
+            "claude-fable-5-2"
+        )),
+        "with no switch recorded, the host's model"
+    );
+    session.head_selection.current = Some(super::head_selection::Choice {
+        provider: "google".into(),
+        model: "antigravity-gemini-4-neon".into(),
+        variant: Some("xhigh".into()),
+        at_ms: 1,
+    });
+    f.runner
+        .store
+        .write(&key(), |tx| tx.put_session(&session, 1_000_000))
+        .unwrap();
+    let mut expected =
+        cortexkit_role_compaction::setup::ModelRef::new("google", "antigravity-gemini-4-neon");
+    expected.variant = Some("xhigh".into());
+    assert_eq!(
+        f.runner.request_model(&key(), &session).unwrap(),
+        Some(expected)
+    );
+}
+
+#[tokio::test]
 async fn plan_tool_counts_use_the_live_runs_model_before_the_hosts_model() {
     let f = in_place();
     f.call(

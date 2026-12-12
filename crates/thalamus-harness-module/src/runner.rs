@@ -3464,8 +3464,9 @@ impl Runner {
         }
     }
 
-    /// The model the oldest live run uses, falling back to the host and launch models
-    /// when that run records none. Reads and request sizing share this choice.
+    /// The model the oldest live run uses. With no live run, or one that records no model,
+    /// the session's head selection (the model its next run starts under), then the host
+    /// and launch models. Reads and request sizing share this choice.
     fn request_model(
         &self,
         session_ref: &str,
@@ -3489,6 +3490,18 @@ impl Runner {
                 let mut reference = ModelRef::new(model.provider, model.model);
                 reference.variant = model.variant;
                 reference
+            })
+            // Between runs, a head that switched models still reports the model it
+            // launched with as its host model, so the selection comes first: it is the
+            // model the next run starts under, and compaction notices sent between runs
+            // must describe that model's window, not the launch model's.
+            .or_else(|| {
+                session.head_selection.current.as_ref().map(|choice| {
+                    let mut reference =
+                        ModelRef::new(choice.provider.clone(), choice.model.clone());
+                    reference.variant = choice.variant.clone();
+                    reference
+                })
             })
             .or_else(|| {
                 session
