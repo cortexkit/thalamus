@@ -23,7 +23,10 @@ async fn budget_check_pi_main_uses_its_own_stored_usage_and_paused_side_answers(
     assert_eq!(verdict["est_cost_nanos"], 86_000);
     let mut side = request("title");
     side.as_object_mut().unwrap().remove("step");
-    assert_eq!(rig.ask(&side).await["refused"]["code"], "spend_limit");
+    assert_eq!(
+        rig.ask(&side).await["refused"]["routing_code"],
+        "spend_limit"
+    );
     assert_eq!(rig.stored().spend_checks.unwrap().ordinal, 2);
 }
 
@@ -244,7 +247,7 @@ fn refused() -> Value {
 }
 
 fn ended() -> Value {
-    json!({"choice":null,"refused":{"code":"run_ended"}})
+    json!({"choice":null,"refused":{"code":"account_selection_final","routing_code":"run_ended"}})
 }
 
 impl Rig {
@@ -263,7 +266,10 @@ impl Rig {
     async fn pause(&self) {
         self.first_step().await;
         *self.fake.verdict_reply.lock().unwrap() = Ok(pending());
-        assert_eq!(self.main("two").await["refused"]["code"], "spend_limit");
+        assert_eq!(
+            self.main("two").await["refused"]["routing_code"],
+            "spend_limit"
+        );
     }
 
     async fn continuation(&self) -> Value {
@@ -300,7 +306,7 @@ async fn budget_check_cached_answers_check_only_main_steps_and_pause_without_rou
         assert_eq!(rig.stored().spend_checks.unwrap().ordinal, 1);
         assert_eq!(rig.fake.budget_discoveries.load(SeqCst), 0);
         *rig.fake.verdict_reply.lock().unwrap() = Ok(pending());
-        let want = json!({"choice":null,"refused":{"code":"spend_limit","budget_verdict":"pending",
+        let want = json!({"choice":null,"refused":{"code":"account_selection_final","routing_code":"spend_limit","budget_verdict":"pending",
             "spend_limit":{"limit":pending()["limit"],"card_id":"card-a"}}});
         assert_eq!(rig.main("two").await, want);
         assert_eq!(rig.fake.account_requests().len(), routing_questions);
@@ -437,7 +443,7 @@ async fn budget_check_reselection_fences_the_old_reply_and_a_denial_on_b_wins() 
         release.send(()).unwrap();
         let old = stalled.await.unwrap();
         if deny_b {
-            assert_eq!(on_b["refused"]["code"], "spend_limit");
+            assert_eq!(on_b["refused"]["routing_code"], "spend_limit");
             assert!(on_b["choice"].is_null());
             assert_eq!(old, on_b);
             let state = rig.stored();
@@ -466,7 +472,7 @@ async fn budget_check_stale_routing_answer_does_not_replace_a_paused_hold() {
     rig.fake.account_asks(before + 1).await;
     *rig.fake.verdict_reply.lock().unwrap() = Ok(pending());
     let paused = rig.main("two").await;
-    assert_eq!(paused["refused"]["code"], "spend_limit");
+    assert_eq!(paused["refused"]["routing_code"], "spend_limit");
     select(&rig.fake, "b", Some("losing-hold"));
     unblock.notify_one();
     assert_eq!(stalled.await.unwrap(), paused);
@@ -527,7 +533,7 @@ async fn budget_check_a_slow_selection_shares_the_plugin_deadline_with_the_owner
     assert!(release.send(()).is_err());
     *rig.fake.verdict_reply.lock().unwrap() = Ok(pending());
     let paused = rig.main("two").await;
-    assert_eq!(paused["refused"]["code"], "spend_limit");
+    assert_eq!(paused["refused"]["routing_code"], "spend_limit");
     live["deadline_ms"] = json!(1);
     assert_eq!(rig.ask(&live).await, paused);
 }

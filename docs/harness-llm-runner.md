@@ -677,12 +677,13 @@ couldn't confirm that the successor turn started a model step.
 ## Auth-plugin account questions
 
 OpenCode 2 and Pi auth plugins ask their session's routing accessor with
-`accountFor({provider, modelId, warm_credential?, candidates?, hold_wait_max_s?, refusals?, waits_for_capacity?, waits_for_selection?, mode?})`.
+`accountFor({provider, modelId, warm_credential?, candidates?, hold_wait_max_s?, refusals?, waits_for_capacity?, waits_for_selection?, mode?, step?})`.
 The accessor relays these to the module's
 `/oc2/routing` or `/pi/routing` endpoint as
-`{op: "account_for", provider, model, warm_credential?, candidates?, hold_wait_max_s?, refusals?, waits_for_capacity?, waits_for_selection?, mode?}`
+`{op: "account_for", provider, model, warm_credential?, candidates?, hold_wait_max_s?, refusals?, waits_for_capacity?, waits_for_selection?, mode?, step?}`
 (OpenCode 2 also includes `session_id`; Pi uses its attached session scope).
-The accessor forwards `waits_for_selection: true` only with `refusals: true`.
+The accessor forwards `waits_for_selection: true` and `step: "main"` only with
+`refusals: true`.
 Both accessors also send `deadline_ms`, the plugin's own deadline for the ask (at most
 2 s). The module's routing budget is 300 ms shorter, down to zero, to leave time to
 return an answer before the plugin gives up on the ask.
@@ -750,6 +751,20 @@ its contract class and the text as its message:
 Auth plugins must keep emitting these exact messages until the runner recognizes their
 replacements. The same text with anything added or removed, or under another error type,
 is read as before.
+
+### Spending limits
+
+A run on a pay-per-use account can carry a spending hold, when the person set a limit
+for it. A plugin marks each ask for one of the run's own model steps with
+`step: "main"` (and `refusals: true`). It never marks a side request such as a title, a
+summary, a compaction call or a cache warm. Each marked ask of a run with a hold is checked against
+the limit before the step goes out. When a step is stopped, the plugin is told
+`{refused: {code: "account_selection_final", routing_code: "spend_limit", spend_limit}}`
+if the limit paused the run, or the same shape with `routing_code: "run_ended"` if the
+run already ended.
+The plugin sends and bills nothing and doesn't wait: the module resumes a paused run
+itself once the limit allows it. A plugin that reads only `code` stops as it does for
+any final refusal, so no plugin falls back to a login of its own for a stopped step.
 
 ### Sign-in a host can't hold
 

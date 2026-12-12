@@ -52,7 +52,7 @@ async fn spend_reask_losing_choices_only_finish_and_release_unheld_resources() {
     }}}));
     let refused = f.runner.route_account_reply(&session, &json!({"op":"account_for",
         "provider":"anthropic","model":"opus","request_id":"first-denied","step":"main","refusals":true})).await;
-    assert_eq!(refused["refused"]["code"], "spend_limit");
+    assert_eq!(refused["refused"]["routing_code"], "spend_limit");
     let run = f.runner.admitted_run(&session).unwrap().unwrap();
     let restart = run.restart.as_ref().unwrap();
     let id = &restart.reask.as_ref().unwrap().id;

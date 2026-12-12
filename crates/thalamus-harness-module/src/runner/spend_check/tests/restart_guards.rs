@@ -243,5 +243,8 @@ async fn budget_check_watcher_and_restart_leave_pause_and_pending_send_untouched
     );
     assert_eq!(rig.f.host.restart_offers.load(SeqCst), 0);
     assert!(rig.stored().is_spend_paused());
-    assert_eq!(rig.main("two").await["refused"]["code"], "spend_limit");
+    assert_eq!(
+        rig.main("two").await["refused"]["routing_code"],
+        "spend_limit"
+    );
 }

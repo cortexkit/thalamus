@@ -675,9 +675,13 @@ impl RoutingSpendDenial {
         })
     }
 
+    /// The refusal an auth plugin gets when routing's spending limit stops a step
+    /// ([`crate::runner::spend_check::PLUGIN_STOP_CODE`]). It carries the limit for a
+    /// plugin that shows it.
     pub(crate) fn refusal(&self) -> Value {
-        json!({"code": "spend_limit", "spend_limit": self.spend_limit,
-            "routing_code": cortexkit_role_budget::SPEND_LIMIT_REACHED})
+        json!({"code": crate::runner::spend_check::PLUGIN_STOP_CODE,
+            "routing_code": crate::runner::spend_check::SPEND_LIMIT_ROUTING_CODE,
+            "spend_limit": self.spend_limit})
     }
 }
 

@@ -9,8 +9,8 @@ fn deny_admission(fake: &Fake) {
 }
 
 fn denied() -> Value {
-    json!({"choice": null, "refused": {"code": "spend_limit",
-        "routing_code": "spend_limit_reached", "spend_limit": detail()}})
+    json!({"choice": null, "refused": {"code": "account_selection_final",
+        "routing_code": "spend_limit", "spend_limit": detail()}})
 }
 
 #[tokio::test]

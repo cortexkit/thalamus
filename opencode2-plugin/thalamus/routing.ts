@@ -36,7 +36,7 @@ const ROUTING = "/oc2/routing";
 // `account_selection_refused` (routing code `account_selection_unavailable`) with
 // `retry_after_secs`, and asks again after that long, instead of getting `null` and
 // sending on a login of its own.
-export type AccountRequest = { provider?: string; modelId?: string; hold_wait_max_s?: number; warm_credential?: string; candidates?: unknown; refusals?: boolean; waits_for_capacity?: boolean; waits_for_selection?: boolean; mode?: string };
+export type AccountRequest = { provider?: string; modelId?: string; hold_wait_max_s?: number; warm_credential?: string; candidates?: unknown; refusals?: boolean; waits_for_capacity?: boolean; waits_for_selection?: boolean; mode?: string; step?: string };
 // The handle the routing accessor answers for one session.
 export type RoutingHandle = {
   accountFor(request: AccountRequest | undefined, options?: { deadlineMs?: number; signal?: AbortSignal }): Promise<RoutingChoice | RoutingRefusal | null>;
@@ -254,6 +254,9 @@ export function installRouting(call: ModuleCall) {
           if (asks) body.refusals = true;
           if (request?.waits_for_capacity === true) body.waits_for_capacity = true;
           if (asks && request?.waits_for_selection === true) body.waits_for_selection = true;
+          // A main model step of the run, checked against its spending limits; a plugin marks
+          // only those, never titles, summaries or warms. `step` goes only with `refusals`.
+          if (asks && request?.step === "main") body.step = "main";
           // The module waits on routing a little less than this, so its answer, a
           // refusal to wait on included, reaches the plugin before the plugin gives up.
           const wait = deadline(options);

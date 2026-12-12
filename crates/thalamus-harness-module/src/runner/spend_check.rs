@@ -148,10 +148,23 @@ pub(super) enum BudgetDenial {
 
 impl VerdictPause {
     fn refusal(&self) -> Value {
-        json!({"code": "spend_limit", "spend_limit": self.spend_limit,
-            "budget_verdict": self.budget_verdict})
+        json!({"code": PLUGIN_STOP_CODE, "routing_code": SPEND_LIMIT_ROUTING_CODE,
+            "spend_limit": self.spend_limit, "budget_verdict": self.budget_verdict})
     }
 }
+
+/// The refusal code an auth plugin gets when the spending limits stop a step. Every
+/// released plugin already ends `account_selection_final` without a model call and without
+/// waiting, and drops the members it doesn't know, so a stopped step is never sent on the
+/// plugin's own login. `routing_code` says why: [`SPEND_LIMIT_ROUTING_CODE`] or
+/// [`RUN_ENDED_ROUTING_CODE`].
+pub(crate) const PLUGIN_STOP_CODE: &str = "account_selection_final";
+
+/// `routing_code` of a step paused at a spending limit.
+pub(crate) const SPEND_LIMIT_ROUTING_CODE: &str = "spend_limit";
+
+/// `routing_code` of a step whose run already ended.
+pub(crate) const RUN_ENDED_ROUTING_CODE: &str = "run_ended";
 
 pub(crate) enum Stop {
     RunEnded,
@@ -161,7 +174,9 @@ pub(crate) enum Stop {
 impl Stop {
     pub(crate) fn refusal(self) -> Value {
         match self {
-            Self::RunEnded => json!({"code": "run_ended"}),
+            Self::RunEnded => {
+                json!({"code": PLUGIN_STOP_CODE, "routing_code": RUN_ENDED_ROUTING_CODE})
+            }
             Self::Paused(refusal) => refusal,
         }
     }

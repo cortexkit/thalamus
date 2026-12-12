@@ -194,6 +194,21 @@ test("a plugin that waits for an answer says so, and is told when to ask again",
   assert.equal("waits_for_selection" in bodies[2]!, false);
 });
 
+test("a main step is marked for its spending check, and a stopped step comes back as final", async () => {
+  const bodies: Record<string, unknown>[] = [];
+  const refused = { code: "account_selection_final", routing_code: "spend_limit" };
+  installRouting(fake<ModuleCall>(async (_path: string, body: Record<string, unknown>) => { bodies.push(body); return { choice: null, refused }; }));
+  const handle = handleFor("ses_a");
+  const request = { provider: "anthropic", modelId: "m", refusals: true, step: "main" };
+  assert.deepEqual(await handle.accountFor(request, { deadlineMs: 1500 }), { refused });
+  assert.deepEqual(bodies[0], { session_id: "ses_a", op: "account_for", provider: "anthropic", model: "m", refusals: true, step: "main", deadline_ms: 1500 });
+  // The mark is ignored without `refusals: true`, and only the exact value "main" counts.
+  await handle.accountFor({ ...request, refusals: false });
+  assert.equal("step" in bodies[1]!, false);
+  await handle.accountFor({ ...request, step: "title" });
+  assert.equal("step" in bodies[2]!, false);
+});
+
 test("reports are numbered per session in the order they were made", async () => {
   const bodies: Record<string, unknown>[] = [];
   installRouting(fake<ModuleCall>(async (_path: string, body: Record<string, unknown>) => { bodies.push(body); return {}; }));

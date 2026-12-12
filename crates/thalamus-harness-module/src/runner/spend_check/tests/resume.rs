@@ -148,7 +148,10 @@ async fn spend_reask_changed_denial_fires_each_past_reset_once() {
     let rig = Rig::start(stand_in::owner(), false, true).await;
     rig.first_step().await;
     *rig.fake.verdict_reply.lock().unwrap() = Ok(past_reset());
-    assert_eq!(rig.main("two").await["refused"]["code"], "spend_limit");
+    assert_eq!(
+        rig.main("two").await["refused"]["routing_code"],
+        "spend_limit"
+    );
     let mut changed = past_reset();
     changed["card_id"] = json!("replacement-card");
     changed["limit"]["resets_at_ms"] = json!(18);
@@ -199,7 +202,10 @@ async fn spend_reask_continuation_keeps_its_form_and_only_skips_routing() {
     );
     let mut denied = request("change-account");
     denied["mode"] = json!("continue");
-    assert_eq!(rig.ask(&denied).await["refused"]["code"], "spend_limit");
+    assert_eq!(
+        rig.ask(&denied).await["refused"]["routing_code"],
+        "spend_limit"
+    );
     rig.f.clock.fetch_add(30_000, SeqCst);
     wake(&rig);
     rig.fake.account_asks(before_continuing + 2).await;
@@ -343,7 +349,10 @@ async fn spend_reask_late_cancelled_selection_replays_cleanup_after_restart() {
     let first_admission = rig.fake.account_requests()[0]["admission_id"].clone();
     *rig.fake.answer.lock().unwrap() =
         Err(json!({"code":"spend_limit_reached", "detail":{"limit":pending()["limit"]}}));
-    assert_eq!(rig.main("denied").await["refused"]["code"], "spend_limit");
+    assert_eq!(
+        rig.main("denied").await["refused"]["routing_code"],
+        "spend_limit"
+    );
     let stalled = Arc::new(tokio::sync::Notify::new());
     *rig.fake.account_release.lock().unwrap() = Some(stalled.clone());
     rig.f.clock.fetch_add(30_000, SeqCst);
@@ -396,7 +405,10 @@ async fn spend_reask_late_retired_selection_finishes_unscoped_but_releases_scope
     let relay = durable_relay(&rig, false);
     *rig.fake.answer.lock().unwrap() =
         Err(json!({"code":"spend_limit_reached", "detail":{"limit":pending()["limit"]}}));
-    assert_eq!(rig.main("denied").await["refused"]["code"], "spend_limit");
+    assert_eq!(
+        rig.main("denied").await["refused"]["routing_code"],
+        "spend_limit"
+    );
     let stalled = Arc::new(tokio::sync::Notify::new());
     *rig.fake.account_release.lock().unwrap() = Some(stalled.clone());
     rig.f.clock.fetch_add(30_000, SeqCst);
