@@ -1037,7 +1037,10 @@ async fn resume_cut_step(name: &str, with_compaction: bool) {
                     .contains("Continue from where you left off.")),
         "{read}"
     );
-    if matches!(super::real_claude_version(), "2.1.337" | "2.1.341") {
+    if matches!(
+        super::real_claude_version(),
+        "2.1.337" | "2.1.341" | "2.1.346"
+    ) {
         use crate::claude_code::journal::{restart_continuation::CONTINUE, Journal};
         use crate::runner::store::harness_content::ContentLocator;
         let rows = super::session_rows(&rig, &binding);

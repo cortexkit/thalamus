@@ -1420,7 +1420,7 @@ async fn real_claude_code_without_a_compaction_provider_forwards_as_before() {
         "2.1.330" => include_str!("uncompacted-requests-2.1.330.json").into(),
         "2.1.331" => include_str!("uncompacted-requests-2.1.331.json").into(),
         "2.1.332" => include_str!("uncompacted-requests-2.1.332.json").into(),
-        // The billing line's cc_version value is the only byte change between captures.
+        // Up to 2.1.341, only the billing line's cc_version changes between captures.
         "2.1.335" => include_str!("uncompacted-requests-2.1.332.json")
             .replace("cc_version=2.1.332.32e;", "cc_version=2.1.335.5d0;")
             .into(),
@@ -1432,6 +1432,13 @@ async fn real_claude_code_without_a_compaction_provider_forwards_as_before() {
             .into(),
         "2.1.341" => include_str!("uncompacted-requests-2.1.332.json")
             .replace("cc_version=2.1.332.32e;", "cc_version=2.1.341.6f5;")
+            .into(),
+        "2.1.346" => include_str!("uncompacted-requests-2.1.332.json")
+            .replace("cc_version=2.1.332.32e;", "cc_version=2.1.346.b50;")
+            .replace(
+                r#"<claude-session>\\\"}"#,
+                r#"<claude-session>\\\",\\\"cc_entrypoint\\\":\\\"sdk-cli\\\"}"#,
+            )
             .into(),
         version => panic!("no request capture for {version}"),
     };

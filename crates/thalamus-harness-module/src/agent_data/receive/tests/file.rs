@@ -173,7 +173,7 @@ const CASES: [(super::super::Kind, &str, &str); 2] = [
 #[tokio::test]
 async fn file_move_activates_several_refs_with_exact_pending_state_bytes() {
     let kind = super::super::Kind::ClaudeCode;
-    let rig = FileCut::new(kind, "2.1.341", Some("2.1.341"), false).await;
+    let rig = FileCut::new(kind, "2.1.346", Some("2.1.346"), false).await;
     let door = Door::new(rig.door.clone());
     let (page, _) = door.read_cut(CUT, &rig.reference, 0).await.unwrap();
     let frames = crate::agent_streams::frame::Decoder::new(0)
@@ -282,7 +282,7 @@ async fn file_move_refuses_mismatched_and_unproven_pairs() {
             // A receiver whose own release supports no moves names the default release the
             // module would launch instead.
             let required = match (kind, receiver == old) {
-                (super::super::Kind::ClaudeCode, true) => "2.1.341",
+                (super::super::Kind::ClaudeCode, true) => "2.1.346",
                 (super::super::Kind::Pi, true) => "1.10.0",
                 _ => pin,
             };
@@ -340,6 +340,8 @@ async fn claude_move_formats_follow_the_receiver_without_allowing_cross_version_
         ("2.1.336", "2.1.337"),
         ("2.1.341", "2.1.337"),
         ("2.1.337", "2.1.341"),
+        ("2.1.346", "2.1.341"),
+        ("2.1.341", "2.1.346"),
     ] {
         let rig = FileCut::new(kind, writer, Some(receiver), false).await;
         let description = rig

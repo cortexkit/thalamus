@@ -24,10 +24,11 @@ async fn real_claude_code_upgrade_from_2_1_332_keeps_request_bytes_except_billin
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs Claude Code 2.1.341 or 2.1.337 in THALAMUS_CLAUDE_CODE_BIN and its rollback binary in THALAMUS_CC_MID_TURN_RESUME_BIN"]
-async fn real_claude_code_upgrade_and_rollback_keep_request_bytes_except_billing_stamp() {
+#[ignore = "needs Claude Code 2.1.346, 2.1.341 or 2.1.337 in THALAMUS_CLAUDE_CODE_BIN and its rollback binary in THALAMUS_CC_MID_TURN_RESUME_BIN"]
+async fn real_claude_code_upgrade_and_rollback_keep_cached_prefix_bytes() {
     let new_version = real_claude_version();
     let old_version = match new_version {
+        "2.1.346" => "2.1.341",
         "2.1.341" => "2.1.337",
         "2.1.337" => "2.1.336",
         _ => return,
@@ -44,12 +45,35 @@ async fn real_claude_code_upgrade_and_rollback_keep_request_bytes_except_billing
             control_seed == cross_version_seed,
             "the two seed runs sent different bytes on {writer_version}"
         );
+        let control = without_entrypoint_metadata(&control, writer_version);
+        let cross_version = without_entrypoint_metadata(&cross_version, reader_version);
         assert_eq!(
-            without_billing_stamp(&control, writer_version),
-            without_billing_stamp(&cross_version, reader_version),
-            "{writer_version} → {reader_version} changed other provider request bytes"
+            without_billing_stamp(control.as_bytes(), writer_version),
+            without_billing_stamp(cross_version.as_bytes(), reader_version),
+            "{writer_version} → {reader_version} changed bytes outside the billing stamp and entrypoint metadata"
         );
     }
+}
+
+/// Verify the entrypoint outside the cached prefix separately, then remove only its
+/// exact wire bytes for the comparison, without reserializing the request.
+fn without_entrypoint_metadata<'a>(body: &'a [u8], version: &str) -> std::borrow::Cow<'a, str> {
+    let parsed: Value = serde_json::from_slice(body).unwrap();
+    let user_id: Value =
+        serde_json::from_str(parsed["metadata"]["user_id"].as_str().unwrap()).unwrap();
+    let entrypoint = user_id.as_object().unwrap().get("cc_entrypoint");
+    let body = std::str::from_utf8(body).unwrap();
+    if version != "2.1.346" {
+        assert_eq!(entrypoint, None, "unexpected entrypoint on {version}");
+        return body.into();
+    }
+    assert_eq!(entrypoint, Some(&json!("sdk-cli")));
+    let tail = r#",\"cc_entrypoint\":\"sdk-cli\"}""#;
+    let (before, after) = body
+        .split_once(tail)
+        .expect("the entrypoint ends Claude Code's JSON-encoded user_id");
+    assert!(!after.contains(tail), "the entrypoint must occur only once");
+    format!("{before}}}\"{after}").into()
 }
 
 fn executable(env: &str, version: &str) -> PathBuf {
