@@ -971,7 +971,7 @@ impl Compaction {
             .provides(cortexkit_role_compaction::COMPACTION_HOST_FRAME_PROVIDES)
             .await
             .unwrap_or(false);
-        let list = super::SERVE_HOST_FRAME_LISTS
+        let list = super::serve_host_frame_lists()
             && route
                 .provides(cortexkit_role_compaction::COMPACTION_HOST_FRAMES_PROVIDES)
                 .await

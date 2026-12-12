@@ -189,8 +189,17 @@ pub fn host_parts_as_declared(entries: &[Entry], declared: bool) -> std::borrow:
     std::borrow::Cow::Owned(legacy)
 }
 
-/// Keep list emission off until read, display, and compaction readers are deployed.
-pub(crate) const SERVE_HOST_FRAME_LISTS: bool = cfg!(any(test, feature = "test-support", feature = "test-seams"));
+/// Keep list emission off until read, display, and compaction readers are deployed. It is
+/// on in tests and test-support builds; in a test-seams build (the harness module's
+/// tests and the binary they launch) only once a test calls `test_seams::switch_on`.
+pub(crate) fn serve_host_frame_lists() -> bool {
+    #[cfg(any(test, feature = "test-support"))]
+    return true;
+    #[cfg(all(not(any(test, feature = "test-support")), feature = "test-seams"))]
+    return crate::test_seams::on();
+    #[cfg(not(any(test, feature = "test-support", feature = "test-seams")))]
+    false
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FrameFacts {

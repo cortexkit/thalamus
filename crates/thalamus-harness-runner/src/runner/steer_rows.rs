@@ -103,7 +103,7 @@ impl Runner {
         {
             return false;
         }
-        crate::neutral::SERVE_HOST_FRAME_LISTS
+        crate::neutral::serve_host_frame_lists()
     }
 
     /// Resolve a candidate against the runner's record of landing this send.

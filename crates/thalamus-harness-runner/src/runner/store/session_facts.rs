@@ -178,6 +178,12 @@ pub fn without_shadow() -> impl Drop {
 
 #[cfg(any(test, feature = "test-support", feature = "test-seams"))]
 pub(in crate::runner) fn shadow_enabled() -> bool {
+    // A test-seams build without test-support (the harness module's default-feature tests
+    // and the binary they launch) checks only once a test calls `test_seams::switch_on`.
+    #[cfg(all(not(test), not(feature = "test-support"), feature = "test-seams"))]
+    if !crate::test_seams::on() {
+        return false;
+    }
     #[cfg(any(test, feature = "test-seams"))]
     return !MEASURING.get();
     #[cfg(not(any(test, feature = "test-seams")))]

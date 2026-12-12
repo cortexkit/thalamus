@@ -30,8 +30,6 @@ thalamus-harness = { path = "../thalamus-harness" }
 thalamus-harness-support = { path = "../thalamus-harness-support" }
 uuid = { version = "1", features = ["v4", "serde"] }
 rand = { workspace = true }
-hyper = { workspace = true }
-http-body-util = { workspace = true }
 bytes = { workspace = true }
 subc-protocol = { workspace = true }
 subc-transport = { workspace = true }
