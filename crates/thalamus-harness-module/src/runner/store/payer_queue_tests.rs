@@ -5,6 +5,9 @@ use crate::payer::report::stand_in;
 use crate::sqlite_integer::read_u64;
 use std::sync::atomic::AtomicU64;
 
+#[path = "payer_queue_tests/spend_attribution.rs"]
+mod spend_attribution;
+
 struct Rig {
     _dir: tempfile::TempDir,
     store: Store,
@@ -308,9 +311,9 @@ fn payer_cache_split_vectors_are_recorded_through_the_real_intake() {
         assert!(rig.queued(&reference).is_empty());
         assert_eq!(rig.store.payer_drain(&rig.payer).unwrap(), 1);
 
-        // Read every stored column, including SQL NULLs and the store-assigned fields,
-        // so the samples describe payer.db rather than the in-memory row serializer.
-        let stored = rig
+        // Read every stored column, not the in-memory row. Check that admission_id is
+        // null, then compare the sample published before that column existed.
+        let mut stored = rig
             .payer_db
             .with_read(|conn| {
                 let mut query = conn.prepare("SELECT * FROM payer_record WHERE attempt_id=?1")?;
@@ -333,6 +336,10 @@ fn payer_cache_split_vectors_are_recorded_through_the_real_intake() {
         assert_eq!(stored["request_kind"], "main");
         assert_eq!(stored["step_ref"], step);
         assert_eq!(stored["usage_json"], json!(expected));
+        assert_eq!(
+            stored.as_object_mut().unwrap().remove("admission_id"),
+            Some(Value::Null)
+        );
         let bytes = serde_json::to_vec_pretty(&stored).unwrap();
         sums.push_str(&format!("{:x}  {name}\n", Sha256::digest(&bytes)));
         if rewrite {

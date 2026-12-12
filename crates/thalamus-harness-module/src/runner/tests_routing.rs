@@ -12,6 +12,9 @@ use std::time::Duration;
 #[path = "tests_routing_relay.rs"]
 mod relay_055;
 
+#[path = "tests_routing_scope.rs"]
+mod scope;
+
 /// The runner's clock when the host's final attempt fails, in Unix milliseconds.
 const FAILED_AT: u64 = 1_767_225_600_000;
 
@@ -733,6 +736,7 @@ async fn refuse(
             true,
             false,
             false,
+            super::SpendAsk::Legacy,
             crate::routing::TIMEOUT,
             None::<std::future::Pending<()>>,
             |_| withheld,
@@ -1988,6 +1992,16 @@ struct Scripted {
 
 #[async_trait::async_trait]
 impl crate::routing::Provider for Scripted {
+    async fn call_scoped(
+        &self,
+        _scope: &crate::management::SessionScope,
+        module: &str,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, crate::routing::CallFailure> {
+        self.call(module, method, params).await
+    }
+
     fn capabilities(&self, _: &str) -> Option<std::collections::BTreeSet<String>> {
         self.capabilities.lock().unwrap().clone()
     }

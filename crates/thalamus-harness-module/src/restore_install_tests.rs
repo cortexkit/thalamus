@@ -164,6 +164,8 @@ fn a_harness_backup_is_placed_and_its_next_start_detects_the_restore() {
             ("thalamus_tool_call_prune".into(), 1),
             ("thalamus_retirement_erase".into(), 1),
             ("thalamus_delivery_session_index".into(), 1),
+            ("thalamus_budget_release".into(), 1),
+            ("thalamus_held_steps".into(), 1),
         ])
     );
     let report = handle.report();

@@ -233,3 +233,134 @@ impl ClaudeCodeHost {
         });
     }
 }
+
+impl ClaudeCodeHost {
+    /// Put a due change's tools on the process before the next prompt. The MCP server
+    /// lists the new definitions, and future calls are dispatched using them. For an
+    /// in-place update, Claude Code gets up to [`mcp::RELIST_WAIT`] to ask for the
+    /// new list. If it doesn't ask, or the change requires a fresh process, restart that
+    /// session with `--resume`. If startup fails, the MCP list goes back to the effective
+    /// plan; the runner decides whether the next prompt can use it.
+    pub(super) async fn install_plan_tools(&self, key: &str, offer: &Value) -> Result<(), String> {
+        let Some(session) = self.session(key) else {
+            return Ok(());
+        };
+        let generation = offer["generation"].as_u64().unwrap_or_default();
+        let tools = offer["tools"].clone();
+        let runner = self.runner().ok_or("the runner isn't attached")?;
+        let previous = runner
+            .surface_on_record(&session.reference)
+            .map_err(|refusal| refusal.message)?["tools"]
+            .clone();
+        let mcp = self.mcp().ok_or("the MCP server isn't running")?;
+        let change = {
+            let mut installing = session.installing.lock().unwrap_or_else(|p| p.into_inner());
+            match installing.as_ref() {
+                Some(current) if current.generation == generation && current.tools == tools => {}
+                _ => {
+                    let relaunch = offer["required"] == true;
+                    // Tests of first-request verification make MCP answer the relist
+                    // with the old definitions, so they must take the relist path.
+                    #[cfg(test)]
+                    let stale = STALE_LISTS.lock().unwrap().contains(&session.reference);
+                    #[cfg(test)]
+                    let relaunch = relaunch && !stale;
+                    *installing = Some(Installing {
+                        generation,
+                        required: offer["required"] == true,
+                        tools: tools.clone(),
+                        previous,
+                        relaunch,
+                        #[cfg(test)]
+                        stale,
+                    })
+                }
+            }
+            installing.clone().expect("set above")
+        };
+        // A session whose process never started starts on the change's tools. One whose
+        // process stopped is started again on them now, so a process that can't take them
+        // is known before the next prompt.
+        if session.running().is_none() {
+            let launched_before = session
+                .launched
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .is_some();
+            if !launched_before {
+                return Ok(());
+            }
+            if let Some(installing) = session
+                .installing
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_mut()
+            {
+                installing.relaunch = true;
+            }
+        }
+        let change = session
+            .installing
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone()
+            .unwrap_or(change);
+        let lists = session
+            .launched
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .as_ref()
+            .map(|launched| launched.tools.clone());
+        if !change.relaunch && lists.as_ref() == Some(&tools) {
+            return Ok(());
+        }
+        let claude_session = session.id.to_string();
+        mcp.lane.register_plan(&claude_session, &plan_id(&tools));
+        if !change.relaunch {
+            #[cfg(test)]
+            let suppressed = SUPPRESSED_RELISTS
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .contains(&session.reference);
+            #[cfg(not(test))]
+            let suppressed = false;
+            if !suppressed
+                && mcp
+                    .server
+                    .list_changed(&claude_session, mcp::RELIST_WAIT)
+                    .await
+            {
+                if let Some(launched) = session
+                    .launched
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .as_mut()
+                {
+                    launched.tools = tools;
+                }
+                tracing::info!(target: "claude_code", session = %session.reference, generation,
+                    "Claude Code asked for a plan change's tools; no restart");
+                return Ok(());
+            }
+            tracing::info!(target: "claude_code", session = %session.reference, generation,
+                "Claude Code didn't ask for a plan change's tools; it is started again on them");
+            if let Some(installing) = session
+                .installing
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .as_mut()
+            {
+                installing.relaunch = true;
+            }
+        }
+        match self.ensure_running(&session).await {
+            Ok(_) => Ok(()),
+            Err(error) => {
+                tracing::warn!(target: "claude_code", session = %session.reference, generation, %error,
+                    "Claude Code couldn't be started again on a plan change's tools; the plan in effect's stay");
+                self.put_back(&session, &change);
+                Err(format!("relaunch_failed: {error}"))
+            }
+        }
+    }
+}

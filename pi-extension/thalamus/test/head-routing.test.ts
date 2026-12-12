@@ -187,6 +187,20 @@ test("a_plugin_that_waits_for_an_answer_says_so_and_is_told_when_to_ask_again", 
   assert.deepEqual(r.requests[2].payload, { op: "account_for", provider: "anthropic", model: "m", refusals: true, deadline_ms: MAX_DEADLINE_MS });
 });
 
+test("a_main_step_is_marked_for_its_spending_check_and_a_stopped_step_comes_back_as_final", async () => {
+  const refused = { code: "account_selection_final", routing_code: "spend_limit" };
+  const r = rig(() => ({ choice: null, refused }));
+  const handle = routing("attached")!;
+  const request = { provider: "anthropic", modelId: "m", refusals: true, step: "main" };
+  assert.deepEqual(await handle.accountFor(request, { deadlineMs: 1500 }), { refused });
+  assert.deepEqual(r.requests[0].payload, { op: "account_for", provider: "anthropic", model: "m", refusals: true, step: "main", deadline_ms: 1500 });
+  // The mark is ignored without `refusals: true`, and only the exact value "main" counts.
+  await handle.accountFor({ ...request, refusals: false });
+  assert.deepEqual(r.requests[1].payload, { op: "account_for", provider: "anthropic", model: "m", deadline_ms: MAX_DEADLINE_MS });
+  await handle.accountFor({ ...request, step: "summary" });
+  assert.deepEqual(r.requests[2].payload, { op: "account_for", provider: "anthropic", model: "m", refusals: true, deadline_ms: MAX_DEADLINE_MS });
+});
+
 test("an_unattached_session_gets_no_handle_and_a_bad_or_failed_answer_is_null", async () => {
   rig(() => ({ choice: { account_id: 7 } }));
   assert.equal(routing("elsewhere"), null);

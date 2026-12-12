@@ -16,6 +16,7 @@ pub mod host;
 pub mod journal;
 pub mod mcp;
 pub mod process;
+pub mod spend_gate;
 pub mod stream;
 pub mod tool_names;
 

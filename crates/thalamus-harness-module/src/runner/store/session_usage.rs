@@ -56,6 +56,7 @@ impl Tx<'_> {
         if self.tx.changes() == 0 {
             return Ok(());
         }
+        self.record_held_step(step)?;
         self.finished_steps.borrow_mut().insert((
             step.run_id.to_owned(),
             facts.provider.clone(),

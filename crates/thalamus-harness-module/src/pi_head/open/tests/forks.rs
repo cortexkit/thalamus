@@ -600,6 +600,7 @@ async fn fork_with_routed_parent(
                 None,
                 Some(id.into()),
                 true,
+                None,
                 tokio::time::Instant::now() + std::time::Duration::from_secs(5),
                 || 100,
             )
@@ -810,6 +811,7 @@ async fn each_answered_fork_request_is_billed_once_under_the_forks_session() {
             provider_request_id: None,
             provider_response_id: None,
             usage_json: None,
+            admission_id: None,
         }])
         .unwrap();
     let fork_id = prepare(&f, &core).await.unwrap();

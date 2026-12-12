@@ -711,6 +711,7 @@ pub(crate) fn open_runner(
     routing.attach_events(&route_events);
     health.fact_events(route_events);
     runner.set_routing(routing.clone());
+    runner.start_budget_release_worker(routing.clone());
     let routes = crate::compaction::client::SubcRoutes::new(
         connection_file_path.to_path_buf(),
         runner.daemon_upgrade.clone(),

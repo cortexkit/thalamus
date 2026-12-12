@@ -354,7 +354,7 @@ impl Runner {
                 let mut sends: Vec<SendRecord> = tx.sends()?;
                 let mut runs: Vec<RunRecord> = tx.runs()?;
                 for run in runs.iter_mut() {
-                    if run.lineage != session.lineage || run.terminal() {
+                    if run.lineage != session.lineage || run.terminal() || run.is_spend_paused() {
                         continue;
                     }
                     let mut restartable = run.state == "active";
@@ -721,6 +721,10 @@ fn hand_over_withdrawn(
                     run_id: send.run_id.clone(),
                     lineage: session.lineage.clone(),
                     send_id: send.send_id.clone(),
+                    scope: session.launch.scope.clone(),
+                    agent_id: send.agent_id.clone(),
+                    budget_hold: None,
+                    spend_checks: None,
                     state: "pending".into(),
                     reason: None,
                     error: None,

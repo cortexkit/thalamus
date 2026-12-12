@@ -2611,6 +2611,7 @@ impl Runner {
             super::directives::requested(&object)?,
             client_message_id(&object)?,
             route_decision_id(&object)?,
+            binding.spend_agent(),
             first_model,
             structured,
             Some(interactive),
@@ -2814,6 +2815,7 @@ impl Runner {
             super::directives::requested(&object)?,
             client_message_id(&object)?,
             route_decision_id(&object)?,
+            binding.spend_agent(),
             send_model,
             structured,
             None,
@@ -2846,6 +2848,7 @@ impl Runner {
         directives: Option<Vec<cortexkit_role_llm_runner::directives::DirectiveName>>,
         client_message_id: Option<String>,
         route_decision_id: Option<String>,
+        agent_id: Option<String>,
         send_model: Option<RunModel>,
         structured_request: Option<super::structured::Frozen>,
         interactive: Option<bool>,
@@ -2868,6 +2871,7 @@ impl Runner {
             directives,
             client_message_id,
             route_decision_id,
+            agent_id,
             send_model,
             structured_request,
             interactive,
@@ -3025,6 +3029,7 @@ impl Runner {
         directives: Option<Vec<cortexkit_role_llm_runner::directives::DirectiveName>>,
         client_message_id: Option<String>,
         route_decision_id: Option<String>,
+        agent_id: Option<String>,
         send_model: Option<RunModel>,
         structured_request: Option<super::structured::Frozen>,
         interactive: Option<bool>,
@@ -3290,6 +3295,7 @@ impl Runner {
             prompt: Some(prompt.clone()),
             client_message_id,
             route_decision_id: route_decision_id.clone(),
+            agent_id,
             structured_request: structured_request.clone(),
             routing_checked: None,
             interrupt_target,
@@ -3399,6 +3405,10 @@ impl Runner {
                         run_id: run_id.clone(),
                         lineage: session.lineage.clone(),
                         send_id: send_id.clone(),
+                        scope: session.launch.scope.clone(),
+                        agent_id: send.agent_id.clone(),
+                        budget_hold: None,
+                        spend_checks: None,
                         state: "error".into(),
                         reason: None,
                         error: Some(serde_json::to_value(error).expect("run error is JSON")),
@@ -3436,6 +3446,10 @@ impl Runner {
                         run_id: run_id.clone(),
                         lineage: session.lineage.clone(),
                         send_id: send_id.clone(),
+                        scope: session.launch.scope.clone(),
+                        agent_id: send.agent_id.clone(),
+                        budget_hold: None,
+                        spend_checks: None,
                         state: "pending".into(),
                         reason: None,
                         error: None,
@@ -4316,19 +4330,38 @@ impl Runner {
         let run: Option<RunRecord> = self
             .store
             .read(&session_ref, |tx| tx.run(&request.run_id))?;
-        let Some(mut run) = run.filter(|r| r.lineage == session.lineage && r.state == "active")
-        else {
+        let Some(mut run) = run.filter(|r| {
+            r.lineage == session.lineage && (r.state == "active" || r.is_spend_paused())
+        }) else {
             return Ok(json!("not_active"));
         };
+        if run.is_spend_paused() {
+            self.store
+                .write(&session_ref, |tx| self.cancel_spend_pause_in(tx, &mut run))?;
+            self.wake.notify_one();
+            return Ok(json!("ack"));
+        }
         if self.cancel_restart_wait(&session_ref, &mut run)? {
             return Ok(json!("ack"));
         }
         if self.stop_unknown_run(&session_ref, &session, &mut run)? {
             return Ok(json!("ack"));
         }
-        run.cancel_requested = true;
-        self.store
-            .write(&session_ref, |tx| tx.put_run(&run.run_id.clone(), &run))?;
+        let paused = self.store.write(&session_ref, |tx| {
+            let Some(mut current) = tx.run::<RunRecord>(&run.run_id)? else {
+                return Ok(false);
+            };
+            if self.cancel_spend_pause_in(tx, &mut current)? {
+                return Ok(true);
+            }
+            current.cancel_requested = true;
+            tx.put_run(&run.run_id, &current)?;
+            Ok(false)
+        })?;
+        if paused {
+            self.wake.notify_one();
+            return Ok(json!("ack"));
+        }
         if let Some(host) = &session.host {
             let _move_activity =
                 self.move_activity(&session_ref, crate::agent_data::freeze::Work::Write)?;
@@ -4466,7 +4499,7 @@ impl Runner {
         let (stored, own_run) = self.store.snapshot(session_ref, |tx| {
             Ok((
                 tx.send::<SendRecord>(&send.send_id)?,
-                tx.run_summary::<super::read::RunMeta>(&send.run_id)?,
+                tx.run_state::<RunRecord>(&send.run_id)?,
             ))
         })?;
         let Some(stored) = stored.filter(ready) else {
@@ -4492,7 +4525,7 @@ impl Runner {
                 session_ref,
                 guard,
                 session,
-                &run.run_id,
+                &run,
                 send.model.as_ref(),
                 decision,
             )
@@ -4534,7 +4567,7 @@ impl Runner {
         session_ref: &str,
         guard: &mut Option<super::session_lock::SessionGuard>,
         session: &SessionRecord,
-        run_id: &str,
+        run: &RunRecord,
         run_model: Option<&thalamus_harness::ledger::RunModel>,
         decision: &str,
     ) -> Result<bool, Refusal> {
@@ -4568,18 +4601,24 @@ impl Runner {
             .session_io(
                 session_ref,
                 guard,
-                relay.select(
+                relay.select_with_hint_until(
                     session_ref,
-                    run_id,
+                    &run.run_id,
                     &provider,
                     &model,
                     None,
+                    None,
+                    None,
                     Some(decision),
                     None,
+                    false,
+                    run.scope.as_ref(),
+                    tokio::time::Instant::now() + crate::routing::TIMEOUT,
                     || self.now(),
                 ),
             )
             .await?;
+        relay.remember_selection(session_ref, &run.run_id, &provider, &model, &selection);
         if selection.refused.as_deref() != Some(UNKNOWN_DECISION) {
             return Ok(false);
         }
@@ -4590,7 +4629,7 @@ impl Runner {
         )
         .with_reason(UNKNOWN_DECISION);
         error.provider = Some(provider);
-        self.end_run_before_delivery(session_ref, run_id, error)?;
+        self.end_run_before_delivery(session_ref, &run.run_id, error)?;
         Ok(true)
     }
 

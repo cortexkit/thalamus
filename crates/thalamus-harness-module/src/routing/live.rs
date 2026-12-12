@@ -50,7 +50,7 @@ fn failure(error: CallError) -> Failure {
 // than maintaining another implementation of the daemon's framing protocol.
 #[async_trait]
 trait Connection: Send + Sync {
-    async fn resolve_provider(&self) -> Result<String, Failure>;
+    async fn resolve_provider(&self, role: &str) -> Result<String, Failure>;
     async fn call(
         &self,
         target: RouteTarget,
@@ -62,10 +62,10 @@ trait Connection: Send + Sync {
 
 #[async_trait]
 impl Connection for DaemonConnection {
-    async fn resolve_provider(&self) -> Result<String, Failure> {
+    async fn resolve_provider(&self, role: &str) -> Result<String, Failure> {
         self.upgrade
             .replay(Budget::Attempt(TIMEOUT), true, |_| {
-                self.consumer.resolve_provider("routing/v1")
+                self.consumer.resolve_provider(role)
             })
             .await
             .map_err(failure)
@@ -141,6 +141,7 @@ pub(super) struct Live {
     cached: Arc<Mutex<Cached>>,
     connecting: tokio::sync::Mutex<()>,
     discovering: tokio::sync::Mutex<()>,
+    scoped: pool::Pool,
 }
 
 // The relay's whole-call timeout cancels discovery or the call future. Treat
@@ -172,6 +173,7 @@ impl Live {
             cached: Arc::new(Mutex::new(Cached::default())),
             connecting: tokio::sync::Mutex::new(()),
             discovering: tokio::sync::Mutex::new(()),
+            scoped: pool::Pool::default(),
         }
     }
 
@@ -216,14 +218,9 @@ impl Live {
         }
     }
 
-    fn forget_provider(&self, connection: &Arc<dyn Connection>, module: &str) {
+    fn forget_provider(&self, module: &str) {
         let mut cached = self.cached.lock().unwrap_or_else(|p| p.into_inner());
-        if cached
-            .connection
-            .as_ref()
-            .is_some_and(|current| Arc::ptr_eq(current, connection))
-            && cached.provider.as_deref() == Some(module)
-        {
+        if cached.provider.as_deref() == Some(module) {
             cached.provider = None;
             cached.advertisement.disconnect();
         }
@@ -269,7 +266,7 @@ impl Live {
             connection: connection.clone(),
             armed: true,
         };
-        let result = connection.resolve_provider().await;
+        let result = connection.resolve_provider("routing/v1").await;
         flight.armed = matches!(&result, Err(Failure::Transport));
         // Only a daemon that says no module provides routing means there is no router;
         // any other failure leaves routing unanswered, not absent.
@@ -295,6 +292,24 @@ impl Live {
 
 #[async_trait]
 impl Provider for Live {
+    async fn discover_budget(&self) -> Result<String, CallFailure> {
+        if !self.attested {
+            return Err(CallFailure::Unreachable);
+        }
+        let connection = self
+            .connection()
+            .await
+            .map_err(|_| CallFailure::Unreachable)?;
+        let mut flight = InFlight {
+            live: self,
+            connection: connection.clone(),
+            armed: true,
+        };
+        let result = connection.resolve_provider("budget/v1").await;
+        flight.armed = matches!(&result, Err(Failure::Transport));
+        result.map_err(|_| CallFailure::Unreachable)
+    }
+
     fn capabilities(&self, module: &str) -> Option<BTreeSet<String>> {
         advertisement::read(self, module, std::time::Instant::now())
     }
@@ -324,9 +339,52 @@ impl Provider for Live {
             connection: connection.clone(),
             armed: true,
         };
-        // This is an unscoped module call. The SDK binds the connection to the
-        // registered runner; no caller override or client-owned scope is forwarded.
-        let result = connection
+        let result = self
+            .request(connection.as_ref(), None, module, method, params)
+            .await;
+        flight.armed = matches!(&result, Err(Failure::Transport));
+        self.answer(None, module, result)
+    }
+
+    async fn call_scoped(
+        &self,
+        scope: &SessionScope,
+        module: &str,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, CallFailure> {
+        if !self.attested {
+            return Err(CallFailure::Unreachable);
+        }
+        tokio::time::timeout(TIMEOUT, async {
+            let mut lease = self
+                .scoped
+                .acquire(self.connector.as_ref(), scope)
+                .await
+                .map_err(|_| CallFailure::Unreachable)?;
+            let result = self
+                .request(lease.connection(), Some(scope), module, method, params)
+                .await;
+            if !matches!(&result, Err(Failure::Transport)) {
+                lease.keep();
+            }
+            self.answer(Some(scope), module, result)
+        })
+        .await
+        .unwrap_or(Err(CallFailure::Unreachable))
+    }
+}
+
+impl Live {
+    async fn request(
+        &self,
+        connection: &dyn Connection,
+        scope: Option<&SessionScope>,
+        module: &str,
+        method: &str,
+        params: Value,
+    ) -> Result<Vec<u8>, Failure> {
+        connection
             .call(
                 RouteTarget::ManagementSurface {
                     module_id: module.into(),
@@ -336,16 +394,31 @@ impl Provider for Live {
                     .to_string()
                     .into_bytes(),
                 CallOptions {
+                    scope: scope.map(SessionScope::selector),
                     timeout: TIMEOUT,
                     ..CallOptions::default()
                 },
             )
-            .await;
-        flight.armed = matches!(&result, Err(Failure::Transport));
+            .await
+    }
+
+    fn answer(
+        &self,
+        scope: Option<&SessionScope>,
+        module: &str,
+        result: Result<Vec<u8>, Failure>,
+    ) -> Result<Value, CallFailure> {
         let reply = result.map_err(|error| match error {
             // A refusal naming a code is routing's own.
             Failure::Refusal(body) if body["code"].is_string() => CallFailure::Refused(body),
             Failure::Daemon(body) if body["code"].is_string() => {
+                if scope.is_some()
+                    && body["code"].as_str().is_some_and(|code| {
+                        code.starts_with("scope_") || code == "stale_route_epoch"
+                    })
+                {
+                    return CallFailure::Unreachable;
+                }
                 // No module of that id is registered any more, it was removed, or it isn't
                 // running: routing may be back under another id (a renamed module runs
                 // under its new id while the old entry stays stopped), so the next
@@ -355,7 +428,7 @@ impl Provider for Live {
                     || body["code"] == "module_removed"
                     || body["code"] == "target_unavailable"
                 {
-                    self.forget_provider(&connection, module);
+                    self.forget_provider(module);
                 }
                 CallFailure::Daemon(body)
             }
@@ -379,3 +452,4 @@ impl Provider for Live {
 mod tests;
 
 mod advertisement;
+mod pool;

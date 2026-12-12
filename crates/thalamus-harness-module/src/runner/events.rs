@@ -421,7 +421,7 @@ impl Runner {
                 // a run being sealed is read with its calls, so the seal's budget isn't
                 // spent reading every run the session ever had.
                 for live in tx.live_runs::<RunRecord>()? {
-                    if live.state == "active" {
+                    if live.state == "active" && !live.is_spend_paused() {
                         let Some(mut run) = tx.run::<RunRecord>(&live.run_id)? else { continue };
                         if self.resume_after_restart() {
                             self.seal_restart_cut(tx, &mut run, now, RUNNER_SHUTDOWN)?;
@@ -962,12 +962,7 @@ impl Runner {
         let resume = self.resume_after_restart();
         let initial = self.store.read(session_ref, |tx| {
             let session = tx.session::<SessionRecord>()?;
-            let waiting = match &session {
-                Some(session) if resume => tx
-                    .live_runs_on::<RunRecord>(&session.lineage)
-                    .map(|runs| runs.iter().any(RunRecord::is_waiting_for_restart)),
-                _ => Ok(false),
-            };
+            let waiting = Self::observation_wait_in(tx, session.as_ref(), resume);
             Ok((session, waiting))
         });
         #[cfg(test)]
@@ -1491,6 +1486,10 @@ impl Runner {
                         run_id: send.run_id.clone(),
                         lineage: session.lineage.clone(),
                         send_id: send.send_id.clone(),
+                        scope: session.launch.scope.clone(),
+                        agent_id: send.agent_id.clone(),
+                        budget_hold: None,
+                        spend_checks: None,
                         state: "pending".into(),
                         reason: None,
                         error: None,
@@ -3445,6 +3444,10 @@ impl Runner {
                 run_id: send.run_id.clone(),
                 lineage: session.lineage.clone(),
                 send_id: send.send_id.clone(),
+                scope: session.launch.scope.clone(),
+                agent_id: send.agent_id.clone(),
+                budget_hold: None,
+                spend_checks: None,
                 state: "pending".into(),
                 reason: None,
                 error: None,
@@ -4088,12 +4091,21 @@ impl Runner {
             return (Next::Now, false);
         }
         let mut state = self.sweep_work(session_ref, &session);
-        let probe_restart = self.resume_after_restart()
-            && !state.as_ref().is_ok_and(|work| !work.waiting_for_restart);
+        let spend_paused = state.as_ref().is_ok_and(|work| work.spend_paused);
+        let probe_restart = spend_paused
+            || self.resume_after_restart()
+                && !state.as_ref().is_ok_and(|work| !work.waiting_for_restart);
         if probe_restart {
             // The snapshot is only a gate. The offer still checks the durable pause
             // under the session fence, including after releasing it to awaken a host.
             match self.try_restart_turn(session_ref, &mut _guard).await {
+                Ok(true) if spend_paused => {
+                    let due = self.schedule_spend_reask(session_ref).unwrap_or_else(|error| {
+                        tracing::warn!(target: "budget", session_ref, %error, "could not schedule the spend re-ask");
+                        Some(self.now().saturating_add(30_000))
+                    });
+                    return (Next::At(due), false);
+                }
                 Ok(true) => {
                     stats.reason("now/restart");
                     return (Next::Now, false);
@@ -4331,6 +4343,7 @@ impl Runner {
                 commands,
                 quiescent,
                 waiting_for_restart: runs.iter().any(RunRecord::is_waiting_for_restart),
+                spend_paused: runs.iter().any(RunRecord::is_spend_paused),
             })
         })
     }
@@ -4855,6 +4868,10 @@ pub(super) fn pending_ordered_run(session: &SessionRecord, send: &SendRecord) ->
         run_id: send.run_id.clone(),
         lineage: session.lineage.clone(),
         send_id: send.send_id.clone(),
+        scope: session.launch.scope.clone(),
+        agent_id: send.agent_id.clone(),
+        budget_hold: None,
+        spend_checks: None,
         state: "pending".into(),
         reason: None,
         error: None,
@@ -4905,6 +4922,7 @@ struct SweepWork {
     commands: bool,
     quiescent: Option<bool>,
     waiting_for_restart: bool,
+    spend_paused: bool,
 }
 
 #[derive(Default)]

@@ -107,7 +107,8 @@ fn counts(usage: &Value) -> Value {
 }
 
 /// The request `hosted` sent as `model` on the login `chosen` was answered with `status`
-/// and `headers`.
+/// and `headers`. `step_token` is the spending limits' token for the step, when they gave
+/// one: the payer store joins the row to the step's spend hold by it.
 pub(super) fn answered(
     sessions: &Arc<dyn GatewaySessions>,
     hosted: &HostedSession,
@@ -115,6 +116,7 @@ pub(super) fn answered(
     model: &str,
     status: u16,
     headers: &HeaderMap,
+    step_token: Option<&str>,
 ) -> Arc<Attempt> {
     let request_id = headers
         .get("request-id")
@@ -140,6 +142,9 @@ pub(super) fn answered(
     }
     if let Some(basis) = charge_basis(&chosen.lease) {
         report[names::CHARGE_BASIS] = basis.into();
+    }
+    if let Some(token) = step_token {
+        report[names::STEP_TOKEN] = token.into();
     }
     Arc::new(Attempt {
         sessions: sessions.clone(),

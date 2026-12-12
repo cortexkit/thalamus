@@ -115,6 +115,16 @@ can reopen the upgraded store and ignores the new records. A store created fresh
 the squash build has no old records and is not a rollback target for a pre-squash
 binary. The separate payer store is unchanged.
 
+**Payer schema 2 has a separate rollback floor.** The rollback-floor probe does not
+measure `payer.db`. Before placing a build that uses payer schema 2, pass the
+[payer schema 2 sample](../crates/thalamus-harness-module/test-vectors/payer-schema-v2/)
+through Astrocyte. Take a consistent copy of the schema-1
+`<module data folder>/payer/payer.db`. Use SQLite's backup mechanism rather than
+copying a live database file. Keep that copy with the rollback build. The new build
+adds `payer_record.admission_id` when it opens the store. A build that knows only schema
+1 then refuses the store as `payer store schema ahead`. The restore procedure is in
+[Spending limits and payer schema 2](#spending-limits-and-payer-schema-2).
+
 Keep the currently placed binary as the rollback copy, then run, for the module's
 live store:
 
@@ -369,6 +379,28 @@ that knows the OpenCode 2 workers server, even if the setting is off again. An
 older build relaunches a workers-server session empty on the original shared
 OpenCode 2 server (the heads server) and lists its billing under that server's
 store. If the setting has never been on, it does not raise the rollback floor.
+
+### Spending limits and payer schema 2
+
+Use this procedure to roll back to a build that knows only payer schema 1. It cannot
+open the schema-2 `payer.db`.
+
+1. While the current build is still running, cancel every run paused with reason
+   `spend_limit`. Use `run.cancel` at `now`, or `session.stop_all`. Do not leave a
+   spend-paused run for the older build. It could resume the stopped step without the
+   spending checks.
+2. Let pending hold releases drain. A run's end queues its hold in
+   `harness_runner_budget_release` in the main store. The current build retries each
+   release until the budget owner answers or the hold expires. Wait for this queue to
+   empty, on a best-effort basis through hold expiry.
+3. Stop the module with a terminal stop. Replace `<module data folder>/payer/payer.db`
+   with the consistent schema-1 copy taken before placement. Keep the live payer
+   store's `store.high-water` sidecar in place. On the next start, the restore check
+   gives the copy a fresh `payer_meta.incarnation`. It also moves `payer_record.seq`
+   past every number already handed out. Astrocyte therefore reads the restored copy
+   again instead of skipping reused sequence numbers.
+4. Place and start the rollback build as above. **Payer rows written since the copy are
+   lost.**
 
 ### Agent moves and backup backfill
 

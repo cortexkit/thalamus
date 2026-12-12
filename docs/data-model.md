@@ -69,8 +69,8 @@ only what the snapshot still holds. The restore epoch invalidates earlier cursor
 
 ## 2. Migration chains
 
-The main store has twelve migration chains. Each has a namespace and records its
-applied versions in `cortexkit_schema_version`. A start applies all twelve chains,
+Each main-store migration chain has a namespace and records its applied versions
+in `cortexkit_schema_version`. A start applies all the listed chains,
 regardless of which features are configured. There are no down migrations. A build
 refuses a version ahead of a chain it knows and otherwise ignores unknown namespaces.
 `ck-thalamus-harness --migration-chains` prints the chains and their highest
@@ -90,6 +90,8 @@ versions as JSON, without opening a store.
 | `thalamus_retirement_erase` | `thalamus-harness-module` | [Pending session erasure and re-admission fence](../crates/thalamus-harness-module/src/runner/store/retirement_erase.sql). |
 | `thalamus_delivery_session_index` | `thalamus-harness-module` | [Delivery lookup by host session for retirement](../crates/thalamus-harness-module/src/runner/store/delivery_session_index.sql). |
 | `thalamus_import` | `thalamus-harness-module` | [Import receipts, claims, installed chats and numbered-part ranges](../crates/thalamus-harness-module/src/runner/import/store.rs) |
+| `thalamus_budget_release` | `thalamus-harness-module` | [Pending budget releases](../crates/thalamus-harness-module/src/runner/store/budget_release.sql). A release commits with a run ending or hold replacement and survives run and session erasure. |
+| `thalamus_held_steps` | `thalamus-harness-module` | [Held model steps](../crates/thalamus-harness-module/src/runner/store/held_steps.sql). A held run's step facts and placement admission commit with the step and are removed by session erasure. Older builds ignore the namespace. |
 
 Version 1 of the first three chains reproduces the schema of the squash point: the 59 chains as builds `d298bf681`
 through `fed625f31` record them (`fed625f31` is the placed release of that chain set). An
@@ -221,13 +223,17 @@ runner history. The check opens the store read-only. Exit codes: `0` safe, `1` r
 Who paid for each model request the module's sessions send is kept in a second SQLite
 store, `<module data folder>/payer/payer.db`, apart from `store.db`. Astrocyte reads
 this store; Thalamus is its only writer. See the
-[version 1 schema](../crates/thalamus-harness-module/src/payer/store.rs#L22) and the
+[schema migrations](../crates/thalamus-harness-module/src/payer/store.rs) and the
 deletion rule below.
 
 - **Schema.** The `payer` namespace of that store's own `cortexkit_schema_version`
-  creates `payer_meta` (`schema_version` `1`, `incarnation`), `payer_session` and
-  `payer_record`. It is not a chain of `store.db`, so `--migration-chains` doesn't list
-  it; a build that predates it never opens the file.
+  records the migrations. Version 1 creates `payer_meta` (`schema_version` `1`,
+  `incarnation`), `payer_session` and `payer_record`. Version 2 adds nullable
+  `admission_id TEXT` to `payer_record`. It records version `2` in both the `payer`
+  namespace and `payer_meta.schema_version`. Existing rows get SQL NULL. This is not a chain of `store.db`, so
+  `--migration-chains` doesn't list it; a build that predates the payer store never
+  opens the file. A build that knows only schema 1 refuses a schema-2 store as
+  `payer store schema ahead`.
 - **Incarnation.** A random id written when the store is created. The store has its
   own `store.high-water` beside it, and a start that finds an older copy restored
   writes a new incarnation and moves `payer_record`'s `seq` past every number handed
@@ -271,6 +277,11 @@ deletion rule below.
   `payer_record` does not store `cache`. Decided rows wait in the same namespace's
   outbox until a background writer copies them to `payer.db`, so a restart loses none,
   and nothing on a request's path waits for either store.
+- **Admission ids.** An `admission_id` identifies routing's authorization to use an
+  account on a run. If routing's chosen answer also carries a budget hold, Thalamus
+  stores the same id with the hold. A matched model step's `payer_record.admission_id` stores that id,
+  not the `hold_id`. New rows without a matched held step also stay NULL. The Spending
+  Tracker can use the id to match spend to the hold placed under that admission.
 - **Deletion.** A finished session's rows are deleted once Astrocyte's `watermark.get`
   is at or past each row's `recorded_at_ms` plus 60 seconds; its `payer_session` row
   goes with its last row. A live session's rows stay.

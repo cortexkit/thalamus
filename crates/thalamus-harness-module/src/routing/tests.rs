@@ -82,12 +82,25 @@ pub(crate) fn scratch_store(label: &str) -> Arc<cortexkit_store::SqliteStore> {
     )
 }
 
+type VerdictGate = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
+
 pub(crate) struct Fake {
     pub calls: Mutex<Vec<(String, String, Value)>>,
+    pub scoped_calls: Mutex<Vec<(SessionScope, String, Value)>>,
     pub answer: Mutex<Result<Value, Value>>,
     pub(crate) account_script: Mutex<VecDeque<AccountAnswer>>,
     pub module: Mutex<Option<String>>,
     pub capabilities: Mutex<Option<BTreeSet<String>>>,
+    pub(crate) budget_discoveries: std::sync::atomic::AtomicUsize,
+    pub(crate) budget_discovery_stalled: std::sync::atomic::AtomicBool,
+    pub(crate) budget_route_stalled: std::sync::atomic::AtomicBool,
+    pub(crate) budget_missing: std::sync::atomic::AtomicBool,
+    pub(crate) verdict_reply: Mutex<Result<Value, CallFailure>>,
+    pub(crate) verdict_gate: Mutex<Option<VerdictGate>>,
+    pub(crate) budget_release_reply: Mutex<Result<Value, CallFailure>>,
     /// Discovery fails as when the daemon can't be reached.
     pub unreachable: std::sync::atomic::AtomicBool,
     account_pending: std::sync::atomic::AtomicBool,
@@ -105,12 +118,20 @@ impl Fake {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(Self {
             calls: Mutex::new(vec![]),
+            scoped_calls: Mutex::new(vec![]),
             answer: Mutex::new(Ok(
                 json!({"account":{"account_id":"a","credential_id":"c"}}),
             )),
             account_script: Mutex::new(VecDeque::new()),
             module: Mutex::new(Some("router".into())),
             capabilities: Mutex::new(Some(BTreeSet::from(["account_warm_credential".into()]))),
+            budget_discoveries: Default::default(),
+            budget_discovery_stalled: Default::default(),
+            budget_route_stalled: Default::default(),
+            budget_missing: Default::default(),
+            verdict_reply: Mutex::new(Ok(json!({"decision": "allow"}))),
+            verdict_gate: Mutex::new(None),
+            budget_release_reply: Mutex::new(Ok(json!({"released": false}))),
             unreachable: std::sync::atomic::AtomicBool::new(false),
             account_pending: std::sync::atomic::AtomicBool::new(false),
             account_release: Mutex::new(None),
@@ -130,6 +151,20 @@ impl Fake {
             .filter(|(_, method, _)| method == "route.account_for")
             .map(|(_, _, body)| body.clone())
             .collect()
+    }
+
+    pub(crate) async fn account_asks(&self, count: usize) {
+        tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                let changed = self.changed.notified();
+                if self.account_requests().len() >= count {
+                    return;
+                }
+                changed.await;
+            }
+        })
+        .await
+        .expect("routing question arrived");
     }
     pub(crate) async fn observations(&self, count: usize) -> Vec<Value> {
         tokio::time::timeout(Duration::from_secs(3), async {
@@ -155,6 +190,23 @@ impl Fake {
 }
 #[async_trait]
 impl Provider for Fake {
+    async fn call_scoped(
+        &self,
+        scope: &SessionScope,
+        module: &str,
+        method: &str,
+        params: Value,
+    ) -> Result<Value, CallFailure> {
+        if method == "budget.verdict" && self.budget_route_stalled.load(Ordering::SeqCst) {
+            return std::future::pending().await;
+        }
+        self.scoped_calls
+            .lock()
+            .unwrap()
+            .push((scope.clone(), method.into(), params.clone()));
+        self.call(module, method, params).await
+    }
+
     fn capabilities(&self, _: &str) -> Option<BTreeSet<String>> {
         self.capabilities.lock().unwrap().clone()
     }
@@ -168,13 +220,33 @@ impl Provider for Fake {
             .clone()
             .ok_or(Undiscovered::NoRouter)
     }
+    async fn discover_budget(&self) -> Result<String, CallFailure> {
+        self.budget_discoveries.fetch_add(1, Ordering::SeqCst);
+        if self.budget_discovery_stalled.load(Ordering::SeqCst) {
+            return std::future::pending().await;
+        }
+        if self.budget_missing.load(Ordering::SeqCst) {
+            return Err(CallFailure::Unreachable);
+        }
+        Ok("spending-tracker".into())
+    }
     async fn call(&self, module: &str, method: &str, params: Value) -> Result<Value, CallFailure> {
         self.calls
             .lock()
             .unwrap()
             .push((module.into(), method.into(), params.clone()));
         self.changed.notify_one();
-        if method == "route.account_observe" {
+        if method == "budget.release" {
+            self.budget_release_reply.lock().unwrap().clone()
+        } else if method == "budget.verdict" {
+            let reply = self.verdict_reply.lock().unwrap().clone();
+            let gate = self.verdict_gate.lock().unwrap().take();
+            if let Some((entered, release)) = gate {
+                let _ = entered.send(());
+                let _ = release.await;
+            }
+            reply
+        } else if method == "route.account_observe" {
             if self.observation_pending.load(Ordering::Relaxed) {
                 return std::future::pending().await;
             }
@@ -477,6 +549,7 @@ async fn routing_mismatched_positive_answer_is_neither_handed_out_nor_started() 
                 Some("asked-decision"),
                 Some("asked-id".into()),
                 false,
+                None,
                 tokio::time::Instant::now() + TIMEOUT,
                 || 100,
             )
@@ -523,6 +596,7 @@ async fn routing_capacity_wait_repeats_the_question_at_reset_or_stops() {
                 None,
                 Some(super::admission_id("s", "request", 0)),
                 false,
+                None,
                 tokio::time::Instant::now() + TIMEOUT,
                 || clock.get(),
             ),
@@ -2103,6 +2177,7 @@ async fn assert_filtered_route_fact(sample: &str, headers: Value, expected_heade
                 module: "router".into(),
                 kind: "attempt".into(),
                 params: params.clone(),
+                session: None,
             },
             100,
             false,
@@ -3644,6 +3719,7 @@ fn outbox_write_cost_per_observation() {
             let mut params = params.clone();
             params["event_id"] = json!(event_id);
             Queued {
+                session: None,
                 module: "prefrontal-routing".into(),
                 event_id,
                 kind: "account_limit_exhausted".into(),
@@ -4030,6 +4106,7 @@ async fn head_turn_account_params_are_recorded_from_the_real_serializer() {
                 None,
                 Some(id.into()),
                 head,
+                None,
                 tokio::time::Instant::now() + TIMEOUT,
                 || 100,
             )

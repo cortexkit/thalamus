@@ -170,7 +170,7 @@ pub(super) fn notice_with_switches(
         tracing::warn!(target: "session_events", reason = "step_hint_model_unknown", "step hint unavailable");
         return None;
     }
-    let harness_step_ref = match step_key(session, step, claude_code_step_key) {
+    let harness_step_ref = match step_key(&session.harness, step, claude_code_step_key) {
         Ok(key) => key,
         Err(missing) => {
             tracing::warn!(target: "session_events", reason = "step_hint_ref_unknown", session = %session.session, mid = step.mid, missing, "step hint unavailable");
@@ -245,8 +245,8 @@ pub(super) fn notice_with_switches(
 /// when the upstream sent no request id, both through the usage feed's own function, so
 /// the live row joins the row the feed records from the session file. Every other step
 /// keeps [`harness_step_ref`]'s key.
-fn step_key(
-    session: &SessionRecord,
+pub(super) fn step_key(
+    harness: &str,
     step: &RecordedStep<'_>,
     claude_code_step_key: bool,
 ) -> Result<String, &'static str> {
@@ -262,7 +262,7 @@ fn step_key(
     .flatten()
     .any(|count| count > 0);
     if claude_code_step_key
-        && session.harness == crate::runner::host::CLAUDE_CODE
+        && harness == crate::runner::host::CLAUDE_CODE
         && !step.facts.errored
         && has_usage
     {
@@ -279,7 +279,7 @@ fn step_key(
             .and_then(cortexkit_usage_steps::claude_code_step_ref)
             .ok_or("host_step_id");
     }
-    harness_step_ref(&session.harness, step.row, step.mid)
+    harness_step_ref(harness, step.row, step.mid)
 }
 
 /// The key the usage feed records `row`'s step under, which the hint names its host record

@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use cortexkit_store::SqliteStore;
 use rusqlite::{params, Connection};
 
-use super::Admitted;
+use super::{continuation::ExhaustedAccount, Admitted, Choice};
 
 pub(super) type ByRun = BTreeMap<(String, String), RunAdmissions>;
 
@@ -13,6 +13,8 @@ pub(super) struct RunAdmissions {
     /// Admission IDs by the provider and model the host asked for. Restored admissions
     /// can still receive reports and be released, but can't answer a new question.
     pub reusable: BTreeMap<(String, String), String>,
+    /// Evidence from a quota report matched to the account routing admitted.
+    pub exhausted: Option<(String, ExhaustedAccount)>,
 }
 
 impl RunAdmissions {
@@ -24,6 +26,26 @@ impl RunAdmissions {
                 .any(|a| a.id == *id && a.account.credential_id == credential)
         });
     }
+}
+
+// Keep the choice's existing JSON keys so older builds can still read the row.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct StoredChoice {
+    #[serde(flatten)]
+    choice: Choice,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    decision_id: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    side: bool,
+}
+
+fn encode_account(admission: &Admitted) -> rusqlite::Result<String> {
+    serde_json::to_string(&StoredChoice {
+        choice: admission.account.clone(),
+        decision_id: admission.decision_id.clone(),
+        side: admission.side,
+    })
+    .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))
 }
 
 #[derive(Default)]
@@ -49,30 +71,34 @@ impl OpenAdmissions {
             while let Some(row) = rows.next()? {
                 let session: String = row.get(0)?;
                 let account: String = row.get(6)?;
+                let account: StoredChoice = serde_json::from_str(&account).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        6,
+                        rusqlite::types::Type::Text,
+                        Box::new(error),
+                    )
+                })?;
                 let admitted = Admitted {
                     gateway_attempt: None,
                     run: row.get(1)?,
+                    session: Some(session.clone()),
                     id: row.get(2)?,
                     module: row.get(3)?,
                     provider: row.get(4)?,
                     model: row.get(5)?,
-                    account: serde_json::from_str(&account).map_err(|error| {
-                        rusqlite::Error::FromSqlConversionFailure(
-                            6,
-                            rusqlite::types::Type::Text,
-                            Box::new(error),
-                        )
-                    })?,
+                    account: account.choice,
+                    decision_id: account.decision_id,
                     head_turn: row.get(7)?,
                     origin: row.get(8)?,
                     // After a restart we cannot know whether the host sent the
                     // request. Finish it normally rather than claiming it did not go out.
                     used: true,
+                    side: account.side,
                 };
                 let key = (session.clone(), admitted.run.clone());
                 if row.get::<_, Option<bool>>(10)?.unwrap_or(false) {
                     open.ended.insert(key.clone());
-                } else {
+                } else if !admitted.side {
                     open.latest.insert(session, admitted.clone());
                 }
                 if row.get::<_, bool>(9)? {
@@ -88,6 +114,7 @@ impl OpenAdmissions {
 pub(super) enum Change<'a> {
     None,
     Start(&'a str, &'a Admitted),
+    Continue(&'a Admitted),
     Finish(&'a Admitted),
     Limited(&'a Admitted),
 }
@@ -99,8 +126,7 @@ impl Change<'_> {
                 // A repeated start may be queued behind a finish. Do not recreate
                 // its row unless a new start was actually stored.
                 if let Some(seq) = seq {
-                    let account = serde_json::to_string(&admission.account)
-                        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+                    let account = encode_account(admission)?;
                     tx.execute(
                         "INSERT INTO harness_runner_routing_admissions
                          (seq,session_ref,run_id,admission_id,module,provider,model,account,head_turn,origin)
@@ -110,6 +136,25 @@ impl Change<'_> {
                             admission.provider, admission.model, account, admission.head_turn,
                             admission.origin],
                     )?;
+                }
+            }
+            Self::Continue(admission) => {
+                if let Some(seq) = seq {
+                    let changed = tx.execute(
+                        "UPDATE harness_runner_routing_admissions
+                         SET seq=?1,account=?2,limited=0
+                         WHERE module=?3 AND admission_id=?4 AND run_id=?5",
+                        params![
+                            seq,
+                            encode_account(admission)?,
+                            admission.module,
+                            admission.id,
+                            admission.run
+                        ],
+                    )?;
+                    if changed != 1 {
+                        return Err(rusqlite::Error::QueryReturnedNoRows);
+                    }
                 }
             }
             Self::Finish(admission) => {

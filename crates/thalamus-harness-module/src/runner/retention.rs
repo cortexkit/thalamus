@@ -960,6 +960,13 @@ pub(crate) fn retire_lifetime(
         }
         tx.put_send(&send.send_id.clone(), send)?;
     }
+    // Erasure removes the run that owns the hold. Keep the release in the
+    // same transaction as the tombstone, including when replaying a removal.
+    for run in tx.live_runs_on::<RunRecord>(&session.lineage)? {
+        if let Some(hold) = &run.budget_hold {
+            tx.owe_budget_release(hold, run.scope.as_ref())?;
+        }
+    }
     // The tombstone comes after the scrubbed sends are written: once any session has
     // retired, triggers refuse every write to a tombstoned lineage's rows, sends
     // included, so a tombstone written first aborted every expiry after the first.

@@ -1,3 +1,5 @@
+use super::spend_check::{RoutingPause, SpendPause, SpendPauseRef, VerdictPause};
+use super::spend_resume::{ReaskSchedule, ResumeGrant};
 use super::{store, Error, RunRecord, Runner, SendRecord, SessionRecord};
 use cortexkit_role_llm_runner::awaits::{AwaitParty, RunAwaits};
 use serde::{Deserialize, Serialize};
@@ -28,6 +30,18 @@ pub(crate) static RESTART_OFFER_GATES: std::sync::Mutex<
 pub(super) struct Restart {
     through: Option<String>,
     cuts: u8,
+    #[serde(default, skip_serializing_if = "RestartKind::is_restart")]
+    kind: RestartKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    spend: Option<VerdictPause>,
+    // Older builds decode `spend` as a budget verdict, so store the exact routing
+    // request and its denial separately.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    routing_spend: Option<Box<RoutingPause>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) reask: Option<Box<ReaskSchedule>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) spend_grant: Option<Box<ResumeGrant>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     since_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -40,6 +54,20 @@ pub(super) struct Restart {
     pub(super) indeterminate_tool_calls: Vec<String>,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum RestartKind {
+    #[default]
+    Restart,
+    Spend,
+}
+
+impl RestartKind {
+    fn is_restart(&self) -> bool {
+        *self == Self::Restart
+    }
+}
+
 impl Restart {
     pub(super) fn cut(previous: Option<&Self>, through: Option<String>, now: u64) -> Self {
         let cuts = previous
@@ -48,6 +76,17 @@ impl Restart {
         Self {
             through,
             cuts,
+            kind: RestartKind::Restart,
+            spend: None,
+            routing_spend: None,
+            reask: None,
+            spend_grant: previous
+                .and_then(|previous| previous.spend_grant.clone())
+                .filter(|grant| grant.request.is_none())
+                .map(|mut grant| {
+                    grant.armed = false;
+                    grant
+                }),
             since_ms: Some(now),
             trigger: None,
             awaiting_step: false,
@@ -55,13 +94,88 @@ impl Restart {
         }
     }
 
+    pub(super) fn for_spend(
+        tx: &store::Tx<'_>,
+        run: &RunRecord,
+        now: u64,
+        pause: SpendPause,
+    ) -> rusqlite::Result<Self> {
+        let through = cut_through(tx, run)?;
+        let cuts = run
+            .restart
+            .as_ref()
+            .filter(|previous| previous.through == through)
+            .map_or(0, |previous| previous.cuts);
+        let (spend, routing_spend) = match pause {
+            SpendPause::Verdict(pause) => (Some(pause), None),
+            SpendPause::Routing(pause) => (None, Some(Box::new(pause))),
+        };
+        Ok(Self {
+            through,
+            cuts,
+            kind: RestartKind::Spend,
+            spend,
+            routing_spend,
+            reask: None,
+            spend_grant: None,
+            since_ms: Some(now),
+            trigger: None,
+            awaiting_step: false,
+            indeterminate_tool_calls: Vec::new(),
+        })
+    }
+
+    pub(super) fn spend_pause(&self) -> Option<SpendPauseRef<'_>> {
+        if !self.is_spend() {
+            return None;
+        }
+        self.spend
+            .as_ref()
+            .map(SpendPause::Verdict)
+            .or_else(|| self.routing_spend.as_deref().map(SpendPause::Routing))
+    }
+
+    pub(super) fn update_spend_pause(&mut self, pause: SpendPause) {
+        match pause {
+            SpendPause::Verdict(pause) => self.spend = Some(pause),
+            SpendPause::Routing(pause) => self.routing_spend = Some(Box::new(pause)),
+        }
+    }
+
+    pub(super) fn allow_spend(&mut self, now: u64, grant: ResumeGrant) {
+        self.kind = RestartKind::Restart;
+        self.since_ms = Some(now);
+        self.trigger = None;
+        self.awaiting_step = false;
+        self.spend = None;
+        self.routing_spend = None;
+        self.reask = None;
+        self.spend_grant = Some(Box::new(grant));
+    }
+
+    fn arm_spend_grant(&mut self) {
+        if let Some(grant) = &mut self.spend_grant {
+            grant.armed = true;
+        }
+    }
+
+    fn is_spend(&self) -> bool {
+        self.kind == RestartKind::Spend
+    }
+
+    fn awaits_restart(&self) -> bool {
+        !self.is_spend() && self.since_ms.is_some()
+    }
+
     pub(super) fn too_many_cuts(&self) -> bool {
-        self.cuts >= MAX_CUTS
+        !self.is_spend() && self.cuts >= MAX_CUTS
     }
 
     pub(super) fn expired(&self, now: u64) -> bool {
-        self.since_ms
-            .is_some_and(|since| now.saturating_sub(since) >= MAX_PAUSE_MS)
+        !self.is_spend()
+            && self
+                .since_ms
+                .is_some_and(|since| now.saturating_sub(since) >= MAX_PAUSE_MS)
     }
 
     pub(super) fn resumed(&mut self) {
@@ -71,7 +185,15 @@ impl Restart {
 
     pub(super) fn awaits(&self) -> Option<RunAwaits> {
         let mut wait = RunAwaits::new(AwaitParty::Runner, self.since_ms?);
-        wait.reason = Some(REASON.to_owned().into());
+        wait.reason = Some(
+            if self.is_spend() {
+                cortexkit_role_llm_runner::live::run_reasons::SPEND_LIMIT
+            } else {
+                REASON
+            }
+            .to_owned()
+            .into(),
+        );
         Some(wait)
     }
 }
@@ -87,14 +209,16 @@ impl RunRecord {
         Some((restart.trigger.as_deref()?, restart.through.as_deref()))
     }
 
+    pub(super) fn is_spend_paused(&self) -> bool {
+        !self.terminal() && self.restart.as_ref().is_some_and(Restart::is_spend)
+    }
+
     pub(super) fn is_waiting_for_restart(&self) -> bool {
-        self.restart
-            .as_ref()
-            .is_some_and(|restart| restart.since_ms.is_some())
+        self.restart.as_ref().is_some_and(Restart::awaits_restart)
     }
 
     pub(super) fn restart_wait(&self) -> Option<RunAwaits> {
-        if self.terminal() {
+        if self.terminal() || !self.is_waiting_for_restart() {
             return None;
         }
         self.restart.as_ref()?.awaits()
@@ -102,6 +226,21 @@ impl RunRecord {
 }
 
 impl Runner {
+    /// An idle or exited host cannot end a run held before forwarding a step.
+    pub(super) fn observation_wait_in(
+        tx: &store::Tx<'_>,
+        session: Option<&SessionRecord>,
+        resume: bool,
+    ) -> rusqlite::Result<bool> {
+        let Some(session) = session else {
+            return Ok(false);
+        };
+        Ok(tx
+            .live_runs_on::<RunRecord>(&session.lineage)?
+            .iter()
+            .any(|run| run.is_spend_paused() || (resume && run.is_waiting_for_restart())))
+    }
+
     pub(crate) fn resume_after_restart(&self) -> bool {
         self.resume_after_restart.load(Ordering::Relaxed)
     }
@@ -126,6 +265,9 @@ impl Runner {
         now: u64,
         reason: &str,
     ) -> rusqlite::Result<()> {
+        if run.is_spend_paused() {
+            return Ok(());
+        }
         if run.cancel_requested {
             return end(tx, run, now, "cancelled", None);
         }
@@ -163,7 +305,8 @@ impl Runner {
             Ok(tx
                 .live_runs::<RunRecord>()?
                 .iter()
-                .find_map(|run| run.restart.as_ref()?.awaits()))
+                .filter(|run| run.is_waiting_for_restart())
+                .find_map(RunRecord::restart_wait))
         })?;
         if wait.is_some() {
             let cut_ids = self.restart_display_ids(session_ref);
@@ -246,7 +389,7 @@ impl Runner {
         self.store.write(session_ref, |tx| {
             let mut waiting = false;
             for mut run in tx.live_runs::<RunRecord>()? {
-                let Some(restart) = run.restart.as_ref().filter(|r| r.since_ms.is_some()) else {
+                let Some(restart) = run.restart.as_ref().filter(|r| r.awaits_restart()) else {
                     continue;
                 };
                 if let Some(reason) =
@@ -267,8 +410,7 @@ impl Runner {
         session_ref: &str,
         run: &mut RunRecord,
     ) -> Result<bool, Error> {
-        if !self.resume_after_restart() || run.restart.as_ref().and_then(Restart::awaits).is_none()
-        {
+        if !self.resume_after_restart() || !run.is_waiting_for_restart() {
             return Ok(false);
         }
         self.store.write(session_ref, |tx| {
@@ -276,6 +418,18 @@ impl Runner {
         })?;
         self.publish_wait_status(session_ref, None);
         self.wake.notify_one();
+        Ok(true)
+    }
+
+    pub(super) fn cancel_spend_pause_in(
+        &self,
+        tx: &mut store::Tx<'_>,
+        run: &mut RunRecord,
+    ) -> rusqlite::Result<bool> {
+        if !run.is_spend_paused() {
+            return Ok(false);
+        }
+        end(tx, run, self.now(), "cancelled", None)?;
         Ok(true)
     }
 
@@ -307,7 +461,11 @@ impl Runner {
         }
         self.store.snapshot(reference, |tx| {
             for run in tx.live_runs::<RunRecord>()? {
-                if let Some(restart) = run.restart.as_ref().filter(|r| r.trigger.is_some()) {
+                if let Some(restart) = run
+                    .restart
+                    .as_ref()
+                    .filter(|r| !r.is_spend() && r.trigger.is_some())
+                {
                     if restart.awaiting_step || restart.through == cut_through(tx, &run)? {
                         return Ok(true);
                     }
@@ -328,7 +486,7 @@ impl Runner {
         self.store.snapshot(reference, |tx| {
             Ok(tx.live_runs::<RunRecord>()?.iter().any(|run| {
                 run.restart.as_ref().is_some_and(|restart| {
-                    restart.since_ms.is_some() && restart.trigger.as_deref() == Some(trigger)
+                    restart.awaits_restart() && restart.trigger.as_deref() == Some(trigger)
                 })
             }))
         })
@@ -345,12 +503,14 @@ impl Runner {
         let confirmed = self.store.write(reference, |tx| {
             for mut run in tx.live_runs::<RunRecord>()? {
                 if let Some(restart) = run.restart.as_mut().filter(|restart| {
-                    restart.awaiting_step
+                    !restart.is_spend()
+                        && restart.awaiting_step
                         && restart
                             .trigger
                             .as_deref()
                             .is_some_and(|trigger| triggers.contains(&trigger))
                 }) {
+                    restart.arm_spend_grant();
                     restart.resumed();
                     tx.put_run_state(&run.run_id, &run)?;
                     return Ok(true);
@@ -372,6 +532,14 @@ impl Runner {
         reference: &str,
         guard: &mut Option<super::session_lock::SessionGuard>,
     ) -> Result<bool, Error> {
+        if self.store.snapshot(reference, |tx| {
+            Ok(tx
+                .live_runs::<RunRecord>()?
+                .iter()
+                .any(RunRecord::is_spend_paused))
+        })? {
+            return Ok(true);
+        }
         if self.restart_shutdown.load(Ordering::Acquire) {
             return self.waits_for_restart(reference);
         }
@@ -419,6 +587,9 @@ impl Runner {
                     )
                     .clone();
                 let awaiting_step = restart.awaiting_step;
+                if !host.restart_waits_for_step() {
+                    restart.arm_spend_grant();
+                }
                 tx.put_run_state(&run.run_id, &run)?;
                 if session.harness == crate::runner::host::OPENCODE2 {
                     let mut stored = tx
@@ -472,7 +643,7 @@ impl Runner {
                         if let Some(restart) = run
                             .restart
                             .as_mut()
-                            .filter(|r| r.trigger.as_deref() == Some(&trigger))
+                            .filter(|r| !r.is_spend() && r.trigger.as_deref() == Some(&trigger))
                         {
                             restart.resumed();
                             tx.put_run_state(&run_id, &run)?;
@@ -628,7 +799,7 @@ fn cut_through(tx: &store::Tx<'_>, run: &RunRecord) -> rusqlite::Result<Option<S
 pub(super) fn fences_new_call(tx: &store::Tx<'_>, step: Option<&str>) -> rusqlite::Result<bool> {
     let waiting = tx.live_runs::<RunRecord>()?.iter().any(|run| {
         run.restart.as_ref().is_some_and(|restart| {
-            restart.since_ms.is_some() && (restart.trigger.is_none() || restart.awaiting_step)
+            restart.awaits_restart() && (restart.trigger.is_none() || restart.awaiting_step)
         })
     });
     if waiting {

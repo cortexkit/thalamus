@@ -3,7 +3,9 @@
 //! outside a run leaves account selection to the host. A refusal, a hold or a router that
 //! can't answer never does, since an account the host picked itself would bypass
 //! routing's decision and routing would never hear of it.
+use crate::management::SessionScope;
 use async_trait::async_trait;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -16,8 +18,13 @@ use std::{
 };
 
 mod admissions;
+mod budget;
+pub(crate) use budget::VERDICT_WAIT;
+mod continuation;
 mod live;
 pub(crate) mod outbox;
+mod spend_reask;
+pub(crate) use spend_reask::{Reasked, ReaskedChoice};
 #[cfg(test)]
 pub(crate) mod tests;
 
@@ -167,8 +174,24 @@ const REFUSABLE_METHODS: &[&str] = &["apikey"];
 #[async_trait]
 pub(crate) trait Provider: Send + Sync {
     async fn call(&self, module: &str, method: &str, params: Value) -> Result<Value, CallFailure>;
+    /// Ask under the durable run's delivery authority. Providers without scoped
+    /// transport must not issue an unscoped call on its behalf.
+    async fn call_scoped(
+        &self,
+        _scope: &SessionScope,
+        _module: &str,
+        _method: &str,
+        _params: Value,
+    ) -> Result<Value, CallFailure> {
+        Err(CallFailure::Unreachable)
+    }
     /// The routing module to ask, or why there is none to ask.
     async fn discover(&self) -> Result<String, Undiscovered>;
+    /// Discover the budget owner separately from routing. Requests to either remote
+    /// use the run's scoped connection, or the shared connection for unscoped runs.
+    async fn discover_budget(&self) -> Result<String, CallFailure> {
+        Err(CallFailure::Unreachable)
+    }
     /// The optional groups routing's `role.describe` says it reads, including names
     /// this build does not know. `None` means not read yet or a failed read: do not
     /// send optional members on that evidence.
@@ -187,6 +210,19 @@ pub(crate) trait Provider: Send + Sync {
     /// if no read is pending, or when it fails; the caller bounds this wait.
     async fn wait_capabilities(&self, module: &str) -> Option<BTreeSet<String>> {
         self.capabilities(module)
+    }
+}
+
+async fn call(
+    provider: &dyn Provider,
+    scope: Option<&SessionScope>,
+    module: &str,
+    method: &str,
+    params: Value,
+) -> Result<Value, CallFailure> {
+    match scope {
+        Some(scope) => provider.call_scoped(scope, module, method, params).await,
+        None => provider.call(module, method, params).await,
     }
 }
 
@@ -348,6 +384,17 @@ pub enum Admission {
 }
 
 impl Admission {
+    pub(crate) fn credential_id(&self) -> Option<&str> {
+        match self {
+            Self::Chosen(choice)
+            | Self::Hold {
+                account: Some(choice),
+                ..
+            } => Some(&choice.credential_id),
+            _ => None,
+        }
+    }
+
     /// The admission in the relay shape the auth plugins read: the chosen account, or
     /// the account a hold is on with how long to wait, and null for everything else. A
     /// plugin given null and nothing else keeps its own choice; a refusal travels beside
@@ -496,11 +543,14 @@ pub(crate) enum GatewayAttempt {
 struct Admitted {
     id: String,
     used: bool,
+    side: bool,
     gateway_attempt: Option<GatewayAttempt>,
     /// Whether the admitted request was marked as the head's own turn.
     head_turn: bool,
     account: Choice,
+    decision_id: Option<String>,
     run: String,
+    session: Option<String>,
     /// The provider asked about, not necessarily the provider id in the answer's
     /// account. An answer is reused only for this same requested provider and model.
     provider: String,
@@ -577,6 +627,10 @@ enum AccountForError {
 pub(crate) struct Selection {
     pub admission: Admission,
     pub admission_id: Option<String>,
+    pub spend_revision: Option<u64>,
+    pub spend_stop: Option<Value>,
+    pub spend_denial: Option<RoutingSpendDenial>,
+    pub side_admission: bool,
     pub refused: Option<String>,
     refusal_reason: Option<String>,
     capacity: Option<CapacityRefusal>,
@@ -602,6 +656,66 @@ pub(crate) struct Selection {
     /// asks again rather than sending on a credential of its own: when to, and since when
     /// the run has waited ([`Relay::next_selection_wait`]).
     selection_wait: Option<SelectionWait>,
+}
+
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+pub(crate) struct RoutingSpendDenial {
+    pub question: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_id: Option<String>,
+    pub spend_limit: cortexkit_role_budget::SpendLimitReached,
+}
+
+impl RoutingSpendDenial {
+    fn from_refusal(detail: &Value, question: Value, account_id: Option<String>) -> Option<Self> {
+        Some(Self {
+            question,
+            account_id,
+            spend_limit: serde_json::from_value(detail.clone()).ok()?,
+        })
+    }
+
+    /// The refusal an auth plugin gets when routing's spending limit stops a step
+    /// ([`crate::runner::spend_check::PLUGIN_STOP_CODE`]). It carries the limit for a
+    /// plugin that shows it.
+    pub(crate) fn refusal(&self) -> Value {
+        json!({"code": crate::runner::spend_check::PLUGIN_STOP_CODE,
+            "routing_code": crate::runner::spend_check::SPEND_LIMIT_ROUTING_CODE,
+            "spend_limit": self.spend_limit})
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct SelectionFence {
+    pub revision: u64,
+    pub side: bool,
+    pub held: bool,
+}
+
+/// A routing reservation and the admission that placed it. A continuation can change
+/// the account without changing the placement of a hold it returns again.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(crate) struct PlacedHold {
+    pub hold_id: String,
+    pub expires_at_ms: u64,
+    pub admission_id: String,
+}
+
+impl PlacedHold {
+    fn from_answer(answer: &Value, admission_id: &str) -> Result<Option<Self>, ()> {
+        let Some(hold) = answer.get("budget_hold").filter(|hold| !hold.is_null()) else {
+            return Ok(None);
+        };
+        let hold_id = hold["hold_id"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .ok_or(())?;
+        Ok(Some(Self {
+            hold_id: hold_id.into(),
+            expires_at_ms: hold["expires_at_ms"].as_u64().ok_or(())?,
+            admission_id: admission_id.into(),
+        }))
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -691,9 +805,13 @@ pub(crate) fn warm_credential<'a>(session: &str, value: Option<&'a Value>) -> Op
 /// before saving it, without reserving capacity again or retrying against an outdated
 /// conversation-to-account binding.
 pub(crate) fn admission_id(session: &str, request_id: &str, attempt: u32) -> String {
+    request_uuid([session, request_id, &attempt.to_string()])
+}
+
+pub(crate) fn request_uuid<const N: usize>(parts: [&str; N]) -> String {
     use sha2::{Digest, Sha256};
     let mut hash = Sha256::new();
-    for part in [session, request_id, &attempt.to_string()] {
+    for part in parts {
         hash.update((part.len() as u64).to_be_bytes());
         hash.update(part.as_bytes());
     }
@@ -711,6 +829,10 @@ impl Selection {
         Self {
             admission,
             admission_id: None,
+            spend_revision: None,
+            spend_stop: None,
+            spend_denial: None,
+            side_admission: false,
             refused: None,
             refusal_reason: None,
             capacity: None,
@@ -782,6 +904,11 @@ impl Selection {
             return None;
         }
         let code = self.refused.as_deref()?;
+        // A spend denial is not a terminal account-selection error. Only the
+        // caller that can stop its model request is given the typed spend refusal.
+        if code == cortexkit_role_budget::SPEND_LIMIT_REACHED {
+            return None;
+        }
         match &self.admission {
             Admission::Refused(_) | Admission::Hold { account: None, .. } => {}
             _ => return None,
@@ -1043,6 +1170,9 @@ struct Queued {
     event_id: String,
     kind: String,
     params: Value,
+    /// The run lookup key for rows still in memory. A restored row names its run
+    /// in the unchanged wire parameters, but does not name its session.
+    session: Option<String>,
 }
 
 /// When a stop's wait for the outbox ends ([`Relay::drain`]); none while the module
@@ -1051,12 +1181,17 @@ type DrainDeadline = Option<tokio::time::Instant>;
 
 pub(crate) struct Relay {
     provider: Arc<dyn Provider>,
+    routing_outage: crate::remote_outage::Outage,
+    budget_outage: crate::remote_outage::Outage,
+    #[cfg(test)]
+    pub(crate) stop_after_hold_commit: AtomicBool,
     runner: std::sync::OnceLock<std::sync::Weak<crate::runner::Runner>>,
     latest: Mutex<BTreeMap<String, Admitted>>,
     admissions: Mutex<admissions::ByRun>,
     account_reuse: AtomicBool,
     /// Held across every outbox push, so observations are stored in the order they
-    /// were decided. A selection never takes it. Lock order is `order`, then
+    /// were decided. Ordinary selections never take it; continuation offers commit
+    /// their switch under it before replying. Lock order is `order`, then
     /// `admissions`, then `starts`/`limited`/outbox internals, never the reverse.
     /// A start is queued before its admission is published. An observer drains
     /// starts after it has read the admission and before it pushes.
@@ -1076,6 +1211,7 @@ pub(crate) struct Relay {
     /// Give each active run one log flag. In-flight questions keep the flag after run
     /// end without putting the run back into the map when their replies arrive.
     no_choice_logged: Mutex<BTreeMap<(String, String), Arc<AtomicBool>>>,
+    legacy_spend_warned: Mutex<BTreeSet<String>>,
     hint_wait_warned: Mutex<BTreeSet<String>>,
     /// The held admissions routing has been told of as `account_limit_exhausted`, by
     /// admission id, until their run releases them. A run ending on a rate limit routing
@@ -1159,6 +1295,10 @@ impl Relay {
         });
         let relay = Arc::new(Self {
             provider,
+            routing_outage: Default::default(),
+            budget_outage: Default::default(),
+            #[cfg(test)]
+            stop_after_hold_commit: AtomicBool::new(false),
             runner: Default::default(),
             latest: Mutex::new(open.latest),
             admissions: Mutex::new(open.by_run),
@@ -1171,6 +1311,7 @@ impl Relay {
             stopping,
             counters,
             no_choice_logged: Mutex::new(BTreeMap::new()),
+            legacy_spend_warned: Mutex::new(BTreeSet::new()),
             hint_wait_warned: Mutex::new(BTreeSet::new()),
             limited: Mutex::new(open.limited),
             account_events: Mutex::new(BTreeMap::new()),
@@ -1365,7 +1506,9 @@ impl Relay {
             .held
             .iter()
             .rev()
-            .find(|admitted| admitted.provider == provider && admitted.model == model)
+            .find(|admitted| {
+                !admitted.side && admitted.provider == provider && admitted.model == model
+            })
             .map(|admitted| (admitted.account.clone(), admitted.id.clone()))
     }
 
@@ -1622,6 +1765,7 @@ impl Relay {
     /// routing then answers for that decision's provider and model, or refuses it by
     /// name (`unknown_decision`), and the runner never picks another account itself.
     /// Keep a chosen answer for the host's later requests in that run.
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn select(
         self: &Arc<Self>,
@@ -1700,6 +1844,7 @@ impl Relay {
             .then(|| hint.to_owned())
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn select_with_hint(
         self: &Arc<Self>,
@@ -1724,6 +1869,7 @@ impl Relay {
             decision_id,
             admission_id,
             false,
+            None,
             tokio::time::Instant::now() + TIMEOUT,
             now,
         )
@@ -1745,6 +1891,44 @@ impl Relay {
         decision_id: Option<&str>,
         admission_id: Option<String>,
         head_scope: bool,
+        scope: Option<&SessionScope>,
+        deadline: tokio::time::Instant,
+        now: impl Fn() -> u64,
+    ) -> Selection {
+        self.select_with_fence_until(
+            session,
+            run,
+            provider,
+            model,
+            hold_wait_max_s,
+            warm_credential,
+            candidates,
+            decision_id,
+            admission_id,
+            head_scope,
+            scope,
+            None,
+            deadline,
+            now,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn select_with_fence_until(
+        self: &Arc<Self>,
+        session: &str,
+        run: &str,
+        provider: &str,
+        model: &str,
+        hold_wait_max_s: Option<u64>,
+        warm_credential: Option<&str>,
+        candidates: Option<&Value>,
+        decision_id: Option<&str>,
+        admission_id: Option<String>,
+        head_scope: bool,
+        scope: Option<&SessionScope>,
+        fence: Option<SelectionFence>,
         deadline: tokio::time::Instant,
         now: impl Fn() -> u64,
     ) -> Selection {
@@ -1770,6 +1954,7 @@ impl Relay {
         let id = admission_id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
         self.wait_for_prior_observations(session, run, deadline)
             .await;
+        let mut spend_denial = None;
         let result = tokio::time::timeout_at(deadline, async {
             let (module, mut capabilities) =
                 self.provider.target().await.map_err(|why| match why {
@@ -1812,14 +1997,33 @@ impl Relay {
                 params["decision_id"] = json!(decision);
             }
             let head_turn = params["head_turn"] == true;
-            let answer = self
-                .provider
-                .call(&module, "route.account_for", params)
-                .await
-                .map_err(CallFailure::into_account_error)?;
+            let answer = call(
+                self.provider.as_ref(),
+                scope,
+                &module,
+                "route.account_for",
+                params.clone(),
+            )
+            .await
+            .map_err(CallFailure::into_account_error);
+            if let Err(AccountForError::Refused(body)) = &answer {
+                if body["code"] == cortexkit_role_budget::SPEND_LIMIT_REACHED {
+                    let account_id = self
+                        .recorded_choice(session, run, provider, model)
+                        .map(|(choice, _)| choice.account_id);
+                    spend_denial =
+                        RoutingSpendDenial::from_refusal(&body["detail"], params, account_id);
+                }
+            }
+            let answer = answer?;
             Ok::<_, AccountForError>((module, answer, head_turn))
         })
         .await;
+        self.routing_outage.observe(
+            "routing",
+            matches!(&result, Ok(Ok(_)))
+                || matches!(&result, Ok(Err(AccountForError::Refused(body))) if body["code"].is_string()),
+        );
         let refused = match &result {
             Ok(Err(AccountForError::Refused(error))) => error["code"].as_str().map(str::to_owned),
             _ => None,
@@ -1877,6 +2081,8 @@ impl Relay {
             _ => (None, None),
         };
         let mut recorded_id = None;
+        let mut committed_revision = None;
+        let mut side_admission = false;
         let (outcome, counter, admission) = match result {
             // Routing answered an admission id it committed earlier and that expired
             // unstarted: the caller asks again under a new one.
@@ -1900,6 +2106,27 @@ impl Relay {
                     account["credential_id"].as_str(),
                 ) {
                     (Some(account_id), Some(credential_id)) => {
+                        let Ok(budget_hold) = PlacedHold::from_answer(&answer, &id) else {
+                            counters.malformed.fetch_add(1, Ordering::Relaxed);
+                            return Selection::of(Admission::Unavailable("malformed"));
+                        };
+                        side_admission = fence.is_some_and(|fence| {
+                            fence.side && (fence.held || budget_hold.is_some())
+                        });
+                        committed_revision = match self.commit_budget_hold(
+                            session,
+                            run,
+                            scope,
+                            budget_hold.as_ref(),
+                            Some(credential_id),
+                            fence,
+                        ) {
+                            Ok(revision) => revision,
+                            Err(why) => {
+                                counters.unavailable.fetch_add(1, Ordering::Relaxed);
+                                return Selection::of(Admission::Unavailable(why));
+                            }
+                        };
                         let choice = Choice {
                             account_id: account_id.to_owned(),
                             credential_id: credential_id.to_owned(),
@@ -1909,10 +2136,15 @@ impl Relay {
                         let admitted = Admitted {
                             id: id.clone(),
                             used: false,
+                            side: side_admission,
                             gateway_attempt: None,
                             head_turn,
                             account: choice.clone(),
+                            decision_id: answer["reason"]["decision_id"]
+                                .as_str()
+                                .map(str::to_owned),
                             run: run.into(),
+                            session: Some(session.into()),
                             provider: provider.into(),
                             model: model.into(),
                             module,
@@ -1922,11 +2154,8 @@ impl Relay {
                         // handed on, not when the plugin reports the request served: that
                         // report comes when the reply ends, and routing lets a
                         // reservation lapse that isn't started within a minute. The start
-                        // also binds the run to the admission in routing's records. (When
-                        // routing has offered a run another account to go on with after
-                        // its own hit a limit, the start is what marks that offer taken;
-                        // this relay asks for no such offer yet.) What the start says is
-                        // that the account was handed on, which is all routing needs;
+                        // also binds the run to the admission in routing's records. It
+                        // says only that the account was handed on;
                         // which account then served the request is told by the served
                         // report ([`Relay::report`]).
                         //
@@ -1951,9 +2180,10 @@ impl Relay {
                             .unwrap_or_else(|p| p.into_inner());
                         // An answer still in flight when its run ends or its session
                         // retires cannot install a new fork-account pin.
-                        if runs
-                            .get(&run_key)
-                            .is_some_and(|flag| Arc::ptr_eq(flag, &no_choice_logged))
+                        if !admitted.side
+                            && runs
+                                .get(&run_key)
+                                .is_some_and(|flag| Arc::ptr_eq(flag, &no_choice_logged))
                         {
                             self.latest
                                 .lock()
@@ -2045,7 +2275,7 @@ impl Relay {
                 Admission::Unavailable("unreachable"),
             ),
             Ok(Err(AccountForError::Away(code))) => {
-                tracing::warn!(target: "routing", session_ref = session, run_id = run, provider, model,
+                tracing::debug!(target: "routing", session_ref = session, run_id = run, provider, model,
                     daemon_code = %code,
                     "the daemon refused the account request before routing saw it; no account was weighed, and the plugin is told no refusal");
                 (
@@ -2083,6 +2313,10 @@ impl Relay {
         Selection {
             admission,
             admission_id: recorded_id,
+            spend_revision: committed_revision,
+            spend_stop: None,
+            spend_denial,
+            side_admission,
             refused,
             refusal_reason,
             capacity,
@@ -2160,10 +2394,35 @@ impl Relay {
         admission: &Admitted,
         sequence: &str,
         kind: &str,
-        mut fields: Value,
+        fields: Value,
         require_router_reply: bool,
         start_session: Option<&str>,
     ) {
+        let change = match (kind, start_session) {
+            ("admission_started", Some(session)) => admissions::Change::Start(session, admission),
+            ("run_finished", _) => admissions::Change::Finish(admission),
+            ("account_limit_exhausted", _) => admissions::Change::Limited(admission),
+            _ => admissions::Change::None,
+        };
+        self.persist_observation(
+            admission,
+            sequence,
+            kind,
+            fields,
+            require_router_reply,
+            change,
+        );
+    }
+
+    fn persist_observation(
+        &self,
+        admission: &Admitted,
+        sequence: &str,
+        kind: &str,
+        mut fields: Value,
+        require_router_reply: bool,
+        change: admissions::Change<'_>,
+    ) -> bool {
         let counters = &self.counters.observations;
         counters.total.fetch_add(1, Ordering::Relaxed);
         let event_id = format!("{}:{sequence}:{kind}", admission.id);
@@ -2175,6 +2434,7 @@ impl Relay {
             event_id,
             kind: kind.to_owned(),
             params: fields,
+            session: admission.session.clone(),
         };
         let now_ms = self.outbox.now_ms();
         let advertised = self
@@ -2183,12 +2443,6 @@ impl Relay {
             .is_some_and(|names| {
                 names.contains(cortexkit_role_routing::capabilities::ROUTE_FACT_STREAM)
             });
-        let change = match (kind, start_session) {
-            ("admission_started", Some(session)) => admissions::Change::Start(session, admission),
-            ("run_finished", _) => admissions::Change::Finish(admission),
-            ("account_limit_exhausted", _) => admissions::Change::Limited(admission),
-            _ => admissions::Change::None,
-        };
         let stored = self.outbox.push(
             &observation,
             now_ms,
@@ -2210,10 +2464,12 @@ impl Relay {
                         .unwrap_or_else(|p| p.into_inner())
                         .insert(admission.id.clone());
                 }
+                true
             }
             Err(error) => {
                 counters.unstored.fetch_add(1, Ordering::Relaxed);
                 tracing::warn!(target: "routing", module = %observation.module, event_id = %observation.event_id, admission_id = %admission.id, kind = %observation.kind, %error, "account observation could not be stored; dropped");
+                false
             }
         }
     }
@@ -2341,9 +2597,12 @@ impl Relay {
         // delayed report see that release removed its admission. The map lock is
         // released before any outbox write so selections never wait on the writer.
         let mut admissions = self.admissions.lock().unwrap_or_else(|p| p.into_inner());
-        let Some(recorded) = admissions
+        let Some((exhausted, recorded)) = admissions
             .get_mut(&(session.into(), admission.run.clone()))
-            .and_then(|record| record.held.iter_mut().find(|a| a.id == admission.id))
+            .and_then(|record| {
+                let recorded = record.held.iter_mut().find(|a| a.id == admission.id)?;
+                Some((&mut record.exhausted, recorded))
+            })
         else {
             counters.ignored_run_ended.fetch_add(1, Ordering::Relaxed);
             if outcome != "served" {
@@ -2353,6 +2612,14 @@ impl Relay {
         };
         if outcome == "served" {
             recorded.used = true;
+            if !another_account
+                && exhausted
+                    .as_ref()
+                    .is_some_and(|(id, _)| id == &admission.id)
+            {
+                // A later success on the same account supersedes its quota evidence.
+                *exhausted = None;
+            }
         }
         drop(admissions);
         let seq = sequence.to_string();
@@ -2478,15 +2745,25 @@ impl Relay {
                 }
                 // Older host accessors strip the continue marker. A confirmed limit
                 // still ends reuse before the plugin's next question.
-                if self.account_reuse_enabled() {
-                    if let Some(record) = self
-                        .admissions
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .get_mut(&(session.to_owned(), admission.run.clone()))
-                    {
+                if let Some(record) = self
+                    .admissions
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .get_mut(&(session.to_owned(), admission.run.clone()))
+                {
+                    if self.account_reuse_enabled() {
                         record.forget_credential(&admission.account.credential_id);
                     }
+                    let mut exhausted = continuation::ExhaustedAccount::new(
+                        &admission.account.credential_id,
+                        &admission.account.account_id,
+                        limit_window,
+                        self.outbox.now_ms(),
+                    );
+                    exhausted.pool = fields["pool"].as_str().map(str::to_owned);
+                    exhausted.resets_at_ms = fields["resets_at_ms"].as_u64();
+                    exhausted.retry_after_s = report["retry_after_s"].as_u64();
+                    record.exhausted = Some((admission.id.clone(), exhausted));
                 }
                 self.set_account_event(
                     session,
@@ -2883,6 +3160,11 @@ impl Relay {
             .unwrap_or_else(|p| p.into_inner())
             .clone();
         if let Some(relay) = relay {
+            relay
+                .legacy_spend_warned
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(session);
             let mut runs = relay
                 .no_choice_logged
                 .lock()
@@ -2893,6 +3175,18 @@ impl Relay {
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .remove(session);
+        }
+    }
+
+    pub(crate) fn warn_legacy_spend_denial(&self, session: &str) {
+        if self
+            .legacy_spend_warned
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .insert(session.to_owned())
+        {
+            tracing::warn!(target: "routing", session_ref = session,
+                "the plugin does not accept refusals; its request proceeds on its own login despite a spend denial");
         }
     }
 }
@@ -3120,7 +3414,7 @@ async fn send_observations(
             biased;
             result = tokio::time::timeout(
                 TIMEOUT,
-                transport.call(module, "route.account_observe", observation.params.clone()),
+                call(transport.as_ref(), row.scope.as_deref(), module, "route.account_observe", observation.params.clone()),
             ) => result,
             () = drain_deadline(&mut stopping) => return,
         };
@@ -3412,6 +3706,7 @@ impl Relay {
             gateway_attempt: None,
             id: admission_id.to_owned(),
             used: false,
+            side: false,
             head_turn: false,
             account: Choice {
                 account_id: String::new(),
@@ -3419,7 +3714,9 @@ impl Relay {
                 method: None,
                 provider: None,
             },
+            decision_id: None,
             run: run_id.to_owned(),
+            session: None,
             provider: String::new(),
             model: String::new(),
             module: module.to_owned(),

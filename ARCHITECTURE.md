@@ -101,6 +101,14 @@ The module:
   and whether its provider checks earlier reasoning against everything sent before it,
   so that reasoning must be left out once that earlier part changes.
 
+Spending limits join routing, the runner and the Spending Tracker's `budget/v1` service.
+Routing can attach a budget hold to a pay-per-use run, and the runner checks later main
+steps before they go out. A denied step
+[pauses the run](docs/harness-llm-runner.md#runs-paused-at-a-spending-limit) instead of
+ending it. An allowance uses ordinary restart recovery, and the run's end releases the
+hold. Claude Code's gateway makes the last check before forwarding. A matched held
+step's payer row stores the hold's `admission_id` for spend matching.
+
 For a Pi head, it also asks Prefrontal core for the head's plan when the head attaches
 (`runner_head.attach`). Flags, configuration and health are in the
 [module surface](docs/module-surface.md).
@@ -384,11 +392,12 @@ unreduced until the provider's first view applies.
 The module opens its main SQLite store at the path the daemon gives in `HELLO_ACK`,
 through `cortexkit-store` under the daemon's single-writer lease. The separate payer
 store records who paid for each model request.
-The main store has eleven migration chains: the runner schema, delivery ledger,
+The main store has fourteen migration chains: the runner schema, delivery ledger,
 and restore high-water state, plus independent chains for open routing admissions,
 agent-data moves, head stream discard, the media digest boundary, superseded
 head backup cleanup, the tool-call tombstone expiry index, pending session erasure,
-and the delivery index for retirement lookups by host session.
+the delivery index for retirement lookups by host session, chat imports, pending
+budget releases and held model steps.
 `--migration-chains` prints them, and a test requires a fresh store to record exactly
 those chains. In-place upgrades require all versions from the last build before the squash;
 see the [migration chains](docs/data-model.md#2-migration-chains). Migrations only go
@@ -543,6 +552,9 @@ the [data model](docs/data-model.md) and [deploy and roll back](docs/deploy-and-
 - **Named refusal.** A role refusal carries a code and can name the field or subject it
   concerns. A refused session start does not admit a session or send, but can have
   contacted the host or a plan provider before the refusal.
+- **A spending limit pauses the step's run.** Routing's `spend_limit_reached`, or the
+  budget owner's `refuse` or `pending`, stops the main step before sending or billing.
+  The run stays open as `paused` with reason `spend_limit`.
 - **Uncertainty is never resent.** A delivery whose landing can't be established is
   `outcome_unknown`. Host history can prove it landed; confirmed host exit and no
   matching history after the recorded anchor can prove it was not sent. Receipts only
