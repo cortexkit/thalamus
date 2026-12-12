@@ -427,32 +427,27 @@ pub trait GatewaySessions: Send + Sync {
     async fn main_account_for(
         &self,
         session_ref: &str,
-        _run_id: &str,
-        _messages_digest: &str,
+        run_id: &str,
+        messages_digest: &str,
         provider: &str,
         model: &str,
         hold_wait_max_s: u64,
-    ) -> Admission {
-        self.account_for(session_ref, provider, model, hold_wait_max_s)
-            .await
-    }
+    ) -> Admission;
 
     /// The spending limits' answer for a main-thread step of run `run_id`, checked just
     /// before it is forwarded on `lease`, or with no lease when no account could be used.
     /// Only `Allow` and `Proceed` let a request with a lease go out.
     async fn spend_gate(
         &self,
-        _session_ref: &str,
-        _run_id: &str,
-        _messages_digest: &str,
-        _lease: Option<spend_gate::Lease<'_>>,
-    ) -> spend_gate::Answer {
-        spend_gate::Answer::Allow { step_token: None }
-    }
+        session_ref: &str,
+        run_id: &str,
+        messages_digest: &str,
+        lease: Option<spend_gate::Lease<'_>>,
+    ) -> spend_gate::Answer;
 
     /// A spending limit paused the session's run. The host stops the session's Claude Code
     /// now, so that the runner's resume relaunches it on the paused step.
-    fn spend_paused(&self, _session_ref: &str) {}
+    fn spend_paused(&self, session_ref: &str);
 
     /// One routing report for the session, in the relay shape the hosts' auth plugins
     /// use: `{"op":"report","sequence","report"}`, whose answer is ignored. The module

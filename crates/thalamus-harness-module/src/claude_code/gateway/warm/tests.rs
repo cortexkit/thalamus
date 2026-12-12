@@ -90,6 +90,32 @@ impl GatewaySessions for Sessions {
     async fn account_for(&self, _: &str, _: &str, _: &str, _: u64) -> Admission {
         Admission::NoRouter
     }
+
+    async fn main_account_for(
+        &self,
+        session_ref: &str,
+        _run_id: &str,
+        _messages_digest: &str,
+        provider: &str,
+        model: &str,
+        hold_wait_max_s: u64,
+    ) -> Admission {
+        self.account_for(session_ref, provider, model, hold_wait_max_s)
+            .await
+    }
+
+    async fn spend_gate(
+        &self,
+        _session_ref: &str,
+        _run_id: &str,
+        _messages_digest: &str,
+        _lease: Option<crate::claude_code::spend_gate::Lease<'_>>,
+    ) -> crate::claude_code::spend_gate::Answer {
+        crate::claude_code::spend_gate::Answer::Allow { step_token: None }
+    }
+
+    fn spend_paused(&self, _session_ref: &str) {}
+
     async fn route_account(&self, _session_ref: &str, request: Value) -> Value {
         self.billed.lock().unwrap().push(request["report"].clone());
         Value::Null
