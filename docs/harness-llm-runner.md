@@ -603,6 +603,66 @@ An OpenCode 2 server or a hosted Pi that a module restart keeps running is not c
 all, because the host makes the model request itself. A Claude Code session, whose
 requests pass through the module, is started again on its session file.
 
+### Runs paused at a spending limit
+
+A pay-per-use account can come with a budget hold when the person set a spending limit.
+Routing returns the hold with its chosen account. Thalamus stores the hold on the run
+with the `admission_id` of the routing answer that carried it.
+
+Routing can refuse a main step with `spend_limit_reached`. On OpenCode 2 and Pi,
+Thalamus translates that to the plugin's `routing_code: "spend_limit"`. For each later
+main step with an estimate, Thalamus also asks the budget owner before the step goes out.
+The budget owner is the Spending Tracker, discovered as a `budget/v1` provider. Thalamus
+calls `budget.verdict` with a model estimate, the hold id and the credential id. The
+estimate is a proxy: Thalamus prices the preceding held step's recorded usage. `allow`
+lets the step proceed. `refuse` and `pending` pause the run. A `pending` answer can put
+an approval card in the paused run's `spend_limit.card_id`. Without an estimate or a usable budget-owner
+answer, this check proceeds without a verdict. In every case, a stopped step is neither
+sent nor billed.
+
+The pause is durable. The run stays open with the same `run_id`. Its readers show the
+pause as follows:
+
+- `run.status` and `run.result` have `state: "paused"` and `reason: "spend_limit"`.
+  Their `spend_limit` member carries the limit and its optional `card_id`. Their `awaits`
+  member is `{party: "runner", reason: "spend_limit", since_ms}`.
+- `session.head` puts the same state, reason and `awaits` in `last_run_state`. It puts
+  the limit in `last_run_spend_limit`, beside `last_run_state`.
+- `session.subscribe` emits a `run_paused` control event. Its `run_id`, `reason`,
+  `spend_limit` and `awaits` members show the same pause.
+
+While paused, Thalamus repeats the question that stopped the step. A routing pause asks
+routing again. A budget-verdict pause asks the budget owner again. The first timed
+re-ask is due after 30 seconds. Later timed waits double, up to five minutes. A newly
+reported limit reset can make an earlier re-ask due. A new module process asks without
+waiting for the old process's timer. No answer leaves the run paused.
+
+An allow from the budget owner, or an account chosen by routing, moves the run into the
+ordinary [restart recovery path](#runs-cut-by-a-restart). The runner resumes the stopped
+step from stored history under the same `run_id`. The runner, not the caller, drives that
+replay.
+
+A new ordinary `queue` send stays `pending` behind the paused run. It has no `run_id`
+yet and is not offered to the host. The owner can end the paused run with `run.cancel`
+at `now`; its final state is `cancelled`. `session.stop_all` also cancels it before
+asking the session's tool providers to stop. A late allow cannot restart a cancelled
+run.
+
+When a run ends, Thalamus queues a release for its budget hold. The release worker calls
+`budget.release` so the owner can release the unused reservation. It retries until the
+owner answers or the hold expires. The release record survives a module restart.
+
+The hosts stop the request in different places:
+
+- **OpenCode 2 and Pi** use the auth-plugin contract in
+  [Spending limits](#spending-limits). The plugin receives a final refusal. It sends and
+  bills nothing, and it does not hold the request open. The runner owns resumption.
+- **Claude Code** is checked by the gateway on every main-thread request. The last check
+  uses the selected account lease immediately before forwarding. On a pause, the gateway
+  sends and bills nothing. It answers HTTP 403 with `x-should-retry: false` and a
+  `spend_limit:` message. The host stops the Claude Code process that sent the request.
+  The resume path relaunches Claude Code on the same session file.
+
 ## Structured results (`structured_output`)
 
 On OpenCode 2, Claude Code and send-started Pi sessions a send may carry `structured_output {mode, schema, name?}`
@@ -765,6 +825,11 @@ run already ended.
 The plugin sends and bills nothing and doesn't wait: the module resumes a paused run
 itself once the limit allows it. A plugin that reads only `code` stops as it does for
 any final refusal, so no plugin falls back to a login of its own for a stopped step.
+For a budget-owner denial, the `refused` object also contains `budget_verdict:
+"refuse"` or `"pending"`. A pending answer's optional approval card is
+`refused.spend_limit.card_id`.
+See [runs paused at a spending limit](#runs-paused-at-a-spending-limit) for the reader
+and stream shapes, resumption, cancellation, hold release and Claude Code's behaviour.
 
 ### Sign-in a host can't hold
 
