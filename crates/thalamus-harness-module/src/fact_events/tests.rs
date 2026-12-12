@@ -1,9 +1,27 @@
-use super::*;
+use crate::fact_events::queue;
+use crate::fact_events::route;
+use crate::fact_events::skipped;
+use crate::fact_events::warn_dropped;
+use crate::fact_events::warn_skipped;
+use crate::fact_events::Delivery;
+use crate::fact_events::HOUR_MS;
+use crate::fact_events::PENDING_CAP;
+use crate::fact_events::PUBLISHED_RETENTION_MS;
+use crate::fact_events::*;
+use crate::session_events::Bus;
+use crate::session_events::Notice;
 use crate::session_events::ROUTE_FACT;
 use crate::sqlite_integer::{read_u64, sql_i64};
 use async_trait::async_trait;
+use cortexkit_store::SqliteStore;
+use serde_json::json;
+use serde_json::Value;
 use sha2::Digest;
+use std::collections::BTreeMap;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::sync::{atomic::AtomicBool, Mutex};
+use std::time::Duration;
 
 #[derive(Default)]
 struct FakeBus {
@@ -659,9 +677,12 @@ fn pending_is_capped_per_kind_with_persistent_drop_counts_and_hourly_warnings() 
 }
 
 fn record_vector(folder: &str, case: &str, notice: &Notice) {
-    let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("test-vectors")
-        .join(folder);
+    let directory = std::path::Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../thalamus-harness-module"
+    ))
+    .join("test-vectors")
+    .join(folder);
     let bytes = notice.body.as_bytes();
     let hash = format!("{:x}", sha2::Sha256::digest(bytes));
     if std::env::var_os("THALAMUS_WRITE_BUS_FACT_VECTORS").is_some() {

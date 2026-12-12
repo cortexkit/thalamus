@@ -1,9 +1,19 @@
 //! Retiring a session's lifetime, and which runners take a send's `retention`.
-use super::*;
 use crate::runner::stand_in::{fixture, owner};
+use crate::runner::tests::*;
+use crate::runner::*;
 use crate::runner_assembly::UpgradeAssembly;
 use crate::sqlite_integer::read_u64;
-use crate::{RunnerAssembly, StoreAssembly};
+#[cfg(feature = "test-support")]
+use crate::RunnerAssembly;
+use crate::StoreAssembly;
+use cortexkit_role_llm_runner::capabilities as groups;
+use cortexkit_role_llm_runner::errors;
+use cortexkit_role_llm_runner::ops;
+use serde_json::json;
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
 #[path = "tests_retention/bounded_erase.rs"]
 mod bounded_erase;
@@ -712,9 +722,9 @@ async fn session_retention_validates_before_admission_and_rejects_undeclared_rou
         .session(&binding.session_ref().unwrap())
         .unwrap()
         .is_none());
-    let pi = super::stand_in::fixture_for(crate::pi_head::HARNESS);
+    let pi = crate::runner::stand_in::fixture_for(crate::runner::host::PI);
     let mut binding = binding;
-    binding.identity.harness = crate::pi_head::HARNESS.into();
+    binding.identity.harness = crate::runner::host::PI.into();
     let mut request = send("hello", "undeclared");
     request["retention_policy"] = good;
     let error = pi
@@ -748,7 +758,7 @@ async fn session_retention_release_waits_for_run_and_reader_and_survives_a_resta
         .unwrap();
     assert_eq!(head["retention_policy"], policy);
     assert_eq!(head["retention_state"], json!({"source":"starter"}));
-    let nonowner = super::stand_in::binding_as("aft");
+    let nonowner = crate::runner::stand_in::binding_as("aft");
     let not_owner = f
         .call(&nonowner, ops::SESSION_RELEASE, json!({}))
         .await
@@ -883,9 +893,9 @@ async fn session_retention_release_waits_for_run_and_reader_and_survives_a_resta
                 .await
                 .unwrap(),
         );
-        let cc = super::stand_in::fixture_for(crate::claude_code::HARNESS);
+        let cc = crate::runner::stand_in::fixture_for(crate::runner::host::CLAUDE_CODE);
         let mut cc_binding = binding.clone();
-        cc_binding.identity.harness = crate::claude_code::HARNESS.into();
+        cc_binding.identity.harness = crate::runner::host::CLAUDE_CODE.into();
         record(
             "role-describe-claude-code",
             &cc.call(&cc_binding, ops::ROLE_DESCRIBE, json!({}))
@@ -934,7 +944,7 @@ async fn session_retention_runner_policy_is_replaced_once_by_the_owner() {
     assert_eq!(head["retention_state"], json!({"source":"runner"}));
     let mut next = send("queued turn", "next");
     next["retention_policy"] = session_policy(json!({"days":7}), 3, false, true);
-    let nonowner = super::stand_in::binding_as("aft");
+    let nonowner = crate::runner::stand_in::binding_as("aft");
     assert_eq!(
         f.call(&nonowner, ops::SESSION_SEND, next.clone())
             .await
@@ -982,7 +992,7 @@ async fn session_retention_backup_true_is_accepted_only_for_the_streamed_agent_h
 
 #[test]
 fn session_retention_deadlines_ignore_archive_and_anchor_none_at_run_end() {
-    use super::retention::{deadline, FrozenPolicy};
+    use crate::runner::retention::{deadline, FrozenPolicy};
     use cortexkit_role_llm_runner::session_retention::{Keep, Released, RetentionPolicy};
     let policy =
         |keep, archive| FrozenPolicy::starter(RetentionPolicy::new(keep, archive, false, false));
@@ -1094,7 +1104,7 @@ async fn session_retention_tombstone_completes_release_while_host_cleanup_retrie
 const TEST_DAY_MS: u64 = 86_400_000;
 
 fn clock_file_in_child(test_name: &str) -> Option<std::path::PathBuf> {
-    use super::retention::TEST_CLOCK_FILE_ENV;
+    use crate::runner::retention::TEST_CLOCK_FILE_ENV;
 
     const CHILD: &str = "THALAMUS_RETENTION_CLOCK_TEST_CHILD";
     if std::env::var_os(CHILD).is_some() {
@@ -1161,7 +1171,7 @@ async fn a_retention_advance_does_not_hide_another_sessions_adopted_host_turn() 
     assert_policy_session_gone(&f, &retained).await;
 
     let mut adopted = owner();
-    adopted.identity = BindIdentity::new(crate::opencode2::HARNESS, "adopted");
+    adopted.identity = subc_protocol::BindIdentity::new(crate::runner::host::OPENCODE2, "adopted");
     adopted.set_folder("/tmp/project");
     let reference = adopted.session_ref().unwrap();
     let earliest = crate::now().0;
@@ -1197,7 +1207,7 @@ async fn a_retention_advance_does_not_hide_another_sessions_adopted_host_turn() 
 
 #[tokio::test]
 async fn the_daemon_runner_obeys_a_session_scoped_retention_clock_only_with_test_support() {
-    use super::retention::Deadline;
+    use crate::runner::retention::Deadline;
 
     let Some(path) = retention_clock_file!(
         the_daemon_runner_obeys_a_session_scoped_retention_clock_only_with_test_support

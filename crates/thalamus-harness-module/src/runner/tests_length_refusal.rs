@@ -4,9 +4,9 @@
 //! smaller view with the provider's own count (compaction contract RD4, llm-runner §6,
 //! §12.2). A ride that brings no view makes the next run's first request ride once more;
 //! a view that applies clears the refusal.
-use super::stand_in::{self, Fixture};
-use super::test_providers::{attach_to_runner, Mc};
 use crate::neutral::store::KeptRefusal;
+use crate::runner::stand_in::{self, Fixture};
+use crate::runner::test_providers::{attach_to_runner, Mc};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::path::Path;
@@ -15,7 +15,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const VECTORS: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
+    concat!(env!("CARGO_MANIFEST_DIR"), "/../thalamus-harness-module"),
     "/test-vectors/length-refusal-v2"
 );
 
@@ -136,7 +136,7 @@ async fn recorded_provider_media_refusal_ends_the_run_and_rides_only_media() {
     let run = f.runner.active_run_id(&key).unwrap();
     step(&f, &key, 100).await;
     let body =
-        include_str!("../../test-vectors/provider-media-refusals-v2/anthropic-count-400.json");
+        include_str!("../../../thalamus-harness-module/test-vectors/provider-media-refusals-v2/anthropic-count-400.json");
     refuse(&f, &key, "provider rejected the request", Some(body)).await;
     let status = run_status(&f, &run).await;
     assert_eq!(status["state"], "error");
@@ -346,9 +346,12 @@ fn pretty(value: &Value) -> String {
 fn pin_recordings(recordings: &[(&str, String)]) {
     let published = Path::new(VECTORS);
     let record_dir = std::env::var_os("THALAMUS_RECORD_DIR").map(|dir| {
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../..")
-            .join(dir)
+        Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../thalamus-harness-module"
+        ))
+        .join("../..")
+        .join(dir)
     });
     if let Some(dir) = &record_dir {
         std::fs::create_dir_all(dir).unwrap();

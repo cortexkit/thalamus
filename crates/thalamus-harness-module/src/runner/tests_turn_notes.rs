@@ -5,10 +5,19 @@
 //! readers. The sends are written to the store as admission leaves them, so each test
 //! sets exactly the list, template and text it needs. A runner starts with the switch as
 //! it ships (on); a test about the off setting turns it off on its own runner.
-use super::*;
+use crate::runner::delivery_describe_for;
+use crate::runner::describe_opencode2_with;
+use crate::runner::describe_pi_with;
+use crate::runner::turn_notes;
+use crate::runner::*;
 use crate::RunnerAssembly;
 use cortexkit_role_llm_runner::delivery_order::Mode;
+use cortexkit_role_llm_runner::errors;
+use serde_json::json;
+use serde_json::Value;
+use std::collections::BTreeMap;
 use std::io::Write;
+use std::sync::Arc;
 
 struct Rig {
     _dir: tempfile::TempDir,
@@ -451,7 +460,7 @@ fn the_boundary_choice_takes_turn_system_only_where_a_note_is_possible() {
         )
         .unwrap()
     };
-    let off = &delivery_describe_for(crate::opencode2::HARNESS, false);
+    let off = &delivery_describe_for(crate::runner::host::OPENCODE2, false);
     let list = ordered(json!(["turn_system", "steer"]));
     assert_eq!(
         delivery::choose(&list, true, true, true, off),
@@ -488,7 +497,7 @@ fn the_boundary_choice_takes_turn_system_only_where_a_note_is_possible() {
         Some(Mode::Steer)
     );
     // On, a note goes out only under the cleared name, and the old name falls through.
-    for harness in [crate::opencode2::HARNESS, crate::pi_head::HARNESS] {
+    for harness in [crate::runner::host::OPENCODE2, crate::runner::host::PI] {
         let on = &delivery_describe_for(harness, true);
         assert_eq!(
             delivery::choose(&cleared, true, true, true, on),
@@ -1209,7 +1218,7 @@ async fn the_plugins_plan_note_reports_set_the_form_and_end_notes_it_cannot_plac
     );
     let report = |supported: bool| json!({"kind": "plan_notes_supported", "model": MODEL, "supported": supported});
     rig.report(report(true)).await;
-    assert_eq!(form(), Some(super::plan_notes::forms::SYSTEM));
+    assert_eq!(form(), Some(crate::runner::plan_notes::forms::SYSTEM));
     let writes = rig.runner.store.write_sites();
     rig.report(report(true)).await;
     assert_eq!(
@@ -1218,7 +1227,7 @@ async fn the_plugins_plan_note_reports_set_the_form_and_end_notes_it_cannot_plac
         "an unchanged answer wrote"
     );
 
-    let note = |after: &str, route: &str| super::plan_notes::PlanNote {
+    let note = |after: &str, route: &str| crate::runner::plan_notes::PlanNote {
         generation: 1,
         run_id: "run".into(),
         after: after.into(),

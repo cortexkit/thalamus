@@ -10,20 +10,20 @@ fn template() -> Template {
     .unwrap()
 }
 
-pub(crate) fn plan_with_sender(mut plan: Value, sender: &str) -> Value {
+pub fn plan_with_sender(mut plan: Value, sender: &str) -> Value {
     plan["senders"] = json!([PlanSender::new(sender)
         .with_idle_start()
         .with_templates(vec![template()])]);
     plan
 }
 
-pub(crate) fn notice() -> Value {
+pub fn notice() -> Value {
     json!({"send_id": "clock-notice", "notice": true, "delivery": ["idle_start"],
         "template": {"id": TEMPLATE_ID, "digest": template_digest(&template()),
             "slots": {"now": 1795042320}}})
 }
 
-pub(crate) fn assert_notice(page: &Value) -> &Value {
+pub fn assert_notice(page: &Value) -> &Value {
     fn has_text(value: &Value) -> bool {
         match value {
             Value::String(text) => text == EXPECTED,
@@ -44,18 +44,21 @@ pub(crate) fn assert_notice(page: &Value) -> &Value {
     notice
 }
 
-pub(crate) fn check_and_record_describe(host: &str, describe: &Value) {
+pub fn check_and_record_describe(host: &str, describe: &Value) {
     let checked = cortexkit_role_llm_runner::describe::check_describe(describe)
         .unwrap_or_else(|problems| panic!("{host}: {problems:?}"));
     assert!(checked.declares(cortexkit_role_llm_runner::capabilities::TEMPLATE_DATETIME));
     record(&format!("role-describe-{host}.json"), describe);
 }
 
-pub(crate) fn record(name: &str, reply: &Value) {
+pub fn record(name: &str, reply: &Value) {
     if let Some(dir) = std::env::var_os("THALAMUS_TEMPLATE_DATETIME_RECORD_DIR") {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../..")
-            .join(dir);
+        let dir = std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../thalamus-harness-module"
+        ))
+        .join("../..")
+        .join(dir);
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(
             dir.join(name),

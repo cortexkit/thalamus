@@ -1,5 +1,7 @@
 use super::*;
+use crate::runner::with_restart_survival;
 use crate::RunnerAssembly;
+use serde_json::json;
 
 #[tokio::test]
 async fn an_unserved_op_names_the_harness_and_warns_once_per_session_and_op() {

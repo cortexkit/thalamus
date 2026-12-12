@@ -1,41 +1,21 @@
 use crate::{health::Health, management::SharedLedger, wire, MODULE_ID};
 use cortexkit_store::{Migration, SqliteStore};
-use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
 use std::{path::Path, sync::Arc, time::Duration};
-use subc_protocol::{Flags, Frame, FrameType, ModuleHelloAckBody, Priority};
+use subc_protocol::{Flags, Frame, FrameType, Priority};
 use subc_transport::{read_frame, write_frame};
 use thalamus_harness::ledger::*;
 #[path = "../tests/support/loader_versions.rs"]
 pub(crate) mod loader_versions;
 pub(crate) mod model_failure;
-pub(crate) mod payer_refusal;
 pub(crate) mod read_tool;
 pub(crate) mod say_live;
-#[path = "../tests/support/scratch.rs"]
-pub(crate) mod scratch;
+pub(crate) use thalamus_harness_runner::tests::{
+    absolute_path, ack, assert_private_file, await_lease, payer_refusal, process_cpu_us, scratch,
+    symlink_dir,
+};
 #[cfg(feature = "test-support")]
 pub(crate) mod tool_media_refs;
 
-pub(crate) fn ack(path: &Path) -> ModuleHelloAckBody {
-    ModuleHelloAckBody {
-        resume_token: None,
-        negotiated_ver: 2,
-        subc_ops: vec![],
-        subc_capabilities: vec![],
-        machine_id: None,
-        storage: Some(
-            serde_json::to_value(StorageDescriptor {
-                module_id: MODULE_ID.into(),
-                storage_namespace: MODULE_ID.into(),
-                isolation: Isolation::Module,
-                backend: StorageBackend::Sqlite {
-                    path: path.display().to_string(),
-                },
-            })
-            .unwrap(),
-        ),
-    }
-}
 pub(crate) fn open(path: &Path) -> (Arc<SqliteStore>, SharedLedger) {
     let (store, ledger, _) = wire::open_ledger(&ack(path)).unwrap();
     (store, ledger)
@@ -68,111 +48,6 @@ fn bundled_store_sqlite_includes_the_wal_reset_fix() {
 pub(crate) fn open_once_let_go(path: &Path, within: Duration) -> (Arc<SqliteStore>, SharedLedger) {
     await_lease(path, within);
     open(path)
-}
-
-/// Waits, up to `within`, until the store lease of the store at `path`, which an instance
-/// in this process has just let go, is free.
-///
-/// When the last handle to the old instance's store goes, the store's drop starts. It
-/// closes the store's connections first (a WAL checkpoint, slow on a loaded disk) and
-/// lets the lease go last. So a handle count of zero doesn't yet mean the old instance
-/// is gone, any more than a module process that is still exiting is gone; the daemon
-/// waits for that process to exit before it starts the next one. A lease still held once
-/// `within` has passed fails, naming what the OS says holds it.
-pub(crate) fn await_lease(path: &Path, within: Duration) {
-    let descriptor: StorageDescriptor = serde_json::from_value(ack(path).storage.unwrap()).unwrap();
-    let started = std::time::Instant::now();
-    // What held the lease when it was first found held, if it was.
-    let mut held = None;
-    loop {
-        match cortexkit_store::acquire_store_lease(&descriptor) {
-            Ok(lease) => {
-                drop(lease);
-                break;
-            }
-            Err(cortexkit_store::StoreError::Lease(error))
-                if error.to_string().contains("held by a live writer")
-                    && started.elapsed() < within =>
-            {
-                held.get_or_insert_with(|| lease_holders(path.parent().unwrap()));
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(error) => panic!(
-                "the old instance's store lease: {error}; {}",
-                lease_holders(path.parent().unwrap())
-            ),
-        }
-    }
-    if let Some(held) = held {
-        eprintln!(
-            "the old instance's store lease was still held after its last store handle went \
-             ({held}); it was let go {:?} later",
-            started.elapsed()
-        );
-    }
-}
-
-/// What holds each store lease in `dir`, as the OS reports it: the process holding the
-/// lock on each `*.lease` file (`/proc/locks`), whether that process is this one, its
-/// state, and every process with the file open. Linux only; elsewhere it says so.
-#[cfg(target_os = "linux")]
-pub(crate) fn lease_holders(dir: &Path) -> String {
-    use std::os::unix::fs::MetadataExt;
-    let Ok(locks) = std::fs::read_to_string("/proc/locks") else {
-        return "no /proc/locks here".to_owned();
-    };
-    let mut report = Vec::new();
-    for file in std::fs::read_dir(dir).into_iter().flatten().flatten() {
-        let path = file.path();
-        if path
-            .extension()
-            .is_none_or(|extension| extension != "lease")
-        {
-            continue;
-        }
-        let Ok(meta) = std::fs::metadata(&path) else {
-            continue;
-        };
-        let inode = format!(":{} ", meta.ino());
-        let holders: Vec<String> = locks
-            .lines()
-            .filter(|line| line.contains(&inode))
-            .filter_map(|line| line.split_whitespace().nth(4).map(str::to_owned))
-            .map(|pid| {
-                let state = std::fs::read_to_string(format!("/proc/{pid}/status"))
-                    .ok()
-                    .and_then(|status| {
-                        status
-                            .lines()
-                            .find(|line| line.starts_with("State:"))
-                            .map(|line| line.trim_start_matches("State:").trim().to_owned())
-                    })
-                    .unwrap_or_else(|| "gone".to_owned());
-                let this = pid == std::process::id().to_string();
-                format!("pid {pid} (this test process: {this}, state {state})")
-            })
-            .collect();
-        let open: Vec<String> = std::fs::read_dir("/proc")
-            .into_iter()
-            .flatten()
-            .flatten()
-            .filter_map(|process| {
-                let pid = process.file_name().to_string_lossy().into_owned();
-                pid.parse::<u32>().ok()?;
-                let fds = std::fs::read_dir(process.path().join("fd")).ok()?;
-                fds.flatten()
-                    .any(|fd| std::fs::read_link(fd.path()).is_ok_and(|target| target == path))
-                    .then_some(pid)
-            })
-            .collect();
-        report.push(format!(
-            "{}: locked by [{}], open in [{}]",
-            path.display(),
-            holders.join(", "),
-            open.join(", ")
-        ));
-    }
-    report.join("; ")
 }
 
 /// `--migration-chains` reports exactly the chains a start records. A fresh store
@@ -699,45 +574,6 @@ fn the_manifest_covers_pi_heads_routing() {
     assert_eq!(runner["harnesses"], serde_json::json!(["pi"]));
     assert_eq!(runner["default_harness"], "pi");
 }
-
-#[cfg(not(target_os = "linux"))]
-pub(crate) fn lease_holders(_dir: &Path) -> String {
-    "no /proc/locks here".to_owned()
-}
-
-pub(crate) fn process_cpu_us() -> u64 {
-    #[cfg(unix)]
-    {
-        let at = rustix::time::clock_gettime(rustix::time::ClockId::ProcessCPUTime);
-        at.tv_sec as u64 * 1_000_000 + at.tv_nsec as u64 / 1_000
-    }
-    #[cfg(windows)]
-    thalamus_harness::test_support::process_cpu_us()
-}
-
-pub(crate) fn assert_private_file(path: &Path) {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let mode = path.metadata().unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600, "{}: {mode:o}", path.display());
-    }
-    #[cfg(windows)]
-    broca_owner_only::validate(path).unwrap();
-}
-
-pub(crate) fn absolute_path(path: &str) -> std::path::PathBuf {
-    assert!(path.starts_with('/'), "the fixture path must have a root");
-    #[cfg(unix)]
-    return path.into();
-    #[cfg(windows)]
-    format!("C:{path}").into()
-}
-
-#[cfg(unix)]
-pub(crate) use std::os::unix::fs::symlink as symlink_dir;
-#[cfg(windows)]
-pub(crate) use std::os::windows::fs::symlink_dir;
 
 /// A fixture process that lives without reading its input or contacting a remote host.
 pub(crate) fn sleeper_spec(seconds: u32) -> thalamus_holder::LaunchSpec {

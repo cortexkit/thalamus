@@ -8,7 +8,7 @@ use sha2::{Digest, Sha256};
 use std::{path::Path, sync::atomic::Ordering};
 
 const VECTORS: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
+    concat!(env!("CARGO_MANIFEST_DIR"), "/../thalamus-harness-module"),
     "/test-vectors/send-not-delivered-v3"
 );
 
@@ -36,9 +36,12 @@ fn pin_recordings(recordings: &[(&str, Body, String)]) {
     let published = Path::new(VECTORS);
     // THALAMUS_RECORD_DIR opts into recording, relative to the repository root.
     let record_dir = std::env::var_os("THALAMUS_RECORD_DIR").map(|dir| {
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../..")
-            .join(dir)
+        Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../thalamus-harness-module"
+        ))
+        .join("../..")
+        .join(dir)
     });
     if let Some(dir) = &record_dir {
         std::fs::create_dir_all(dir).unwrap();

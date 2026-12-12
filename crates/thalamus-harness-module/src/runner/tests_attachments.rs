@@ -1,10 +1,17 @@
 //! Upload admission and history authorization use the real store and runner route.
-use super::*;
 use crate::runner::stand_in::{fixture, owner, Fixture};
+use crate::runner::tests::*;
+use crate::runner::*;
 use crate::sqlite_integer::read_u64;
 use crate::RunnerAssembly;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use cortexkit_role_llm_runner::content_digest::sha256_hex;
+use cortexkit_role_llm_runner::errors;
+use serde_json::json;
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use subc_protocol::BindIdentity;
 
 async fn admit(f: &Fixture, binding: &Binding) {
     f.call(binding, "session.send", send("hello", "first"))
@@ -107,7 +114,7 @@ async fn refuses_photo_without_writing(f: &Fixture, binding: &Binding, params: V
     assert_eq!(writes(), before, "a refused send wrote to the store");
 }
 
-const DISTINCT_INPUT_MODELS: [&str; 2] = [crate::opencode2::HARNESS, crate::pi_head::HARNESS];
+const DISTINCT_INPUT_MODELS: [&str; 2] = [crate::runner::host::OPENCODE2, crate::runner::host::PI];
 
 #[tokio::test]
 async fn an_image_send_switching_to_a_text_only_model_is_refused_without_writing() {
@@ -158,7 +165,7 @@ async fn an_image_steer_checks_the_frozen_model_after_the_session_model_changes(
             })
             .unwrap();
         // The stand-in journals OpenCode rows, not Pi's transcript format.
-        if harness == crate::opencode2::HARNESS {
+        if harness == crate::runner::host::OPENCODE2 {
             let head = f.call(&binding, "session.head", json!({})).await.unwrap();
             assert_eq!(head["input"]["attachments"], "yes", "{head}");
         }
@@ -172,7 +179,7 @@ async fn an_image_steer_checks_the_frozen_model_after_the_session_model_changes(
 
 #[tokio::test]
 async fn a_refused_image_steer_does_not_observe_a_run_with_a_held_tool_call() {
-    let (f, binding) = model_fixture(crate::opencode2::HARNESS, "text", false).await;
+    let (f, binding) = model_fixture(crate::runner::host::OPENCODE2, "text", false).await;
     let key = binding.session_ref().unwrap();
     f.runner.plan_call_dispatched(&key, "m0002/held");
     assert_eq!(f.runner.plan_calls_out(&key), 1);
@@ -181,7 +188,7 @@ async fn a_refused_image_steer_does_not_observe_a_run_with_a_held_tool_call() {
     let head = f.call(&binding, "session.head", json!({})).await.unwrap();
     assert_eq!(head["input"]["attachments"], "no", "{head}");
     let snapshots = || {
-        super::super::recovery_reads::LOCAL_BODIES.scope((), async {
+        crate::runner::recovery_reads::LOCAL_BODIES.scope((), async {
             let transcript = f
                 .runner
                 .read(&binding, &json!({"from_ordinal":0}))
@@ -332,7 +339,7 @@ async fn an_ordered_send_that_joins_the_running_run_keeps_its_uploads() {
 #[test]
 fn uploads_interleaved_tool_media_renders_in_stored_order() {
     let message = json!({"info":{"role":"assistant"},"parts":[{"type":"tool","state":{"status":"completed","output":"before\nafter","attachments":[{"type":"file","mime":"image/png","url":"data:image/png;base64,YWJj"}],"metadata":{"media_order":[{"text":"before"},{"attachment":0},{"text":"after"}]}}}]});
-    let rendered = super::super::attachments::inline(&message, "opencode").unwrap();
+    let rendered = crate::runner::attachments::inline(&message, "opencode").unwrap();
     assert_eq!(rendered["parts"][0]["state"]["output"],"before\n[media not shown: kind=image mime=image/png bytes=3 sha256=ba7816bf8f01 reason=not_requested]\nafter");
     assert!(rendered["parts"][0]["state"].get("attachments").is_none());
     assert!(message["parts"][0]["state"]["attachments"].is_array());
@@ -353,7 +360,8 @@ fn an_opencode2_default_read_serves_markers_for_attached_and_tool_result_media()
     let marker = "[media not shown: kind=image mime=image/png bytes=3 sha256=ba7816bf8f01 reason=not_requested]";
     let user = json!({"id":"msg_u","type":"user","text":"Look.","time":{"created":1},
         "files":[{"data":data,"mime":"image/png","source":{"type":"inline"}}]});
-    let rendered = super::super::attachments::inline(&user, crate::opencode2::HARNESS).unwrap();
+    let rendered =
+        crate::runner::attachments::inline(&user, crate::runner::host::OPENCODE2).unwrap();
     assert_eq!(rendered["files"], json!([{"type":"text","text":marker}]));
     assert_eq!(rendered["text"], "Look.");
     assert_eq!(members(&rendered), members(&user));
@@ -363,7 +371,8 @@ fn an_opencode2_default_read_serves_markers_for_attached_and_tool_result_media()
             {"type":"text","text":"before"},
             {"type":"file","mime":"image/png","uri":format!("data:image/png;base64,{data}")},
             {"type":"text","text":"after"}]}}]});
-    let rendered = super::super::attachments::inline(&tool, crate::opencode2::HARNESS).unwrap();
+    let rendered =
+        crate::runner::attachments::inline(&tool, crate::runner::host::OPENCODE2).unwrap();
     assert_eq!(
         rendered["content"][1]["state"]["content"],
         json!([{"type":"text","text":format!("before\n{marker}\nafter")}])
@@ -377,7 +386,7 @@ fn an_opencode2_default_read_serves_markers_for_attached_and_tool_result_media()
     let plain = json!({"id":"msg_p","type":"assistant","time":{"created":3},"content":[
         {"type":"tool","id":"call_2","name":"read","state":{"status":"completed","input":{},
             "content":[{"type":"text","text":"body"}]}}]});
-    assert!(super::super::attachments::inline(&plain, crate::opencode2::HARNESS).is_none());
+    assert!(crate::runner::attachments::inline(&plain, crate::runner::host::OPENCODE2).is_none());
 }
 
 /// A default read of a Claude Code message (a Messages API body) puts a marker text block in
@@ -403,7 +412,8 @@ fn a_claude_code_default_read_serves_markers_for_photos_files_and_tool_result_im
         by_url,
         note,
     ]});
-    let rendered = super::super::attachments::inline(&sent, crate::claude_code::HARNESS).unwrap();
+    let rendered =
+        crate::runner::attachments::inline(&sent, crate::runner::host::CLAUDE_CODE).unwrap();
     assert_eq!(
         rendered,
         json!({"role":"user","content":[
@@ -416,7 +426,8 @@ fn a_claude_code_default_read_serves_markers_for_photos_files_and_tool_result_im
     );
     let result = json!({"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1",
         "content":[{"type":"text","text":"shot"}, image("image/jpeg"), {"type":"text","text":"done"}]}]});
-    let rendered = super::super::attachments::inline(&result, crate::claude_code::HARNESS).unwrap();
+    let rendered =
+        crate::runner::attachments::inline(&result, crate::runner::host::CLAUDE_CODE).unwrap();
     // A tool result's parts become the one text a text-only result is, in order.
     let joined = format!(
         "shot\n{}\ndone",
@@ -433,7 +444,7 @@ fn a_claude_code_default_read_serves_markers_for_photos_files_and_tool_result_im
         json!({"role":"assistant","content":[{"type":"text","text":"Seen."}]}),
     ] {
         assert!(
-            super::super::attachments::inline(&plain, crate::claude_code::HARNESS).is_none(),
+            crate::runner::attachments::inline(&plain, crate::runner::host::CLAUDE_CODE).is_none(),
             "{plain}"
         );
     }
@@ -446,7 +457,7 @@ fn a_claude_code_default_read_serves_markers_for_photos_files_and_tool_result_im
 fn described_opencode2_media_is_found_for_a_marker_read() {
     let reference =
         json!({"type":"media_ref","sha256":"00","byte_size":3,"mime":"image/png","kind":"image"});
-    let has = super::super::attachments::has_media_refs;
+    let has = crate::runner::attachments::has_media_refs;
     assert!(has(
         &json!({"type":"user","files":[{"mime":"image/png","data":reference}]})
     ));
@@ -475,7 +486,7 @@ fn uploads_a_data_url_range_decodes_only_its_bytes() {
         (500, 1000),
     ] {
         assert_eq!(
-            super::super::attachments::data_url_range(&url, start, end).unwrap(),
+            crate::runner::attachments::data_url_range(&url, start, end).unwrap(),
             bytes[start as usize..end as usize],
             "{start}..{end}"
         );
@@ -544,7 +555,7 @@ fn on_opencode2(
     use store::entries::{EntryInput, SourceCheckpoint};
     let key = binding.session_ref().unwrap();
     let mut session = f.runner.session(&key).unwrap().unwrap();
-    session.harness = crate::opencode2::HARNESS.to_owned();
+    session.harness = crate::runner::host::OPENCODE2.to_owned();
     session.parked = true;
     f.runner
         .store
@@ -596,7 +607,7 @@ fn on_opencode2(
 /// The OpenCode 2 server's own database in `folder`, holding `rows` of their sessions, in
 /// order, as OpenCode 2.2.3 keeps them: the row's id and type in their own columns.
 fn opencode2_database(folder: &std::path::Path, rows: &[(&str, &Value)]) {
-    let path = crate::opencode2::stored_media::database(folder.to_str().unwrap());
+    let path = crate::agent_streams::sources::opencode2_database(folder.to_str().unwrap());
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     let db = rusqlite::Connection::open(&path).unwrap();
     db.execute_batch(crate::opencode2::stored_media::TEST_SCHEMA)
@@ -723,7 +734,7 @@ fn restarted(f: &Fixture, server: &Arc<Opencode2Server>, keys: &[&str]) -> Arc<R
         crate::high_water::test_handle(&f.store),
         f.ledger.clone(),
         BTreeMap::from([(
-            crate::opencode2::HARNESS.to_owned(),
+            crate::runner::host::OPENCODE2.to_owned(),
             f.host.clone() as Arc<dyn host::Host>,
         )]),
         None,
@@ -748,7 +759,7 @@ fn restarted(f: &Fixture, server: &Arc<Opencode2Server>, keys: &[&str]) -> Arc<R
 async fn opencode2_tool_result_images_stored_without_media_records_get_them_once() {
     let f = fixture();
     let other = Binding {
-        identity: BindIdentity::new(crate::opencode2::HARNESS, "other"),
+        identity: BindIdentity::new(crate::runner::host::OPENCODE2, "other"),
         ..owner()
     };
     admit(&f, &owner()).await;

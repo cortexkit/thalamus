@@ -11,10 +11,10 @@ const BUDGET: Duration = Duration::from_millis(300);
 type Pause = (oneshot::Sender<()>, oneshot::Receiver<()>);
 
 #[derive(Default)]
-pub(crate) struct PricingCatalog {
-    pub(crate) calls: Mutex<Vec<Value>>,
-    pub(crate) version: AtomicI64,
-    pub(crate) stall_next_get: Mutex<Option<Pause>>,
+pub struct PricingCatalog {
+    pub calls: Mutex<Vec<Value>>,
+    pub version: AtomicI64,
+    pub stall_next_get: Mutex<Option<Pause>>,
 }
 
 fn fact(units: i64, exponent: u8, per: Option<u64>) -> Value {

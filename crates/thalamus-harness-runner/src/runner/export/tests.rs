@@ -114,8 +114,8 @@ fn a_staged_file_is_owner_only_hashed_and_gone_unless_published() {
 
 #[test]
 fn an_export_name_is_unique_and_safe_on_every_file_system() {
-    let first = export_name(crate::opencode2::HARNESS, "ses_a/b:c");
-    let second = export_name(crate::opencode2::HARNESS, "ses_a/b:c");
+    let first = export_name(crate::runner::host::OPENCODE2, "ses_a/b:c");
+    let second = export_name(crate::runner::host::OPENCODE2, "ses_a/b:c");
     assert_ne!(first, second);
     assert!(first.starts_with("thalamus-harness-ses_a_b_c-"), "{first}");
     assert!(export_name("pi", "0190-pi").starts_with("thalamus-harness-0190-pi-"));
@@ -163,7 +163,7 @@ fn a_message_row_names_its_message_sender_ids_marks_and_template() {
         ),
     ];
     assert_eq!(
-        rows(crate::opencode2::HARNESS, &sends, ""),
+        rows(crate::runner::host::OPENCODE2, &sends, ""),
         vec![
             json!({"mid": "m-one", "send_id": "one", "client_message_id": "c-1",
                 "sender": "prefrontal-core", "delivered_as": "queue"}),
@@ -193,7 +193,7 @@ fn a_ride_is_listed_by_its_call_with_the_text_it_carried() {
         )
     };
     assert_eq!(
-        rows(crate::opencode2::HARNESS, &[ride("magic-context")], ""),
+        rows(crate::runner::host::OPENCODE2, &[ride("magic-context")], ""),
         vec![json!({"call_key": "m-assistant/call-1", "send_id": "r",
             "sender": "magic-context", "template": "reminder", "delivered_as": "tool_result",
             "text": "Remember\nthis."})]
@@ -223,7 +223,7 @@ fn a_landed_turn_note_has_no_row() {
         "sender": "magic-context", "delivery": "turn_system", "ordered": order}));
     assert!(super::super::turn_notes::is_note(&note));
     assert_eq!(
-        rows(crate::opencode2::HARNESS, &[note], ""),
+        rows(crate::runner::host::OPENCODE2, &[note], ""),
         Vec::<Value>::new()
     );
 }
@@ -260,7 +260,7 @@ fn rows_name_only_what_the_history_still_holds() {
 /// The binding of the owner on OpenCode 2 session `session`.
 fn bound(session: &str) -> Binding {
     let mut binding = owner();
-    binding.identity = BindIdentity::new(crate::opencode2::HARNESS, session);
+    binding.identity = BindIdentity::new(crate::runner::host::OPENCODE2, session);
     binding
 }
 
@@ -280,7 +280,7 @@ fn condition(refusal: &Refusal) -> &str {
 }
 
 /// A session with one finished turn, held and idle.
-pub(super) async fn idle_session(f: &Fixture, binding: &Binding) {
+pub async fn idle_session(f: &Fixture, binding: &Binding) {
     f.call(
         binding,
         "session.send",
@@ -502,7 +502,11 @@ async fn the_tag_floor_is_the_highest_number_shown_or_given_or_the_moved_checkpo
 /// members.
 #[test]
 fn the_published_sample_checks_against_its_own_files() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("test-vectors/session-export-v1");
+    let dir = Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../thalamus-harness-module"
+    ))
+    .join("test-vectors/session-export-v1");
     for (host, extension) in [("opencode2", "json"), ("pi", "jsonl")] {
         let export = std::fs::read(dir.join(host).join(format!("export.{extension}"))).unwrap();
         let reply: Value =

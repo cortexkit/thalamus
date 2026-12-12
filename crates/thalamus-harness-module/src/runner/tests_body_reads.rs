@@ -3,10 +3,15 @@
 //! message wait or refuse: observation goes on, every other read is served, and the run
 //! the message ends still ends. Here the session's messages live only on an OpenCode 2
 //! server the runner reads them back from, a stand-in serving them from memory.
-use super::*;
 use crate::runner::stand_in::{fixture, owner, Fixture};
+use crate::runner::tests::*;
+use crate::runner::*;
+use serde_json::json;
+use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::sync::Mutex;
 use store::harness_content::ContentLocator;
 
 fn key() -> String {

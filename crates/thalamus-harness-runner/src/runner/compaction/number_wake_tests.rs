@@ -104,9 +104,12 @@ pub(super) fn sent(notices: &Bodies) -> usize {
 /// Where the samples go, when a run records them.
 fn record_dir() -> Option<std::path::PathBuf> {
     let dir = std::env::var_os("THALAMUS_RECORD_DIR")?;
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join(dir);
+    let dir = std::path::Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../thalamus-harness-module"
+    ))
+    .join("../..")
+    .join(dir);
     std::fs::create_dir_all(&dir).unwrap();
     Some(dir)
 }

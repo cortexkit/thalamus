@@ -1,7 +1,7 @@
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Default)]
-pub(crate) struct Log(Arc<Mutex<Vec<serde_json::Map<String, serde_json::Value>>>>);
+pub struct Log(Arc<Mutex<Vec<serde_json::Map<String, serde_json::Value>>>>);
 
 #[derive(Default)]
 struct Fields(serde_json::Map<String, serde_json::Value>);
@@ -41,10 +41,10 @@ impl crate::test_tracing::Capture for Log {
     }
 }
 impl Log {
-    pub(crate) fn enter(&self) -> crate::test_tracing::Guard {
+    pub fn enter(&self) -> crate::test_tracing::Guard {
         crate::test_tracing::enter(self.clone())
     }
-    pub(crate) fn events(&self, message: &str) -> Vec<serde_json::Value> {
+    pub fn events(&self, message: &str) -> Vec<serde_json::Value> {
         self.0
             .lock()
             .unwrap()

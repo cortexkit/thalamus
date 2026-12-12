@@ -6,9 +6,9 @@ use serde_json::json;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-pub(crate) const S: &str = "session";
-pub(crate) const CURRENT: &str = "lin_g2_current";
-pub(crate) const DEAD_LINE: &str = "lin_g1_dead";
+pub const S: &str = "session";
+pub const CURRENT: &str = "lin_g2_current";
+pub const DEAD_LINE: &str = "lin_g1_dead";
 
 /// Tables that name a line but are kept when it is deleted: each is keyed by session,
 /// or holds evidence about a retired lifetime that outlives the line.
@@ -47,7 +47,7 @@ fn database(name: &str) -> (PathBuf, Arc<SqliteStore>, Store) {
 }
 
 /// Record session `session` with `record` as its record row.
-pub(crate) fn session(db: &SqliteStore, session: &str, record: Value) {
+pub fn session(db: &SqliteStore, session: &str, record: Value) {
     db.with_conn_fenced(|tx| {
         tx.execute(
             "INSERT INTO harness_runner_session(session_ref,record,updated_at) VALUES (?1,?2,0)
@@ -61,7 +61,7 @@ pub(crate) fn session(db: &SqliteStore, session: &str, record: Value) {
 /// Store line `lineage` of `session` with `entries` entries (ordinals 1 on), each with a
 /// row in every per-entry table (every tenth entry also in the sparse ones), and the
 /// catalog and window rows the open-time check expects for them.
-pub(crate) fn fill(db: &SqliteStore, session: &str, lineage: &str, entries: u64) {
+pub fn fill(db: &SqliteStore, session: &str, lineage: &str, entries: u64) {
     db.with_conn_fenced(|tx| {
         tx.execute(
             "INSERT INTO harness_runner_lineage(session_ref,lineage,entry_count,projection_through) VALUES (?1,?2,?3,?3)",
@@ -143,7 +143,7 @@ pub(crate) fn rows_by_table(
     .unwrap()
 }
 
-pub(crate) fn rows(db: &SqliteStore, session: &str, lineage: &str) -> u64 {
+pub fn rows(db: &SqliteStore, session: &str, lineage: &str) -> u64 {
     rows_by_table(db, session, lineage).values().sum()
 }
 
@@ -179,7 +179,7 @@ fn everything(db: &SqliteStore) -> String {
 
 /// A live session on line `CURRENT` that left line `DEAD_LINE`, with the transition
 /// that left it.
-pub(crate) fn live_session_with_a_dead_line(db: &SqliteStore, entries: u64) {
+pub fn live_session_with_a_dead_line(db: &SqliteStore, entries: u64) {
     session(db, S, json!({"lineage": CURRENT}));
     fill(db, S, DEAD_LINE, entries);
     fill(db, S, CURRENT, 5);

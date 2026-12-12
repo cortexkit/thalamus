@@ -819,9 +819,12 @@ async fn a_withheld_refusal_builds_the_runs_error_from_routings_answer() {
         "{head}"
     );
     if let Some(dir) = std::env::var_os("THALAMUS_RECORD_DIR") {
-        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../..")
-            .join(dir);
+        let dir = std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../thalamus-harness-module"
+        ))
+        .join("../..")
+        .join(dir);
         std::fs::create_dir_all(&dir).unwrap();
         for (name, body) in [("run-status.json", &status), ("session-head.json", &head)] {
             std::fs::write(dir.join(name), serde_json::to_vec_pretty(body).unwrap()).unwrap();

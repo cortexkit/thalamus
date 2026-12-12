@@ -307,8 +307,11 @@ fn the_recorded_stored_views_are_what_the_runner_stores() {
     // using the rules it was first served with.
     views.plan_version = Some(4);
     failed(&mut views, 7, &at(Some("a1"), Some("1"), None)).unwrap();
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("test-vectors/render-failed-v1/stored-views-skip.json");
+    let path = std::path::Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../thalamus-harness-module"
+    ))
+    .join("test-vectors/render-failed-v1/stored-views-skip.json");
     let text = format!("{}\n", serde_json::to_string_pretty(&views).unwrap());
     if std::env::var_os("THALAMUS_WRITE_RENDER_FAILED_SAMPLES").is_some() {
         std::fs::write(&path, &text).unwrap();

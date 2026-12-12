@@ -5,7 +5,7 @@
 
 use serde_json::{json, Value};
 
-use super::rig::{surface, Rig, Shape};
+use crate::runner::compaction::rig::{surface, Rig, Shape};
 
 /// The Setup the session's first step sent.
 async fn first_setup(shape: Shape, hosted: &[Shape]) -> Value {

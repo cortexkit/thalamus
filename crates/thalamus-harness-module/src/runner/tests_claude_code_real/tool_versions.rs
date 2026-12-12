@@ -12,7 +12,7 @@ async fn real_claude_code_tool_versions() {
     })).await;
     let binding = rig.binding("cc-tool-versions");
     let _gateway = rig.through_gateway().await;
-    let harness = crate::claude_code::HARNESS;
+    let harness = crate::runner::host::CLAUDE_CODE;
     rig.runner.enable_tool_versions_for_test();
     let tools = Tools {
         provider: "prefrontal-core",

@@ -74,14 +74,14 @@ pub struct StandInDoor {
 
 /// Separate routes to the same stream. Sealing the cut blocks the source; accepting
 /// the cut opens the receiver for writing.
-#[cfg(test)]
-pub(crate) struct Takeover {
-    pub(crate) door: std::sync::Arc<StandInDoor>,
+#[cfg(any(test, feature = "test-seams"))]
+pub struct Takeover {
+    pub door: std::sync::Arc<StandInDoor>,
     phase: Mutex<TakeoverPhase>,
     source_admits: std::sync::atomic::AtomicUsize,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 #[derive(Clone, Copy)]
 enum TakeoverPhase {
     Source,
@@ -90,9 +90,9 @@ enum TakeoverPhase {
     Closed,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 impl Takeover {
-    pub(crate) fn new() -> std::sync::Arc<Self> {
+    pub fn new() -> std::sync::Arc<Self> {
         std::sync::Arc::new(Self {
             door: std::sync::Arc::new(StandInDoor::uploading()),
             phase: Mutex::new(TakeoverPhase::Source),
@@ -100,26 +100,23 @@ impl Takeover {
         })
     }
 
-    pub(crate) fn route(
-        self: &std::sync::Arc<Self>,
-        receiver: bool,
-    ) -> std::sync::Arc<dyn Transport> {
+    pub fn route(self: &std::sync::Arc<Self>, receiver: bool) -> std::sync::Arc<dyn Transport> {
         std::sync::Arc::new(TakeoverRoute {
             takeover: self.clone(),
             receiver,
         })
     }
 
-    pub(crate) fn seal(&self, cut: &str, reference: &str, end: u64) {
+    pub fn seal(&self, cut: &str, reference: &str, end: u64) {
         self.door.seal_for_move(cut, reference, end);
         *self.phase.lock().unwrap() = TakeoverPhase::Sealed;
     }
 
-    pub(crate) fn accept(&self) {
+    pub fn accept(&self) {
         *self.phase.lock().unwrap() = TakeoverPhase::Receiver;
     }
 
-    pub(crate) fn accept_return(&self) {
+    pub fn accept_return(&self) {
         *self.phase.lock().unwrap() = TakeoverPhase::Source;
     }
 
@@ -127,19 +124,19 @@ impl Takeover {
         *self.phase.lock().unwrap() = TakeoverPhase::Closed;
     }
 
-    pub(crate) fn source_admits(&self) -> usize {
+    pub fn source_admits(&self) -> usize {
         self.source_admits
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 struct TakeoverRoute {
     takeover: std::sync::Arc<Takeover>,
     receiver: bool,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 #[async_trait::async_trait]
 impl Transport for TakeoverRoute {
     async fn call(&self, method: &str, params: Value) -> Result<Value, DoorError> {
@@ -176,7 +173,7 @@ impl Transport for TakeoverRoute {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 #[tokio::test]
 async fn takeover_door_enforces_the_cut_lease_for_each_route() {
     use super::door::Door;
@@ -319,13 +316,13 @@ impl StandInDoor {
         self.lock().calls.iter().filter(|m| *m == method).count()
     }
 
-    #[cfg(test)]
-    pub(crate) fn cut_payload_reads(&self) -> usize {
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn cut_payload_reads(&self) -> usize {
         self.lock().cut_payload_reads
     }
 
-    #[cfg(test)]
-    pub(crate) fn seal_for_move(&self, cut: &str, reference: &str, end: u64) {
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn seal_for_move(&self, cut: &str, reference: &str, end: u64) {
         let mut inner = self.lock();
         let container = &inner.containers[reference];
         assert!(end <= container.cloud);
@@ -338,8 +335,8 @@ impl StandInDoor {
         inner.cuts.insert((cut.into(), reference.into()), item);
     }
 
-    #[cfg(test)]
-    pub(crate) fn misreport_cut_digest(&self, cut: &str, reference: &str) {
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn misreport_cut_digest(&self, cut: &str, reference: &str) {
         self.lock()
             .cuts
             .get_mut(&(cut.into(), reference.into()))

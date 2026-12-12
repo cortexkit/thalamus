@@ -1,6 +1,6 @@
-use super::*;
+use crate::runner::agent_data::*;
 use crate::{
-    agent_streams::{door::Door, round_trip::FileHosts, stand_in::StandInDoor, Pacing},
+    agent_streams::{door::Door, producer::FileHosts, stand_in::StandInDoor, Pacing},
     runner::{
         stand_in::{fixture, owner, Fixture},
         store::harness_content::ContentLocator,
@@ -11,7 +11,9 @@ use cortexkit_role_agent_data::errors::RefusalCode;
 use serde_json::json;
 use std::sync::Arc;
 
+#[cfg(test)]
 mod export_recovery;
+#[cfg(test)]
 mod registered_names;
 
 const CUT: &str = "0123456789abcdef0123456789abcdef";
@@ -22,7 +24,7 @@ async fn file_move_versions_require_evidence_for_the_current_native_session() {
     let path = f._dir.path().join("native.jsonl");
     let mut head = Head {
         session_ref: "file-move-head".into(),
-        harness: crate::pi_head::HARNESS.into(),
+        harness: crate::runner::host::PI.into(),
         native: "current".into(),
         source: agent_streams::sources::Source::File { path: path.clone() },
         project_root: String::new(),
@@ -55,7 +57,7 @@ async fn file_move_versions_require_evidence_for_the_current_native_session() {
         );
     }
 
-    head.harness = crate::claude_code::HARNESS.into();
+    head.harness = crate::runner::host::CLAUDE_CODE.into();
     std::fs::write(
         &path,
         concat!(
@@ -109,7 +111,7 @@ fn on_gate_edge(edge: GateEdge, run: impl FnOnce() + 'static) {
     GATE_EDGE.with_borrow_mut(|hook| assert!(hook.replace((edge, Box::new(run))).is_none()));
 }
 
-fn request(op: &str, refs: &[Ref]) -> Request {
+pub fn request(op: &str, refs: &[Ref]) -> Request {
     let params = if op == "busy" {
         json!({"refs":refs})
     } else {
@@ -125,7 +127,7 @@ fn prepare_request(reference: &Ref) -> CutRequest {
     request
 }
 
-pub(in crate::runner) fn freeze_opencode2_head(runner: &Runner, session_ref: &str) {
+pub fn freeze_opencode2_head(runner: &Runner, session_ref: &str) {
     runner
         .freeze_move_sessions(&prepare_request(&Ref::new(
             "opencode2-session",
@@ -339,30 +341,6 @@ async fn an_open_idle_watch_does_not_block_prepare() {
     cut(&f.runner, "abort", &reference).await.unwrap();
 }
 
-#[tokio::test]
-async fn harness_move_reads_during_computer_move_freeze() {
-    let (f, binding, reference) = idle_export().await;
-    let _producer = stream(&f, &Arc::new(StandInDoor::new()), &reference).await;
-    let selection = json!({"from_ordinal":1,"limit":2});
-    let before = f
-        .call(&binding, ops::SESSION_READ, selection.clone())
-        .await
-        .unwrap();
-    cut(&f.runner, "prepare", &reference).await.unwrap();
-    let head = f
-        .call(&binding, ops::SESSION_READ, json!({}))
-        .await
-        .unwrap();
-    let frozen = f
-        .call(&binding, ops::SESSION_READ, selection)
-        .await
-        .unwrap();
-    assert_eq!(frozen["messages"], before["messages"]);
-    assert_eq!(frozen["messages"].as_array().unwrap().len(), 2);
-    assert_eq!(head["history_version"], frozen["history_version"]);
-    cut(&f.runner, "abort", &reference).await.unwrap();
-}
-
 async fn start() -> (Fixture, Binding, Ref) {
     let (f, binding, reference, _) = start_with_receipt().await;
     (f, binding, reference)
@@ -429,7 +407,7 @@ async fn idle() -> (Fixture, Binding, Ref) {
     (f, binding, reference)
 }
 
-async fn idle_export() -> (Fixture, Binding, Ref) {
+pub async fn idle_export() -> (Fixture, Binding, Ref) {
     let (f, binding, reference) = idle().await;
     // The stand-in host doesn't resolve output references after the turn.
     f.runner
@@ -444,7 +422,11 @@ async fn idle_export() -> (Fixture, Binding, Ref) {
     (f, binding, reference)
 }
 
-async fn stream(f: &Fixture, door: &Arc<StandInDoor>, reference: &Ref) -> agent_streams::Producer {
+pub async fn stream(
+    f: &Fixture,
+    door: &Arc<StandInDoor>,
+    reference: &Ref,
+) -> agent_streams::Producer {
     let producer = start_stream(f, door.clone());
     wait_for_first_fill(f, &producer, reference).await;
     producer
@@ -495,13 +477,13 @@ async fn wait_for_first_fill(f: &Fixture, producer: &agent_streams::Producer, re
     .expect("the fixture's first fill did not finish");
 }
 
-async fn cut(runner: &Runner, op: &str, reference: &Ref) -> Result<Value, ErrorBody> {
+pub async fn cut(runner: &Runner, op: &str, reference: &Ref) -> Result<Value, ErrorBody> {
     runner
         .agent_data(request(op, std::slice::from_ref(reference)))
         .await
 }
 
-async fn assert_send_refused(f: &Fixture, binding: &Binding) {
+pub async fn assert_send_refused(f: &Fixture, binding: &Binding) {
     let refusal = Box::pin(f.call(
         binding,
         ops::SESSION_SEND,
@@ -753,7 +735,7 @@ async fn a_restore_on_the_computer_that_wrote_the_archive_reopens_its_closed_cop
     // The session lives on an OpenCode 2 server, whose runner state names its agent and
     // host version as every real move's does.
     let server = f._dir.path().join("opencode-server");
-    let database = crate::opencode2::stored_media::database(server.to_str().unwrap());
+    let database = crate::agent_streams::sources::opencode2_database(server.to_str().unwrap());
     std::fs::create_dir_all(database.parent().unwrap()).unwrap();
     rusqlite::Connection::open(&database)
         .unwrap()
@@ -1529,66 +1511,6 @@ fn assert_state_frame(door: &StandInDoor, reference: &Ref, end: u64, expected: &
 }
 
 #[tokio::test]
-async fn prepared_freeze_survives_restart_replays_and_abort_reopens() {
-    let (mut f, binding, reference) = idle_export().await;
-    let door = Arc::new(StandInDoor::new());
-    let producer = stream(&f, &door, &reference).await;
-    let first = cut(&f.runner, "prepare", &reference).await.unwrap();
-    let reply: PrepareReply = serde_json::from_value(first.clone()).unwrap();
-    let item = &reply.items[0];
-    assert!(item.frozen && reply.external.is_empty());
-    assert_eq!(item.session_ref, binding.session_ref().unwrap());
-    let actual = Door::new(door.clone())
-        .digest(&producer::move_container(&reference.r#ref), None)
-        .await
-        .unwrap();
-    assert_eq!(
-        (item.end_offset, item.digest.as_str()),
-        (actual.end, actual.digest.as_str())
-    );
-    assert_send_refused(&f, &binding).await;
-
-    drop(producer);
-    f.restart();
-    assert_send_refused(&f, &binding).await;
-    assert_eq!(
-        cut(&f.runner, "status", &reference).await.unwrap(),
-        json!({"step":"prepared"})
-    );
-    assert_eq!(cut(&f.runner, "prepare", &reference).await.unwrap(), first);
-    let different = f
-        .runner
-        .agent_data(request("prepare", &[]))
-        .await
-        .unwrap_err();
-    assert_eq!(different.code.as_str(), "id_reused");
-    let mismatch = f
-        .runner
-        .agent_data(request("abort", &[]))
-        .await
-        .unwrap_err();
-    assert_eq!(mismatch.code.as_str(), "invalid_state");
-    assert_eq!(
-        mismatch.detail.unwrap(),
-        json!({"step":"prepared","refs":[reference.clone()]})
-    );
-    for _ in 0..2 {
-        assert_eq!(
-            cut(&f.runner, "abort", &reference).await.unwrap(),
-            json!({})
-        );
-    }
-    assert_eq!(
-        cut(&f.runner, "status", &reference).await.unwrap(),
-        json!({"step":"aborted"})
-    );
-    assert_eq!(cut(&f.runner, "prepare", &reference).await.unwrap(), first);
-    Box::pin(f.call(&binding, ops::SESSION_SEND, send("After abort", "unfrozen")))
-        .await
-        .unwrap();
-}
-
-#[tokio::test]
 async fn prepare_refuses_active_run_and_queued_send_without_freezing() {
     let (f, binding, reference) = start().await;
     let busy = cut(&f.runner, "busy", &reference).await.unwrap();
@@ -1604,7 +1526,7 @@ async fn prepare_refuses_active_run_and_queued_send_without_freezing() {
     // cannot turn the queued send into a pending run before we ask about it.
     let (started, entered) = tokio::sync::oneshot::channel();
     let runner = f.runner.clone();
-    let enqueue = tokio::spawn(super::super::send::SEND_RECORDED_BARRIER.scope(
+    let enqueue = tokio::spawn(crate::runner::send::SEND_RECORDED_BARRIER.scope(
         std::cell::RefCell::new(Some(started)),
         async move {
             let mut queued = send("Waiting in the queue", "queued");

@@ -154,7 +154,7 @@ async fn sdk_route_facts_preserve_observation_report_and_pinned_sample_envelopes
         let publisher = crate::fact_events::Publisher::open(store.clone(), crate::session_events::ROUTE_FACT).unwrap();
         let observation = br#"{"op":"route.account_observe","params":{"admission_id":"admission-1","attempt_outcome":{"status":"served"},"credential_id":"credential-1","event_id":"observation-1","headers":{"anthropic-ratelimit-unified-5h-reset":"1794801910","anthropic-ratelimit-unified-5h-utilization":"0.42","anthropic-ratelimit-unified-7d-reset":"1794888310","anthropic-ratelimit-unified-7d-utilization":"0.18"},"kind":"attempt","run_id":"run-1","served_account_id":"account-1"}}"#;
         let report = br#"{"op":"route.report","params":{"decision_id":"decision-1","delivery_key":"delivery-1","outcome":"served"}}"#;
-        let sample = include_bytes!("../../../../test-vectors/bus-route-fact-v1/typed-success.json");
+        let sample = include_bytes!("../../../../../thalamus-harness-module/test-vectors/bus-route-fact-v1/typed-success.json");
         let cases: [(&str, &str, &[u8]); 3] = [
             ("observation", "observation-1", observation),
             ("report", "decision-1:delivery-1", report),

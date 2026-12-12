@@ -3,6 +3,8 @@ use super::*;
 use crate::runner::host::{HeldClassification, Host};
 use crate::runner::stand_in::StandInHost;
 use crate::RunnerAssembly;
+use serde_json::json;
+use serde_json::Value;
 use std::future::Future;
 use tokio::sync::oneshot;
 
@@ -163,11 +165,11 @@ async fn an_attached_host_sends_while_another_hosts_classification_and_recovery_
             f.ledger.clone(),
             std::collections::BTreeMap::from([
                 (
-                    crate::opencode2::HARNESS.into(),
+                    crate::runner::host::OPENCODE2.into(),
                     f.host.clone() as std::sync::Arc<dyn Host>,
                 ),
                 (
-                    crate::pi_head::HARNESS.into(),
+                    crate::runner::host::PI.into(),
                     other.clone() as std::sync::Arc<dyn Host>,
                 ),
             ]),
@@ -186,7 +188,7 @@ async fn an_attached_host_sends_while_another_hosts_classification_and_recovery_
         other.serve(&runner);
         f.runner = runner;
         let mut binding = owner();
-        binding.identity = subc_protocol::BindIdentity::new(crate::pi_head::HARNESS, "other-head");
+        binding.identity = subc_protocol::BindIdentity::new(crate::runner::host::PI, "other-head");
         f.call(
             &binding,
             "session.send",
@@ -237,7 +239,7 @@ async fn pi_startup_seeds_only_session_rows_and_classifies_before_bind() {
     ];
     for (index, file) in files.iter().enumerate() {
         let mut record = original.clone();
-        record.harness = crate::pi_head::HARNESS.into();
+        record.harness = crate::runner::host::PI.into();
         record.key = format!("pi-key-{index}");
         record.content = Some(store::harness_content::ContentLocator::Pi {
             file: file.clone(),
@@ -297,11 +299,11 @@ async fn queued_recovery_hosts() -> (Fixture, std::sync::Arc<StandInHost>, Vec<S
         f.ledger.clone(),
         std::collections::BTreeMap::from([
             (
-                crate::opencode2::HARNESS.into(),
+                crate::runner::host::OPENCODE2.into(),
                 f.host.clone() as std::sync::Arc<dyn Host>,
             ),
             (
-                crate::pi_head::HARNESS.into(),
+                crate::runner::host::PI.into(),
                 other.clone() as std::sync::Arc<dyn Host>,
             ),
         ]),
@@ -323,7 +325,7 @@ async fn queued_recovery_hosts() -> (Fixture, std::sync::Arc<StandInHost>, Vec<S
     for n in 0..4 {
         let mut binding = owner();
         binding.identity =
-            subc_protocol::BindIdentity::new(crate::pi_head::HARNESS, format!("queued-{n}"));
+            subc_protocol::BindIdentity::new(crate::runner::host::PI, format!("queued-{n}"));
         f.call(
             &binding,
             "session.send",
@@ -403,7 +405,7 @@ async fn four_unknown_hosts_do_not_wait_for_queues_and_an_attached_host_recovers
     for reference in &queued {
         assert!(f
             .runner
-            .outbox_recovery_deadline(reference, super::super::outbox::DRAIN_BOUND)
+            .outbox_recovery_deadline(reference, crate::runner::outbox::DRAIN_BOUND)
             .await
             .is_none());
     }
@@ -422,7 +424,7 @@ async fn a_queue_wait_that_timed_out_is_not_started_again() {
     );
     assert!(
         f.runner
-            .outbox_recovery_deadline(reference, super::super::outbox::DRAIN_BOUND)
+            .outbox_recovery_deadline(reference, crate::runner::outbox::DRAIN_BOUND)
             .await
             .is_none(),
         "a recovery retry restarted the queue wait budget"

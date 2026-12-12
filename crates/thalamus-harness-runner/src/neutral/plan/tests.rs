@@ -229,9 +229,12 @@ fn check_render_vectors(file: &str, about: &str, cases: Vec<Value>) {
 /// Compare vector file `file` with `current`, or rewrite it when
 /// `THALAMUS_WRITE_RENDER_VECTORS` is set.
 fn check_vector_file(file: &str, current: Value) {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join(file);
+    let path = std::path::Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../thalamus-harness-module"
+    ))
+    .join("../..")
+    .join(file);
     let text = serde_json::to_string_pretty(&current).unwrap() + "\n";
     if std::env::var_os("THALAMUS_WRITE_RENDER_VECTORS").is_some() {
         std::fs::write(&path, text).unwrap();

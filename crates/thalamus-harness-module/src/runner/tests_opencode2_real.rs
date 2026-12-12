@@ -40,7 +40,7 @@ mod payer_refusal_fallback;
 mod photo_below_fresh_marker;
 mod plan_mid_run;
 mod plan_note_undo;
-pub(super) mod plan_view_record;
+pub(crate) mod plan_view_record;
 mod plugin_loader;
 mod plugin_loader_versions;
 mod promote;
@@ -70,10 +70,10 @@ impl Drop for Kill {
 }
 
 /// A runner hosting OpenCode 2 sessions on real servers, against a stand-in model.
-pub(super) struct Rig {
-    pub(super) runner: Arc<Runner>,
+pub(crate) struct Rig {
+    pub(crate) runner: Arc<Runner>,
     running: crate::opencode2::Running,
-    pub(super) provider: Arc<FakeProvider>,
+    pub(crate) provider: Arc<FakeProvider>,
     root: std::path::PathBuf,
     port: u16,
     store: Arc<cortexkit_store::SqliteStore>,
@@ -288,7 +288,7 @@ impl Rig {
         }
     }
 
-    pub(super) async fn start(label: &str) -> Self {
+    pub(crate) async fn start(label: &str) -> Self {
         Self::start_with(label, None).await
     }
 
@@ -406,7 +406,11 @@ impl Rig {
             std::env::var_os("THALAMUS_OPENCODE2_BIN")
                 .expect("set THALAMUS_OPENCODE2_BIN to the verified executable staged by probes/opencode-linux/fetch.sh"),
         );
-        let repo = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let repo = std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../thalamus-harness-module"
+        ))
+        .join("../..");
         let (model, port) = stand_in_model(
             &repo,
             matches!(
@@ -615,7 +619,7 @@ impl Rig {
             crate::high_water::test_handle(store),
             ledger.clone(),
             std::collections::BTreeMap::from([(
-                crate::opencode2::HARNESS.to_owned(),
+                crate::runner::host::OPENCODE2.to_owned(),
                 host.clone() as Arc<dyn super::host::Host>,
             )]),
             Some(Arc::new(Pushing {
@@ -875,16 +879,16 @@ impl Rig {
     }
 
     /// The owner's binding for OpenCode 2 session `session` in its own project folder.
-    pub(super) fn binding(&self, session: &str) -> super::Binding {
+    pub(crate) fn binding(&self, session: &str) -> super::Binding {
         let project = self.root.join(format!("project-{session}"));
         std::fs::create_dir_all(&project).unwrap();
         let mut binding = owner();
-        binding.identity = BindIdentity::new(crate::opencode2::HARNESS, session);
+        binding.identity = BindIdentity::new(crate::runner::host::OPENCODE2, session);
         binding.set_folder(&project);
         binding
     }
 
-    pub(super) async fn call(
+    pub(crate) async fn call(
         &self,
         binding: &super::Binding,
         method: &str,
@@ -928,12 +932,12 @@ impl Rig {
     }
 
     /// Every request the stand-in model received.
-    pub(super) fn captures(&self) -> Vec<Value> {
+    pub(crate) fn captures(&self) -> Vec<Value> {
         captures_at(self.port)
     }
 
     /// Pause the next model response before it sends its first byte, or release it.
-    pub(super) fn model_hold(&self, hold: bool) {
+    pub(crate) fn model_hold(&self, hold: bool) {
         let endpoint = if hold { "hold-next" } else { "release" };
         let output = std::process::Command::new("curl")
             .args([
@@ -1010,7 +1014,7 @@ impl Rig {
     }
 }
 
-pub(super) fn model() -> Value {
+pub(crate) fn model() -> Value {
     json!({"provider": "probe", "model": "probe"})
 }
 
@@ -1035,7 +1039,7 @@ fn offered(request: &Value) -> Vec<String> {
 }
 
 /// A worker plan from core, with the tools of `providers` only.
-pub(super) fn plan(providers: &[&str]) -> Value {
+pub(crate) fn plan(providers: &[&str]) -> Value {
     let mut plan: Value = serde_json::from_str(include_str!(
         "../../tests/fixtures/fetch-plan-v1/broca-worker.json"
     ))
@@ -2740,7 +2744,7 @@ async fn real_opencode2_start_requires_an_existing_project_root() {
     // Use the same project so its model catalog was read before the folder was removed.
     let existing_id = "ses_existingproject001";
     let mut existing = binding.clone();
-    existing.identity = BindIdentity::new(crate::opencode2::HARNESS, existing_id);
+    existing.identity = BindIdentity::new(crate::runner::host::OPENCODE2, existing_id);
     let seeded = server_api(
         &rig,
         "POST",
@@ -8544,7 +8548,11 @@ async fn real_opencode2_records_the_pages_apps_read() {
     );
 
     if let Some(dir) = std::env::var_os("THALAMUS_RECORD_DIR") {
-        let repo = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let repo = std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../thalamus-harness-module"
+        ))
+        .join("../..");
         let dir = repo.join(dir);
         std::fs::create_dir_all(&dir).unwrap();
         let scratch = rig.root.to_string_lossy().into_owned();
@@ -8897,7 +8905,11 @@ async fn real_opencode2_records_run_endings() {
     }
 
     if let Some(dir) = std::env::var_os("THALAMUS_RECORD_DIR") {
-        let repo = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let repo = std::path::PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../thalamus-harness-module"
+        ))
+        .join("../..");
         let dir = repo.join(dir);
         std::fs::create_dir_all(&dir).unwrap();
         let scratch = rig.root.to_string_lossy().into_owned();
@@ -9676,7 +9688,10 @@ async fn real_opencode2_refused_step_ends_its_run_without_a_model_call() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_turn_opencode_failed_ends_its_run_with_the_error() {
-    let repo = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let repo = std::path::PathBuf::from(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../thalamus-harness-module"
+    ));
     let hosts = crate::opencode2::Hosts {
         plugins: vec![repo.join("tests/fixtures/trailing-history-opencode2")],
         ..Default::default()
@@ -9933,7 +9948,10 @@ async fn real_opencode2_a_steered_turn_whose_extra_request_fails_ends_with_the_e
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_persons_turn_opencode_failed_ends_its_run_with_the_error() {
-    let repo = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let repo = std::path::PathBuf::from(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../thalamus-harness-module"
+    ));
     let hosts = crate::opencode2::Hosts {
         plugins: vec![repo.join("tests/fixtures/trailing-history-opencode2")],
         ..Default::default()
@@ -14331,7 +14349,10 @@ async fn a_step_needs_a_pass_unless_its_newest_message_is_stored_and_no_rewrite_
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_turn_notes_reach_the_auth_plugin_on_every_later_request() {
-    let repo = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let repo = std::path::PathBuf::from(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../thalamus-harness-module"
+    ));
     let folder = crate::tests::scratch::scratch("real-opencode2-turn-notes-auth");
     let hosts = crate::opencode2::Hosts {
         plugins: vec![repo.join("tests/fixtures/turn-notes-auth-opencode2")],
@@ -14579,7 +14600,10 @@ async fn real_opencode2_turn_notes_reach_the_auth_plugin_on_every_later_request(
 #[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_a_turn_note_on_a_joined_request_is_not_appended_to_its_tool_result() {
     let recording = crate::opencode2::retry_observation::start().await;
-    let repo = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let repo = std::path::PathBuf::from(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../thalamus-harness-module"
+    ));
     let template: cortexkit_role_llm_runner::delivery_order::Template =
         serde_json::from_value(json!({"id": "note", "text": "NOTE {n}",
             "slots": {"n": {"type": "integer", "min": 1, "max": 9}}}))

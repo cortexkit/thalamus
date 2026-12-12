@@ -43,7 +43,11 @@ fn recording() -> Option<&'static Mutex<Recording>> {
 }
 
 fn repo() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+    PathBuf::from(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../thalamus-harness-module"
+    ))
+    .join("../..")
 }
 
 /// Dispatch the actual request, keeping the RESPONSE or ERROR body without reformatting.
@@ -58,7 +62,7 @@ pub(in crate::runner) async fn call_raw(
     if let Some(recording) = recording() {
         assert!(CASES.contains(&case), "unknown plan-view case {case}");
         let body = match &reply {
-            Ok(text) => crate::wire::runner_reply_body(text).unwrap(),
+            Ok(text) => crate::runner::runner_reply_body(text).unwrap(),
             // `wire::refusal_frame` encodes the refusal through a JSON value too.
             Err(refusal) => serde_json::to_vec(&serde_json::to_value(refusal).unwrap()).unwrap(),
         };
@@ -77,11 +81,7 @@ pub(in crate::runner) async fn call_raw(
     reply
 }
 
-pub(in crate::runner) async fn call(
-    runner: &Runner,
-    binding: &Binding,
-    case: &str,
-) -> Result<Value, Refusal> {
+pub(crate) async fn call(runner: &Runner, binding: &Binding, case: &str) -> Result<Value, Refusal> {
     call_raw(runner, binding, case)
         .await
         .map(|text| serde_json::from_str(&text).unwrap())

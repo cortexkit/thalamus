@@ -5,13 +5,16 @@ use std::process::{Child, Command, Stdio};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-pub(crate) const CASES: [&str; 3] = ["refused-no-retry", "credited-retry", "plain-steps"];
-pub(crate) const INTERLEAVED_CASE: &str = "credited-retry-interleaved";
+/// The harness module's folder, which holds the fixtures and published samples.
+const MODULE_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../thalamus-harness-module");
+
+pub const CASES: [&str; 3] = ["refused-no-retry", "credited-retry", "plain-steps"];
+pub const INTERLEAVED_CASE: &str = "credited-retry-interleaved";
 
 /// One shape of Anthropic Auth's billing reports: the report fixtures the recorders replay
 /// and the published sample set they record.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Shape {
+pub struct Shape {
     /// The folder under `tests/fixtures/` holding the reports to replay, per host and case.
     inputs: &'static str,
     /// The published folder under `test-vectors/`.
@@ -22,7 +25,7 @@ pub(crate) struct Shape {
 
 /// The shape of Anthropic Auth's release after 2.18.0, whose refusal fallback reports
 /// carry a `fallback` member.
-pub(crate) const NEXT_RELEASE: Shape = Shape {
+pub const NEXT_RELEASE: Shape = Shape {
     inputs: "payer-refusal-2.18",
     samples: "payer-refusal-fallback-2.18-v2",
     extra: &["oc2/credited-retry-interleaved.json"],
@@ -31,7 +34,7 @@ pub(crate) const NEXT_RELEASE: Shape = Shape {
 /// The shape the released Anthropic Auth 2.18.0 sends: the same reports without
 /// `fallback`, so a refused send and its retry are told apart only by `attempt` and
 /// `model`.
-pub(crate) const RELEASED_2_18_0: Shape = Shape {
+pub const RELEASED_2_18_0: Shape = Shape {
     inputs: "payer-refusal-2.18.0",
     samples: "payer-refusal-fallback-2.18.0-v1",
     extra: &[],
@@ -41,8 +44,8 @@ const SHAPES: [Shape; 2] = [NEXT_RELEASE, RELEASED_2_18_0];
 
 impl Shape {
     /// The folder holding the reports one host replays in one case.
-    pub(crate) fn inputs(&self, host: &str, case: &str) -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR"))
+    pub fn inputs(&self, host: &str, case: &str) -> PathBuf {
+        Path::new(MODULE_DIR)
             .join("tests/fixtures")
             .join(self.inputs)
             .join(host)
@@ -50,18 +53,18 @@ impl Shape {
     }
 
     /// The published sample folder.
-    pub(crate) fn pinned(&self) -> PathBuf {
-        Path::new(env!("CARGO_MANIFEST_DIR"))
+    pub fn pinned(&self) -> PathBuf {
+        Path::new(MODULE_DIR)
             .join("test-vectors")
             .join(self.samples)
     }
 }
 
-pub(crate) struct Replay {
+pub struct Replay {
     _provider: Provider,
-    pub(crate) folder: tempfile::TempDir,
-    pub(crate) port: u16,
-    pub(crate) turns: Vec<Value>,
+    pub folder: tempfile::TempDir,
+    pub port: u16,
+    pub turns: Vec<Value>,
 }
 
 struct Provider(Child);
@@ -74,7 +77,7 @@ impl Drop for Provider {
 }
 
 impl Replay {
-    pub(crate) fn start(shape: Shape, host: &str, case: &str) -> Self {
+    pub fn start(shape: Shape, host: &str, case: &str) -> Self {
         let inputs = shape.inputs(host, case);
         let turn = |files: &[&str], reply: usize, refusal: bool| {
             let reports: Vec<Value> = files
@@ -107,10 +110,7 @@ impl Replay {
         std::fs::write(&plan, serde_json::to_vec(&turns).unwrap()).unwrap();
         let mut provider = Provider(
             Command::new(if cfg!(windows) { "python" } else { "python3" })
-                .arg(
-                    Path::new(env!("CARGO_MANIFEST_DIR"))
-                        .join("tests/fixtures/payer-refusal-stream.py"),
-                )
+                .arg(Path::new(MODULE_DIR).join("tests/fixtures/payer-refusal-stream.py"))
                 .arg(&plan)
                 .stdout(Stdio::piped())
                 .spawn()
@@ -128,22 +128,22 @@ impl Replay {
         }
     }
 
-    pub(crate) fn reporter(&self, host: &str) -> PathBuf {
+    pub fn reporter(&self, host: &str) -> PathBuf {
         let file = self.folder.path().join("index.mjs");
         let body = match host {
-            "oc2" => include_str!("../../tests/fixtures/payer-refusal-2.18/oc2-reporter.mjs"),
-            "pi" => include_str!("../../tests/fixtures/payer-refusal-2.18/pi-reporter.mjs"),
+            "oc2" => include_str!("../../../thalamus-harness-module/tests/fixtures/payer-refusal-2.18/oc2-reporter.mjs"),
+            "pi" => include_str!("../../../thalamus-harness-module/tests/fixtures/payer-refusal-2.18/pi-reporter.mjs"),
             _ => unreachable!("unknown billing replay host {host}"),
         };
         std::fs::write(&file, body).unwrap();
         file
     }
 
-    pub(crate) fn prompt(n: usize) -> String {
+    pub fn prompt(n: usize) -> String {
         format!("Replay payer step {}.", n + 1)
     }
 
-    pub(crate) async fn payer_rows(&self, payer: &crate::payer::Payer, native: &str) -> Vec<Value> {
+    pub async fn payer_rows(&self, payer: &crate::payer::Payer, native: &str) -> Vec<Value> {
         let expected: usize = self
             .turns
             .iter()
@@ -167,7 +167,7 @@ impl Replay {
     }
 
     /// Validate the join using the real host keys before any ids are scrubbed for publication.
-    pub(crate) fn verify(&self, rows: &[Value], replies: &[(String, Value)]) {
+    pub fn verify(&self, rows: &[Value], replies: &[(String, Value)]) {
         assert_eq!(
             replies.len(),
             self.turns.len(),
@@ -239,7 +239,7 @@ impl Replay {
     }
 }
 
-pub(crate) fn read_payer_rows(payer: &crate::payer::Payer, native: &str) -> Vec<Value> {
+pub fn read_payer_rows(payer: &crate::payer::Payer, native: &str) -> Vec<Value> {
     let rows = payer.store().with_read(|c| {
         c.prepare("SELECT json_object('seq',seq,'attempt_id',attempt_id,'harness',harness,
             'session',session,'request_kind',request_kind,'step_ref',step_ref,'recorded_at_ms',recorded_at_ms,
@@ -257,7 +257,7 @@ pub(crate) fn read_payer_rows(payer: &crate::payer::Payer, native: &str) -> Vec<
 /// Write `capture` under `THALAMUS_PAYER_REFUSAL_SAMPLES`, in a folder named like the
 /// shape's published one, so one run can record every shape. Does nothing when the
 /// variable is unset.
-pub(crate) fn record(shape: Shape, host: &str, case: &str, capture: &Value, scratch: &[&Path]) {
+pub fn record(shape: Shape, host: &str, case: &str, capture: &Value, scratch: &[&Path]) {
     let Some(output) = std::env::var_os("THALAMUS_PAYER_REFUSAL_SAMPLES") else {
         return;
     };
@@ -272,10 +272,7 @@ pub(crate) fn record(shape: Shape, host: &str, case: &str, capture: &Value, scra
     if pinned.join("SHA256SUMS").is_file() {
         assert_pinned_bytes(shape);
     }
-    let repo = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .canonicalize()
-        .unwrap();
+    let repo = Path::new(MODULE_DIR).join("../..").canonicalize().unwrap();
     let mut text = serde_json::to_string_pretty(capture).unwrap() + "\n";
     for path in scratch {
         text = text.replace(path.to_str().unwrap(), "/scratch");

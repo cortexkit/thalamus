@@ -1,8 +1,8 @@
-use super::stand_in::{fixture, owner, Fixture};
-use super::store::tool_call_records::CallState;
 use crate::bridge::shim_v4::Transport;
 use crate::head_tools::{HeadTools, ToolOp};
 use crate::native_tools::{NoticeTarget, Outcome};
+use crate::runner::stand_in::{fixture, owner, Fixture};
+use crate::runner::store::tool_call_records::CallState;
 use serde_json::{json, Value};
 use std::sync::Arc;
 use std::time::Duration;
@@ -41,17 +41,17 @@ impl CallRig {
             json!({"content":[{"type":"text", "text":"DIRECT RESULT"}]}),
         );
         let gate = if yielding {
-            super::tests_call_yield::waiting_bash(provider)
+            crate::runner::tests_call_yield::waiting_bash(provider)
         } else {
             let gate = Arc::new(Semaphore::new(0));
             *provider.tool_gate.lock().unwrap() = Some(gate.clone());
             gate
         };
         let reference = owner().session_ref().unwrap();
-        let mut send = super::tests::send("use the test tool", "upgrade-run");
-        let plan = super::tests::worker_plan();
+        let mut send = crate::runner::tests::send("use the test tool", "upgrade-run");
+        let plan = crate::runner::tests::worker_plan();
         send["plan"] = if yielding {
-            super::tests_call_yield::yielding(plan)
+            crate::runner::tests_call_yield::yielding(plan)
         } else {
             plan
         };
@@ -153,7 +153,7 @@ impl CallRig {
             .unwrap()
     }
 
-    fn record(&self) -> super::store::tool_call_records::ToolCallRecord {
+    fn record(&self) -> crate::runner::store::tool_call_records::ToolCallRecord {
         self.fixture
             .runner
             .tool_call_record(&self.reference, KEY)
@@ -207,7 +207,7 @@ impl CallRig {
                 "aft".into(),
                 [Ok(json!({"answer":"already_started"}))].into(),
             );
-        super::tests_call_yield::finish(&self.fixture.provider, KEY, "RETAINED RESULT");
+        crate::runner::tests_call_yield::finish(&self.fixture.provider, KEY, "RETAINED RESULT");
     }
 }
 

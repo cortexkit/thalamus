@@ -4,8 +4,15 @@
 //! a run whose idle host has stored nothing new for five minutes) waits for the host's own
 //! evidence instead: a landing it reports, its turn's end, or its end as its
 //! holder proves it (`runner::held_ends`).
-use super::*;
 use crate::runner::stand_in::{fixture, owner, Fixture};
+use crate::runner::tests::*;
+use crate::runner::*;
+use cortexkit_role_llm_runner::errors;
+use cortexkit_role_llm_runner::send::Delivered;
+use serde_json::json;
+use serde_json::Value;
+use std::sync::Arc;
+use subc_protocol::BindIdentity;
 use thalamus_harness::contract::DeliveryId;
 use thalamus_harness::ledger::{Receipt, ReceiptState};
 
@@ -228,7 +235,7 @@ async fn quiet_handed_receipts_do_not_open_writers_even_with_more_history() {
         .write(&reference, |tx| {
             tx.append_entries(
                 &lineage,
-                &[super::store::entries::EntryInput {
+                &[crate::runner::store::entries::EntryInput {
                     mid: "unowned-reply",
                     raw: r#"{"id":"unowned-reply","type":"assistant","content":[]}"#,
                     written_at: f.runner.now(),
@@ -247,9 +254,12 @@ async fn quiet_handed_receipts_do_not_open_writers_even_with_more_history() {
             Ok(())
         })
         .unwrap();
-    super::store::entries::take_visits();
+    crate::runner::store::entries::take_visits();
     f.runner.observe(&reference).await;
-    assert_eq!(super::store::entries::take_visits().projection_writes, 1);
+    assert_eq!(
+        crate::runner::store::entries::take_visits().projection_writes,
+        1
+    );
     let reply = f
         .runner
         .store
@@ -474,7 +484,7 @@ async fn a_recorded_send_replays_byte_for_byte_during_recovery_without_store_or_
         .unwrap_err();
     assert_eq!(new.code, "transient");
     assert_eq!(new.detail.unwrap()["reason"], "recovering");
-    let stranger = super::super::stand_in::binding_as("a-stranger");
+    let stranger = crate::runner::stand_in::binding_as("a-stranger");
     assert!(f.runner.dispatch(&stranger, wire.as_bytes()).await.is_err());
     assert_eq!(host_reads(), reads, "stored replay performed host I/O");
     assert_eq!(
@@ -630,7 +640,7 @@ async fn unknown_stop_is_durable_immediate_and_interrupts_only_its_session_after
     assert!(f.host.session(|session| session.busy));
     f.host.sessions.lock().unwrap().insert(
         "zz-unrelated".into(),
-        super::super::stand_in::StandInSession {
+        crate::runner::stand_in::StandInSession {
             busy: true,
             ..Default::default()
         },
@@ -851,7 +861,7 @@ async fn held_recovery_serves_stored_metadata_and_refuses_mutations_without_writ
         Some(cortexkit_role_llm_runner::read::HostState::Unknown)
     );
     assert_eq!(serde_json::to_value(typed).unwrap(), stored);
-    let empty = super::super::recovery_reads::LOCAL_BODIES
+    let empty = crate::runner::recovery_reads::LOCAL_BODIES
         .scope((), async {
             f.runner.unwritten_head("a-never-written-session")
         })
@@ -897,7 +907,7 @@ async fn held_recovery_replays_a_forwarded_user_command_without_admitting_a_new_
         .unwrap();
     let reference = owner().session_ref().unwrap();
     let now = f.runner.now();
-    let invocation: super::super::user_commands::Invocation = serde_json::from_value(json!({
+    let invocation: crate::runner::user_commands::Invocation = serde_json::from_value(json!({
         "invocation_id":"forwarded", "call_key":"call", "provider":"tool-provider",
         "first":null, "latest":null, "forwarded":true, "progress":[], "seen":[],
         "started_ms":now, "next_pull_ms":now, "terminal_ms":null
@@ -1456,7 +1466,7 @@ async fn a_host_drain_reads_only_projected_work_before_the_first_sweep() {
     let queued = queued_behind_a_turn(&f).await;
     let busy = owner().session_ref().unwrap();
     let mut other = owner();
-    other.identity = BindIdentity::new(crate::opencode2::HARNESS, "drain-idle");
+    other.identity = BindIdentity::new(crate::runner::host::OPENCODE2, "drain-idle");
     let idle = other.session_ref().unwrap();
     f.call(&other, "session.send", send("settled turn", "settled"))
         .await

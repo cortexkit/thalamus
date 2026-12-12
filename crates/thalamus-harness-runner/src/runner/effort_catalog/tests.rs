@@ -20,7 +20,7 @@ fn expected_prefixes() -> Value {
 }
 
 #[derive(Default)]
-pub(crate) struct Fusiform {
+pub struct Fusiform {
     pub fact: Mutex<Option<bool>>,
     pub preserved_reasoning: Mutex<Option<bool>>,
     pub media: Mutex<serde_json::Map<String, Value>>,
@@ -220,6 +220,7 @@ async fn start(f: &stand_in::Fixture) -> RunRecord {
     f.runner.request_run(&reference, &session).unwrap().unwrap()
 }
 
+#[cfg(test)]
 mod media_run_starts;
 
 #[tokio::test]

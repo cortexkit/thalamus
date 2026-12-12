@@ -80,7 +80,7 @@ impl Route for Provider {
 
 fn facts() -> Facts {
     Facts {
-        harness: crate::opencode2::HARNESS.into(),
+        harness: crate::runner::host::OPENCODE2.into(),
         child_sessions_available: true,
         provider: "magic-context".into(),
         preset: "head".into(),
@@ -490,8 +490,11 @@ async fn render_failed_notices_match_the_contracts_samples() {
 /// hold what the runner sends now.
 #[tokio::test]
 async fn the_recorded_samples_are_what_the_runner_sends() {
-    let folder =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("test-vectors/render-failed-v1");
+    let folder = std::path::Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../thalamus-harness-module"
+    ))
+    .join("test-vectors/render-failed-v1");
     let cases = [
         ("notice-skip-part.json", vec![part("attachments")]),
         (

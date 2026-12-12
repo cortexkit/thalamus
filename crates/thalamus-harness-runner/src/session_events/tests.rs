@@ -1,5 +1,4 @@
 use super::*;
-use crate::health::Health;
 use crate::sqlite_integer::read_usize;
 use subc_protocol::{
     scope::{ScopeAttributes, ScopeKind, ScopeStamp},
@@ -50,14 +49,14 @@ impl Publisher {
     }
 }
 
-fn fixture() -> (
+pub fn fixture() -> (
     tempfile::TempDir,
     Arc<cortexkit_store::SqliteStore>,
     Arc<Publisher>,
 ) {
     let root = tempfile::tempdir().unwrap();
     let (store, _ledger) = crate::tests::open(&root.path().join("store.db"));
-    let publisher = Publisher::open(store.clone(), &Health::default()).unwrap();
+    let publisher = Publisher::open(store.clone(), &crate::session_events::Unreported).unwrap();
     (root, store, publisher)
 }
 fn scope() -> crate::management::SessionScope {
@@ -70,7 +69,7 @@ fn scope() -> crate::management::SessionScope {
         project_id: None,
     }
 }
-fn stamp(agent: Option<&str>, flow: Option<&str>) -> ScopeStamp {
+pub fn stamp(agent: Option<&str>, flow: Option<&str>) -> ScopeStamp {
     ScopeStamp::new(scope().owner, "other-scope", 4, ScopeKind::Head)
         .with_owner_authorized(true)
         .with_attributes(
@@ -79,7 +78,7 @@ fn stamp(agent: Option<&str>, flow: Option<&str>) -> ScopeStamp {
                 .with_flow_id(flow.map(str::to_owned)),
         )
 }
-pub(super) fn notice() -> Notice {
+pub fn notice() -> Notice {
     let binding = SessionBinding::new(
         crate::MODULE_ID,
         HarnessIdentity::Pi,
@@ -115,7 +114,7 @@ fn request(notice: &Notice) -> Get {
         version: None,
     }
 }
-fn viewer(stamp: Option<&ScopeStamp>) -> Viewer<'_> {
+pub fn viewer(stamp: Option<&ScopeStamp>) -> Viewer<'_> {
     static PRINCIPAL: std::sync::LazyLock<Principal> =
         std::sync::LazyLock::new(|| Principal::Reserved {
             module_id: "basal".into(),
@@ -219,7 +218,7 @@ async fn a_body_saved_before_a_stop_publishes_after_restart() {
     publisher.bodies.save(&lost, crate::now().0).unwrap();
     drop(publisher);
 
-    let restarted = Publisher::open(store, &Health::default()).unwrap();
+    let restarted = Publisher::open(store, &crate::session_events::Unreported).unwrap();
     // Nothing else enqueues here: the queue holds the replay already, or never will.
     let pending = tokio::time::timeout(Duration::from_secs(1), restarted.pending_for_test(1))
         .await
@@ -378,55 +377,6 @@ fn small_publisher(store: Arc<cortexkit_store::SqliteStore>, capacity: usize) ->
     }
 }
 
-#[test]
-fn snapshot_and_health_do_not_wait_for_an_enqueue_blocked_on_the_writer() {
-    let (_root, store, publisher) = fixture();
-    let health = Arc::new(Health::default());
-    health.session_events(&publisher);
-    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-    let (release_tx, release_rx) = std::sync::mpsc::channel();
-    let writer = std::thread::spawn(move || {
-        store
-            .with_conn(|_| {
-                entered_tx.send(()).unwrap();
-                release_rx.recv().unwrap();
-                Ok(())
-            })
-            .unwrap();
-    });
-    entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-    let enqueue = {
-        let publisher = publisher.clone();
-        std::thread::spawn(move || publisher.enqueue(notice()))
-    };
-    let deadline = std::time::Instant::now() + Duration::from_secs(2);
-    while publisher.buffer.try_lock().is_ok() {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "enqueue never took the buffer"
-        );
-        std::thread::yield_now();
-    }
-    let (snapshot_tx, snapshot_rx) = std::sync::mpsc::channel();
-    let report = std::thread::spawn(move || {
-        snapshot_tx
-            .send((publisher.snapshot(), health.report().2))
-            .unwrap();
-    });
-    let result = snapshot_rx.recv_timeout(Duration::from_millis(100));
-    // Release and join even on a failed assertion, so a regression cannot hang the suite.
-    release_tx.send(()).unwrap();
-    writer.join().unwrap();
-    enqueue.join().unwrap();
-    report.join().unwrap();
-    let (snapshot, metrics) = result.expect("snapshot and health waited for the store writer");
-    assert_eq!(
-        snapshot,
-        json!({"configured":true,"queued":0,"dropped_oldest":0,"published":0,"reason":null})
-    );
-    assert_eq!(metrics["components"]["session_events"], snapshot);
-}
-
 /// The event sequences `bus` received, in the order it received them.
 fn published_sequences(bus: &FakeBus) -> Vec<u64> {
     bus.records
@@ -478,7 +428,7 @@ async fn a_queued_event_survives_a_stop_before_its_publish() {
         publisher.enqueue(idle(sequence));
     }
     drop(publisher);
-    let restarted = Publisher::open(store, &Health::default()).unwrap();
+    let restarted = Publisher::open(store, &crate::session_events::Unreported).unwrap();
     let bus = FakeBus::default();
     for _ in 0..5 {
         restarted.flush_one(&bus).await;
@@ -617,73 +567,6 @@ fn session_agent_comes_only_from_matching_authorized_session_scope() {
     );
     session.scope_epoch += 1;
     assert_eq!(session_agent(Some(&scope()), Some(&session)), None);
-}
-
-#[test]
-fn events_get_is_management_only_and_tool_calls_are_refused() {
-    let (_root, _store, publisher) = fixture();
-    let n = notice();
-    publisher.bodies.save(&n, crate::now().0).unwrap();
-    let caller = stamp(Some("agent-a"), Some("flow"));
-    let frame = |body: Value| {
-        subc_protocol::Frame::build(
-            subc_protocol::FrameType::Request,
-            subc_protocol::Flags::new(false, subc_protocol::Priority::Passive, false),
-            1,
-            1,
-            1,
-            serde_json::to_vec(&body).unwrap(),
-        )
-        .unwrap()
-    };
-    let args = json!({"event_key":n.event_key,"event_name":n.event_name});
-    let management = crate::wire::event_request(
-        &frame(json!({"method":"events_get","params":args.clone()})),
-        Some(&publisher),
-        viewer(Some(&caller)),
-    )
-    .unwrap();
-    let result: Value = serde_json::from_slice(&management.body).unwrap();
-    assert_eq!(result["result"]["body"].as_str(), Some(n.body.as_str()));
-    assert_eq!(result["result"]["digest"].as_str(), Some(n.digest.as_str()));
-
-    let tool_error = crate::wire::event_request(
-        &frame(json!({"name":"events_get","arguments":args})),
-        Some(&publisher),
-        viewer(Some(&caller)),
-    )
-    .unwrap_err();
-    assert_eq!(tool_error.to_string(), "invalid event operation");
-
-    let manifest = serde_json::to_value(crate::wire::manifest(None)).unwrap();
-    let provides = manifest["provides"].as_array().unwrap();
-    assert!(!provides.iter().any(|role| role["role"] == "tool_provider"));
-    let manifest_text = serde_json::to_string(&manifest).unwrap();
-    assert!(manifest_text.contains(subc_protocol::scope::FLOW_SCOPES_CAPABILITY));
-    assert!(manifest_text.contains(subc_protocol::scope::SCOPE_WORKDIR_CAPABILITY));
-    assert!(!manifest_text.contains(cortexkit_role_tool_provider::PROVIDES));
-    assert_eq!(manifest["events"].as_array().unwrap().len(), 4);
-    let management_role = provides
-        .iter()
-        .find(|role| role["role"] == "management_surface")
-        .unwrap();
-    assert!(management_role["operations"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|op| op["name"] == "events_get" && op["kind"] == "query"));
-}
-
-/// Compaction notices go to the provider on the session's own route
-/// (`cortexkit-role-compaction`), so the bus event that carried them is gone.
-#[test]
-fn manifest_declares_no_compaction_bus_event() {
-    let manifest = serde_json::to_value(crate::wire::manifest(None)).unwrap();
-    assert!(!manifest["events"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|event| event["name"] == "compaction.advanced"));
 }
 
 #[test]
@@ -938,7 +821,7 @@ async fn publication_failure_reports_reason_codes_never_a_body() {
     let reports = Arc::new(Mutex::new(Vec::new()));
     let publisher = Publisher::open_with_failure_reporter(
         store,
-        &Health::default(),
+        &crate::session_events::Unreported,
         Arc::new(Reports(reports.clone())),
     )
     .unwrap();

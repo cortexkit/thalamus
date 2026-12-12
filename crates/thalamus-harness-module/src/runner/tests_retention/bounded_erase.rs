@@ -1,6 +1,9 @@
 use super::*;
 use crate::{RunnerAssembly, StoreAssembly};
+use cortexkit_role_llm_runner::errors;
 use rusqlite::{params, Connection};
+use std::sync::Arc;
+use subc_protocol::BindIdentity;
 
 const TABLES: [&str; 4] = [
     "harness_runner_entry",
@@ -11,8 +14,10 @@ const TABLES: [&str; 4] = [
 
 fn synthetic_owner(messages: i64) -> Binding {
     let mut binding = owner();
-    binding.identity =
-        BindIdentity::new(crate::opencode2::HARNESS, format!("retirement-{messages}"));
+    binding.identity = BindIdentity::new(
+        crate::runner::host::OPENCODE2,
+        format!("retirement-{messages}"),
+    );
     binding
 }
 

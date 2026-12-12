@@ -3,6 +3,7 @@
 use super::*;
 use crate::neutral::store::CompactionStore;
 use crate::neutral::views::{Rendered, Shown};
+use serde_json::json;
 use store::tool_call_records::{CallState, ToolCallRecord};
 
 const KEY: &str = "msg_citing/toolu_citation";

@@ -9,6 +9,10 @@ use crate::bridge::shim_v4::{Batch, Message, WindowIngest};
 use crate::runner::*;
 use crate::sqlite_integer::{read_u64, sql_i64};
 use crate::RunnerAssembly;
+use serde_json::json;
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::sync::Arc;
 
 /// 2026-10-31T10:00:00Z, in milliseconds since the epoch.
 const TEN_O_CLOCK: u64 = 1_793_440_800_000;
@@ -907,7 +911,7 @@ fn copy_after_the_first(
         };
         let read_at = runner.dispatch_mark();
         let mut guard = Some(runner.bridge_lock(&reference).await?);
-        let rewrite = super::super::lineage::PrefixRewrite {
+        let rewrite = crate::runner::lineage::PrefixRewrite {
             count: 1,
             earlier_ids: Default::default(),
         };
@@ -915,7 +919,7 @@ fn copy_after_the_first(
             .batch_locked_attempt(
                 &reference,
                 &mut batch,
-                Some(super::Observe::Default),
+                Some(crate::runner::window_ingest::Observe::Default),
                 &mut guard,
                 Some((&rewrite, true)),
                 read_at,
@@ -1198,7 +1202,7 @@ async fn forgetting_a_cuts_lifetime_numbers_costs_the_suffix_not_the_kept_prefix
 async fn an_undo_keeps_runner_written_entries_before_the_cut_in_place() {
     struct Witness;
     #[async_trait::async_trait]
-    impl super::super::lineage::UndoWitness for Witness {
+    impl crate::runner::lineage::UndoWitness for Witness {
         async fn holds(&self, mid: &str) -> Result<bool, String> {
             Ok(matches!(mid, "u1" | "u2"))
         }
@@ -1208,9 +1212,9 @@ async fn an_undo_keeps_runner_written_entries_before_the_cut_in_place() {
     }
     let rig = Rig::named("undo-runner-entry").await;
     let mut kept_runner = row("runner-kept", "user", 2, None);
-    kept_runner[super::super::request_rides::RUNNER_ENTRY_KEY] = json!(true);
+    kept_runner[crate::runner::request_rides::RUNNER_ENTRY_KEY] = json!(true);
     let mut removed_runner = row("runner-removed", "user", 4, None);
-    removed_runner[super::super::request_rides::RUNNER_ENTRY_KEY] = json!(true);
+    removed_runner[crate::runner::request_rides::RUNNER_ENTRY_KEY] = json!(true);
     rig.send(&[
         row("u1", "user", 1, None),
         kept_runner,
@@ -1228,7 +1232,7 @@ async fn an_undo_keeps_runner_written_entries_before_the_cut_in_place() {
         .undo_in_place(&rig.reference, Some("u2"), &Witness)
         .await
         .unwrap();
-    assert_eq!(undone, super::super::lineage::Undo::Cut);
+    assert_eq!(undone, crate::runner::lineage::Undo::Cut);
     let after = rig.runner.session(&rig.reference).unwrap().unwrap();
     assert_eq!(after.lineage, before.lineage);
     assert_eq!(after.history_version, before.history_version + 1);
@@ -1476,7 +1480,7 @@ async fn a_prefix_rewrite_cuts_a_long_line_without_reading_kept_bodies() {
 
 #[tokio::test]
 async fn a_prefix_rewrite_failure_after_intake_rolls_back_the_whole_session() {
-    use super::super::lineage::{RewriteStep, INTERRUPT_REWRITE};
+    use crate::runner::lineage::{RewriteStep, INTERRUPT_REWRITE};
     let rig = Rig::named("prefix-rollback").await;
     let _journal = running_on_a_journal(&rig).await;
     let before = session_rows(&rig);

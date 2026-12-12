@@ -4,7 +4,7 @@ use subc_protocol::{Flags, Frame, FrameType, Priority};
 use subc_transport::{read_frame, write_frame};
 use tokio::net::{TcpListener, TcpStream};
 
-pub(crate) mod sdk;
+pub mod sdk;
 
 impl Lane {
     pub(super) fn held_calls(&self) -> Vec<cortexkit_role_llm_runner::run::HeldCall> {
@@ -23,7 +23,7 @@ impl Lane {
             .collect()
     }
 
-    pub(crate) async fn execute(
+    pub async fn execute(
         &self,
         runner: impl Into<NoticeTarget>,
         session: SessionHandle,
@@ -277,7 +277,7 @@ pub(crate) fn catalog(budget_ms: u64) -> Value {
     json!({"generation":"fake-aft","catalog_digest":"fake-aft","tools":tools})
 }
 
-pub(crate) fn scope() -> crate::management::SessionScope {
+pub fn scope() -> crate::management::SessionScope {
     serde_json::from_value(
         json!({"owner":"reserved:prefrontal-core","ref":"agent-scope","epoch":9}),
     )

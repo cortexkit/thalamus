@@ -123,7 +123,7 @@ fn notifying_fixture() -> (Fixture, Arc<Notifying>) {
         crate::high_water::test_handle(&store),
         ledger.clone(),
         BTreeMap::from([(
-            crate::opencode2::HARNESS.to_owned(),
+            crate::runner::host::OPENCODE2.to_owned(),
             host.clone() as Arc<dyn host::Host>,
         )]),
         Some(notifying.clone() as Arc<dyn Provider>),

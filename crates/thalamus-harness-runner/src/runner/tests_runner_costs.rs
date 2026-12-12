@@ -8,7 +8,7 @@ use super::*;
 /// A session of its own per test, so counters keyed by session never mix tests.
 fn owner_named(name: &str) -> Binding {
     let mut owner = stand_in::owner();
-    owner.identity = BindIdentity::new(crate::opencode2::HARNESS, name.to_owned());
+    owner.identity = BindIdentity::new(crate::runner::host::OPENCODE2, name.to_owned());
     owner
 }
 

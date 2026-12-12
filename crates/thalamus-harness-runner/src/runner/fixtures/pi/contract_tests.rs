@@ -30,7 +30,7 @@ fn pi_fixtures_match_contract_part_counts() {
             "1.3.0",
             include_str!("pi-1.3.0.jsonl"),
             include_str!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
+                concat!(env!("CARGO_MANIFEST_DIR"), "/../thalamus-harness-module"),
                 "/../../pi-extension/thalamus/test/fixtures/head/pi-1.3.0.jsonl"
             )),
         ),
@@ -38,7 +38,7 @@ fn pi_fixtures_match_contract_part_counts() {
             "1.4.0",
             include_str!("pi-1.4.0.jsonl"),
             include_str!(concat!(
-                env!("CARGO_MANIFEST_DIR"),
+                concat!(env!("CARGO_MANIFEST_DIR"), "/../thalamus-harness-module"),
                 "/../../pi-extension/thalamus/test/fixtures/head/pi-1.4.0.jsonl"
             )),
         ),

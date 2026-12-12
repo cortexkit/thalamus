@@ -3,7 +3,11 @@ use std::sync::atomic::Ordering;
 use cortexkit_role_compaction::COMPACTION_HOST_PARTS_PROVIDES;
 use serde_json::{json, Value};
 
-use super::rig::{mid, surface, Rig, Shape};
+use crate::runner::compaction::rig::{mid, surface, Rig, Shape};
+use crate::runner::store::entry_codec::opencode2::CONTINUED_AFTER_INTERRUPTION;
+use crate::runner::store::entry_codec::opencode2::CONTINUED_AFTER_INTERRUPTION_TEXT;
+use crate::runner::store::entry_codec::opencode2::CONTINUED_AFTER_OUTPUT_LIMIT_TEXT;
+use crate::runner::store::entry_codec::opencode2::CONTINUED_AFTER_RESTART_TEXT;
 use crate::runner::store::entry_codec::opencode2::*;
 
 #[tokio::test]
@@ -73,7 +77,11 @@ async fn pi_user_host_parts_cost_no_reader_lookup_on_reads_or_mapping() {
 
 #[test]
 fn claude_host_rows_map_raw_journal_facts_to_identical_frozen_page_and_notice_bytes() {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("test-vectors/host-rows-v1");
+    let dir = std::path::Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../thalamus-harness-module"
+    ))
+    .join("test-vectors/host-rows-v1");
     let page_bytes = std::fs::read(dir.join("claude-code-entries.json")).unwrap();
     let mut page: Value = serde_json::from_slice(&page_bytes).unwrap();
     let original = page["entries"][0].clone();
@@ -217,7 +225,11 @@ async fn fixed_claude_journal_facts_flow_through_entry_page_and_notice() {
 
 #[test]
 fn published_host_row_samples_decode_with_the_pinned_contracts_and_agree() {
-    let vectors = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("test-vectors");
+    let vectors = std::path::Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../thalamus-harness-module"
+    ))
+    .join("test-vectors");
     // OpenCode 2's samples come from the second recording. In the first one the read and
     // tag-read samples named the continuation row's text by its stored key, `text`, which
     // a reader of the llm-runner contract cannot match: that contract's projection keys
@@ -338,7 +350,7 @@ fn push_steer_rows(rig: &Rig, sender: &str) -> (Value, Value) {
         CLAUDE_CODE_MID_TURN_HEAD as HEAD, CLAUDE_CODE_MID_TURN_TAIL as TAIL,
     };
     let first: Value = serde_json::from_str(include_str!(
-        "../../../test-vectors/steer-frame-claude-code-v1/steer-4/stored-message.json"
+        "../../../../thalamus-harness-module/test-vectors/steer-frame-claude-code-v1/steer-4/stored-message.json"
     ))
     .unwrap();
     let words = "The user sent a new message while you were working:\nhello";
@@ -730,7 +742,7 @@ async fn claude_steer_frames_require_a_landing_and_provider_declaration() {
         .unwrap();
     rig.step(&system, &tools).await;
     let second: Value = serde_json::from_str(include_str!(
-        "../../../test-vectors/steer-frame-claude-code-v1/steer-5/stored-message.json"
+        "../../../../thalamus-harness-module/test-vectors/steer-frame-claude-code-v1/steer-5/stored-message.json"
     ))
     .unwrap();
     rig.push(steer_row(4, &second));
@@ -806,7 +818,7 @@ async fn claude_steer_read_attributes_a_digest_only_receipt_to_the_sender() {
 
     let rig = Rig::new(Shape::ClaudeCode, Shape::ClaudeCode.prompt(0, 1_000)).await;
     let message: Value = serde_json::from_str(include_str!(
-        "../../../test-vectors/steer-frame-claude-code-v1/steer-4/stored-message.json"
+        "../../../../thalamus-harness-module/test-vectors/steer-frame-claude-code-v1/steer-4/stored-message.json"
     ))
     .unwrap();
     rig.push(steer_row(1, &message));
@@ -916,9 +928,12 @@ impl crate::neutral::provider::Route for RecordingHostPartsRoute {
 
 fn host_parts_record_dir() -> Option<std::path::PathBuf> {
     let dir = std::env::var_os("THALAMUS_RECORD_DIR")?;
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../..")
-        .join(dir);
+    let dir = std::path::Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../thalamus-harness-module"
+    ))
+    .join("../..")
+    .join(dir);
     std::fs::create_dir_all(&dir).unwrap();
     Some(dir)
 }

@@ -1,5 +1,12 @@
 use super::*;
+use crate::routing::Relay;
+use crate::runner::spend_check::Stop;
+use crate::runner::stand_in;
 use cortexkit_role_routing::capabilities::ACCOUNT_HEAD_TURN;
+use serde_json::json;
+use serde_json::Value;
+use std::sync::Arc;
+use tokio::time::Instant;
 
 fn durable_relay(rig: &Rig, reuse: bool) -> Arc<Relay> {
     let relay = Relay::open(rig.fake.clone(), rig.f.store.clone(), None).unwrap();
@@ -273,7 +280,7 @@ async fn spend_reask_claude_digest_can_claim_before_restart_returns() {
     use crate::runner::{RestartOfferGate, RESTART_OFFER_GATES};
     let mut owner = stand_in::owner();
     owner.identity =
-        subc_protocol::BindIdentity::new(crate::opencode2::HARNESS, "claude-grant-arm");
+        subc_protocol::BindIdentity::new(crate::runner::host::OPENCODE2, "claude-grant-arm");
     owner.set_folder("/tmp/project");
     let rig = Rig::start(owner, false, true).await;
     rig.pause().await;

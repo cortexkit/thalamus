@@ -12,7 +12,7 @@ async fn routing_scope_runs_keep_their_carrier_for_interleaved_asks_and_replayed
 
     let make_binding = |session, kind, reference: &str| {
         let mut binding = super::super::super::tests::owner();
-        binding.identity = BindIdentity::new(crate::opencode2::HARNESS, session);
+        binding.identity = BindIdentity::new(crate::runner::host::OPENCODE2, session);
         let stamp = binding.stamp.as_mut().unwrap();
         stamp.kind = kind;
         stamp.scope_ref = reference.into();

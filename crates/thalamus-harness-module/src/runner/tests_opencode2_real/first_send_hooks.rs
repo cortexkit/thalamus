@@ -46,7 +46,7 @@ async fn real_opencode2_first_send_runs_pre_user_before_the_provider_request() {
         1,
         "the plugin must not repeat the runner's hook"
     );
-    assert_eq!(hooks[0]["harness"], crate::opencode2::HARNESS);
+    assert_eq!(hooks[0]["harness"], crate::runner::host::OPENCODE2);
     assert_eq!(hooks[0]["session"], "ses_first_send_hook");
     rig.running.shutdown().await;
 }

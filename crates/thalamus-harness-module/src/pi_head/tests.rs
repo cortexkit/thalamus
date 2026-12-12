@@ -1474,7 +1474,7 @@ fn source_constant(source: &str, name: &str) -> u64 {
 #[test]
 fn the_extension_waits_longer_for_pre_user_hooks_than_one_hook_may_take() {
     let cap = source_constant(
-        include_str!("../runner/step_transform.rs"),
+        include_str!("../../../thalamus-harness-runner/src/runner/step_transform.rs"),
         "ENGINE_HOOK_CAP_MS",
     );
     let deadline = source_constant(

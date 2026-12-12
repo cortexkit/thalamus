@@ -8,6 +8,7 @@ use super::*;
 use crate::claude_code::journal::Journal;
 use crate::sqlite_integer::{read_u64, sql_i64};
 use crate::RunnerAssembly;
+use serde_json::json;
 use thalamus_harness::contract::SessionId;
 
 mod attest;
@@ -63,8 +64,11 @@ fn config() -> crate::claude_code::Config {
         executable: "/nonexistent/claude".into(),
         version: crate::claude_code::process::PINNED_VERSION.into(),
         plugin: Some(
-            std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                .join("../../claude-code-plugin/thalamus"),
+            std::path::PathBuf::from(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../thalamus-harness-module"
+            ))
+            .join("../../claude-code-plugin/thalamus"),
         ),
     }
 }
@@ -106,7 +110,7 @@ impl Rig {
             .unwrap()
             .unwrap();
         let mut binding = owner;
-        binding.identity.harness = crate::claude_code::HARNESS.into();
+        binding.identity.harness = crate::runner::host::CLAUDE_CODE.into();
         if let Some(name) = name {
             binding.identity.session = name.into();
         }
@@ -152,7 +156,7 @@ impl Rig {
         };
         std::fs::create_dir_all(file.parent().unwrap()).unwrap();
         std::fs::write(&file, text).unwrap();
-        session.harness = crate::claude_code::HARNESS.into();
+        session.harness = crate::runner::host::CLAUDE_CODE.into();
         session.head = false;
         session.key = key.clone();
         session.host = Some(launched.session.clone());
@@ -203,7 +207,7 @@ impl Rig {
             crate::high_water::test_handle(&f.store),
             f.ledger.clone(),
             BTreeMap::from([(
-                crate::claude_code::HARNESS.into(),
+                crate::runner::host::CLAUDE_CODE.into(),
                 host.clone() as Arc<dyn host::Host>,
             )]),
             None,
@@ -1623,7 +1627,7 @@ async fn a_run_ends_as_the_host_reports_its_turn_ended() {
         crate::high_water::test_handle(&store),
         ledger.clone(),
         BTreeMap::from([(
-            crate::claude_code::HARNESS.into(),
+            crate::runner::host::CLAUDE_CODE.into(),
             reporting.clone() as Arc<dyn host::Host>,
         )]),
         None,
@@ -1633,7 +1637,7 @@ async fn a_run_ends_as_the_host_reports_its_turn_ended() {
     std::fs::create_dir_all(&project).unwrap();
     let mut binding = stand_in::owner();
     binding.identity =
-        subc_protocol::BindIdentity::new(crate::claude_code::HARNESS, "reporting-session");
+        subc_protocol::BindIdentity::new(crate::runner::host::CLAUDE_CODE, "reporting-session");
     binding.set_folder(&project);
     let call = |method: &'static str, params: Value| {
         let runner = runner.clone();
@@ -1753,7 +1757,7 @@ async fn a_run_whose_prompt_the_hosts_turn_ended_unsent_ends() {
         crate::high_water::test_handle(&store),
         ledger.clone(),
         BTreeMap::from([(
-            crate::claude_code::HARNESS.into(),
+            crate::runner::host::CLAUDE_CODE.into(),
             reporting.clone() as Arc<dyn host::Host>,
         )]),
         None,
@@ -1763,7 +1767,7 @@ async fn a_run_whose_prompt_the_hosts_turn_ended_unsent_ends() {
     std::fs::create_dir_all(&project).unwrap();
     let mut binding = stand_in::owner();
     binding.identity =
-        subc_protocol::BindIdentity::new(crate::claude_code::HARNESS, "unsent-session");
+        subc_protocol::BindIdentity::new(crate::runner::host::CLAUDE_CODE, "unsent-session");
     binding.set_folder(&project);
     let reference = binding.session_ref().unwrap();
     let call = |method: &'static str, params: Value| {
@@ -1934,7 +1938,7 @@ async fn a_failed_turn_the_host_reports_beats_a_later_start_and_the_idle_backsto
         crate::high_water::test_handle(&store),
         ledger.clone(),
         BTreeMap::from([(
-            crate::claude_code::HARNESS.into(),
+            crate::runner::host::CLAUDE_CODE.into(),
             reporting.clone() as Arc<dyn host::Host>,
         )]),
         None,
@@ -1945,7 +1949,7 @@ async fn a_failed_turn_the_host_reports_beats_a_later_start_and_the_idle_backsto
     std::fs::create_dir_all(&project).unwrap();
     let mut binding = tests::owner();
     binding.identity =
-        subc_protocol::BindIdentity::new(crate::claude_code::HARNESS, "reporting-failures");
+        subc_protocol::BindIdentity::new(crate::runner::host::CLAUDE_CODE, "reporting-failures");
     binding.set_folder(&project);
     let reference = binding.session_ref().unwrap();
     let call = |method: &'static str, params: Value| {
@@ -2125,7 +2129,7 @@ async fn a_host_answering_turn_endings_from_memory_is_asked_under_the_session_lo
         crate::high_water::test_handle(&store),
         ledger.clone(),
         BTreeMap::from([(
-            crate::claude_code::HARNESS.into(),
+            crate::runner::host::CLAUDE_CODE.into(),
             reporting.clone() as Arc<dyn host::Host>,
         )]),
         None,
@@ -2135,7 +2139,7 @@ async fn a_host_answering_turn_endings_from_memory_is_asked_under_the_session_lo
     std::fs::create_dir_all(&project).unwrap();
     let mut binding = tests::owner();
     binding.identity =
-        subc_protocol::BindIdentity::new(crate::claude_code::HARNESS, "reporting-locally");
+        subc_protocol::BindIdentity::new(crate::runner::host::CLAUDE_CODE, "reporting-locally");
     binding.set_folder(&project);
     let reference = binding.session_ref().unwrap();
     assert!(reporting
@@ -2233,7 +2237,7 @@ fn routed_runner(
         crate::high_water::test_handle(store),
         ledger.clone(),
         BTreeMap::from([(
-            crate::claude_code::HARNESS.into(),
+            crate::runner::host::CLAUDE_CODE.into(),
             reporting.clone() as Arc<dyn host::Host>,
         )]),
         None,
@@ -2245,7 +2249,7 @@ fn routed_runner(
     let project = dir.join("project");
     std::fs::create_dir_all(&project).unwrap();
     let mut binding = tests::owner();
-    binding.identity = subc_protocol::BindIdentity::new(crate::claude_code::HARNESS, session);
+    binding.identity = subc_protocol::BindIdentity::new(crate::runner::host::CLAUDE_CODE, session);
     binding.set_folder(&project);
     (runner, fake, relay, binding)
 }
@@ -3922,7 +3926,7 @@ async fn a_send_whose_run_was_stopped_at_its_start_goes_again_once() {
         crate::high_water::test_handle(&store),
         ledger.clone(),
         BTreeMap::from([(
-            crate::claude_code::HARNESS.into(),
+            crate::runner::host::CLAUDE_CODE.into(),
             reporting.clone() as Arc<dyn host::Host>,
         )]),
         None,
@@ -3932,7 +3936,7 @@ async fn a_send_whose_run_was_stopped_at_its_start_goes_again_once() {
     std::fs::create_dir_all(&project).unwrap();
     let mut binding = stand_in::owner();
     binding.identity =
-        subc_protocol::BindIdentity::new(crate::claude_code::HARNESS, "redelivered-session");
+        subc_protocol::BindIdentity::new(crate::runner::host::CLAUDE_CODE, "redelivered-session");
     binding.set_folder(&project);
     let reference = binding.session_ref().unwrap();
     let call = |method: &'static str, params: Value| {

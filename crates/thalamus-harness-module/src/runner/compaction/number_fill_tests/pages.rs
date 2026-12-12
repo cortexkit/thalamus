@@ -1,9 +1,16 @@
 //! A real HTTP client against a stand-in OpenCode server: the fill must use bounded
 //! pages, check their identities, and produce the same numbers with pages or point reads
 //! when the underlying rows agree.
-use super::*;
+use crate::runner::compaction::number_fill_tests::fill_state;
+use crate::runner::compaction::number_fill_tests::forget_below_the_window;
+use crate::runner::compaction::number_fill_tests::rows_are_the_whole_reads;
+use crate::runner::compaction::rig::mid;
+use crate::runner::compaction::rig::surface;
+use crate::runner::compaction::rig::Rig;
+use crate::runner::compaction::rig::Shape;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use serde_json::json;
+use serde_json::Value;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 

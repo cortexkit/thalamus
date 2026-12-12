@@ -1,11 +1,16 @@
 use super::*;
+use crate::routing::VERDICT_WAIT;
+use crate::runner::spend_check::verdict_id;
+use crate::runner::stand_in;
+use serde_json::json;
+use serde_json::Value;
 
 #[tokio::test]
 async fn spend_pause_reader_samples_match_all_four_projections() {
     macro_rules! sample {
         ($file:literal) => {
             serde_json::from_str::<Value>(include_str!(concat!(
-                "../../../../test-vectors/spend-pause-readers-v1/",
+                "../../../../../thalamus-harness-module/test-vectors/spend-pause-readers-v1/",
                 $file
             )))
             .unwrap()
@@ -72,7 +77,7 @@ fn budget_check_verdict_uuid_has_length_prefixed_parts_and_ordinal() {
 #[tokio::test]
 async fn budget_check_samples_record_body_and_carrier_for_head_worker_and_scopeless_runs() {
     let vectors: Value = serde_json::from_str(include_str!(
-        "../../../../test-vectors/thalamus-budget-bodies-v1/requests.json"
+        "../../../../../thalamus-harness-module/test-vectors/thalamus-budget-bodies-v1/requests.json"
     ))
     .unwrap();
     for (name, agent, worker, scoped) in [

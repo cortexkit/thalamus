@@ -11,14 +11,14 @@ use serde_json::{json, Value};
 
 use super::{export::scrub_sample, subscribe::Subscription, Binding, Runner};
 
-pub(crate) const RECORD_DIR: &str = "THALAMUS_RECORD_ACCOUNT_WAIT_SAMPLES_DIR";
+pub const RECORD_DIR: &str = "THALAMUS_RECORD_ACCOUNT_WAIT_SAMPLES_DIR";
 
-pub(crate) enum State {
+pub enum State {
     WaitingForAccount,
     SignInNeeded,
 }
 
-pub(crate) fn assert_sign_in_awaits(status: &Value) {
+pub fn assert_sign_in_awaits(status: &Value) {
     let wait = &status["awaits"];
     assert_eq!(wait["party"], "person", "{status}");
     assert_eq!(wait["person"], json!({"action":"sign_in"}), "{status}");
@@ -26,7 +26,7 @@ pub(crate) fn assert_sign_in_awaits(status: &Value) {
     assert!(wait.get("next_ms").is_none(), "{status}");
 }
 
-pub(crate) struct Recorder<'a> {
+pub struct Recorder<'a> {
     runner: &'a Runner,
     binding: &'a Binding,
     scratch: &'a Path,
@@ -37,7 +37,7 @@ pub(crate) struct Recorder<'a> {
 impl<'a> Recorder<'a> {
     /// Attach before sending the prompt: the account wait is a live event and cannot
     /// be recovered by subscribing after the run is already waiting.
-    pub(crate) async fn subscribe(
+    pub async fn subscribe(
         runner: &'a Runner,
         binding: &'a Binding,
         scratch: &'a Path,
@@ -47,14 +47,17 @@ impl<'a> Recorder<'a> {
             runner,
             binding,
             scratch,
-            directory: Path::new(env!("CARGO_MANIFEST_DIR"))
-                .join("../..")
-                .join(directory),
+            directory: Path::new(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../thalamus-harness-module"
+            ))
+            .join("../..")
+            .join(directory),
             subscription: runner.subscribe(binding, &json!({})).await.unwrap(),
         })
     }
 
-    pub(crate) async fn record(mut self, state: State, send_id: &str) {
+    pub async fn record(mut self, state: State, send_id: &str) {
         // The send reply names the run; run.status is queried by that ID and omits it.
         let send_body = self
             .dispatch("session.send_status", json!({"send_id": send_id}))
@@ -140,7 +143,14 @@ impl<'a> Recorder<'a> {
     }
 
     fn write(&self, state: &str, op: &str, body: String) {
-        let repo = fs::canonicalize(Path::new(env!("CARGO_MANIFEST_DIR")).join("../..")).unwrap();
+        let repo = fs::canonicalize(
+            Path::new(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../thalamus-harness-module"
+            ))
+            .join("../.."),
+        )
+        .unwrap();
         let bytes = scrub_sample(body.into_bytes(), &repo, &[self.scratch]);
         fs::create_dir_all(&self.directory).unwrap();
         let name = format!("{}-{state}-{op}.json", self.binding.harness());

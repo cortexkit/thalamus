@@ -12,7 +12,7 @@ use serde_json::json;
 /// The owner's binding on OpenCode 2 session `id`.
 fn binding(id: &str) -> Binding {
     let mut binding = owner();
-    binding.identity = subc_protocol::BindIdentity::new(crate::opencode2::HARNESS, id);
+    binding.identity = subc_protocol::BindIdentity::new(crate::runner::host::OPENCODE2, id);
     binding
 }
 

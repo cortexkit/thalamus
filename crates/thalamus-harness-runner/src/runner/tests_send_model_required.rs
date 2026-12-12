@@ -17,7 +17,7 @@ fn prompt(id: &str) -> Value {
 #[tokio::test]
 async fn opencode2_send_accepts_a_model_from_the_send_or_plan() {
     for from_plan in [false, true] {
-        let (f, binding) = without_default(crate::opencode2::HARNESS);
+        let (f, binding) = without_default(crate::runner::host::OPENCODE2);
         let request = if from_plan {
             let mut plan = worker_plan();
             plan["model"] = json!({"provider":"anthropic","model":"claude-opus-5"});
@@ -36,7 +36,7 @@ async fn opencode2_send_accepts_a_model_from_the_send_or_plan() {
 
 #[tokio::test]
 async fn opencode2_send_accepts_a_session_with_a_recorded_model() {
-    let (f, binding) = without_default(crate::opencode2::HARNESS);
+    let (f, binding) = without_default(crate::runner::host::OPENCODE2);
     let first = f
         .call(&binding, "session.send", send("first", "first"))
         .await
@@ -61,7 +61,7 @@ async fn opencode2_send_accepts_a_session_with_a_recorded_model() {
 
 #[tokio::test]
 async fn pi_and_claude_code_send_does_not_require_a_model() {
-    for harness in [crate::pi_head::HARNESS, crate::claude_code::HARNESS] {
+    for harness in [crate::runner::host::PI, crate::runner::host::CLAUDE_CODE] {
         let (f, binding) = without_default(harness);
         f.call(&binding, "session.send", prompt("first"))
             .await
@@ -127,7 +127,7 @@ async fn opencode2_send_rechecks_a_modelless_steer_after_observing_the_run_end()
 
 #[tokio::test]
 async fn opencode2_send_requires_a_model_for_an_ordered_idle_start_fallback() {
-    let (f, binding) = without_default(crate::opencode2::HARNESS);
+    let (f, binding) = without_default(crate::runner::host::OPENCODE2);
     let reference = binding.session_ref().unwrap();
     let mut request = prompt("first");
     request["delivery"] = json!(["steer", "idle_start"]);

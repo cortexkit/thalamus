@@ -28,6 +28,7 @@ use crate::claude_code::journal::{marker, message_hash};
 use crate::runner::test_providers::{attach_to_runner, Mc};
 use cortexkit_role_compaction::read::Role;
 use cortexkit_role_compaction::view::{Edit, EditOp, InsertAt, InsertedMessage, View};
+use serde_json::json;
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
 use std::time::{Duration, Instant};

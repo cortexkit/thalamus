@@ -197,13 +197,13 @@ fn published_plan_definitions_count_without_their_view_metadata() {
         (
             "OpenCode2",
             include_str!(
-                "../../../test-vectors/session-plan-view-v1/01-opencode2-in-force.reply.json"
+                "../../../../thalamus-harness-module/test-vectors/session-plan-view-v1/01-opencode2-in-force.reply.json"
             ),
         ),
         (
             "ClaudeCode",
             include_str!(
-                "../../../test-vectors/session-plan-view-v1/04-claude-code-in-force.reply.json"
+                "../../../../thalamus-harness-module/test-vectors/session-plan-view-v1/04-claude-code-in-force.reply.json"
             ),
         ),
     ] {

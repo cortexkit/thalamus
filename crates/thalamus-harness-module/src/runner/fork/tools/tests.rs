@@ -1,10 +1,52 @@
-use super::*;
+use crate::management::SessionScope;
+use crate::native_tools;
+use crate::native_tools::OpenedRoute;
+use crate::native_tools::Outcome;
+use crate::native_tools::Provider;
 use crate::native_tools::Registration;
+use crate::native_tools::Route;
 use crate::opencode2::{Opencode2Host, HARNESS};
+use crate::payer::report::Row;
+use crate::runner::fork::decide_reply;
+use crate::runner::fork::fork_answer_row;
+use crate::runner::fork::rows_reply;
+use crate::runner::fork::rows_reply_for_steps;
+use crate::runner::fork::state::Flight;
+use crate::runner::fork::state::Forks;
+use crate::runner::fork::tools::CallRoute;
+use crate::runner::fork::tools::FrozenCatalog;
+use crate::runner::fork::tools::RunClose;
+use crate::runner::fork::tools::*;
+use crate::runner::fork::AskRecord;
+use crate::runner::fork::FlightRecord;
+use crate::runner::fork::ForkBill;
+use crate::runner::fork::ForkRecord;
+use crate::runner::fork::ForkReply;
+use crate::runner::fork::ReplyFinish;
+use crate::runner::fork::NOT_ASKING;
+use crate::runner::fork::STEP_LIMIT;
+use crate::runner::host;
+use crate::runner::Binding;
+use crate::runner::Runner;
+use crate::runner::SessionRecord;
+use crate::runner::HOST_TOOLS;
 use crate::runner::{stand_in, tests::send};
 use crate::RunnerAssembly;
+use cortexkit_role_llm_runner::errors;
+use cortexkit_role_llm_runner::fork_answer::ForkFinish;
+use cortexkit_role_llm_runner::run::StepUsage;
+use cortexkit_role_llm_runner::usage::RunUsage;
+use cortexkit_role_tool_provider::catalog::CatalogTool;
+use serde::Deserialize;
+use serde_json::json;
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::Mutex;
 use std::time::Duration;
+use subc_protocol::BindIdentity;
 use tokio::sync::{mpsc, Notify};
+use tokio::time::Instant;
 
 const GENERATION: u64 = 4;
 const UNAVAILABLE: &str = "This tool isn't available on a quick question.";
@@ -21,8 +63,12 @@ struct Probe {
     reply: Mutex<Option<Value>>,
 }
 
+/// The provider around a [`Probe`]. (`Provider` belongs to the runner crate, so it can't
+/// be implemented for `Arc<Probe>` directly.)
+struct ProbeProvider(Arc<Probe>);
+
 #[async_trait::async_trait]
-impl Provider for Arc<Probe> {
+impl Provider for ProbeProvider {
     async fn modules(&self) -> Result<Vec<String>, Outcome> {
         Ok(vec!["read-provider".into()])
     }
@@ -33,13 +79,13 @@ impl Provider for Arc<Probe> {
         bind: Option<&BindIdentity>,
         scope: Option<&SessionScope>,
     ) -> Result<OpenedRoute, Outcome> {
-        self.opens.lock().unwrap().push((
+        self.0.opens.lock().unwrap().push((
             provider.to_owned(),
             bind.unwrap().clone(),
             scope.unwrap().clone(),
         ));
         Ok(OpenedRoute {
-            route: self.clone(),
+            route: self.0.clone(),
             pushes: mpsc::channel(1).1,
         })
     }
@@ -139,9 +185,9 @@ impl Rig {
             fixture.ledger.clone(),
             BTreeMap::from([
                 (HARNESS.into(), host as Arc<dyn host::Host>),
-                (crate::pi_head::HARNESS.into(), pi as Arc<dyn host::Host>),
+                (crate::runner::host::PI.into(), pi as Arc<dyn host::Host>),
             ]),
-            Some(Arc::new(probe.clone())),
+            Some(Arc::new(ProbeProvider(probe.clone()))),
             Arc::new(|| 1_000_000),
         )
         .unwrap();
@@ -184,7 +230,7 @@ impl Rig {
             crate::high_water::test_handle(&store),
             ledger,
             BTreeMap::from([(HARNESS.into(), host as Arc<dyn host::Host>)]),
-            Some(Arc::new(probe)),
+            Some(Arc::new(ProbeProvider(probe))),
             Arc::new(|| 1_000_000),
         )
         .unwrap();
@@ -219,7 +265,7 @@ impl Rig {
             dropped: vec![],
         }];
         head.frozen.make_mut().insert(
-            super::session_change::HOST_TOOLS.into(),
+            crate::runner::HOST_TOOLS.into(),
             json!([
                 read,
                 CatalogTool::new("write", DIGEST, 1, json!({"type":"object"})),
@@ -234,7 +280,7 @@ impl Rig {
         run_id: &str,
         allowed_tools: Option<Vec<String>>,
         limit: Duration,
-    ) -> (super::state::Claim, Arc<Flight>) {
+    ) -> (crate::runner::fork::tools::state::Claim, Arc<Flight>) {
         self.flight_on(HARNESS, run_id, allowed_tools, limit)
     }
 
@@ -244,7 +290,7 @@ impl Rig {
         run_id: &str,
         allowed_tools: Option<Vec<String>>,
         limit: Duration,
-    ) -> (super::state::Claim, Arc<Flight>) {
+    ) -> (crate::runner::fork::tools::state::Claim, Arc<Flight>) {
         let mut claim = self
             .runner
             .fork_host(harness)
@@ -300,7 +346,10 @@ impl Rig {
         (claim, flight)
     }
 
-    fn with_tools(&self, run_id: &str) -> (super::state::Claim, Arc<Flight>) {
+    pub(crate) fn with_tools(
+        &self,
+        run_id: &str,
+    ) -> (crate::runner::fork::tools::state::Claim, Arc<Flight>) {
         self.flight(
             run_id,
             Some(vec!["read".into(), "write".into()]),
@@ -388,7 +437,7 @@ async fn fork_call_refuses_unsolicited_held_and_yielded_replies() {
     let mut head = rig.head();
     head.frozen
         .make_mut()
-        .get_mut(super::session_change::HOST_TOOLS)
+        .get_mut(crate::runner::HOST_TOOLS)
         .unwrap()[0]["result_format"] = json!("tool-result/v1");
     rig.write_head(&head);
     let (_claim, flight) = rig.with_tools("run-a");
@@ -834,7 +883,7 @@ fn input_usage(input: u64) -> StepUsage {
 #[tokio::test(start_paused = true)]
 async fn step_reports_queue_each_payer_row_once_and_keep_prior_usage_on_timeout() {
     let rig = Rig::new(false).await;
-    let harness = crate::pi_head::HARNESS;
+    let harness = crate::runner::host::PI;
     let (_claim, flight) = rig.flight_on(harness, "run", Some(vec![]), Duration::from_millis(250));
     let grant = || {
         rig.runner
@@ -1099,7 +1148,7 @@ async fn fork_tools_description_lists_prefix_for_each_host_provider_only_when_en
     );
     assert_eq!(
         rig.runner
-            .fork_tools_description(crate::pi_head::HARNESS, providers),
+            .fork_tools_description(crate::runner::host::PI, providers),
         None
     );
 }
@@ -1331,7 +1380,7 @@ async fn a_fork_whose_host_is_gone_finishes_and_goes_when_no_host_keeps_anything
         serde_json::from_value(json!({
             "fork_id": fork_id, "session_ref": rig.fork.session_ref,
             "principal": "prefrontal-core", "head": "head",
-            "child": format!("{}{fork_id}", super::claude_code::SESSION_PREFIX),
+            "child": format!("{}{fork_id}", crate::runner::fork::tools::claude_code::SESSION_PREFIX),
             "prepared_at_ms": 0, "active_at_ms": 0, "revoked": true,
             "finished_at_ms": finished_at_ms,
         }))

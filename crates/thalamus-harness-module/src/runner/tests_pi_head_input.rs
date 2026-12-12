@@ -28,7 +28,10 @@ use std::sync::Arc;
 use thalamus_harness::contract::{HarnessIdentity, NativeSessionId, SessionId};
 
 /// The published vectors this test pins.
-const VECTORS: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/test-vectors/pi-head-input-v1");
+const VECTORS: &str = concat!(
+    concat!(env!("CARGO_MANIFEST_DIR"), "/../thalamus-harness-module"),
+    "/test-vectors/pi-head-input-v1"
+);
 /// Opt into recording: names a directory, relative to the repository root, to write the
 /// bodies, README and SHA256SUMS to instead of comparing them.
 const RECORD_DIR: &str = "THALAMUS_RECORD_PI_HEAD_INPUT_DIR";
@@ -118,7 +121,7 @@ async fn pi_head_input_bodies_are_pinned() {
         crate::high_water::test_handle(&store),
         ledger.clone(),
         BTreeMap::from([(
-            crate::pi_head::HARNESS.into(),
+            crate::runner::host::PI.into(),
             host.clone() as Arc<dyn crate::runner::host::Host>,
         )]),
         None,
@@ -150,11 +153,11 @@ async fn pi_head_input_bodies_are_pinned() {
     let mut heads = Vec::new();
     for case in cases() {
         let mut binding = crate::runner::stand_in::owner();
-        binding.identity = subc_protocol::BindIdentity::new(crate::pi_head::HARNESS, case.session);
+        binding.identity = subc_protocol::BindIdentity::new(crate::runner::host::PI, case.session);
         let reference = binding.session_ref().unwrap();
         let stem = case.session.strip_prefix("pi-head-").unwrap();
         let mut record = seed.clone();
-        record.harness = crate::pi_head::HARNESS.into();
+        record.harness = crate::runner::host::PI.into();
         record.session = case.session.into();
         record.key = format!("pi-head-input-{stem}");
         record.launch.session_ref = reference.clone();
@@ -230,9 +233,12 @@ async fn pi_head_input_bodies_are_pinned() {
 
     let published = Path::new(VECTORS);
     let record_dir = std::env::var_os(RECORD_DIR).map(|dir| {
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../..")
-            .join(dir)
+        Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../thalamus-harness-module"
+        ))
+        .join("../..")
+        .join(dir)
     });
     if let Some(dir) = &record_dir {
         std::fs::create_dir_all(dir).unwrap();

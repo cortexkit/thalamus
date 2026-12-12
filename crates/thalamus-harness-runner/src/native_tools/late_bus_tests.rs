@@ -274,32 +274,6 @@ async fn late_bus_crash_before_ack_redelivers_without_duplicate_notice() {
     assert_eq!(state.acks, 2);
 }
 
-#[tokio::test]
-async fn late_bus_health_counts_events_even_without_a_route_and_logs_first_reader_once() {
-    let log = test_log::Log::default();
-    let _guard = log.enter();
-    let (_root, ledger) = tests::freeze_ledger();
-    assert!(!read_late_event(&ledger, "aft").await);
-    assert!(!read_late_event(&ledger, "aft").await);
-    let health = crate::health::Health::default();
-    health.late_results(&ledger);
-    let component = health.report().2["components"]["late_results"].clone();
-    assert_eq!(
-        component,
-        json!({"providers":{"aft":{"events":2,"reads":0}}, "reader":{"failures":0,"reason":null}})
-    );
-    assert_eq!(
-        log.events("a provider's late-results stream reader first ran")
-            .len(),
-        1
-    );
-    if let Some(path) = std::env::var_os("THALAMUS_RECORD_DIR") {
-        std::fs::create_dir_all(&path).unwrap();
-        let bytes = format!("{}\n", serde_json::to_string_pretty(&component).unwrap());
-        std::fs::write(std::path::Path::new(&path).join("health.json"), bytes).unwrap();
-    }
-}
-
 #[tokio::test(start_paused = true)]
 async fn late_bus_wakes_do_not_probe_an_unknown_provider_during_backoff() {
     let (_root, ledger) = tests::freeze_ledger();

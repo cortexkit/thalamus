@@ -1,12 +1,18 @@
 //! `media: "media_refs"` reads: tool outputs that inline flattens stay flattened
 //! unless `tool_media: "refs"` was requested. `Runner::page` is shared by
 //! `session.read` and raw `session.history`.
-use super::output_references::{hold, ingest, key, opencode2_setup};
-use super::*;
 use crate::runner::stand_in::{fixture, owner, Fixture};
+use crate::runner::tests::output_references::{hold, key, opencode2_setup};
+use crate::runner::tests::*;
+use crate::runner::*;
 use crate::sqlite_integer::sql_i64;
+use cortexkit_role_llm_runner::capabilities as groups;
 use cortexkit_role_llm_runner::content_digest::sha256_hex;
+use cortexkit_role_llm_runner::errors;
 use cortexkit_role_llm_runner::read::{MediaMode, ReadMode};
+use serde_json::json;
+use serde_json::Value;
+use std::sync::Arc;
 
 /// A 1x1 PNG.
 const PNG: &str =
@@ -89,7 +95,7 @@ async fn page(
             limit,
             cap,
             media,
-            super::super::read::ReadOptions::default(),
+            crate::runner::read::ReadOptions::default(),
         )
         .await
         .map(|page| serde_json::from_str(&page).unwrap())
@@ -139,7 +145,7 @@ async fn opencode2_plain_media_refs_keep_the_inline_tool_output() {
                 10,
                 3 << 20,
                 MediaMode::MediaRefs,
-                super::super::read::ReadOptions {
+                crate::runner::read::ReadOptions {
                     tool_media_refs: true,
                     ..Default::default()
                 },
@@ -259,7 +265,7 @@ async fn opencode2_plain_media_refs_keep_the_inline_tool_output() {
 async fn media_refs_page_and_refuse_oversized_messages_as_inline_reads_do() {
     use base64::Engine;
     let (f, runner, session) = opencode2_setup().await;
-    let frame = super::super::read::FRAME_LIMIT as usize;
+    let frame = crate::runner::read::FRAME_LIMIT as usize;
     let huge_photo = base64::engine::general_purpose::STANDARD.encode(vec![7_u8; frame]);
     let huge_text = "x".repeat(frame + 1);
     let rows = [
@@ -456,17 +462,17 @@ async fn media_refs_is_refused_by_name_where_the_group_is_not_declared() {
     assert!(GROUPS_OPENCODE2.contains(&groups::MEDIA_REFS));
     assert!(GROUPS_CLAUDE_CODE.contains(&groups::MEDIA_REFS));
     assert!(GROUPS_PI.contains(&groups::MEDIA_REFS));
-    super::super::read::check_media_refs(Some(MediaMode::MediaRefs), GROUPS_CLAUDE_CODE).unwrap();
-    super::super::read::check_media_refs(Some(MediaMode::MediaRefs), GROUPS_PI).unwrap();
+    crate::runner::read::check_media_refs(Some(MediaMode::MediaRefs), GROUPS_CLAUDE_CODE).unwrap();
+    crate::runner::read::check_media_refs(Some(MediaMode::MediaRefs), GROUPS_PI).unwrap();
     for (name, declared) in [("the fallback list", GROUPS)] {
         assert!(!declared.contains(&groups::MEDIA_REFS), "{name}");
-        let refusal =
-            super::super::read::check_media_refs(Some(MediaMode::MediaRefs), declared).unwrap_err();
+        let refusal = crate::runner::read::check_media_refs(Some(MediaMode::MediaRefs), declared)
+            .unwrap_err();
         assert_eq!(refusal.code, errors::INVALID_PARAMS, "{name}");
         assert_eq!(refusal.detail.unwrap()["field"], "media", "{name}");
         // Other modes are left as they were.
         for media in [None, Some(MediaMode::Inline), Some(MediaMode::Descriptors)] {
-            super::super::read::check_media_refs(media, declared).unwrap();
+            crate::runner::read::check_media_refs(media, declared).unwrap();
         }
     }
 
@@ -498,9 +504,9 @@ async fn media_refs_is_refused_by_name_where_the_group_is_not_declared() {
 async fn tool_media_refs_is_admitted_only_by_declaring_session_read_runners() {
     let f = fixture();
     for harness in [
-        crate::opencode2::HARNESS,
-        crate::pi_head::HARNESS,
-        crate::claude_code::HARNESS,
+        crate::runner::host::OPENCODE2,
+        crate::runner::host::PI,
+        crate::runner::host::CLAUDE_CODE,
         "opencode",
     ] {
         let enabled = harness != "opencode";
@@ -547,7 +553,7 @@ fn check_tool_media_projection(harness: &str, stored: Value, at: &str, payload: 
     let bytes = 68;
     let payload_at = format!("{at}/1/{payload}");
     let rendered =
-        |forced: &[_]| super::super::attachments::media_refs(&stored, harness, forced).unwrap();
+        |forced: &[_]| crate::runner::attachments::media_refs(&stored, harness, forced).unwrap();
     let mut indexed = rendered(&described.forced);
     let old_reply = indexed.clone();
     codec.omit_unindexed_tool_media(&stored, &mut indexed);
@@ -580,7 +586,7 @@ fn check_tool_media_projection(harness: &str, stored: Value, at: &str, payload: 
 #[test]
 fn tool_media_refs_opencode2_uses_the_tool_file_uri() {
     check_tool_media_projection(
-        crate::opencode2::HARNESS,
+        crate::runner::host::OPENCODE2,
         json!({"id":"row", "type":"assistant", "content":[
             {"type":"tool", "id":"call", "name":"read", "state":{"status":"completed", "content":[
                 {"type":"text", "text":"before"},
@@ -596,7 +602,7 @@ fn tool_media_refs_opencode2_uses_the_tool_file_uri() {
 #[test]
 fn tool_media_refs_pi_uses_the_tool_result_image_data() {
     check_tool_media_projection(
-        crate::pi_head::HARNESS,
+        crate::runner::host::PI,
         json!({"id":"row", "type":"message", "message":{
             "role":"toolResult", "toolCallId":"call", "toolName":"read", "content":[
                 {"type":"text", "text":"before"},
@@ -612,7 +618,7 @@ fn tool_media_refs_pi_uses_the_tool_result_image_data() {
 #[test]
 fn tool_media_refs_claude_code_uses_the_tool_result_source_data() {
     check_tool_media_projection(
-        crate::claude_code::HARNESS,
+        crate::runner::host::CLAUDE_CODE,
         json!({"role":"user", "content":[
             {"type":"tool_result", "tool_use_id":"call", "content":[
                 {"type":"text", "text":"before"},
@@ -623,4 +629,21 @@ fn tool_media_refs_claude_code_uses_the_tool_result_source_data() {
         "/content/0/content",
         "source/data",
     );
+}
+
+/// Hand `rows` to the runner as the OpenCode 2 driver does after it reads the server:
+/// they are stored, and the replies' reference work is done.
+async fn ingest(runner: &Arc<Runner>, session: &SessionRecord, rows: Vec<Value>) {
+    let read_at = runner.dispatch_mark();
+    crate::opencode2::driver::ingest(
+        runner,
+        &key(),
+        &session.lineage,
+        rows,
+        read_at,
+        None,
+        |_, _| Ok(()),
+    )
+    .await
+    .unwrap();
 }

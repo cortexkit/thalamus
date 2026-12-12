@@ -64,8 +64,11 @@ fn stretches(rig: &Rig) -> Vec<Stretch> {
 /// run with `THALAMUS_WRITE_NUMBERS_UNKNOWN_V1` set writes the files; every other run
 /// requires the committed ones byte for byte.
 fn pin(name: &str, body: &Value) {
-    let dir =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("test-vectors/numbers-unknown-v1");
+    let dir = std::path::Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../thalamus-harness-module"
+    ))
+    .join("test-vectors/numbers-unknown-v1");
     let bytes = serde_json::to_vec(body).unwrap();
     if std::env::var_os("THALAMUS_WRITE_NUMBERS_UNKNOWN_V1").is_some() {
         std::fs::create_dir_all(&dir).unwrap();
@@ -173,7 +176,7 @@ async fn an_unknown_stretch_is_served_marked_to_a_declaring_provider(shape: Shap
     // Asked again, the same bytes.
     let (again, _) = read(&rig, &page).await;
     assert_eq!(again.unwrap(), answer);
-    if shape.harness() == crate::opencode2::HARNESS {
+    if shape.harness() == crate::runner::host::OPENCODE2 {
         pin("page-with-marked-entries.json", &answer);
     }
 }

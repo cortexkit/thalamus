@@ -5,6 +5,7 @@
 //! session's text is, refused with the same reading error.
 use super::*;
 use base64::Engine as _;
+use serde_json::json;
 
 /// A 2x2 PNG, as base64.
 const PNG: &str = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAAEklEQVR4nGM8ISfHwMDAxAAGAA0EAQijE05aAAAAAElFTkSuQmCC";

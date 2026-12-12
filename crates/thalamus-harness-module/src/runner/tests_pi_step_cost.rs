@@ -3,6 +3,7 @@
 use super::*;
 use crate::bridge::shim_v4::{Batch, WindowIngest};
 use crate::RunnerAssembly;
+use serde_json::json;
 
 const TEST: &str = "runner::tests_pi_step_cost::pi_step_counters_do_not_depend_on_session_length";
 

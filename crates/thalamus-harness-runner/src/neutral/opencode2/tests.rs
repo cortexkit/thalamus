@@ -10,7 +10,7 @@ use crate::neutral::Known;
 
 fn server_fallback_row() -> Value {
     serde_json::from_str(include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../thalamus-harness-module"),
         "/test-vectors/server-fallback-stored-v1/opencode2-stored-message.json"
     )))
     .unwrap()

@@ -7,10 +7,23 @@
 //! session's `session.entries` are recorded there under `opencode2/`, with the test's
 //! scratch folder replaced by `/scratch`.
 use super::*;
+use crate::runner::export::hex;
+use crate::runner::host;
 use crate::runner::tests::fakes::{FakeProvider, ProviderHandle};
 use crate::runner::tests::{owner, settle};
+use crate::runner::Binding;
+use crate::runner::Refusal;
+use crate::runner::Runner;
 use crate::RunnerAssembly;
+use serde_json::json;
+use serde_json::Value;
+use sha2::Digest;
+use sha2::Sha256;
+use std::collections::BTreeMap;
+use std::path::PathBuf;
 use std::sync::Arc;
+use subc_protocol::BindIdentity;
+use subc_protocol::Principal;
 use test_folder::{highest_prefixed, written};
 
 struct Kill(std::process::Child);
@@ -44,7 +57,11 @@ impl Rig {
             std::env::var_os("THALAMUS_OPENCODE2_BIN")
                 .expect("set THALAMUS_OPENCODE2_BIN to the verified executable staged by probes/opencode-linux/fetch.sh, using the test's named version"),
         );
-        let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let repo = PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../thalamus-harness-module"
+        ))
+        .join("../..");
         let mut model = std::process::Command::new("python3")
             .arg(repo.join("probes/opencode/mock_provider.py"))
             .current_dir(repo.join("probes/opencode"))
@@ -100,7 +117,7 @@ impl Rig {
             crate::high_water::test_handle(&store),
             ledger,
             BTreeMap::from([(
-                crate::opencode2::HARNESS.to_owned(),
+                crate::runner::host::OPENCODE2.to_owned(),
                 host.clone() as Arc<dyn host::Host>,
             )]),
             Some(Arc::new(ProviderHandle(provider.clone()))),
@@ -137,7 +154,7 @@ impl Rig {
         let project = self.root.join(format!("project-{session}"));
         std::fs::create_dir_all(&project).unwrap();
         let mut binding = owner();
-        binding.identity = BindIdentity::new(crate::opencode2::HARNESS, session);
+        binding.identity = BindIdentity::new(crate::runner::host::OPENCODE2, session);
         binding.set_folder(&project);
         binding
     }

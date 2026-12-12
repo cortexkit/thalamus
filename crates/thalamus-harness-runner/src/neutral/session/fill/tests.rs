@@ -145,7 +145,7 @@ fn session() -> Vec<Value> {
 
 fn facts(fills: StepFills) -> Facts {
     Facts {
-        harness: crate::opencode2::HARNESS.into(),
+        harness: crate::runner::host::OPENCODE2.into(),
         child_sessions_available: true,
         provider: "magic-context".into(),
         preset: "head".into(),

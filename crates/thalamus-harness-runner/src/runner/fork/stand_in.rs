@@ -6,7 +6,7 @@
 use super::*;
 
 #[derive(Default)]
-pub(crate) struct StandInForks {
+pub struct StandInForks {
     forks: Arc<Forks>,
     /// Pause the next model read: it says it was asked, then waits to be let go.
     pub pause_next_model: std::sync::Mutex<

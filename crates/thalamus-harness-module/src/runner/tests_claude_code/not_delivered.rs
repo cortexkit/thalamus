@@ -1,6 +1,7 @@
 //! Checked pre-write failures and uncertain writes must never be confused: only a
 //! receipt proving no prompt bytes were written permits another hand-over.
 use super::*;
+use serde_json::json;
 use thalamus_harness::contract::DeliveryId;
 use thalamus_harness::ledger::{Receipt, ReceiptState};
 

@@ -90,7 +90,7 @@ async fn a_run_ends_in_the_event_log_before_the_queued_send_starts_the_next() {
 async fn a_cursor_from_another_session_is_one_the_runner_does_not_hold() {
     let f = fixture();
     let mut other = owner();
-    other.identity = BindIdentity::new(crate::opencode2::HARNESS, "s2");
+    other.identity = BindIdentity::new(crate::runner::host::OPENCODE2, "s2");
     f.call(&owner(), "session.send", send("hello", "a"))
         .await
         .unwrap();

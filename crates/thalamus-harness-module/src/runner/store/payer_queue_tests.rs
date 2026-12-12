@@ -1,10 +1,19 @@
 //! The payer queue in the runner store: sessions declared in the write that records them,
 //! OpenCode 2 and Pi reports matched to their stored rows, and leftovers going out.
-use super::*;
 use crate::payer::report::stand_in;
+use crate::payer::report::Read;
+use crate::payer::report::Report;
+use crate::payer::report::Row;
+use crate::payer::Payer;
+use crate::runner::store::Store;
 use crate::sqlite_integer::read_u64;
 use crate::StoreAssembly;
+use rusqlite::params;
+use serde_json::json;
+use serde_json::Value;
 use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
 #[path = "payer_queue_tests/spend_attribution.rs"]
 mod spend_attribution;
@@ -263,8 +272,11 @@ fn payer_cache_split_vectors_are_recorded_through_the_real_intake() {
     use sha2::{Digest, Sha256};
 
     let rig = rig();
-    let root =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("test-vectors/payer-cache-split-v1");
+    let root = std::path::Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../thalamus-harness-module"
+    ))
+    .join("test-vectors/payer-cache-split-v1");
     let rewrite = std::env::var_os("THALAMUS_WRITE_PAYER_CACHE_SPLIT_VECTORS").is_some();
     let mut sums = String::new();
     for (index, (name, suffix, parts, expected)) in [
@@ -604,14 +616,17 @@ fn pi_row(response: &str) -> Value {
 }
 
 fn pi_step_ref(row: &Value) -> String {
-    crate::runner::step_events::harness_step_ref(crate::pi_head::HARNESS, row, "e1").unwrap()
+    crate::runner::step_events::harness_step_ref(crate::runner::host::PI, row, "e1").unwrap()
 }
 
 fn credited_refusal_reports(host: &str) -> [Value; 3] {
-    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/payer-refusal-2.18")
-        .join(host)
-        .join("credited-retry");
+    let dir = std::path::Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../thalamus-harness-module"
+    ))
+    .join("tests/fixtures/payer-refusal-2.18")
+    .join(host)
+    .join("credited-retry");
     [
         "01-refused-attempt.json",
         "02-credited-retry.json",

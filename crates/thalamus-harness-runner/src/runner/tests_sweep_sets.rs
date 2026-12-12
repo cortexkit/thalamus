@@ -10,7 +10,7 @@ use thalamus_harness::ledger::ReceiptState;
 /// A binding of the owner on OpenCode 2 session `s{n}` of the stand-in host.
 fn owner_of(n: usize) -> Binding {
     let mut binding = stand_in::owner();
-    binding.identity = BindIdentity::new(crate::opencode2::HARNESS, format!("s{n}"));
+    binding.identity = BindIdentity::new(crate::runner::host::OPENCODE2, format!("s{n}"));
     binding
 }
 

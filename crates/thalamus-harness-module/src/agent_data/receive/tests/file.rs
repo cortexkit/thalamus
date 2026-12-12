@@ -1,4 +1,16 @@
 use super::*;
+use crate::agent_data::value;
+use crate::agent_streams::door::Door;
+use crate::runner_snapshot;
+use cortexkit_role_agent_data::errors::ErrorBody;
+use cortexkit_role_agent_data::errors::RefusalCode;
+use cortexkit_role_agent_data::request::Request;
+use rusqlite::params;
+use rusqlite::Connection;
+use serde_json::Value;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Arc;
 
 const NATIVE_FILE: &str = "1ec13b40-d448-4ca2-8c4a-0f65f7babd84";
 
@@ -7,19 +19,19 @@ struct FileCut {
     door: Arc<StandInDoor>,
     reference: String,
     kind: &'static str,
-    harness: super::super::Kind,
+    harness: crate::agent_data::receive::Kind,
     bytes: Vec<u8>,
     target: PathBuf,
 }
 
 impl FileCut {
     async fn new(
-        kind: super::super::Kind,
+        kind: crate::agent_data::receive::Kind,
         version: &str,
         receiver: Option<&str>,
         trimmed: bool,
     ) -> Self {
-        use super::super::Kind::{ClaudeCode, Pi};
+        use crate::agent_data::receive::Kind::{ClaudeCode, Pi};
         let ref_kind = match kind {
             Pi => "pi-session",
             ClaudeCode => "claude-code-session",
@@ -133,13 +145,13 @@ impl FileCut {
                 root: root.to_owned(),
                 version: version.into(),
             });
-            if self.harness == super::super::Kind::Pi {
+            if self.harness == crate::agent_data::receive::Kind::Pi {
                 FileHost::Pi(host)
             } else {
                 FileHost::ClaudeCode(host)
             }
         });
-        let (pi, claude) = if self.harness == super::super::Kind::Pi {
+        let (pi, claude) = if self.harness == crate::agent_data::receive::Kind::Pi {
             (host, None)
         } else {
             (None, host)
@@ -172,14 +184,18 @@ impl FileCut {
     }
 }
 
-const CASES: [(super::super::Kind, &str, &str); 2] = [
-    (super::super::Kind::Pi, "1.7.0", "1.6.2"),
-    (super::super::Kind::ClaudeCode, "2.1.332", "2.1.331"),
+const CASES: [(crate::agent_data::receive::Kind, &str, &str); 2] = [
+    (crate::agent_data::receive::Kind::Pi, "1.7.0", "1.6.2"),
+    (
+        crate::agent_data::receive::Kind::ClaudeCode,
+        "2.1.332",
+        "2.1.331",
+    ),
 ];
 
 #[tokio::test]
 async fn file_move_activates_several_refs_with_exact_pending_state_bytes() {
-    let kind = super::super::Kind::ClaudeCode;
+    let kind = crate::agent_data::receive::Kind::ClaudeCode;
     let rig = FileCut::new(kind, "2.1.346", Some("2.1.346"), false).await;
     let door = Door::new(rig.door.clone());
     let (page, _) = door.read_cut(CUT, &rig.reference, 0).await.unwrap();
@@ -289,8 +305,8 @@ async fn file_move_refuses_mismatched_and_unproven_pairs() {
             // A receiver whose own release supports no moves names the default release the
             // module would launch instead.
             let required = match (kind, receiver == old) {
-                (super::super::Kind::ClaudeCode, true) => "2.1.346",
-                (super::super::Kind::Pi, true) => "1.10.0",
+                (crate::agent_data::receive::Kind::ClaudeCode, true) => "2.1.346",
+                (crate::agent_data::receive::Kind::Pi, true) => "1.10.0",
                 _ => pin,
             };
             assert_eq!(
@@ -305,7 +321,13 @@ async fn file_move_refuses_mismatched_and_unproven_pairs() {
 #[tokio::test]
 async fn file_move_activates_a_pi_cut_on_a_matching_pi_host() {
     for version in ["1.8.0", "1.9.0", "1.9.1", "1.10.0"] {
-        let rig = FileCut::new(super::super::Kind::Pi, version, Some(version), false).await;
+        let rig = FileCut::new(
+            crate::agent_data::receive::Kind::Pi,
+            version,
+            Some(version),
+            false,
+        )
+        .await;
         rig.call("import").await.unwrap();
         assert!(!rig.target.exists(), "import must only stage the cut");
         rig.call("activate").await.unwrap();
@@ -324,7 +346,13 @@ async fn file_move_rejects_a_pi_cut_against_a_different_pi_receiver_format() {
         ("1.9.1", "1.10.0"),
         ("1.10.0", "1.9.1"),
     ] {
-        let rig = FileCut::new(super::super::Kind::Pi, writer, Some(receiver), false).await;
+        let rig = FileCut::new(
+            crate::agent_data::receive::Kind::Pi,
+            writer,
+            Some(receiver),
+            false,
+        )
+        .await;
         let error = rig.call("import").await.unwrap_err();
         assert_eq!(error.code, RefusalCode::IncompatibleVersion);
         assert_eq!(
@@ -337,7 +365,7 @@ async fn file_move_rejects_a_pi_cut_against_a_different_pi_receiver_format() {
 
 #[tokio::test]
 async fn claude_move_formats_follow_the_receiver_without_allowing_cross_version_cuts() {
-    let kind = super::super::Kind::ClaudeCode;
+    let kind = crate::agent_data::receive::Kind::ClaudeCode;
     for (writer, receiver) in [
         ("2.1.335", "2.1.332"),
         ("2.1.332", "2.1.335"),
@@ -470,9 +498,15 @@ async fn file_move_checks_the_runtime_version_again_on_activate() {
 /// declares no move format; the releases that passed do.
 #[test]
 fn pi_moves_are_declared_only_at_proven_releases() {
-    use super::super::Kind;
-    assert!(super::super::write_format(Kind::Pi, "1.7.0").is_some());
-    assert!(super::super::write_format(Kind::Pi, "1.8.0").is_some());
-    assert_eq!(super::super::write_format(Kind::Pi, "1.6.1"), None);
-    assert_eq!(super::super::write_format(Kind::Pi, "1.6.0"), None);
+    use crate::agent_data::receive::Kind;
+    assert!(crate::agent_data::receive::write_format(Kind::Pi, "1.7.0").is_some());
+    assert!(crate::agent_data::receive::write_format(Kind::Pi, "1.8.0").is_some());
+    assert_eq!(
+        crate::agent_data::receive::write_format(Kind::Pi, "1.6.1"),
+        None
+    );
+    assert_eq!(
+        crate::agent_data::receive::write_format(Kind::Pi, "1.6.0"),
+        None
+    );
 }

@@ -37,7 +37,7 @@ use std::collections::VecDeque;
 
 mod fork_of;
 
-pub(crate) type AccountAnswer = Box<dyn FnOnce() -> Result<Value, Value> + Send>;
+pub type AccountAnswer = Box<dyn FnOnce() -> Result<Value, Value> + Send>;
 
 /// Fill in routing's echoes on scripted account answers. An explicit member is left
 /// intact so tests can script an unreadable or mismatched echo.
@@ -66,7 +66,7 @@ pub(crate) fn account_answer_with_echoes(mut answer: Value, request: &Value) -> 
 }
 
 /// A store of its own for a test's routing outbox, in a fresh scratch folder.
-pub(crate) fn scratch_store(label: &str) -> Arc<cortexkit_store::SqliteStore> {
+pub fn scratch_store(label: &str) -> Arc<cortexkit_store::SqliteStore> {
     use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
     let path = crate::tests::scratch::scratch(label).join("store.db");
     Arc::new(
@@ -87,24 +87,24 @@ type VerdictGate = (
     tokio::sync::oneshot::Receiver<()>,
 );
 
-pub(crate) struct Fake {
+pub struct Fake {
     pub calls: Mutex<Vec<(String, String, Value)>>,
     pub scoped_calls: Mutex<Vec<(SessionScope, String, Value)>>,
     pub answer: Mutex<Result<Value, Value>>,
-    pub(crate) account_script: Mutex<VecDeque<AccountAnswer>>,
+    pub account_script: Mutex<VecDeque<AccountAnswer>>,
     pub module: Mutex<Option<String>>,
     pub capabilities: Mutex<Option<BTreeSet<String>>>,
-    pub(crate) budget_discoveries: std::sync::atomic::AtomicUsize,
-    pub(crate) budget_discovery_stalled: std::sync::atomic::AtomicBool,
-    pub(crate) budget_route_stalled: std::sync::atomic::AtomicBool,
-    pub(crate) budget_missing: std::sync::atomic::AtomicBool,
-    pub(crate) verdict_reply: Mutex<Result<Value, CallFailure>>,
-    pub(crate) verdict_gate: Mutex<Option<VerdictGate>>,
-    pub(crate) budget_release_reply: Mutex<Result<Value, CallFailure>>,
+    pub budget_discoveries: std::sync::atomic::AtomicUsize,
+    pub budget_discovery_stalled: std::sync::atomic::AtomicBool,
+    pub budget_route_stalled: std::sync::atomic::AtomicBool,
+    pub budget_missing: std::sync::atomic::AtomicBool,
+    pub verdict_reply: Mutex<Result<Value, CallFailure>>,
+    pub verdict_gate: Mutex<Option<VerdictGate>>,
+    pub budget_release_reply: Mutex<Result<Value, CallFailure>>,
     /// Discovery fails as when the daemon can't be reached.
     pub unreachable: std::sync::atomic::AtomicBool,
     account_pending: std::sync::atomic::AtomicBool,
-    pub(crate) account_release: Mutex<Option<std::sync::Arc<tokio::sync::Notify>>>,
+    pub account_release: Mutex<Option<std::sync::Arc<tokio::sync::Notify>>>,
     /// The daemon refuses the next account calls itself with this code, as it does while
     /// routing restarts: routing's handler never sees them.
     pub(crate) account_daemon: Mutex<Option<String>>,
@@ -115,7 +115,7 @@ pub(crate) struct Fake {
     changed: tokio::sync::Notify,
 }
 impl Fake {
-    pub(crate) fn new() -> Arc<Self> {
+    pub fn new() -> Arc<Self> {
         Arc::new(Self {
             calls: Mutex::new(vec![]),
             scoped_calls: Mutex::new(vec![]),
@@ -143,7 +143,7 @@ impl Fake {
         })
     }
 
-    pub(crate) fn account_requests(&self) -> Vec<Value> {
+    pub fn account_requests(&self) -> Vec<Value> {
         self.calls
             .lock()
             .unwrap()
@@ -153,7 +153,7 @@ impl Fake {
             .collect()
     }
 
-    pub(crate) async fn account_asks(&self, count: usize) {
+    pub async fn account_asks(&self, count: usize) {
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 let changed = self.changed.notified();
@@ -166,7 +166,7 @@ impl Fake {
         .await
         .expect("routing question arrived");
     }
-    pub(crate) async fn observations(&self, count: usize) -> Vec<Value> {
+    pub async fn observations(&self, count: usize) -> Vec<Value> {
         tokio::time::timeout(Duration::from_secs(3), async {
             loop {
                 let changed = self.changed.notified();
@@ -284,9 +284,9 @@ impl Provider for Fake {
     }
 }
 
-pub(crate) fn capacity_refusal_sample() -> Value {
+pub fn capacity_refusal_sample() -> Value {
     serde_json::from_str(include_str!(
-        "../../test-vectors/striatum-route-concurrency-full-v1.2/account-for.reply.json"
+        "../../../thalamus-harness-module/test-vectors/striatum-route-concurrency-full-v1.2/account-for.reply.json"
     ))
     .unwrap()
 }
@@ -294,8 +294,11 @@ pub(crate) fn capacity_refusal_sample() -> Value {
 #[test]
 fn routing_capacity_sample_checksums_match_the_upstream_manifest() {
     use sha2::{Digest, Sha256};
-    let folder = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("test-vectors/striatum-route-concurrency-full-v1.2");
+    let folder = std::path::Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../thalamus-harness-module"
+    ))
+    .join("test-vectors/striatum-route-concurrency-full-v1.2");
     let manifest = std::fs::read_to_string(folder.join("SHA256SUMS")).unwrap();
     assert_eq!(
         format!("{:x}", Sha256::digest(&manifest)),
@@ -1900,7 +1903,7 @@ fn assert_start(observation: &Value, admission: &Value, run: &str) {
 
 /// Makes a selection's pending start available to assertions without waiting for
 /// the blocking flusher to be scheduled.
-pub(crate) fn flush_starts(relay: &Relay) {
+pub fn flush_starts(relay: &Relay) {
     relay.flush_starts();
 }
 
@@ -1933,10 +1936,7 @@ fn stored(store: &cortexkit_store::SqliteStore) -> Vec<(String, Option<String>)>
         .unwrap()
 }
 
-pub(crate) fn stored_admissions(
-    store: &cortexkit_store::SqliteStore,
-    session: &str,
-) -> Vec<String> {
+pub fn stored_admissions(store: &cortexkit_store::SqliteStore, session: &str) -> Vec<String> {
     store
         .with_read(|conn| {
             conn.prepare(
@@ -3893,8 +3893,11 @@ async fn warm_hint_is_validated_gated_and_never_logged() {
 }
 
 pub(crate) fn warm_vector(name: &str, bytes: &[u8]) {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("test-vectors/routing-warm-credential-v1");
+    let root = std::path::Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../thalamus-harness-module"
+    ))
+    .join("test-vectors/routing-warm-credential-v1");
     if std::env::var_os("THALAMUS_WRITE_WARM_VECTORS").is_some() {
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join(name), bytes).unwrap();
@@ -3906,8 +3909,11 @@ pub(crate) fn warm_vector(name: &str, bytes: &[u8]) {
 #[test]
 fn warm_samples_have_checksums() {
     use sha2::{Digest, Sha256};
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("test-vectors/routing-warm-credential-v1");
+    let root = std::path::Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../thalamus-harness-module"
+    ))
+    .join("test-vectors/routing-warm-credential-v1");
     let sums = std::fs::read_to_string(root.join("SHA256SUMS")).unwrap();
     assert_eq!(sums.lines().count(), 3);
     for line in sums.lines() {
@@ -4070,8 +4076,11 @@ async fn head_turn_account_params_are_recorded_from_the_real_serializer() {
     let fake = Fake::new();
     *fake.capabilities.lock().unwrap() = Some(["account_head_turn".into()].into());
     let relay = Relay::new(fake.clone());
-    let root =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("test-vectors/routing-head-turn-v1");
+    let root = std::path::Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../thalamus-harness-module"
+    ))
+    .join("test-vectors/routing-head-turn-v1");
     let rewrite = std::env::var_os("THALAMUS_WRITE_HEAD_TURN_VECTORS").is_some();
     let mut sums = String::new();
     for (name, session, id, head) in [

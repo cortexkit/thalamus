@@ -1674,7 +1674,7 @@ async fn a_runs_steps_are_sized_by_the_model_it_runs_on() {
         crate::high_water::test_handle(&f.store),
         f.ledger.clone(),
         std::collections::BTreeMap::from([(
-            crate::opencode2::HARNESS.to_owned(),
+            crate::runner::host::OPENCODE2.to_owned(),
             Arc::new(SizedHost) as Arc<dyn crate::runner::host::Host>,
         )]),
         None,

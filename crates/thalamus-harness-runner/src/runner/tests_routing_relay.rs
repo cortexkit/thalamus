@@ -154,9 +154,12 @@ fn vector_in(directory: &str, name: &str, value: Value) {
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join(name), bytes).unwrap();
     } else {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("test-vectors")
-            .join(directory);
+        let root = std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../thalamus-harness-module"
+        ))
+        .join("test-vectors")
+        .join(directory);
         assert_eq!(
             std::fs::read_to_string(root.join(name)).unwrap(),
             bytes,
@@ -224,9 +227,12 @@ fn timing_refusal_vectors_have_checksums() {
         "routing-relay-refusal-timing-v1",
         "routing-relay-refusal-timing-v2",
     ] {
-        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("test-vectors")
-            .join(set);
+        let root = std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../thalamus-harness-module"
+        ))
+        .join("test-vectors")
+        .join(set);
         let sums = std::fs::read_to_string(root.join("SHA256SUMS")).unwrap();
         assert_eq!(sums.lines().count(), 2, "{set}");
         for line in sums.lines() {
@@ -522,8 +528,11 @@ async fn signed_out_reports_are_dropped_but_the_plain_follow_up_keeps_its_candid
 #[test]
 fn relay_vectors_have_checksums() {
     use sha2::{Digest, Sha256};
-    let root =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("test-vectors/routing-relay-0.55-v1");
+    let root = std::path::Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../thalamus-harness-module"
+    ))
+    .join("test-vectors/routing-relay-0.55-v1");
     let sums = std::fs::read_to_string(root.join("SHA256SUMS")).unwrap();
     assert_eq!(sums.lines().count(), 8);
     for line in sums.lines() {

@@ -81,9 +81,13 @@ fn tool_versions_is_declared_with_session_change_and_live_events_on_supported_ho
     use cortexkit_role_llm_runner::describe::RoleDescribe;
 
     for (harness, description, expected) in [
-        (crate::opencode2::HARNESS, describe_opencode2(), true),
-        (crate::pi_head::HARNESS, describe_pi(), true),
-        (crate::claude_code::HARNESS, describe_claude_code(), true),
+        (crate::runner::host::OPENCODE2, describe_opencode2(), true),
+        (crate::runner::host::PI, describe_pi(), true),
+        (
+            crate::runner::host::CLAUDE_CODE,
+            describe_claude_code(),
+            true,
+        ),
         ("fallback", describe(), false),
     ] {
         check_describe(&description).expect("the describe fails the consumer check");
@@ -113,11 +117,17 @@ fn a_describe_advertises_host_start_exactly_when_its_harness_serves_it() {
         max_steps: true,
     };
     for (harness, describe) in [
-        (crate::opencode2::HARNESS, describe_opencode2_with(false)),
-        (crate::opencode2::HARNESS, describe_opencode2_with(true)),
-        (crate::claude_code::HARNESS, describe_claude_code()),
-        (crate::pi_head::HARNESS, describe_pi_with(false)),
-        (crate::pi_head::HARNESS, describe_pi_with(true)),
+        (
+            crate::runner::host::OPENCODE2,
+            describe_opencode2_with(false),
+        ),
+        (
+            crate::runner::host::OPENCODE2,
+            describe_opencode2_with(true),
+        ),
+        (crate::runner::host::CLAUDE_CODE, describe_claude_code()),
+        (crate::runner::host::PI, describe_pi_with(false)),
+        (crate::runner::host::PI, describe_pi_with(true)),
         ("another-harness", describe()),
         ("another-harness", describe_with(all_limits)),
     ] {
@@ -126,7 +136,7 @@ fn a_describe_advertises_host_start_exactly_when_its_harness_serves_it() {
         let served = serves(HOST_START_EXTENSION, None)
             && f.runner.serves_method(harness, HOST_START_EXTENSION);
         assert_eq!(advertises_host_start(&checked), served, "{harness}");
-        assert_eq!(served, harness != crate::pi_head::HARNESS, "{harness}");
+        assert_eq!(served, harness != crate::runner::host::PI, "{harness}");
         assert!(
             checked.serves_step_hooks([step_hooks::PRE_USER]),
             "{harness}"
@@ -140,7 +150,7 @@ fn a_describe_advertises_host_start_exactly_when_its_harness_serves_it() {
 async fn a_pi_head_refuses_host_start_and_records_nothing() {
     let f = fixture();
     let mut binding = owner();
-    binding.identity = BindIdentity::new(crate::pi_head::HARNESS, "pi-head");
+    binding.identity = BindIdentity::new(crate::runner::host::PI, "pi-head");
     let refusal = f
         .call(&binding, HOST_START_EXTENSION, start("start"))
         .await

@@ -1,4 +1,4 @@
-use super::{stand_in, store::window::WindowCut, tool_result, Binding, SendRecord};
+use crate::runner::{stand_in, store::window::WindowCut, tool_result, Binding, SendRecord};
 use crate::runner_snapshot;
 use serde_json::{json, Value};
 
@@ -169,7 +169,7 @@ async fn landed_rides_round_trip_inside_and_below_the_window() {
         })
         .unwrap();
 
-    super::body_reads::serve_messages(&source).await;
+    crate::runner_tests::runner_tests_body_reads::serve_messages(&source).await;
     let cut = snapshot(&source, &reference).unwrap();
     let document: Value = serde_json::from_slice(&cut).unwrap();
     assert_eq!(
@@ -210,7 +210,7 @@ async fn landed_rides_round_trip_inside_and_below_the_window() {
             Ok(())
         })
         .unwrap();
-    super::body_reads::serve_messages(&receiver).await;
+    crate::runner_tests::runner_tests_body_reads::serve_messages(&receiver).await;
     receiver
         .runner
         .store

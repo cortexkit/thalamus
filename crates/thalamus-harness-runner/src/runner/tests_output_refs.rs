@@ -1,6 +1,6 @@
 //! Durable references use the writing step's numbers, not a reader's current view.
-use super::*;
 use crate::runner::stand_in::{fixture, owner, Fixture};
+use crate::runner::tests::*;
 use cortexkit_role_llm_runner::output_refs as wire;
 
 async fn setup() -> (Fixture, SessionRecord) {
@@ -20,12 +20,12 @@ async fn setup() -> (Fixture, SessionRecord) {
     (f, session)
 }
 
-pub(super) fn key() -> String {
+pub fn key() -> String {
     owner().session_ref().unwrap()
 }
 
 /// The fixture's OpenCode 2 session, and its runner.
-pub(super) async fn opencode2_setup() -> (Fixture, Arc<Runner>, SessionRecord) {
+pub async fn opencode2_setup() -> (Fixture, Arc<Runner>, SessionRecord) {
     let (f, session) = setup().await;
     let runner = f.runner.clone();
     (f, runner, session)
@@ -39,7 +39,7 @@ fn reply(mid: &str, created: u64, text: &str) -> Value {
 }
 
 /// Give the session's host `rows`, so it serves them when the runner reads them back.
-pub(super) fn hold(f: &Fixture, session: &SessionRecord, rows: &[&Value]) {
+pub fn hold(f: &Fixture, session: &SessionRecord, rows: &[&Value]) {
     let host = session.host.as_ref().unwrap();
     f.host
         .sessions
@@ -58,7 +58,7 @@ fn store_replies(runner: &Runner, session: &SessionRecord, replies: &[&Value]) {
         .store
         .write(&key(), |tx| {
             for reply in replies {
-                super::super::output_refs::record(tx, session, reply)?;
+                crate::runner::output_refs::record(tx, session, reply)?;
             }
             Ok(())
         })
@@ -240,7 +240,7 @@ async fn a_shown_number_with_no_record_names_the_part_counted_before_the_reply()
     runner
         .store
         .write(&key, |tx| {
-            super::super::output_refs::record(tx, &session, &reply)
+            crate::runner::output_refs::record(tx, &session, &reply)
         })
         .unwrap();
     runner
@@ -380,23 +380,6 @@ fn the_index_follows_direct_and_runner_writes() {
     assert_eq!(found("new-ref").as_deref(), Some("new-ref"));
 }
 
-/// Hand `rows` to the runner as the OpenCode 2 driver does after it reads the server:
-/// they are stored, and the replies' reference work is done.
-pub(super) async fn ingest(runner: &Arc<Runner>, session: &SessionRecord, rows: Vec<Value>) {
-    let read_at = runner.dispatch_mark();
-    crate::opencode2::driver::ingest(
-        runner,
-        &key(),
-        &session.lineage,
-        rows,
-        read_at,
-        None,
-        |_, _| Ok(()),
-    )
-    .await
-    .unwrap();
-}
-
 /// An ordinary ingest's replies get their reference sets in one write transaction, not
 /// one per reply.
 #[tokio::test]
@@ -420,7 +403,7 @@ async fn an_ingests_reference_sets_are_written_in_one_transaction() {
 /// for other sessions between the writes, and it still leaves nothing owed.
 #[tokio::test]
 async fn a_pass_that_owes_many_replies_writes_them_in_bounded_transactions() {
-    use super::super::output_refs::WRITE_BATCH;
+    use crate::runner::output_refs::WRITE_BATCH;
     let (_f, runner, session) = opencode2_setup().await;
     let count = 2 * WRITE_BATCH + 1;
     let replies: Vec<Value> = (0..count)

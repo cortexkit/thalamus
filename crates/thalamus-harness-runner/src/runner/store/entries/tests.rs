@@ -937,7 +937,7 @@ fn entries_stored_without_summaries_get_them_when_the_store_opens() {
     store
         .write("session", |tx| tx.create_lineage("lineage"))
         .unwrap();
-    name_host(&db, crate::opencode2::HARNESS);
+    name_host(&db, crate::runner::host::OPENCODE2);
     append_steps(&store, "lineage", &[("a", 3), ("b", 4)]);
     let expected = facts(&store, "lineage");
     forget_summaries(&db);
@@ -950,7 +950,7 @@ fn entries_stored_without_summaries_get_them_when_the_store_opens() {
 #[test]
 fn an_append_after_lost_summaries_rebuilds_them_first() {
     let (db, store) = fixture();
-    name_host(&db, crate::opencode2::HARNESS);
+    name_host(&db, crate::runner::host::OPENCODE2);
     append_steps(&store, "lineage", &[("a", 3), ("b", 4)]);
     forget_summaries(&db);
     append_steps(&store, "lineage", &[("c", 5)]);
@@ -976,7 +976,7 @@ fn pi_step_raw(mid: &str, input: u64) -> String {
 #[test]
 fn a_pi_sessions_lost_summaries_are_rebuilt_from_its_own_entries() {
     let (db, store) = fixture();
-    name_host(&db, crate::pi_head::HARNESS);
+    name_host(&db, crate::runner::host::PI);
     let append = |steps: &[(&str, u64)]| {
         store
             .write("session", |tx| {

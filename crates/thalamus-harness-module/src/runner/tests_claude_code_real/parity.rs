@@ -86,7 +86,7 @@ async fn real_claude_code_pre_user_runs_on_first_and_later_sends() {
     let hooks = mc.calls_to("transform.hook");
     assert_eq!(hooks.len(), 2, "{hooks:?}");
     for (hook, prompt) in hooks.iter().zip(["first prompt", "later prompt"]) {
-        assert_eq!(hook["harness"], crate::claude_code::HARNESS, "{hook}");
+        assert_eq!(hook["harness"], crate::runner::host::CLAUDE_CODE, "{hook}");
         assert_eq!(hook["session"], "cc-pre-user", "{hook}");
         assert_eq!(hook["params"]["blocks"], json!([prompt]), "{hook}");
         rig.wait_for_request(&format!("HOOKED: {prompt}")).await;

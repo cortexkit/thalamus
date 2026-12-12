@@ -1,9 +1,27 @@
-use super::*;
 use crate::opencode2::MODEL_POLL;
+use crate::runner::serves::all_models;
+use crate::runner::serves::bounded_list;
+use crate::runner::serves::claude_code_list;
+use crate::runner::serves::explicit_models;
+use crate::runner::serves::generation;
+use crate::runner::serves::MAX_MODEL_IDS;
+use crate::runner::serves::MAX_PROVIDERS;
+use crate::runner::serves::*;
 use crate::RunnerAssembly;
+use cortexkit_claustrum_client::CredentialResolver;
+use cortexkit_role_llm_runner::capabilities::SERVES;
+use cortexkit_role_llm_runner::serves::Serves;
+use cortexkit_role_llm_runner::serves::ServesLogin;
 use cortexkit_role_llm_runner::serves::{check_serves, decode_serves};
+use serde_json::Value;
 use serde_json::{json, to_value};
+use std::collections::BTreeMap;
+use std::collections::BTreeSet;
 use std::future::ready;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::time::Duration;
+use tokio::sync::watch;
 
 #[test]
 fn serves_generation_hashes_canonical_harnesses_only() {
@@ -44,9 +62,9 @@ fn serves_generation_hashes_canonical_harnesses_only() {
 #[test]
 fn published_contracts_accept_the_serves_capture_without_changing_its_bytes() {
     const HELLO: &str =
-        include_str!("../../../test-vectors/routing-runner-serves-v1/all-harnesses.json");
+        include_str!("../../../../thalamus-harness-module/test-vectors/routing-runner-serves-v1/all-harnesses.json");
     const DESCRIBE: &str =
-        include_str!("../../../test-vectors/routing-runner-serves-v1/describe-serves.json");
+        include_str!("../../../../thalamus-harness-module/test-vectors/routing-runner-serves-v1/describe-serves.json");
     let runner = serde_json::from_str::<Value>(HELLO).unwrap();
     let runner = cortexkit_role_routing::parse_consumer_declarations(&json!({"runner": runner}))
         .unwrap()
@@ -218,7 +236,7 @@ async fn serves_catalog_omits_an_enabled_provider_with_no_usable_models_after_on
 
 #[tokio::test(start_paused = true)]
 async fn serves_catalog_is_absent_when_unreadable_but_an_empty_read_is_known() {
-    let state = State::new(|harness| harness == crate::opencode2::HARNESS);
+    let state = State::new(|harness| harness == crate::runner::host::OPENCODE2);
     let enabled = BTreeSet::new();
     let result = wait_for_providers(&enabled, MODEL_POLL, || ready(Err("unavailable"))).await;
     assert_eq!(result.unwrap_err(), "unavailable");
@@ -238,7 +256,7 @@ async fn serves_catalog_is_absent_when_unreadable_but_an_empty_read_is_known() {
     let result = wait_for_providers(&enabled, MODEL_POLL, || ready(Ok::<_, &str>(vec![])))
         .await
         .unwrap();
-    state.replace(crate::opencode2::HARNESS, Some(result));
+    state.replace(crate::runner::host::OPENCODE2, Some(result));
     let mut describe = json!({});
     state.describe(&json!({"serves": true}), &mut describe);
     assert_eq!(
@@ -249,7 +267,8 @@ async fn serves_catalog_is_absent_when_unreadable_but_an_empty_read_is_known() {
 
 #[tokio::test]
 async fn serves_describe_is_opt_in_and_identical_on_all_harness_bindings() {
-    use crate::runner::{host, stand_in, BindIdentity, Runner};
+    use crate::runner::{host, stand_in, Runner};
+    use subc_protocol::BindIdentity;
 
     let f = stand_in::fixture();
     let runner = Runner::with_hosts(
@@ -380,7 +399,7 @@ async fn serves_vault_refreshes_every_five_minutes_and_keeps_the_last_good_list(
     assert_eq!(vault.reads.load(Ordering::Relaxed), 1);
 
     let mut good: Value = serde_json::from_str(include_str!(
-        "../../../test-vectors/claustrum-gateway-keys-v1/gateway-list-scoped-v1.json"
+        "../../../../thalamus-harness-module/test-vectors/claustrum-gateway-keys-v1/gateway-list-scoped-v1.json"
     ))
     .unwrap();
     let rows = good["result"]["credentials"].as_array_mut().unwrap();

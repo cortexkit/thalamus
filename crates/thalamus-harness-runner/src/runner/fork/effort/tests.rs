@@ -96,9 +96,9 @@ fn fork_effort_confirmation_needs_a_hint_and_never_exceeds_it() {
 #[test]
 fn fork_effort_lists_four_anthropic_models_on_every_host_and_test_seams_are_isolated() {
     for host in [
-        crate::opencode2::HARNESS,
-        crate::pi_head::HARNESS,
-        crate::claude_code::HARNESS,
+        crate::runner::host::OPENCODE2,
+        crate::runner::host::PI,
+        crate::runner::host::CLAUDE_CODE,
     ] {
         assert!(declared(host));
         let listed: Vec<_> = RECORDED_MODELS
@@ -119,12 +119,14 @@ fn fork_effort_lists_four_anthropic_models_on_every_host_and_test_seams_are_isol
     let first = Forks::default();
     let second = Forks::default();
     first.set_effort_models(vec![RecordedModel {
-        host: crate::pi_head::HARNESS,
+        host: crate::runner::host::PI,
         provider: "p",
         model: "m",
         requires_adaptive: true,
     }]);
-    assert_eq!(first.effort_models(crate::pi_head::HARNESS).len(), 1);
-    assert!(first.effort_models(crate::opencode2::HARNESS).is_empty());
-    assert_eq!(second.effort_models(crate::pi_head::HARNESS).len(), 4);
+    assert_eq!(first.effort_models(crate::runner::host::PI).len(), 1);
+    assert!(first
+        .effort_models(crate::runner::host::OPENCODE2)
+        .is_empty());
+    assert_eq!(second.effort_models(crate::runner::host::PI).len(), 4);
 }

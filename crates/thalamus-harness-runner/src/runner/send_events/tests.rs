@@ -13,7 +13,7 @@ use thalamus_harness::{
     ledger::{LandedEvidence, Timestamp},
 };
 
-struct Seed {
+pub struct Seed {
     f: Fixture,
     session: String,
     send: SendRecord,
@@ -755,7 +755,11 @@ async fn send_state_delivery_reconciliation_and_not_delivered_are_recorded() {
 }
 
 fn pin_samples(samples: &[(&str, Notice)]) {
-    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let root = std::path::Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../thalamus-harness-module"
+    ))
+    .join("../..");
     let published = root.join("crates/thalamus-harness-module/test-vectors/send-state-v2");
     let recording = std::env::var_os("THALAMUS_RECORD_DIR").map(|dir| root.join(dir));
     if let Some(dir) = &recording {

@@ -1,5 +1,15 @@
-use super::*;
+use crate::runner::media::MediaPart;
+use crate::runner::store::entry_codec::opencode2::OpenCode2;
+use crate::runner::store::entry_codec::opencode2::CONTINUED_AFTER_INTERRUPTION;
+use crate::runner::store::entry_codec::opencode2::CONTINUED_AFTER_INTERRUPTION_TEXT;
+use crate::runner::store::entry_codec::opencode2::CONTINUED_AFTER_OUTPUT_LIMIT;
+use crate::runner::store::entry_codec::opencode2::CONTINUED_AFTER_OUTPUT_LIMIT_TEXT;
+use crate::runner::store::entry_codec::opencode2::CONTINUED_AFTER_RESTART;
+use crate::runner::store::entry_codec::opencode2::CONTINUED_AFTER_RESTART_TEXT;
+use crate::runner::store::entry_codec::opencode2::*;
+use crate::runner::store::entry_codec::EntryCodec;
 use serde_json::json;
+use serde_json::Value;
 
 /// The raw entry and descriptor read must retain all five stored content items,
 /// including native signature bytes. The compaction projection carries only a seal;
@@ -7,7 +17,7 @@ use serde_json::json;
 #[test]
 fn server_fallback_entry_codec_reads_back_marker_signatures_and_order() {
     let row: Value = serde_json::from_str(include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../thalamus-harness-module"),
         "/test-vectors/server-fallback-stored-v1/opencode2-stored-message.json"
     )))
     .unwrap();
@@ -118,7 +128,7 @@ fn fork_shaped_message_ids_are_opaque_and_keep_tool_identity() {
 /// left running was cut off with its step; one the model was still writing never ran.
 #[test]
 fn a_replys_tool_items_are_its_calls_with_what_became_of_each() {
-    use super::super::CallState;
+    use crate::runner::store::entry_codec::CallState;
     let items = json!([
         {"type": "text", "text": "reading"},
         {"type": "tool", "id": "call-1", "name": "read",

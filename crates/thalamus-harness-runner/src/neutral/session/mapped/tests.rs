@@ -41,7 +41,7 @@ fn rows() -> Vec<Value> {
 
 fn scope() -> Scope {
     Scope {
-        harness: crate::opencode2::HARNESS.into(),
+        harness: crate::runner::host::OPENCODE2.into(),
         lineage: "lineage".into(),
         history_version: 1,
         model: Some(("anthropic".into(), "claude".into())),

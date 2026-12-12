@@ -180,7 +180,9 @@ async fn setup_only_advertises_detectable_ride_causes() {
     step(&compaction, &provider, &entries(), false).await;
     let body = &provider.bodies()[0].1;
     println!("SETUP_BODY {body}");
-    let recorded = include_str!("../../../test-vectors/setup-detects-v1/after.json");
+    let recorded = include_str!(
+        "../../../../thalamus-harness-module/test-vectors/setup-detects-v1/after.json"
+    );
     // Keep the published sample unchanged; advertising the new cause is the only
     // byte difference this runner should add to that Setup.
     let expected = recorded.trim_end().replacen(
@@ -218,7 +220,7 @@ fn opus() -> ModelRef {
 
 fn facts() -> Facts {
     Facts {
-        harness: crate::opencode2::HARNESS.into(),
+        harness: crate::runner::host::OPENCODE2.into(),
         child_sessions_available: true,
         provider: "magic-context".into(),
         preset: "head".into(),

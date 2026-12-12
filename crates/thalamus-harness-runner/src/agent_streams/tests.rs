@@ -364,7 +364,7 @@ async fn restore_prefers_the_new_backup_only_after_the_first_fill() {
 
 #[tokio::test]
 async fn prepare_refuses_to_seal_a_missing_file_for_pi_and_claude_code() {
-    for harness in [crate::pi_head::HARNESS, crate::claude_code::HARNESS] {
+    for harness in [crate::runner::host::PI, crate::runner::host::CLAUDE_CODE] {
         let rig = rig(StandInDoor::uploading());
         let path = rig.file_head(MOVE_HEAD, "head.jsonl", 1);
         rig.heads.0.lock().unwrap()[0].harness = harness.into();

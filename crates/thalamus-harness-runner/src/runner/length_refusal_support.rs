@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 #[derive(Clone, Default)]
-pub(crate) struct Logs(Arc<Mutex<Vec<u8>>>);
+pub struct Logs(Arc<Mutex<Vec<u8>>>);
 
 impl Write for Logs {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
@@ -23,7 +23,7 @@ impl Write for Logs {
 }
 
 impl Logs {
-    pub(crate) fn start() -> Self {
+    pub fn start() -> Self {
         let logs = Self::default();
         let writer = logs.clone();
         tracing_subscriber::fmt()
@@ -44,8 +44,12 @@ impl Logs {
     }
 }
 
-pub(crate) fn repo() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")
+pub fn repo() -> PathBuf {
+    PathBuf::from(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../thalamus-harness-module"
+    ))
+    .join("../..")
 }
 
 fn spawn_port(mut command: Command) -> (Child, u16) {
@@ -58,8 +62,8 @@ fn spawn_port(mut command: Command) -> (Child, u16) {
     (child, port)
 }
 
-pub(crate) struct Model {
-    pub(crate) port: u16,
+pub struct Model {
+    pub port: u16,
     proxy: Child,
     normal: Option<Child>,
     refusal: &'static str,
@@ -77,7 +81,7 @@ impl Drop for Model {
 }
 
 impl Model {
-    pub(crate) fn start(port: u16, upstream: u16, refusal: &'static str) -> Self {
+    pub fn start(port: u16, upstream: u16, refusal: &'static str) -> Self {
         let mut command = Command::new("python3");
         command
             .arg(
@@ -101,12 +105,7 @@ impl Model {
 
     /// Rebind the rig's unused model port, leaving the real host's launch unchanged.
     /// Normal answers still come from the rig's original stand-in implementation.
-    pub(crate) fn replace(
-        original: &mut Child,
-        port: u16,
-        script: &Path,
-        refusal: &'static str,
-    ) -> Self {
+    pub fn replace(original: &mut Child, port: u16, script: &Path, refusal: &'static str) -> Self {
         original.kill().unwrap();
         original.wait().unwrap();
         let mut command = Command::new("python3");
@@ -117,7 +116,7 @@ impl Model {
         model
     }
 
-    pub(crate) fn captures(&self) -> Value {
+    pub fn captures(&self) -> Value {
         let output = Command::new("curl")
             .args([
                 "--fail",
@@ -132,7 +131,7 @@ impl Model {
 
     /// Snapshot compaction-provider calls while the first refusal is held, then release it.
     /// The offset separates calls recorded before release from those recorded afterward.
-    pub(crate) async fn release_after_snapshot(&self, mc: &Mc) -> usize {
+    pub async fn release_after_snapshot(&self, mc: &Mc) -> usize {
         if self.refusal == "none" {
             return mc.calls.lock().unwrap().len();
         }
@@ -176,7 +175,7 @@ impl Model {
     /// Once the first model request is held, have `mc` answer every ride with a smaller
     /// view: a summary (`summary`) in place of everything through the session's first
     /// prompt, the newest entry the session's Setup named. Then release the refusal.
-    pub(crate) async fn release_with_ride_view(&self, mc: &Mc, summary: &str) {
+    pub async fn release_with_ride_view(&self, mc: &Mc, summary: &str) {
         use cortexkit_role_compaction::read::Role;
         use cortexkit_role_compaction::view::{Edit, EditOp, InsertAt, InsertedMessage, View};
         self.first_request().await;
@@ -255,11 +254,11 @@ async fn first_prompt_mid(mc: &Mc) -> String {
 }
 
 /// The summary the ride's view puts in place of the refused history.
-pub(crate) const SUMMARY: &str = "SUMMARY_AFTER_LENGTH_REFUSAL of the first turn.";
+pub const SUMMARY: &str = "SUMMARY_AFTER_LENGTH_REFUSAL of the first turn.";
 /// The first turn's prompt, which the view cuts away.
-pub(crate) const FIRST_PROMPT: &str = "Observe one plain answer.";
+pub const FIRST_PROMPT: &str = "Observe one plain answer.";
 /// The second turn's prompt.
-pub(crate) const SECOND_PROMPT: &str = "Second turn after the refusal.";
+pub const SECOND_PROMPT: &str = "Second turn after the refusal.";
 
 impl Model {
     /// The bodies of the model requests the stand-in received after the refused one.
@@ -277,7 +276,7 @@ impl Model {
 /// The run ended `error` / `context_overflow` (llm-runner §6, §12.2) with the provider's
 /// message, which holds `message`, and the host's own code `detail`; never
 /// `context_ceiling`.
-pub(crate) fn assert_context_overflow(status: &Value, message: &str, detail: &str) {
+pub fn assert_context_overflow(status: &Value, message: &str, detail: &str) {
     assert_eq!(status["state"], "error", "{status}");
     let error = &status["error"];
     assert_eq!(error["class"], "permanent", "{status}");
@@ -296,7 +295,7 @@ pub(crate) fn assert_context_overflow(status: &Value, message: &str, detail: &st
 /// The params of the ride the session's compaction provider got after the refusal,
 /// once the view it answered is kept for the session's next step (`kept` reads that).
 /// Exactly one ride is asserted.
-pub(crate) async fn ride_after_refusal(mc: &Mc, kept: impl Fn() -> bool) -> Value {
+pub async fn ride_after_refusal(mc: &Mc, kept: impl Fn() -> bool) -> Value {
     let deadline = tokio::time::Instant::now() + Duration::from_secs(45);
     while mc.calls_to("compaction.ride").is_empty() || !kept() {
         assert!(
@@ -313,7 +312,7 @@ pub(crate) async fn ride_after_refusal(mc: &Mc, kept: impl Fn() -> bool) -> Valu
 
 /// Whether session `reference`'s compaction state holds view 1, the ride's, waiting or
 /// applied.
-pub(crate) fn ride_view_kept(runner: &super::Runner, reference: &str) -> bool {
+pub fn ride_view_kept(runner: &super::Runner, reference: &str) -> bool {
     runner
         .compaction()
         .and_then(|compaction| compaction.sessions.views(reference).ok())
@@ -329,7 +328,7 @@ pub(crate) fn ride_view_kept(runner: &super::Runner, reference: &str) -> bool {
 /// The second turn's first model request was rendered from the ride's view: it carries
 /// the summary and the new prompt, and, when `refused_prompt_cut`, not the refused first
 /// prompt.
-pub(crate) fn assert_rendered_from_the_view(model: &Model, refused_prompt_cut: bool) {
+pub fn assert_rendered_from_the_view(model: &Model, refused_prompt_cut: bool) {
     let bodies = model.later_bodies();
     assert!(!bodies.is_empty(), "the second turn sent no model request");
     assert!(bodies[0].contains(SUMMARY), "{}", bodies[0]);
@@ -339,7 +338,7 @@ pub(crate) fn assert_rendered_from_the_view(model: &Model, refused_prompt_cut: b
     }
 }
 
-pub(crate) async fn emit(
+pub async fn emit(
     label: &str,
     session: &str,
     model: &Model,

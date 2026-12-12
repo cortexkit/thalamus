@@ -122,7 +122,8 @@ impl Rig {
         std::fs::write(extension.join("index.ts"), "export default () => {};\n").unwrap();
         let f = fixture();
         let host = settings.host.clone();
-        *f.host.room_host.lock().unwrap() = Some(host.clone());
+        *f.host.room_host.lock().unwrap() =
+            Some(host.clone() as Arc<dyn crate::runner::host::Host>);
         let endpoint = Endpoint::new(
             f.runner.clone(),
             host.clone(),

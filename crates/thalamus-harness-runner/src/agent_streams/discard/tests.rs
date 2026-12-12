@@ -92,7 +92,7 @@ impl Transport for RecordingDoor {
 }
 
 struct Rig {
-    runner: Fixture,
+    pub runner: Fixture,
     binding: crate::runner::Binding,
     session: String,
     door: Arc<RecordingDoor>,
@@ -189,7 +189,7 @@ impl Rig {
             stamp.attributes.agent_id = Some(AGENT.into());
         }
         let plan: Value = serde_json::from_str(include_str!(
-            "../../../tests/fixtures/fetch-plan-v1/broca-worker.json"
+            "../../../../thalamus-harness-module/tests/fixtures/fetch-plan-v1/broca-worker.json"
         ))
         .unwrap();
         runner.call(&binding, "session.send", json!({
@@ -224,7 +224,7 @@ impl Rig {
         std::fs::write(&path, FIRST_CHAT).unwrap();
         Head {
             session_ref: self.session.clone(),
-            harness: crate::pi_head::HARNESS.into(),
+            harness: crate::runner::host::PI.into(),
             native: "native-s1".into(),
             source: Source::File { path },
             project_root: self.runner._dir.path().display().to_string(),

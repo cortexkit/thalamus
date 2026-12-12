@@ -1,13 +1,11 @@
-use super::Runner;
+use crate::runner::host_retry::Runner;
 use crate::runner::stand_in::Fixture;
 use crate::runner::subscribe::Subscription;
 use crate::runner::Binding;
 use serde_json::{json, Value};
 use std::time::Duration;
 
-mod replay;
-
-pub(in crate::runner) fn wait_frames(f: &Fixture, live: &mut Subscription) -> Vec<Value> {
+pub fn wait_frames(f: &Fixture, live: &mut Subscription) -> Vec<Value> {
     f.runner
         .poll(live)
         .unwrap()
@@ -19,7 +17,7 @@ pub(in crate::runner) fn wait_frames(f: &Fixture, live: &mut Subscription) -> Ve
 
 /// Capture protocol records and client replies only when the loopback tests are
 /// explicitly run in recording mode.
-pub(crate) fn record(name: &str, body: &Value) {
+pub fn record(name: &str, body: &Value) {
     let Some(dir) = std::env::var_os("THALAMUS_RECORD_RETRY_WAITS_DIR") else {
         return;
     };
@@ -32,7 +30,7 @@ pub(crate) fn record(name: &str, body: &Value) {
     .unwrap();
 }
 
-pub(crate) async fn check_real_wait(
+pub async fn check_real_wait(
     runner: &Runner,
     binding: &Binding,
     run: &Value,

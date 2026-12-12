@@ -1,9 +1,25 @@
-use super::*;
+use crate::agent_data::receive::folder;
+use crate::agent_data::receive::handoff;
+use crate::agent_data::receive::host;
+use crate::agent_data::receive::stage;
+use crate::agent_data::receive::Loaded;
+use crate::agent_data::receive::Pending;
+use crate::agent_data::receive::*;
+use crate::agent_streams::door::Digest;
 use crate::agent_streams::{
     cursor::{Position, WINDOW},
     frame::{header, Kind as Frame},
     hash,
 };
+use crate::runner_snapshot;
+use cortexkit_role_agent_data::errors::ErrorBody;
+use rusqlite::params;
+use rusqlite::Connection;
+use serde_json::Value;
+use std::fs;
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
 use std::{
     io::{BufWriter, Read, Seek, SeekFrom, Write},
     process::Command,
@@ -352,12 +368,20 @@ async fn check_round_trip(kind: Kind, snapshot: bool, count: usize) {
         .await
         .unwrap();
     target.verify(&loaded, &pending).await.unwrap();
-    let seed = handoff::prepare("head", &pending, &loaded, &target, &server)
-        .await
-        .unwrap();
+    let seed = handoff::prepare(
+        "head",
+        &pending,
+        &loaded,
+        &target,
+        &PagedHost(server.clone()),
+    )
+    .await
+    .unwrap();
     let mut db = Connection::open(temp.path().join("cursor.sqlite")).unwrap();
-    db.execute_batch(include_str!("../../agent_streams/session_ref.sql"))
-        .unwrap();
+    db.execute_batch(include_str!(
+        "../../../../thalamus-harness-runner/src/agent_streams/session_ref.sql"
+    ))
+    .unwrap();
     let tx = db.transaction().unwrap();
     seed.write(&tx).unwrap();
     tx.commit().unwrap();
@@ -458,14 +482,18 @@ impl PagedServer {
     }
 }
 
+/// The receiving host around a [`PagedServer`]. (`Host` belongs to the runner crate, so
+/// it can't be implemented for `Arc<PagedServer>` directly.)
+struct PagedHost(Arc<PagedServer>);
+
 #[async_trait::async_trait]
-impl Host for Arc<PagedServer> {
+impl Host for PagedHost {
     async fn connect(&self) -> Result<host::Connected, ErrorBody> {
-        Ok(host::Connected::OpenCode(self.clone()))
+        Ok(host::Connected::OpenCode(self.0.clone()))
     }
 
     fn stream_database(&self) -> Option<PathBuf> {
-        Some(self.database.clone())
+        Some(self.0.database.clone())
     }
 }
 

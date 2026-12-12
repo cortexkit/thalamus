@@ -6,7 +6,7 @@ use crate::runner::test_tool_versions_real::{Scenario, Sent, Tools};
 async fn real_opencode2_tool_versions() {
     let rig = Rig::start_claude("real-opencode2-tool-versions").await;
     let binding = rig.binding("ses_toolversions");
-    let harness = crate::opencode2::HARNESS;
+    let harness = crate::runner::host::OPENCODE2;
     let tools = Tools {
         provider: "aft",
         versioned: "bash",

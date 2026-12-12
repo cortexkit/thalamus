@@ -33,8 +33,11 @@ enum Kind {
 /// Compare `body` with the sample `name` of `compaction-undo-v1`, or write it there when
 /// `THALAMUS_WRITE_COMPACTION_UNDO_V1` is set.
 fn pin(name: &str, body: &Value) {
-    let dir =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("test-vectors/compaction-undo-v1");
+    let dir = std::path::Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../thalamus-harness-module"
+    ))
+    .join("test-vectors/compaction-undo-v1");
     let mut bytes = serde_json::to_vec_pretty(body).unwrap();
     bytes.push(b'\n');
     if std::env::var_os("THALAMUS_WRITE_COMPACTION_UNDO_V1").is_some() {
@@ -590,8 +593,11 @@ async fn a_view_without_recorded_numbers_is_numbered_from_the_index() {
 #[test]
 fn the_samples_match_their_checksums() {
     use sha2::Digest;
-    let dir =
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("test-vectors/compaction-undo-v1");
+    let dir = std::path::Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../thalamus-harness-module"
+    ))
+    .join("test-vectors/compaction-undo-v1");
     let sums = std::fs::read_to_string(dir.join("SHA256SUMS")).unwrap();
     let mut named = Vec::new();
     for line in sums.lines() {

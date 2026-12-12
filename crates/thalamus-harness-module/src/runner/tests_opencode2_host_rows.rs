@@ -1,4 +1,8 @@
 use super::*;
+use crate::runner::store::entry_codec::opencode2::CONTINUED_AFTER_INTERRUPTION;
+use crate::runner::store::entry_codec::opencode2::CONTINUED_AFTER_OUTPUT_LIMIT;
+use crate::runner::store::entry_codec::opencode2::CONTINUED_AFTER_RESTART;
+use crate::runner::store::entry_codec::opencode2::CONTINUED_AFTER_RESTART_TEXT;
 use crate::runner::store::entry_codec::opencode2::*;
 
 fn managed() -> Value {
@@ -281,11 +285,14 @@ fn record(rig: &Rig, name: &str, value: &Value) {
     };
     let mut text = serde_json::to_string_pretty(value).unwrap() + "\n";
     text = text.replace(rig.root.to_str().unwrap(), "/scratch");
-    let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .parent()
-        .unwrap();
+    let repo = std::path::Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../thalamus-harness-module"
+    ))
+    .parent()
+    .unwrap()
+    .parent()
+    .unwrap();
     text = text.replace(repo.to_str().unwrap(), "/repo");
     for key in ["USER", "LOGNAME", "USERNAME", "HOSTNAME"] {
         if let Ok(value) = std::env::var(key) {

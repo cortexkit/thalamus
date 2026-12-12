@@ -5,14 +5,14 @@ use cortexkit_role_tool_provider::catalog::ToolVersion;
 use serde_json::{json, value::RawValue, Value};
 use std::collections::BTreeMap;
 
-pub(crate) const SENDER: &str = "notifier";
-pub(crate) const SECOND: &str = "Sender refresh second turn.";
-pub(crate) const RENDERED: &str = "New sender template 3.";
+pub const SENDER: &str = "notifier";
+pub const SECOND: &str = "Sender refresh second turn.";
+pub const RENDERED: &str = "New sender template 3.";
 const CHANGED_DESCRIPTION: &str = "Same tool, with a description updated after admission.";
 const PROVIDER: &str = "prefrontal-core";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Case {
+pub enum Case {
     Control,
     Immediately,
     NotesUntilRebuild,
@@ -20,7 +20,7 @@ pub(crate) enum Case {
     NotesUntilRebuildWithCatalogChange,
 }
 
-pub(crate) enum ToolOrder {
+pub enum ToolOrder {
     Unchanged,
     ChangedToolLast,
 }
@@ -36,7 +36,7 @@ impl Case {
         }
     }
 
-    pub(crate) fn applies_catalog(self) -> bool {
+    pub fn applies_catalog(self) -> bool {
         self == Self::ImmediatelyWithCatalogChange
     }
 
@@ -48,11 +48,11 @@ impl Case {
         self.applies_catalog() || self.leaves_catalog_pending()
     }
 
-    pub(crate) fn is_control(self) -> bool {
+    pub fn is_control(self) -> bool {
         self == Self::Control
     }
 
-    pub(crate) fn prepare_catalog(self, provider: &FakeProvider, tool: &str) {
+    pub fn prepare_catalog(self, provider: &FakeProvider, tool: &str) {
         if self.changes_catalog() {
             provider
                 .tool_versions
@@ -62,7 +62,7 @@ impl Case {
         }
     }
 
-    pub(crate) async fn refresh(
+    pub async fn refresh(
         self,
         runner: &Runner,
         owner: &Binding,
@@ -95,7 +95,7 @@ impl Case {
         assert_eq!(reply["accepted_generation"], 1, "{self:?}: {reply}");
     }
 
-    pub(crate) fn assert_catalog_pending(self, runner: &Runner, binding: &Binding) {
+    pub fn assert_catalog_pending(self, runner: &Runner, binding: &Binding) {
         if self.leaves_catalog_pending() {
             let session = runner
                 .session(&binding.session_ref().unwrap())
@@ -119,7 +119,7 @@ impl Case {
         }
     }
 
-    pub(crate) fn assert_after_request(
+    pub fn assert_after_request(
         self,
         runner: &Runner,
         store: &cortexkit_store::SqliteStore,
@@ -164,12 +164,7 @@ impl Case {
         );
     }
 
-    pub(crate) fn assert_next_request(
-        self,
-        control: &[u8],
-        refreshed: &[u8],
-        tool_order: ToolOrder,
-    ) {
+    pub fn assert_next_request(self, control: &[u8], refreshed: &[u8], tool_order: ToolOrder) {
         if !self.applies_catalog() {
             assert_same_request(control, refreshed, RENDERED);
             assert_signed_request(refreshed, RENDERED);
@@ -245,20 +240,20 @@ fn template(new: bool) -> Template {
     .unwrap()
 }
 
-pub(crate) fn with_sender(mut plan: Value, new: bool) -> Value {
+pub fn with_sender(mut plan: Value, new: bool) -> Value {
     plan["senders"] = json!([PlanSender::new(SENDER)
         .with_idle_start()
         .with_templates(vec![template(new)])]);
     plan
 }
 
-pub(crate) fn template_send(new: bool) -> Value {
+pub fn template_send(new: bool) -> Value {
     let template = template(new);
     json!({"send_id": template.id, "delivery": ["idle_start"],
         "template": {"id": template.id, "digest": template_digest(&template), "slots": {"n": 3}}})
 }
 
-pub(crate) async fn assert_old_template_refused(runner: &Runner, sender: &Binding) {
+pub async fn assert_old_template_refused(runner: &Runner, sender: &Binding) {
     let body = json!({"method": "session.send", "params": template_send(false)}).to_string();
     let refusal: Refusal = Box::pin(runner.dispatch(sender, body.as_bytes()))
         .await
@@ -267,7 +262,7 @@ pub(crate) async fn assert_old_template_refused(runner: &Runner, sender: &Bindin
     assert_eq!(refusal.detail.unwrap()["field"], "template");
 }
 
-pub(crate) fn assert_signed_request(body: &[u8], prompt: &str) {
+pub fn assert_signed_request(body: &[u8], prompt: &str) {
     let request: Value = serde_json::from_slice(body).unwrap();
     let messages = request["messages"].as_array().unwrap();
     let last = messages.last().unwrap();
@@ -291,7 +286,7 @@ fn signed_block(block: &Value) -> bool {
         && block["signature"] == "SIG_SENDERS"
 }
 
-pub(crate) fn assert_same_request(control: &[u8], refreshed: &[u8], prompt: &str) {
+pub fn assert_same_request(control: &[u8], refreshed: &[u8], prompt: &str) {
     if control != refreshed {
         let offset = control
             .iter()

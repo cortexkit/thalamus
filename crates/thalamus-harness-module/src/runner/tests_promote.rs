@@ -1,7 +1,7 @@
 //! `session.promote` (llm-runner `send_promote`, §9.24) on the OpenCode 2 stand-in host:
 //! a queued delivery-list send joins the running turn as a steer, and every other send
 //! is answered as the contract says for its state, durably and without sending twice.
-use super::{fixture, owner, send, Fixture};
+use crate::runner::tests::{fixture, owner, send, Fixture};
 use crate::runner::{stand_in::binding_as, Binding, RunRecord, SendRecord, SendState};
 use serde_json::{json, Value};
 use std::sync::atomic::Ordering;
@@ -465,12 +465,12 @@ async fn pi_with_a_stored_promoted_send(
     use crate::runner::host::Host;
     use crate::runner::store::harness_content::ContentLocator;
 
-    let f = crate::runner::stand_in::fixture_for(crate::pi_head::HARNESS);
+    let f = crate::runner::stand_in::fixture_for(crate::runner::host::PI);
     f.runner.set_resume_after_restart(false);
     f.host.delivered_steers.store(true, Ordering::SeqCst);
     f.host.step_proven_landings.store(true, Ordering::SeqCst);
     let mut binding = owner();
-    binding.identity = subc_protocol::BindIdentity::new(crate::pi_head::HARNESS, "s1");
+    binding.identity = subc_protocol::BindIdentity::new(crate::runner::host::PI, "s1");
     let reference = binding.session_ref().unwrap();
     let mut start = send("First run", "first");
     start["delivery"] = json!(["idle_start"]);
@@ -1391,7 +1391,10 @@ async fn promote_refuses_bad_requests_strangers_and_undeclared_harnesses() {
     assert_eq!(user_rows_saying(&f, "Guarded words"), 0);
 }
 
-const SAMPLES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/test-vectors/send-promote-v1");
+const SAMPLES: &str = concat!(
+    concat!(env!("CARGO_MANIFEST_DIR"), "/../thalamus-harness-module"),
+    "/test-vectors/send-promote-v1"
+);
 
 /// `method` with `params` dispatched as `binding`, as the sample records it: the request,
 /// and the reply body or the refusal's `{code, message, detail}`.
@@ -1418,9 +1421,12 @@ fn pin_samples(samples: &[(&str, String)]) {
     use sha2::{Digest, Sha256};
     let published = std::path::Path::new(SAMPLES);
     let record_dir = std::env::var_os("THALAMUS_RECORD_DIR").map(|dir| {
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../..")
-            .join(dir)
+        std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../thalamus-harness-module"
+        ))
+        .join("../..")
+        .join(dir)
     });
     if let Some(dir) = &record_dir {
         std::fs::create_dir_all(dir).unwrap();

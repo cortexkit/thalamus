@@ -14,7 +14,7 @@ const LISTED: &str = "anthropic";
 fn declared() -> Fixture {
     let f = fixture();
     f.runner
-        .declare_cache_policy(crate::opencode2::HARNESS, &[LISTED.to_owned()]);
+        .declare_cache_policy(crate::runner::host::OPENCODE2, &[LISTED.to_owned()]);
     f.provider
         .texts
         .lock()
@@ -57,7 +57,7 @@ fn answered(f: &Fixture, provider: &str) -> Value {
     f.runner
         .answer_cache(
             &session_ref(),
-            crate::opencode2::HARNESS,
+            crate::runner::host::OPENCODE2,
             Some(provider),
             &mut answer,
         )
@@ -575,7 +575,7 @@ async fn touches_move_only_the_clock_and_stops_are_recorded() {
 async fn compaction_rig(listed: &[&str]) -> Rig {
     let rig = Rig::new(Shape::Opencode2, Shape::Opencode2.turns(0, 2, 2, 1_000)).await;
     rig.runner.declare_cache_policy(
-        crate::opencode2::HARNESS,
+        crate::runner::host::OPENCODE2,
         &listed.iter().map(|p| (*p).to_owned()).collect::<Vec<_>>(),
     );
     rig.mc
@@ -769,8 +769,10 @@ async fn an_expired_session_drops_its_cache_facts() {
 #[tokio::test]
 async fn each_harness_declares_from_its_own_providers() {
     let f = declared();
-    let pi = crate::pi_head::HARNESS;
-    assert!(f.runner.declares_cache_policy(crate::opencode2::HARNESS));
+    let pi = crate::runner::host::PI;
+    assert!(f
+        .runner
+        .declares_cache_policy(crate::runner::host::OPENCODE2));
     assert!(!f.runner.declares_cache_policy(pi));
     assert!(!f.runner.lists_cache_provider(pi, LISTED));
     let undeclared = f
@@ -792,9 +794,9 @@ async fn each_harness_declares_from_its_own_providers() {
 /// sends a cache request would otherwise never send one to a Claude Code session.
 #[tokio::test]
 async fn a_claude_code_describe_names_cache_policy_once_declared() {
-    let cc = super::super::stand_in::fixture_for(crate::claude_code::HARNESS);
+    let cc = super::super::stand_in::fixture_for(crate::runner::host::CLAUDE_CODE);
     let mut binding = owner();
-    binding.identity.harness = crate::claude_code::HARNESS.into();
+    binding.identity.harness = crate::runner::host::CLAUDE_CODE.into();
     let capabilities = |described: Value| described["capabilities"].clone();
     let names = |capabilities: &Value| {
         capabilities
@@ -806,7 +808,7 @@ async fn a_claude_code_describe_names_cache_policy_once_declared() {
     let before = capabilities(cc.call(&binding, "role.describe", json!({})).await.unwrap());
     assert!(!names(&before), "{before}");
     cc.runner
-        .declare_cache_policy(crate::claude_code::HARNESS, &[LISTED.to_owned()]);
+        .declare_cache_policy(crate::runner::host::CLAUDE_CODE, &[LISTED.to_owned()]);
     let after = capabilities(cc.call(&binding, "role.describe", json!({})).await.unwrap());
     assert!(names(&after), "{after}");
 }
@@ -817,7 +819,7 @@ async fn a_claude_code_describe_names_cache_policy_once_declared() {
 #[tokio::test]
 async fn tool_waits_is_taken_only_where_the_harness_declares_it() {
     let f = declared();
-    let harness = crate::opencode2::HARNESS;
+    let harness = crate::runner::host::OPENCODE2;
     let policy = json!({"ttl": "long", "keep_warm": "tool_waits"});
     let refused = f
         .call(
@@ -865,7 +867,7 @@ async fn a_run_start_answer_lists_the_runs_request() {
     f.observe(&session_ref()).await;
     let mut answer = json!({});
     f.runner
-        .answer_run_cache(&session_ref(), crate::opencode2::HARNESS, &mut answer)
+        .answer_run_cache(&session_ref(), crate::runner::host::OPENCODE2, &mut answer)
         .unwrap();
     assert_eq!(answer["cache"], policy);
 }

@@ -48,9 +48,9 @@ fn owner_on(harness: &str) -> Binding {
 #[tokio::test]
 async fn a_malformed_session_class_is_refused_naming_it_and_writes_nothing_on_every_host() {
     for harness in [
-        crate::opencode2::HARNESS,
-        crate::pi_head::HARNESS,
-        crate::claude_code::HARNESS,
+        crate::runner::host::OPENCODE2,
+        crate::runner::host::PI,
+        crate::runner::host::CLAUDE_CODE,
     ] {
         assert!(
             !declares_group(

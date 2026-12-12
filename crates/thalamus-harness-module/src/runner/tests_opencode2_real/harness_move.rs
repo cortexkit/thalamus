@@ -465,7 +465,11 @@ async fn forward_move(route_name: &str, round_trip: bool, app: Option<AppMove>) 
         executable: executable.clone(),
         version: claude_version.into(),
         plugin: Some(
-            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../claude-code-plugin/thalamus"),
+            PathBuf::from(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../thalamus-harness-module"
+            ))
+            .join("../../claude-code-plugin/thalamus"),
         ),
         fork_tools: false,
     };
@@ -483,7 +487,7 @@ async fn forward_move(route_name: &str, round_trip: bool, app: Option<AppMove>) 
         rig.ledger.clone(),
         BTreeMap::from([
             (
-                crate::opencode2::HARNESS.into(),
+                crate::runner::host::OPENCODE2.into(),
                 opencode.clone() as Arc<dyn super::super::host::Host>,
             ),
             (
@@ -1075,7 +1079,7 @@ async fn reverse_round_trip(
     };
     assert_eq!(stable(person.clone()), stable(landed.clone()));
     let mut destination = original.clone();
-    destination.identity = BindIdentity::new(crate::opencode2::HARNESS, native);
+    destination.identity = BindIdentity::new(crate::runner::host::OPENCODE2, native);
     frozen_reads(runner, source, "before-host-start", &mut samples).await;
     let refused = call(
         runner,

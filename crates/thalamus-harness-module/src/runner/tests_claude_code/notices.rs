@@ -8,6 +8,7 @@
 //! result, never as a message of its own.
 use super::*;
 use crate::claude_code::gateway::ResultSend;
+use serde_json::json;
 
 /// The key of the facts fixture's one call: its answer's provider message id and its
 /// `tool_use` id.

@@ -4,6 +4,7 @@
 use super::*;
 use crate::claude_code::gateway::{GatewaySessions, LiveFrame};
 use crate::claude_code::host::PLAYED_PROCESSES;
+use serde_json::json;
 
 /// A rig whose session's Claude Code process the test plays, named `name`.
 pub(super) async fn played(name: &str) -> Rig {

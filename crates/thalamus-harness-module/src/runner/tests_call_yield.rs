@@ -1,18 +1,22 @@
 //! Handing waiting calls back on the person's steer (llm-runner `call_yield`) or a marked
 //! sender's urgent message (`notice_yield`), and stopping everything a session runs
 //! (`stop_all`), on OpenCode 2 and Pi heads.
-use super::*;
 use crate::runner::stand_in::{binding_as, fixture, owner, Fixture};
+use crate::runner::*;
 use cortexkit_role_llm_runner::delivery_order::PlanSender;
+use cortexkit_role_llm_runner::errors;
+use serde_json::json;
+use serde_json::Value;
 use std::sync::Arc;
 use std::time::Duration;
+use subc_protocol::Principal;
 
 /// Core's worker plan with a third tool provider, `magic-context`, naming `app` as the
 /// sender that carries the person's own messages (with the `interrupt` grant an app's
 /// Stop has) and `peer`, another module that may send. Both may start a run, which a
 /// `steer` string needs (it falls back to starting one when the session is idle).
 fn person_plan() -> Value {
-    let mut plan = super::tests::worker_plan();
+    let mut plan = crate::runner::tests::worker_plan();
     plan["senders"] = json!([
         PlanSender::new("app")
             .with_person()
@@ -701,9 +705,12 @@ fn stop_requests(f: &Fixture) -> Vec<(String, Value)> {
 /// `THALAMUS_WRITE_STOP_ALL_SAMPLES` set, `sample` is written as it instead: only to
 /// publish a new set, never to change this one, which apps pin.
 fn published(name: &str, sample: &Value) -> Value {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("test-vectors/runner-stop-all-v1")
-        .join(format!("{name}.json"));
+    let path = std::path::Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../thalamus-harness-module"
+    ))
+    .join("test-vectors/runner-stop-all-v1")
+    .join(format!("{name}.json"));
     if std::env::var_os("THALAMUS_WRITE_STOP_ALL_SAMPLES").is_some() {
         std::fs::write(&path, serde_json::to_string_pretty(sample).unwrap() + "\n").unwrap();
     }
@@ -1190,7 +1197,7 @@ async fn a_handed_back_calls_result_reaches_the_session_after_a_restart() {
 // loopback stand-in model and the stand-in tool provider, which declares `call-yield/v1`
 // and `stop-session/v1` as core does.
 
-use super::tests::fakes::FakeProvider;
+use crate::runner::tests::fakes::FakeProvider;
 
 /// Make a `bash` call of `provider`'s `aft` wait, as a `work` wait does, until it is
 /// handed back or the returned gate gets a permit. Handed back, it ends on a held reply
@@ -1292,7 +1299,7 @@ async fn handed_back(provider: &FakeProvider, key: &str) {
 }
 
 /// Wait up to `seconds` until the provider was asked to hand call `key` back for `reason`.
-pub(super) async fn asked_to_hand_back(
+pub(crate) async fn asked_to_hand_back(
     provider: &FakeProvider,
     key: &str,
     reason: &str,
@@ -1322,7 +1329,7 @@ pub(super) async fn asked_to_hand_back(
 /// Publish the handed-back call `key`'s terminal result on the provider's late-results feed, under
 /// the scope its route was opened with, as the provider does once the work finishes. The
 /// custodian is the module this process runs as, which carried the call.
-pub(super) fn finish(provider: &FakeProvider, key: &str, text: &str) {
+pub(crate) fn finish(provider: &FakeProvider, key: &str, text: &str) {
     let carrier = crate::MODULE_ID;
     let scope = provider
         .opened
@@ -1411,7 +1418,7 @@ async fn real_opencode2_a_persons_steer_hands_back_a_call_that_starts_later() {
 }
 
 async fn opencode2_person_hand_back(steer_first: bool) {
-    use super::tests_opencode2_real::{model, plan, Rig};
+    use crate::runner::tests_opencode2_real::{model, plan, Rig};
     let rig = Rig::start("real-opencode2-call-yield").await;
     let gate = waiting_bash(&rig.provider);
     let binding = rig.binding("ses_yield");
@@ -1452,7 +1459,7 @@ async fn opencode2_person_hand_back(steer_first: bool) {
     }
     let key = bash_call_key(&rig.provider).await;
     handed_back(&rig.provider, &key).await;
-    let status = super::tests::settle(&rig.runner, &binding, &run_id, 120).await;
+    let status = crate::runner::tests::settle(&rig.runner, &binding, &run_id, 120).await;
     assert_eq!(status["state"], "completed", "{status}");
     assert!(
         status["held_calls"].as_array().is_none_or(Vec::is_empty),
@@ -1465,7 +1472,7 @@ async fn opencode2_person_hand_back(steer_first: bool) {
 
 /// `plan` with the owner's own sender entry, `owner`'s, marked `yields` (llm-runner
 /// `notice_yield`), so its urgent messages may hand the waiting calls back.
-pub(super) fn with_urgent_owner(mut plan: Value, owner: &str) -> Value {
+pub(crate) fn with_urgent_owner(mut plan: Value, owner: &str) -> Value {
     plan["senders"]
         .as_array_mut()
         .unwrap()
@@ -1487,7 +1494,7 @@ const URGENT_ASK_SECONDS: u64 = cortexkit_role_tool_provider::CALL_YIELD_DEADLIN
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_the_owners_urgent_message_hands_back_a_waiting_call() {
-    use super::tests_opencode2_real::{model, plan, Rig};
+    use crate::runner::tests_opencode2_real::{model, plan, Rig};
     let rig = Rig::start("real-opencode2-notice-yield").await;
     let gate = waiting_bash(&rig.provider);
     let binding = rig.binding("ses_urgent");
@@ -1511,7 +1518,7 @@ async fn real_opencode2_the_owners_urgent_message_hands_back_a_waiting_call() {
     )
     .await;
     asked_to_hand_back(&rig.provider, &key, "urgent_notice", URGENT_ASK_SECONDS).await;
-    let status = super::tests::settle(&rig.runner, &binding, &run_id, 120).await;
+    let status = crate::runner::tests::settle(&rig.runner, &binding, &run_id, 120).await;
     assert_eq!(status["state"], "completed", "{status}");
     assert!(
         status["held_calls"].as_array().is_none_or(Vec::is_empty),
@@ -1542,7 +1549,7 @@ fn check_stop_reply(reply: &Value) {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_stop_all_ends_the_turn_and_stops_every_provider() {
-    use super::tests_opencode2_real::{model, plan, Rig};
+    use crate::runner::tests_opencode2_real::{model, plan, Rig};
     let rig = Rig::start("real-opencode2-stop-all").await;
     let gate = waiting_bash(&rig.provider);
     let binding = rig.binding("ses_stop_all");
@@ -1629,7 +1636,7 @@ async fn pi_head_with_plan(
     let core = pi::head_binding(&real.session, "prefrontal-core");
     let runner = pi::runner(&f);
     let plan = pi::head_plan(false, false, false);
-    let identity = super::plan::identity(plan.as_object().unwrap()).unwrap();
+    let identity = crate::runner::plan::identity(plan.as_object().unwrap()).unwrap();
     pi::call_as(
         &runner,
         &core,
@@ -1720,7 +1727,7 @@ async fn pi_person_hand_back(steer_first: bool) {
     }
     let key = bash_call_key(&provider).await;
     handed_back(&provider, &key).await;
-    let status = super::tests::settle(&runner, &core, &run_id, 120).await;
+    let status = crate::runner::tests::settle(&runner, &core, &run_id, 120).await;
     assert_eq!(status["state"], "completed", "{status}");
     finish(&provider, &key, "LATE_WORK_DONE");
     let port = real.port;
@@ -1773,7 +1780,7 @@ async fn real_pi_a_steer_hands_back_a_waiting_call_only_once_pi_holds_it() {
         "the waiting call was asked to hand back before Pi held the steer"
     );
     handed_back(&provider, &key).await;
-    let status = super::tests::settle(&runner, &core, &run_id, 120).await;
+    let status = crate::runner::tests::settle(&runner, &core, &run_id, 120).await;
     assert_eq!(status["state"], "completed", "{status}");
     finish(&provider, &key, "LATE_WORK_DONE");
     let port = real.port;
@@ -1809,7 +1816,7 @@ async fn real_pi_the_owners_urgent_message_hands_back_a_waiting_call() {
     .await
     .unwrap();
     asked_to_hand_back(&provider, &key, "urgent_notice", URGENT_ASK_SECONDS).await;
-    let status = super::tests::settle(&runner, &core, &run_id, 120).await;
+    let status = crate::runner::tests::settle(&runner, &core, &run_id, 120).await;
     assert_eq!(status["state"], "completed", "{status}");
     finish(&provider, &key, "LATE_WORK_DONE");
     let port = real.port;
@@ -1934,8 +1941,15 @@ async fn a_legacy_steer_waits_while_the_run_it_would_join_is_ending() {
     // The host's turn ends; the runner hasn't observed it yet, so its run is active.
     f.host.stop_turn(&f.host.only());
     let refused = steer("while-ending").await.unwrap_err();
-    assert_eq!(refused.message, super::Runner::RUN_ENDING, "{refused:?}");
-    assert_eq!(refused, Refusal::transient(super::Runner::RUN_ENDING));
+    assert_eq!(
+        refused.message,
+        crate::runner::Runner::RUN_ENDING,
+        "{refused:?}"
+    );
+    assert_eq!(
+        refused,
+        Refusal::transient(crate::runner::Runner::RUN_ENDING)
+    );
 }
 
 /// The first prompt, queued, starts its run: `idle_start`. A `steer` that joins the

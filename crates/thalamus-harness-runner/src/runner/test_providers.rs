@@ -11,7 +11,7 @@ use tokio::sync::oneshot;
 pub(crate) type NoticeGate = (oneshot::Sender<()>, oneshot::Receiver<()>);
 
 #[derive(Default)]
-pub(crate) struct Mc {
+pub struct Mc {
     /// Every call in order: `{method, params, harness, session}`, the last two naming the
     /// session the route was bound to (empty on a module-level route).
     pub calls: Mutex<Vec<Value>>,
@@ -195,7 +195,7 @@ impl SessionRoutes for McRoutes {
 }
 
 /// Give `runner` compaction state in `store` and route every provider call to `mc`.
-pub(crate) fn attach_to_runner(
+pub fn attach_to_runner(
     runner: &Arc<Runner>,
     store: &Arc<cortexkit_store::SqliteStore>,
     mc: &Arc<Mc>,
@@ -204,7 +204,7 @@ pub(crate) fn attach_to_runner(
 }
 
 /// Set up the provider once, before a test changes any already indexed messages.
-pub(crate) async fn manage_transcript(
+pub async fn manage_transcript(
     runner: &Arc<Runner>,
     store: &Arc<cortexkit_store::SqliteStore>,
     session_ref: &str,
@@ -248,7 +248,7 @@ pub(crate) async fn manage_transcript(
     mc
 }
 
-pub(crate) fn transcript_changes(mc: &Mc) -> Vec<Value> {
+pub fn transcript_changes(mc: &Mc) -> Vec<Value> {
     mc.calls_to("compaction.notice")
         .iter()
         .filter_map(|call| call["params"]["events"].as_array())
@@ -261,7 +261,7 @@ pub(crate) fn transcript_changes(mc: &Mc) -> Vec<Value> {
 /// [`attach_to_runner`], with moved sessions' first views waiting in the `moved_views`
 /// folder, one `<session id>.json` each, as the module's `install-moved-view` command
 /// writes them there for the runner to install at the session's next model step.
-pub(crate) fn attach_with_moved_views(
+pub fn attach_with_moved_views(
     runner: &Arc<Runner>,
     store: &Arc<cortexkit_store::SqliteStore>,
     mc: &Arc<Mc>,

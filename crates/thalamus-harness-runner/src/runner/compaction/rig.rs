@@ -21,7 +21,7 @@ const LIMITS: (u64, u64) = (1_000_000, 32_000);
 
 /// The harness whose rows a [`Rig`]'s host lists.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(in crate::runner) enum Shape {
+pub enum Shape {
     Opencode2,
     Pi,
     ClaudeCode,
@@ -30,9 +30,9 @@ pub(in crate::runner) enum Shape {
 impl Shape {
     pub fn harness(self) -> &'static str {
         match self {
-            Shape::Opencode2 => crate::opencode2::HARNESS,
+            Shape::Opencode2 => crate::runner::host::OPENCODE2,
             Shape::Pi => "pi",
-            Shape::ClaudeCode => crate::claude_code::HARNESS,
+            Shape::ClaudeCode => crate::runner::host::CLAUDE_CODE,
         }
     }
 
@@ -135,13 +135,13 @@ impl Shape {
 }
 
 /// Row `n`'s message id.
-pub(in crate::runner) fn mid(n: usize) -> String {
+pub fn mid(n: usize) -> String {
     format!("msg_{n:08}")
 }
 
 /// Whether the rig indexes `row`: every OpenCode 2 fixture row, Pi journal message
 /// entries, or Claude Code message rows (not its markers).
-pub(in crate::runner) fn taken(shape: Shape, row: &Value) -> bool {
+pub fn taken(shape: Shape, row: &Value) -> bool {
     match shape {
         Shape::Opencode2 => true,
         Shape::Pi => matches!(
@@ -154,7 +154,7 @@ pub(in crate::runner) fn taken(shape: Shape, row: &Value) -> bool {
 
 /// Host row `row` as the runner's index stores it: its body, write time and role. Claude
 /// Code's body is the Messages API message alone; the others' is the row itself.
-pub(in crate::runner) fn indexed_body(shape: Shape, row: &Value) -> (String, u64, String) {
+pub fn indexed_body(shape: Shape, row: &Value) -> (String, u64, String) {
     match shape {
         Shape::Opencode2 => (
             row.to_string(),
@@ -181,7 +181,7 @@ pub(in crate::runner) fn indexed_body(shape: Shape, row: &Value) -> (String, u64
 
 /// A Pi journal row: row `n`, following row `n - 1`, written at `at` milliseconds past
 /// the journal's first second.
-pub(in crate::runner) fn pi_row(n: usize, at: u64, message: Value) -> Value {
+pub fn pi_row(n: usize, at: u64, message: Value) -> Value {
     let (seconds, millis) = (at / 1_000, at % 1_000);
     let (hours, minutes, seconds) = (seconds / 3_600 % 24, seconds / 60 % 60, seconds % 60);
     json!({"type": "message", "id": mid(n),
@@ -209,7 +209,7 @@ pub(super) fn prose(seed: usize, bytes: usize) -> String {
 
 /// System text and tool definitions, at sizes like those a production session's
 /// requests carry.
-pub(in crate::runner) fn surface() -> (String, String) {
+pub fn surface() -> (String, String) {
     let system = prose(7, 24_000);
     let tools: Vec<Value> = (0..40)
         .map(|n| {
@@ -223,7 +223,7 @@ pub(in crate::runner) fn surface() -> (String, String) {
 }
 
 /// A session under the scripted compaction provider, on a [`WindowHost`].
-pub(in crate::runner) struct Rig {
+pub struct Rig {
     pub shape: Shape,
     pub runner: Arc<Runner>,
     pub host: Arc<WindowHost>,
@@ -963,7 +963,7 @@ async fn a_claude_code_step_keeps_its_refusal_when_the_provider_is_away() {
 /// A host that renders compaction and lists the session's rows, oldest first, counting
 /// what each read takes from it.
 #[derive(Default)]
-pub(in crate::runner) struct WindowHost {
+pub struct WindowHost {
     starts_sessions: bool,
     prefers_off_host_summarizers: bool,
     pub rows: Mutex<Vec<Value>>,

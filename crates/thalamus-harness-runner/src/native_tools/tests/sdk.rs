@@ -19,7 +19,7 @@ pub(crate) async fn opened(
 
 /// Capture the route-open request from the real SDK-backed provider and hand
 /// the daemon end back to the test so its replies and disconnects remain explicit.
-pub(crate) async fn opened_with<F>(
+pub async fn opened_with<F>(
     open: impl FnOnce(Arc<dyn Provider>) -> F,
 ) -> (OpenedRoute, TcpStream, Value, tempfile::TempDir)
 where

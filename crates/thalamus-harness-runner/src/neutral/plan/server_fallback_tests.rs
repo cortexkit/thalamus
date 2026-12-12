@@ -11,13 +11,13 @@ use crate::runner::signed_floor::Floor;
 
 const MID: &str = "msg_1d08c92ef001CBqZN67Lz42Umx";
 const VECTORS: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
+    concat!(env!("CARGO_MANIFEST_DIR"), "/../thalamus-harness-module"),
     "/../../opencode2-plugin/thalamus/test/vectors/server-fallback-plans.json"
 );
 
 fn transcript() -> Vec<Entry> {
     let row: Value = serde_json::from_str(include_str!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../thalamus-harness-module"),
         "/test-vectors/server-fallback-stored-v1/opencode2-stored-message.json"
     )))
     .unwrap();

@@ -2,95 +2,103 @@
 //! other test files share. Tests that run sessions drive them on the OpenCode 2 stand-in
 //! host in `stand_in`, or on a host the test builds for what it checks.
 use crate as hm;
+#[cfg(test)]
 #[path = "tests_admission.rs"]
 mod admission;
-#[path = "tests_attachments.rs"]
-mod attachments;
-#[path = "tests_body_reads.rs"]
-mod body_reads;
+#[cfg(test)]
 #[path = "tests_compaction.rs"]
 mod compaction_notices;
+#[cfg(test)]
 #[path = "tests_036.rs"]
 mod contract_036;
+#[cfg(test)]
 #[path = "tests_dispatched_reads.rs"]
 mod dispatched_reads;
+#[cfg(test)]
 #[path = "tests_event_log.rs"]
 mod event_log;
-#[path = "../../tests/support/runner_fakes.rs"]
-pub(crate) mod fakes;
-#[path = "tests_held_withdrawn.rs"]
-mod held_ends_withdrawn;
-#[path = "tests_held_hosts.rs"]
-mod held_hosts;
+#[path = "../../../thalamus-harness-module/tests/support/runner_fakes.rs"]
+pub mod fakes;
+#[cfg(test)]
 #[path = "tests_host_start.rs"]
 mod host_start_tests;
-#[path = "tests_move_rides.rs"]
-mod move_rides;
+#[cfg(test)]
 #[path = "tests_no_surface.rs"]
 mod no_surface;
-#[path = "tests_not_delivered.rs"]
-mod not_delivered_tests;
+#[cfg(test)]
 #[path = "fixtures/pi/contract_tests.rs"]
 mod pi_fixtures;
+#[cfg(test)]
 #[path = "tests_plan_notes.rs"]
 mod plan_notes_tests;
-#[path = "tests_plan_view.rs"]
-mod plan_view_tests;
+#[cfg(test)]
 #[path = "tests_prefrontal_aliases.rs"]
 mod prefrontal_aliases;
+#[cfg(test)]
 #[path = "tests_projections.rs"]
 mod projections;
-#[path = "tests_promote.rs"]
-mod promote_tests;
+#[cfg(test)]
 #[path = "tests_read_wake.rs"]
 mod read_wake;
-#[path = "tests_recovery.rs"]
-mod recovery;
-#[path = "tests_retention.rs"]
-mod retention_tests;
+#[cfg(test)]
 #[path = "tests_retract.rs"]
 mod retract_tests;
+#[cfg(test)]
 #[path = "tests_rollback_floor.rs"]
 mod rollback_floor;
+#[cfg(test)]
 #[path = "tests_send_answers_early.rs"]
 mod send_answers_early;
+#[cfg(test)]
 #[path = "tests_send_host_reads.rs"]
 mod send_host_reads;
+#[cfg(test)]
 #[path = "tests_send_model_required.rs"]
 mod send_model_required;
+#[cfg(test)]
 #[path = "tests_send_not_delivered_vectors.rs"]
 mod send_not_delivered_vectors;
+#[cfg(test)]
 #[path = "tests_send_pre_user.rs"]
 mod send_pre_user;
+#[cfg(test)]
 #[path = "tests_send_unknown_vectors.rs"]
 mod send_unknown_vectors;
+#[cfg(test)]
 #[path = "tests_session_change.rs"]
 mod session_change;
+#[cfg(test)]
 #[path = "tests_session_class.rs"]
 mod session_class_tests;
+#[cfg(test)]
 #[path = "tests_signed_floor.rs"]
 mod signed_floor_runner;
+#[cfg(test)]
 #[path = "tests_statement_seq.rs"]
 mod statement_seq_runner;
+#[cfg(test)]
 #[path = "tests_subscribe.rs"]
 mod subscribe;
+#[cfg(test)]
 #[path = "tests_undo.rs"]
 mod undo;
+#[cfg(test)]
 #[path = "tests_user_commands.rs"]
 mod user_commands;
+#[cfg(test)]
 #[path = "tests_window_events.rs"]
 mod window_events;
 use super::*;
 
-pub(crate) use super::stand_in::{fixture, owner, Fixture};
+pub use super::stand_in::{fixture, owner, Fixture};
 
-pub(crate) fn send(prompt: &str, send_id: &str) -> Value {
+pub fn send(prompt: &str, send_id: &str) -> Value {
     json!({"prompt": prompt, "send_id": send_id, "model": {"provider": "anthropic", "model": "claude-opus-5"}})
 }
 
 /// Write a reader sample only when the recording job names its output directory. Ordinary
 /// test runs have no filesystem side effects outside their own fixtures.
-pub(super) fn record_host_parity_sample(name: &str, body: &Value) {
+pub fn record_host_parity_sample(name: &str, body: &Value) {
     let Some(directory) = std::env::var_os("THALAMUS_HOST_PARITY_WAVE1_SAMPLES") else {
         return;
     };
@@ -101,15 +109,12 @@ pub(super) fn record_host_parity_sample(name: &str, body: &Value) {
     std::fs::write(directory.join(name), encoded).unwrap();
 }
 
-pub(super) fn record_runner_entry_sample(name: &str, body: &Value) {
+pub fn record_runner_entry_sample(name: &str, body: &Value) {
     let Some(directory) = std::env::var_os("THALAMUS_RUNNER_ENTRY_SAMPLES") else {
         return;
     };
     let text = serde_json::to_string_pretty(body).unwrap() + "\n";
-    assert!(
-        super::tests_claude_code_real::sample_has_private_data(&text).is_none(),
-        "personal data in {name}"
-    );
+    assert!(private(&text).is_none(), "personal data in {name}");
     let directory = std::path::PathBuf::from(directory);
     std::fs::create_dir_all(&directory).unwrap();
     std::fs::write(directory.join(name), text).unwrap();
@@ -169,16 +174,12 @@ fn describe_declares_exactly_the_served_groups_and_the_delete_extension() {
     }
 }
 
-#[path = "tests_media_refs.rs"]
-mod media_refs_reads;
-#[path = "tests_moved_rows.rs"]
-mod moved_rows;
 #[path = "tests_output_refs.rs"]
-mod output_references;
+pub mod output_references;
 
-pub(super) fn worker_plan() -> Value {
+pub fn worker_plan() -> Value {
     let text = std::fs::read_to_string(concat!(
-        env!("CARGO_MANIFEST_DIR"),
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../thalamus-harness-module"),
         "/tests/fixtures/fetch-plan-v1/broca-worker.json"
     ))
     .unwrap();
@@ -187,12 +188,7 @@ pub(super) fn worker_plan() -> Value {
 
 /// Wait up to `seconds` for `run_id` to reach a terminal state, reading it the way a
 /// consumer does.
-pub(super) async fn settle(
-    runner: &Runner,
-    binding: &Binding,
-    run_id: &Value,
-    seconds: u64,
-) -> Value {
+pub async fn settle(runner: &Runner, binding: &Binding, run_id: &Value, seconds: u64) -> Value {
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(seconds);
     loop {
         let body = json!({"method": "run.status", "params": {"run_id": run_id}}).to_string();
@@ -436,4 +432,47 @@ async fn a_legacy_completed_run_keeps_its_historical_answer() {
     assert_eq!(read["messages"].as_array().unwrap().len(), 1);
     assert_eq!(result["final_message"]["mid"], read["messages"][0]["mid"]);
     assert_eq!(result["final_message"]["text"], "");
+}
+
+/// What in `text` a published sample must never hold, if anything: a home or temporary
+/// folder of the machine that recorded it, as a path or as Claude Code names a project's
+/// folder after its path (each `/` made `-`), or an email address.
+pub fn private(text: &str) -> Option<String> {
+    for folder in ["/Users/", "/home/", "/var/folders"] {
+        let named = folder.replace('/', "-");
+        for found in [folder, named.as_str()] {
+            if text.contains(found) {
+                return Some(found.to_owned());
+            }
+        }
+    }
+    email(text)
+}
+
+/// The first email address in `text`: address characters, `@`, then a domain of at least
+/// two labels whose last is letters only.
+pub fn email(text: &str) -> Option<String> {
+    let bytes = text.as_bytes();
+    let local = |b: u8| b.is_ascii_alphanumeric() || b"._%+-".contains(&b);
+    let domain = |b: u8| b.is_ascii_alphanumeric() || b".-".contains(&b);
+    for (at, _) in text.match_indices('@') {
+        let start = bytes[..at]
+            .iter()
+            .rposition(|b| !local(*b))
+            .map_or(0, |found| found + 1);
+        let end = bytes[at + 1..]
+            .iter()
+            .position(|b| !domain(*b))
+            .map_or(bytes.len(), |found| at + 1 + found);
+        let host = text[at + 1..end].trim_end_matches(['.', '-']);
+        let last = host.rsplit('.').next().unwrap_or_default();
+        if start < at
+            && host.contains('.')
+            && last.len() >= 2
+            && last.bytes().all(|b| b.is_ascii_alphabetic())
+        {
+            return Some(text[start..at + 1 + host.len()].to_owned());
+        }
+    }
+    None
 }

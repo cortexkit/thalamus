@@ -35,8 +35,8 @@ fn a_start_queues_each_live_opencode2_session_once_and_raises_none() {
     let (db, _ledger) = crate::tests::open(&dir.path().join("store.db"));
     let store = Store::open(db).unwrap();
     let sessions = [
-        ("oc2", crate::opencode2::HARNESS, false),
-        ("oc2-gone", crate::opencode2::HARNESS, true),
+        ("oc2", crate::runner::host::OPENCODE2, false),
+        ("oc2-gone", crate::runner::host::OPENCODE2, true),
         ("pi", "pi", false),
         ("oc1", "opencode", false),
     ];
@@ -208,7 +208,8 @@ fn run_pass(
     session_ref: &str,
     bodies: &std::collections::HashMap<String, Value>,
 ) -> usize {
-    let codec = crate::runner::store::entry_codec::for_harness(crate::opencode2::HARNESS).unwrap();
+    let codec =
+        crate::runner::store::entry_codec::for_harness(crate::runner::host::OPENCODE2).unwrap();
     let mut steps = 0;
     while let Some(step) = store
         .snapshot(session_ref, |tx| tx.media_backfill_step())
@@ -369,7 +370,7 @@ fn a_start_names_records_short_of_part_digests_and_the_pass_replaces_them_once()
     let (db, _ledger) = crate::tests::open(&dir.path().join("store.db"));
     let store = Store::open(db).unwrap();
     for reference in ["oc2", "plain"] {
-        put_live_session(&store, reference, crate::opencode2::HARNESS);
+        put_live_session(&store, reference, crate::runner::host::OPENCODE2);
     }
     put_live_session(&store, "pi", "pi");
     let rows = short_and_right_rows();
@@ -435,7 +436,8 @@ fn a_start_names_records_short_of_part_digests_and_the_pass_replaces_them_once()
     for (reference, rows) in [("oc2", &rows), ("plain", &plain)] {
         run_pass(&store, reference, &bodies(rows));
     }
-    let codec = crate::runner::store::entry_codec::for_harness(crate::opencode2::HARNESS).unwrap();
+    let codec =
+        crate::runner::store::entry_codec::for_harness(crate::runner::host::OPENCODE2).unwrap();
     for (index, stored) in rows.iter().enumerate() {
         let ordinal = index as u64 + 1;
         let parts = record_parts(&store, "oc2", "lin_oc2", ordinal);
@@ -486,7 +488,7 @@ fn a_store_behind_both_rules_scans_for_images_and_names_short_records() {
     let dir = tempfile::tempdir().unwrap();
     let (db, _ledger) = crate::tests::open(&dir.path().join("store.db"));
     let store = Store::open(db).unwrap();
-    put_live_session(&store, "oc2", crate::opencode2::HARNESS);
+    put_live_session(&store, "oc2", crate::runner::host::OPENCODE2);
     let rows = short_and_right_rows();
     store_rows(&store, "oc2", "lin_oc2", &rows[1..2]);
     store
@@ -527,7 +529,7 @@ fn part_digest_backfill_cost_on_100000_messages() {
     let dir = tempfile::tempdir().unwrap();
     let (db, _ledger) = crate::tests::open(&dir.path().join("store.db"));
     let store = Store::open(db).unwrap();
-    put_live_session(&store, "oc2", crate::opencode2::HARNESS);
+    put_live_session(&store, "oc2", crate::runner::host::OPENCODE2);
     let rows: Vec<Stored> = (0..MESSAGES)
         .map(|index| {
             let id = format!("msg_{index:08}");
@@ -587,7 +589,8 @@ fn part_digest_backfill_cost_on_100000_messages() {
     let naming = started.elapsed();
     let named = candidates(&store).len();
 
-    let codec = crate::runner::store::entry_codec::for_harness(crate::opencode2::HARNESS).unwrap();
+    let codec =
+        crate::runner::store::entry_codec::for_harness(crate::runner::host::OPENCODE2).unwrap();
     let done = std::sync::atomic::AtomicBool::new(false);
     let (pass, steps, slowest_step, reads, slowest_read) = std::thread::scope(|scope| {
         let reader = scope.spawn(|| {
@@ -611,7 +614,7 @@ fn part_digest_backfill_cost_on_100000_messages() {
             (reads, slowest)
         });
         let codec =
-            crate::runner::store::entry_codec::for_harness(crate::opencode2::HARNESS).unwrap();
+            crate::runner::store::entry_codec::for_harness(crate::runner::host::OPENCODE2).unwrap();
         let started = Instant::now();
         let (mut steps, mut slowest) = (0usize, Duration::ZERO);
         while let Some(step) = store

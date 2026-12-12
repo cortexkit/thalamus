@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering;
 
 use serde_json::{json, Value};
 
-use super::rig::{surface, Rig, Shape};
+use crate::runner::compaction::rig::{surface, Rig, Shape};
 
 /// One model step of `rig`'s session, answered as a host answers it. Answers whether the
 /// step was refused, and the fields of its `step answer` line. Unless `taken`, the

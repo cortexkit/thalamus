@@ -1,11 +1,18 @@
 //! The payer store's own rules: the report's reading, the `usage_json` shape, the
 //! matching decisions, the incarnation a restore rewrites, and deletion against
 //! Astrocyte's watermark. See the payer store section of `docs/data-model.md`.
-use super::matching::{self, Decision, End, Queued, RowCounts};
-use super::report::{self, kinds, Read, Report, Row};
-use super::*;
+use crate::payer::matching::{self, Decision, End, Queued, RowCounts};
+use crate::payer::report::{self, kinds, Read, Report, Row};
+use crate::payer::Known;
+use crate::payer::*;
 use crate::sqlite_integer::{read_optional_u64, read_u64};
+use cortexkit_store::SqliteStore;
 use serde_json::json;
+use serde_json::Value;
+use std::sync::Arc;
+use std::sync::Mutex;
+use std::time::Duration;
+use thalamus_high_water::HighWater;
 
 fn read(value: Value) -> Report {
     match Report::read(&value) {
@@ -541,13 +548,13 @@ fn a_row_takes_the_oldest_group_that_agrees_on_every_count_it_gives() {
 fn opencode_a_failed_refusal_retry_does_not_own_the_refused_reply() {
     let refused = read(
         serde_json::from_str(include_str!(
-            "../../tests/fixtures/payer-refusal-2.18/oc2/refused-no-retry/01-refused-attempt.json"
+            "../../../thalamus-harness-module/tests/fixtures/payer-refusal-2.18/oc2/refused-no-retry/01-refused-attempt.json"
         ))
         .unwrap(),
     );
     let failed = read(
         serde_json::from_str(include_str!(
-            "../../tests/fixtures/payer-refusal-2.18/oc2/refused-no-retry/02-failed-retry.json"
+            "../../../thalamus-harness-module/tests/fixtures/payer-refusal-2.18/oc2/refused-no-retry/02-failed-retry.json"
         ))
         .unwrap(),
     );
@@ -580,13 +587,13 @@ fn opencode_a_failed_refusal_retry_does_not_own_the_refused_reply() {
 fn opencode_joins_the_credited_serving_model_even_when_the_row_names_the_requested_model() {
     let refused = read(
         serde_json::from_str(include_str!(
-            "../../tests/fixtures/payer-refusal-2.18/oc2/credited-retry/01-refused-attempt.json"
+            "../../../thalamus-harness-module/tests/fixtures/payer-refusal-2.18/oc2/credited-retry/01-refused-attempt.json"
         ))
         .unwrap(),
     );
     let credited = read(
         serde_json::from_str(include_str!(
-            "../../tests/fixtures/payer-refusal-2.18/oc2/credited-retry/02-credited-retry.json"
+            "../../../thalamus-harness-module/tests/fixtures/payer-refusal-2.18/oc2/credited-retry/02-credited-retry.json"
         ))
         .unwrap(),
     );
@@ -793,7 +800,7 @@ fn payer_schema_two_migrates_schema_one_and_records_the_held_row_sample() {
         .unwrap();
     old.with_conn_fenced(|tx| {
         tx.execute_batch(include_str!(
-            "../../test-vectors/payer-schema-v2/schema-one-row.sql"
+            "../../../thalamus-harness-module/test-vectors/payer-schema-v2/schema-one-row.sql"
         ))
     })
     .unwrap();
@@ -828,7 +835,7 @@ fn payer_schema_two_migrates_schema_one_and_records_the_held_row_sample() {
     assert_eq!(
         sample,
         serde_json::from_str::<Value>(include_str!(
-            "../../test-vectors/payer-schema-v2/payer-records.json"
+            "../../../thalamus-harness-module/test-vectors/payer-schema-v2/payer-records.json"
         ))
         .unwrap()
     );

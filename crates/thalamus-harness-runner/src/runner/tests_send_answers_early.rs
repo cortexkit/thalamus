@@ -455,33 +455,33 @@ async fn idle_ordered_opencode2_answers_before_handover() {
 
 #[tokio::test]
 async fn idle_ordered_claude_code_answers_before_handover() {
-    let f = crate::runner::stand_in::fixture_for(crate::claude_code::HARNESS);
+    let f = crate::runner::stand_in::fixture_for(crate::runner::host::CLAUDE_CODE);
     let mut binding = owner();
-    binding.identity = subc_protocol::BindIdentity::new(crate::claude_code::HARNESS, "s1");
+    binding.identity = subc_protocol::BindIdentity::new(crate::runner::host::CLAUDE_CODE, "s1");
     idle_ordered_reply(&f, &binding, json!(["idle_start"])).await;
 }
 
 #[tokio::test]
 async fn idle_ordered_pi_answers_before_handover() {
-    let f = crate::runner::stand_in::fixture_for(crate::pi_head::HARNESS);
+    let f = crate::runner::stand_in::fixture_for(crate::runner::host::PI);
     let mut binding = owner();
-    binding.identity = subc_protocol::BindIdentity::new(crate::pi_head::HARNESS, "s1");
+    binding.identity = subc_protocol::BindIdentity::new(crate::runner::host::PI, "s1");
     idle_ordered_reply(&f, &binding, json!(["idle_start"])).await;
 }
 
 #[tokio::test]
 async fn idle_ordered_pi_legacy_queue_answers_before_handover() {
-    let f = crate::runner::stand_in::fixture_for(crate::pi_head::HARNESS);
+    let f = crate::runner::stand_in::fixture_for(crate::runner::host::PI);
     let mut binding = owner();
-    binding.identity = subc_protocol::BindIdentity::new(crate::pi_head::HARNESS, "s1");
+    binding.identity = subc_protocol::BindIdentity::new(crate::runner::host::PI, "s1");
     idle_ordered_reply(&f, &binding, json!("queue")).await;
 }
 
 #[tokio::test]
 async fn pi_queue_refuses_dedupe_key_without_delivery_list_before_writing() {
-    let f = crate::runner::stand_in::fixture_for(crate::pi_head::HARNESS);
+    let f = crate::runner::stand_in::fixture_for(crate::runner::host::PI);
     let mut binding = owner();
-    binding.identity = subc_protocol::BindIdentity::new(crate::pi_head::HARNESS, "s1");
+    binding.identity = subc_protocol::BindIdentity::new(crate::runner::host::PI, "s1");
     let reference = binding.session_ref().unwrap();
     let cursor = f.runner.store.last_cursor(&reference).unwrap();
     for delivery in [None, Some(json!("queue"))] {

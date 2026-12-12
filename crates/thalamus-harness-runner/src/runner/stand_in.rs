@@ -12,7 +12,7 @@
 use super::*;
 use crate::management::{OpenModel, SharedLedger};
 use crate::native_tools::Registration;
-use crate::RunnerAssembly;
+use crate::test_assembly::RunnerAssembly;
 use host::{HostState, Launch, Launched, RunLimitSupport};
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -26,12 +26,12 @@ use thalamus_harness::{
     read_surface::{ReadError, Usage},
 };
 
-pub(crate) use super::tests::fakes::{FakeProvider, ProviderHandle};
+pub use super::tests::fakes::{FakeProvider, ProviderHandle};
 use serde_json::value::RawValue;
 
 /// One host session.
 #[derive(Default)]
-pub(crate) struct StandInSession {
+pub struct StandInSession {
     pub native: String,
     pub rows: Vec<Value>,
     pub busy: bool,
@@ -44,9 +44,9 @@ pub(crate) struct StandInSession {
     pub inbox: std::collections::VecDeque<(DeliveryId, String, String)>,
 }
 
-pub(crate) struct StandInHost {
+pub struct StandInHost {
     #[cfg(unix)]
-    pub room_host: Mutex<Option<Arc<crate::pi_head::PiHeadHost>>>,
+    pub room_host: Mutex<Option<Arc<dyn host::Host>>>,
     #[cfg(unix)]
     pub pause_room_stop: Mutex<
         Option<(
@@ -1212,7 +1212,7 @@ impl host::Host for StandInHost {
 
 /// A runner whose sessions run on one [`StandInHost`], with the compaction
 /// state production attaches to every runner.
-pub(crate) struct Fixture {
+pub struct Fixture {
     pub _dir: tempfile::TempDir,
     pub runner: Arc<Runner>,
     pub host: Arc<StandInHost>,
@@ -1222,15 +1222,15 @@ pub(crate) struct Fixture {
     pub ledger: SharedLedger,
 }
 
-pub(crate) fn fixture() -> Fixture {
-    fixture_for(crate::opencode2::HARNESS)
+pub fn fixture() -> Fixture {
+    fixture_for(crate::runner::host::OPENCODE2)
 }
 
-pub(crate) fn fixture_for(harness: &'static str) -> Fixture {
+pub fn fixture_for(harness: &'static str) -> Fixture {
     fixture_with_hosts(harness, &[harness])
 }
 
-pub(crate) fn fixture_for_harness_move(harness: &'static str, target: &'static str) -> Fixture {
+pub fn fixture_for_harness_move(harness: &'static str, target: &'static str) -> Fixture {
     let fixture = fixture_with_hosts(harness, &[harness, target]);
     fixture.host.exports.store(true, Ordering::SeqCst);
     fixture
@@ -1242,7 +1242,7 @@ fn fixture_with_hosts(harness: &'static str, hosts: &[&str]) -> Fixture {
     let provider = FakeProvider::with_modules(&["aft", "prefrontal-core", "magic-context"]);
     let host = StandInHost::new(ledger.clone(), Some(provider.clone()));
     host.structured_on_send
-        .store(harness != crate::pi_head::HARNESS, Ordering::SeqCst);
+        .store(harness != crate::runner::host::PI, Ordering::SeqCst);
     let clock = Arc::new(AtomicU64::new(1_000_000));
     Fixture {
         _dir: dir,
@@ -1333,18 +1333,18 @@ impl Fixture {
 }
 
 /// The binding of prefrontal-core, the owner, on OpenCode 2 session `s1`.
-pub(crate) fn owner() -> Binding {
+pub fn owner() -> Binding {
     binding_as("prefrontal-core")
 }
 
 /// The binding of `module` on OpenCode 2 session `s1`, under the scope prefrontal-core
 /// owns.
-pub(crate) fn binding_as(module: &str) -> Binding {
+pub fn binding_as(module: &str) -> Binding {
     let principal = |module: &str| subc_protocol::Principal::Reserved {
         module_id: module.into(),
     };
     let mut binding = Binding {
-        identity: BindIdentity::new(crate::opencode2::HARNESS, "s1"),
+        identity: BindIdentity::new(crate::runner::host::OPENCODE2, "s1"),
         principal: Some(principal(module)),
         stamp: Some(ScopeStamp::new(
             principal("prefrontal-core"),

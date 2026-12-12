@@ -7,10 +7,8 @@
 
 use serde_json::Value;
 
-use super::number_fill::Priority;
-use super::rig::{mid, surface, Rig, Shape};
-
-mod pages;
+use crate::runner::compaction::number_fill::Priority;
+use crate::runner::compaction::rig::{mid, surface, Rig, Shape};
 
 #[tokio::test]
 async fn the_number_fill_reaches_the_import_floor_or_one_on_an_ordinary_session() {
@@ -93,7 +91,7 @@ fn cut_ordinal(rig: &Rig) -> u64 {
 /// Delete the rows of the messages up to and including the session's window cut, as a
 /// session taken in before the index held numbers has none there. A moved session has no
 /// row for its move's cut message already. Answers the cut's index ordinal.
-fn forget_below_the_window(rig: &Rig) -> u64 {
+pub fn forget_below_the_window(rig: &Rig) -> u64 {
     let cut = cut_ordinal(rig);
     let deleted = rig
         .runner
@@ -123,7 +121,7 @@ pub(super) async fn session_below_a_cut(shape: Shape, turns: usize) -> (Rig, u64
 }
 
 /// The session's fill state, as stored.
-fn fill_state(rig: &Rig) -> crate::runner::store::number_fill::FillState {
+pub fn fill_state(rig: &Rig) -> crate::runner::store::number_fill::FillState {
     rig.runner
         .store
         .read(&rig.key, |tx| tx.number_fill_state())
@@ -132,7 +130,7 @@ fn fill_state(rig: &Rig) -> crate::runner::store::number_fill::FillState {
 }
 
 /// Every message of the session has the row the whole read gives it.
-async fn rows_are_the_whole_reads(rig: &Rig) -> usize {
+pub async fn rows_are_the_whole_reads(rig: &Rig) -> usize {
     rig.runner
         .numbers_against_the_whole_read(&rig.key)
         .await
@@ -302,7 +300,7 @@ pub(super) async fn moved_below_a_cut_with(
     let positional = entries
         .iter()
         .find(|entry| entry.mid == mid(moved))
-        .and_then(super::tagged)
+        .and_then(crate::runner::compaction::tagged)
         .map(|(_, high)| high)
         .unwrap();
     rig.move_in(moved, checkpoint(positional));

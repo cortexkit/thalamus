@@ -13,7 +13,7 @@ async fn started() -> (Fixture, Arc<Publisher>, String, String) {
     f.host
         .in_place
         .store(true, std::sync::atomic::Ordering::SeqCst);
-    let publisher = Publisher::open(f.store.clone(), &crate::health::Health::default()).unwrap();
+    let publisher = Publisher::open(f.store.clone(), &crate::session_events::Unreported).unwrap();
     f.runner.set_step_publisher(publisher.clone());
     let mut params = send("hello", "first");
     params["plan"] = worker_plan();

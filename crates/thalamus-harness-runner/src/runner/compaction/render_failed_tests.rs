@@ -101,8 +101,11 @@ async fn a_failed_render_renders_the_next_step_with_no_view(shape: Shape) -> Vec
 async fn opencode2_a_failed_render_renders_the_next_step_with_no_view() {
     let answers = a_failed_render_renders_the_next_step_with_no_view(Shape::Opencode2).await;
     // The answers of the hosts' route, for Magic Context and the hosts' own tests.
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("test-vectors/render-failed-v1/route-answers.json");
+    let path = std::path::Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../thalamus-harness-module"
+    ))
+    .join("test-vectors/render-failed-v1/route-answers.json");
     let text = format!("{}\n", serde_json::to_string_pretty(&answers).unwrap());
     if std::env::var_os("THALAMUS_WRITE_RENDER_FAILED_SAMPLES").is_some() {
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();

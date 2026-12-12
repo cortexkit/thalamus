@@ -221,7 +221,7 @@ struct Rig {
     _root: tempfile::TempDir,
     ledger: SharedLedger,
     yielding: Arc<Yielding>,
-    provider: Arc<dyn Provider>,
+    pub provider: Arc<dyn Provider>,
     lane: Arc<Lane>,
     log: Arc<Log>,
     notices: Arc<Notices>,
