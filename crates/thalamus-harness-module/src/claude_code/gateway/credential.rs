@@ -446,25 +446,52 @@ pub(super) async fn choose(
     session_ref: &str,
     model: &str,
 ) -> Result<Chosen, Refusal> {
-    pick(sessions, vault, session_ref, model)
+    pick(sessions, vault, session_ref, model, None)
         .await?
         .lease(vault)
         .await
 }
 
+/// The main-thread step an account is chosen for: its run, and the digest of the messages
+/// Claude Code sent ([`crate::claude_code::spend_gate::messages_digest`]).
+#[derive(Clone, Copy)]
+pub(super) struct MainStep<'a> {
+    pub run_id: &'a str,
+    pub messages_digest: &'a str,
+}
+
 /// Choose the account for one model request of `session_ref` without reading its token,
-/// which [`Picked::lease`] does once the request is ready to send.
+/// which [`Picked::lease`] does once the request is ready to send. A request whose run is
+/// known names its step (`main`), so a run resumed after a spending-limit pause takes back
+/// the account routing granted it.
 pub(super) async fn pick(
     sessions: &dyn GatewaySessions,
     vault: &Vault,
     session_ref: &str,
     model: &str,
+    main: Option<MainStep<'_>>,
 ) -> Result<Picked, Refusal> {
     let held_until = tokio::time::Instant::now() + HOLD_WAIT_MAX;
     loop {
-        let admission = sessions
-            .account_for(session_ref, "anthropic", model, HOLD_WAIT_MAX.as_secs())
-            .await;
+        let admission = match main {
+            Some(step) => {
+                sessions
+                    .main_account_for(
+                        session_ref,
+                        step.run_id,
+                        step.messages_digest,
+                        "anthropic",
+                        model,
+                        HOLD_WAIT_MAX.as_secs(),
+                    )
+                    .await
+            }
+            None => {
+                sessions
+                    .account_for(session_ref, "anthropic", model, HOLD_WAIT_MAX.as_secs())
+                    .await
+            }
+        };
         match admission {
             Admission::Chosen(choice) => {
                 return Ok(Picked {

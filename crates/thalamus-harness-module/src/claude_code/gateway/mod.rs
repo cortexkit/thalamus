@@ -85,6 +85,7 @@ pub use render::{
 pub(crate) use request::PLACEHOLDER_TOOL;
 pub use stream::{LiveFrame, ResponseOutcome, Usage};
 
+use crate::claude_code::spend_gate;
 use crate::routing::{Admission, RateLimited};
 use async_trait::async_trait;
 use bytes::Bytes;
@@ -418,6 +419,40 @@ pub trait GatewaySessions: Send + Sync {
         model: &str,
         hold_wait_max_s: u64,
     ) -> Admission;
+
+    /// [`Self::account_for`] for a main-thread step of run `run_id`, whose request carried
+    /// messages with [`spend_gate::messages_digest`] `messages_digest`. A run the spending
+    /// limits paused and resumed takes back the account routing granted it for exactly
+    /// these messages, without asking routing again; any other step asks routing live.
+    async fn main_account_for(
+        &self,
+        session_ref: &str,
+        _run_id: &str,
+        _messages_digest: &str,
+        provider: &str,
+        model: &str,
+        hold_wait_max_s: u64,
+    ) -> Admission {
+        self.account_for(session_ref, provider, model, hold_wait_max_s)
+            .await
+    }
+
+    /// The spending limits' answer for a main-thread step of run `run_id`, checked just
+    /// before it is forwarded on `lease`, or with no lease when no account could be used.
+    /// Only `Allow` and `Proceed` let a request with a lease go out.
+    async fn spend_gate(
+        &self,
+        _session_ref: &str,
+        _run_id: &str,
+        _messages_digest: &str,
+        _lease: Option<spend_gate::Lease<'_>>,
+    ) -> spend_gate::Answer {
+        spend_gate::Answer::Allow { step_token: None }
+    }
+
+    /// A spending limit paused the session's run. The host stops the session's Claude Code
+    /// now, so that the runner's resume relaunches it on the paused step.
+    fn spend_paused(&self, _session_ref: &str) {}
 
     /// One routing report for the session, in the relay shape the hosts' auth plugins
     /// use: `{"op":"report","sequence","report"}`, whose answer is ignored. The module
@@ -1011,6 +1046,40 @@ fn micros(duration: std::time::Duration) -> u64 {
     u64::try_from(duration.as_micros()).unwrap_or(u64::MAX)
 }
 
+/// A main-thread step that got no account, or no token for it, still asks the spending
+/// limits first: a run paused at a limit, or one that already ended, is answered as that,
+/// not as the account refusal.
+async fn unleased(
+    state: &State,
+    hosted: &HostedSession,
+    main: Option<credential::MainStep<'_>>,
+    refusal: Refusal,
+) -> Refusal {
+    let Some(step) = main else {
+        return refusal;
+    };
+    match state
+        .sessions
+        .spend_gate(&hosted.session_ref, step.run_id, step.messages_digest, None)
+        .await
+    {
+        answer @ (spend_gate::Answer::Pause { .. } | spend_gate::Answer::Stop) => {
+            spend_stopped(state, hosted, &answer)
+        }
+        _ => refusal,
+    }
+}
+
+/// The refusal for a step the spending limits stopped. A pause also has the host stop the
+/// session's Claude Code, so the run's resume relaunches it on the paused step instead of
+/// leaving the old process waiting.
+fn spend_stopped(state: &State, hosted: &HostedSession, answer: &spend_gate::Answer) -> Refusal {
+    if matches!(answer, spend_gate::Answer::Pause { .. }) {
+        state.sessions.spend_paused(&hosted.session_ref);
+    }
+    Refusal::spend(answer)
+}
+
 fn require_run(sessions: &dyn GatewaySessions, session_ref: &str) -> Result<AdmittedRun, Refusal> {
     match sessions.admitted_run(session_ref) {
         Ok(Some(run)) => Ok(run),
@@ -1040,6 +1109,15 @@ async fn serve(
     request::main_thread(parts, &value, false).map_err(Refusal::not_served)?;
     let run = require_run(&*state.sessions, &hosted.session_ref)?;
     let media_run_id = run.media_request_run_id();
+    // The spending limits check each main-thread step by its run and by the messages
+    // Claude Code sent, hashed before anything is rendered or put in: a resend of the
+    // same step hashes the same.
+    let messages_digest =
+        spend_gate::messages_digest(value.get("messages").unwrap_or(&Value::Null));
+    let main_step = media_run_id.map(|run_id| credential::MainStep {
+        run_id,
+        messages_digest: &messages_digest,
+    });
     // Claude Code's repairs can change its optional betas and stop offering deferred
     // tools. This is still the main loop, and it must get the original refusal before
     // the gateway checks its tools or runs any more admission work.
@@ -1148,13 +1226,20 @@ async fn serve(
                 // media ride keeps the account chosen for it.
                 if compacts && !passes_through {
                     if early.is_none() {
-                        let picked = credential::pick(
+                        let picked = match credential::pick(
                             &*state.sessions,
                             &state.vault,
                             &hosted.session_ref,
                             model,
+                            main_step,
                         )
-                        .await?;
+                        .await
+                        {
+                            Ok(picked) => picked,
+                            Err(refusal) => {
+                                return Err(unleased(state, hosted, main_step, refusal).await)
+                            }
+                        };
                         early = Some((picked, Spent::lap(&mut mark)));
                     }
                     rendering.account = early
@@ -1448,12 +1533,45 @@ async fn serve(
     }
     let (picked, picked_us) = match early {
         Some(early) => early,
-        None => (
-            credential::pick(&*state.sessions, &state.vault, &hosted.session_ref, model).await?,
-            0,
-        ),
+        None => match credential::pick(
+            &*state.sessions,
+            &state.vault,
+            &hosted.session_ref,
+            model,
+            main_step,
+        )
+        .await
+        {
+            Ok(picked) => (picked, 0),
+            Err(refusal) => return Err(unleased(state, hosted, main_step, refusal).await),
+        },
     };
-    let mut chosen = picked.lease(&state.vault).await?;
+    let mut chosen = match picked.lease(&state.vault).await {
+        Ok(chosen) => chosen,
+        Err(refusal) => return Err(unleased(state, hosted, main_step, refusal).await),
+    };
+    // The last check before the request goes out, on the account that sends it: a step
+    // the spending limits pause or whose run already ended is neither sent nor billed.
+    let step_token = match main_step {
+        None => None,
+        Some(step) => match state
+            .sessions
+            .spend_gate(
+                &hosted.session_ref,
+                step.run_id,
+                step.messages_digest,
+                Some(spend_gate::Lease {
+                    credential_id: &chosen.lease.account.credential_id,
+                    account_id: &chosen.lease.account.account_id,
+                }),
+            )
+            .await
+        {
+            spend_gate::Answer::Allow { step_token }
+            | spend_gate::Answer::Proceed { step_token } => step_token,
+            answer => return Err(spend_stopped(state, hosted, &answer)),
+        },
+    };
     let account = picked_us + Spent::lap(&mut mark);
     spent.log(
         hosted,
@@ -1508,6 +1626,7 @@ async fn serve(
                         model,
                         status,
                         response.headers(),
+                        step_token.as_deref(),
                     )
                     .refused();
                     chosen.lease = fresh;
@@ -1542,6 +1661,7 @@ async fn serve(
         model,
         status.as_u16(),
         response.headers(),
+        step_token.as_deref(),
     );
     // A 400's body is read for the provider's words on a length refusal; a 401 or 403 from
     // a company gateway for its code. A 413's body can also identify a media refusal.
@@ -2144,6 +2264,17 @@ impl Refusal {
             ),
             false,
         )
+    }
+
+    /// The spending limits stopped the step: `Pause` pauses the run at a limit, `Stop`
+    /// says the run already ended. Claude Code must not retry it; the runner resumes a
+    /// paused run itself.
+    fn spend(answer: &spend_gate::Answer) -> Self {
+        let message = match answer {
+            spend_gate::Answer::Stop => "run_ended: the run has ended",
+            _ => "spend_limit: the run is paused at a spending limit",
+        };
+        Self::new(StatusCode::FORBIDDEN, "permission_error", message, false)
     }
 
     /// No account could be used for a reason that waiting won't fix.

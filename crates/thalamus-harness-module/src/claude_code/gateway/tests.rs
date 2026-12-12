@@ -108,6 +108,10 @@ fn model_view(original: &str) -> String {
     format!("{}{}", &original[..start], &original[next..]).replace("\"mcp__thalamus__", "\"")
 }
 
+/// One spend check the gateway made: run, messages' digest, and the lease's credential and
+/// account when it had one.
+type SpendCheck = (String, String, Option<(String, String)>);
+
 #[derive(Default)]
 struct Sessions {
     idle: std::sync::atomic::AtomicBool,
@@ -159,6 +163,16 @@ struct Sessions {
     mid_run_surface: Mutex<Option<Rendering>>,
     /// Every mid-run apply asked: history change, cache expiry, newest message.
     mid_run_asks: Mutex<Vec<(Option<crate::neutral::session::HistoryChange>, bool, String)>>,
+    /// What the spending limits answer each spend check with, in turn; `Allow` with no
+    /// token once they are used.
+    spend_answers: Mutex<VecDeque<crate::claude_code::spend_gate::Answer>>,
+    /// Every spend check: the run, the messages' digest, and the lease's credential and
+    /// account, if it had one.
+    spend_checks: Mutex<Vec<SpendCheck>>,
+    /// Every main-thread account question that named its step: run and digest.
+    main_steps: Mutex<Vec<(String, String)>>,
+    /// Every session the gateway told the host a spending limit paused.
+    spend_pauses: Mutex<Vec<String>>,
 }
 
 impl Sessions {
@@ -268,6 +282,49 @@ impl GatewaySessions for Sessions {
             .unwrap()
             .push((session_ref.to_owned(), request));
         Value::Null
+    }
+
+    async fn main_account_for(
+        &self,
+        session_ref: &str,
+        run_id: &str,
+        messages_digest: &str,
+        provider: &str,
+        model: &str,
+        hold_wait_max_s: u64,
+    ) -> Admission {
+        self.main_steps
+            .lock()
+            .unwrap()
+            .push((run_id.to_owned(), messages_digest.to_owned()));
+        self.account_for(session_ref, provider, model, hold_wait_max_s)
+            .await
+    }
+
+    async fn spend_gate(
+        &self,
+        _session_ref: &str,
+        run_id: &str,
+        messages_digest: &str,
+        lease: Option<crate::claude_code::spend_gate::Lease<'_>>,
+    ) -> crate::claude_code::spend_gate::Answer {
+        self.spend_checks.lock().unwrap().push((
+            run_id.to_owned(),
+            messages_digest.to_owned(),
+            lease.map(|lease| (lease.credential_id.to_owned(), lease.account_id.to_owned())),
+        ));
+        self.spend_answers
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or(crate::claude_code::spend_gate::Answer::Allow { step_token: None })
+    }
+
+    fn spend_paused(&self, session_ref: &str) {
+        self.spend_pauses
+            .lock()
+            .unwrap()
+            .push(session_ref.to_owned());
     }
 
     fn response_finished(&self, session_ref: &str, outcome: &ResponseOutcome) {
@@ -2873,3 +2930,110 @@ mod upstream_tests;
 
 #[path = "vault_upstream_tests.rs"]
 pub(crate) mod vault_upstream_tests;
+
+/// A spending limit a run reached, as the run status samples record one.
+fn spend_limit() -> cortexkit_role_budget::SpendLimitReached {
+    serde_json::from_value(json!({"card_id": "card-a", "limit": {"limit_nanos": 80000,
+        "period": "month", "resets_at_ms": 2000000, "scope": "overall",
+        "spent_nanos": 80000}}))
+    .unwrap()
+}
+
+/// A main-thread step names its run and its messages' digest when it asks for an account,
+/// and is checked against the spending limits on the lease that sends it. The step's token
+/// goes on its billing report.
+#[tokio::test]
+async fn a_step_the_spending_limits_allow_goes_out_with_its_token_on_the_billing_report() {
+    use crate::claude_code::spend_gate::{messages_digest, Answer};
+    let rig = rig().await;
+    let main = &main_requests()[0];
+    let digest = messages_digest(&serde_json::from_str::<Value>(&main.body).unwrap()["messages"]);
+    rig.sessions.answer([chosen("acct-1", ONE)]);
+    rig.sessions
+        .spend_answers
+        .lock()
+        .unwrap()
+        .push_back(Answer::Allow {
+            step_token: Some("tok-1".into()),
+        });
+    assert_eq!(rig.send_captured(main, |_| {}).await.status, StatusCode::OK);
+    assert_eq!(rig.received(), 1);
+    let run = rig.sessions.run.load(Ordering::SeqCst).to_string();
+    assert_eq!(
+        *rig.sessions.main_steps.lock().unwrap(),
+        [(run.clone(), digest.clone())]
+    );
+    assert_eq!(
+        *rig.sessions.spend_checks.lock().unwrap(),
+        [(run, digest, Some((ONE.to_owned(), "acct-1".to_owned())))]
+    );
+    let billed = eventually(|| rig.sessions.billing_reports().pop()).await;
+    assert_eq!(billed["step_token"], "tok-1", "{billed}");
+    assert!(rig.sessions.spend_pauses.lock().unwrap().is_empty());
+}
+
+/// A step a spending limit pauses, or whose run already ended, is neither sent nor billed,
+/// and Claude Code is told not to retry it. A pause also has the host stop the process.
+#[tokio::test]
+async fn a_step_the_spending_limits_stop_is_neither_sent_nor_billed() {
+    use crate::claude_code::spend_gate::Answer;
+    for (answer, words, pauses) in [
+        (
+            Answer::Pause {
+                spend_limit: spend_limit(),
+            },
+            "spend_limit:",
+            1,
+        ),
+        (Answer::Stop, "run_ended:", 0),
+    ] {
+        let rig = rig().await;
+        rig.sessions.answer([chosen("acct-1", ONE)]);
+        rig.sessions.spend_answers.lock().unwrap().push_back(answer);
+        let refused = rig.send_captured(&main_requests()[0], |_| {}).await;
+        assert_eq!(refused.status, StatusCode::FORBIDDEN);
+        assert!(String::from_utf8_lossy(&refused.body).contains(words));
+        assert_eq!(rig.received(), 0);
+        assert_eq!(rig.sessions.spend_pauses.lock().unwrap().len(), pauses);
+        // Stopped at the last check, on the lease that would have sent it.
+        assert!(rig.sessions.spend_checks.lock().unwrap()[0].2.is_some());
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(rig.sessions.billing_reports().is_empty());
+    }
+}
+
+/// A step that got no account still asks the spending limits, with no lease: a run paused
+/// at a limit is answered as paused, not as the account refusal.
+#[tokio::test]
+async fn a_step_with_no_account_is_answered_as_paused_when_its_run_is() {
+    use crate::claude_code::spend_gate::Answer;
+    let paused = rig().await;
+    paused
+        .sessions
+        .answer([Admission::Refused("account_limit_exhausted".into())]);
+    paused
+        .sessions
+        .spend_answers
+        .lock()
+        .unwrap()
+        .push_back(Answer::Pause {
+            spend_limit: spend_limit(),
+        });
+    let refused = paused.send_captured(&main_requests()[0], |_| {}).await;
+    assert!(String::from_utf8_lossy(&refused.body).contains("spend_limit:"));
+    let checks = paused.sessions.spend_checks.lock().unwrap().clone();
+    assert_eq!(checks.len(), 1);
+    assert_eq!(checks[0].2, None);
+    assert_eq!(paused.received(), 0);
+
+    // With no pause stored, the account refusal stands.
+    let refused_only = rig().await;
+    refused_only
+        .sessions
+        .answer([Admission::Refused("account_limit_exhausted".into())]);
+    let refused = refused_only
+        .send_captured(&main_requests()[0], |_| {})
+        .await;
+    assert!(!String::from_utf8_lossy(&refused.body).contains("spend_limit:"));
+    assert_eq!(refused_only.sessions.spend_checks.lock().unwrap().len(), 1);
+}
