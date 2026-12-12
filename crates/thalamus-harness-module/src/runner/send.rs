@@ -672,9 +672,18 @@ pub(super) const OPERATOR_FAULTS: &[&str] = &[
 /// Map a host's launch refusal onto the role's codes. A host's own code never reaches the
 /// caller as the refusal's code: an operator fault is `host_unavailable`, which callers
 /// don't retry, and any other failure, including a code this runner doesn't know, is
-/// `transient`, which they do (llm-runner §9.5.1). Either way `detail.host_error` names
-/// the host's code.
-fn launch_refusal(reply: Value, offered: &[(String, Vec<String>)]) -> Refusal {
+/// `transient`, which they do (llm-runner §9.5.1). Unless the host gave a more specific
+/// detail, `detail.host_error` names the host's code.
+pub(super) fn launch_refusal(reply: Value, offered: &[(String, Vec<String>)]) -> Refusal {
+    if crate::opencode2::machine_config::is_refusal(&reply) {
+        return Refusal::new(
+            errors::HOST_UNAVAILABLE,
+            reply["message"]
+                .as_str()
+                .expect("machine configuration refusal has a message"),
+            Some(reply["detail"].clone()),
+        );
+    }
     let error = reply["error"].as_str().unwrap_or_default().to_owned();
     let with_host_message = |summary: &str| match reply["message"].as_str() {
         Some(message) if !message.trim().is_empty() => format!("{summary}: {message}"),
@@ -722,7 +731,7 @@ fn launch_refusal(reply: Value, offered: &[(String, Vec<String>)]) -> Refusal {
             Some(json!({"field": "model"})),
         ),
         "unsupported_model" => super::head_selection::send_model_refusal(),
-        "models_unknown" => super::head_selection::models_unknown(host::ModelsUnknown),
+        "models_unknown" => super::head_selection::models_unknown(host::ModelsUnknown::Unavailable),
         code if OPERATOR_FAULTS.contains(&code) => Refusal::new(
             errors::HOST_UNAVAILABLE,
             &with_host_message("the host can't start sessions until an operator fixes it"),

@@ -201,6 +201,118 @@ fn hit(trace: &[String], method: &str, native: &str, suffix: &str) -> bool {
 }
 
 #[tokio::test]
+async fn opencode2_send_refuses_a_machine_configuration_before_launch() {
+    let mut rig = Rig::new(false);
+    rig.runner = runner(&rig);
+    let system = rig.root.join("opencode");
+    rig.host
+        .seams
+        .machine_config
+        .set(machine_config::Paths::under(&rig.root))
+        .ok()
+        .unwrap();
+    let server = serve(&rig.host, MODEL).await;
+    std::fs::create_dir(&system).unwrap();
+    std::fs::write(system.join("opencode.json"), b"not parsed").unwrap();
+
+    let binding = binding(&rig, "ses_machine_config", ScopeKind::Head);
+    let error = send(&rig, &binding, "first", true)
+        .await
+        .expect_err("session.send must refuse before contacting the OpenCode server");
+    assert_eq!(error.code, "host_unavailable", "{error:?}");
+    assert_eq!(
+        error.detail,
+        Some(json!({"reason":"machine_opencode_config", "path":system.to_string_lossy()}))
+    );
+    assert!(
+        error
+            .message
+            .contains("Machine-wide OpenCode configuration is present"),
+        "{error:?}"
+    );
+    assert!(
+        error.message.contains("Thalamus won't run OpenCode chats"),
+        "{error:?}"
+    );
+    assert!(
+        error.message.contains(system.to_string_lossy().as_ref()),
+        "{error:?}"
+    );
+    assert!(asked(&server).is_empty());
+
+    let health = rig.host.module.health.get().unwrap();
+    health.storage(None);
+    health.connected(true);
+    let (status, reason, _) = health.report();
+    assert_eq!(status, subc_protocol::session::HealthStatus::Degraded);
+    assert_eq!(
+        reason.unwrap(),
+        format!("machine_opencode_config: {}", system.display())
+    );
+}
+
+#[tokio::test]
+#[cfg(unix)]
+async fn opencode2_existing_send_is_recorded_and_its_run_names_machine_configuration() {
+    let mut rig = Rig::new(false);
+    rig.runner = runner(&rig);
+    let system = rig.root.join("opencode");
+    rig.host
+        .seams
+        .machine_config
+        .set(machine_config::Paths::under(&rig.root))
+        .ok()
+        .unwrap();
+    let server = serve(&rig.host, MODEL).await;
+    let binding = binding(&rig, "ses_later_machine_config", ScopeKind::Head);
+    std::fs::create_dir(&system).unwrap();
+    call(
+        &rig,
+        &binding,
+        "harness.host_start",
+        json!({
+            "send_id":"open", "plan":plan(), "model":{"provider":"anthropic", "model":MODEL}
+        }),
+    )
+    .await
+    .unwrap();
+    asked(&server);
+    // The stand-in doesn't retain a holder, so its next reach goes through the launch path.
+    std::fs::write(system.join("opencode.json"), b"not parsed").unwrap();
+
+    let sent = send(&rig, &binding, "later", false).await.unwrap();
+    let reference = binding.session_ref().unwrap();
+    let run_id = sent["run_id"].as_str().unwrap();
+    let send_id = rig
+        .runner
+        .store_for_test()
+        .read(&reference, |tx| {
+            Ok(tx.run::<RunRecord>(run_id)?.unwrap().send_id)
+        })
+        .unwrap();
+    // The existing host-unavailable wait still applies to already accepted sends.
+    rig.runner
+        .age_host_wait_for_test(&reference, &send_id, 5 * 60 * 1000);
+    rig.runner.observe_for_test(&reference).await;
+    let run = call(
+        &rig,
+        &binding,
+        "run.status",
+        json!({"run_id":sent["run_id"]}),
+    )
+    .await
+    .unwrap();
+    assert_eq!(run["state"], "error", "{run}");
+    assert_eq!(run["error"]["class"], "host_unavailable", "{run}");
+    assert_eq!(
+        run["error"]["detail"],
+        json!({"reason":"machine_opencode_config", "path":system.to_string_lossy()})
+    );
+    assert_eq!(run["error"]["message"], format!("Machine-wide OpenCode configuration is present at {}. Thalamus won't run OpenCode chats while it is present.", system.display()));
+    assert!(asked(&server).is_empty());
+}
+
+#[tokio::test]
 async fn only_new_opencode2_sessions_refuse_a_missing_project_root() {
     let mut rig = Rig::new(false);
     rig.runner = runner(&rig);

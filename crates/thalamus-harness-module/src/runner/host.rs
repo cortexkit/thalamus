@@ -393,8 +393,12 @@ pub enum ExportError {
 /// models it may select from something that isn't up at the moment, such as a Pi that
 /// hasn't attached since the module started. A model check then gets a retryable
 /// refusal, never "unsupported model", because asking again shortly gets the real answer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ModelsUnknown;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ModelsUnknown {
+    Unavailable,
+    /// The catalog needs a host, but an operator must fix its launch configuration.
+    LaunchRefused(Value),
+}
 
 pub type ProjectRootCheck<'a> =
     std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), Value>> + Send + 'a>>;
@@ -1069,6 +1073,11 @@ pub trait Host: std::any::Any + Send + Sync {
     /// runner stores the deadline, so losing this evidence on restart does not reset
     /// the wait; the first failed start attempt records the evidence again.
     fn unavailable_cause(&self, _key: &str, _session: &SessionId) -> Option<&'static str> {
+        None
+    }
+    /// The message and detail of a launch refused by the host. Read only to explain
+    /// an undelivered run; it must not start or contact the host.
+    fn launch_block(&self) -> Option<(String, Value)> {
         None
     }
     async fn prepare_ids(

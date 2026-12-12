@@ -198,6 +198,7 @@ impl Runner {
                 })
                 .map(|send| send.send_id.clone());
             let describe = self.delivery_describe(&session.harness);
+            let launch_block = std::cell::OnceCell::new();
             let mut notices = Vec::new();
             for send in &mut sends {
                 if send.lineage != session.lineage
@@ -292,6 +293,20 @@ impl Runner {
                     &mut events,
                     &mut changed,
                 );
+                if let Some((message, detail)) = launch_block.get_or_init(|| {
+                    self.host_for(&session)
+                        .ok()
+                        .and_then(|host| host.launch_block())
+                }) {
+                    // The run still ends as host_unavailable; name the launch refusal
+                    // rather than the generic unavailability of the stopped server.
+                    for run in runs.iter_mut().filter(|run| changed.contains(&run.run_id)) {
+                        if let Some(error) = &mut run.error {
+                            error["message"] = json!(message);
+                            error["detail"] = detail.clone();
+                        }
+                    }
+                }
                 tx.put_send(&send.send_id, send)?;
                 for run in runs.iter().filter(|run| changed.contains(&run.run_id)) {
                     tx.put_run_state(&run.run_id, run)?;

@@ -308,8 +308,19 @@ impl Opencode2Host {
                 .map(|p| p.display().to_string())
                 .collect::<Vec<_>>()
                 .join(", ");
-            let reason = format!("OpenCode 2 sign-in plugin update ({plugins}) failed: {error}");
-            tracing::warn!(target: "opencode2", %reason, "keeping the shared server after its sign-in plugin update failed");
+            let blocked = serde_json::from_str::<Value>(&error)
+                .ok()
+                .filter(machine_config::is_refusal);
+            let explanation = blocked
+                .as_ref()
+                .and_then(|refusal| refusal["message"].as_str())
+                .unwrap_or(&error);
+            let reason =
+                format!("OpenCode 2 sign-in plugin update ({plugins}) failed: {explanation}");
+            // A refused trial launch already warned with the configuration path.
+            if blocked.is_none() {
+                tracing::warn!(target: "opencode2", %reason, "keeping the shared server after its sign-in plugin update failed");
+            }
             *self.auth_plugin_failure.lock().unwrap() = Some(reason);
         }
     }
@@ -337,6 +348,10 @@ impl Opencode2Host {
         // The test server's holder is discarded with it, so its secret stays in this
         // process ([`crate::module_secrets::Secrets::in_memory`]), never in Claustrum.
         test.set_secrets(crate::module_secrets::Secrets::in_memory());
+        #[cfg(test)]
+        if let Some(paths) = self.seams.machine_config.get() {
+            let _ = test.seams.machine_config.set(paths.clone());
+        }
         let mut server = None;
         let started = test.launch(&mut server, 1).await;
         let result = match started {

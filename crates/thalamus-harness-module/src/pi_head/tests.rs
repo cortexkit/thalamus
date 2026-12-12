@@ -1324,7 +1324,7 @@ async fn a_model_route_comes_from_the_models_pi_lists_in_the_sessions_folder() {
         f.host
             .model_route(&named("other-model"), "/elsewhere")
             .await,
-        Err(crate::runner::host::ModelsUnknown)
+        Err(crate::runner::host::ModelsUnknown::Unavailable)
     );
     // While the head's Pi starts again, its last list answers.
     f.host.release_pi(LAUNCH);

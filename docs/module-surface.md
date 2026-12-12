@@ -671,6 +671,12 @@ The `llm-runner/v1` ops are served on session-bound routes beside it (see
 the routes a session's compaction provider opens. Any other method is refused as
 `invalid_request`.
 
+If an OpenCode 2 server needs to start and machine-wide OpenCode configuration is present,
+`session.send` for a new session and `harness.host_start` refuse with `host_unavailable`.
+The detail contains `reason: "machine_opencode_config"` and the `path` to the nonempty
+system directory or macOS managed preferences file. A send to an existing session is
+still recorded. If its run cannot start for this reason, the run error also names the
+path. Already-running servers are unaffected.
 
 ## 5. Health
 
@@ -684,6 +690,12 @@ Most report `{ready, reason}`.
 The aggregate detail uses a separate priority: a settings error comes first, and
 step refusals come last. An unavailable vault relay is reported with
 `components.vault_relay.ready: false` but does not by itself degrade health.
+
+An OpenCode 2 server launch blocked by machine-wide configuration makes health
+`Degraded`. Its `metrics.host_errors.opencode2` entry names `machine_opencode_config`
+and the path; a later successful launch clears that server's error. Thalamus also refuses
+to launch if it cannot check the machine-wide configuration locations. Pi and Claude Code
+do not use these locations.
 
 If the module has not reached the bus for at least 60 seconds, health is
 `Degraded` with reason `bus_unreachable`. The module keeps serving. The first

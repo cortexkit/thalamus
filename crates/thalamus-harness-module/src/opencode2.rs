@@ -51,6 +51,7 @@ pub mod driver;
 pub mod endpoint;
 mod fetch_budget;
 mod loader;
+pub(crate) mod machine_config;
 mod prompt;
 #[cfg(test)]
 mod prompt_tests;
@@ -530,6 +531,7 @@ struct TestSeams {
     >,
     #[allow(clippy::type_complexity)]
     launch: OnceLock<Box<dyn Fn() -> Result<Arc<Client>, Value> + Send + Sync>>,
+    machine_config: OnceLock<machine_config::Paths>,
     /// Capture the exact spec before a holder is started.
     launch_spec: OnceLock<Mutex<Option<thalamus_holder::LaunchSpec>>>,
     /// How many times a caller started waiting for another caller's ending.
@@ -730,8 +732,10 @@ async fn watch(host: std::sync::Weak<Opencode2Host>) {
                         } else {
                             retry.failed(tokio::time::Instant::now(), &watch)
                         };
-                        tracing::warn!(target: "opencode2", %error, retry_s = wait.as_secs_f64(),
-                            "the OpenCode 2 server isn't reachable; trying again later");
+                        if !machine_config::is_refusal(&error) {
+                            tracing::warn!(target: "opencode2", %error, retry_s = wait.as_secs_f64(),
+                                "the OpenCode 2 server isn't reachable; trying again later");
+                        }
                     }
                 }
                 continue;
@@ -925,6 +929,7 @@ pub struct Opencode2Host {
     /// them; health reads never start a server.
     login_outcomes: Mutex<Arc<[launcher::LoginOutcome]>>,
     auth_plugin_failure: Mutex<Option<String>>,
+    machine_config_block: Mutex<Option<(String, Value)>>,
     /// Whether a server is wanted: set when an operation first asks for one, cleared when
     /// the module shuts it down. Changed only under `server`'s lock. The watcher keeps a
     /// wanted server up ([`watch`]).
@@ -1455,6 +1460,7 @@ impl Opencode2Host {
             catalog_client: tokio::sync::watch::Sender::new(None),
             login_outcomes: Mutex::new(Arc::from([])),
             auth_plugin_failure: Mutex::new(None),
+            machine_config_block: Mutex::new(None),
             wanted: std::sync::atomic::AtomicBool::new(false),
             shut_down: std::sync::atomic::AtomicBool::new(false),
             watch: Mutex::new(Watch::default()),
@@ -1509,8 +1515,18 @@ impl Opencode2Host {
         directory: &str,
         provider: &str,
     ) -> Result<(), crate::runner::host::ModelsUnknown> {
+        use crate::runner::host::ModelsUnknown;
+
+        let client = self.client().await.map_err(|error| {
+            if machine_config::is_refusal(&error) {
+                ModelsUnknown::LaunchRefused(error)
+            } else {
+                tracing::warn!(target: "opencode2", %directory, %provider, %error,
+                    "the server's model list couldn't be read");
+                ModelsUnknown::Unavailable
+            }
+        })?;
         let read = async {
-            let client = self.client().await.map_err(|error| error.to_string())?;
             let settings = self.catalog_settings()?;
             let plugins = settings["plugin"]
                 .as_array()
@@ -1527,7 +1543,7 @@ impl Opencode2Host {
         let models = read.await.map_err(|error| {
             tracing::warn!(target: "opencode2", %directory, %provider, %error,
                 "the server's model list couldn't be read");
-            crate::runner::host::ModelsUnknown
+            ModelsUnknown::Unavailable
         })?;
         let mut limits = self.limits.lock().unwrap();
         let mut inputs = self.inputs.lock().unwrap();
@@ -2664,6 +2680,7 @@ impl Opencode2Host {
         *self.adoption.lock().unwrap() = Adoption::Attached;
         // This attachment has answered a readiness probe. A complaint about the
         // previous attachment's unanswered probes no longer describes this server.
+        *self.machine_config_block.lock().unwrap() = None;
         self.health_for(None);
         if let Some(runner) = self
             .runner
@@ -2697,6 +2714,7 @@ impl Opencode2Host {
         server: &mut Option<Server>,
         generation: u64,
     ) -> Result<Arc<Client>, Value> {
+        self.check_machine_config()?;
         self.loader.reset();
         #[cfg(test)]
         if let Some(seam) = self.seams.launch.get() {
@@ -2808,6 +2826,8 @@ impl Opencode2Host {
             ));
         }
         let image = crate::holder_launch::image().map_err(|error| unavailable(&error))?;
+        // Preparation may spend time running sign-ins. Check again before starting the holder.
+        self.check_machine_config()?;
         let launched = self
             .secrets()?
             .launch_with_relay(
@@ -3990,6 +4010,10 @@ impl Host for Opencode2Host {
         request: DeliveryRequest,
     ) -> Result<Receipt, crate::runner::host::HandoverError> {
         self.ready_handover(key, request).await
+    }
+
+    fn launch_block(&self) -> Option<(String, Value)> {
+        self.machine_config_block.lock().unwrap().clone()
     }
 
     fn restart_waits_for_step(&self) -> bool {

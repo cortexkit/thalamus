@@ -161,7 +161,10 @@ async fn a_provider_that_never_registers_leaves_the_model_unknown() {
         }
         () = expire => route.await,
     };
-    assert!(matches!(route, Err(ModelsUnknown)), "{route:?}");
+    assert!(
+        matches!(route, Err(ModelsUnknown::Unavailable)),
+        "{route:?}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

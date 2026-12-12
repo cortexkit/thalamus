@@ -224,7 +224,12 @@ impl Opencode2Host {
             match self.listed_limits(model, &launch.project_root).await {
                 Ok(Some(_)) => {}
                 Ok(None) => return Err(json!({"error": "unsupported_model"})),
-                Err(_) => return Err(json!({"error": "models_unknown"})),
+                Err(crate::runner::host::ModelsUnknown::LaunchRefused(refusal)) => {
+                    return Err(refusal);
+                }
+                Err(crate::runner::host::ModelsUnknown::Unavailable) => {
+                    return Err(json!({"error": "models_unknown"}));
+                }
             }
         }
         Ok(())
@@ -383,6 +388,8 @@ pub(super) async fn start(
 
 async fn reach_on_start(host: &Opencode2Host) {
     if let Err(error) = host.start_server().await {
-        tracing::warn!(target: "opencode2", %error, "the OpenCode 2 server isn't reachable; reads of its sessions are refused until it is");
+        if !machine_config::is_refusal(&error) {
+            tracing::warn!(target: "opencode2", %error, "the OpenCode 2 server isn't reachable; reads of its sessions are refused until it is");
+        }
     }
 }

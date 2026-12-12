@@ -160,6 +160,11 @@ token. The log copier's `secrets_never_reach_the_log` test checks the password a
 authorization form. Other credentials and conversation content the host prints can
 remain in the log; review it before sharing it.
 
+OpenCode can still load machine-wide settings even with project configuration disabled.
+Thalamus refuses to launch a new OpenCode 2 server if its system configuration directory
+contains any entries or a macOS managed OpenCode preferences file exists. It reports the
+path without reading the configuration. This check does not stop servers already running.
+
 Unattended OpenCode sign-ins discard both output streams. The module logs and reports
 fixed failure reasons, not command output that could include the vault relay bearer or
 another credential. Launch-facts sidecars keep digests of the environment, provider and

@@ -250,7 +250,10 @@ pub(crate) fn plan_refusal(problem: PlanModelProblem) -> Refusal {
 
 /// The refusal while the host can't yet say which models it can select: retryable, so
 /// the caller asks again once the host knows (a Pi head's Pi has attached, say).
-pub(crate) fn models_unknown(_: super::host::ModelsUnknown) -> Refusal {
+pub(crate) fn models_unknown(error: super::host::ModelsUnknown) -> Refusal {
+    if let super::host::ModelsUnknown::LaunchRefused(reply) = error {
+        return super::send::launch_refusal(reply, &[]);
+    }
     Refusal::new(
         errors::TRANSIENT,
         "the host can't say yet which models it can select; ask again shortly",
@@ -333,7 +336,7 @@ mod tests {
     /// unsupported model, so core asks again instead of dropping its plan change.
     #[test]
     fn a_host_that_cant_say_yet_refuses_retryably() {
-        let refused = models_unknown(crate::runner::host::ModelsUnknown);
+        let refused = models_unknown(crate::runner::host::ModelsUnknown::Unavailable);
         assert_eq!(refused.code, errors::TRANSIENT, "{refused:?}");
         assert_ne!(refused.code, errors::INVALID_PARAMS);
     }

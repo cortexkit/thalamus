@@ -3273,7 +3273,7 @@ impl Host for PiHeadHost {
         // No Pi there answered: the last list read answers, if there is one.
         match self.models.lock().unwrap().get(directory) {
             Some(models) => Ok(named(models)),
-            None => Err(ModelsUnknown),
+            None => Err(ModelsUnknown::Unavailable),
         }
     }
 
