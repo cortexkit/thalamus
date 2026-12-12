@@ -288,6 +288,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module pi_hosted::tests::real::shared_groups::real_pi_shared_groups_turn_directives_reads_wake_from_completed_text",
     "thalamus-harness-module pi_hosted::tests::real::on_demand::run_limits::real_pi_run_limits_stop_before_dispatch",
     "thalamus-harness-module pi_hosted::tests::real::on_demand::run_limits::real_pi_run_limits_cap_every_anthropic_request",
+    "thalamus-harness-module pi_hosted::tests::real::on_demand::run_limits::real_pi_tool_repetition_guidance_reaches_the_model",
     "thalamus-harness-module pi_hosted::tests::real::on_demand::run_limits::real_pi_run_limits_end_a_cut_answer_without_continuing",
     "thalamus-harness-module pi_hosted::tests::real::on_demand::run_limits::real_pi_cut_call_continues_and_three_cut_steps_end_run",
     "thalamus-harness-module pi_hosted::tests::real::on_demand::run_limits::real_pi_run_limits_allow_a_final_submit_and_skip_both_siblings",
@@ -602,6 +603,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_opencode2_real::tool_versions::real_opencode2_tool_versions",
     "thalamus-harness-module runner::tests_opencode2_real::structured_output::real_opencode2_structured_output_freezes_tools_and_records_the_submit_lane",
     "thalamus-harness-module runner::tests_opencode2_real::structured_output::real_opencode2_provider_step_pair",
+    "thalamus-harness-module runner::tests_opencode2_real::structured_output::real_opencode2_tool_repetition_guidance_reaches_the_model",
     # Each tag a user row shows names the row's own text by its place in the contract's
     # OpenCode 2 projection (skill text first, then the row's text, then files), for
     # prompts the runner sends and for a person's messages sent through the apps.
@@ -1085,6 +1087,7 @@ LOCAL_HOST_BINARY = {
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_ends_a_run_cut_at_its_output_cap_without_going_on",
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_ends_a_run_its_context_guard_refuses_as_context_overflow",
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_refuses_a_tool_use_id_a_later_step_uses_again",
+    "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_tool_repetition_guidance_reaches_the_model",
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_reports_reasoning_tokens_only_when_the_provider_did",
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_runs_a_plan_with_no_system_text",
     # Each run's model and effort (head selection): set by the mod's turn.step hook from

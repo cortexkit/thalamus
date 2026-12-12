@@ -3521,24 +3521,56 @@ mod tests {
 
     #[tokio::test]
     async fn tool_loop_refuses_the_twentieth_call_before_provider_dispatch() {
+        let result = check_tool_loop(true).await;
+        output_limit_sample("run-result-tool-loop.json", &result);
+    }
+
+    #[tokio::test]
+    async fn tool_loop_unkeyed_answers_carry_guidance_until_the_twentieth_call() {
+        check_tool_loop(false).await;
+    }
+
+    async fn check_tool_loop(keyed: bool) -> Value {
         let f = request_fixture(json!({})).await;
         let endpoint = endpoint_for(&f);
         let reference = owner().session_ref().unwrap();
         let run = f.runner.active_run_id(&reference).unwrap();
         for i in 1..=20 {
             let id = format!("loop-{i}");
+            let key = format!("step-{i}/{id}");
+            let mut request = json!({"session_id":f.host.only(),"request_id":uuid::Uuid::new_v4(),
+                "call_id":id,"tool":"bash","args":{"command":"true"}});
+            if keyed {
+                request["call_key"] = json!(key);
+            }
             let (status, reply) = endpoint
-                .exchange(
-                    endpoint.token(),
-                    TOOLS_EXECUTE,
-                    json!({"session_id":f.host.only(),"request_id":uuid::Uuid::new_v4(),
-                    "call_id":id,"call_key":format!("step-{i}/{id}"),"tool":"bash",
-                    "args":{"command":"true"}}),
-                )
+                .exchange(endpoint.token(), TOOLS_EXECUTE, request.clone())
                 .await;
             assert_eq!(status, StatusCode::OK, "{reply}");
             if i < 20 {
-                assert_eq!(reply["result"]["outcome"], "completed", "{i}: {reply}");
+                let mut expected = json!({"outcome":"completed","result":{"content":[{"type":"text","text":"RAN"}]}});
+                if i >= 3 {
+                    expected["result"]["content"].as_array_mut().unwrap().push(json!({"type":"text","text":
+                        "\n\nTool repetition guidance: You called `bash` with the same arguments 3 times in a row. Repeating it is unlikely to help. Change your approach: use different arguments or another tool, or answer with what you have."}));
+                }
+                assert_eq!(reply["result"], expected, "call {i}: {reply}");
+                if keyed {
+                    let record = f
+                        .runner
+                        .tool_call_record(&reference, &key)
+                        .unwrap()
+                        .unwrap();
+                    assert_eq!(record.outcome.as_ref(), Some(&expected));
+                    if i == 3 {
+                        // A new endpoint has no in-memory answer or repetition streak.
+                        let replay = endpoint_for(&f);
+                        let (status, reply) = replay
+                            .exchange(replay.token(), TOOLS_EXECUTE, request)
+                            .await;
+                        assert_eq!(status, StatusCode::OK, "{reply}");
+                        assert_eq!(reply["result"], expected, "replayed answer: {reply}");
+                    }
+                }
             } else {
                 assert_eq!(reply["reason"], "not_executed", "{reply}");
                 assert_eq!(reply["step_asks"], "tool_loop", "{reply}");
@@ -3565,7 +3597,8 @@ mod tests {
         assert_eq!(result["state"], "error", "{result}");
         assert_eq!(result["error"]["class"], "permanent", "{result}");
         assert_eq!(result["error"]["provider_code"], "tool_loop", "{result}");
-        output_limit_sample("run-result-tool-loop.json", &result);
+        assert_eq!(result["error"]["message"], "The same tool call returned the same result 19 times in a row; the next call was not run.");
+        result
     }
 
     #[tokio::test]

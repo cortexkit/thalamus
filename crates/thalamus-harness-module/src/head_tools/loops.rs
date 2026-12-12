@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 
 pub(crate) const NEVER_EXECUTED: &str = "not_executed";
 const LIMIT: u8 = 20;
+const GUIDE_AT: u8 = 3;
 
 #[derive(Default)]
 pub(super) struct ToolLoops(Mutex<BTreeMap<String, RunStreak>>);
@@ -43,7 +44,7 @@ pub(super) struct Ticket {
 }
 
 impl Ticket {
-    pub(super) fn answered(mut self, result: Option<&Value>) {
+    pub(super) fn answered(mut self, result: &mut Value) {
         let call = self.call.take().expect("an unanswered ticket");
         let mut streak = self.streak.lock().unwrap();
         let serial = !streak.overlap;
@@ -51,10 +52,7 @@ impl Ticket {
         if !serial {
             return;
         }
-        let Some(result) = result else {
-            streak.previous = None;
-            return;
-        };
+        // The guidance is for the model, not part of the provider's answer identity.
         let answer =
             Sha256::digest(serde_json::to_vec(result).expect("tool result is JSON")).into();
         let count = streak.previous.as_ref().map_or(1, |previous| {
@@ -64,12 +62,46 @@ impl Ticket {
                 1
             }
         });
+        if count >= GUIDE_AT {
+            add_guidance(result, &call.name);
+        }
         streak.previous = Some(ResultCount {
             call,
             step: self.step.take(),
             answer,
             count,
         });
+    }
+}
+
+fn add_guidance(outcome: &mut Value, tool: &str) {
+    let guidance = || {
+        format!(
+            "\n\nTool repetition guidance: You called `{tool}` with the same arguments 3 times in a row. \
+             Repeating it is unlikely to help. Change your approach: use different arguments or another tool, \
+             or answer with what you have."
+        )
+    };
+    let append = |text: &mut Value| {
+        let mut noted = text.as_str().expect("the result has text").to_owned();
+        noted.push_str(&guidance());
+        *text = Value::String(noted);
+    };
+    match outcome["outcome"].as_str() {
+        Some("completed") => {
+            let result = &mut outcome["result"];
+            if result.is_string() {
+                append(result);
+            } else if result["output"].is_string() {
+                append(&mut result["output"]);
+            } else if let Some(parts) = result.get_mut("content").and_then(Value::as_array_mut) {
+                parts.push(json!({"type":"text", "text":guidance()}));
+            }
+        }
+        // Hosts render the provider error's message, but may replace infrastructure
+        // messages. Other results have no text slot to append to without changing shape.
+        Some("provider_error") if outcome["message"].is_string() => append(&mut outcome["message"]),
+        _ => {}
     }
 }
 
@@ -189,6 +221,71 @@ mod tests {
         loops.admit("session", Some("run"), Some(step), call(args))
     }
 
+    const NOTE: &str = "\n\nTool repetition guidance: You called `poll` with the same arguments 3 times in a row. Repeating it is unlikely to help. Change your approach: use different arguments or another tool, or answer with what you have.";
+
+    #[test]
+    fn tool_loop_guidance_starts_on_the_third_result_and_survives_until_stop() {
+        let loops = ToolLoops::default();
+        for n in 1..20 {
+            let mut answer = json!({"outcome":"completed","result":"same"});
+            start(&loops, &n.to_string(), json!({"a":1,"b":2}))
+                .unwrap()
+                .unwrap()
+                .answered(&mut answer);
+            let expected = if n < 3 {
+                "same".into()
+            } else {
+                format!("same{NOTE}")
+            };
+            assert_eq!(answer["result"], expected, "call {n}");
+        }
+        assert!(start(&loops, "20", json!({"b":2,"a":1})).is_err());
+    }
+
+    #[test]
+    fn tool_loop_guidance_resumes_at_three_after_a_different_call_or_result() {
+        let loops = ToolLoops::default();
+        for (group, (args, text)) in [(1, "same"), (2, "same"), (2, "changed")]
+            .into_iter()
+            .enumerate()
+        {
+            for n in 1..=3 {
+                let mut answer = json!({"outcome":"completed","result":{"output":text}});
+                start(&loops, &format!("{group}/{n}"), json!({"a":args}))
+                    .unwrap()
+                    .unwrap()
+                    .answered(&mut answer);
+                assert_eq!(
+                    answer["result"]["output"],
+                    format!("{text}{}", if n < 3 { "" } else { NOTE })
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn tool_loop_guidance_keeps_error_and_unrendered_shapes() {
+        let mut error =
+            json!({"outcome":"provider_error","message":"refused","code":"denied","detail":{}});
+        add_guidance(&mut error, "poll");
+        assert_eq!(
+            error,
+            json!({"outcome":"provider_error","message":format!("refused{NOTE}"),"code":"denied","detail":{}})
+        );
+
+        let loops = ToolLoops::default();
+        let raw = json!({"outcome":"completed","result":{"ok":true}});
+        for n in 1..20 {
+            let mut answer = raw.clone();
+            start(&loops, &n.to_string(), json!({}))
+                .unwrap()
+                .unwrap()
+                .answered(&mut answer);
+            assert_eq!(answer.to_string(), raw.to_string());
+        }
+        assert!(start(&loops, "20", json!({})).is_err());
+    }
+
     #[test]
     fn tool_loop_a_different_result_resets_the_streak() {
         let loops = ToolLoops::default();
@@ -196,13 +293,13 @@ mod tests {
             start(&loops, &n.to_string(), json!({"a":1,"b":2}))
                 .unwrap()
                 .unwrap()
-                .answered(Some(&json!("first")));
+                .answered(&mut json!("first"));
         }
         for n in 18..37 {
             start(&loops, &n.to_string(), json!({"b":2,"a":1}))
                 .unwrap()
                 .unwrap()
-                .answered(Some(&json!("changed")));
+                .answered(&mut json!("changed"));
         }
         assert!(start(&loops, "37", json!({"a":1,"b":2})).is_err());
         assert!(loops
@@ -218,21 +315,35 @@ mod tests {
     #[test]
     fn tool_loop_siblings_and_overlaps_do_not_build_a_streak() {
         let loops = ToolLoops::default();
+        let raw = json!({"outcome":"completed","result":"same"});
         for n in 0..18 {
             start(&loops, &n.to_string(), json!({}))
                 .unwrap()
                 .unwrap()
-                .answered(Some(&json!("same")));
+                .answered(&mut raw.clone());
         }
         let first = start(&loops, "18", json!({})).unwrap().unwrap();
         let overlap = start(&loops, "19", json!({})).unwrap().unwrap();
-        overlap.answered(Some(&json!("same")));
-        first.answered(Some(&json!("same")));
+        for ticket in [overlap, first] {
+            let mut answer = raw.clone();
+            ticket.answered(&mut answer);
+            assert_eq!(answer, raw);
+        }
+        for n in ["after-overlap", "20"] {
+            let mut answer = raw.clone();
+            start(&loops, n, json!({}))
+                .unwrap()
+                .unwrap()
+                .answered(&mut answer);
+            assert_eq!(answer, raw);
+        }
         for _ in 0..25 {
+            let mut answer = raw.clone();
             start(&loops, "20", json!({}))
                 .unwrap()
                 .unwrap()
-                .answered(Some(&json!("same")));
+                .answered(&mut answer);
+            assert_eq!(answer, raw);
         }
         assert!(start(&loops, "21", json!({})).is_ok());
     }

@@ -2364,6 +2364,67 @@ fn calls_reply(
     reply
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs Claude Code 2.1.341 in THALAMUS_CLAUDE_CODE_BIN and python3; loopback stand-in model"]
+async fn real_claude_code_tool_repetition_guidance_reaches_the_model() {
+    let rig = Rig::start("cc-repetition-guidance").await;
+    rig.provider.tool_replies.lock().unwrap().insert(
+        ("prefrontal-core".into(), "echo".into()),
+        json!("Claude repeated result"),
+    );
+    let routed = rig.route_through_gateway().await;
+    let replies = (1..=3).map(|i| {
+        calls_reply(
+            &format!("msg_repetition_{i}"),
+            &[(&format!("toolu_repetition_{i}"), json!({"text":"same"}))],
+        )
+    });
+    routed.answer(replies.chain([named_reply("msg_repetition_done", "Done.")]));
+    let binding = rig.binding("cc-repetition-guidance");
+    let run = rig
+        .start_run(
+            &binding,
+            json!({"prompt":"REPETITION_GUIDANCE_PROBE", "send_id":"repeat",
+        "model":model(), "plan":plan()}),
+        )
+        .await;
+    let status = settle(&rig.runner, &binding, &run, 120).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let requests = main_requests(&routed, "REPETITION_GUIDANCE_PROBE");
+    let results = requests
+        .iter()
+        .rev()
+        .map(|request| {
+            request["messages"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .flat_map(|m| m["content"].as_array().into_iter().flatten())
+                .filter(|b| b["type"] == "tool_result")
+                .collect::<Vec<_>>()
+        })
+        .find(|results| {
+            results
+                .iter()
+                .any(|b| b["tool_use_id"] == "toolu_repetition_3")
+        })
+        .unwrap_or_else(|| panic!("no request carried the third result: {requests:?}"));
+    for i in 1..=3 {
+        let id = format!("toolu_repetition_{i}");
+        let result = results.iter().find(|b| b["tool_use_id"] == id).unwrap();
+        let content = result["content"].to_string();
+        assert!(content.contains("Claude repeated result"), "{result}");
+        assert_eq!(
+            content.contains("Tool repetition guidance: You called `echo`"),
+            i == 3,
+            "{result}"
+        );
+        if i == 3 {
+            println!("CLAUDE_CODE_REPETITION_REQUEST {result}");
+        }
+    }
+}
+
 /// Kit case `run_tool_calls_listed_in_dispatch_order`, as far as Claude Code 2.1.318
 /// allows it: the run's first step calls `echo` twice, and its second step calls it again
 /// under the first call's `tool_use` id, with other arguments. Claude Code sends that

@@ -698,12 +698,12 @@ impl HeadTools {
             if matches!(outcome, Outcome::Cancelled) {
                 runner.plan_call_cancelled(&reference, &key);
             }
-            let result = match outcome {
+            let mut result = match outcome {
                 Outcome::UpgradeCutoff => crate::runner::daemon_upgrade::unknown(),
                 other => json!(other),
             };
             if let Some(ticket) = loop_ticket {
-                ticket.answered(Some(&result));
+                ticket.answered(&mut result);
             }
             // This token belongs to the call, not the host's execute/wait request or
             // the answer kept around in case the host has not collected it yet.

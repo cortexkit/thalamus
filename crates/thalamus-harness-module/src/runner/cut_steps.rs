@@ -180,7 +180,7 @@ fn end(tx: &mut store::Tx<'_>, run: &str, code: &'static str, now: u64) -> rusql
     let message = match code {
         provider_codes::OUTPUT_LIMIT => OUTPUT_LIMIT_MESSAGE,
         provider_codes::TOOL_LOOP => {
-            "The run stopped before repeating the same tool call for the twentieth time."
+            "The same tool call returned the same result 19 times in a row; the next call was not run."
         }
         _ => return Err(rusqlite::Error::InvalidQuery),
     };

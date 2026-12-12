@@ -380,9 +380,21 @@ there is one, and otherwise places the note according to the provider's message-
   no separate end-of-tool marker.
 - **Tool loops.** After 19 consecutive calls of the same tool with identical arguments
   (JSON object member order does not matter) and byte-identical results, the runner
-  stops before dispatching the 20th and ends the run with `tool_loop`. It counts only
-  calls admitted after the previous result was known. Calls in the same batch or
-  calls that overlap do not build a streak.
+  stops before dispatching the 20th and ends the run with `tool_loop`: “The same tool
+  call returned the same result 19 times in a row; the next call was not run.” It
+  counts only calls admitted after the previous result was known. Calls in the same
+  batch or calls that overlap do not build a streak.
+
+  From the third identical result through the rest of the streak, the model receives
+  `Tool repetition guidance:` in the tool result. It says that the model called the
+  named tool with the same arguments 3 times in a row and advises using different
+  arguments or another tool, or answering with what it has. The runner compares results
+  before adding the note. On OpenCode 2, Pi and Claude Code, the note is appended to
+  a string result, an `output` string, or a provider error message. A `content[]`
+  result gets one extra text part. Fallback JSON and scalar results, outcomes without
+  a message, and infrastructure outcomes such as provider unavailability or an unknown
+  outcome (including a closed provider route) get no note; they still count toward
+  the stop. The streak itself is not restored after a restart.
 - **Uploads** (OpenCode 2). `session.upload_begin`, `_append`, `_status` and `_commit`
   stage a file for a send, verified by size and SHA-256 before it can be sent. A send's
   uploads go into its prompt as OpenCode's inline files, refused by name when the model's

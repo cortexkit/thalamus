@@ -1049,6 +1049,11 @@ impl HeadTools {
                 None
             };
             let mut outcome = outcome_json(&outcome);
+            if let Some(ticket) = loop_ticket {
+                // Include guidance in the outcome itself, so a replay gives the host
+                // the same answer without rebuilding the in-memory streak.
+                ticket.answered(&mut outcome);
+            }
             let settle = if publish_by.is_some() {
                 Runner::settle_shutdown_tool_call
             } else {
@@ -1090,9 +1095,6 @@ impl HeadTools {
             });
             if answer["result"]["outcome"] == "cancelled" {
                 runner.plan_call_cancelled(&sent.reference, &sent.key);
-            }
-            if let Some(ticket) = loop_ticket {
-                ticket.answered(answer.get("result"));
             }
             let _ = settled.send(Some(answer));
             late_ready.notify_one();

@@ -63,6 +63,59 @@ fn assert_no_tool_dispatch(rig: &Rig) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs --features test-support, Pi 1.10.0 in PI_BIN, Node and python3"]
+async fn real_pi_tool_repetition_guidance_reaches_the_model() {
+    let (rig, hosted, owner) = limits_rig().await;
+    open_tests::provider(&rig.f)
+        .tool_replies
+        .lock()
+        .unwrap()
+        .insert(
+            ("aft".into(), "bash".into()),
+            json!({"output":"Pi repeated result"}),
+        );
+    let runner = open_tests::runner(&rig.f);
+    let request = send("REPETITION_GUIDANCE_PROBE", json!({}));
+    let run = open_tests::went_out(&runner, &owner, &request).await["run_id"].clone();
+    let status = ended(&runner, &owner, &run, 30).await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let requests = open_tests::captures(rig.mock.1);
+    let results = requests
+        .iter()
+        .rev()
+        .map(|request| {
+            request["body"]["messages"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .flat_map(|m| m["content"].as_array().into_iter().flatten())
+                .filter(|b| b["type"] == "tool_result")
+                .collect::<Vec<_>>()
+        })
+        .find(|results| {
+            results
+                .iter()
+                .any(|b| b["tool_use_id"] == "toolu_repetition_3")
+        })
+        .unwrap_or_else(|| panic!("no request carried the third result: {requests:?}"));
+    for i in 1..=3 {
+        let id = format!("toolu_repetition_{i}");
+        let result = results.iter().find(|b| b["tool_use_id"] == id).unwrap();
+        let content = result["content"].to_string();
+        assert!(content.contains("Pi repeated result"), "{result}");
+        assert_eq!(
+            content.contains("Tool repetition guidance: You called `bash`"),
+            i == 3,
+            "{result}"
+        );
+        if i == 3 {
+            println!("PI_REPETITION_REQUEST {result}");
+        }
+    }
+    hosted.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs --features test-support, the pinned Pi in PI_BIN, Node and python3"]
 async fn real_pi_run_limits_stop_before_dispatch() {
     let recording = retry_observation::start().await;

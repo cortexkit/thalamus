@@ -291,6 +291,16 @@ class Mock(BaseHTTPRequestHandler):
                             "name": "bash", "arguments": json.dumps({"command": command, "description": "Write a probe marker"})}}]}
                     answer["choices"][0]["finish_reason"] = "tool_calls"
                     break
+        elif "REPETITION_GUIDANCE_PROBE" in text:
+            answered = {m.get("tool_call_id") for m in messages if m.get("role") == "tool"}
+            for i in range(1, 4):
+                call_id = f"call_repetition_{i}"
+                if call_id not in answered:
+                    answer["choices"][0]["message"] = {"role": "assistant", "content": None,
+                        "tool_calls": [{"id": call_id, "type": "function", "function": {"name": "bash",
+                            "arguments": '{"command":"true","description":"Check repetition"}'}}]}
+                    answer["choices"][0]["finish_reason"] = "tool_calls"
+                    break
         elif "TWO_TOOLS" in asked:
             # Two calls in the current turn, followed by an ordinary model answer:
             # the next request must include both tool results.

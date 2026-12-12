@@ -1,6 +1,55 @@
 use super::*;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs OpenCode 2.5.1 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
+async fn real_opencode2_tool_repetition_guidance_reaches_the_model() {
+    let rig = Rig::start("oc2-repetition-guidance").await;
+    rig.provider.tool_replies.lock().unwrap().insert(
+        ("aft".into(), "bash".into()),
+        json!({"content":[{"type":"text","text":"OpenCode repeated result"}]}),
+    );
+    let binding = rig.binding("ses_repetition_guidance");
+    let status = rig
+        .turn(
+            &binding,
+            json!({"prompt":"REPETITION_GUIDANCE_PROBE", "send_id":"repeat",
+            "model":model(), "plan":plan(&["aft"])}),
+        )
+        .await;
+    assert_eq!(status["state"], "completed", "{status}");
+    let requests = rig.captures();
+    let messages = requests
+        .iter()
+        .rev()
+        .find_map(|request| {
+            let messages = request["body"]["messages"].as_array()?;
+            messages
+                .iter()
+                .any(|m| m["role"] == "tool" && m["tool_call_id"] == "call_repetition_3")
+                .then_some(messages)
+        })
+        .unwrap_or_else(|| panic!("no request carried the third result: {requests:?}"));
+    for i in 1..=3 {
+        let id = format!("call_repetition_{i}");
+        let result = messages
+            .iter()
+            .find(|m| m["role"] == "tool" && m["tool_call_id"] == id)
+            .unwrap();
+        let content = result["content"].to_string();
+        assert!(content.contains("OpenCode repeated result"), "{result}");
+        assert_eq!(
+            content.contains("Tool repetition guidance: You called `bash`"),
+            i == 3,
+            "{result}"
+        );
+        if i == 3 {
+            println!("OPENCODE2_REPETITION_REQUEST {result}");
+        }
+    }
+    rig.running.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs OpenCode 2.4.3 in THALAMUS_OPENCODE2_BIN; loopback stand-in model"]
 async fn real_opencode2_provider_step_pair() {
     let rig = Rig::start("oc2-provider-step-pair").await;

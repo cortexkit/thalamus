@@ -325,6 +325,10 @@ class Mock(BaseHTTPRequestHandler):
         newest_user = _text_of(users[-1]) if users else ""
         signed = re.search(r"THINK_SIGNED:([A-Za-z0-9_]+)", newest_user)
         cut_calls = re.search(r"OUTPUT_LIMIT_CALLS:([13])", json.dumps(body.get("messages", [])))
+        repetition_step = None
+        if any("REPETITION_GUIDANCE_PROBE" in _text_of(m) for m in users):
+            repetition_step = sum(b.get("type") == "tool_result" and str(b.get("tool_use_id", "")).startswith("toolu_repetition_")
+                                  for m in users if isinstance(m.get("content"), list) for b in m["content"])
         blocks = []
         fork = _fork_probe(body.get("messages", []))
         stop, input_tokens, output_tokens = "end_turn", 11, 2
@@ -337,6 +341,10 @@ class Mock(BaseHTTPRequestHandler):
                 stop, output_tokens = "max_tokens", 19
             else:
                 blocks.append(({"type": "text", "text": ""}, [{"type": "text_delta", "text": "PROBE_DONE"}]))
+        elif repetition_step is not None and repetition_step < 3:
+            blocks.append(({"type": "tool_use", "id": f"toolu_repetition_{repetition_step + 1}", "name": "bash", "input": {}},
+                           [{"type": "input_json_delta", "partial_json": '{"command":"true"}'}]))
+            stop = "tool_use"
         elif fork:
             step, text, calls = fork
             blocks.append(({"type": "thinking", "thinking": ""},
