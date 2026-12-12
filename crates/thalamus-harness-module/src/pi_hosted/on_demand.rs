@@ -1338,9 +1338,9 @@ impl Supervisor {
 fn exit_reason(attached: Option<&Attached>) -> &'static str {
     use crate::runner::held_ends;
     match attached.and_then(Attached::ended) {
-        Some(super::End::Exit(exit)) => held_ends::reason_of(Some(exit.reason)),
+        Some(super::End::Exit(exit)) => crate::held_exit::reason_of(Some(exit.reason)),
         Some(super::End::Lost(_)) => held_ends::HOLDER_LOST,
-        None => held_ends::reason_of(None),
+        None => crate::held_exit::reason_of(None),
     }
 }
 

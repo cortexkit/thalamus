@@ -1349,12 +1349,12 @@ async fn retire_reserved(
     let reason = match attached {
         Ok(attached) if stop_held(&attached, "reserved_session_path", &settings.secrets).await => {
             match attached.ended() {
-                Some(End::Exit(notice)) => crate::runner::held_ends::reason_of(Some(notice.reason)),
+                Some(End::Exit(notice)) => crate::held_exit::reason_of(Some(notice.reason)),
                 _ => crate::runner::held_ends::HOST_GONE_AT_START,
             }
         }
         _ if record::absence(&found) == Absence::Gone => {
-            crate::runner::held_ends::reason_of(found.exit_reason)
+            crate::held_exit::reason_of(found.exit_reason)
         }
         outcome => {
             let why = outcome.err().unwrap_or_else(|| {
@@ -1704,7 +1704,7 @@ async fn run_head(record: HeadRecord, settings: Arc<Settings>, mut stop: watch::
                 // Pi ended while no instance was attached: its runs end by that notice, and
                 // a new Pi starts once its holder, keeper and Pi are proven gone.
                 let file = ran_on(&attached.record, &record);
-                let reason = crate::runner::held_ends::reason_of(Some(notice.reason));
+                let reason = crate::held_exit::reason_of(Some(notice.reason));
                 tracing::warn!(target: "pi_hosted", head = %name, reason, "hosted Pi head ended while the module was away");
                 let gone = attached.record.clone();
                 drop(attached);
@@ -1728,7 +1728,7 @@ async fn run_head(record: HeadRecord, settings: Arc<Settings>, mut stop: watch::
                 let reason = if found.exit_reason.is_none() && lost_holder {
                     crate::runner::held_ends::HOLDER_LOST
                 } else {
-                    crate::runner::held_ends::reason_of(found.exit_reason)
+                    crate::held_exit::reason_of(found.exit_reason)
                 };
                 if runs_ended_for.as_ref() != Some(&found.holder.identity)
                     && !end_runs(&settings, &ran_on(&found, &record), reason).await
@@ -1913,7 +1913,7 @@ async fn run_head(record: HeadRecord, settings: Arc<Settings>, mut stop: watch::
                     ran_for_s = began.elapsed().as_secs(),
                     "hosted Pi head exited"
                 );
-                let reason = crate::runner::held_ends::reason_of(Some(notice.reason));
+                let reason = crate::held_exit::reason_of(Some(notice.reason));
                 while !end_runs(&settings, &ran_on(&attached.record, &record), reason).await {
                     if !pause(settings.reask, &mut stop).await {
                         return;

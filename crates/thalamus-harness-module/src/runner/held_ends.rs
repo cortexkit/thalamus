@@ -16,7 +16,6 @@
 use super::*;
 use crate::agent_data::freeze::{Frozen, Work};
 use std::collections::BTreeSet;
-use thalamus_holder::record::ExitReason;
 
 /// The holder's link closed and its recorded pid and start time are proven gone, and so is
 /// the host's: the keeper stopped the host as its holder died.
@@ -38,13 +37,27 @@ pub(crate) const HOST_GONE_AT_START: &str = "host_gone_at_start";
 /// runs `runner_shutdown`; a run that seal didn't reach (its time ran out) ends the same
 /// way. No recorded reason (a containment kill) and `orphan_stop` both mean no instance
 /// was there to see the host go.
-pub(crate) fn reason_of(exit: Option<ExitReason>) -> &'static str {
+pub(crate) fn reason_of(exit: Option<HeldExit>) -> &'static str {
     match exit {
-        Some(ExitReason::HostExited) => HOST_EXITED,
-        Some(ExitReason::KeeperLost) => KEEPER_LOST,
-        Some(ExitReason::Stopped) => RUNNER_SHUTDOWN,
-        Some(ExitReason::OrphanStop) | None => HOST_GONE_AT_START,
+        Some(HeldExit::HostExited) => HOST_EXITED,
+        Some(HeldExit::KeeperLost) => KEEPER_LOST,
+        Some(HeldExit::Stopped) => RUNNER_SHUTDOWN,
+        Some(HeldExit::OrphanStop) | None => HOST_GONE_AT_START,
     }
+}
+
+/// How a held host ended, as its holder recorded or reported it. The module converts its
+/// holder's own exit reason into this (`crate::held_exit`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HeldExit {
+    /// The host exited on its own.
+    HostExited,
+    /// The keeper died on its own, and the holder stopped the host it no longer parented.
+    KeeperLost,
+    /// A fenced stop sent by this module's own stop.
+    Stopped,
+    /// The holder stopped the host when it found itself orphaned.
+    OrphanStop,
 }
 
 /// Which sessions run on one held host.

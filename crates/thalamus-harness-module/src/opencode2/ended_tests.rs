@@ -119,7 +119,7 @@ async fn a_server_that_ended_with_no_module_attached_is_followed_by_a_new_one_in
     }
     assert_eq!(
         *reasons.lock().unwrap(),
-        [crate::runner::held_ends::reason_of(Some(
+        [crate::held_exit::reason_of(Some(
             thalamus_holder::record::ExitReason::HostExited
         ))],
         "the ended server's runs weren't ended once, by its holder's reason"

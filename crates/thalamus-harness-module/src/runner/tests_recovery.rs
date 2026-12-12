@@ -444,7 +444,8 @@ async fn a_missed_stop_seal_does_not_discard_a_provider_error_reply() {
 }
 
 async fn missed_seal_with_reply(aborted_before_read: bool, error_type: &str) {
-    use super::held_ends::{reason_of, HeldHost};
+    use super::held_ends::HeldHost;
+    use crate::held_exit::reason_of;
     use crate::opencode2::driver::store_rows;
     use thalamus_holder::record::ExitReason;
 
@@ -560,7 +561,8 @@ async fn missed_seal_with_reply(aborted_before_read: bool, error_type: &str) {
 /// Each end a holder records maps to the one run reason it means.
 #[test]
 fn each_recorded_holder_end_maps_to_its_run_reason() {
-    use super::held_ends::{reason_of, HOST_GONE_AT_START, KEEPER_LOST};
+    use super::held_ends::{HOST_GONE_AT_START, KEEPER_LOST};
+    use crate::held_exit::reason_of;
     use thalamus_holder::record::ExitReason;
     for (recorded, reason) in [
         (Some(ExitReason::HostExited), HOST_EXITED),

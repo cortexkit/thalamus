@@ -1192,7 +1192,7 @@ done
         assert_eq!(file, layout.session_file);
         assert_eq!(
             reason,
-            crate::runner::held_ends::reason_of(Some(thalamus_holder::record::ExitReason::Stopped))
+            crate::held_exit::reason_of(Some(thalamus_holder::record::ExitReason::Stopped))
         );
         assert_eq!(
             thalamus_holder::record::absence(&held),

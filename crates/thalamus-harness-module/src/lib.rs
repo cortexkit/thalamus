@@ -57,6 +57,7 @@ pub(crate) mod fact_events;
 pub mod harness_move_command;
 pub(crate) mod head_tools;
 pub mod health;
+mod held_exit;
 pub mod high_water;
 pub mod holder_launch;
 pub(crate) mod host_db;
