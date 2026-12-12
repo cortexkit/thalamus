@@ -2,6 +2,7 @@ use super::{
     clean_title, source_root, text_content, Code, Cursor, JournalCheck, Page, Session, State,
     Subagent, Unsupported,
 };
+use crate::runner::move_hosts::MoveHosts;
 use serde_json::Value;
 use std::cmp::Reverse;
 use std::collections::{hash_map::Entry, HashMap, HashSet};
@@ -9,7 +10,6 @@ use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
-pub(in crate::runner::import) use thalamus_harness_pi::session_file::read_header;
 
 // Pi 1.8.0, 1.9.0, 1.9.1 and 1.10.0 write these entry types under the version 3 header.
 // The header doesn't name the Pi release; don't infer a writer from its version.
@@ -31,7 +31,12 @@ pub(in crate::runner::import) fn location() -> Option<PathBuf> {
     Some(source_root("PI_CODING_AGENT_DIR", Path::new(".pi/agent"))?.join("sessions"))
 }
 
-pub(super) fn list(location: &Path, after: Cursor<'_>, limit: usize) -> Page {
+pub(super) fn list(
+    hosts: &dyn MoveHosts,
+    location: &Path,
+    after: Cursor<'_>,
+    limit: usize,
+) -> Page {
     let folders = match fs::read_dir(location) {
         Ok(folders) => folders,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -39,7 +44,7 @@ pub(super) fn list(location: &Path, after: Cursor<'_>, limit: usize) -> Page {
         }
         Err(_) => return Page::empty(location, State::Unreadable),
     };
-    let Ok((candidates, skipped)) = discover(folders) else {
+    let Ok((candidates, skipped)) = discover(hosts, folders) else {
         return Page::empty(location, State::Unreadable);
     };
     let mut candidates: Vec<_> = candidates
@@ -58,7 +63,10 @@ pub(super) fn list(location: &Path, after: Cursor<'_>, limit: usize) -> Page {
     Page::new(location, skipped, rows, has_more)
 }
 
-fn discover(folders: fs::ReadDir) -> io::Result<(HashMap<String, Candidate>, usize)> {
+fn discover(
+    hosts: &dyn MoveHosts,
+    folders: fs::ReadDir,
+) -> io::Result<(HashMap<String, Candidate>, usize)> {
     let mut candidates = HashMap::<_, Candidate>::new();
     let mut skipped = 0;
     for folder in folders {
@@ -72,7 +80,7 @@ fn discover(folders: fs::ReadDir) -> io::Result<(HashMap<String, Candidate>, usi
             if !path.extension().is_some_and(|ext| ext == "jsonl") || !file.file_type()?.is_file() {
                 continue;
             }
-            let Some(mut candidate) = Candidate::read(path) else {
+            let Some(mut candidate) = Candidate::read(hosts, path) else {
                 skipped += 1;
                 continue;
             };
@@ -95,10 +103,11 @@ fn discover(folders: fs::ReadDir) -> io::Result<(HashMap<String, Candidate>, usi
 }
 
 pub(in crate::runner::import) fn install_candidate(
+    hosts: &dyn MoveHosts,
     folders: fs::ReadDir,
     id: &str,
 ) -> io::Result<Option<Result<PathBuf, Unsupported>>> {
-    let (mut candidates, _) = discover(folders)?;
+    let (mut candidates, _) = discover(hosts, folders)?;
     Ok(candidates.remove(id).map(|candidate| {
         if let Some(unsupported) = candidate.row.unsupported {
             Err(unsupported)
@@ -119,9 +128,9 @@ struct Candidate {
 }
 
 impl Candidate {
-    fn read(path: PathBuf) -> Option<Self> {
+    fn read(hosts: &dyn MoveHosts, path: PathBuf) -> Option<Self> {
         let metadata = path.metadata().ok();
-        let header = read_header(&path)?;
+        let header = hosts.pi_header(&path)?;
         let created_at_ms = timestamp(&header).unwrap_or_default();
         let tail = metadata
             .as_ref()
@@ -244,7 +253,7 @@ impl JournalCheck {
     }
 }
 
-/// Classify a located journal using the `read_header` result and the size of the snapshot.
+/// Classify a located journal using the `MoveHosts::pi_header` result and the size of the snapshot.
 /// Duplicate header ids are checked during discovery, not in the single-file scan.
 pub(crate) fn classify(
     path: &Path,
@@ -530,7 +539,13 @@ mod tests {
             header("not-a-uuid"),
             &[],
         );
-        let reply = serde_json::to_value(list(root.path(), None, 10)).unwrap();
+        let reply = serde_json::to_value(list(
+            crate::runner_assembly::test_move_hosts(),
+            root.path(),
+            None,
+            10,
+        ))
+        .unwrap();
         assert_eq!(
             reply["source"],
             json!({"state":"ok","location":root.path(),"skipped":2})
@@ -549,13 +564,25 @@ mod tests {
         );
         h["name"] = json!("Header title");
         journal(&dir, "chat.jsonl", h.clone(), &entries);
-        let reply = serde_json::to_value(list(root.path(), None, 10)).unwrap();
+        let reply = serde_json::to_value(list(
+            crate::runner_assembly::test_move_hosts(),
+            root.path(),
+            None,
+            10,
+        ))
+        .unwrap();
         assert_eq!(reply["sessions"][0]["title"], "**Active name**");
         assert_eq!(reply["sessions"][0]["updated_at_ms"], CREATED_MS);
 
         entries.push(json!({"type":"session_info","id":"blank","parentId":"named","name":"<!-- cleared title -->"}));
         journal(&dir, "chat.jsonl", h, &entries);
-        let reply = serde_json::to_value(list(root.path(), None, 10)).unwrap();
+        let reply = serde_json::to_value(list(
+            crate::runner_assembly::test_move_hosts(),
+            root.path(),
+            None,
+            10,
+        ))
+        .unwrap();
         assert_eq!(reply["sessions"][0]["title"], "First text");
     }
 
@@ -571,7 +598,13 @@ mod tests {
                 json!({"type":"message","id":"u2","parentId":"u1","message":{"role":"user","content":"Do not use this message"}}),
             ],
         );
-        let reply = serde_json::to_value(list(root.path(), None, 10)).unwrap();
+        let reply = serde_json::to_value(list(
+            crate::runner_assembly::test_move_hosts(),
+            root.path(),
+            None,
+            10,
+        ))
+        .unwrap();
         assert_eq!(reply["sessions"][0]["title"], "");
     }
 
@@ -609,14 +642,26 @@ mod tests {
         ];
         for (entries, code, id) in cases {
             journal(&dir, "chat.jsonl", header(ID), &entries);
-            let reply = serde_json::to_value(list(root.path(), None, 10)).unwrap();
+            let reply = serde_json::to_value(list(
+                crate::runner_assembly::test_move_hosts(),
+                root.path(),
+                None,
+                10,
+            ))
+            .unwrap();
             let row = &reply["sessions"][0];
             assert_eq!(row["supported"], false);
             assert_eq!(row["unsupported"], json!({"code":code,"entry":id}));
             assert_eq!(row["updated_at_ms"], CREATED_MS);
         }
         journal(&dir, "chat.jsonl", header("not-a-uuid"), &[]);
-        let reply = serde_json::to_value(list(root.path(), None, 10)).unwrap();
+        let reply = serde_json::to_value(list(
+            crate::runner_assembly::test_move_hosts(),
+            root.path(),
+            None,
+            10,
+        ))
+        .unwrap();
         assert_eq!(
             reply["sessions"][0]["unsupported"],
             json!({"code":"invalid_journal","entry":null})
@@ -624,7 +669,13 @@ mod tests {
         let mut old = header("not-a-uuid");
         old["version"] = json!(2);
         journal(&dir, "chat.jsonl", old, &[json!(true)]);
-        let reply = serde_json::to_value(list(root.path(), None, 10)).unwrap();
+        let reply = serde_json::to_value(list(
+            crate::runner_assembly::test_move_hosts(),
+            root.path(),
+            None,
+            10,
+        ))
+        .unwrap();
         assert_eq!(
             reply["sessions"][0]["unsupported"],
             json!({"code":"unproven_version","entry":null})
@@ -661,7 +712,13 @@ mod tests {
         }
         let next_path = journal(&dir, "next.jsonl", header(NEXT), &[]);
         let _truncate = TruncateAfterHeader::arm(next_path.clone());
-        let first = serde_json::to_value(list(root.path(), None, 1)).unwrap();
+        let first = serde_json::to_value(list(
+            crate::runner_assembly::test_move_hosts(),
+            root.path(),
+            None,
+            1,
+        ))
+        .unwrap();
         assert_eq!(first["sessions"][0]["session"], ID);
         assert_eq!(first["sessions"][0]["folder"], "/newer-file");
         assert_eq!(first["sessions"][0]["title"], "Newest file");
@@ -682,7 +739,13 @@ mod tests {
                 .unwrap(),
         )
         .unwrap();
-        let second = serde_json::to_value(list(root.path(), Some((time, &id)), 1)).unwrap();
+        let second = serde_json::to_value(list(
+            crate::runner_assembly::test_move_hosts(),
+            root.path(),
+            Some((time, &id)),
+            1,
+        ))
+        .unwrap();
         assert_eq!(second["sessions"][0]["session"], NEXT);
         assert_eq!(second["sessions"][0]["supported"], false);
         assert_eq!(
@@ -704,11 +767,23 @@ mod tests {
             "timestamp":"2026-12-08T10:00:02Z", "data":"x".repeat(16_384)});
         let path = dir.join("chat.jsonl");
         fs::write(&path, format!("{}\n{}", header(ID), custom)).unwrap();
-        let reply = serde_json::to_value(list(root.path(), None, 10)).unwrap();
+        let reply = serde_json::to_value(list(
+            crate::runner_assembly::test_move_hosts(),
+            root.path(),
+            None,
+            10,
+        ))
+        .unwrap();
         assert_eq!(reply["sessions"][0]["updated_at_ms"], CREATED_MS + 2000);
         assert_eq!(reply["sessions"][0]["supported"], true);
         fs::write(&path, format!("{}\n{}\n\n", header(ID), custom)).unwrap();
-        let reply = serde_json::to_value(list(root.path(), None, 10)).unwrap();
+        let reply = serde_json::to_value(list(
+            crate::runner_assembly::test_move_hosts(),
+            root.path(),
+            None,
+            10,
+        ))
+        .unwrap();
         assert_eq!(reply["sessions"][0]["updated_at_ms"], CREATED_MS);
         assert_eq!(
             reply["sessions"][0]["unsupported"],

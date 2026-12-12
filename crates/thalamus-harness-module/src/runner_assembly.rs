@@ -7,16 +7,71 @@ use crate::{
         host::Host,
         promote::{PromotionEvidence, SteerReply},
         store::{
-            harness_content::{ContentAdapters, ContentLocator, HarnessContent, NumberFillPages},
+            harness_content::{
+                ContentAdapters, ContentLocator, HarnessContent, NumberFillPages, PiFound,
+                PiJournalFile, PiReadError, PiServe, Row,
+            },
             media_backfill::Page,
             Store,
         },
     },
 };
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::{BTreeMap, HashMap},
+    sync::Arc,
+};
 
 struct Adapters;
 static ADAPTERS: Adapters = Adapters;
+
+/// The module's content adapters: how the runner opens each host's stored content.
+pub(crate) fn adapters() -> &'static dyn ContentAdapters {
+    &ADAPTERS
+}
+
+/// A Pi journal reader, as [`ContentAdapters::pi_journal_file`] hands it to the runner.
+struct PiJournalReader(thalamus_harness_pi::content::Journal);
+
+impl PiJournalFile for PiJournalReader {
+    fn entries(&mut self, ids: &[&str]) -> Result<HashMap<String, PiFound>, String> {
+        Ok(self
+            .0
+            .entries(ids)
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .map(|(id, found)| {
+                (
+                    id,
+                    PiFound {
+                        entry: found.entry,
+                        last_edit: found.last_edit,
+                    },
+                )
+            })
+            .collect())
+    }
+
+    fn served_after(
+        &mut self,
+        after: Option<&str>,
+        serve: &PiServe,
+    ) -> Result<Option<Vec<Row>>, PiReadError> {
+        self.0
+            .served_after(after, serve)
+            .map_err(|error| match error {
+                thalamus_harness_pi::content::Error::Served(reason) => PiReadError::Served(reason),
+                error => PiReadError::Unreadable(error.to_string()),
+            })
+    }
+
+    fn served_heap(&self) -> usize {
+        self.0.served_heap()
+    }
+
+    fn forget_served(&mut self) {
+        self.0.forget_served()
+    }
+}
 
 #[cfg(test)]
 pub(crate) fn test_move_hosts() -> &'static dyn crate::runner::move_hosts::MoveHosts {
@@ -67,6 +122,12 @@ impl ContentAdapters for Adapters {
         mid: &str,
     ) -> Option<SteerReply> {
         crate::pi_head::promoted_steer_reply(content, mid).await
+    }
+
+    fn pi_journal_file(&self, file: &std::path::Path, session: &str) -> Box<dyn PiJournalFile> {
+        Box::new(PiJournalReader(thalamus_harness_pi::content::Journal::new(
+            file, session,
+        )))
     }
 }
 

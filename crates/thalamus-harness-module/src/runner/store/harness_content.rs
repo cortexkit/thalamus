@@ -236,6 +236,49 @@ pub(crate) trait ContentAdapters: Send + Sync {
         content: Option<&ContentLocator>,
         mid: &str,
     ) -> Option<SteerReply>;
+    /// A reader of Pi session `session`'s journal `file`, which reads it without changing
+    /// it.
+    fn pi_journal_file(&self, file: &std::path::Path, session: &str) -> Box<dyn PiJournalFile>;
+}
+
+/// One Pi session journal, read without changing it, as the module's Pi reader opens it
+/// ([`ContentAdapters::pi_journal_file`]).
+pub(crate) trait PiJournalFile: Send {
+    /// The entries with ids `ids`, each with the active path's last edit of it.
+    fn entries(&mut self, ids: &[&str]) -> Result<HashMap<String, PiFound>, String>;
+
+    /// The entries on the active path after `after` (all of them when `None`), each as
+    /// `serve` serves it with its heap size; `None` when `after` isn't on the active path.
+    /// Rows served by the read before are handed back as the same shared rows.
+    fn served_after(
+        &mut self,
+        after: Option<&str>,
+        serve: &PiServe,
+    ) -> Result<Option<Vec<Row>>, PiReadError>;
+
+    /// The heap the rows kept from the last read take.
+    fn served_heap(&self) -> usize;
+
+    /// Drop the rows kept from the last read.
+    fn forget_served(&mut self);
+}
+
+/// How [`PiJournalFile::served_after`] serves one entry, given the active path's last edit of
+/// it: the served row and its heap size, or why the entry can't be served.
+pub(crate) type PiServe = dyn Fn(Value, Option<&Value>) -> Result<(Value, usize), String>;
+
+/// A Pi journal entry with the active path's last `context_edit` of it, if any.
+pub(crate) struct PiFound {
+    pub entry: Value,
+    pub last_edit: Option<Value>,
+}
+
+/// Why a Pi journal read failed.
+pub(crate) enum PiReadError {
+    /// `serve` refused an entry, for this reason.
+    Served(String),
+    /// The journal couldn't be read, for this reason.
+    Unreadable(String),
 }
 
 /// One stored message or entry of a session's transcript as a host or harness store
@@ -623,7 +666,7 @@ impl ContentSources {
             ContentLocator::Opencode { .. } => {
                 return Err("harness store unreadable: OpenCode 1 is no longer served".into())
             }
-            ContentLocator::Pi { file, session } => pi_journal(file, session),
+            ContentLocator::Pi { file, session } => pi_journal(self.adapters, file, session),
             ContentLocator::Opencode2 { session, server } => {
                 self.adapters
                     .opencode2_reader(session, server, self.number_fill_pages.clone())
@@ -750,27 +793,36 @@ impl BodyCache {
 /// `serializer_profile::pi_served_body`).
 ///
 /// The rows a read of the session's window serves are kept by the journal reader and
-/// shared with the read ([`thalamus_harness_pi::content::Journal::served_after`]), so
+/// shared with the read ([`PiJournalFile::served_after`]), so
 /// the next read serves only entries new since and hands the rest back as they are. Every
 /// reader's kept rows together stay within [`KEPT_WINDOWS_HEAP_BYTES`] ([`PiKept`]).
 struct PiJournal {
-    journal: Mutex<thalamus_harness_pi::content::Journal>,
+    journal: Mutex<Box<dyn PiJournalFile>>,
     #[cfg(test)]
     native: String,
     /// This reader's place in [`PI_KEPT`].
     id: u64,
 }
 
-/// A reader of Pi session `session`'s journal `file`: the same reader the runner opens
-/// for a Pi session it hosts, so a copy read offline gives the same entries.
-pub(crate) fn pi_journal(file: &std::path::Path, session: &str) -> Arc<dyn HarnessContent> {
-    pi_reader(file, session)
+/// A reader of Pi session `session`'s journal `file`, opened through `adapters`: the same
+/// reader the runner opens for a Pi session it hosts, so a copy read offline gives the same
+/// entries.
+pub(crate) fn pi_journal(
+    adapters: &dyn ContentAdapters,
+    file: &std::path::Path,
+    session: &str,
+) -> Arc<dyn HarnessContent> {
+    pi_reader(adapters, file, session)
 }
 
 /// [`pi_journal`], as its own type.
-fn pi_reader(file: &std::path::Path, session: &str) -> Arc<PiJournal> {
+fn pi_reader(
+    adapters: &dyn ContentAdapters,
+    file: &std::path::Path,
+    session: &str,
+) -> Arc<PiJournal> {
     Arc::new_cyclic(|reader: &std::sync::Weak<PiJournal>| PiJournal {
-        journal: Mutex::new(thalamus_harness_pi::content::Journal::new(file, session)),
+        journal: Mutex::new(adapters.pi_journal_file(file, session)),
         #[cfg(test)]
         native: session.to_owned(),
         id: PI_KEPT
@@ -987,10 +1039,10 @@ impl PiJournal {
         let (rows, heap) = {
             let mut journal = self.journal.lock().unwrap_or_else(|p| p.into_inner());
             let rows = journal
-                .served_after(after, serve)
+                .served_after(after, &serve)
                 .map_err(|error| match error {
-                    thalamus_harness_pi::content::Error::Served(reason) => reason,
-                    error => format!("harness store unreadable: {error}"),
+                    PiReadError::Served(reason) => reason,
+                    PiReadError::Unreadable(error) => format!("harness store unreadable: {error}"),
                 })?;
             (rows, journal.served_heap())
         };
@@ -1325,7 +1377,7 @@ mod pi_kept_tests {
         journal.lines[1]["parentId"] = Value::Null;
         journal.write();
         let file = journal.file.clone();
-        let kept = pi_reader(&file, SESSION);
+        let kept = pi_reader(crate::runner_assembly::adapters(), &file, SESSION);
         let mut previous: Vec<Row> = Vec::new();
         // The window after `cut` from the reader that keeps its rows, checked against a
         // fresh reader's. Answers how many rows the kept read handed back as the same
@@ -1335,7 +1387,7 @@ mod pi_kept_tests {
                 .read_within(Some(cut), KEPT_WINDOWS_HEAP_BYTES)
                 .unwrap()
                 .unwrap_or_else(|| panic!("{label}: the cut is off the path"));
-            let fresh = pi_reader(&file, SESSION)
+            let fresh = pi_reader(crate::runner_assembly::adapters(), &file, SESSION)
                 .read_within(Some(cut), KEPT_WINDOWS_HEAP_BYTES)
                 .unwrap()
                 .unwrap();
@@ -1393,7 +1445,7 @@ mod pi_kept_tests {
         kept.read_within(Some("e30"), 0).unwrap();
         assert_eq!(check("e30", "after the budget dropped them"), 0);
         // Another reader's read pushes this one's rows out, the one read longest ago.
-        let other = pi_reader(&file, SESSION);
+        let other = pi_reader(crate::runner_assembly::adapters(), &file, SESSION);
         let heap = kept.journal.lock().unwrap().served_heap();
         assert!(heap > 0);
         other.read_within(Some("e40"), heap).unwrap();

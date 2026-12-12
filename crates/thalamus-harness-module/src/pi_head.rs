@@ -2850,7 +2850,12 @@ impl Host for PiHeadHost {
         };
         let (file, session) = (file.clone(), session.clone());
         let rows = tokio::task::spawn_blocking(move || {
-            crate::runner::store::harness_content::pi_journal(&file, &session).transcript()
+            crate::runner::store::harness_content::pi_journal(
+                crate::runner_assembly::adapters(),
+                &file,
+                &session,
+            )
+            .transcript()
         })
         .await
         .map_err(|error| error.to_string())??;

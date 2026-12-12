@@ -182,6 +182,10 @@ impl MoveHosts for Adapters {
             .map_err(|error| error.to_string())
     }
 
+    fn pi_header(&self, path: &Path) -> Option<Value> {
+        thalamus_harness_pi::session_file::read_header(path)
+    }
+
     async fn copy_opencode_scenario(
         &self,
         source: Option<&ContentLocator>,

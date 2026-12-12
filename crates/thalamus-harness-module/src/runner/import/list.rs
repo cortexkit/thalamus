@@ -214,11 +214,12 @@ pub(super) async fn serve(
     }
     .ok_or_else(unavailable)?;
     let own_root = runner.harness_move_root.get().cloned();
+    let hosts = runner.move_hosts.clone();
     let mut page = tokio::task::spawn_blocking(move || {
         let after = after.as_ref().map(|(time, id)| (*time, id.as_str()));
         match harness {
             Harness::Opencode2 => opencode2::list(&location, own_root.as_deref(), after, limit),
-            Harness::Pi => pi::list(&location, after, usize::from(limit)),
+            Harness::Pi => pi::list(hosts.as_ref(), &location, after, usize::from(limit)),
         }
     })
     .await

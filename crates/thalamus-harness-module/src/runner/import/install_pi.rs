@@ -60,7 +60,7 @@ pub(super) fn snapshot(
         io::ErrorKind::NotFound => not_found(),
         _ => host_unavailable(error),
     })?;
-    let path = pi::install_candidate(folders, native)
+    let path = pi::install_candidate(hosts, folders, native)
         .map_err(host_unavailable)?
         .ok_or_else(not_found)?
         .map_err(unsupported)?;
@@ -77,7 +77,10 @@ pub(super) fn snapshot(
         .map_err(internal)?;
     copy_snapshot(&mut source, &mut output, stamp.size)?;
     output.sync_all().map_err(internal)?;
-    let Some(header) = pi::read_header(image).filter(|header| header["id"] == native) else {
+    let Some(header) = hosts
+        .pi_header(image)
+        .filter(|header| header["id"] == native)
+    else {
         return Err(source_changed());
     };
     let verdict = list::classify_pi(image, native, header["version"].as_u64(), stamp.size);
