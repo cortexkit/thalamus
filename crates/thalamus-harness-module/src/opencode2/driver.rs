@@ -2057,6 +2057,12 @@ pub(crate) fn observe_retry(runner: &crate::runner::Runner, session: &str, event
             ) else {
                 return;
             };
+            // A provider's refusal before any reply leaves no other trace: OpenCode writes
+            // no message for it and logs no provider error.
+            tracing::info!(target: "opencode2", session, attempt, at,
+                status = ?data["error"]["status"].as_u64(),
+                error_type = data["error"]["type"].as_str().unwrap_or("-"),
+                "OpenCode scheduled a model retry");
             runner.host_retry_scheduled(
                 session,
                 RetryScheduled {
