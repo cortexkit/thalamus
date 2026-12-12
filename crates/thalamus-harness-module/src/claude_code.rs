@@ -21,7 +21,6 @@ pub mod stream;
 pub mod tool_names;
 
 /// The harness name Claude Code sessions carry on the wire and in the store.
-// Compatibility export for the crate split; remove when the hosts become crates.
 pub use crate::runner::host::CLAUDE_CODE as HARNESS;
 
 /// The `claude_code` section of the module's configuration file.

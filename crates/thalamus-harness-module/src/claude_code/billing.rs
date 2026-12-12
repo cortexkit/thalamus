@@ -27,7 +27,6 @@ use std::path::{Path, PathBuf};
 /// The roots file's name, in the host's folder.
 pub use billing_roots::ROOTS;
 
-// Compatibility export for the crate split; remove when the hosts become crates.
 pub(crate) use crate::runner::step_events::STEP_KEY_AND_OWNER_SESSION;
 
 /// How long after a session became done its folder is kept, even once Astrocyte has

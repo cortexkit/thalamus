@@ -16,7 +16,6 @@ pub(crate) use thalamus_holder::attached::{End, HeldEvent, PluginAnswerer};
 use thalamus_holder::{attached::Attached, record::HolderRecord};
 
 /// The holder's host id for the shared OpenCode 2 server.
-// Compatibility exports for the crate split; remove when the hosts become crates.
 pub(crate) use crate::runner::host::{
     OPENCODE2_HOLDER as HOST_ID, OPENCODE2_WORKERS_HOLDER as WORKERS_HOST_ID,
 };

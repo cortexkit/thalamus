@@ -3034,9 +3034,8 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         hold_wait_max_s: u64,
     ) -> crate::routing::Admission {
         match self.runner() {
-            // Holds and capacity waits as `account_for`. An ordinary step is no
-            // continuation, so routing is asked live, never answered from a cached choice;
-            // a step resumed after a spending-limit pause takes back its granted account.
+            // Holds and capacity waits as `account_for`. An ordinary main step can reuse
+            // an eligible choice; a matching spend-resume grant takes precedence.
             Some(runner) => {
                 runner
                     .admit_claude_main(

@@ -1,6 +1,6 @@
 //! Payer records: who paid for each model request the module's sessions send, in a store
 //! Astrocyte reads (`payer.db`). See the payer store section of `docs/data-model.md`
-//! for the version 1 schema and deletion rule.
+//! for the schema, admission attribution and deletion rule.
 //!
 //! - **Sessions.** A session of a host listed in the user setting `payer.declare` is
 //!   declared (`payer_session`) before its first request goes out: in the runner write

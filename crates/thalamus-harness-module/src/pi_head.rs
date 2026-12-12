@@ -41,7 +41,6 @@ use thalamus_harness::{
 
 /// The harness name of Pi heads: the host's key in the runner and the harness a Pi head's
 /// routes bind with.
-// Compatibility export for the crate split; remove when the hosts become crates.
 pub use crate::runner::host::PI as HARNESS;
 
 /// Pi's directly supported inline image types. Other formats depend on a conversion

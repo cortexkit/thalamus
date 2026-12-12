@@ -132,9 +132,11 @@ pub(crate) fn open(path: &Path) -> Result<(Arc<SqliteStore>, Arc<HighWater>), cr
     Ok((store, handle))
 }
 
-/// The repair a restore check runs when the store is an older copy: a new incarnation,
-/// and `seq` moved past every number the lost rows may have taken, so no number is
-/// handed out twice under one incarnation either.
+/// With the intact sidecar from a terminal stop, detected row loss gives the restored payer
+/// store a new incarnation. The repair also advances an existing `payer_record` SQLite
+/// sequence. A copy made before the first payer row has no sequence to advance; readers
+/// must key their cursor by incarnation and sequence. A copy with no loss keeps its
+/// incarnation.
 fn repair(tx: &Transaction<'_>, scrub: &Scrub) -> rusqlite::Result<()> {
     tx.execute(
         "INSERT INTO payer_meta(key, value) VALUES ('incarnation', lower(hex(randomblob(16))))

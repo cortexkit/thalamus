@@ -108,7 +108,8 @@ fn counts(usage: &Value) -> Value {
 
 /// The request `hosted` sent as `model` on the login `chosen` was answered with `status`
 /// and `headers`. `step_token` is the spending limits' token for the step, when they gave
-/// one: the payer store joins the row to the step's spend hold by it.
+/// one. The runner validates the token against a retained placement and writes that
+/// placement's `admission_id` on an eligible payer row; `payer.db` does not store the token.
 pub(super) fn answered(
     sessions: &Arc<dyn GatewaySessions>,
     hosted: &HostedSession,

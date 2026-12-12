@@ -491,8 +491,8 @@ impl Runner {
         let warm_credential = warm_credential
             .filter(|_| run.model.as_ref().is_some_and(|route| route.model == model));
         let reuse_enabled = relay.account_reuse_enabled();
-        // Until general reuse ships, keep the existing exception for a run started
-        // with a routing decision when the plugin supplies no candidate view.
+        // With general reuse disabled, keep the exception for a run started with an
+        // explicit routing decision and no candidate view.
         let decision_choice = if !continues
             && !reuse_enabled
             && candidates.is_none()
