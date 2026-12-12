@@ -469,6 +469,8 @@ async fn claude_steer_gate_off_keeps_legacy_wire_bytes() {
 
 #[tokio::test]
 async fn claude_merged_steer_reads_two_host_frames() {
+    // Host frame lists are served only with the runner test seams switched on.
+    thalamus_harness_runner::test_seams::switch_on();
     use crate::claude_code::stream::prompt_text::{STEER_TAIL, STEER_WRAPPER};
     use cortexkit_role_compaction::{
         COMPACTION_HOST_FRAMES_PROVIDES, COMPACTION_HOST_FRAME_PROVIDES,
@@ -604,6 +606,8 @@ async fn claude_merged_steer_reads_two_host_frames() {
 
 #[tokio::test]
 async fn claude_merged_steer_requires_the_matching_step_and_is_not_a_compaction_notice() {
+    // Host frame lists are served only with the runner test seams switched on.
+    thalamus_harness_runner::test_seams::switch_on();
     use crate::claude_code::stream::prompt_text::{STEER_TAIL, STEER_WRAPPER};
     use cortexkit_role_compaction::COMPACTION_HOST_FRAME_PROVIDES;
     let mut rig = Rig::new(Shape::ClaudeCode, Shape::ClaudeCode.prompt(0, 1_000)).await;
@@ -666,6 +670,8 @@ async fn claude_merged_steer_requires_the_matching_step_and_is_not_a_compaction_
 
 #[tokio::test]
 async fn claude_steer_frames_require_a_landing_and_provider_declaration() {
+    // Host frame lists are served only with the runner test seams switched on.
+    thalamus_harness_runner::test_seams::switch_on();
     use cortexkit_role_compaction::{
         COMPACTION_HOST_FRAMES_PROVIDES, COMPACTION_HOST_FRAME_PROVIDES,
     };
@@ -766,6 +772,8 @@ async fn claude_steer_frames_require_a_landing_and_provider_declaration() {
 
 #[tokio::test]
 async fn claude_steer_reads_keep_mismatched_or_unrecorded_wrapper_whole() {
+    // Host frame lists are served only with the runner test seams switched on.
+    thalamus_harness_runner::test_seams::switch_on();
     use cortexkit_role_llm_runner::read::{MediaMode, ReadMode};
 
     let rig = Rig::new(Shape::ClaudeCode, Shape::ClaudeCode.prompt(0, 1_000)).await;
@@ -814,6 +822,8 @@ async fn claude_steer_reads_keep_mismatched_or_unrecorded_wrapper_whole() {
 
 #[tokio::test]
 async fn claude_steer_read_attributes_a_digest_only_receipt_to_the_sender() {
+    // Host frame lists are served only with the runner test seams switched on.
+    thalamus_harness_runner::test_seams::switch_on();
     use cortexkit_role_llm_runner::read::{MediaMode, ReadMode};
 
     let rig = Rig::new(Shape::ClaudeCode, Shape::ClaudeCode.prompt(0, 1_000)).await;
