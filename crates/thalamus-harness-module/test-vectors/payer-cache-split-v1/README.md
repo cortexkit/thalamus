@@ -1,7 +1,7 @@
 # Payer cache-write lifetime rows, version 1
 
 Whole `payer_record` rows recorded by the intake code in commit
-`9fd72ed81abb281b832324f9f5f46f48974172e0`, using only synthetic billing reports,
+`47a22611843e523fb37d0f4ffd5565594caa89c7`, using only synthetic billing reports,
 session ids, credential ids and account references. No live store or login was used.
 
 - `split.json`: both lifetime parts reported (8192 five-minute tokens, 16384 one-hour tokens); `usage_json` is exactly the two-key JSON text.

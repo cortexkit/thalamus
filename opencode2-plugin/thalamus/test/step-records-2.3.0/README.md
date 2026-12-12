@@ -2,7 +2,7 @@
 
 These are additional recordings, not replacements for the 2.2.3 corpus in
 `../step-records/`. They were recorded on Linux from commit
-`2a39512276b46a224738d92e5462e439a07cafaf` with OpenCode 2.3.0 and loopback stand-in
+`461190545751f6e4d8e506a6afc655e8cea9f0aa` with OpenCode 2.3.0 and loopback stand-in
 models. They contain synthetic test prompts only, no person's conversation or login.
 
 The real-host selection was:

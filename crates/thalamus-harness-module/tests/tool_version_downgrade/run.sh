@@ -7,7 +7,7 @@ cd "$root"
 
 # Pin the parent of the first tool-version contract update on the cleanup-oc1
 # integration branch so this always tests the same older reader.
-base=ffd202716430356eb544b034fcf6ef9c52b06cb3
+base=70012f044391aa2863a6e80b6d9b74fc7e4a0620
 mkdir -p "$root/target/scratch"
 scratch=$(mktemp -d "$root/target/scratch/tool-version-downgrade.XXXXXX")
 trap 'rm -rf "$scratch"' EXIT

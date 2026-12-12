@@ -189,5 +189,5 @@ subc-daemon = "0.57.6"
 # deployment) rolls back to. Update when production moves; the ancestry boundary,
 # not this rollback target, identifies holder-era builds.
 [workspace.metadata.restart-survival]
-pre-slice-2-rev = "3504d0e9f0d23e7a5596c4a5e4c94ae71d109cee"
-slice-2-first-rev = "0ce988bb31ef3ccad54050f7175d9000ccec4c98"
+pre-slice-2-rev = "482e64a6b16cedc3120891c1488f12bb3c02a458"
+slice-2-first-rev = "7d5228391fb1f8df2e42f01768b0fe2c23bf10f4"

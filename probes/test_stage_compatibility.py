@@ -142,7 +142,7 @@ class Staging(unittest.TestCase):
     def test_boundary_metadata_is_not_the_production_rollback_pin(self):
         result = self.shell(f"stage_boundary {shlex.quote(str(HELPER.parents[1]))}")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), "0ce988bb31ef3ccad54050f7175d9000ccec4c98")
+        self.assertEqual(result.stdout.strip(), "7d5228391fb1f8df2e42f01768b0fe2c23bf10f4")
 
     def test_staging_refuses_an_executable_with_the_test_only_handoff_barrier(self):
         image = self.root / "image"

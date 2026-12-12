@@ -16,9 +16,9 @@ llm-runner 0.10.0 `role.describe` reply. None has a trailing newline.
   Pi and Claude Code are unconfigured and appear as empty lists.
 
 The HELLO samples match the bytes emitted by the Linux shipping build of
-Thalamus commit `ee2d2c451d3a7117de5a2f972902bd718a2d6085`. The real OpenCode
+Thalamus commit `f768744d0b8078573e17707e345994961a004951`. The real OpenCode
 test captured the `role.describe` reply on Linux from Thalamus commit
-`03456daac9592a277b7a4a20ea77b15ceaae6f2a`.
+`9c2865fe074c31fd42d02c6fd9db5e679ae98ea7`.
 
 On Linux, capture the declaration with the shipping build (no `test-support`,
 which adds a Pi capability):
