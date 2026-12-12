@@ -32,8 +32,10 @@ pub(super) struct Restart {
     cuts: u8,
     #[serde(default, skip_serializing_if = "RestartKind::is_restart")]
     kind: RestartKind,
+    // Boxed like the members below: a run record is held by value in many futures, and
+    // an inline pause made those futures overflow a 2 MiB stack.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    spend: Option<VerdictPause>,
+    spend: Option<Box<VerdictPause>>,
     // Older builds decode `spend` as a budget verdict, so store the exact routing
     // request and its denial separately.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -107,7 +109,7 @@ impl Restart {
             .filter(|previous| previous.through == through)
             .map_or(0, |previous| previous.cuts);
         let (spend, routing_spend) = match pause {
-            SpendPause::Verdict(pause) => (Some(pause), None),
+            SpendPause::Verdict(pause) => (Some(Box::new(pause)), None),
             SpendPause::Routing(pause) => (None, Some(Box::new(pause))),
         };
         Ok(Self {
@@ -130,14 +132,14 @@ impl Restart {
             return None;
         }
         self.spend
-            .as_ref()
+            .as_deref()
             .map(SpendPause::Verdict)
             .or_else(|| self.routing_spend.as_deref().map(SpendPause::Routing))
     }
 
     pub(super) fn update_spend_pause(&mut self, pause: SpendPause) {
         match pause {
-            SpendPause::Verdict(pause) => self.spend = Some(pause),
+            SpendPause::Verdict(pause) => self.spend = Some(Box::new(pause)),
             SpendPause::Routing(pause) => self.routing_spend = Some(Box::new(pause)),
         }
     }
