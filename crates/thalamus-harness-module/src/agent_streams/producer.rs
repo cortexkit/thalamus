@@ -29,7 +29,7 @@ const WATCH_SLOT_LOG_INTERVAL: Duration = Duration::from_secs(60);
 
 /// One session the producer streams.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Head {
+pub struct Head {
     pub session_ref: String,
     pub harness: String,
     pub native: String,
@@ -49,7 +49,7 @@ pub(crate) trait Heads: Send + Sync {
 /// What the producer asks the hosts: OpenCode 2's public session info and the version of
 /// the host a stream's header names.
 #[async_trait::async_trait]
-pub(crate) trait Hosts: Send + Sync {
+pub trait Hosts: Send + Sync {
     /// The session's public `Session.Info`, encoded; `None` when the server holds no such
     /// session or isn't running.
     async fn session_info(&self, native: &str) -> Result<Option<Vec<u8>>, String>;
@@ -341,21 +341,20 @@ pub(crate) struct Parts {
     pub stops: StopSink,
 }
 
-/// Start the producer with legacy backup naming.
+/// Start the producer with legacy backup naming. `hosts` answers what a stream's header and
+/// a head's session info need from the module's hosts.
 pub fn start(
     store: Arc<SqliteStore>,
     door: Arc<dyn Transport>,
     runner: &Arc<crate::runner::Runner>,
-    opencode2: Option<Arc<crate::opencode2::Opencode2Host>>,
-    claude_code_version: Option<String>,
+    hosts: Arc<dyn Hosts>,
     restored: bool,
 ) -> Result<Producer, crate::Error> {
     start_with_naming(
         store,
         door,
         runner,
-        opencode2,
-        claude_code_version,
+        hosts,
         restored,
         ContainerNaming::Legacy,
     )
@@ -365,17 +364,13 @@ pub(crate) fn start_with_naming(
     store: Arc<SqliteStore>,
     door: Arc<dyn Transport>,
     runner: &Arc<crate::runner::Runner>,
-    opencode2: Option<Arc<crate::opencode2::Opencode2Host>>,
-    claude_code_version: Option<String>,
+    hosts: Arc<dyn Hosts>,
     restored: bool,
     naming: ContainerNaming,
 ) -> Result<Producer, crate::Error> {
     spawn(Parts {
         heads: Arc::new(RunnerHeads::new(store.clone(), runner)),
-        hosts: Arc::new(LiveHosts {
-            opencode2,
-            claude_code_version,
-        }),
+        hosts,
         store,
         door,
         pacing: Pacing::default(),
@@ -1762,41 +1757,6 @@ pub(crate) fn head_of(session_ref: &str, record: &crate::runner::SessionRecord) 
         project_root: record.project_root.clone(),
         last_activity: record.last_activity,
     })
-}
-
-/// The module's own hosts.
-pub(crate) struct LiveHosts {
-    pub opencode2: Option<Arc<crate::opencode2::Opencode2Host>>,
-    pub claude_code_version: Option<String>,
-}
-
-#[async_trait::async_trait]
-impl Hosts for LiveHosts {
-    async fn session_info(&self, native: &str) -> Result<Option<Vec<u8>>, String> {
-        let Some(host) = &self.opencode2 else {
-            return Ok(None);
-        };
-        let Some(client) = host.running_client().await else {
-            return Ok(None);
-        };
-        let info = client
-            .session(native)
-            .await
-            .map_err(|error| error.to_string())?;
-        Ok(info.map(|info| serde_json::to_vec(&info).expect("a session record encodes")))
-    }
-
-    async fn version(&self, head: &Head) -> Option<String> {
-        if let Source::Records { server, .. } = &head.source {
-            return super::server::version(server).await.ok();
-        }
-        if head.harness == crate::claude_code::HARNESS {
-            if let Some(version) = &self.claude_code_version {
-                return Some(version.clone());
-            }
-        }
-        Some("unknown".into())
-    }
 }
 
 #[cfg(test)]

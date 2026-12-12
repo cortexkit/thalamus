@@ -29,7 +29,6 @@ mod runner_state;
 pub(crate) use runner_state::check_journaled;
 #[cfg(test)]
 pub(crate) use runner_state::measure_runner_state_append;
-pub(crate) mod server;
 pub(crate) mod sources;
 #[cfg(any(test, feature = "test-support"))]
 pub mod stand_in;

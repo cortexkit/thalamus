@@ -159,7 +159,7 @@ async fn real_harness_move_broca_from_opencode() {
     let rig = Rig::start_with("opencode-broca-move", Some(mc)).await;
     let client = rig.running.host().running_client().await.unwrap();
     assert_eq!(
-        crate::agent_streams::server::client_version(&client)
+        crate::opencode2::runner_hosts::client_version(&client)
             .await
             .unwrap(),
         super::binary_versions::executable_version(&rig.config.executable)
@@ -359,7 +359,7 @@ async fn forward_move(route_name: &str, round_trip: bool, app: Option<AppMove>) 
     let mut rig = Rig::start_with("opencode-claude-move", Some(mc.clone())).await;
     let client = rig.running.host().running_client().await.unwrap();
     assert_eq!(
-        crate::agent_streams::server::client_version(&client)
+        crate::opencode2::runner_hosts::client_version(&client)
             .await
             .unwrap(),
         super::binary_versions::executable_version(&rig.config.executable)

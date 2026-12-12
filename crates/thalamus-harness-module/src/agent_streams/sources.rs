@@ -41,7 +41,7 @@ pub(crate) enum SourceError {
 
 /// Where a streamed session's harness data lives.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Source {
+pub enum Source {
     /// An OpenCode 2 session: rows in the shared server's database. `server` is the
     /// server's state folder, the key its running endpoint is known by.
     Records {

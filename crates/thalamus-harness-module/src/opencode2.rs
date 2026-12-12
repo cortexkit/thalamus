@@ -68,6 +68,7 @@ pub(crate) mod ending;
 mod fork;
 pub(crate) mod held;
 mod idle;
+pub(crate) mod runner_hosts;
 mod servers;
 mod tool_step;
 pub(crate) use crate::runner::host::ServerRole;

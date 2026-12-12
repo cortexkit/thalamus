@@ -473,7 +473,7 @@ async fn harness_move_reset_preserves_head_backup_cursor_and_index() {
     use crate::agent_streams::{
         cursor::{Cursors, IdChanges, Put},
         door::Door,
-        producer::{Driver, Head, Heads, LiveHosts, Parts},
+        producer::{Driver, Head, Heads, Parts},
         sources::Source,
         stand_in::StandInDoor,
         ContainerNaming, Pacing,
@@ -505,7 +505,7 @@ async fn harness_move_reset_preserves_head_backup_cursor_and_index() {
         store: rig.f.store.clone(),
         door: door.clone(),
         heads: heads.clone(),
-        hosts: Arc::new(LiveHosts {
+        hosts: Arc::new(crate::opencode2::runner_hosts::LiveHosts {
             opencode2: None,
             claude_code_version: None,
         }),

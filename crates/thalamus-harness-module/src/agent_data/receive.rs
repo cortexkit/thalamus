@@ -47,7 +47,6 @@ mod tests;
 pub(crate) use folder::tests::{root as test_root, Inventory as TestInventory};
 pub(crate) use folder::Registry;
 pub(crate) use host::Host;
-#[cfg(test)]
 pub(crate) use host::{Connected, Server};
 pub(crate) use journal::FileHost;
 
@@ -1303,7 +1302,7 @@ fn snapshot_error(error: runner_snapshot::Error) -> ErrorBody {
     }
 }
 
-fn failed(code: &str, message: impl Into<String>) -> ErrorBody {
+pub(crate) fn failed(code: &str, message: impl Into<String>) -> ErrorBody {
     ErrorBody::with_participant_failed_detail(ParticipantFailedDetail::new(code), message)
 }
 

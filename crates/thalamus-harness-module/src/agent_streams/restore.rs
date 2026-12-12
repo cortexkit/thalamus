@@ -464,7 +464,7 @@ fn held_prefix(
 
 /// The OpenCode 2 server a restore imports into.
 #[async_trait::async_trait]
-pub(crate) trait ImportHost: Send + Sync {
+pub trait ImportHost: Send + Sync {
     /// Whether the server holds session `native`; `Err` when the server can't answer.
     async fn holds(&self, native: &str) -> Result<bool, String>;
     /// The version of the server whose state folder is `server`.
@@ -472,29 +472,6 @@ pub(crate) trait ImportHost: Send + Sync {
     /// `POST /api/experimental/session/import` with `body`, the request's JSON text, to
     /// the server whose state folder is `server`; the reply's `data`.
     async fn import(&self, server: &str, body: Vec<u8>) -> Result<Value, String>;
-}
-
-#[async_trait::async_trait]
-impl ImportHost for crate::opencode2::Opencode2Host {
-    async fn holds(&self, native: &str) -> Result<bool, String> {
-        let client = self
-            .running_client()
-            .await
-            .ok_or("the OpenCode 2 server isn't running")?;
-        Ok(client
-            .session(native)
-            .await
-            .map_err(|error| error.to_string())?
-            .is_some())
-    }
-
-    async fn version(&self, server: &str) -> Result<String, String> {
-        super::server::version(server).await
-    }
-
-    async fn import(&self, server: &str, body: Vec<u8>) -> Result<Value, String> {
-        super::server::import(server, body).await
-    }
 }
 
 /// `agent_streams.restore`: rebuild the harness data of streamed sessions whose data is
@@ -570,14 +547,14 @@ impl Restorer {
         store: Arc<cortexkit_store::SqliteStore>,
         door: Arc<dyn Transport>,
         runner: &Arc<crate::runner::Runner>,
-        opencode2: Option<Arc<crate::opencode2::Opencode2Host>>,
+        opencode2: Option<Arc<dyn ImportHost>>,
     ) -> Result<Self, crate::Error> {
         Ok(Self {
             door: Door::new(door),
             cursors: Arc::new(Cursors::for_naming(store, super::ContainerNaming::Legacy)?),
             move_cursors: None,
             heads: Arc::new(RunnerRecords(Arc::downgrade(runner))),
-            opencode2: opencode2.map(|host| host as Arc<dyn ImportHost>),
+            opencode2,
         })
     }
 

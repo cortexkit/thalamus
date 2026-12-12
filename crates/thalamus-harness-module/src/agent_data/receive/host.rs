@@ -1,8 +1,6 @@
 use super::{digest_mismatch, failed, spool, stage, unavailable, ErrorBody};
-use crate::agent_streams::server::client_version;
 use serde_json::{value::RawValue, Value};
 use std::{collections::BTreeMap, fs::File, path::PathBuf, sync::Arc};
-use thalamus_harness_opencode::v2::Client;
 
 #[async_trait::async_trait]
 pub(crate) trait Host: Send + Sync {
@@ -128,35 +126,6 @@ impl Target<'_> {
 }
 
 #[async_trait::async_trait]
-impl Host for crate::opencode2::Opencode2Host {
-    async fn connect(&self) -> Result<Connected, ErrorBody> {
-        self.running_client()
-            .await
-            .map(|client| Connected::OpenCode(client))
-            .ok_or_else(|| unavailable("the shared OpenCode 2 heads server is not running"))
-    }
-
-    fn stream_database(&self) -> Option<PathBuf> {
-        Some(crate::opencode2::stored_media::database(&self.server_key()))
-    }
-
-    async fn running_version(&self) -> Result<Option<String>, ErrorBody> {
-        match self.running_client().await {
-            Some(client) => Server::version(client.as_ref()).await.map(Some),
-            None => Ok(None),
-        }
-    }
-
-    async fn probe_version(&self) -> Result<String, ErrorBody> {
-        self.executable_version().await.map_err(|why| {
-            unavailable(format!(
-                "the configured OpenCode 2 executable did not report its version: {why}"
-            ))
-        })
-    }
-}
-
-#[async_trait::async_trait]
 pub(crate) trait Server: Send + Sync {
     async fn version(&self) -> Result<String, ErrorBody>;
     async fn session_info(&self, native: &str) -> Result<Option<Value>, ErrorBody>;
@@ -167,49 +136,6 @@ pub(crate) trait Server: Send + Sync {
         native: &str,
         cursor: Option<&str>,
     ) -> Result<(Vec<Box<RawValue>>, Option<String>), ErrorBody>;
-}
-
-#[async_trait::async_trait]
-impl Server for Client {
-    async fn version(&self) -> Result<String, ErrorBody> {
-        client_version(self).await.map_err(server_error)
-    }
-
-    async fn session_info(&self, native: &str) -> Result<Option<Value>, ErrorBody> {
-        self.session(native).await.map_err(server_error)
-    }
-
-    async fn import(&self, body: File, len: u64) -> Result<Value, ErrorBody> {
-        self.session_import_file(body, len)
-            .await
-            .map_err(|error| match error {
-                thalamus_harness_opencode::http::ClientError::Gone => failed(
-                    "opencode_import_route_missing",
-                    "the running OpenCode server does not serve session import",
-                ),
-                other => server_error(other),
-            })
-    }
-
-    async fn remove(&self, native: &str) -> Result<(), ErrorBody> {
-        self.remove(native).await.map(|_| ()).map_err(server_error)
-    }
-
-    async fn messages(
-        &self,
-        native: &str,
-        cursor: Option<&str>,
-    ) -> Result<(Vec<Box<RawValue>>, Option<String>), ErrorBody> {
-        let (rows, cursors) = self
-            .messages_text(native, cursor, 64)
-            .await
-            .map_err(server_error)?;
-        Ok((rows, cursors["next"].as_str().map(str::to_owned)))
-    }
-}
-
-fn server_error(error: impl std::fmt::Display) -> ErrorBody {
-    unavailable(format!("the OpenCode 2 server could not answer: {error}"))
 }
 
 /// Compare the restored session and message records. The receiver has not yet been
