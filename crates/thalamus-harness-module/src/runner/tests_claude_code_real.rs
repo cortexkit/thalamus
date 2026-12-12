@@ -58,6 +58,8 @@ mod say_live;
 mod selection;
 mod send_answers_early;
 mod senders_refresh;
+#[cfg(target_os = "linux")]
+mod spend_limit;
 mod steer_samples;
 mod stop_all;
 mod structured_output;

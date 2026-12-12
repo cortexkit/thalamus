@@ -829,6 +829,7 @@ LOCAL_HOST_BINARY = {
     # session file holds. No real account or quota.
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_runs_a_plan_tool_and_serves_what_the_model_was_sent",
     "thalamus-harness-module runner::tests_claude_code_real::send_answers_early::real_claude_code_first_send_answers_pending_before_cold_start_then_runs_the_turn",
+    "thalamus-harness-module runner::tests_claude_code_real::spend_limit::real_claude_code_spend_limit_pauses_then_resumes_or_cancels",
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_plan_view_is_what_the_model_was_sent",
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_takes_a_steer_into_the_running_turn",
     "thalamus-harness-module runner::tests_claude_code_real::parity::real_claude_code_pre_user_runs_on_first_and_later_sends",
@@ -1289,6 +1290,7 @@ LINUX_ONLY_MODULES = (
     "thalamus-harness test_support::executable_tests::executable_writer_survives_concurrent_fork_exec_stress",
     "harness-llm-runner-conformance::live ",
     "thalamus-harness-module pi_hosted::tests::identity::",
+    "thalamus-harness-module runner::tests_claude_code_real::spend_limit::",
     "thalamus-harness-module vault_relay::identity_tests::",
     "thalamus-harness-opencode host::tests::",
 )
