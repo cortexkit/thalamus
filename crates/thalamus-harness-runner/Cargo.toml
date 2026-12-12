@@ -1,0 +1,103 @@
+[package]
+name = "thalamus-harness-runner"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "The Thalamus harness runner: sessions, the runner store and the areas it shares a transaction with, behind host traits the harness module implements"
+
+[features]
+# Test seams in the runner's own code, and the runner internals and test helpers the
+# harness module's real-host tests use. The module's `test-support` feature turns it on;
+# shipped builds never enable it.
+test-support = ["dep:rustix"]
+# Test-only: compiles the runner's named crash points (src/runner/crash_hook.rs). The
+# module's `runner-crash-hooks` feature turns it on; shipped builds never enable it.
+runner-crash-hooks = []
+# Compiles the runner's test-only code (fields, counters, hooks a test arms) outside
+# its own unit tests, for the harness module's tests that drive the runner. Only the
+# module's dev-dependency turns it on, so neither a shipped build nor a `cargo build`
+# of the module (such as the holder image built with `test-support`) contains it.
+# Behaviour that would act unasked waits for `test_seams::switch_on`.
+test-seams = ["test-support", "dep:tracing-subscriber"]
+
+[dependencies]
+cortexkit-role-agent-data = { workspace = true }
+cortexkit-role-compaction = { workspace = true }
+cortexkit-tokens = { workspace = true }
+cortexkit-compaction-view = { workspace = true }
+thalamus-high-water = { path = "../thalamus-high-water" }
+thalamus-harness = { path = "../thalamus-harness" }
+thalamus-harness-support = { path = "../thalamus-harness-support" }
+uuid = { version = "1", features = ["v4", "serde"] }
+rand = { workspace = true }
+hyper = { workspace = true }
+http-body-util = { workspace = true }
+bytes = { workspace = true }
+subc-protocol = { workspace = true }
+subc-transport = { workspace = true }
+subc-client-rs = { workspace = true }
+tempfile = { workspace = true }
+subc-os = { workspace = true }
+cortexkit-role-tool-provider = { workspace = true }
+cortexkit-role-step-transform-provider = { workspace = true }
+cortexkit-paths = { workspace = true }
+# Inline events retain the content digest required by routing's durable reader.
+cortexkit-bus-client = "0.5"
+cortexkit-bus-naming = "=0.4.7"
+cortexkit-bus-nats = "=0.5.9"
+async-nats = "=0.50.0"
+futures-util = "0.3"
+base64 = "0.22"
+cortexkit-role-llm-runner = { workspace = true }
+fusiform-protocol = { workspace = true }
+# Derives Pi and Claude Code step hints' `harness_step_ref` (`runner::step_events`).
+cortexkit-usage-steps = { workspace = true }
+cortexkit-store = { workspace = true }
+cortexkit-store-types = { workspace = true }
+tracing = { workspace = true }
+rusqlite = { workspace = true }
+# Unix open flags the standard library doesn't name (O_NOFOLLOW).
+libc = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true, features = ["compress"] }
+cortexkit-length-refusal = { workspace = true }
+cortexkit-claustrum-client = { workspace = true }
+# The manifest and gateway share routing's auth spelling; declaration tests use its parser.
+cortexkit-role-routing = "=0.8.0"
+cortexkit-role-budget = "0.1.2"
+tokio = { workspace = true }
+async-trait = { workspace = true }
+# Validates structured output (llm-runner §9.4) with JSON Schema draft 2020-12. No
+# default features: a schema reference is never fetched over the network or from files.
+jsonschema = { version = "=0.58.6", default-features = false }
+# The IANA time zone database, compiled in, that a session cache policy's `hours.tz` is
+# checked against (llm-runner §9.3.5). Bundled rather than read from the system, so a
+# zone is accepted the same on every platform the module runs on.
+# Log capture for the test-only code a test-seams build compiles.
+tracing-subscriber = { version = "0.3", optional = true }
+jiff = { version = "0.2.39", default-features = false, features = ["std", "tzdb-bundle-always"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
+# Process CPU time (`ClockId::ProcessCPUTime`) for the step-cost measurements
+# (`tests::process_cpu_us`), compiled only for tests.
+rustix = { version = "1", features = ["time"], optional = true }
+
+[target.'cfg(windows)'.dependencies]
+broca-owner-only = { git = "https://github.com/cortexkit/broca.git", rev = "75959eec1d6bb3c07f22c91cb09a1244f919fda2" }
+
+[dev-dependencies]
+cortexkit-role-agent-data = { workspace = true, features = ["test-vectors"] }
+# The contract's published session_ref vectors, which head-backup stream names
+# are checked against.
+cortexkit-role-llm-runner = { workspace = true, features = ["test-vectors"] }
+thalamus-high-water = { path = "../thalamus-high-water", features = ["test-support"] }
+rusqlite = { workspace = true, features = ["backup", "trace"] }
+tracing-subscriber = "0.3"
+thalamus-harness = { path = "../thalamus-harness", features = ["test-support"] }
+libc = "0.2"
+tokio = { workspace = true, features = ["test-util"] }
+
+[target.'cfg(any(target_os = "linux", target_os = "macos"))'.dev-dependencies]
+# Process CPU time (`ClockId::ProcessCPUTime`) for the step-cost measurements.
+rustix = { version = "1", features = ["time"] }
