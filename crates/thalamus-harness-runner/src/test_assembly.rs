@@ -62,9 +62,13 @@ fn unavailable(what: &str) -> ! {
 #[cfg(feature = "test-seams")]
 pub struct ModuleAssembly {
     pub adapters: &'static dyn ContentAdapters,
-    pub move_hosts: fn(&BTreeMap<String, Arc<dyn Host>>) -> Box<dyn MoveHosts>,
+    pub move_hosts: MoveHostsFor,
     pub fallbacks: MoveFallbacks,
 }
+
+/// Builds the move hosts for a runner from the hosts it is given.
+#[cfg(feature = "test-seams")]
+pub type MoveHostsFor = fn(&BTreeMap<String, Arc<dyn Host>>) -> Box<dyn MoveHosts>;
 
 #[cfg(feature = "test-seams")]
 static MODULE: std::sync::OnceLock<ModuleAssembly> = std::sync::OnceLock::new();

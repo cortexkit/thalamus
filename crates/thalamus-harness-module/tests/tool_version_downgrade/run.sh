@@ -33,7 +33,7 @@ git -C "$old" diff --check HEAD
 git -C "$old" diff --stat HEAD
 
 cargo test --locked -p thalamus-harness-module --features test-support --lib -- \
-    --ignored --exact head_tools::tests::tool_version_tests::write_store_for_tool_version_downgrade
+    --ignored --exact runner_tests::head_tools_tests::tool_version_tests::write_store_for_tool_version_downgrade
 # An exact libtest filter succeeds even if it matches nothing. Require the fixture
 # before the old executable runs so a renamed or missing writer cannot pass.
 test -s "$THALAMUS_TOOL_VERSION_DOWNGRADE_DIR/store.db"

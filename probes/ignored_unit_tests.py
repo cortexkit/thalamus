@@ -51,7 +51,7 @@ CORPUS_REPLAYS: set[str] = set()
 # This writes a private store read by a test executable built from a pinned runner.
 LOCAL_ROLLBACK_PROBES = {
     # Run crates/thalamus-harness-module/tests/tool_version_downgrade/run.sh.
-    "thalamus-harness-module head_tools::tests::tool_version_tests::write_store_for_tool_version_downgrade",
+    "thalamus-harness-module runner_tests::head_tools_tests::tool_version_tests::write_store_for_tool_version_downgrade",
 }
 
 # Ignored lib tests that drive a real third-party program CI doesn't install. Each reads
@@ -386,14 +386,14 @@ LOCAL_HOST_BINARY = {
     # mapping the whole session gives it.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_the_index_numbers_each_message_as_the_whole_read",
     "thalamus-harness-module runner::tests_opencode2_real::number_fill::real_opencode2_number_fill_skips_idle_rows_from_real_tool_turns",
-    "thalamus-harness-module runner::compaction::numbers_tests::real_pi_the_index_numbers_each_message_as_the_whole_read",
+    "thalamus-harness-module runner_tests::runner_compaction_numbers_tests::real_pi_the_index_numbers_each_message_as_the_whole_read",
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_the_index_numbers_each_message_as_the_whole_read",
     # The fill of old part numbers on each real host (same binaries): the rows up to a cut
     # halfway through a session are deleted, the fill reads those messages' bodies back from
     # the host and writes their rows, and every page below the cut, read as a provider's
     # read before that window is, equals the whole read's entries.
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_pages_below_a_cut_are_the_whole_reads_after_the_fill",
-    "thalamus-harness-module runner::compaction::numbers_tests::real_pi_pages_below_a_cut_are_the_whole_reads_after_the_fill",
+    "thalamus-harness-module runner_tests::runner_compaction_numbers_tests::real_pi_pages_below_a_cut_are_the_whole_reads_after_the_fill",
     "thalamus-harness-module runner::tests_claude_code_real::real_claude_code_pages_below_a_cut_are_the_whole_reads_after_the_fill",
     # Agent streams on each real host (OpenCode 2 in THALAMUS_OPENCODE2_BIN, Pi in PI_BIN,
     # Claude Code in THALAMUS_CLAUDE_CODE_BIN, each with python3): a head streamed to a
@@ -526,20 +526,20 @@ LOCAL_HOST_BINARY = {
     # THALAMUS_OPENCODE2_BIN (OpenCode 2.4.3) or PI_BIN (the pinned Pi), and python3: the
     # person's steer hands back a waiting call, whose late result then comes as a notice,
     # and `session.stop_all` ends the turn and asks every provider to stop.
-    "thalamus-harness-module runner::tests_call_yield::real_opencode2_the_persons_steer_hands_back_a_waiting_call",
-    "thalamus-harness-module runner::tests_call_yield::real_opencode2_a_persons_steer_hands_back_a_call_that_starts_later",
-    "thalamus-harness-module runner::tests_call_yield::real_opencode2_stop_all_ends_the_turn_and_stops_every_provider",
-    "thalamus-harness-module runner::tests_call_yield::real_pi_the_persons_steer_hands_back_a_waiting_call",
-    "thalamus-harness-module runner::tests_call_yield::real_pi_a_persons_steer_hands_back_a_call_that_starts_later",
-    "thalamus-harness-module runner::tests_call_yield::real_pi_a_steer_hands_back_a_waiting_call_only_once_pi_holds_it",
-    "thalamus-harness-module runner::tests_call_yield::real_pi_stop_all_ends_the_turn_and_stops_every_provider",
+    "thalamus-harness-module runner_tests::runner_tests_call_yield::real_opencode2_the_persons_steer_hands_back_a_waiting_call",
+    "thalamus-harness-module runner_tests::runner_tests_call_yield::real_opencode2_a_persons_steer_hands_back_a_call_that_starts_later",
+    "thalamus-harness-module runner_tests::runner_tests_call_yield::real_opencode2_stop_all_ends_the_turn_and_stops_every_provider",
+    "thalamus-harness-module runner_tests::runner_tests_call_yield::real_pi_the_persons_steer_hands_back_a_waiting_call",
+    "thalamus-harness-module runner_tests::runner_tests_call_yield::real_pi_a_persons_steer_hands_back_a_call_that_starts_later",
+    "thalamus-harness-module runner_tests::runner_tests_call_yield::real_pi_a_steer_hands_back_a_waiting_call_only_once_pi_holds_it",
+    "thalamus-harness-module runner_tests::runner_tests_call_yield::real_pi_stop_all_ends_the_turn_and_stops_every_provider",
     # The same hosts: the scope owner's urgent message (`yield: true`) hands back a waiting
     # call with reason `urgent_notice`, whose late result then comes as a notice.
-    "thalamus-harness-module runner::tests_call_yield::real_opencode2_the_owners_urgent_message_hands_back_a_waiting_call",
-    "thalamus-harness-module runner::tests_call_yield::real_pi_the_owners_urgent_message_hands_back_a_waiting_call",
+    "thalamus-harness-module runner_tests::runner_tests_call_yield::real_opencode2_the_owners_urgent_message_hands_back_a_waiting_call",
+    "thalamus-harness-module runner_tests::runner_tests_call_yield::real_pi_the_owners_urgent_message_hands_back_a_waiting_call",
     # PI_BIN (the pinned Pi) and python3: a Stop while a plan tool call is out answers within
     # seconds, rather than waiting on Pi's next model step until its deadline.
-    "thalamus-harness-module runner::tests_call_yield::real_pi_stop_with_a_tool_call_out_ends_the_turn_promptly",
+    "thalamus-harness-module runner_tests::runner_tests_call_yield::real_pi_stop_with_a_tool_call_out_ends_the_turn_promptly",
     "thalamus-harness-module runner::tests_opencode2_real::real_opencode2_reads_on_an_idle_session_cost_a_few_messages",
     # A model request whose newest message the runner already stores asks the server
     # nothing before its step is answered; one whose newest message isn't stored yet
@@ -1156,7 +1156,7 @@ LOCAL_HOST_BINARY = {
 # correctness claims. Running them in CI's debug build would measure a different workload.
 LOCAL_BENCHMARKS = {
     # One payer sweep with the watermark behind and past a large payer store.
-    "thalamus-harness-module payer::tests::payer_sweep_cost_at_300k_records",
+    "thalamus-harness-module runner_tests::payer_tests::payer_sweep_cost_at_300k_records",
     # The module's process CPU per Pi model step at 1,000 and 150,000 journal entries,
     # in release mode with --nocapture: the per-step cost a compaction runner must keep
     # flat as a session grows.
@@ -1170,7 +1170,7 @@ LOCAL_BENCHMARKS = {
     "thalamus-harness-module pi_head::open::tests::pi_history_handover_memory",
     # How long session.adopt takes on a Pi head while a 117,000-entry journal is handed
     # over in batches, against the longest batch and the whole handover.
-    "thalamus-harness-module runner::tests_adopt_speed::pi_adopt_during_a_long_journal_handover",
+    "thalamus-harness-module runner_tests::runner_tests_adopt_speed::pi_adopt_during_a_long_journal_handover",
     # The same per-turn cost for an OpenCode 2 head, with OpenCode 2.4.3 in
     # THALAMUS_OPENCODE2_BIN and the history imported through the server's import route.
     "thalamus-harness-module runner::tests_opencode2_real::opencode2_turn_cost_at_1k_and_150k_messages",
@@ -1193,11 +1193,11 @@ LOCAL_BENCHMARKS = {
     # Where a model request's compaction step spends its time, phase by phase, over a
     # 500-message window of OpenCode 2 and Pi rows on an in-memory host, in release mode
     # with --nocapture.
-    "thalamus-harness-module runner::compaction::cost_tests::a_steps_compaction_time_split_by_phase_on_a_500_message_window",
+    "thalamus-harness-runner runner::compaction::cost_tests::a_steps_compaction_time_split_by_phase_on_a_500_message_window",
     # What a compaction provider's reads of entries before the window cost on a
     # 6,000-message session of OpenCode 2 and Pi rows on an in-memory host, against the
     # whole-transcript read each replaces, in release mode with --nocapture.
-    "thalamus-harness-module runner::compaction::before_tests::reads_before_the_window_on_a_6000_message_session",
+    "thalamus-harness-runner runner::compaction::before_tests::reads_before_the_window_on_a_6000_message_session",
     # How long the media backfill's scan of OpenCode 2's own database takes, page by page,
     # over one session of 160,000 messages in OpenCode 2.2.3's shape, with --nocapture.
     "thalamus-harness-module opencode2::stored_media::tests::scan_cost_on_a_160000_message_session",
@@ -1205,7 +1205,7 @@ LOCAL_BENCHMARKS = {
     # the ones intake gives now, over one session of 100,000 messages: the start's naming,
     # each step and the whole pass, and the longest read of the session meanwhile, with
     # --nocapture.
-    "thalamus-harness-module runner::store::media_backfill::tests::part_digest_backfill_cost_on_100000_messages",
+    "thalamus-harness-runner runner::store::media_backfill::tests::part_digest_backfill_cost_on_100000_messages",
     # What reading a Pi head's journal costs at 1,000 and 150,000 entries, read by read:
     # time and bytes read, in release mode with --nocapture.
     "thalamus-harness-pi content::tests::journal_read_cost_at_1k_and_150k_entries",
@@ -1215,19 +1215,19 @@ LOCAL_BENCHMARKS = {
     # What the routing observation outbox adds to each account observation: one insert
     # when it is made and one delete once routing has it, each in its own transaction on
     # a file-backed store, over 5,000 observations, in release mode with --nocapture.
-    "thalamus-harness-module routing::tests::outbox_write_cost_per_observation",
+    "thalamus-harness-runner routing::tests::outbox_write_cost_per_observation",
     # Records bus bodies for synthetic successful account observations to a supplied directory.
-    "thalamus-harness-module routing::tests::record_route_fact_limit_samples",
-    "thalamus-harness-module routing::tests::record_route_fact_success_samples",
+    "thalamus-harness-runner routing::tests::record_route_fact_limit_samples",
+    "thalamus-harness-runner routing::tests::record_route_fact_success_samples",
     # Writer occupancy for one billing publication over 900 synthetic 14 KB session
     # records; run alone on Linux with --ignored --nocapture, with no timing assertion.
-    "thalamus-harness-module runner::billing::tests::writer_hold_for_900_sessions",
+    "thalamus-harness-module runner_tests::runner_billing_tests::writer_hold_for_900_sessions",
     # Process CPU per watcher tick with 1,300 settled sessions and five running ones on
     # the stand-in host, over one whole backstop pass; release mode with --nocapture.
-    "thalamus-harness-module runner::tests_sweep_sets::sweep_cost_with_1300_idle_and_5_busy_sessions",
+    "thalamus-harness-runner runner::tests_sweep_sets::sweep_cost_with_1300_idle_and_5_busy_sessions",
     # Process CPU and store-read accounting with frozen tool plans and 200ms intake
     # writes, over a backstop pass; run alone in release mode with --nocapture.
-    "thalamus-harness-module runner::tests_sweep_cost::sweep_cost_with_frozen_plans_and_intake",
+    "thalamus-harness-module runner_tests::runner_tests_sweep_cost_module::sweep_cost_with_frozen_plans_and_intake",
 }
 
 # Explicit capacity proofs, run on Linux with --ignored --nocapture. 175,000 synthetic
@@ -1243,13 +1243,13 @@ LOCAL_CAPACITY = {
     # runs turns (prints the intake's time and longest write, the turns' times, peak
     # memory and the requests made of the server).
     "thalamus-harness-module runner::tests_opencode2_real::long_session_cost::opencode2_moved_rows_intake_cost_at_123000_messages",
-    "thalamus-harness-module runner::store::entries::tests::stores_175000_entries_beyond_single_value_limit_and_pages",
+    "thalamus-harness-runner runner::store::entries::tests::stores_175000_entries_beyond_single_value_limit_and_pages",
     # Deleting a million rows of tables nothing reads at module start, in short batches
     # (prints the total time and the longest batch).
-    "thalamus-harness-module runner::store::unread_rows::tests::reclaims_a_million_unread_rows_in_short_batches",
+    "thalamus-harness-runner runner::store::unread_rows::tests::reclaims_a_million_unread_rows_in_short_batches",
     # Deleting a dead history line of 200,000 entries in writes of at most 5,000 rows
     # (prints the rows per second and the longest write).
-    "thalamus-harness-module runner::store::dead_lines::tests::deletes_a_line_of_200000_entries_in_short_writes",
+    "thalamus-harness-runner runner::store::dead_lines::tests::deletes_a_line_of_200000_entries_in_short_writes",
 }
 
 # Ignored tests another test runs as a separate process: each does nothing unless the
