@@ -5,7 +5,10 @@ pub use thalamus_harness_runner::runner::*;
 /// The runner's stand-in host, whose fixtures here build their runners with the module's
 /// real content adapters and move hosts, as they did before the runner had its own crate
 /// ([`crate::runner_assembly::use_for_stand_in`]).
+// It stands in for the runner's own `stand_in`, which the glob above also brings in, so
+// the module's tests reach these fixtures by the path they always used.
 #[cfg(test)]
+#[allow(hidden_glob_reexports)]
 pub(crate) mod stand_in {
     pub(crate) use thalamus_harness_runner::runner::stand_in::*;
 
