@@ -794,18 +794,7 @@ impl RestoreHeads for Listed {
     }
 }
 
-/// The hosts of sessions kept in files: no session info, and one version for the header.
-pub(crate) struct FileHosts(pub String);
-
-#[async_trait::async_trait]
-impl Hosts for FileHosts {
-    async fn session_info(&self, _native: &str) -> Result<Option<Vec<u8>>, String> {
-        Ok(None)
-    }
-    async fn version(&self, _head: &Head) -> Option<String> {
-        Some(self.0.clone())
-    }
-}
+pub(crate) use thalamus_harness_runner::agent_streams::producer::FileHosts;
 
 /// The stand-in door whose cloud copy keeps up with every admit, the cursor store, and the
 /// producer a round trip streams through.

@@ -32,27 +32,23 @@ use std::{
     sync::Arc,
 };
 
-mod folder;
-pub(crate) mod handoff;
-mod host;
-pub(crate) mod journal;
-#[cfg(all(test, target_os = "linux"))]
-mod memory_tests;
+pub mod folder;
+pub mod handoff;
+pub mod host;
+pub mod journal;
 mod spool;
-pub(crate) mod stage;
-#[cfg(test)]
-mod tests;
+pub mod stage;
 
-#[cfg(test)]
-pub(crate) use folder::tests::{root as test_root, Inventory as TestInventory};
+#[cfg(any(test, feature = "test-seams"))]
+pub use folder::tests::{root as test_root, Inventory as TestInventory};
 pub(crate) use folder::Registry;
-pub(crate) use host::Host;
-pub(crate) use host::{Connected, Server};
-pub(crate) use journal::{FileHost, JournalHost};
+pub use host::Host;
+pub use host::{Connected, Server};
+pub use journal::{FileHost, JournalHost};
 
 /// Download a sealed cut and replay it exactly as `import` stages it, returning the
 /// runner state that activation would install.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 pub(crate) async fn sealed_runner_state(
     door: Arc<dyn Transport>,
     cut: &str,
@@ -67,7 +63,7 @@ pub(crate) async fn sealed_runner_state(
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum Kind {
+pub enum Kind {
     #[default]
     OpenCode,
     Pi,
@@ -75,11 +71,11 @@ pub(crate) enum Kind {
 }
 
 impl Kind {
-    pub(crate) fn harness(self) -> &'static str {
+    pub fn harness(self) -> &'static str {
         match self {
-            Self::OpenCode => crate::opencode2::HARNESS,
-            Self::Pi => crate::pi_head::HARNESS,
-            Self::ClaudeCode => crate::claude_code::HARNESS,
+            Self::OpenCode => crate::runner::host::OPENCODE2,
+            Self::Pi => crate::runner::host::PI,
+            Self::ClaudeCode => crate::runner::host::CLAUDE_CODE,
         }
     }
 
@@ -96,7 +92,7 @@ impl Kind {
     }
 }
 
-pub(crate) struct Receiver {
+pub struct Receiver {
     root: PathBuf,
     door: Door<dyn Transport>,
     registry: Arc<dyn Registry>,
@@ -109,7 +105,7 @@ pub(crate) struct Receiver {
 }
 
 #[derive(Debug, Deserialize, Serialize)]
-pub(crate) struct Pending {
+pub struct Pending {
     pub folder: folder::Folder,
     pub native: String,
     pub agent: String,
@@ -118,17 +114,17 @@ pub(crate) struct Pending {
     // The local Pi journal may have a different first-line length from the cut.
     // Stream handoff needs both lengths to map the covered file offset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pi_header: Option<journal::PiHeaderLengths>,
-    version: String,
-    digest: Digest,
+    pub pi_header: Option<journal::PiHeaderLengths>,
+    pub version: String,
+    pub digest: Digest,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    closed: Option<Closed>,
+    pub closed: Option<Closed>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pi_paths: Option<crate::runner::host::PrivateHostPaths>,
+    pub pi_paths: Option<crate::runner::host::PrivateHostPaths>,
 }
 
 impl Receiver {
-    pub(crate) fn new(
+    pub fn new(
         root: &Path,
         door: Arc<dyn Transport>,
         registry: Arc<dyn Registry>,
@@ -145,11 +141,7 @@ impl Receiver {
         }
     }
 
-    pub(crate) fn with_file_hosts(
-        mut self,
-        pi: Option<FileHost>,
-        claude_code: Option<FileHost>,
-    ) -> Self {
+    pub fn with_file_hosts(mut self, pi: Option<FileHost>, claude_code: Option<FileHost>) -> Self {
         self.pi = pi;
         self.claude_code = claude_code;
         self
@@ -811,18 +803,18 @@ async fn check_exact(
     }).await.map_err(cuts::store_error)?
 }
 
-struct Loaded {
-    stream: stage::Stream,
-    native: String,
-    source: runner_snapshot::Source,
-    newest: Option<String>,
+pub struct Loaded {
+    pub stream: stage::Stream,
+    pub native: String,
+    pub source: runner_snapshot::Source,
+    pub newest: Option<String>,
     /// The cut's format, from the harness version its runner state recorded and the
     /// frame version its header names.
-    format: String,
+    pub format: String,
 }
 
 impl Loaded {
-    fn journal(&self) -> &Arc<spool::File> {
+    pub fn journal(&self) -> &Arc<spool::File> {
         self.stream.journal.as_ref().expect("file stream")
     }
 
@@ -830,7 +822,7 @@ impl Loaded {
         self.stream.records.as_ref().expect("record stream")
     }
 
-    fn rewrite_pi(
+    pub fn rewrite_pi(
         &mut self,
         folder: &str,
         lengths: Option<journal::PiHeaderLengths>,
@@ -1172,7 +1164,7 @@ const CLAUDE_MOVE_VERSIONS: &[&str] = &[
 /// moves at that version haven't been proven on a real host. This is the only rule for
 /// what this build reads: it reads exactly what it writes, because a move between
 /// different harness versions is refused until that pair has passed a real test.
-pub(crate) fn write_format(kind: Kind, version: &str) -> Option<String> {
+pub fn write_format(kind: Kind, version: &str) -> Option<String> {
     let proven = match kind {
         Kind::OpenCode => true,
         Kind::Pi => PI_MOVE_VERSIONS.contains(&version),
@@ -1242,7 +1234,7 @@ pub(crate) fn check_format(
 
 /// [`check_format`] for a conversation recorded at harness version `found` in this
 /// build's frame layout.
-pub(crate) fn check_version(
+pub fn check_version(
     kind: Kind,
     found: &str,
     running: &str,
@@ -1260,7 +1252,7 @@ pub(crate) fn check_version(
 /// proven move format: the version each file host launches by default. The module's
 /// assembly gives them to the runner (`Runner::build`).
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct MoveFallbacks {
+pub struct MoveFallbacks {
     pub pi: &'static str,
     pub claude_code: &'static str,
 }
@@ -1328,11 +1320,11 @@ fn snapshot_error(error: runner_snapshot::Error) -> ErrorBody {
     }
 }
 
-pub(crate) fn failed(code: &str, message: impl Into<String>) -> ErrorBody {
+pub fn failed(code: &str, message: impl Into<String>) -> ErrorBody {
     ErrorBody::with_participant_failed_detail(ParticipantFailedDetail::new(code), message)
 }
 
-pub(crate) fn digest_mismatch(reason: &str, message: impl Into<String>) -> ErrorBody {
+pub fn digest_mismatch(reason: &str, message: impl Into<String>) -> ErrorBody {
     ErrorBody::with_digest_mismatch_detail(DigestMismatchDetail::new(reason), message)
 }
 

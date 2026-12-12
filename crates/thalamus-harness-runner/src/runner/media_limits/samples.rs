@@ -8,7 +8,7 @@ use crate::runner::{export::scrub_sample, subscribe::Subscription, Binding, Runn
 
 const RECORD_DIR: &str = "THALAMUS_RECORD_RUN_MEDIA_LIMIT_DIR";
 
-pub(crate) async fn check(
+pub async fn check(
     runner: &Runner,
     binding: &Binding,
     subscription: &mut Subscription,
@@ -42,7 +42,10 @@ pub(crate) async fn check(
         _ => panic!("no sample run id for {host}"),
     };
     let stable_run = format!("run_{number:032x}");
-    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let manifest = Path::new(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../thalamus-harness-module"
+    ));
     let repo = fs::canonicalize(manifest.join("../..")).unwrap();
     let fixtures = manifest.join("test-vectors/run-media-limit-v2");
     let recording = std::env::var_os(RECORD_DIR).map(|dir| repo.join(dir));

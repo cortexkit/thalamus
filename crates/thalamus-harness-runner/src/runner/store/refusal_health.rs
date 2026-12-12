@@ -3,11 +3,11 @@ use super::*;
 use std::collections::BTreeMap;
 
 #[derive(Clone, Debug)]
-pub(super) struct Session {
-    harness: String,
-    native: String,
-    reason: Option<String>,
-    streak: u8,
+pub struct Session {
+    pub harness: String,
+    pub native: String,
+    pub reason: Option<String>,
+    pub streak: u8,
 }
 
 impl Session {
@@ -36,7 +36,7 @@ impl Session {
 }
 
 #[derive(Default)]
-pub(super) struct Index {
+pub struct Index {
     sessions: BTreeMap<String, Session>,
     reasons: BTreeMap<String, usize>,
     blocked: usize,
@@ -131,7 +131,7 @@ impl Index {
         Ok(Some(next))
     }
 
-    fn insert(&mut self, reference: &str, next: Session) {
+    pub fn insert(&mut self, reference: &str, next: Session) {
         if let Some(reason) = next.blocked_reason() {
             *self.reasons.entry(reason.to_owned()).or_default() += 1;
             self.blocked += 1;
@@ -139,7 +139,7 @@ impl Index {
         self.sessions.insert(reference.to_owned(), next);
     }
 
-    pub(super) fn update(&mut self, reference: &str, next: Option<Session>) {
+    pub fn update(&mut self, reference: &str, next: Option<Session>) {
         if self
             .sessions
             .get(reference)
@@ -176,7 +176,7 @@ impl Index {
         }
     }
 
-    pub(super) fn snapshot(&self) -> (usize, Option<String>) {
+    pub fn snapshot(&self) -> (usize, Option<String>) {
         let count = self.blocked;
         // BTreeMap order makes a tie deterministic without walking the sessions.
         let common = self
@@ -190,7 +190,7 @@ impl Index {
 }
 
 impl super::super::Runner {
-    pub(crate) fn refusing_steps_health(&self) -> (usize, Option<String>) {
+    pub fn refusing_steps_health(&self) -> (usize, Option<String>) {
         self.store
             .refusal_health
             .lock()
@@ -198,6 +198,3 @@ impl super::super::Runner {
             .snapshot()
     }
 }
-
-#[cfg(test)]
-mod tests;

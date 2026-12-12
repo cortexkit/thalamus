@@ -2,7 +2,7 @@
 use super::*;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Facts {
+pub struct Facts {
     pub run_id: String,
     pub first_request_seen: bool,
     pub final_step: bool,

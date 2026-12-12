@@ -21,7 +21,7 @@ const HOUR_MS: u64 = 60 * 60 * 1000;
 const SEEN_LIMIT: usize = 256;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub(super) struct Invocation {
+pub struct Invocation {
     pub invocation_id: String,
     pub call_key: String,
     provider: String,

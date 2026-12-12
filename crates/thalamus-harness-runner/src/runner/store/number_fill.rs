@@ -34,7 +34,7 @@ const SCAN: u64 = 2_048;
 
 /// A session's fill, as stored.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct FillState {
+pub struct FillState {
     /// The history line the state was taken on.
     pub lineage: String,
     /// Every message of the line has its row and the count was checked.
@@ -95,7 +95,7 @@ mod import_tests;
 
 impl Tx<'_> {
     /// The session's fill state, as stored.
-    pub(crate) fn number_fill_state(&self) -> rusqlite::Result<Option<FillState>> {
+    pub fn number_fill_state(&self) -> rusqlite::Result<Option<FillState>> {
         self.tx
             .query_row(
                 "SELECT lineage, state, start, frontier, checked, forward, forward_high, found, expected
@@ -611,7 +611,7 @@ impl Tx<'_> {
     /// A read found the row at `ordinal` doesn't fit its message: delete that row and
     /// every row below it, and start the session's fill again from the rows left. Answers
     /// how many rows went.
-    pub(crate) fn refill_numbers_through(&self, ordinal: u64) -> rusqlite::Result<usize> {
+    pub fn refill_numbers_through(&self, ordinal: u64) -> rusqlite::Result<usize> {
         let deleted = self.tx.execute(
             "DELETE FROM harness_runner_message_numbers WHERE session_ref=?1 AND ordinal<=?2",
             params![self.session_ref, sql_i64(ordinal)?],
@@ -629,7 +629,7 @@ impl Tx<'_> {
     /// The index entries at ordinals `from..=through` of line `lineage`, oldest first,
     /// their bodies there only when the runner holds them: the caller reads the rest back
     /// from the harness after its transaction ([`Store::number_fill_entries_later`]).
-    pub(crate) fn number_fill_entries(
+    pub fn number_fill_entries(
         &self,
         lineage: &str,
         from: u64,
@@ -653,7 +653,7 @@ impl Store {
     /// Read a fill step's contiguous range and its host predecessor in one snapshot,
     /// then release the connection before asking the host for bodies. Runner-written
     /// ordinals do not have host ids, so only a host predecessor can anchor the page.
-    pub(crate) async fn number_fill_entries_later(
+    pub async fn number_fill_entries_later(
         &self,
         session_ref: &str,
         lineage: &str,

@@ -37,7 +37,7 @@ impl OpenRequest {
     }
 }
 
-pub(crate) trait PiAttachment: Send + Sync {
+pub trait PiAttachment: Send + Sync {
     fn check_bind(&self, token: &str, key: &str) -> Result<(), &'static str>;
     fn associate_session_file(&self, key: &str, file: PathBuf);
     fn attach(

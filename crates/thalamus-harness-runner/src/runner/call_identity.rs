@@ -67,7 +67,7 @@ fn pi_imported_key(entry_id: &str, call: &str) -> String {
 /// key that runner gave it, and is served naming that runner as its `call_carrier`, so a
 /// reader that stored rows under `(carrier, call_key)` still finds them.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct ImportedCalls {
+pub struct ImportedCalls {
     /// The module id of the runner that minted the keys.
     pub carrier: String,
     /// The last entry that runner held. Every call in an entry up to it is the carrier's,
@@ -83,7 +83,7 @@ pub(crate) struct ImportedCalls {
 /// The last entry the carrying runner held of a moved session: its message id, its
 /// number and when it was stored, from the session's message index.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Through {
+pub struct Through {
     pub mid: String,
     pub ordinal: u64,
     pub written_at: u64,
@@ -92,7 +92,7 @@ pub(crate) struct Through {
 /// A call's key as it is served, the runner that minted it when that is another runner,
 /// and the key this module would give the call itself.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Keyed {
+pub struct Keyed {
     pub key: String,
     pub carrier: Option<String>,
     own: String,
@@ -148,7 +148,7 @@ impl Keyed {
 pub(crate) type Index<'a> = &'a dyn Fn(&str) -> rusqlite::Result<Option<(u64, u64)>>;
 
 /// [`Index`] over the session `tx` reads.
-pub(crate) fn index_of<'a>(
+pub fn index_of<'a>(
     tx: &'a store::Tx<'_>,
 ) -> impl Fn(&str) -> rusqlite::Result<Option<(u64, u64)>> + 'a {
     move |mid| {
@@ -161,14 +161,14 @@ pub(crate) fn index_of<'a>(
 /// How one session's calls are keyed: by this module, or, for calls imported with the
 /// session, by the runner that minted them.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct CallKeys {
+pub struct CallKeys {
     session: String,
     pi_names: Option<PiNames>,
     imports: Vec<ImportedCalls>,
 }
 
 impl CallKeys {
-    pub(crate) fn of(session: &SessionRecord) -> Self {
+    pub fn of(session: &SessionRecord) -> Self {
         Self::new(
             session.session.clone(),
             session.imported_calls.clone(),
@@ -190,7 +190,7 @@ impl CallKeys {
     }
 
     /// The keys of a session that imported no calls, whose host session id is `session`.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     pub(crate) fn native(session: &str) -> Self {
         Self::new(session.into(), Vec::new(), None)
     }
@@ -296,7 +296,7 @@ impl CallKeys {
     /// Each tool call `message` holds, in the order the message holds them, by the model's
     /// call id (empty when the call has none), with its served key, or `None` for a call
     /// with no key yet.
-    pub(crate) fn of_message(
+    pub fn of_message(
         &self,
         index: Index<'_>,
         message: &Value,

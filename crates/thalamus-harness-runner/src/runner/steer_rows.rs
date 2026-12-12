@@ -96,7 +96,7 @@ impl SteerRow {
 
 impl Runner {
     pub(super) fn serve_host_frame_lists(&self) -> bool {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         if self
             .legacy_host_frames
             .load(std::sync::atomic::Ordering::Relaxed)

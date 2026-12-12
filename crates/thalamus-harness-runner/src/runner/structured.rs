@@ -6,12 +6,12 @@ mod journal;
 mod lane;
 pub(super) use intake::finish_split_step;
 pub(super) use intake::finish_step;
-pub(crate) use intake::SubmitStep;
-pub(crate) use journal::{AcceptedSubmit, JournalSubmit};
+pub use intake::SubmitStep;
+pub use journal::{AcceptedSubmit, JournalSubmit};
 pub(super) use lane::apply_surface;
 pub(super) use lane::Submission;
 pub use lane::SubmitOrder;
-pub(crate) use lane::SKIPPED;
+pub use lane::SKIPPED;
 #[cfg(test)]
 mod tests;
 
@@ -77,7 +77,7 @@ pub(super) fn check_follow(
 /// Stored additively on the record that admits a run. Rendering decodes the schema
 /// from its canonical bytes, never from a later send or a session-wide setting.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub(crate) struct Frozen {
+pub struct Frozen {
     pub mode: Mode,
     pub name: Option<String>,
     pub schema_jcs: String,

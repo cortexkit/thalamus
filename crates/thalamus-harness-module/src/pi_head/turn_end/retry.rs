@@ -1,5 +1,5 @@
 //! Positive proof of an unwritten line permits one fresh keyed handover.
-use super::Replay;
+use super::{Replay, ReplayKey};
 use thalamus_holder::protocol::{OpRecord, OpState};
 
 pub(super) enum Next {

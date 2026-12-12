@@ -2,7 +2,7 @@
 use super::*;
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct RecordedModel {
+pub struct RecordedModel {
     pub host: &'static str,
     pub provider: &'static str,
     pub model: &'static str,
@@ -48,20 +48,20 @@ const fn recorded_models() -> [RecordedModel; 12] {
 /// A hint handed to a host that owns the frozen request. The host checks adaptive
 /// thinking when required and computes the lower effort from that request, not live state.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
-pub(crate) struct Hint {
+pub struct Hint {
     pub effort: ForkEffort,
     pub requires_adaptive: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub(crate) struct Change {
+pub struct Change {
     pub effort: ForkEffort,
     pub previous: String,
     pub model: Value,
 }
 
 impl Change {
-    pub(crate) fn marker(&self) -> Value {
+    pub fn marker(&self) -> Value {
         json!({"effort": self.effort, "previous": self.previous})
     }
 }
@@ -92,7 +92,7 @@ impl Runner {
             .is_some_and(|host_impl| !host_impl.forks().effort_models(host).is_empty())
     }
 
-    pub(crate) fn fork_effort_hint(
+    pub fn fork_effort_hint(
         &self,
         host: &str,
         model: &Value,
@@ -129,18 +129,15 @@ impl Runner {
 
 /// An extension or gateway may report a changed effort only for an admitted hint,
 /// and never above it. An absent/invalid confirmation preserves the old answer bytes.
-pub(crate) fn confirmed(
-    hint: Option<ForkEffort>,
-    applied: Option<ForkEffort>,
-) -> Option<ForkEffort> {
+pub fn confirmed(hint: Option<ForkEffort>, applied: Option<ForkEffort>) -> Option<ForkEffort> {
     applied.filter(|applied| hint.is_some_and(|hint| *applied <= hint))
 }
 
-pub(crate) fn level(value: &Value) -> Option<ForkEffort> {
+pub fn level(value: &Value) -> Option<ForkEffort> {
     serde_json::from_value(value.clone()).ok()
 }
 
-pub(crate) fn lower(hint: ForkEffort, previous: &str) -> Option<ForkEffort> {
+pub fn lower(hint: ForkEffort, previous: &str) -> Option<ForkEffort> {
     let previous = ["low", "medium", "high", "xhigh", "max"]
         .iter()
         .position(|level| *level == previous)?;

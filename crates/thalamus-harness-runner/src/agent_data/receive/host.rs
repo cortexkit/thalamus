@@ -3,7 +3,7 @@ use serde_json::{value::RawValue, Value};
 use std::{collections::BTreeMap, fs::File, path::PathBuf, sync::Arc};
 
 #[async_trait::async_trait]
-pub(crate) trait Host: Send + Sync {
+pub trait Host: Send + Sync {
     async fn connect(&self) -> Result<Connected, ErrorBody>;
 
     fn stream_database(&self) -> Option<PathBuf> {
@@ -23,12 +23,12 @@ pub(crate) trait Host: Send + Sync {
     }
 }
 
-pub(crate) enum Connected {
+pub enum Connected {
     OpenCode(Arc<dyn Server>),
     File(super::journal::FileConnection),
 }
 
-pub(super) enum Target<'a> {
+pub enum Target<'a> {
     OpenCode(&'a dyn Server, &'a str),
     File(PathBuf, Arc<dyn super::journal::JournalHost>),
 }
@@ -63,7 +63,7 @@ impl Target<'_> {
         }
     }
 
-    pub(super) async fn rebuild(
+    pub async fn rebuild(
         &self,
         loaded: &super::Loaded,
         pending: &super::Pending,
@@ -103,7 +103,7 @@ impl Target<'_> {
         }
     }
 
-    pub(super) async fn verify(
+    pub async fn verify(
         &self,
         loaded: &super::Loaded,
         pending: &super::Pending,
@@ -128,7 +128,7 @@ impl Target<'_> {
 }
 
 #[async_trait::async_trait]
-pub(crate) trait Server: Send + Sync {
+pub trait Server: Send + Sync {
     async fn version(&self) -> Result<String, ErrorBody>;
     async fn session_info(&self, native: &str) -> Result<Option<Value>, ErrorBody>;
     async fn import(&self, body: File, len: u64) -> Result<Value, ErrorBody>;

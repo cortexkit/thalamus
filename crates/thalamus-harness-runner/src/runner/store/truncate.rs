@@ -61,7 +61,7 @@ use crate::sqlite_integer::{optional_sql_i64, read_u64, sql_i64};
 /// A planned removal of a history line's newest entries, used by undo, prefix
 /// replacement and host-journal intake.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct LineCut {
+pub struct LineCut {
     pub lineage: String,
     /// The line's end when the cut was planned: the ordinal its next entry would take.
     pub end: u64,
@@ -80,7 +80,7 @@ pub(crate) struct LineEntry {
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum CutOutcome {
+pub enum CutOutcome {
     /// The entries are gone; their message ids, oldest first.
     Cut(Vec<String>),
     /// The line changed after the cut was planned (another write appended to it, or the
@@ -94,15 +94,15 @@ pub(crate) enum CutOutcome {
 /// Work the cut did, for the tests that check it stays proportional to what it removes:
 /// rows its queries returned, rows its statements changed, and SQLite virtual-machine
 /// steps, which grow with every row a statement visits, matched or not.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct CutCost {
+pub struct CutCost {
     pub rows_read: u64,
     pub rows_written: u64,
     pub vm_steps: u64,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 thread_local! {
     static CUT_COST: std::cell::Cell<CutCost> = const { std::cell::Cell::new(CutCost {
         rows_read: 0, rows_written: 0, vm_steps: 0,
@@ -110,12 +110,12 @@ thread_local! {
 }
 
 /// The work counted since the last call, on this thread.
-#[cfg(test)]
-pub(crate) fn take_cut_cost() -> CutCost {
+#[cfg(any(test, feature = "test-seams"))]
+pub fn take_cut_cost() -> CutCost {
     CUT_COST.replace(CutCost::default())
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 fn count(read: usize, written: usize, statement: &rusqlite::Statement<'_>) {
     let steps = statement.get_status(rusqlite::StatementStatus::VmStep);
     CUT_COST.with(|cell| {
@@ -133,11 +133,7 @@ impl Tx<'_> {
     /// cursor anchored before it stays valid. `Moved` (the line no longer matches the
     /// plan) and `Unfit` (the suffix cannot be cut in place) write nothing. The caller may store
     /// replacement entries after the cut before committing.
-    pub(crate) fn cut_current_line(
-        &mut self,
-        cut: &LineCut,
-        now: u64,
-    ) -> rusqlite::Result<CutOutcome> {
+    pub fn cut_current_line(&mut self, cut: &LineCut, now: u64) -> rusqlite::Result<CutOutcome> {
         let outcome = self.truncate_line(cut, now)?;
         if matches!(outcome, CutOutcome::Cut(_)) {
             self.note_history_rewrite(Some(cut.keep_end))?;
@@ -149,7 +145,7 @@ impl Tx<'_> {
     fn cut_execute(&self, sql: &str, params: impl rusqlite::Params) -> rusqlite::Result<usize> {
         let mut statement = self.tx.prepare(sql)?;
         let changed = statement.execute(params)?;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         count(0, changed, &statement);
         Ok(changed)
     }
@@ -165,7 +161,7 @@ impl Tx<'_> {
         let rows = statement
             .query_map(params, row)?
             .collect::<rusqlite::Result<Vec<T>>>()?;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         count(rows.len(), 0, &statement);
         Ok(rows)
     }
@@ -305,11 +301,7 @@ impl Tx<'_> {
     /// Cut the session's current line back to `cut.keep_end`, if the line is still as
     /// `cut` planned it. See the module notes for what goes with the removed entries and
     /// what stays.
-    pub(crate) fn truncate_line(
-        &mut self,
-        cut: &LineCut,
-        now: u64,
-    ) -> rusqlite::Result<CutOutcome> {
+    pub fn truncate_line(&mut self, cut: &LineCut, now: u64) -> rusqlite::Result<CutOutcome> {
         let Some(mut session) = self.session::<SessionRecord>()? else {
             return Ok(CutOutcome::Moved);
         };

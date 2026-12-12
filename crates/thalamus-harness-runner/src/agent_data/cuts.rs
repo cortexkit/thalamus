@@ -19,14 +19,14 @@ use std::{
 };
 
 #[derive(Clone)]
-pub(crate) struct Cuts {
+pub struct Cuts {
     pub db: Arc<SqliteStore>,
     pub gate: Gate,
     locks: Arc<Mutex<BTreeMap<String, Weak<tokio::sync::Mutex<()>>>>>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize, serde::Serialize)]
-pub(super) struct Closed {
+pub struct Closed {
     pub cut: String,
     pub native: String,
     pub digest: Digest,
@@ -83,7 +83,7 @@ impl NativeStamp {
         head: &crate::agent_streams::producer::Head,
     ) -> Result<Option<usize>, crate::Error> {
         use std::io::{BufRead, Read};
-        if head.harness != crate::pi_head::HARNESS {
+        if head.harness != crate::runner::host::PI {
             return Ok(None);
         }
         let crate::agent_streams::sources::Source::File { path } = &head.source else {

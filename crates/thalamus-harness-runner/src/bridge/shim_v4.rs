@@ -105,7 +105,7 @@ const MAX_PRE_USER_BLOCKS: usize = 256;
 pub const MAX_MESSAGE_BYTES: u64 = 256 * 1024 * 1024;
 pub const CHUNK_BYTES: usize = 1024 * 1024 - 4096;
 
-pub(crate) fn open_bounds(state: &mut Value) {
+pub fn open_bounds(state: &mut Value) {
     state["bounds"] = json!({"max_message_bytes":MAX_MESSAGE_BYTES,"queue_bytes":64*1024*1024,
         "queue_messages":1024,"chunk_bytes":CHUNK_BYTES});
 }
@@ -121,21 +121,21 @@ pub const SESSION_LOCK_WAIT: Duration = Duration::from_secs(10);
 /// Matches the bound SQLite puts on waiting for the database file.
 pub const STORE_WAIT: Duration = Duration::from_secs(5);
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 tokio::task_local! {
     static TEST_STORE_WAIT: Duration;
 }
 
 pub(crate) fn store_wait() -> Duration {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     if let Ok(wait) = TEST_STORE_WAIT.try_with(|wait| *wait) {
         return wait;
     }
     STORE_WAIT
 }
 
-#[cfg(test)]
-pub(crate) async fn with_store_wait_for_test<T>(
+#[cfg(any(test, feature = "test-seams"))]
+pub async fn with_store_wait_for_test<T>(
     wait: Duration,
     work: impl std::future::Future<Output = T>,
 ) -> T {
@@ -254,10 +254,10 @@ pub struct StepFacts {
     /// A user-role entry the host knows is part of the current turn, not a new prompt.
     /// Only an in-process host can supply its native journal evidence.
     #[serde(skip)]
-    pub(crate) continues_turn: bool,
+    pub continues_turn: bool,
     /// Ordered call evidence read by an in-process host, never accepted over the bridge.
     #[serde(skip)]
-    pub(crate) submit_step: Option<crate::runner::structured::SubmitStep>,
+    pub submit_step: Option<crate::runner::structured::SubmitStep>,
     /// The host's request id for this reply, kept beside its model-visible body.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub host_request_id: Option<String>,
@@ -495,7 +495,7 @@ impl Transport {
         self.ingest()?
             .record_call_dispatch(session, key, module, pin)
     }
-    pub(crate) async fn request(
+    pub async fn request(
         self: &Arc<Self>,
         session: &str,
         path: &str,
@@ -590,7 +590,7 @@ impl Transport {
 
 // Decode only the small, authenticated watch query. Invalid escapes, duplicate
 // fields and overflowing sequence numbers fail closed instead of changing cursors.
-pub(crate) fn watch_query(query: &str) -> Value {
+pub fn watch_query(query: &str) -> Value {
     fn decode(text: &str) -> Option<String> {
         let mut output = Vec::new();
         let mut bytes = text.bytes();

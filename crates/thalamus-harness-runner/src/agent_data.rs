@@ -11,21 +11,21 @@ use cortexkit_role_agent_data::{
 use serde_json::Value;
 use subc_protocol::Principal;
 
-pub(crate) mod bounded;
+pub mod bounded;
 pub(crate) mod cuts;
 pub(crate) mod export;
 pub(crate) mod fences;
-pub(crate) mod freeze;
-pub(crate) mod receive;
+pub mod freeze;
+pub mod receive;
 
 /// The agent-data service uses a session reference to find its Engram backup when
 /// transferring the session to another computer.
-pub(crate) const STREAM_NAMING: ContainerNaming = ContainerNaming::SessionRef;
+pub const STREAM_NAMING: ContainerNaming = ContainerNaming::SessionRef;
 
-pub(crate) const REF_KINDS: [(&str, &str); 3] = [
-    (crate::opencode2::HARNESS, "opencode2-session"),
-    (crate::pi_head::HARNESS, "pi-session"),
-    (crate::claude_code::HARNESS, "claude-code-session"),
+pub const REF_KINDS: [(&str, &str); 3] = [
+    (crate::runner::host::OPENCODE2, "opencode2-session"),
+    (crate::runner::host::PI, "pi-session"),
+    (crate::runner::host::CLAUDE_CODE, "claude-code-session"),
 ];
 /// The ref kind a harness's sessions move under.
 pub(crate) fn ref_kind(harness: &str) -> Option<&'static str> {
@@ -48,7 +48,7 @@ pub(crate) fn ref_harness(ref_kind: &str) -> Option<&'static str> {
 /// conversation; the frame version is the stream layout ([`FRAME_VERSION`]).
 ///
 /// [`FRAME_VERSION`]: crate::agent_streams::frame::FRAME_VERSION
-pub(crate) fn format(harness: &str, version: &str, frame: impl std::fmt::Display) -> String {
+pub fn format(harness: &str, version: &str, frame: impl std::fmt::Display) -> String {
     format!("{harness}/{version}/{frame}")
 }
 
@@ -83,7 +83,7 @@ pub(crate) fn describe(formats: Formats) -> DescribeReply {
     .with_formats(formats)
 }
 
-pub(crate) fn admit(principal: Option<&Principal>) -> Result<(), ErrorBody> {
+pub fn admit(principal: Option<&Principal>) -> Result<(), ErrorBody> {
     if let Some(Principal::Reserved { module_id }) = principal {
         if role::caller_admitted(&format!("reserved:{module_id}")) {
             return Ok(());
@@ -95,7 +95,7 @@ pub(crate) fn admit(principal: Option<&Principal>) -> Result<(), ErrorBody> {
     ))
 }
 
-pub(crate) fn decode(body: &[u8]) -> Result<Request, ErrorBody> {
+pub fn decode(body: &[u8]) -> Result<Request, ErrorBody> {
     #[derive(serde::Deserialize)]
     #[serde(deny_unknown_fields)]
     struct Envelope {
@@ -108,7 +108,7 @@ pub(crate) fn decode(body: &[u8]) -> Result<Request, ErrorBody> {
     Request::decode(&envelope.method, &envelope.params)
 }
 
-pub(crate) fn unavailable(message: impl Into<String>) -> ErrorBody {
+pub fn unavailable(message: impl Into<String>) -> ErrorBody {
     ErrorBody::new(RefusalCode::Unavailable, message)
 }
 
@@ -120,6 +120,6 @@ pub(crate) fn unsupported(op: Op) -> ErrorBody {
     ))
 }
 
-pub(crate) fn value(result: impl serde::Serialize) -> Value {
+pub fn value(result: impl serde::Serialize) -> Value {
     serde_json::to_value(result).expect("agent-data replies serialize")
 }

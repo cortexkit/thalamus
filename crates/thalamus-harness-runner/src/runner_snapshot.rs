@@ -8,7 +8,7 @@ mod rides;
 mod rows;
 mod session;
 mod translation;
-pub(crate) use translation::{stage_import, stage_moved_view, stage_translation, Translation};
+pub use translation::{stage_import, stage_moved_view, stage_translation, Translation};
 #[cfg(test)]
 mod tests;
 mod validate;
@@ -93,13 +93,13 @@ struct Snapshot {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Source {
+pub struct Source {
     pub agent_id: String,
     pub harness: String,
     pub host_version: String,
 }
 
-pub(crate) fn snapshot_treatment(table: &str) -> Option<SnapshotTreatment> {
+pub fn snapshot_treatment(table: &str) -> Option<SnapshotTreatment> {
     TABLES
         .iter()
         .find_map(|&(name, _, kind)| (name == table).then_some(kind))
@@ -111,7 +111,7 @@ pub fn snapshot(tx: &Transaction<'_>, session_ref: &str) -> Result<Vec<u8>, Erro
     snapshot_with_source(tx, session_ref, None)
 }
 
-pub(crate) fn snapshot_with_source(
+pub fn snapshot_with_source(
     tx: &Transaction<'_>,
     session_ref: &str,
     source: Option<Source>,
@@ -256,7 +256,7 @@ pub fn apply(tx: &Transaction<'_>, bytes: &[u8]) -> Result<(), Error> {
 
 /// Keep the local admission and native attachment, updating only portable rows
 /// that differ. Display facts from the cut replace the old live receipts.
-pub(crate) fn reopen(tx: &Transaction<'_>, bytes: &[u8]) -> Result<(), Error> {
+pub fn reopen(tx: &Transaction<'_>, bytes: &[u8]) -> Result<(), Error> {
     let snapshot = decode(bytes)?;
     validate::document(tx, &snapshot)?;
     let reference = &snapshot.session_ref;

@@ -47,7 +47,7 @@ use crate::sqlite_integer::{read_u64, sql_i64};
 /// block's `uri` member holding a `data:` URL, as OpenCode 2 and the runner write JSON
 /// (no space after the colon). The image scan uses this marker; the part-digest scan
 /// selects candidates separately.
-pub(crate) const DATA_URI: &str = "\"uri\":\"data:";
+pub const DATA_URI: &str = "\"uri\":\"data:";
 
 /// The first scan page's naming of the messages whose bodies the runner itself holds
 /// with a tool result's inline media. It reads through the index of held bodies, so it
@@ -141,7 +141,7 @@ pub(super) fn queue_part_digests(tx: &rusqlite::Transaction<'_>) -> rusqlite::Re
 /// record, the media those records name, and messages it could not read back unchanged
 /// (gone from the server, or changed there), which keep their record.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Fixed {
+pub struct Fixed {
     pub sessions: u64,
     pub messages: u64,
     pub media: u64,
@@ -150,7 +150,7 @@ pub(crate) struct Fixed {
 
 /// Where one session's pass stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Step {
+pub enum Step {
     /// Scan OpenCode 2's database after `seq` (from the start when `None`).
     Scan { after: Option<i64> },
     /// Read back the messages the scan named.
@@ -205,7 +205,7 @@ fn decode_media(text: &str) -> rusqlite::Result<Vec<MediaPart>> {
 
 /// Whether the pass is done ([`Store::settle_media_backfill`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Settled {
+pub enum Settled {
     /// A live session is still on the list.
     Pending,
     /// The pass finished just now, with these counts.
@@ -220,7 +220,7 @@ impl Store {
     /// finished, in one transaction; the call that does so returns the counts, for the
     /// one line that reports them. While a live session remains this only reads.
     #[track_caller]
-    pub(crate) fn settle_media_backfill(&self) -> Result<Settled, Error> {
+    pub fn settle_media_backfill(&self) -> Result<Settled, Error> {
         let _timing = super::WriterTiming::new("");
         const LIVE: &str = "SELECT session_ref FROM harness_runner_session WHERE json_extract(record,'$.expired_at') IS NULL";
         let (finished, pending): (bool, bool) = self.db.with_read(|c| {
@@ -276,8 +276,8 @@ impl Store {
     }
 
     /// Serve `session_ref`'s messages from `reader`, as a stand-in for its harness.
-    #[cfg(test)]
-    pub(crate) fn install_test_reader(
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn install_test_reader(
         &self,
         session_ref: &str,
         reader: std::sync::Arc<dyn super::harness_content::HarnessContent>,
@@ -288,7 +288,7 @@ impl Store {
 
 impl Tx<'_> {
     /// Where this session's pass stands, or `None` when it has nothing left to do.
-    pub(crate) fn media_backfill_step(&self) -> rusqlite::Result<Option<Step>> {
+    pub fn media_backfill_step(&self) -> rusqlite::Result<Option<Step>> {
         let state: Option<(Option<i64>, bool)> = self
             .tx
             .query_row(
@@ -655,7 +655,7 @@ mod plans {
 }
 /// One page of a session's assistant rows.
 #[derive(Debug, Default, PartialEq, Eq)]
-pub(crate) struct Page {
+pub struct Page {
     /// The ids of the page's rows with the inline-media marker, in the message or a part.
     pub found: Vec<String>,
     /// The `seq` of the page's last row, `None` when the page was empty.

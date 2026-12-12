@@ -19,7 +19,7 @@ use super::{Refusal, Runner, SessionRecord, Shared};
 pub(super) const PROBE_INTERVAL_MS: u64 = 60 * 60 * 1000;
 
 #[derive(Clone, Debug)]
-pub(crate) struct Catalog {
+pub struct Catalog {
     pub provider: String,
     pub request: CatalogRequest,
     pub digest: String,
@@ -225,23 +225,23 @@ impl Runner {
         });
     }
 
-    #[cfg(test)]
-    pub(crate) async fn warm_tool_catalogs_for_test(&self, reference: &str, now: u64) {
+    #[cfg(any(test, feature = "test-seams"))]
+    pub async fn warm_tool_catalogs_for_test(&self, reference: &str, now: u64) {
         self.warm_catalogs(reference, now).await.unwrap();
     }
 
     /// Move the session's last catalog probes a probe interval into the past, so a test
     /// can probe right after an admission, which counts as the last probe.
-    #[cfg(test)]
-    pub(crate) fn age_catalog_probes_for_test(&self, reference: &str) {
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn age_catalog_probes_for_test(&self, reference: &str) {
         self.store
             .write(reference, |tx| tx.age_catalog_probes(PROBE_INTERVAL_MS))
             .unwrap();
     }
 
     /// Let real-host tests await a fresh read even if the previous run already probed.
-    #[cfg(test)]
-    pub(crate) async fn warm_tool_catalogs_after_probe_interval_for_test(&self, reference: &str) {
+    #[cfg(any(test, feature = "test-seams"))]
+    pub async fn warm_tool_catalogs_after_probe_interval_for_test(&self, reference: &str) {
         self.warm_tool_catalogs_for_test(reference, self.now() + PROBE_INTERVAL_MS)
             .await;
     }

@@ -9,7 +9,7 @@
 //! of them, in the order they were stored. Rows stored while that many are held stay in
 //! the store alone and are read back, in order, once the ones held are sent.
 use super::{admissions::Change, Queued, SessionScope, QUEUE_CAPACITY};
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 use crate::sqlite_integer::read_u64;
 use crate::Error;
 use cortexkit_store::SqliteStore;
@@ -577,7 +577,7 @@ impl Outbox {
     }
 
     /// How many rows the memory queue holds.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     pub(super) fn in_memory(&self) -> usize {
         self.lock().rows.len()
     }

@@ -68,7 +68,7 @@ mod tests {
     async fn a_turns_end_reaches_the_publisher_before_the_next_turns_start() {
         let f = fixture();
         let publisher =
-            Publisher::open(f.store.clone(), &crate::health::Health::default()).unwrap();
+            Publisher::open(f.store.clone(), &crate::session_events::Unreported).unwrap();
         f.runner.set_step_publisher(publisher.clone());
         f.call(&owner(), "session.send", send("hello", "a"))
             .await
@@ -189,7 +189,7 @@ mod tests {
     async fn a_step_hint_goes_just_before_its_own_runs_end() {
         let root = tempfile::tempdir().unwrap();
         let (store, _ledger) = crate::tests::open(&root.path().join("store.db"));
-        let publisher = Publisher::open(store, &crate::health::Health::default()).unwrap();
+        let publisher = Publisher::open(store, &crate::session_events::Unreported).unwrap();
         let ended_a = turn("turn_ended", "run_a", 1);
         let started_b = turn("turn_started", "run_b", 2);
         let ended_b = turn("turn_ended", "run_b", 3);

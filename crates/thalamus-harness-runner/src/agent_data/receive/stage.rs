@@ -12,7 +12,7 @@ use std::{
     path::Path,
 };
 
-pub(super) struct Stream {
+pub struct Stream {
     pub header: Option<Value>,
     pub info: Option<Vec<u8>>,
     pub records: Option<spool::RecordSpool>,
@@ -152,7 +152,7 @@ fn verified_with_hash(path: &Path, digest: &Digest) -> Result<(fs::File, hash::S
     Ok((file, state))
 }
 
-pub(super) fn replay(path: &Path, digest: &Digest, harness: Harness) -> Result<Stream, ErrorBody> {
+pub fn replay(path: &Path, digest: &Digest, harness: Harness) -> Result<Stream, ErrorBody> {
     let (file, hash) = verified_with_hash(path, digest)?;
     decode(
         file,

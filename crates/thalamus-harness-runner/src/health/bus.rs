@@ -2,10 +2,10 @@ use cortexkit_bus_client::ConnectionState;
 use std::{sync::Mutex, time::Duration};
 use tokio::{sync::watch, time::Instant};
 
-pub(super) const UNREACHABLE_AFTER_MS: u64 = 60_000;
+pub const UNREACHABLE_AFTER_MS: u64 = 60_000;
 
 #[derive(Default)]
-pub(crate) struct Reachability(Mutex<State>);
+pub struct Reachability(Mutex<State>);
 
 #[derive(Default)]
 struct State {
@@ -38,11 +38,11 @@ impl State {
 }
 
 impl Reachability {
-    pub(crate) fn start(&self, started: Instant) {
+    pub fn start(&self, started: Instant) {
         self.0.lock().unwrap().unreachable_since = Some(started);
     }
 
-    pub(crate) fn connected(&self, client: watch::Receiver<ConnectionState>) {
+    pub fn connected(&self, client: watch::Receiver<ConnectionState>) {
         let mut state = self.0.lock().unwrap();
         // BusClient::connect only returns after a successful dial.
         state.unreachable_since = None;
@@ -51,7 +51,7 @@ impl Reachability {
         state.refresh();
     }
 
-    pub(crate) fn detach_client(&self) {
+    pub fn detach_client(&self) {
         let mut state = self.0.lock().unwrap();
         state.refresh();
         // Dropping a client isn't evidence of an outage. Keep any outage it
@@ -59,7 +59,7 @@ impl Reachability {
         state.client = None;
     }
 
-    pub(crate) fn dial_started(&self) {
+    pub fn dial_started(&self) {
         // Callers can time out a dial, so start tracking before awaiting it.
         self.0
             .lock()
@@ -68,7 +68,7 @@ impl Reachability {
             .get_or_insert_with(Instant::now);
     }
 
-    pub(super) fn age_ms(&self) -> Option<u64> {
+    pub fn age_ms(&self) -> Option<u64> {
         let mut state = self.0.lock().unwrap();
         state.refresh();
         state

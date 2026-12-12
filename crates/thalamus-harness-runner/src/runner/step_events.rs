@@ -18,19 +18,19 @@
 //! stopped gets a hint too, as the contract asks; a step the host never finished (no finished row)
 //! has no hint, since it isn't a recorded step. Anything the runner doesn't know is left
 //! out, never sent as zero.
-use super::{usage::EntryFacts, RunRecord, Runner, SessionRecord};
+pub use super::{usage::EntryFacts, RunRecord, Runner, SessionRecord};
 use crate::session_events::{Notice, Publisher};
 use cortexkit_role_llm_runner::step_events::{StepEvents, StepFinished, StepRef};
 use serde_json::Value;
 use std::sync::Arc;
 
-pub(crate) mod causes;
+pub mod causes;
 
 /// Whether a step event names the reply it is about (`message_id`, llm-runner 0.8.37).
 /// Set this to `false` to roll back while a step-event reader still runs an earlier
 /// contract: such a reader refuses a body with a member it doesn't know, and would drop
 /// the whole event.
-pub(super) const MESSAGE_ID: bool = true;
+pub const MESSAGE_ID: bool = true;
 
 /// Whether a step event's cache facts carry `chain` (llm-runner 0.10.7). Set this to
 /// `false` to roll back while a step-event reader still runs an earlier contract: `cache`
@@ -40,7 +40,7 @@ pub(super) const CACHE_CHAIN: bool = true;
 /// Whether Claude Code step events use request ids and billing roots name `owner_session`.
 /// Usage steps need both to replace a live hint with the row read from the session file.
 /// Set this to `false` for usage-steps readers older than 0.2.7.
-pub(crate) const STEP_KEY_AND_OWNER_SESSION: bool = true;
+pub const STEP_KEY_AND_OWNER_SESSION: bool = true;
 
 /// Unpublished step events and the wire switches as they stood when the store transaction
 /// began, so every event in the transaction has the same shape.
@@ -58,7 +58,7 @@ pub(super) struct HintQueue {
 }
 
 impl Runner {
-    pub(crate) fn set_step_publisher(&self, publisher: Arc<Publisher>) {
+    pub fn set_step_publisher(&self, publisher: Arc<Publisher>) {
         *self
             .store
             .step_publisher
@@ -66,22 +66,22 @@ impl Runner {
             .unwrap_or_else(|p| p.into_inner()) = Some(publisher);
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_step_message_id(&self, on: bool) {
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn set_step_message_id(&self, on: bool) {
         self.store
             .step_message_id
             .store(on, std::sync::atomic::Ordering::Relaxed);
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_claude_code_step_key(&self, on: bool) {
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn set_claude_code_step_key(&self, on: bool) {
         self.store
             .claude_code_step_key
             .store(on, std::sync::atomic::Ordering::Relaxed);
     }
 
-    #[cfg(test)]
-    pub(super) fn set_step_cache_chain(&self, on: bool) {
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn set_step_cache_chain(&self, on: bool) {
         self.store
             .step_cache_chain
             .store(on, std::sync::atomic::Ordering::Relaxed);
@@ -105,7 +105,7 @@ fn publishes(harness: &str) -> bool {
 }
 
 /// A step as the store first counts it under its run.
-pub(super) struct RecordedStep<'a> {
+pub struct RecordedStep<'a> {
     /// The history line the step's message is stored in, and its position there: together
     /// the step's durable log position (`log_incarnation`, `seq`).
     pub lineage: &'a str,
@@ -129,8 +129,8 @@ pub(super) struct StagedHint {
 /// `step_events`, the message isn't a finished step, or its row lacks a fact the hint
 /// requires. `run` is the step's run record, when the store holds it. `cache` is the
 /// validated cache report available when this hint was built.
-#[cfg(test)]
-pub(super) fn notice(
+#[cfg(any(test, feature = "test-seams"))]
+pub fn notice(
     session: &SessionRecord,
     run: Option<&RunRecord>,
     step: &RecordedStep<'_>,
@@ -147,7 +147,7 @@ pub(super) fn notice(
     )
 }
 
-pub(super) fn notice_with_switches(
+pub fn notice_with_switches(
     session: &SessionRecord,
     run: Option<&RunRecord>,
     step: &RecordedStep<'_>,
@@ -292,11 +292,7 @@ pub(super) fn step_key(
 /// derivation the recorder shares, over the entry exactly as Pi stored it. `Err` names the
 /// stored member the derivation needed and the entry lacks; such a step gets no hint
 /// rather than one keyed some other way, which would never join its recorded row.
-pub(super) fn harness_step_ref(
-    harness: &str,
-    row: &Value,
-    mid: &str,
-) -> Result<String, &'static str> {
+pub fn harness_step_ref(harness: &str, row: &Value, mid: &str) -> Result<String, &'static str> {
     if harness != crate::runner::host::PI {
         return Ok(mid.to_owned());
     }
@@ -336,16 +332,21 @@ pub(super) fn harness_step_ref(
 }
 
 /// When a step started and finished, and how it ended, as its host's row records them.
-struct HostStep {
+pub struct HostStep {
     started_at_ms: u64,
     finished_at_ms: u64,
-    terminal_status: &'static str,
+    pub terminal_status: &'static str,
 }
 
 /// `row`'s step times and ending, read the way its host writes them. A step the host
 /// stopped is `cancelled` when a caller asked to cancel its run, `interrupted` otherwise
 /// (the person stopped it, say); a step that ended with any other error is `failed`.
-fn host_step(harness: &str, row: &Value, facts: &EntryFacts, cancelled: bool) -> Option<HostStep> {
+pub fn host_step(
+    harness: &str,
+    row: &Value,
+    facts: &EntryFacts,
+    cancelled: bool,
+) -> Option<HostStep> {
     let stopped = if cancelled {
         "cancelled"
     } else {
@@ -462,7 +463,3 @@ fn finish_reason(harness: &str, facts: &EntryFacts) -> Option<String> {
         .flatten()
         .map(|finish| finish.as_str().to_owned())
 }
-
-#[cfg(test)]
-#[path = "tests_step_events.rs"]
-mod tests;

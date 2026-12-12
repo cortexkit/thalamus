@@ -78,7 +78,7 @@ impl RemovalsHandler for Removals {
     }
 }
 
-pub(crate) fn unsupported_kind(record: &RemovalRecord) -> rusqlite::Error {
+pub fn unsupported_kind(record: &RemovalRecord) -> rusqlite::Error {
     rusqlite::Error::ToSqlConversionFailure(
         format!(
             "removals journal record {} has kind {:?}, which this build does not know",
@@ -147,7 +147,3 @@ pub fn describe(error: &StoreError) -> String {
         None => error.to_string(),
     }
 }
-
-#[cfg(test)]
-#[path = "removals_tests.rs"]
-mod tests;

@@ -28,14 +28,14 @@ struct State {
 }
 
 #[derive(Default)]
-pub(crate) struct Upgrade {
+pub struct Upgrade {
     state: watch::Sender<State>,
     held: Mutex<HeldByDispatch>,
 }
 
 impl Upgrade {
     #[cfg(any(unix, test))]
-    pub(crate) fn raise(&self) {
+    pub fn raise(&self) {
         self.state.send_if_modified(|state| {
             if state.reconnecting {
                 return false;
@@ -47,20 +47,20 @@ impl Upgrade {
     }
 
     #[cfg(any(unix, test))]
-    pub(crate) fn clear(&self) {
+    pub fn clear(&self) {
         self.state.send_modify(|state| state.reconnecting = false);
     }
 
     #[cfg(unix)]
-    pub(crate) fn stop(&self) {
+    pub fn stop(&self) {
         self.state.send_modify(|state| state.stopping = true);
     }
 
-    pub(crate) fn stopping(&self) -> bool {
+    pub fn stopping(&self) -> bool {
         self.state.borrow().stopping
     }
 
-    pub(crate) async fn ready(&self) -> bool {
+    pub async fn ready(&self) -> bool {
         let mut state = self.state.subscribe();
         state
             .wait_for(|state| !state.reconnecting || state.stopping)
@@ -68,11 +68,11 @@ impl Upgrade {
             .is_ok_and(|state| !state.stopping)
     }
 
-    pub(crate) fn generation(&self) -> u64 {
+    pub fn generation(&self) -> u64 {
         self.state.borrow().generation
     }
 
-    pub(crate) fn cut_off(&self, sent: u64) -> bool {
+    pub fn cut_off(&self, sent: u64) -> bool {
         let state = self.state.borrow();
         // The old route's error can reach its request task after the reconnect finishes.
         state.reconnecting || state.generation != sent
@@ -91,7 +91,7 @@ impl Upgrade {
 
     /// Reuse a managed consumer's route-open/rebind path. Only a refusal that proves
     /// non-delivery, or a caller-declared idempotent operation, can be tried again.
-    pub(crate) async fn replay<T, F, Fut>(
+    pub async fn replay<T, F, Fut>(
         &self,
         budget: Budget,
         idempotent: bool,
@@ -148,7 +148,7 @@ impl Upgrade {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum Budget {
+pub enum Budget {
     Attempt(Duration),
     Until(Instant),
 }
@@ -171,7 +171,7 @@ impl Budget {
     }
 }
 
-pub(crate) fn transport_unavailable(message: impl Into<String>) -> CallError {
+pub fn transport_unavailable(message: impl Into<String>) -> CallError {
     CallError::NotSent(Box::new(UnavailableBeforeSend(message.into())))
 }
 

@@ -3,9 +3,9 @@
 use super::record_patch::RecordPatch;
 use super::*;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 tokio::task_local! {
-    pub(crate) static SEND_RECORDED_BARRIER:
+    pub static SEND_RECORDED_BARRIER:
         std::cell::RefCell<Option<tokio::sync::oneshot::Sender<()>>>;
 }
 use crate::management::{Bootstrap, OpenModel, SessionScope};
@@ -25,7 +25,7 @@ use thalamus_harness::{
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct InterruptTarget {
+pub struct InterruptTarget {
     run_id: String,
     native_session: SessionId,
     generation: thalamus_harness::process_identity::ProcessIdentity,
@@ -198,12 +198,12 @@ const STEER_ROW_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// Let a test replace a failed host before observation schedules the retry. Sessions
 /// have separate pauses so tests running alongside cannot release each other's work.
-#[cfg(test)]
-pub(super) static ACCEPTED_OBSERVATION_PAUSES: std::sync::Mutex<
+#[cfg(any(test, feature = "test-seams"))]
+pub static ACCEPTED_OBSERVATION_PAUSES: std::sync::Mutex<
     BTreeMap<String, Arc<super::host::AdmissionPause>>,
 > = std::sync::Mutex::new(BTreeMap::new());
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 thread_local! {
     // Each current-thread test observes only its own send reaching the steer-row wait.
     static STEER_ROW_WAIT_ENTERED: std::cell::RefCell<Option<tokio::sync::oneshot::Sender<()>>> = const { std::cell::RefCell::new(None) };
@@ -297,7 +297,7 @@ fn unkeyed(binding: &Binding, session: Option<&SessionRecord>) -> Refusal {
 /// would pin that tool's output too. The sender and the scope owner are the ones the
 /// daemon attested on the route, never a request field. Nothing is written here, so a
 /// refusal leaves no trace.
-pub(super) fn message_marks(
+pub fn message_marks(
     binding: &Binding,
     groups: &[&str],
     object: &Map<String, Value>,
@@ -398,7 +398,7 @@ pub(super) fn reused_field(
         .cloned()
 }
 
-pub(super) fn short(text: &str) -> String {
+pub fn short(text: &str) -> String {
     format!("{:x}", Sha256::digest(text.as_bytes()))[..24].to_owned()
 }
 
@@ -443,11 +443,7 @@ pub(super) fn replays_aborted_start(send: &SendRecord) -> bool {
 /// delivery status starts over, following the new delivery's landing. Answers the delivery
 /// id it had, whose uploads go with it. `prompt` is its text, which the earlier delivery's
 /// receipt holds.
-pub(super) fn redeliver_aborted(
-    send: &mut SendRecord,
-    session_ref: &str,
-    prompt: String,
-) -> String {
+pub fn redeliver_aborted(send: &mut SendRecord, session_ref: &str, prompt: String) -> String {
     let earlier = send.delivery_id.clone();
     let stem = earlier
         .strip_suffix(":join")
@@ -763,13 +759,13 @@ pub(super) fn launch_refusal(reply: Value, offered: &[(String, Vec<String>)]) ->
 
 /// For tests: the sessions whose next start is refused just after its host launched it,
 /// standing in for any refusal decided once host work began.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 static REFUSE_AFTER_LAUNCH: std::sync::Mutex<std::collections::BTreeSet<String>> =
     std::sync::Mutex::new(std::collections::BTreeSet::new());
 
 /// Refuse `session_ref`'s next start just after its host launched it.
-#[cfg(test)]
-pub(crate) fn refuse_after_launch(session_ref: &str) {
+#[cfg(any(test, feature = "test-seams"))]
+pub fn refuse_after_launch(session_ref: &str) {
     REFUSE_AFTER_LAUNCH
         .lock()
         .unwrap()
@@ -777,7 +773,7 @@ pub(crate) fn refuse_after_launch(session_ref: &str) {
 }
 
 impl Runner {
-    pub(super) fn existing_send(
+    pub fn existing_send(
         &self,
         binding: &Binding,
         session: Option<&SessionRecord>,
@@ -1059,7 +1055,7 @@ impl Runner {
         crate::native_tools::hand_back(provider, host_session, reason);
     }
 
-    pub(super) fn delivery_request(
+    pub fn delivery_request(
         &self,
         session: &SessionRecord,
         send: &SendRecord,
@@ -1105,7 +1101,7 @@ impl Runner {
         })
     }
 
-    pub(super) async fn send(&self, binding: &Binding, params: Value) -> Result<Value, Refusal> {
+    pub async fn send(&self, binding: &Binding, params: Value) -> Result<Value, Refusal> {
         self.send_inner(binding, params, false, false).await
     }
 
@@ -1695,7 +1691,7 @@ impl Runner {
         }
         drop(guard.take());
         drop(send_gate);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         STEER_ROW_WAIT_ENTERED.with(|entered| {
             if let Some(entered) = entered.borrow_mut().take() {
                 let _ = entered.send(());
@@ -2482,7 +2478,7 @@ impl Runner {
             // Until the record is written, a refusal undoes the launch, so a refused start
             // leaves no host session behind (llm-runner §9.5.1).
             let mut declared = Ok(());
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-seams"))]
             if REFUSE_AFTER_LAUNCH.lock().unwrap().remove(session_ref) {
                 declared = Err(Refusal::transient(
                     "a test refused the start after its host launched it",
@@ -3543,7 +3539,7 @@ impl Runner {
             }
             super::crash_hook::reached(cortexkit_role_llm_runner::points::SEND_RECORDED);
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         if let Ok(Some(entered)) = SEND_RECORDED_BARRIER.try_with(|barrier| barrier.take()) {
             let _ = entered.send(());
             std::future::pending::<()>().await;
@@ -3760,7 +3756,7 @@ impl Runner {
                 super::crash_hook::wait_after_handoff(&run.run_id, send_id).await;
             }
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         {
             let pause = ACCEPTED_OBSERVATION_PAUSES
                 .lock()
@@ -3779,7 +3775,7 @@ impl Runner {
     /// tool and step routes already know the session's harness. Only hosts that both
     /// wait on calls and declare interrupt delivery need a store read. The intent is
     /// durable so a recovered call or step sees the same fence.
-    pub(crate) fn pending_interrupt(
+    pub fn pending_interrupt(
         &self,
         reference: &str,
         harness: &str,
@@ -4191,11 +4187,7 @@ impl Runner {
         Ok(serde_json::to_value(adoption.reply).expect("adopt reply is JSON"))
     }
 
-    pub(super) async fn retract(
-        &self,
-        binding: &Binding,
-        params: &Value,
-    ) -> Result<Value, Refusal> {
+    pub async fn retract(&self, binding: &Binding, params: &Value) -> Result<Value, Refusal> {
         let session_ref = binding.session_ref()?;
         let _guard = self.lock(&session_ref).await;
         let Some(session) = self.session(&session_ref)? else {

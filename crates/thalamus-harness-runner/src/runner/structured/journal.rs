@@ -3,7 +3,7 @@ use super::*;
 use crate::runner::{RunRecord, Runner, SessionRecord};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct AcceptedSubmit {
+pub struct AcceptedSubmit {
     pub key: String,
     pub mid: String,
     pub position: usize,
@@ -14,7 +14,7 @@ pub(crate) struct AcceptedSubmit {
 }
 
 /// Evidence read from the source journal, not stored in the runner.
-pub(crate) struct JournalSubmit {
+pub struct JournalSubmit {
     pub mid: String,
     pub position: usize,
     pub input: Value,
@@ -63,7 +63,7 @@ impl Runner {
         })
     }
 
-    pub(crate) fn owns_submit_reply(
+    pub fn owns_submit_reply(
         &self,
         reference: &str,
         run: &RunRecord,
@@ -81,7 +81,7 @@ impl Runner {
     /// Prefer the reply's assigned run to the live run for retries. An unmatched
     /// request still has to cross the live run's gate; it cannot pick another lane
     /// just by naming a missing row.
-    pub(crate) fn journal_submit_run(
+    pub fn journal_submit_run(
         &self,
         reference: &str,
         mid: Option<&str>,
@@ -115,7 +115,7 @@ impl Runner {
         }))
     }
 
-    pub(crate) async fn accept_journal_submit(
+    pub async fn accept_journal_submit(
         &self,
         reference: &str,
         owner: &str,
@@ -178,7 +178,7 @@ impl Runner {
 impl RunRecord {
     /// Pi sees the whole reply before any call. A valid counted submit can take
     /// precedence over a step limit even while the submit itself is still pending.
-    pub(crate) fn journal_submit_is_valid(&self, args: &Value) -> bool {
+    pub fn journal_submit_is_valid(&self, args: &Value) -> bool {
         self.structured_request.as_ref().is_some_and(|request| {
             request
                 .result(Produced::Submit(args.clone()), Vec::new())
@@ -193,7 +193,7 @@ impl RunRecord {
             .is_some_and(|frozen| frozen.journal_submit_tool.is_some())
     }
 
-    pub(crate) fn journal_submit_answer(&self, key: &str, args: &Value) -> Option<Value> {
+    pub fn journal_submit_answer(&self, key: &str, args: &Value) -> Option<Value> {
         let accepted = self
             .accepted_submits
             .iter()

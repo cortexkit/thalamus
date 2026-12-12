@@ -32,7 +32,7 @@ pub struct Routes {
 }
 
 impl Routes {
-    pub(crate) fn new(connection_file: PathBuf, upgrade: Arc<Upgrade>) -> Arc<Self> {
+    pub fn new(connection_file: PathBuf, upgrade: Arc<Upgrade>) -> Arc<Self> {
         Arc::new(Self {
             catalog: crate::native_tools::SubcProvider::with_upgrade(
                 connection_file.clone(),

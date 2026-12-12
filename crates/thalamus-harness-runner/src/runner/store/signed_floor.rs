@@ -56,7 +56,7 @@ impl Tx<'_> {
     }
 
     /// Put `floor` in place of the session's floor.
-    pub(crate) fn put_signed_floor(&self, floor: &Floor) -> rusqlite::Result<()> {
+    pub fn put_signed_floor(&self, floor: &Floor) -> rusqlite::Result<()> {
         let ordinal =
             i64::try_from(floor.through_ordinal).map_err(|_| rusqlite::Error::InvalidQuery)?;
         self.tx.execute(

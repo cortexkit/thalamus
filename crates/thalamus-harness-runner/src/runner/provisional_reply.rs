@@ -15,7 +15,7 @@ use super::*;
 /// A session's newest model reply on its current history line, as the runner indexed it,
 /// with what a rewrite from it needs.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct NewestReply {
+pub struct NewestReply {
     /// The history line the reply is on.
     pub lineage: String,
     pub mid: String,
@@ -33,7 +33,7 @@ impl Runner {
     /// reply, when its newest one isn't the host's message or isn't read back from the
     /// host, or when an entry stored after it is one the runner wrote itself: a rewrite
     /// takes the messages again from the host, which holds only its own.
-    pub(crate) fn newest_reply(&self, session_ref: &str) -> Result<Option<NewestReply>, Error> {
+    pub fn newest_reply(&self, session_ref: &str) -> Result<Option<NewestReply>, Error> {
         let Some(session) = self
             .session(session_ref)
             .map_err(|refusal| refusal.message)?
@@ -77,7 +77,7 @@ impl Runner {
 
     /// Whether `row`, a message as the host serves it now, is still the message a read
     /// checks against `digest`: the check every read of its body makes.
-    pub(crate) fn host_body_unchanged(
+    pub fn host_body_unchanged(
         &self,
         session_ref: &str,
         row: &Value,

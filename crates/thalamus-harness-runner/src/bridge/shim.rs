@@ -3,15 +3,15 @@
 //!
 //! Nothing writes the earlier step journal any more. Its tables remain so retention
 //! can erase the rows older builds wrote.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 use crate::Error;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 use cortexkit_store::SqliteStore;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 use std::sync::Arc;
 
 /// Which string of a part a text edit changes: a text or reasoning part's `text`, or a
@@ -86,7 +86,7 @@ pub enum InsertPosition {
 
 /// The newest acknowledged message of a session. `seq` is 0 and the identity fields
 /// are empty before anything has been ingested.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Cursor {
     pub seq: i64,
@@ -95,14 +95,14 @@ pub struct Cursor {
 }
 
 /// One completed message as the plugin sent it.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 pub struct Ingest {
     pub mid: String,
     pub digest: String,
     pub body: String,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 #[derive(Debug, PartialEq, Eq)]
 pub enum Ingested {
     /// The messages and the new cursor have committed.
@@ -112,12 +112,12 @@ pub enum Ingested {
 }
 
 /// The v3 journal's rows, which tests seed to prove retention still erases them.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 pub struct Journal {
     store: Arc<SqliteStore>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 fn write_cursor(
     conn: &rusqlite::Connection,
     session: &str,
@@ -130,7 +130,7 @@ fn write_cursor(
     )
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 fn read_cursor(conn: &rusqlite::Connection, session: &str) -> rusqlite::Result<Cursor> {
     Ok(conn
         .query_row(
@@ -148,7 +148,7 @@ fn read_cursor(conn: &rusqlite::Connection, session: &str) -> rusqlite::Result<C
         .unwrap_or_default())
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 impl Journal {
     pub fn open(store: Arc<SqliteStore>) -> Result<Self, Error> {
         crate::store_schema::migrate_main(&store)?;

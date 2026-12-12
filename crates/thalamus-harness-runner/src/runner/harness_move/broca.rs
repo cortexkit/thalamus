@@ -7,7 +7,7 @@ use serde_json::value::RawValue;
 use sha2::{Digest, Sha256};
 use std::io::Read;
 
-pub(super) const HARNESS: &str = "broca";
+pub const HARNESS: &str = "broca";
 const OP: &str = "harness_move.translate.broca";
 
 #[derive(Serialize, Deserialize)]

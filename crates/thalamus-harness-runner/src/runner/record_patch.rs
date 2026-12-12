@@ -155,7 +155,7 @@ impl RecordPatch {
     }
 
     /// The members this patch sets, by name (`frozen.<key>` for a frozen plan member).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     pub(super) fn members(&self) -> Vec<String> {
         self.changed
             .iter()

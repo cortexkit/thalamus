@@ -123,7 +123,7 @@ pub(super) fn result_text(block: &Value) -> Option<&str> {
 /// the plan doesn't name or whose `tool_use` id the gate couldn't key. The gate answers
 /// with these same constants, so the two can't drift. `None` for any other result, a
 /// tool's own error included, which says nothing about whether it ran.
-pub(crate) fn gate_refusal(block: &Value) -> Option<&'static str> {
+pub fn gate_refusal(block: &Value) -> Option<&'static str> {
     use store::entry_codec::{
         anthropic_formats::{AMBIGUOUS, NOT_FOUND},
         TOOL_NOT_SELECTED,
@@ -726,8 +726,8 @@ impl Runner {
     /// with no store connection held. A message is read once however often `mids` names
     /// it (a page can hold several calls of one reply): the body read hands out each
     /// message the harness returns once, so a second request for it would find it gone.
-    #[cfg(test)]
-    pub(crate) async fn messages_by_mid(
+    #[cfg(any(test, feature = "test-seams"))]
+    pub async fn messages_by_mid(
         &self,
         session_ref: &str,
         lineage: &str,
@@ -1023,7 +1023,7 @@ impl Runner {
                     call["reason"] = json!(reason);
                 }
             }
-            let framed = crate::wire::runner_reply_body(&value.to_string())
+            let framed = crate::runner::runner_reply_body(&value.to_string())
                 .expect("tool page is JSON")
                 .len() as u64
                 + super::read::FRAME_HEADER;

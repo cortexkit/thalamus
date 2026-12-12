@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use crate::{runner::store::message_numbers::Numbers, sqlite_integer::sql_i64};
 
-pub(crate) const MIGRATIONS: &[Migration] = &[Migration {
+pub const MIGRATIONS: &[Migration] = &[Migration {
     version: 1,
     statements: "
 CREATE TABLE thalamus_import_receipt (
@@ -62,7 +62,7 @@ CREATE TABLE thalamus_import_range (
 ",
 }];
 
-pub(crate) fn admitted_refs(conn: &Connection) -> rusqlite::Result<Vec<String>> {
+pub fn admitted_refs(conn: &Connection) -> rusqlite::Result<Vec<String>> {
     let mut statement = conn.prepare(
         "SELECT i.session_ref_new FROM thalamus_import_installed i
          JOIN harness_runner_session s ON s.session_ref=i.session_ref_new",
@@ -77,7 +77,7 @@ pub(in crate::runner) fn installed_refs(conn: &Connection) -> rusqlite::Result<V
     refs
 }
 
-pub(crate) fn tag_floor(conn: &Connection, reference: &str) -> rusqlite::Result<Option<u64>> {
+pub fn tag_floor(conn: &Connection, reference: &str) -> rusqlite::Result<Option<u64>> {
     conn.query_row(
         "SELECT tag_floor FROM thalamus_import_installed WHERE session_ref_new=?1
          AND EXISTS (SELECT 1 FROM harness_runner_session WHERE session_ref=?1)",
@@ -121,7 +121,7 @@ pub(crate) fn range(
     reference: &str,
     mid: &str,
 ) -> rusqlite::Result<Option<Numbers>> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     RANGE_LOOKUPS.set(RANGE_LOOKUPS.get() + 1);
     conn.prepare_cached(
         "SELECT low,high FROM thalamus_import_range WHERE session_ref_new=?1 AND mid=?2",
@@ -130,7 +130,7 @@ pub(crate) fn range(
     .optional()
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 thread_local! {
     pub(crate) static RANGE_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

@@ -14,7 +14,7 @@ use std::collections::BTreeMap;
 
 /// One run's stored summary in one lineage.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct RunFacts {
+pub struct RunFacts {
     /// Token usage of the run's finished model steps, in ordinal order.
     pub usage: RunUsage,
     /// Finished, error-free answers: what the step limit counts.
@@ -196,7 +196,7 @@ impl Tx<'_> {
     /// they wait unattributed with it. An entry already attributed keeps its run, and a
     /// turn opened by a user entry `codec` reads as no turn (a host's own note) doesn't
     /// end the range. Answers the entries that moved, oldest first, with their bodies.
-    pub(crate) fn attribute_turn(
+    pub fn attribute_turn(
         &self,
         lineage: &str,
         mid: &str,
@@ -296,11 +296,7 @@ impl Tx<'_> {
             .optional()
     }
 
-    pub(crate) fn run_facts(
-        &self,
-        lineage: &str,
-        run_id: &str,
-    ) -> rusqlite::Result<Option<RunFacts>> {
+    pub fn run_facts(&self, lineage: &str, run_id: &str) -> rusqlite::Result<Option<RunFacts>> {
         self.tx
             .query_row(
                 "SELECT start_ordinal, last_entry_ordinal, final_assistant_ordinal, final_finish,
@@ -326,7 +322,7 @@ impl Tx<'_> {
 
     fn put_run_facts(&self, lineage: &str, run_id: &str, facts: &RunFacts) -> rusqlite::Result<()> {
         super::records::encoded(super::records::Kind::Run);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         visit(|v| v.projection_writes += 1);
         // `state` is a column of the original schema that nothing reads: a run's state
         // lives in its run record.
@@ -358,7 +354,7 @@ impl Tx<'_> {
 
     /// Fold entries just appended at `start..` into their runs' summaries. Only the new
     /// entries' decoded facts are used.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     pub(super) fn project_appended(
         &self,
         lineage: &str,
@@ -403,7 +399,7 @@ impl Tx<'_> {
 
     /// Rebuild the summaries of `run_ids` from their own entries, after an older entry
     /// moved between runs. Reads only those runs' entries, by the run index.
-    pub(crate) fn reproject_runs<'r>(
+    pub fn reproject_runs<'r>(
         &self,
         lineage: &str,
         run_ids: impl IntoIterator<Item = &'r str>,
@@ -453,7 +449,7 @@ impl Tx<'_> {
                 .query_map(params![self.session_ref, lineage, sql_i64(count)?], extract)?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             for entry in self.hydrate(entries)? {
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-seams"))]
                 visit(|v| v.rebuild_rows += 1);
                 if let Some(run_id) = &entry.run_id {
                     runs.entry(run_id.clone()).or_default().fold(
@@ -540,7 +536,7 @@ impl Tx<'_> {
 
     /// The id of the lineage's newest entry the host stored, passing over entries the
     /// runner wrote itself.
-    pub(crate) fn newest_host_mid(&self, lineage: &str) -> rusqlite::Result<Option<String>> {
+    pub fn newest_host_mid(&self, lineage: &str) -> rusqlite::Result<Option<String>> {
         self.tx
             .query_row(
                 "SELECT mid FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2

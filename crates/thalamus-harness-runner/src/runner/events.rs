@@ -24,7 +24,7 @@ mod relaunch_open_id_tests;
 mod reseal;
 mod standby;
 mod startup_recovery;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 mod test_support;
 
 pub(crate) use carry::carry_concurrent_writes;
@@ -111,7 +111,7 @@ pub(super) fn not_delivered(
 /// `detail` is the host's own words for the refusal, when it gave any: a managed-policy
 /// refusal's message names the setting that refused, as it did before the refusal was
 /// recorded on the delivery.
-pub(super) fn permanent_handover_error(
+pub fn permanent_handover_error(
     code: &str,
     detail: Option<&str>,
 ) -> cortexkit_role_llm_runner::run::RunError {
@@ -170,7 +170,7 @@ fn host_refused_error(
 
 /// The error code of a run whose prompt the host's own turn took and ended without asking
 /// the model ([`unsent_ending`]).
-pub(super) const PROMPT_NOT_SENT: &str = "prompt_not_sent";
+pub const PROMPT_NOT_SENT: &str = "prompt_not_sent";
 
 /// A pending run ends with this state and error when its host reports a turn ending
 /// without a confirmed landing (`Host::ended_unsent`). If the host completed the prompt
@@ -220,7 +220,7 @@ pub(super) fn observation_record_changed(
     relaunched: bool,
 ) -> bool {
     let whole_record_changed = || {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         super::tests_sweep_cost::count("observe whole-record comparison", 1);
         store::session_parts::row_bytes(after) != store::session_parts::row_bytes(before)
     };
@@ -267,7 +267,7 @@ fn ends_before_starts(events: &mut Vec<Value>) {
 }
 
 #[derive(Default)]
-pub(super) struct Recovery {
+pub struct Recovery {
     scan_needed: bool,
     running: bool,
     pending: BTreeSet<String>,
@@ -335,7 +335,7 @@ impl Runner {
     }
 
     /// What an unordered steer is refused with while the run it would join is ending.
-    pub(super) const RUN_ENDING: &'static str =
+    pub const RUN_ENDING: &'static str =
         "the run is ending: its host finished the turn and the run's end isn't recorded yet; retry";
 
     /// Refuse a steer sent without an ordered target, as transient, while the host reports
@@ -384,7 +384,7 @@ impl Runner {
     /// A run still waiting for its prompt to reach the host stays pending: the module's
     /// delivery ledger keeps that prompt queued across the restart, and the run starts
     /// when it lands, or ends when the host gives the prompt up.
-    pub(crate) async fn shutdown(&self) -> Result<(), Error> {
+    pub async fn shutdown(&self) -> Result<(), Error> {
         self.fence_restart_triggers();
         let sealing = self.seal_shutdown_runs(None);
         tokio::time::timeout(SHUTDOWN_SEAL_BUDGET, sealing).await?
@@ -393,7 +393,7 @@ impl Runner {
     /// [`Runner::shutdown`] for the sessions of one harness only. A restart that keeps
     /// OpenCode 2 and hosted Pi seals Claude Code's active runs here; the sessions on
     /// the held hosts are left open.
-    pub(crate) async fn shutdown_harness(&self, harness: &str) -> Result<(), Error> {
+    pub async fn shutdown_harness(&self, harness: &str) -> Result<(), Error> {
         self.fence_restart_triggers();
         let sealing = self.seal_shutdown_runs(Some(harness));
         tokio::time::timeout(SHUTDOWN_SEAL_BUDGET, sealing).await?
@@ -463,7 +463,7 @@ impl Runner {
 
     /// Why health is degraded by runs on held hosts gone quiet: each such run is left open
     /// for its host to end, and named here meanwhile. `None` while there is none.
-    pub(crate) fn held_stall_reason(&self) -> Option<String> {
+    pub fn held_stall_reason(&self) -> Option<String> {
         let stalls = self.held_stalls.lock().unwrap_or_else(|p| p.into_inner());
         let named: Vec<String> = stalls
             .iter()
@@ -519,7 +519,7 @@ impl Runner {
             "history_read_retries":self.history_read_retries.load(std::sync::atomic::Ordering::Relaxed),
             "history_changing_refusals":self.history_changing_refusals.load(std::sync::atomic::Ordering::Relaxed)})
     }
-    pub(super) async fn observe(&self, session_ref: &str) {
+    pub async fn observe(&self, session_ref: &str) {
         let mut guard = Some(self.lock(session_ref).await);
         self.observe_locked(session_ref, &mut guard).await;
     }
@@ -530,7 +530,7 @@ impl Runner {
         self.observe(session_ref).await;
     }
 
-    pub(crate) fn close_steer_replays(&self) {
+    pub fn close_steer_replays(&self) {
         for host in self.hosts.values() {
             host.close_steer_replays();
         }
@@ -538,7 +538,7 @@ impl Runner {
 
     /// Revisit outstanding work as soon as the host can serve its stored messages.
     /// Queue a wake-up even if the watcher has not started yet, as during startup.
-    pub(crate) fn host_ready(&self) {
+    pub fn host_ready(&self) {
         self.wake.notify_one();
     }
 
@@ -645,7 +645,7 @@ impl Runner {
 
     /// Relaunch the private host for a lineage whose host this module no longer holds
     /// (after a module restart, say), resuming the same native session.
-    pub(super) async fn relaunch(
+    pub async fn relaunch(
         &self,
         session_ref: &str,
         session: &mut SessionRecord,
@@ -721,7 +721,7 @@ impl Runner {
 
     /// Mark recovery before spawning it, so requests cannot race its initial scan.
     /// The frame loop owns and aborts this future on disconnect.
-    pub(crate) fn background_recovery(
+    pub fn background_recovery(
         self: &Arc<Self>,
     ) -> impl std::future::Future<Output = ()> + Send + 'static {
         self.recovery
@@ -777,7 +777,7 @@ impl Runner {
 
     /// A transient condition may clear and is retryable with the same request
     /// (llm-runner 0.3.2 CONTRACT.md §12.1, lines 1850 and 1856–1858).
-    pub(super) fn recovery_ready(&self, session_ref: &str) -> Result<(), Refusal> {
+    pub fn recovery_ready(&self, session_ref: &str) -> Result<(), Refusal> {
         let state = self.recovery.lock().unwrap_or_else(|p| p.into_inner());
         if state.scan_needed || state.pending.contains(session_ref) {
             return Err(Refusal::transient(
@@ -791,7 +791,7 @@ impl Runner {
     /// a start that adopts a held host first: requests for that host's sessions wait for
     /// the scan instead of finding them neither recovered nor hosted. The scan
     /// `background_recovery` runs clears the mark.
-    pub(crate) fn expect_recovery(&self) {
+    pub fn expect_recovery(&self) {
         self.recovery
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -802,7 +802,7 @@ impl Runner {
     /// still waiting for this instance's recovery: the startup scan hasn't run, or the
     /// session's recovery hasn't finished. While nothing is left to recover this answers
     /// at once, without reading the store.
-    pub(crate) fn recovering_native(&self, harness: &str, native: &str) -> Result<bool, Error> {
+    pub fn recovering_native(&self, harness: &str, native: &str) -> Result<bool, Error> {
         {
             let state = self.recovery.lock().unwrap_or_else(|p| p.into_inner());
             if !state.scan_needed && state.pending.is_empty() {
@@ -817,7 +817,7 @@ impl Runner {
 
     /// A requested session moves ahead of unstarted background work, never ahead
     /// of an already-running host. Notifications, not a timer, signal its completion.
-    pub(super) async fn wait_for_recovery(
+    pub async fn wait_for_recovery(
         &self,
         session_ref: &str,
         deadline: tokio::time::Instant,
@@ -957,7 +957,7 @@ impl Runner {
         holds_send_gate: bool,
     ) -> Result<host::HostState, Error> {
         self.store.cuts.gate.check(session_ref)?;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         let load = super::tests_sweep_cost::work("observe initial full record load");
         let resume = self.resume_after_restart();
         let initial = self.store.read(session_ref, |tx| {
@@ -965,7 +965,7 @@ impl Runner {
             let waiting = Self::observation_wait_in(tx, session.as_ref(), resume);
             Ok((session, waiting))
         });
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         drop(load);
         self.host_waiting_on(
             session_ref,
@@ -999,10 +999,10 @@ impl Runner {
         // The record as this pass read it, before it releases the session lock for host
         // I/O; see `carry_concurrent_writes`. Boxed: the pass's future is held across
         // every host call, and a second inline record overflows a test thread's stack.
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         let clone = super::tests_sweep_cost::work("observe full record clone");
         let original = Box::new(session.clone());
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         drop(clone);
         if !recovering {
             self.drain_deferred_interrupts(session_ref, guard).await?;
@@ -1946,7 +1946,7 @@ impl Runner {
                 }
             };
             // Let tests stop or adopt the host after landing but before folding the receipt.
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-seams"))]
             if self
                 .hold_run_starts
                 .load(std::sync::atomic::Ordering::SeqCst)
@@ -2920,7 +2920,7 @@ impl Runner {
             let ending = if asked.turn_endings_local() {
                 asked.local_turn_ending(&session.key, &host.id, &deliveries, latest_user)
             } else {
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-seams"))]
                 super::tests_sweep_cost::count("turn ending host I/O", 1);
                 self.session_io(
                     session_ref,
@@ -3489,7 +3489,7 @@ impl Runner {
         // Outside relaunch, observation changes only activity, parking, and the two
         // relaunch-abort fields before the write. Don't serialize the rest of the
         // record twice just to decide whether an otherwise quiet pass needs to write.
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         let compare = super::tests_sweep_cost::work("observe session change comparison");
         let changed = !changed_sends.is_empty()
             || !changed_runs.is_empty()
@@ -3497,7 +3497,7 @@ impl Runner {
             || pi_reservation.is_some()
             || refusal_stale
             || observation_record_changed(&original, &session, relaunched);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         drop(compare);
         // The runs ending at their step limit with a Claude Code call still waiting for its
         // result, and what the host's gate recorded when it refused those calls.
@@ -3564,7 +3564,7 @@ impl Runner {
                 Some(self.ledger.lock().map_err(|_| "ledger mutex poisoned")?)
             };
             let mut retired = Vec::new();
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-seams"))]
             let write = super::tests_sweep_cost::work("observe write transaction");
             let written = self.store.write(session_ref, |tx| {
                 // A run changed under this pass: everything it concluded, the endings and
@@ -3675,7 +3675,7 @@ impl Runner {
                 }
                 Ok(true)
             })?;
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-seams"))]
             drop(write);
             drop(ledger);
             if !written {
@@ -3848,7 +3848,7 @@ impl Runner {
         }
         let now = self.now();
         let written = self.store.written.take();
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         super::tests_sweep_cost::count("written", written.len());
         {
             let mut sets = self.sweep_sets.lock().unwrap_or_else(|p| p.into_inner());
@@ -3863,7 +3863,7 @@ impl Runner {
                 .len()
                 .div_ceil(usize::try_from(seconds_left).unwrap_or(usize::MAX));
             let share: Vec<String> = sets.backstop.drain(..share).collect();
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-seams"))]
             super::tests_sweep_cost::count("backstop", share.len());
             visits.extend(share.into_iter().map(|session| (session, true)));
             let due: Vec<String> = sets
@@ -3872,7 +3872,7 @@ impl Runner {
                 .filter(|(_, at)| **at <= now)
                 .map(|(session, _)| session.clone())
                 .collect();
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-seams"))]
             {
                 super::tests_sweep_cost::count("active", sets.active.len());
                 super::tests_sweep_cost::count("due", due.len());
@@ -3891,7 +3891,7 @@ impl Runner {
         }
         let mut backfilled = false;
         let mut tick = SweepPassStats::default();
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         super::tests_sweep_cost::count("selected", visits.len());
         for (session_ref, listed) in visits {
             // A session found other than through the full list is visited only if that
@@ -3955,9 +3955,9 @@ impl Runner {
         stats: &mut SweepPassStats,
     ) -> (Next, bool) {
         stats.visited += 1;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         let _cost = super::tests_sweep_cost::visit_cost(session_ref);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         {
             super::tests_sweep_cost::count("visited", 1);
             *self
@@ -4381,8 +4381,8 @@ impl Runner {
 
     /// Have the next sweep visit `session_ref` whatever its due time, for tests on the
     /// real clock that check what a visit does without waiting out a minute's retry.
-    #[cfg(test)]
-    pub(crate) fn sweep_visits_next(&self, session_ref: &str) {
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn sweep_visits_next(&self, session_ref: &str) {
         self.sweep_sets
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -4940,7 +4940,7 @@ pub(super) struct SweepPassStats {
 impl SweepPassStats {
     fn reason(&mut self, reason: &'static str) {
         *self.now_reasons.entry(reason).or_default() += 1;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         super::tests_sweep_cost::count(reason, 1);
     }
 
@@ -4959,7 +4959,7 @@ impl SweepPassStats {
 
 /// What a sweep's visit found a session to need next ([`Runner::sweep`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Next {
+pub enum Next {
     /// Work is outstanding, or the visit couldn't tell: visit it on the next tick.
     Now,
     /// Nothing is outstanding until this time of the runner's clock, in milliseconds,

@@ -12,7 +12,7 @@ use std::{
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
-pub(super) struct PiHeaderLengths {
+pub struct PiHeaderLengths {
     source_bytes: usize,
     receiver_bytes: usize,
 }
@@ -26,14 +26,14 @@ impl PiHeaderLengths {
     }
 }
 
-pub(super) struct PiHeaderEdit {
-    pub(super) lengths: PiHeaderLengths,
+pub struct PiHeaderEdit {
+    pub lengths: PiHeaderLengths,
     cwd: std::ops::Range<usize>,
     replacement: Option<String>,
 }
 
 impl PiHeaderEdit {
-    pub(super) fn apply(self, header: &mut Vec<u8>) {
+    pub fn apply(self, header: &mut Vec<u8>) {
         if let Some(replacement) = self.replacement {
             header.splice(self.cwd, replacement.into_bytes());
         }
@@ -75,7 +75,7 @@ pub(super) fn rewrite_pi(
     Ok(Some(out.finish()?))
 }
 
-pub(super) fn pi_header(bytes: &[u8], folder: &str) -> Result<PiHeaderEdit, ErrorBody> {
+pub fn pi_header(bytes: &[u8], folder: &str) -> Result<PiHeaderEdit, ErrorBody> {
     #[derive(serde::Deserialize)]
     struct Header<'a> {
         #[serde(rename = "type")]
@@ -157,7 +157,7 @@ pub(in crate::agent_data) fn latest_claude_version(
 /// session's journal goes, and whether a written journal is the cut's. The module
 /// implements it for its Pi supervisor and its Claude Code host.
 #[async_trait::async_trait]
-pub(crate) trait JournalHost: Send + Sync {
+pub trait JournalHost: Send + Sync {
     /// The folder the host keeps moved-in sessions under.
     fn data_root(&self) -> &Path;
 
@@ -193,13 +193,13 @@ pub(crate) trait JournalHost: Send + Sync {
     ) -> Result<bool, ErrorBody>;
 }
 
-pub(crate) enum FileHost {
+pub enum FileHost {
     #[cfg(any(unix, windows))]
     Pi(Arc<dyn JournalHost>),
     ClaudeCode(Arc<dyn JournalHost>),
     /// A host with a data root and a version but no journal layout, for tests that only
     /// ask which formats the receiver declares.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     Fixture {
         kind: Kind,
         root: PathBuf,
@@ -207,7 +207,7 @@ pub(crate) enum FileHost {
     },
 }
 
-pub(crate) struct FileConnection {
+pub struct FileConnection {
     kind: Kind,
     root: PathBuf,
     pub(super) version: String,
@@ -223,7 +223,7 @@ impl Host for FileHost {
             #[cfg(any(unix, windows))]
             Self::Pi(host) => (Kind::Pi, host.data_root(), Some(host.clone())),
             Self::ClaudeCode(host) => (Kind::ClaudeCode, host.data_root(), Some(host.clone())),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-seams"))]
             Self::Fixture { kind, root, .. } => (*kind, root.as_path(), None),
         };
         let version = self.version().await?;
@@ -243,7 +243,7 @@ impl FileHost {
             #[cfg(any(unix, windows))]
             Self::Pi(host) => host.move_version().await,
             Self::ClaudeCode(host) => host.move_version().await,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-seams"))]
             Self::Fixture { version, .. } => Ok(version.clone()),
         }
         .map_err(|why| failed("receiver_host_version_unreadable", why))
@@ -256,7 +256,7 @@ impl FileHost {
     ) -> Result<crate::runner::host::PrivateHostPaths, ErrorBody> {
         match self {
             Self::Pi(host) => host.pi_paths(key),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-seams"))]
             Self::Fixture { .. } => unreachable!("a fixture file host has no journal layout"),
             Self::ClaudeCode(_) => unreachable!("Pi paths requested from Claude Code"),
         }
@@ -322,14 +322,14 @@ pub(super) fn present(path: &Path) -> Result<bool, ErrorBody> {
     }
 }
 
-pub(crate) fn occupied() -> ErrorBody {
+pub fn occupied() -> ErrorBody {
     failed(
         "receiver_journal_path_taken",
         "the receiver's session journal path is occupied",
     )
 }
 
-pub(crate) fn io_error(error: impl std::fmt::Display) -> ErrorBody {
+pub fn io_error(error: impl std::fmt::Display) -> ErrorBody {
     unavailable(format!("receiver session journal: {error}"))
 }
 
@@ -372,7 +372,7 @@ pub(super) fn write(path: &Path, expected: &spool::File, replace: bool) -> Resul
     stage::sync_directory(parent)
 }
 
-pub(super) fn native(kind: Kind, file: &spool::File) -> Result<String, ErrorBody> {
+pub fn native(kind: Kind, file: &spool::File) -> Result<String, ErrorBody> {
     let mut reader = BufReader::new(file.open().map_err(io_error)?);
     let bad = |message| failed("invalid_cut_stream", message);
     let mut line = Vec::new();

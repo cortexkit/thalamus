@@ -174,7 +174,7 @@ impl Store {
 }
 
 impl Runner {
-    pub(in crate::runner) async fn start_event_prune(&self) {
+    pub async fn start_event_prune(&self) {
         let store = self.store.clone();
         match tokio::task::spawn_blocking(move || store.queue_event_prune_backlog()).await {
             Ok(Ok(())) => self.prune_queued_events().await,

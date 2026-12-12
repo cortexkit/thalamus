@@ -51,7 +51,7 @@ impl Bodies {
         })?;
         Ok(())
     }
-    pub(super) fn save(&self, notice: &Notice, now: u64) -> Result<Notice, Error> {
+    pub fn save(&self, notice: &Notice, now: u64) -> Result<Notice, Error> {
         self.insert(notice, now)?;
         self.load(&notice.event_key, 0)?
             .map(|(notice, _)| notice)

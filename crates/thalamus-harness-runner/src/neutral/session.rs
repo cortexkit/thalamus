@@ -177,7 +177,7 @@ pub struct SurfaceCounts {
     pub tools: u64,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 std::thread_local! {
     pub(crate) static SURFACE_COUNT_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
@@ -186,7 +186,7 @@ impl SurfaceCounts {
     /// Count the system text and sum the offered tools' individual counts with the
     /// session model's tokenizer family. `None` when that family isn't built in.
     pub fn count(model: &ModelRef, system: &str, tools: &Value) -> Option<Self> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         SURFACE_COUNT_CALLS.with(|calls| calls.set(calls.get() + 1));
         let family = super::counts::TokenFamily::for_model(model);
         Some(Self {
@@ -547,7 +547,7 @@ pub enum MarkerWrite {
 pub type ProviderReads = Arc<dyn Fn(&str) + Send + Sync>;
 
 pub struct Compaction {
-    pub(crate) store: CompactionStore,
+    pub store: CompactionStore,
     away: crate::absent::AwayClock,
     locks: Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>,
     /// Sessions whose stored state this process has loaded once. A notice recorded as
@@ -613,7 +613,7 @@ pub struct Compaction {
     /// Set by tests that compare requests built from kept entries with requests built
     /// afresh, on the runner that builds them afresh: the view library's plan is then
     /// also run again rather than taken from the estimate.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     fresh: std::sync::atomic::AtomicBool,
 }
 
@@ -641,7 +641,7 @@ impl Compaction {
             provider_reads: std::sync::RwLock::new(None),
             wakes: Mutex::new(HashSet::new()),
             dropped_applied_views: std::sync::atomic::AtomicU64::new(0),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-seams"))]
             fresh: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -652,7 +652,7 @@ impl Compaction {
     }
 
     /// Report invalidated applied views without changing how a session recovers from one.
-    pub(crate) fn dropped_applied_views(&self) -> u64 {
+    pub fn dropped_applied_views(&self) -> u64 {
         self.dropped_applied_views
             .load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -664,7 +664,7 @@ impl Compaction {
 
     /// How many sessions' applied views render without one part's replaces, because a
     /// host couldn't render them (`views_with_skipped_edits` in health).
-    pub(crate) fn views_with_skipped_edits(&self) -> usize {
+    pub fn views_with_skipped_edits(&self) -> usize {
         self.store.views_with_skipped_edits()
     }
 
@@ -705,20 +705,20 @@ impl Compaction {
     /// Build every request afresh: map every message of the window again, and run the
     /// view library's plan for the request even when the estimate already ran it. Tests
     /// compare requests built so with the ones built from kept work.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     pub fn build_afresh(&self) {
         self.mapped.set_fresh(true);
         self.fresh.store(true, std::sync::atomic::Ordering::SeqCst);
     }
 
     /// Whether a step may take its plan from the one its estimate ran.
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-seams")))]
     fn reuses_plans(&self) -> bool {
         true
     }
 
     /// [`Self::reuses_plans`] in a test build, where a test can turn it off.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     fn reuses_plans(&self) -> bool {
         !self.fresh.load(std::sync::atomic::Ordering::SeqCst)
     }
@@ -747,7 +747,7 @@ impl Compaction {
 
     /// Record whether the session's provider takes entries whose part numbers can't be
     /// placed, as its Setup does, for tests that don't run one.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     pub fn set_numbers_unknown_declared_for_test(&self, session_ref: &str, declared: bool) {
         self.numbers_unknown
             .lock()
@@ -832,15 +832,15 @@ impl Compaction {
             .map_err(|e| e.to_string())
     }
 
-    #[cfg(test)]
-    pub(crate) fn store_for_test(&self) -> &CompactionStore {
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn store_for_test(&self) -> &CompactionStore {
         &self.store
     }
 
     /// Count the session as set up by this process, as after a Setup to a provider that
     /// declares no statement order, for tests that start from state they stored
     /// themselves rather than from a Setup.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     pub(crate) fn count_set_up_for_test(&self, session_ref: &str) {
         self.setups
             .lock()
@@ -851,7 +851,7 @@ impl Compaction {
     /// Stop rendering with the session's applied view, as a step does when the view stops
     /// fitting the transcript (an undo removed what it names), for tests that need it to
     /// happen at a moment no step can: while a turn holds a tool call, say.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     pub async fn drop_applied_view_for_test(&self, session_ref: &str) {
         let _guard = self.lock(session_ref).lock_owned().await;
         let mut stored = self.load(session_ref).unwrap();
@@ -1781,7 +1781,7 @@ impl Compaction {
     }
 
     /// Send notices for test transcripts, which the caller keeps fixed for the pass.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     pub async fn wrote(
         &self,
         session_ref: &str,
@@ -2051,7 +2051,7 @@ impl Compaction {
             // Suppressing a redundant write also settles its stored obligation.
             if let Some(notice) = notice
                 .as_ref()
-                .filter(|_| facts.harness == crate::opencode2::HARNESS)
+                .filter(|_| facts.harness == crate::runner::host::OPENCODE2)
             {
                 let observations = self.omission_observations(session_ref, &notice.entries);
                 self.store
@@ -3068,7 +3068,7 @@ impl Compaction {
             self.save(session_ref, &mut stored)
                 .map_err(|e| Refusal::new("internal", e, None))?;
         }
-        if facts.harness == crate::opencode2::HARNESS
+        if facts.harness == crate::runner::host::OPENCODE2
             && method == cortexkit_role_compaction::ops::SESSION_ENTRIES
             && self.omitted.declared(session_ref).is_some()
         {
@@ -3228,7 +3228,7 @@ pub(super) struct Unasked<'a> {
 
 impl Unasked<'static> {
     /// No request went out without asking: every reply's request kept its own estimate.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     pub(super) fn none() -> Self {
         fn nothing(_: usize, _: u64, _: u64) -> Option<u64> {
             None
@@ -3299,7 +3299,7 @@ fn measured_from(anchor: Option<(u64, u64)>, estimate: u64) -> u64 {
 }
 
 /// [`measured_from`] the anchor [`measured_anchor`] finds.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 fn measured_estimate(
     entries: &[Entry],
     fills: &StepFills,

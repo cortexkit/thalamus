@@ -39,7 +39,7 @@ const MAX_PER_SESSION: usize = 256;
 /// Where the hand-outs stood at one moment: every call handed out before it is ordered
 /// below it, every call handed out after it at or above it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) struct DispatchMark(u64);
+pub struct DispatchMark(u64);
 
 /// Per session reference, the plan tool calls handed out since the session's newest
 /// stored reply, each with its place in the order calls are handed out. A session with
@@ -116,7 +116,7 @@ impl DispatchedCalls {
     }
 
     /// How many calls of the session are kept, for tests.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     pub(crate) fn count(&self, session_ref: &str) -> usize {
         self.state()
             .sessions
@@ -129,12 +129,12 @@ impl Runner {
     /// Where the hand-outs of plan tool calls stand now ([`DispatchedCalls::mark`]). A
     /// host notes it before it reads rows it hands over with
     /// [`Runner::batch_read_at`].
-    pub(crate) fn dispatch_mark(&self) -> DispatchMark {
+    pub fn dispatch_mark(&self) -> DispatchMark {
         self.dispatched_calls.mark()
     }
 
     /// A plan tool call of the session was handed to its tool ([`DispatchedCalls`]).
-    pub(crate) fn plan_call_dispatched(&self, session_ref: &str, call_key: &str) {
+    pub fn plan_call_dispatched(&self, session_ref: &str, call_key: &str) {
         self.dispatched_calls.dispatched(session_ref, call_key);
     }
 
@@ -144,8 +144,8 @@ impl Runner {
     }
 
     /// How many plan tool calls of the session are kept as out, for tests.
-    #[cfg(test)]
-    pub(crate) fn plan_calls_out(&self, session_ref: &str) -> usize {
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn plan_calls_out(&self, session_ref: &str) -> usize {
         self.dispatched_calls.count(session_ref)
     }
 }

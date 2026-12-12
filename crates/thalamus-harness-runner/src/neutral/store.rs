@@ -228,7 +228,7 @@ pub struct CompactionStore {
     /// ([`super::views::RenderFallback::Skip`]): counted from the views when the store
     /// opens, kept with every views write after it.
     skipped: Mutex<HashSet<String>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     parses: std::sync::atomic::AtomicUsize,
 }
 
@@ -331,7 +331,7 @@ impl CompactionStore {
             number_floor: None,
             views: Mutex::default(),
             skipped: Mutex::new(skipped),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-seams"))]
             parses: std::sync::atomic::AtomicUsize::new(0),
         })
     }
@@ -407,7 +407,7 @@ impl CompactionStore {
         Ok(())
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     pub(super) fn parse_count(&self) -> usize {
         self.parses.load(std::sync::atomic::Ordering::Relaxed)
     }
@@ -474,7 +474,7 @@ impl CompactionStore {
         if !cached {
             let mut views: Views = match views {
                 Some(views) => {
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "test-seams"))]
                     self.parses
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     serde_json::from_str(&views)?
@@ -594,7 +594,7 @@ impl CompactionStore {
 
     /// Store `stored` whole, whatever the store held: for tests that start from a given
     /// state.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     pub fn put(&self, session_ref: &str, stored: &Stored) -> Result<(), crate::Error> {
         self.write(
             session_ref,

@@ -83,7 +83,7 @@ impl SessionMutex {
             .map(|guard| self.acquired(guard, caller))
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     pub(super) fn try_lock(
         self: Arc<Self>,
         caller: &'static Location<'static>,
@@ -127,13 +127,13 @@ impl SessionMutex {
     }
 }
 
-pub(crate) struct SessionGuard {
+pub struct SessionGuard {
     guard: Option<tokio::sync::OwnedMutexGuard<()>>,
     mutex: Arc<SessionMutex>,
     held: Held,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 impl SessionGuard {
     /// Where the hold this guard measures was taken.
     pub(super) fn held_at(&self) -> &'static Location<'static> {

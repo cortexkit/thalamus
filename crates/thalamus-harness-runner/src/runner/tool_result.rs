@@ -25,7 +25,7 @@ fn has_proof(send: &SendRecord, id: &str) -> bool {
 
 /// How a send went out with a tool result, decided once at the step that sent it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub(crate) struct Landing {
+pub struct Landing {
     /// The host message holding the tool part.
     pub mid: String,
     /// The tool part's index in that message, as the host stores and sends it.
@@ -66,7 +66,7 @@ pub(super) fn due(rows: &[super::read::Row]) -> bool {
 }
 
 /// The id of a send's own transcript entry. Send ids are unique within a session.
-pub(super) fn entry_mid(send_id: &str) -> String {
+pub fn entry_mid(send_id: &str) -> String {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(send_id.as_bytes());
     let hex: String = digest[..12].iter().map(|b| format!("{b:02x}")).collect();
@@ -74,10 +74,7 @@ pub(super) fn entry_mid(send_id: &str) -> String {
 }
 
 /// The landings of a lineage's sends, in the order they were delivered.
-pub(super) fn landings<'a>(
-    sends: &'a [SendRecord],
-    lineage: &str,
-) -> Vec<(&'a SendRecord, &'a Landing)> {
+pub fn landings<'a>(sends: &'a [SendRecord], lineage: &str) -> Vec<(&'a SendRecord, &'a Landing)> {
     let mut found: Vec<_> = sends
         .iter()
         .filter(|s| s.lineage == lineage && s.state == SendState::Accepted)

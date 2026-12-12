@@ -17,17 +17,17 @@ pub const CLAUDE_CODE: &str = "claude-code";
 pub const OPENCODE2: &str = "opencode2";
 pub const PI: &str = "pi";
 
-pub(crate) const OPENCODE2_HOLDER: &str = "opencode2";
-pub(crate) const OPENCODE2_WORKERS_HOLDER: &str = "opencode2-workers";
+pub const OPENCODE2_HOLDER: &str = "opencode2";
+pub const OPENCODE2_WORKERS_HOLDER: &str = "opencode2-workers";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ServerRole {
+pub enum ServerRole {
     Heads,
     Workers,
 }
 
 impl ServerRole {
-    pub(crate) fn holder_id(self) -> &'static str {
+    pub fn holder_id(self) -> &'static str {
         match self {
             Self::Heads => OPENCODE2_HOLDER,
             Self::Workers => OPENCODE2_WORKERS_HOLDER,
@@ -35,7 +35,7 @@ impl ServerRole {
     }
 
     // The HostHandle id and the folder name are both persisted.
-    pub(crate) fn handle_id(self) -> &'static str {
+    pub fn handle_id(self) -> &'static str {
         match self {
             Self::Heads => "opencode2-server",
             Self::Workers => "opencode2-worker-server",
@@ -76,20 +76,20 @@ impl std::fmt::Display for HandoverError {
 
 /// Hold an adapter before it starts or reaches its host, before ledger admission.
 /// Tests use this to race a durable timeout against a delayed host connection.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 #[derive(Default)]
-pub(crate) struct AdmissionPause {
+pub struct AdmissionPause {
     pub reached: tokio::sync::Notify,
     pub go: tokio::sync::Notify,
 }
 
-#[cfg(test)]
-pub(crate) static ADMISSION_PAUSES: std::sync::Mutex<
+#[cfg(any(test, feature = "test-seams"))]
+pub static ADMISSION_PAUSES: std::sync::Mutex<
     std::collections::BTreeMap<String, std::sync::Arc<AdmissionPause>>,
 > = std::sync::Mutex::new(std::collections::BTreeMap::new());
 
-#[cfg(test)]
-pub(crate) async fn pause_admission(id: &str) {
+#[cfg(any(test, feature = "test-seams"))]
+pub async fn pause_admission(id: &str) {
     let pause = ADMISSION_PAUSES.lock().unwrap().remove(id);
     if let Some(pause) = pause {
         pause.reached.notify_one();
@@ -170,7 +170,7 @@ pub struct Launch {
 
 /// Resolve the project root or return `project_root_missing` so the runner can
 /// report an invalid scope to the caller.
-pub(crate) fn canonicalize_project_root(project_root: &str) -> Result<std::path::PathBuf, Value> {
+pub fn canonicalize_project_root(project_root: &str) -> Result<std::path::PathBuf, Value> {
     std::fs::canonicalize(project_root).map_err(|error| {
         serde_json::json!({"ok": false, "error": "project_root_missing", "message": error.to_string()})
     })
@@ -420,7 +420,7 @@ pub struct ToolPosition {
 }
 
 impl ToolPosition {
-    pub(crate) fn find(message_id: &str, id: &str, mut calls: Vec<ModelToolCall>) -> Option<Self> {
+    pub fn find(message_id: &str, id: &str, mut calls: Vec<ModelToolCall>) -> Option<Self> {
         let index = calls.iter().position(|call| call.id == id)?;
         if calls[index + 1..].iter().any(|call| call.id == id) {
             return None;

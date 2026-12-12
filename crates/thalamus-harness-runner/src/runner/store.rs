@@ -38,16 +38,16 @@ struct WriterTiming<'a> {
     at_open: bool,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 type WriterClock = Box<dyn FnMut() -> std::time::Instant>;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 thread_local! {
     static WRITER_CLOCK: std::cell::RefCell<Option<WriterClock>> = const { std::cell::RefCell::new(None) };
 }
 
 fn writer_now() -> std::time::Instant {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     if let Some(now) = WRITER_CLOCK.with_borrow_mut(|clock| clock.as_mut().map(|read| read())) {
         return now;
     }
@@ -205,12 +205,12 @@ static WATCHING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize
 /// Measures the longest store write call (waiting for the writer and holding it, as the
 /// "long writer call" warning counts it) made for one session while it is open. One watch
 /// per session at a time.
-pub(crate) struct WriteWatch {
+pub struct WriteWatch {
     session: String,
 }
 
 impl WriteWatch {
-    pub(crate) fn new(session: &str) -> Self {
+    pub fn new(session: &str) -> Self {
         WATCHED_WRITES
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -222,7 +222,7 @@ impl WriteWatch {
     }
 
     /// The longest write call for the session since the watch opened.
-    pub(crate) fn longest(&self) -> std::time::Duration {
+    pub fn longest(&self) -> std::time::Duration {
         WATCHED_WRITES
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -245,36 +245,36 @@ impl Drop for WriteWatch {
 mod budget_release;
 pub(crate) mod call_identity;
 pub(crate) mod call_times;
-pub(crate) mod claude_paths;
-pub(crate) mod dead_lines;
+pub mod claude_paths;
+pub mod dead_lines;
 pub(crate) mod deleted_calls;
 pub(crate) mod display_rules;
-pub(crate) mod entries;
-pub(crate) mod entry_codec;
+pub mod entries;
+pub mod entry_codec;
 pub(super) mod event_prune;
 pub(crate) mod handed_back_calls;
 mod held_steps;
-pub(in crate::runner) mod retention;
-pub(crate) mod retention_fence;
+pub mod retention;
+pub mod retention_fence;
 // Fork answer records, kept apart from the head's own records.
 pub(crate) mod forks;
-pub(crate) mod harness_content;
-pub(crate) mod lifetime_numbers;
+pub mod harness_content;
+pub mod lifetime_numbers;
 pub(crate) mod media;
-pub(crate) mod media_backfill;
-pub(crate) mod message_numbers;
+pub mod media_backfill;
+pub mod message_numbers;
 pub(crate) mod model_digest;
 mod native_sessions;
 pub(crate) mod number_fill;
-pub(crate) mod number_unknown;
+pub mod number_unknown;
 pub(crate) mod output_refs;
 // Payer records waiting for their row or for the payer store (`crate::payer`).
-pub(crate) mod payer_queue;
+pub mod payer_queue;
 pub(crate) mod projections;
 pub(crate) mod provider_notice_keys;
-pub(crate) mod records;
-mod refusal_health;
-pub(crate) mod scenario_copies;
+pub mod records;
+pub mod refusal_health;
+pub mod scenario_copies;
 
 /// A message a send delivered: `(message id, the send's sender, its template, whether the
 /// send kept its notice, whether its notice mark counts)`. The keep mark is llm-runner
@@ -283,25 +283,25 @@ pub(crate) mod scenario_copies;
 /// record whose `notice_maps` says the mark counts, which no record written before that
 /// field existed does.
 pub(crate) type DeliveredMessage = (String, Option<String>, Option<String>, bool, bool);
-pub(crate) mod deferred_interrupts;
+pub mod deferred_interrupts;
 pub(crate) mod report_acks;
 pub(crate) mod request_answers;
 pub(crate) mod restore_calls;
 pub(crate) mod run_request_facts;
-pub(super) mod session_facts;
+pub mod session_facts;
 pub(crate) mod session_parts;
 pub(crate) mod session_usage;
 pub(crate) mod signed_floor;
 pub(crate) mod step_refusals;
 pub(crate) mod stop_all_replies;
-pub(crate) mod tool_call_records;
+pub mod tool_call_records;
 pub(crate) mod tool_catalogs;
 pub(crate) mod tool_changes;
-pub(crate) mod transcript;
-pub(crate) mod truncate;
+pub mod transcript;
+pub mod truncate;
 pub(crate) mod unread_rows;
 pub(crate) mod uploads;
-pub(crate) mod window;
+pub mod window;
 
 pub(super) use held_steps::HeldStepUsage;
 
@@ -330,8 +330,8 @@ fn typed_store_error(changed: Option<String>, error: cortexkit_store::StoreError
 }
 
 /// Per session, for tests: calls that read message bodies from the harness.
-#[cfg(test)]
-pub(crate) static HOST_BODY_READS: std::sync::LazyLock<
+#[cfg(any(test, feature = "test-seams"))]
+pub static HOST_BODY_READS: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<String, u64>>,
 > = std::sync::LazyLock::new(Default::default);
 
@@ -339,9 +339,9 @@ pub(crate) static HOST_BODY_READS: std::sync::LazyLock<
 /// the reading thread held while it waited for the harness's answer. Counted per thread,
 /// since every session test uses the same session reference: a test on a one-thread
 /// runtime reads its own counts.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct HeldReads {
+pub struct HeldReads {
     /// With the store's single writer held: every session's store work waited meanwhile.
     pub writer: u64,
     /// With one of the store's few pooled read connections held.
@@ -350,7 +350,7 @@ pub(crate) struct HeldReads {
     pub free: u64,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 impl std::ops::Sub for HeldReads {
     type Output = Self;
     fn sub(self, before: Self) -> Self {
@@ -362,7 +362,7 @@ impl std::ops::Sub for HeldReads {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 thread_local! {
     /// How many writer and pooled store connections the calling thread holds open.
     static HOLDING: std::cell::Cell<(u32, u32)> = const { std::cell::Cell::new((0, 0)) };
@@ -372,19 +372,19 @@ thread_local! {
 }
 
 /// For tests: the calling thread's body reads so far ([`HeldReads`]).
-#[cfg(test)]
-pub(crate) fn held_body_reads() -> HeldReads {
+#[cfg(any(test, feature = "test-seams"))]
+pub fn held_body_reads() -> HeldReads {
     HELD_BODY_READS.with(std::cell::Cell::get)
 }
 
 /// For tests: marks the calling thread as holding a store connection until dropped, so
 /// [`held_body_reads`] can tell which body reads wait on the harness with one held.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 pub(crate) struct Holding {
     writer: bool,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 impl Holding {
     pub(crate) fn writer() -> Self {
         HOLDING.with(|held| held.set((held.get().0 + 1, held.get().1)));
@@ -396,7 +396,7 @@ impl Holding {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 impl Drop for Holding {
     fn drop(&mut self) {
         HOLDING.with(|held| {
@@ -412,7 +412,7 @@ impl Drop for Holding {
 
 /// For tests: count one read of bodies from the harness in [`held_body_reads`], by the
 /// connection the calling thread holds.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 pub(crate) fn count_held_body_read() {
     let (writer, pool) = HOLDING.with(|held| held.get());
     HELD_BODY_READS.with(|reads| {
@@ -429,8 +429,8 @@ pub(crate) fn count_held_body_read() {
 }
 
 /// Per session, for tests: whole session records decoded, and their bytes.
-#[cfg(test)]
-pub(crate) static RECORD_DECODES: std::sync::LazyLock<
+#[cfg(any(test, feature = "test-seams"))]
+pub static RECORD_DECODES: std::sync::LazyLock<
     std::sync::Mutex<std::collections::HashMap<String, (u64, u64)>>,
 > = std::sync::LazyLock::new(Default::default);
 
@@ -462,25 +462,25 @@ const LINE_CHANGED_FROM: &str = "SELECT MIN(ordinal) FROM (
             AND o.ordinal=n.ordinal))";
 
 #[derive(Clone)]
-pub(crate) struct Store {
+pub struct Store {
     db: Arc<SqliteStore>,
-    pub(super) cuts: crate::agent_data::cuts::Cuts,
-    pub(crate) routing: Arc<std::sync::RwLock<Option<Arc<crate::routing::Relay>>>>,
+    pub cuts: crate::agent_data::cuts::Cuts,
+    pub routing: Arc<std::sync::RwLock<Option<Arc<crate::routing::Relay>>>>,
     pub(super) budget_release_wake: Arc<tokio::sync::Notify>,
     discovery_runner: std::sync::Weak<super::Runner>,
     /// The payer store, once the module opened it (`Runner::enable_payer`).
-    pub(crate) payer: Arc<std::sync::RwLock<Option<Arc<crate::payer::Payer>>>>,
+    pub payer: Arc<std::sync::RwLock<Option<Arc<crate::payer::Payer>>>>,
     /// In-memory cache facts shared with the runner so writes can stage step hints.
     pub(super) cache_policy: Arc<super::cache_policy::State>,
     pub(super) step_publisher:
         Arc<std::sync::RwLock<Option<Arc<crate::session_events::Publisher>>>>,
-    pub(super) step_causes: Arc<super::step_events::causes::Requests>,
+    pub step_causes: Arc<super::step_events::causes::Requests>,
     pub(super) step_message_id: Arc<std::sync::atomic::AtomicBool>,
     pub(super) claude_code_step_key: Arc<std::sync::atomic::AtomicBool>,
     pub(super) step_cache_chain: Arc<std::sync::atomic::AtomicBool>,
     high_water: Option<Arc<thalamus_high_water::HighWater>>,
     /// Readers of each session's harness store, from which host messages are read back.
-    pub(crate) content: Arc<harness_content::ContentSources>,
+    pub content: Arc<harness_content::ContentSources>,
     /// Per session: a counter bumped after each committed write that appended events.
     signals: Arc<Mutex<HashMap<String, watch::Sender<u64>>>>,
     native_sessions: Arc<Mutex<native_sessions::Index>>,
@@ -496,21 +496,21 @@ pub(crate) struct Store {
     /// Sessions whose event log may hold rows no current subscription can read.
     pub(super) event_prune: Arc<event_prune::Queue>,
     /// Sessions written since the watcher's sweep last took them ([`Written`]).
-    pub(crate) written: Arc<Written>,
-    #[cfg(test)]
+    pub written: Arc<Written>,
+    #[cfg(any(test, feature = "test-seams"))]
     write_transactions: Arc<AtomicU64>,
     /// Write transactions by the source line that opened each, for tests that find
     /// which code writes.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     write_sites: Arc<Mutex<std::collections::BTreeMap<String, u64>>>,
 }
 
 type LaunchCommits = std::cell::RefCell<Vec<Box<dyn super::host::LaunchLease>>>;
 
-pub(crate) struct Tx<'a> {
+pub struct Tx<'a> {
     launch_commits: Option<&'a LaunchCommits>,
     imported: bool,
-    pub(super) tx: &'a Transaction<'a>,
+    pub tx: &'a Transaction<'a>,
     pub(super) session_ref: &'a str,
     events: Vec<Value>,
     extra_control_appended: bool,
@@ -551,7 +551,7 @@ pub(crate) struct Tx<'a> {
 type FinishedSteps = std::collections::BTreeSet<(String, String, String, bool)>;
 
 /// What [`Tx::retire_unhanded`] found for a delivery.
-pub(crate) enum Retired {
+pub enum Retired {
     /// Nothing the ledger holds could still reach a host: no receipt, or one already
     /// recorded not sent.
     Nothing,
@@ -569,7 +569,7 @@ fn ledger_error(error: thalamus_harness::LedgerError) -> rusqlite::Error {
     }
 }
 
-pub(crate) struct Admission {
+pub struct Admission {
     pub scope: Option<crate::management::SessionScope>,
     pub owner: super::Owner,
     pub senders: session_parts::Shared<Vec<cortexkit_role_llm_runner::delivery_order::PlanSender>>,
@@ -601,7 +601,7 @@ impl<'a> Tx<'a> {
     /// A handle on a transaction the store did not open: the removals journal's replay,
     /// which runs while the store is being opened. It queues no events and admits
     /// nothing to the high-water clocks, which are not open yet.
-    pub(crate) fn detached(tx: &'a Transaction<'a>, session_ref: &'a str) -> Self {
+    pub fn detached(tx: &'a Transaction<'a>, session_ref: &'a str) -> Self {
         Tx {
             launch_commits: None,
             imported: false,
@@ -699,7 +699,7 @@ impl Tx<'_> {
                 |r| r.get::<_, String>(0),
             )
             .optional()?;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         if let Some(record) = &record {
             super::tests_sweep_cost::decoded(std::any::type_name::<T>(), record.len());
             if std::any::type_name::<T>().ends_with("SessionRecord") {
@@ -735,7 +735,7 @@ impl Tx<'_> {
             .collect::<Vec<_>>()
             .join(",");
         let sql = format!("SELECT json_extract(record,{parameters}) FROM harness_runner_session WHERE session_ref=?1");
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         let sql_cost = super::tests_sweep_cost::work(std::any::type_name::<T>());
         let raw = self
             .tx
@@ -747,14 +747,14 @@ impl Tx<'_> {
                 |row| row.get::<_, String>(0),
             )
             .optional()?;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         drop(sql_cost);
         let small = raw
             .as_ref()
             .is_some_and(|raw| raw.len() <= session_facts::MAX_PROJECTION_BYTES);
         let value = raw
             .map(|raw| {
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-seams"))]
                 super::tests_sweep_cost::decoded(std::any::type_name::<T>(), raw.len());
                 self.decode_row(&raw)
             })
@@ -1017,7 +1017,7 @@ impl Tx<'_> {
     /// Whether every raise of the session's history version after `since`, up to
     /// `current`, left the entries up to `ordinal` unchanged: each raise has its record
     /// ([`Self::record_history_rewrite`]) and none changed an ordinal at or below it.
-    pub(crate) fn history_kept_through(
+    pub fn history_kept_through(
         &self,
         since: u64,
         current: u64,
@@ -1550,7 +1550,7 @@ impl Store {
     }
 
     #[track_caller]
-    pub(crate) fn open_with_adapters(
+    pub fn open_with_adapters(
         store: Arc<SqliteStore>,
         adapters: &'static dyn harness_content::ContentAdapters,
     ) -> Result<Self, Error> {
@@ -1649,9 +1649,9 @@ impl Store {
             lines_changed: Arc::default(),
             event_prune: Arc::default(),
             written: Arc::default(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-seams"))]
             write_transactions: Arc::default(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-seams"))]
             write_sites: Arc::default(),
         };
         opened.drop_unnamed_parts()?;
@@ -1713,7 +1713,7 @@ impl Store {
         })
     }
     /// Whether the store keeps a change signal for `session_ref`.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     pub(crate) fn has_signal(&self, session_ref: &str) -> bool {
         self.signals
             .lock()
@@ -1759,11 +1759,11 @@ impl Store {
     }
     /// Write transactions so far by the source line that opened each (reads through
     /// [`Store::read`] are not counted).
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     pub fn write_sites(&self) -> std::collections::BTreeMap<String, u64> {
         self.write_sites.lock().unwrap().clone()
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     pub fn write_transactions(&self) -> u64 {
         self.write_transactions.load(Ordering::SeqCst)
     }
@@ -1775,7 +1775,7 @@ impl Store {
         session_ref: &str,
         f: impl FnOnce(&mut Tx<'_>) -> rusqlite::Result<T>,
     ) -> Result<T, Error> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         {
             let at = std::panic::Location::caller();
             *self
@@ -1802,7 +1802,7 @@ impl Store {
         harness_release: bool,
         f: impl FnOnce(&mut Tx<'_>) -> rusqlite::Result<T>,
     ) -> Result<T, Error> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         {
             self.write_transactions.fetch_add(1, Ordering::SeqCst);
             super::tests_sweep_cost::count("runner write transaction", 1);
@@ -1821,7 +1821,7 @@ impl Store {
         let timing = WriterTiming::new(session_ref);
         let launch_commits = std::cell::RefCell::new(Vec::new());
         let mut frozen = None;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         super::agent_data::tests::at_gate_edge(super::agent_data::tests::GateEdge::WriterWaiting);
         let result = self
             .db
@@ -1840,7 +1840,7 @@ impl Store {
                     frozen = Some(refusal);
                     return Err(rusqlite::Error::InvalidQuery);
                 }
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-seams"))]
                 let _holding = Holding::writer();
                 let mut handle = Tx {
                     launch_commits: Some(&launch_commits),
@@ -2013,7 +2013,7 @@ impl Store {
         ids: Vec<String>,
         f: impl FnOnce(&mut Tx<'_>) -> rusqlite::Result<T>,
     ) -> Result<T, Error> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         {
             self.write_transactions.fetch_add(1, Ordering::SeqCst);
             crate::step_cost::add(|totals| totals.store_write_transactions += 1);
@@ -2039,7 +2039,7 @@ impl Store {
             .db
             .remove(kind, ids, |tx, _| {
                 let _callback = timing.callback();
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-seams"))]
                 let _holding = Holding::writer();
                 let mut handle = Tx {
                     launch_commits: None,
@@ -2167,7 +2167,7 @@ impl Store {
     /// harness on a blocking thread, then apply in one write that skips any row changed
     /// since the pick. A batch that comes back with `changed` set may be partly applied:
     /// the caller must not record the pass as done and must run it again.
-    pub(crate) async fn release_held_later(
+    pub async fn release_held_later(
         &self,
         session_ref: &str,
         codec: &'static dyn entry_codec::EntryCodec,
@@ -2257,7 +2257,7 @@ impl Store {
     /// A read in one transaction, so the records it sees come from one snapshot. It runs
     /// on one of the store's read connections ([`Store::snapshot`]), so it never waits
     /// for the writer; it can queue no events and write nothing.
-    #[cfg_attr(test, track_caller)]
+    #[cfg_attr(any(test, feature = "test-seams"), track_caller)]
     pub fn read<T>(
         &self,
         session_ref: &str,
@@ -2314,7 +2314,7 @@ impl Store {
     /// snapshot named, or refused by name. With `cached`, bodies read lately are served
     /// from memory and kept there ([`harness_content::BodyCache`]), for a message reads
     /// ask for again and again.
-    pub(crate) async fn entries_later<A>(
+    pub async fn entries_later<A>(
         &self,
         session_ref: &str,
         cached: bool,
@@ -2371,18 +2371,18 @@ impl Store {
     /// message body from the harness. A read that needs bodies picks its entries' index
     /// rows here and reads the bodies once the connection is released
     /// ([`Store::entries_later`]).
-    #[cfg_attr(test, track_caller)]
+    #[cfg_attr(any(test, feature = "test-seams"), track_caller)]
     pub fn snapshot<T>(
         &self,
         session_ref: &str,
         f: impl FnOnce(&Tx<'_>) -> rusqlite::Result<T>,
     ) -> Result<T, Error> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         let _cost = super::tests_sweep_cost::read();
         let changed = std::cell::RefCell::new(None);
         self.db
             .with_read(|connection| {
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-seams"))]
                 let _holding = Holding::pool();
                 // `with_read` runs this inside a read transaction it opened, but a `Tx`
                 // is built over a `rusqlite::Transaction`, which only opening one yields.
@@ -2521,7 +2521,7 @@ impl Store {
     }
     /// Durable events strictly after `after` (from the first event when `None`), at most
     /// `limit` of them, in stream order.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     pub fn events_after(
         &self,
         session_ref: &str,
@@ -2598,7 +2598,7 @@ impl Store {
     /// keeps its record for good, so listing it would make every pass visit every session
     /// ever expired. A session written again is still found through [`Store::written`].
     pub fn session_refs(&self) -> Result<Vec<String>, Error> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         let _cost = super::tests_sweep_cost::work("session_refs backstop SQL");
         Ok(self.db.with_read(|c| {
             // Leave malformed records to per-session recovery: decoding one bad
@@ -2632,7 +2632,7 @@ pub(super) fn decode_event_rows(
 /// to visit every session to find it. Kept in memory only: the first sweep after a
 /// start visits every session anyway.
 #[derive(Default)]
-pub(crate) struct Written(Mutex<std::collections::BTreeSet<String>>);
+pub struct Written(Mutex<std::collections::BTreeSet<String>>);
 
 impl Written {
     /// Note that `session_ref` was written. Writes not of one session (an empty
@@ -2648,7 +2648,7 @@ impl Written {
     }
 
     /// Every session written since the last call, leaving none.
-    pub(crate) fn take(&self) -> std::collections::BTreeSet<String> {
+    pub fn take(&self) -> std::collections::BTreeSet<String> {
         std::mem::take(&mut *self.0.lock().unwrap_or_else(|p| p.into_inner()))
     }
 }

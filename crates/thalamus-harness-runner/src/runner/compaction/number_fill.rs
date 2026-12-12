@@ -50,7 +50,7 @@ pub(crate) const NUMBERS_WAIT: Duration = Duration::from_secs(20);
 
 /// How urgently a session's fill is asked for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Priority {
+pub enum Priority {
     /// At the module's start, or once a session's window has rows: after the sessions
     /// already queued.
     Background,
@@ -63,7 +63,7 @@ pub(crate) enum Priority {
 
 /// The fill's queue and what it reports.
 #[derive(Default)]
-pub(crate) struct Fills {
+pub struct Fills {
     queue: Mutex<Queue>,
     /// Woken after each step of any session's fill, and at each fill's end.
     pub(crate) progress: tokio::sync::Notify,
@@ -74,7 +74,7 @@ pub(crate) struct Fills {
     /// How many times a read found a row that doesn't fit its message.
     refilled: AtomicU64,
     /// [`NUMBERS_WAIT`], unless a test set it shorter.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     pub(crate) wait: Mutex<Option<Duration>>,
     /// The sessions one of whose reads was refused because its fill hadn't given the
     /// part numbers it needed in time: when the fill completes, the session's provider
@@ -83,8 +83,8 @@ pub(crate) struct Fills {
     refused: Mutex<HashSet<String>>,
     /// For tests: how many more steps the fill may take (`None`: any number), and what
     /// it read.
-    #[cfg(test)]
-    pub(crate) gate: Gate,
+    #[cfg(any(test, feature = "test-seams"))]
+    pub gate: Gate,
 }
 
 #[derive(Default)]
@@ -104,19 +104,19 @@ struct Queue {
 }
 
 /// A test's hold on the fill.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 #[derive(Default)]
-pub(crate) struct Gate {
+pub struct Gate {
     pub(crate) steps: Mutex<Option<u64>>,
     pub(crate) changed: tokio::sync::Notify,
     /// The ordinals of the messages every step read, in order.
-    pub(crate) read: Mutex<Vec<u64>>,
+    pub read: Mutex<Vec<u64>>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 impl Gate {
     /// Let the fill take `steps` more steps, or any number with `None`.
-    pub(crate) fn allow(&self, steps: Option<u64>) {
+    pub fn allow(&self, steps: Option<u64>) {
         *self.steps.lock().unwrap() = steps;
         self.changed.notify_waiters();
     }
@@ -249,7 +249,7 @@ impl Fills {
 
     /// The longest a read waits for the fill ([`NUMBERS_WAIT`]).
     pub(crate) fn wait_bound(&self) -> Duration {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         if let Some(wait) = *self.wait.lock().unwrap() {
             return wait;
         }
@@ -290,7 +290,7 @@ impl Runner {
 
     /// Queue `session_ref`'s fill at `priority`, starting a worker when fewer than
     /// [`AT_ONCE`] run.
-    pub(crate) fn queue_number_fill(&self, session_ref: &str, priority: Priority) {
+    pub fn queue_number_fill(&self, session_ref: &str, priority: Priority) {
         if !self.number_fill.ask(session_ref, priority) {
             return;
         }
@@ -336,7 +336,7 @@ impl Runner {
     async fn fill_session(&self, session_ref: &str) {
         let mut yielded = false;
         loop {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-seams"))]
             self.number_fill.gate.pass().await;
             let step = self.number_fill_step(session_ref).await;
             self.number_fill.progress.notify_waiters();
@@ -609,7 +609,7 @@ impl Runner {
         } else {
             Default::default()
         };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         self.number_fill
             .gate
             .read
@@ -717,10 +717,10 @@ async fn fill_worker(runner: Weak<Runner>) {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 impl Runner {
     /// Wait, at most 30 seconds, until `session_ref`'s fill is neither queued nor runs.
-    pub(crate) async fn until_number_fill_idle(&self, session_ref: &str) {
+    pub async fn until_number_fill_idle(&self, session_ref: &str) {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         loop {
             let progress = self.number_fill.progress.notified();
@@ -735,13 +735,13 @@ impl Runner {
 
     /// Fill `session_ref`'s old part numbers now, as a read waiting for them asks, and
     /// wait until the fill stops.
-    pub(crate) async fn fill_numbers_now(&self, session_ref: &str) {
+    pub async fn fill_numbers_now(&self, session_ref: &str) {
         self.queue_number_fill(session_ref, Priority::Waited);
         self.until_number_fill_idle(session_ref).await;
     }
 
     /// The fill's queue and hold, for tests.
-    pub(crate) fn number_fills(&self) -> &Fills {
+    pub fn number_fills(&self) -> &Fills {
         &self.number_fill
     }
 }

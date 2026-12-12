@@ -32,7 +32,7 @@
 //! original calls without redispatching them. Once the answer commits, withdrawal can
 //! still be pending in memory. A second crash can lose that wait, but the gate only
 //! dispatches read-only calls, which can run no longer than their delivery deadline.
-use super::*;
+pub use super::*;
 use crate::management::SessionScope;
 use crate::native_tools::{self, OpenedRoute, Outcome, Provider, Route};
 use crate::payer::report::Row;
@@ -49,11 +49,11 @@ use tokio::sync::watch;
 use tokio::time::Instant;
 
 pub(crate) const LAST_STEP: u64 = fork_answer::MAX_MODEL_REQUESTS as u64;
-pub(crate) const FINAL_INSTRUCTION: &str = fork_answer::ANSWER_NOW;
-pub(crate) const TOOL_REFUSAL: &str = fork_answer::TOOL_UNAVAILABLE;
+pub const FINAL_INSTRUCTION: &str = fork_answer::ANSWER_NOW;
+pub const TOOL_REFUSAL: &str = fork_answer::TOOL_UNAVAILABLE;
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct AskPolicy {
+pub struct AskPolicy {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allowed_tools: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -67,12 +67,12 @@ impl AskPolicy {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub(super) struct StepReport {
+pub struct StepReport {
     pub(super) provider: String,
     pub(super) model: String,
     pub(super) usage: StepCounts,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    payer: Option<Row>,
+    pub payer: Option<Row>,
 }
 
 /// The contract's step accumulator input is not a wire type. Keep its counts, including
@@ -113,10 +113,10 @@ impl From<StepCounts> for StepUsage {
 /// The route of a dispatched call. Its key in the flight record is the key the provider
 /// received, not a key a later module instance needs to generate again.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub(super) struct CallRoute {
-    provider: String,
-    bind: subc_protocol::BindIdentity,
-    scope: SessionScope,
+pub struct CallRoute {
+    pub provider: String,
+    pub bind: subc_protocol::BindIdentity,
+    pub scope: SessionScope,
 }
 
 pub(super) fn decode(
@@ -154,18 +154,18 @@ pub(super) fn decode(
 /// Dispatch facts are derived from the served catalog, never looked up by name in a
 /// newer catalog. The bind and scope keep the provider route on the head's session.
 #[derive(Clone, Debug)]
-pub(super) struct FrozenCatalog {
+pub struct FrozenCatalog {
     pub(super) bind: subc_protocol::BindIdentity,
     pub(super) scope: SessionScope,
-    pub(super) tools: HashMap<String, FrozenTool>,
+    pub tools: HashMap<String, FrozenTool>,
 }
 
 #[derive(Clone, Debug)]
-pub(super) struct FrozenTool {
+pub struct FrozenTool {
     pub(super) provider: String,
     pub(super) preset: Option<String>,
     pub(super) read_only: bool,
-    pub(super) routing_arg: Option<String>,
+    pub routing_arg: Option<String>,
     pub(super) schema_pin: String,
     tool_result_v1: bool,
 }
@@ -188,7 +188,7 @@ impl BaseCatalog {
 }
 
 impl FrozenCatalog {
-    fn from_session(session: &SessionRecord, generation: u64) -> Option<Self> {
+    pub fn from_session(session: &SessionRecord, generation: u64) -> Option<Self> {
         if generation != session.baseline.applied_generation
             || session.registrations_generation != Some(generation)
             || session.launch.no_tools
@@ -233,25 +233,25 @@ impl FrozenCatalog {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum RunClose {
+pub enum RunClose {
     Finished,
     Stopped,
 }
 
 #[derive(Default)]
-struct Calls {
+pub struct Calls {
     closed: Option<RunClose>,
-    by_key: HashMap<String, CallState>,
+    pub by_key: HashMap<String, CallState>,
 }
 
-struct CallState {
-    call: Arc<Call>,
+pub struct CallState {
+    pub call: Arc<Call>,
     completed: watch::Sender<Option<Outcome>>,
     dispatched: Option<Arc<dyn Route>>,
     sent: bool,
 }
 
-struct Call {
+pub struct Call {
     provider: Arc<dyn Provider>,
     route: CallRoute,
     preset: Option<String>,
@@ -261,13 +261,13 @@ struct Call {
     position: Option<ToolPosition>,
     runner: Weak<Runner>,
     flight: Weak<Flight>,
-    withdrawal: Mutex<Option<Value>>,
+    pub withdrawal: Mutex<Option<Value>>,
 }
 
-pub(crate) struct ToolRun {
+pub struct ToolRun {
     fork_id: String,
     run_id: String,
-    pub(crate) policy: AskPolicy,
+    pub policy: AskPolicy,
     pub(super) deadline: Instant,
     catalog: OnceLock<Option<Arc<FrozenCatalog>>>,
     calls: Mutex<Calls>,
@@ -277,7 +277,7 @@ pub(crate) struct ToolRun {
 }
 
 impl ToolRun {
-    pub(super) fn new(flight: &Flight, policy: AskPolicy, deadline: Instant) -> Self {
+    pub fn new(flight: &Flight, policy: AskPolicy, deadline: Instant) -> Self {
         Self {
             fork_id: flight.fork_id.clone(),
             run_id: flight.run_id.clone(),
@@ -291,7 +291,7 @@ impl ToolRun {
         }
     }
 
-    fn calls(&self) -> MutexGuard<'_, Calls> {
+    pub fn calls(&self) -> MutexGuard<'_, Calls> {
         self.calls.lock().unwrap_or_else(|p| p.into_inner())
     }
 
@@ -302,7 +302,7 @@ impl ToolRun {
             && self.calls().closed.is_none()
     }
 
-    pub(super) fn close(&self, reason: RunClose) -> RunClose {
+    pub fn close(&self, reason: RunClose) -> RunClose {
         let mut calls = self.calls();
         if let Some(closed) = calls.closed {
             return closed;
@@ -317,7 +317,7 @@ impl ToolRun {
         reason
     }
 
-    pub(super) async fn stopped(&self) {
+    pub async fn stopped(&self) {
         let mut closed = self.closed.subscribe();
         tokio::select! {
             _ = closed.wait_for(Option::is_some) => {}
@@ -327,7 +327,11 @@ impl ToolRun {
         }
     }
 
-    fn freeze_catalog(&self, flight: &Flight, freeze: impl FnOnce() -> Option<Arc<FrozenCatalog>>) {
+    pub fn freeze_catalog(
+        &self,
+        flight: &Flight,
+        freeze: impl FnOnce() -> Option<Arc<FrozenCatalog>>,
+    ) {
         let calls = self.calls();
         if calls.closed.is_none() && Instant::now() < self.deadline && flight.steps() <= 1 {
             self.catalog.get_or_init(freeze);
@@ -357,7 +361,7 @@ impl ToolRun {
         (calls.closed.is_none() && Instant::now() < self.deadline).then(f)
     }
 
-    pub(super) fn finish_reply(&self, flight: &Flight, mut reply: ForkReply) -> ForkReply {
+    pub fn finish_reply(&self, flight: &Flight, mut reply: ForkReply) -> ForkReply {
         if self.policy.allowed_tools.is_some() && reply.finish == ReplyFinish::ToolCall {
             reply.finish = if flight.steps() == LAST_STEP {
                 ReplyFinish::StepLimit
@@ -459,7 +463,7 @@ impl ToolRun {
         }))
     }
 
-    async fn wait(&self, fork_id: &str, run_id: &str, key: &str) -> Outcome {
+    pub async fn wait(&self, fork_id: &str, run_id: &str, key: &str) -> Outcome {
         if !self.is_live(fork_id, run_id) {
             return Outcome::Cancelled;
         }
@@ -479,7 +483,7 @@ impl ToolRun {
         }
     }
 
-    fn result(&self, fork_id: &str, run_id: &str, key: &str, result: Outcome) -> bool {
+    pub fn result(&self, fork_id: &str, run_id: &str, key: &str, result: Outcome) -> bool {
         let mut calls = self.calls();
         if self.fork_id != fork_id
             || self.run_id != run_id
@@ -515,7 +519,7 @@ async fn close_route(route: Arc<dyn Route>) {
 }
 
 impl CallRoute {
-    async fn open(&self, provider: &dyn Provider) -> Result<OpenedRoute, Outcome> {
+    pub async fn open(&self, provider: &dyn Provider) -> Result<OpenedRoute, Outcome> {
         provider
             .open_fork(&self.provider, Some(&self.bind), Some(&self.scope))
             .await
@@ -686,7 +690,7 @@ fn refused_tool() -> Outcome {
 }
 
 impl Runner {
-    pub(crate) fn set_fork_tools_on(&self, harness: &str, on: bool) {
+    pub fn set_fork_tools_on(&self, harness: &str, on: bool) {
         if let Some(host) = self.fork_host(harness) {
             host.forks()
                 .tools_on
@@ -694,7 +698,7 @@ impl Runner {
         }
     }
 
-    pub(crate) fn fork_tools_on(&self, harness: &str) -> bool {
+    pub fn fork_tools_on(&self, harness: &str) -> bool {
         self.fork_host(harness).is_some_and(|host| {
             host.forks()
                 .tools_on
@@ -702,11 +706,7 @@ impl Runner {
         })
     }
 
-    pub(crate) fn fork_tools_description(
-        &self,
-        harness: &str,
-        provider_ids: &[&str],
-    ) -> Option<Value> {
+    pub fn fork_tools_description(&self, harness: &str, provider_ids: &[&str]) -> Option<Value> {
         self.fork_tools_on(harness).then(|| {
             Value::Object(
                 provider_ids
@@ -720,7 +720,7 @@ impl Runner {
     /// Remember the first report for a granted step while its run is live. Queue any
     /// host-billed row in the same write, so replay or restart never bills it again.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn fork_step_report(
+    pub fn fork_step_report(
         &self,
         harness: &str,
         fork_id: &str,
@@ -758,7 +758,7 @@ impl Runner {
     /// Records a stopped run's step from the host's own stored reply. It is for a host whose
     /// reply carries its token counts only once its calls have run or been interrupted
     /// (OpenCode 2), so no callback during the run could report them.
-    pub(crate) fn reconcile_stopped_step(
+    pub fn reconcile_stopped_step(
         &self,
         flight: &Flight,
         step: u64,
@@ -835,7 +835,7 @@ impl Runner {
         (flight.run_id == run_id).then_some(flight)
     }
 
-    pub(crate) fn fork_tool_base(
+    pub fn fork_tool_base(
         &self,
         harness: &str,
         fork_id: &str,
@@ -860,7 +860,7 @@ impl Runner {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn fork_tool_execute(
+    pub async fn fork_tool_execute(
         &self,
         harness: &str,
         fork_id: &str,
@@ -919,8 +919,8 @@ impl Runner {
     }
 
     /// Exercise run-bound close without a host in unit tests.
-    #[cfg(test)]
-    pub(crate) fn fork_tool_cancel(&self, harness: &str, fork_id: &str, run_id: &str) -> bool {
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn fork_tool_cancel(&self, harness: &str, fork_id: &str, run_id: &str) -> bool {
         self.fork_run_flight(harness, fork_id, run_id)
             .and_then(|flight| flight.tool_run.get().cloned())
             .is_some_and(|run| {
@@ -952,6 +952,3 @@ impl Forks {
             .remove(fork_id);
     }
 }
-
-#[cfg(test)]
-mod tests;

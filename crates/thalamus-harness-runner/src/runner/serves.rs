@@ -13,8 +13,8 @@ use std::{
 };
 use tokio::sync::watch;
 
-const MAX_PROVIDERS: usize = 1_024;
-const MAX_MODEL_IDS: usize = 4_096;
+pub const MAX_PROVIDERS: usize = 1_024;
+pub const MAX_MODEL_IDS: usize = 4_096;
 const CATALOG_REFRESH: Duration = Duration::from_secs(15 * 60);
 // Retry transient read failures sooner so a new server isn't left unlisted for a full refresh period.
 const CATALOG_READ_RETRY: Duration = Duration::from_secs(30);
@@ -24,11 +24,11 @@ const PROVIDER_WAIT: Duration = Duration::from_secs(60);
 
 type Harnesses = BTreeMap<String, Vec<ServesEntry>>;
 
-fn all_models(provider: impl Into<String>) -> ServesEntry {
+pub fn all_models(provider: impl Into<String>) -> ServesEntry {
     ServesEntry::new(provider, ServesModels::All)
 }
 
-fn explicit_models(
+pub fn explicit_models(
     provider: String,
     models: BTreeSet<String>,
     login: Option<ServesLogin>,
@@ -40,7 +40,7 @@ fn explicit_models(
     }
 }
 
-fn generation(harnesses: &Harnesses) -> String {
+pub fn generation(harnesses: &Harnesses) -> String {
     let mut canonical = serde_json::to_value(harnesses).expect("harness lists are JSON encodable");
     // A serializer's struct field order is not the canonical JSON key order.
     canonical.sort_all_objects();
@@ -48,10 +48,10 @@ fn generation(harnesses: &Harnesses) -> String {
 }
 
 /// Published harness lists. The host readers never hold the lock while doing I/O.
-pub(crate) struct State(Mutex<Serves>);
+pub struct State(pub Mutex<Serves>);
 
 impl State {
-    pub(super) fn new(configured: impl Fn(&str) -> bool) -> Self {
+    pub fn new(configured: impl Fn(&str) -> bool) -> Self {
         let mut harnesses = BTreeMap::new();
         for harness in [
             crate::runner::host::OPENCODE2,
@@ -74,7 +74,7 @@ impl State {
         ))
     }
 
-    pub(super) fn describe(&self, params: &Value, description: &mut Value) {
+    pub fn describe(&self, params: &Value, description: &mut Value) {
         if params.get(SERVES).and_then(Value::as_bool) == Some(true) {
             let snapshot = self.0.lock().unwrap_or_else(|p| p.into_inner());
             description[SERVES] =
@@ -82,7 +82,7 @@ impl State {
         }
     }
 
-    fn replace(&self, harness: &str, list: Option<Vec<ServesEntry>>) {
+    pub fn replace(&self, harness: &str, list: Option<Vec<ServesEntry>>) {
         let mut snapshot = self.0.lock().unwrap_or_else(|p| p.into_inner());
         let harnesses = snapshot
             .harnesses
@@ -109,7 +109,7 @@ impl State {
         snapshot.generation = next;
     }
 
-    pub(crate) fn watch_catalog_with<T, F>(
+    pub fn watch_catalog_with<T, F>(
         self: &Arc<Self>,
         mut attachments: watch::Receiver<Option<Arc<T>>>,
         mut catalog: impl FnMut(Arc<T>) -> F + Send + 'static,
@@ -166,10 +166,7 @@ impl State {
         }))
     }
 
-    pub(crate) fn watch_vault(
-        self: &Arc<Self>,
-        resolver: Arc<dyn CredentialResolver>,
-    ) -> RefreshTask {
+    pub fn watch_vault(self: &Arc<Self>, resolver: Arc<dyn CredentialResolver>) -> RefreshTask {
         let state = self.clone();
         RefreshTask(tokio::spawn(async move {
             let mut refresh = interval(Duration::from_secs(5 * 60));
@@ -197,7 +194,7 @@ impl State {
     }
 }
 
-pub(crate) struct RefreshTask(tokio::task::JoinHandle<()>);
+pub struct RefreshTask(tokio::task::JoinHandle<()>);
 
 impl Drop for RefreshTask {
     fn drop(&mut self) {
@@ -256,10 +253,7 @@ fn served(provider: &str, id: &str, driver: Option<&str>) -> bool {
     }
 }
 
-pub(crate) async fn wait_for_providers<
-    E: std::fmt::Display,
-    F: Future<Output = Result<Vec<Value>, E>>,
->(
+pub async fn wait_for_providers<E: std::fmt::Display, F: Future<Output = Result<Vec<Value>, E>>>(
     enabled: &BTreeSet<&str>,
     poll_interval: Duration,
     mut read: impl FnMut() -> F,
@@ -340,7 +334,7 @@ fn is_antigravity_model(id: &str) -> bool {
     id.starts_with("antigravity-")
 }
 
-fn claude_code_list(credentials: Vec<ListedCredential>) -> Option<Vec<ServesEntry>> {
+pub fn claude_code_list(credentials: Vec<ListedCredential>) -> Option<Vec<ServesEntry>> {
     let mut providers = BTreeSet::from(["anthropic".to_owned()]);
     for row in credentials {
         if row.auth_method.as_deref() == Some(crate::routing::GATEWAY_METHOD)
@@ -355,7 +349,7 @@ fn claude_code_list(credentials: Vec<ListedCredential>) -> Option<Vec<ServesEntr
     bounded_list(providers.into_iter().map(all_models).collect())
 }
 
-fn bounded_list(providers: Vec<ServesEntry>) -> Option<Vec<ServesEntry>> {
+pub fn bounded_list(providers: Vec<ServesEntry>) -> Option<Vec<ServesEntry>> {
     if providers.len() > MAX_PROVIDERS
         || providers.iter().any(|provider| match &provider.models {
             ServesModels::All => false,
@@ -366,6 +360,3 @@ fn bounded_list(providers: Vec<ServesEntry>) -> Option<Vec<ServesEntry>> {
     }
     Some(providers)
 }
-
-#[cfg(test)]
-mod tests;

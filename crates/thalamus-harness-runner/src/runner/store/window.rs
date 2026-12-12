@@ -16,18 +16,18 @@ pub(crate) const NUMBERS_OFF_LINE: &str = "session_ref=?1 AND ordinal>=?3
                  AND e.lineage=?2 AND e.mid=harness_runner_message_index.mid)";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct RenderedTag {
+pub struct RenderedTag {
     pub part_id: String,
     pub n: u64,
 }
 
-pub(crate) struct WindowInput<'a> {
+pub struct WindowInput<'a> {
     pub entry: NewEntry<'a>,
     pub tags: &'a [RenderedTag],
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Assigned {
+pub struct Assigned {
     pub mid: String,
     pub ordinal: u64,
     pub written_at: u64,
@@ -36,7 +36,7 @@ pub(crate) struct Assigned {
 /// The native marker messages are host-only; the shim removes both before applying
 /// the ordinal view. `first_ordinal` is the first retained runner entry, not a marker.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct WindowCut {
+pub struct WindowCut {
     pub first_ordinal: u64,
     pub mid: String,
     pub summary_mid: String,
@@ -49,7 +49,7 @@ pub(crate) struct WindowCut {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct CutHead {
+pub struct CutHead {
     pub mid: String,
     pub digest: String,
     pub written_at: u64,
@@ -146,7 +146,7 @@ impl Tx<'_> {
         )
     }
 
-    pub(crate) fn message_assignment(&self, mid: &str) -> rusqlite::Result<Option<Assigned>> {
+    pub fn message_assignment(&self, mid: &str) -> rusqlite::Result<Option<Assigned>> {
         self.tx.query_row("SELECT ordinal,written_at FROM harness_runner_message_index WHERE session_ref=?1 AND mid=?2", params![self.session_ref,mid], |r| Ok(Assigned { mid: mid.to_owned(), ordinal: read_u64(r, 0)?, written_at: read_u64(r, 1)? })).optional()
     }
 
@@ -235,11 +235,7 @@ impl Tx<'_> {
         .transpose()
     }
 
-    pub(crate) fn set_window_cut(
-        &self,
-        lineage: &str,
-        cut: Option<&WindowCut>,
-    ) -> rusqlite::Result<()> {
+    pub fn set_window_cut(&self, lineage: &str, cut: Option<&WindowCut>) -> rusqlite::Result<()> {
         let encoded = cut
             .map(serde_json::to_string)
             .transpose()
@@ -256,8 +252,8 @@ impl Tx<'_> {
     /// Ingest a batch in the caller's session transaction. Assignment acknowledgements
     /// include retries, even when a cut already discarded their content. No entry body
     /// is reread to recognize an id; the index remains authoritative after a cut.
-    #[cfg(test)]
-    pub(crate) fn ingest_window(
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn ingest_window(
         &self,
         session: &SessionRecord,
         inputs: &[WindowInput<'_>],
@@ -274,7 +270,7 @@ impl Tx<'_> {
         self.ingest_decoded_window(session, inputs, &decoded, cut)
     }
 
-    pub(crate) fn ingest_decoded_window(
+    pub fn ingest_decoded_window(
         &self,
         session: &SessionRecord,
         inputs: &[WindowInput<'_>],
@@ -342,7 +338,7 @@ impl Tx<'_> {
     /// Record the cut and reclaim its prefix in the same transaction. The lifetime message
     /// index (`harness_runner_message_index`) is deliberately untouched, so a message cut
     /// out of the window keeps its ordinal.
-    pub(crate) fn advance_window(&self, lineage: &str, cut: &WindowCut) -> rusqlite::Result<()> {
+    pub fn advance_window(&self, lineage: &str, cut: &WindowCut) -> rusqlite::Result<()> {
         let head = self.window_head(lineage)?;
         if head.cut.as_ref() == Some(cut) {
             return Ok(());
@@ -454,7 +450,7 @@ impl Tx<'_> {
         Ok(next)
     }
 
-    pub(crate) fn transport(&self) -> rusqlite::Result<(u64, Value)> {
+    pub fn transport(&self) -> rusqlite::Result<(u64, Value)> {
         Ok(self
             .tx
             .query_row(
@@ -472,7 +468,7 @@ impl Tx<'_> {
             .unwrap_or((0, json!({}))))
     }
 
-    pub(crate) fn put_transport(&self, value: &Value) -> rusqlite::Result<u64> {
+    pub fn put_transport(&self, value: &Value) -> rusqlite::Result<u64> {
         if value.get("view").is_some() {
             return Err(rusqlite::Error::InvalidQuery);
         }
@@ -553,7 +549,7 @@ impl Tx<'_> {
         let view = self
             .stored_view(lineage)?
             .ok_or(rusqlite::Error::InvalidQuery)?;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         super::records::view_encoded(view.to_string().len());
         Ok(Some(view))
     }

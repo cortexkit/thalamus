@@ -4,13 +4,13 @@ use super::*;
 use crate::sqlite_integer::{read_optional_u64, sql_i64};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct CallTimes {
+pub struct CallTimes {
     pub dispatched_at: Option<u64>,
     pub answered_at: Option<u64>,
 }
 
 impl Tx<'_> {
-    pub(crate) fn record_call_dispatched_at(&self, key: &str, at: u64) -> rusqlite::Result<()> {
+    pub fn record_call_dispatched_at(&self, key: &str, at: u64) -> rusqlite::Result<()> {
         self.tx.execute(
             "INSERT INTO harness_runner_call_times(session_ref,call_key,dispatched_at) VALUES (?1,?2,?3) \
              ON CONFLICT(session_ref,call_key) DO UPDATE SET dispatched_at=excluded.dispatched_at WHERE dispatched_at IS NULL",
@@ -19,7 +19,7 @@ impl Tx<'_> {
         Ok(())
     }
 
-    pub(crate) fn record_call_answered_at(&self, key: &str, at: u64) -> rusqlite::Result<()> {
+    pub fn record_call_answered_at(&self, key: &str, at: u64) -> rusqlite::Result<()> {
         self.tx.execute(
             "UPDATE harness_runner_call_times SET answered_at=?3 \
              WHERE session_ref=?1 AND call_key=?2 AND answered_at IS NULL",
@@ -28,7 +28,7 @@ impl Tx<'_> {
         Ok(())
     }
 
-    pub(crate) fn call_times(&self, key: &str) -> rusqlite::Result<CallTimes> {
+    pub fn call_times(&self, key: &str) -> rusqlite::Result<CallTimes> {
         Ok(self
             .tx
             .query_row(

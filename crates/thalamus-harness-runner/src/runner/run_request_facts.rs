@@ -1,7 +1,7 @@
 use super::*;
 
 impl Runner {
-    pub(crate) fn run_request_facts(
+    pub fn run_request_facts(
         &self,
         reference: &str,
     ) -> Result<Option<store::run_request_facts::Facts>, Error> {

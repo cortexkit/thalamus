@@ -143,7 +143,7 @@ pub struct SubcRoutes {
 }
 impl SubcRoutes {
     /// An unscoped tool call to a module with no project-specific catalog.
-    pub(crate) fn shared_tool_transport(self: &Arc<Self>, module: &str) -> Arc<dyn Transport> {
+    pub fn shared_tool_transport(self: &Arc<Self>, module: &str) -> Arc<dyn Transport> {
         Arc::new(LazyTransport {
             routes: self.clone(),
             provider: module.to_owned(),
@@ -154,7 +154,7 @@ impl SubcRoutes {
     }
 
     /// A route to `module`'s management surface, for module-level queries.
-    pub(crate) fn management_transport(self: &Arc<Self>, module: &str) -> Arc<dyn Transport> {
+    pub fn management_transport(self: &Arc<Self>, module: &str) -> Arc<dyn Transport> {
         Arc::new(LazyTransport {
             routes: self.clone(),
             provider: module.to_owned(),
@@ -182,7 +182,7 @@ impl SubcRoutes {
             )),
         }))
     }
-    pub(crate) fn new(
+    pub fn new(
         connection_file: PathBuf,
         upgrade: Arc<crate::runner::daemon_upgrade::Upgrade>,
     ) -> Arc<Self> {
@@ -195,7 +195,7 @@ impl SubcRoutes {
 }
 /// Routes to step-transform providers, optionally under a session's scope. Tests
 /// substitute scripted providers here.
-pub(crate) trait ModuleRoutes: Send + Sync {
+pub trait ModuleRoutes: Send + Sync {
     fn client(&self, provider: &str, scope: Option<&crate::management::SessionScope>) -> Client;
 }
 

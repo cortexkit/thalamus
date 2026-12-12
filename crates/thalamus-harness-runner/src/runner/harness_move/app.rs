@@ -16,13 +16,13 @@ const MAGIC_CONTEXT: &str = "magic-context";
 const PAGE_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug)]
-pub(crate) enum Route {
+pub enum Route {
     Operator,
     Session(String),
     Import,
 }
 
-pub(crate) fn admit(
+pub fn admit(
     method: &str,
     principal: Option<&Principal>,
     scoped: bool,
@@ -87,11 +87,7 @@ struct InstallView {
     tag_checkpoint: u64,
 }
 
-pub(crate) async fn serve_route(
-    runner: &Runner,
-    route: Route,
-    bytes: &[u8],
-) -> Result<Value, Refusal> {
+pub async fn serve_route(runner: &Runner, route: Route, bytes: &[u8]) -> Result<Value, Refusal> {
     let reference = match route {
         Route::Operator => return super::serve_operator(runner, bytes).await,
         Route::Session(reference) => reference,
@@ -426,11 +422,11 @@ pub(super) fn translation_answer(intent: &Intent, ready: Option<&Ready>) -> Resu
     }))
 }
 
-#[cfg(test)]
-pub(crate) fn test_moved_view_receipt(destination: &str, cut: &str, floor: u64) -> Value {
+#[cfg(any(test, feature = "test-seams"))]
+pub fn test_moved_view_receipt(destination: &str, cut: &str, floor: u64) -> Value {
     use cortexkit_role_compaction::view::{EditOp, View};
     let recorded: moved_view::Waiting = serde_json::from_slice(include_bytes!(
-        "../../../test-vectors/mc-move-in-reply-v1/retry-reply.json"
+        "../../../../thalamus-harness-module/test-vectors/mc-move-in-reply-v1/retry-reply.json"
     ))
     .unwrap();
     assert!(recorded.view.verify());

@@ -22,7 +22,7 @@ impl Recovery {
         now: tokio::time::Instant,
     ) -> Option<(String, bool)> {
         let eligible = |key: &String| {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-seams"))]
             crate::runner::tests_sweep_cost::count(WALKED, 1);
             self.pending.contains(key)
                 && !attempted.contains(key)
@@ -48,7 +48,7 @@ impl Recovery {
 }
 
 /// The test counter of sessions a pick looked at.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 const WALKED: &str = "recovery sessions walked";
 
 #[cfg(test)]

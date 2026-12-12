@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::sync::Mutex as StdMutex;
 
 #[derive(Default)]
-pub(crate) struct Opens {
+pub struct Opens {
     pub catalog: StdMutex<Option<(String, RouteRefusal)>>,
     pub dispatch: StdMutex<VecDeque<RouteRefusal>>,
     pub always: StdMutex<Option<RouteRefusal>>,
@@ -13,14 +13,14 @@ pub(crate) struct Opens {
     pub catalog_error: StdMutex<Option<Outcome>>,
 }
 
-pub(crate) fn refusal(code: &str, detail: Value) -> RouteRefusal {
+pub fn refusal(code: &str, detail: Value) -> RouteRefusal {
     RouteRefusal {
         code: Some(code.into()),
         detail,
     }
 }
 
-pub(crate) struct Opening(pub ProviderHandle, pub Arc<Opens>);
+pub struct Opening(pub ProviderHandle, pub Arc<Opens>);
 
 struct RefusedCatalog(Arc<dyn Route>, Outcome);
 #[async_trait]

@@ -26,7 +26,7 @@ pub(super) fn upload_ids(object: &Map<String, Value>) -> Result<Vec<String>, Ref
 impl Runner {
     /// The files the send behind delivery `delivery_id` attached, in order: each upload's
     /// type and bytes. A host that posts the files itself (OpenCode 2) reads them here.
-    pub(crate) fn delivery_uploads(
+    pub fn delivery_uploads(
         &self,
         delivery_id: &str,
     ) -> Result<Vec<(String, Vec<u8>)>, crate::Error> {
@@ -36,10 +36,7 @@ impl Runner {
     /// The type of each file the send behind delivery `delivery_id` attached, in order,
     /// without their bytes: what a host that finds a delivery by the files it carried
     /// (Claude Code, for a send of files alone) looks for.
-    pub(crate) fn delivery_upload_types(
-        &self,
-        delivery_id: &str,
-    ) -> Result<Vec<String>, crate::Error> {
+    pub fn delivery_upload_types(&self, delivery_id: &str) -> Result<Vec<String>, crate::Error> {
         self.store.delivery_upload_types(delivery_id)
     }
 }
@@ -245,11 +242,7 @@ impl Runner {
         Ok(uploads)
     }
 
-    pub(super) async fn media_read(
-        &self,
-        binding: &Binding,
-        params: &Value,
-    ) -> Result<Value, Refusal> {
+    pub async fn media_read(&self, binding: &Binding, params: &Value) -> Result<Value, Refusal> {
         let request: wire::MediaReadRequest =
             decode_strict(params, &["sha256", "offset", "length"])?;
         request.check(u64::MAX).map_err(Refusal::invalid)?;
@@ -389,7 +382,7 @@ enum Source {
 /// bytes, and only a padded final group encodes fewer.
 /// The bytes `[start, end)` of stored media: a base64 data URL (OpenCode 1), or bare
 /// base64 (OpenCode 2's inline file `data`).
-pub(super) fn data_url_range(url: &str, start: u64, end: u64) -> Option<Vec<u8>> {
+pub fn data_url_range(url: &str, start: u64, end: u64) -> Option<Vec<u8>> {
     let data = match url.strip_prefix("data:") {
         Some(rest) => rest.split_once(";base64,")?.1,
         None => url,
@@ -429,7 +422,7 @@ const OPENCODE2_TEXT_FILE: &str = "text/plain";
 
 /// Whether the selected model, as `input` describes it, can be sent an upload of type
 /// `mime` on `harness`. Refused `media_unsupported` when it can't.
-pub(super) fn check_model(input: &HeadInput, mime: &str, harness: &str) -> Result<(), Refusal> {
+pub fn check_model(input: &HeadInput, mime: &str, harness: &str) -> Result<(), Refusal> {
     if harness == crate::runner::host::OPENCODE2 && mime == OPENCODE2_TEXT_FILE {
         return Ok(());
     }
@@ -459,7 +452,7 @@ fn file(file: &Value) -> Option<(String, Vec<u8>)> {
     let (mime, bytes) = crate::runner::descriptor::data_url(file["url"].as_str()?)?;
     Some((file["mime"].as_str().unwrap_or(mime).to_owned(), bytes))
 }
-pub(super) fn has_media_refs(message: &Value) -> bool {
+pub fn has_media_refs(message: &Value) -> bool {
     let opencode2_ref =
         |block: &Value| block["data"]["type"] == "media_ref" || block["uri"]["type"] == "media_ref";
     fn items(value: &Value) -> &[Value] {
@@ -487,7 +480,7 @@ fn marker(attachment: &Value) -> Option<String> {
 /// text rather than adding block kinds to readers that did not request media.
 /// `harness` is the session's: an OpenCode 2 row keeps its media elsewhere than an
 /// OpenCode 1 message ([`inline_opencode2`]).
-pub(super) fn inline(message: &Value, harness: &str) -> Option<Value> {
+pub fn inline(message: &Value, harness: &str) -> Option<Value> {
     if harness == crate::runner::host::OPENCODE2 {
         return inline_opencode2(message);
     }
@@ -675,7 +668,7 @@ fn inline_anthropic(message: &Value) -> Option<Value> {
 /// always-replaced payloads (`Described::forced`), so each reference is byte for byte
 /// the one a descriptors read serves, hashed when the message was stored. Large text,
 /// tool arguments and reasoning stay as stored, and a file named only by URL stays too.
-pub(super) fn media_refs(
+pub fn media_refs(
     message: &Value,
     harness: &str,
     forced: &[crate::runner::descriptor::Payload],
@@ -757,51 +750,4 @@ fn unrecorded_opencode2_media(
         }
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// The input an OpenCode 2 session's model of input kinds `kinds` has, as the OpenCode
-    /// 2 host describes it.
-    fn opencode2_input(kinds: &[&str]) -> HeadInput {
-        let kinds: Vec<String> = kinds.iter().map(|kind| (*kind).to_owned()).collect();
-        serde_json::from_value(crate::opencode2::head_input(Some(&kinds))).unwrap()
-    }
-
-    /// OpenCode 2 sends a `text/plain` file to the model as text, so the file goes to any
-    /// model, a text-only one included, while every other type still needs the model to
-    /// take it. Only OpenCode 2 sessions take a text file whatever their model lists.
-    #[test]
-    fn an_opencode2_model_takes_a_text_file_whatever_input_kinds_it_lists() {
-        let opencode2 = crate::runner::host::OPENCODE2;
-        let text_only = opencode2_input(&["text"]);
-        let images = opencode2_input(&["text", "image"]);
-        for input in [&text_only, &images, &HeadInput::new("no")] {
-            assert!(check_model(input, "text/plain", opencode2).is_ok());
-        }
-        let code = |result: Result<(), Refusal>| result.err().map(|refusal| refusal.code);
-        let unsupported = Some(errors::MEDIA_UNSUPPORTED.to_owned());
-        assert_eq!(
-            code(check_model(&text_only, "image/png", opencode2)),
-            unsupported
-        );
-        assert_eq!(code(check_model(&images, "image/png", opencode2)), None);
-        for other in ["text/markdown", "text/html", "application/json"] {
-            assert_eq!(
-                code(check_model(&images, other, opencode2)),
-                unsupported,
-                "{other}"
-            );
-        }
-        assert_eq!(
-            code(check_model(
-                &text_only,
-                "text/plain",
-                crate::runner::host::PI
-            )),
-            unsupported
-        );
-    }
 }

@@ -13,7 +13,7 @@ use std::{
     time::Instant,
 };
 
-pub(super) struct Spool {
+pub struct Spool {
     db: Connection,
     _temporary: Option<tempfile::NamedTempFile>,
     deadline: Option<Instant>,
@@ -74,7 +74,7 @@ impl Spool {
         Self::initialize(Self::open(file.path(), true)?, Some(file))
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     pub fn memory() -> Self {
         Self::initialize(Connection::open_in_memory().unwrap(), None).unwrap()
     }

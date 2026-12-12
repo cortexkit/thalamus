@@ -6,20 +6,17 @@ use std::{io, path::PathBuf};
 /// What a Claude Code fork's own session id starts with. The session names the fork's
 /// request to routing and to billing; no Claude Code process or session file holds it, and
 /// the billing roots file never lists it.
-pub(crate) const SESSION_PREFIX: &str = "cc-fork-";
+pub const SESSION_PREFIX: &str = "cc-fork-";
 
 /// Whether `session` is a Claude Code fork's own session.
-pub(crate) fn is_fork_session(session: &str) -> bool {
+pub fn is_fork_session(session: &str) -> bool {
     session.starts_with(SESSION_PREFIX)
 }
 
 /// The provider a Claude Code head's requests go to.
-pub(crate) const PROVIDER: &str = "anthropic";
+pub const PROVIDER: &str = "anthropic";
 
-pub(crate) fn base_path(
-    runner: &Runner,
-    fork: &ForkRecord,
-) -> Result<Option<PathBuf>, crate::Error> {
+pub fn base_path(runner: &Runner, fork: &ForkRecord) -> Result<Option<PathBuf>, crate::Error> {
     let locator = runner.recorded_content_locator(&fork.session_ref)?;
     let Some(ContentLocator::ClaudeCode { file, .. }) = locator else {
         return Ok(None);
@@ -28,7 +25,7 @@ pub(crate) fn base_path(
 }
 
 /// A retired fork's base goes even if Claude Code isn't configured on this module start.
-pub(crate) fn erase_base(runner: &Runner, fork: &ForkRecord) -> bool {
+pub fn erase_base(runner: &Runner, fork: &ForkRecord) -> bool {
     match base_path(runner, fork) {
         Ok(Some(path)) => match std::fs::remove_file(path) {
             Ok(()) => true,
@@ -56,7 +53,7 @@ pub(crate) fn erase_base(runner: &Runner, fork: &ForkRecord) -> bool {
 /// head's live admission and `head_turn` marked as on the parent. Until that contract is
 /// published, a Claude Code fork is admitted as OpenCode 2 and Pi forks are
 /// ([`Runner::fork_admit`]).
-pub(crate) async fn fork_account(runner: &Runner, flight: &Arc<Flight>) -> Result<(), Refusal> {
+pub async fn fork_account(runner: &Runner, flight: &Arc<Flight>) -> Result<(), Refusal> {
     let runner = runner
         .self_ref
         .upgrade()

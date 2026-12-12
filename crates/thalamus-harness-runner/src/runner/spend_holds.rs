@@ -94,7 +94,7 @@ impl Runner {
         })
     }
 
-    pub(crate) fn start_budget_release_worker(&self, relay: Arc<Relay>) {
+    pub fn start_budget_release_worker(&self, relay: Arc<Relay>) {
         self.budget_release_worker.get_or_init(|| {
             let store = self.store.clone();
             let clock = self.clock.clone();

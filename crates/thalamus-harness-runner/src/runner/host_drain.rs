@@ -43,13 +43,7 @@ impl Runner {
             .is_empty()
     }
 
-    pub(crate) fn begin_host_drain(
-        &self,
-        name: &str,
-        host: HeldHost,
-        reason: String,
-        max: Duration,
-    ) {
+    pub fn begin_host_drain(&self, name: &str, host: HeldHost, reason: String, max: Duration) {
         let mut drains = self.host_drains.0.lock().unwrap_or_else(|p| p.into_inner());
         drains.entry(name.to_owned()).or_insert_with(|| {
             let deadline_ms = self.now().saturating_add(max.as_millis() as u64);
@@ -84,26 +78,26 @@ impl Runner {
             .cloned()
     }
 
-    pub(crate) fn host_drain_deadline(&self, name: &str) -> Option<Instant> {
+    pub fn host_drain_deadline(&self, name: &str) -> Option<Instant> {
         self.host_drain(name).map(|drain| drain.deadline)
     }
 
-    #[cfg(test)]
-    pub(super) fn expire_host_drain(&self, name: &str) {
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn expire_host_drain(&self, name: &str) {
         let mut drains = self.host_drains.0.lock().unwrap();
         let drain = drains.get_mut(name).expect("the host is draining");
         drain.deadline = Instant::now();
         drain.deadline_ms = self.now();
     }
 
-    pub(crate) fn host_drain_idle(&self, name: &str) -> Result<bool, Error> {
+    pub fn host_drain_idle(&self, name: &str) -> Result<bool, Error> {
         Ok(match self.host_drain(name) {
             Some(drain) => self.drain_work(&drain.host)?.busy.is_empty(),
             None => false,
         })
     }
 
-    pub(crate) fn stopping_for_host_update(&self, name: &str, bound: bool) {
+    pub fn stopping_for_host_update(&self, name: &str, bound: bool) {
         let mut drains = self.host_drains.0.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(drain) = drains
             .get_mut(name)
@@ -115,7 +109,7 @@ impl Runner {
         }
     }
 
-    pub(crate) async fn interrupt_host_drain(&self, name: &str) -> Result<(), Error> {
+    pub async fn interrupt_host_drain(&self, name: &str) -> Result<(), Error> {
         let Some(drain) = self.host_drain(name) else {
             return Ok(());
         };
@@ -139,7 +133,7 @@ impl Runner {
         Ok(())
     }
 
-    pub(crate) fn finish_host_drain(&self, name: &str) {
+    pub fn finish_host_drain(&self, name: &str) {
         let removed = self
             .host_drains
             .0
@@ -161,7 +155,7 @@ impl Runner {
         }
     }
 
-    pub(crate) fn host_drain_health(&self) -> Value {
+    pub fn host_drain_health(&self) -> Value {
         let drains = self
             .host_drains
             .0

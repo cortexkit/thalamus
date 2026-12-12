@@ -231,7 +231,7 @@ impl<T: Transport + ?Sized> Door<T> {
         checked("session.offsets", offsets)
     }
 
-    pub(crate) async fn discard(&self, container: &str) -> Result<u64, DoorError> {
+    pub async fn discard(&self, container: &str) -> Result<u64, DoorError> {
         #[derive(serde::Deserialize)]
         struct Reply {
             floor: u64,
@@ -290,7 +290,7 @@ impl<T: Transport + ?Sized> Door<T> {
     }
 
     /// Read one page under a sealed cut; the door authenticates the cut's digest and floor.
-    pub(crate) async fn read_cut(
+    pub async fn read_cut(
         &self,
         cut: &str,
         container: &str,

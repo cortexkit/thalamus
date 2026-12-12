@@ -54,7 +54,7 @@ use cortexkit_role_llm_runner::delivery_order::Mode;
 
 /// The most bytes of UTF-8 text a note may carry: the auth plugin renders nothing
 /// longer, so a longer send falls through to its next listed mode instead.
-pub(crate) const MAX_TEXT_BYTES: usize = 16 * 1024;
+pub const MAX_TEXT_BYTES: usize = 16 * 1024;
 
 /// The report kinds the auth plugin sends about turn notes.
 pub(crate) mod kinds {
@@ -68,7 +68,7 @@ pub(crate) mod kinds {
 /// The plugin reports each model once and again only when its answer changes, and its
 /// process may outlive this module, so the answers must survive a restart.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Support {
+pub struct Support {
     /// The latest answer for each model, by the model id the host names it with.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub models: BTreeMap<String, bool>,
@@ -101,7 +101,7 @@ impl Support {
 
     /// Whether `model` takes turn notes. A model with no report yet, or no model at all,
     /// does not.
-    pub(crate) fn supports(&self, model: Option<&str>) -> bool {
+    pub fn supports(&self, model: Option<&str>) -> bool {
         model
             .and_then(|model| self.models.get(model))
             .copied()
@@ -124,7 +124,7 @@ impl Support {
 /// given (for example `anchor_missing` or `before_user_message`), and when the runner
 /// recorded it. A skipped note is no longer listed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Skip {
+pub struct Skip {
     pub reason: String,
     pub at: u64,
 }
@@ -357,7 +357,7 @@ impl Runner {
     /// the notes' rides are taken out of `sent`, the plan items the answer carries (all of
     /// them, or only the appended messages' for a request its plugin joins to what it
     /// holds).
-    pub(crate) fn answer_planned_turn_notes(
+    pub fn answer_planned_turn_notes(
         &self,
         session_ref: &str,
         answer: &mut Value,
@@ -375,7 +375,7 @@ impl Runner {
     /// given the answer's plan (`plan` or `ride_plan`), whose own note rides are taken
     /// out. A step answer always carries the member, an empty list when there are none,
     /// so the plugin's per-session copy never outlives a note's end.
-    pub(crate) fn answer_turn_notes(
+    pub fn answer_turn_notes(
         &self,
         session_ref: &str,
         answer: &mut Value,
@@ -469,7 +469,7 @@ impl Runner {
     /// or, on a host whose requests the module renders itself (Claude Code), what the
     /// module knows of the model (`plan_notes::note_form`). An answer the record already
     /// holds writes nothing.
-    pub(crate) async fn record_turn_note_support(
+    pub async fn record_turn_note_support(
         &self,
         session_ref: &str,
         model: &str,

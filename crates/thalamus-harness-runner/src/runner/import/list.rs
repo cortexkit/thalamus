@@ -7,11 +7,11 @@ use std::cmp::Reverse;
 use std::path::{Path, PathBuf};
 
 #[path = "list_opencode2.rs"]
-pub(super) mod opencode2;
+pub mod opencode2;
 #[path = "list_pi.rs"]
-pub(super) mod pi;
+pub mod pi;
 
-pub(crate) use opencode2::classify as classify_opencode2;
+pub use opencode2::classify as classify_opencode2;
 pub(crate) use pi::classify as classify_pi;
 
 #[derive(Serialize)]
@@ -40,7 +40,7 @@ pub(crate) enum Code {
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
-pub(crate) struct Unsupported {
+pub struct Unsupported {
     pub(crate) code: Code,
     pub(crate) entry: Option<String>,
 }
@@ -98,7 +98,7 @@ struct Source {
 }
 
 #[derive(Serialize)]
-struct Page {
+pub struct Page {
     source: Source,
     sessions: Vec<Session>,
     next: Option<String>,

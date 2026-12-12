@@ -19,7 +19,7 @@ pub type Result<T> = std::result::Result<T, crate::Error>;
 const BUSY_TIMEOUT: Duration = Duration::from_millis(1000);
 
 /// Open `path` read-only by the rules above.
-pub(crate) fn open_readonly(path: &Path) -> Result<Reader> {
+pub fn open_readonly(path: &Path) -> Result<Reader> {
     let guard = ReadGuard::capture(path)?;
     let mut uri = readonly_uri(guard.path())?;
     // The live log check and SQLite's open are not atomic: SQLite can recreate the
@@ -188,7 +188,7 @@ impl ReadGuard {
     }
 }
 
-pub(crate) struct Reader {
+pub struct Reader {
     conn: Connection,
     guard: Option<ReadGuard>,
 }
@@ -206,7 +206,7 @@ impl Reader {
         }
         Ok(())
     }
-    pub(crate) fn read<T>(&self, op: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
+    pub fn read<T>(&self, op: impl FnOnce(&Connection) -> Result<T>) -> Result<T> {
         self.validate()?;
         let value = op(&self.conn);
         self.validate()?;

@@ -8,8 +8,8 @@ use std::collections::HashMap;
 pub(super) mod call_times;
 
 /// Emit the two measured controls from a real-host test, without run-specific IDs or arguments.
-#[cfg(test)]
-pub(crate) fn print_call_times_sample(host: &str, started: &Value, finished: &Value) {
+#[cfg(any(test, feature = "test-seams"))]
+pub fn print_call_times_sample(host: &str, started: &Value, finished: &Value) {
     if std::env::var_os("THALAMUS_RECORD_CALL_TIMES").is_none() {
         return;
     }
@@ -448,7 +448,7 @@ impl Runner {
         self.poll_page(subscription, page, tools)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     pub(super) async fn poll_across_write_for_test(
         &self,
         subscription: &mut Subscription,
@@ -803,7 +803,7 @@ impl Runner {
 /// dropped it from the readers, say): the subscription ends, and a new one is refused
 /// with the same refusal.
 #[derive(Debug)]
-pub(crate) struct ReadRevoked(pub Refusal);
+pub struct ReadRevoked(pub Refusal);
 
 impl std::fmt::Display for ReadRevoked {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -832,7 +832,7 @@ fn take_order(event: &mut Value) -> Option<u64> {
 const SLOW_EVENT_INTAKE_MS: u64 = 500;
 
 /// Only unfinished display parts live here; finished bodies belong to history.
-pub(super) struct DisplayState {
+pub struct DisplayState {
     sender: tokio::sync::broadcast::Sender<Value>,
     /// Each live text or reasoning part's frame, its `delta` holding the whole text
     /// readers have been shown so far.
@@ -867,8 +867,8 @@ impl Default for DisplayState {
 }
 impl DisplayState {
     /// How many subscriptions are listening for this session's live frames.
-    #[cfg(test)]
-    pub(super) fn subscribers(&self) -> usize {
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn subscribers(&self) -> usize {
         self.sender.receiver_count()
     }
 
@@ -2082,7 +2082,7 @@ impl Runner {
 
     /// The tool answer and the host's native start arrive on different connections.
     /// If the start is missing, let the stored reply supply the lifecycle as usual.
-    pub(crate) async fn ingest_opencode2_tool_finish(
+    pub async fn ingest_opencode2_tool_finish(
         &self,
         session: &str,
         event: Value,
@@ -2137,7 +2137,7 @@ impl Runner {
         Ok(())
     }
 
-    pub(crate) async fn ingest_events(
+    pub async fn ingest_events(
         &self,
         session: &str,
         mut batch: crate::bridge::shim_v4::EventBatch,
@@ -2195,7 +2195,7 @@ impl Runner {
     /// already stored or retired is dropped, as on the OpenCode path.
     /// Send the user-message starts held for their sender once a delivery is bound to
     /// the message it wrote (runner contract `message_senders`).
-    pub(crate) fn settle_held_starts(&self, session: &str) {
+    pub fn settle_held_starts(&self, session: &str) {
         // Most passes hold no start, so this reads first and opens a write only to
         // release one; subscribers are woken only when one went out.
         let held = self.store.snapshot(session, |tx| {
@@ -2222,7 +2222,7 @@ impl Runner {
 
     /// Drop the live text readers were shown for `mids`, messages the runner has now
     /// stored: their stored text replaces it.
-    pub(crate) fn finish_live<'a>(&self, session: &str, mids: impl Iterator<Item = &'a str>) {
+    pub fn finish_live<'a>(&self, session: &str, mids: impl Iterator<Item = &'a str>) {
         let mut states = self.live_events.lock().unwrap_or_else(|p| p.into_inner());
         if let Some(state) = states.get_mut(session) {
             for mid in mids {

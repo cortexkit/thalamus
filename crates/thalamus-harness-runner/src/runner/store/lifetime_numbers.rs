@@ -14,7 +14,7 @@ use crate::sqlite_integer::sql_i64;
 impl Tx<'_> {
     /// How many numbers of the session [`Tx::forget_numbers_off_line`] would forget for
     /// its line `lineage`.
-    pub(crate) fn numbers_off_line(&self, lineage: &str) -> rusqlite::Result<u64> {
+    pub fn numbers_off_line(&self, lineage: &str) -> rusqlite::Result<u64> {
         let first = self.window_first(lineage)?;
         let count: i64 = self.tx.query_row(
             &format!("SELECT COUNT(*) FROM harness_runner_message_index WHERE {NUMBERS_OFF_LINE}"),
@@ -26,11 +26,7 @@ impl Tx<'_> {
 
     /// Forget at most `limit` of those numbers, answering how many were forgotten. Fewer
     /// than `limit` means none is left.
-    pub(crate) fn forget_some_numbers_off_line(
-        &self,
-        lineage: &str,
-        limit: u64,
-    ) -> rusqlite::Result<u64> {
+    pub fn forget_some_numbers_off_line(&self, lineage: &str, limit: u64) -> rusqlite::Result<u64> {
         let first = self.window_first(lineage)?;
         let forgotten = self.tx.execute(
             &format!(
@@ -49,7 +45,7 @@ impl Tx<'_> {
     }
 
     /// The session's current line while it is live (not expired, not retired).
-    pub(crate) fn live_line(&self) -> rusqlite::Result<Option<String>> {
+    pub fn live_line(&self) -> rusqlite::Result<Option<String>> {
         self.tx
             .query_row(
                 &format!(
@@ -66,9 +62,7 @@ impl Tx<'_> {
 }
 
 /// Every live session with its current line, by session.
-pub(crate) fn live_sessions(
-    conn: &rusqlite::Connection,
-) -> rusqlite::Result<Vec<(String, String)>> {
+pub fn live_sessions(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<(String, String)>> {
     let mut query = conn.prepare(&format!(
         "SELECT s.session_ref, json_extract(s.record,'$.lineage') FROM harness_runner_session s \
          WHERE {} AND json_extract(s.record,'$.lineage') IS NOT NULL ORDER BY s.session_ref",

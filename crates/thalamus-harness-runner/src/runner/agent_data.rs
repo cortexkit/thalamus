@@ -29,8 +29,9 @@ use rusqlite::Connection;
 use serde_json::Value;
 use std::time::Duration;
 
-#[cfg(test)]
-pub(super) mod tests;
+// Its gate-edge hooks are reached from the runner's own code in a test-seams build.
+#[cfg(any(test, feature = "test-seams"))]
+pub mod tests;
 
 const COVER_LIMIT: Duration = Duration::from_secs(10 * 60);
 const TOOL_BUSY: (&str, &str) = (
@@ -109,15 +110,15 @@ impl Runner {
         self.stream_discard_watch_wake.notify_one();
     }
 
-    pub(crate) fn set_move_cover(&self, cover: Cover) {
+    pub fn set_move_cover(&self, cover: Cover) {
         let _ = self.move_cover.set(cover);
     }
 
-    pub(crate) fn set_move_receiver(&self, receiver: data::receive::Receiver) {
+    pub fn set_move_receiver(&self, receiver: data::receive::Receiver) {
         let _ = self.move_receiver.set(receiver);
     }
 
-    pub(crate) fn note_pi_move_version(&self, reference: &str, native: &str, version: &str) {
+    pub fn note_pi_move_version(&self, reference: &str, native: &str, version: &str) {
         self.pi_move_versions.lock().unwrap().insert(
             reference.to_owned(),
             (native.to_owned(), version.to_owned()),
@@ -125,7 +126,7 @@ impl Runner {
     }
 
     #[cfg(any(unix, windows))]
-    pub(crate) fn pending_pi_move_at(
+    pub fn pending_pi_move_at(
         &self,
         launch: &super::host::Launch,
         paths: &super::host::PrivateHostPaths,
@@ -148,7 +149,7 @@ impl Runner {
     }
 
     #[cfg(any(unix, windows))]
-    pub(crate) fn pending_pi_move_folders(
+    pub fn pending_pi_move_folders(
         &self,
         journal_directory: impl Fn(&str) -> Result<std::path::PathBuf, crate::Error>,
     ) -> Result<Vec<std::path::PathBuf>, crate::Error> {
@@ -171,18 +172,18 @@ impl Runner {
             .collect()
     }
 
-    #[cfg(test)]
-    pub(crate) fn move_store_for_test(&self) -> std::sync::Arc<cortexkit_store::SqliteStore> {
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn move_store_for_test(&self) -> std::sync::Arc<cortexkit_store::SqliteStore> {
         self.store.cuts.db.clone()
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     pub(crate) fn move_snapshot_for_test(&self, reference: &str) -> Vec<u8> {
         self.move_snapshot_with_source_for_test(reference, None)
     }
 
-    #[cfg(test)]
-    pub(crate) fn move_snapshot_with_source_for_test(
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn move_snapshot_with_source_for_test(
         &self,
         reference: &str,
         source: Option<crate::runner_snapshot::Source>,
@@ -245,11 +246,11 @@ impl Runner {
         Ok(())
     }
 
-    pub(crate) fn check_move_write(&self, reference: &str) -> Result<(), Refusal> {
+    pub fn check_move_write(&self, reference: &str) -> Result<(), Refusal> {
         self.store.cuts.gate.check(reference).map_err(Into::into)
     }
 
-    pub(crate) fn check_move_intake(&self, reference: &str) -> Result<(), Refusal> {
+    pub fn check_move_intake(&self, reference: &str) -> Result<(), Refusal> {
         self.store
             .cuts
             .gate
@@ -285,7 +286,7 @@ impl Runner {
             .map_err(|why| why.code())
     }
 
-    pub(crate) async fn agent_data(&self, request: Request) -> Result<Value, ErrorBody> {
+    pub async fn agent_data(&self, request: Request) -> Result<Value, ErrorBody> {
         let cuts = &self.store.cuts;
         match &request {
             Request::Describe(_) => {
@@ -443,7 +444,7 @@ impl Runner {
         let cuts = &self.store.cuts;
         let id = req.cut_id.as_str();
         let refs = req.refs.as_slice();
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         tests::at_gate_edge(tests::GateEdge::PrepareWaiting);
         let (heads, reservation) = cuts
             .db
@@ -496,7 +497,7 @@ impl Runner {
                 };
                 // Publish before the writer is released. The reservation rolls back just
                 // the new in-memory entries if either the SQL or its commit fails.
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-seams"))]
                 tests::at_gate_edge(tests::GateEdge::PrepareChecked);
                 let reservation = match cuts.gate.reserve(id, &keys) {
                     Ok(reservation) => reservation,

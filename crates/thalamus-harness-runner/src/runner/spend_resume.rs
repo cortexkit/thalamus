@@ -99,7 +99,7 @@ pub(super) struct ResumeGrant {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum Grant {
+pub enum Grant {
     Routing {
         choice: Choice,
         admission_id: String,
@@ -158,7 +158,7 @@ impl ResumeGrant {
 impl Runner {
     /// The watcher has already fenced this session. Only the claim needs the store;
     /// the provider call runs on a separate task, without the session lock.
-    pub(super) fn schedule_spend_reask(&self, session: &str) -> Result<Option<u64>, Error> {
+    pub fn schedule_spend_reask(&self, session: &str) -> Result<Option<u64>, Error> {
         if self.restart_shutdown.load(Ordering::Acquire) {
             return Ok(None);
         }
@@ -444,7 +444,7 @@ impl Runner {
     /// `None` means perform normal checks. A verdict grant skips only the check for
     /// its ordinal and lease credential; the stored step is aliased even when the
     /// lease differs, so checking the new credential keeps the ordinal and estimate.
-    pub(crate) fn claim_claude_spend_resume(
+    pub fn claim_claude_spend_resume(
         &self,
         session: &str,
         run_id: &str,

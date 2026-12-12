@@ -32,7 +32,7 @@ impl Tx<'_> {
 }
 
 impl Store {
-    pub(crate) fn prune_deleted_calls(&self, now: u64) -> Result<(), Error> {
+    pub fn prune_deleted_calls(&self, now: u64) -> Result<(), Error> {
         let before = now.saturating_sub(KEPT_MS) as i64;
         // Avoid taking the store's write lock on every pass with nothing to prune.
         let due = self.db.with_read(|tx| {

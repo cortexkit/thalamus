@@ -36,7 +36,7 @@ pub(super) fn describe(media: &mut FileMedia, data: Option<&str>) {
     }
 }
 
-pub(crate) fn decode(data: &str) -> Option<Vec<u8>> {
+pub fn decode(data: &str) -> Option<Vec<u8>> {
     if data.starts_with("data:") {
         data_url(data).map(|(_, bytes)| bytes)
     } else {
@@ -44,7 +44,7 @@ pub(crate) fn decode(data: &str) -> Option<Vec<u8>> {
     }
 }
 
-pub(crate) fn dimensions(bytes: &[u8]) -> Option<(u64, u64)> {
+pub fn dimensions(bytes: &[u8]) -> Option<(u64, u64)> {
     image_dimensions(bytes)
         .or_else(|| jpeg_dimensions(bytes))
         .or_else(|| webp_dimensions(bytes))
@@ -136,7 +136,7 @@ mod tests {
         macro_rules! sample {
             ($file:literal) => {
                 include_str!(concat!(
-                    "../../test-vectors/compaction-media-limits-0.5.3/",
+                    "../../../thalamus-harness-module/test-vectors/compaction-media-limits-0.5.3/",
                     $file
                 ))
             };

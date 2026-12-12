@@ -44,7 +44,7 @@ use serde_json::Value;
 
 /// One report waiting in a session's queue.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Queued {
+pub struct Queued {
     /// Where the report arrived in the session's order.
     pub arrival: i64,
     /// The request group the report belongs to.
@@ -60,7 +60,7 @@ pub(crate) struct Queued {
 /// A stored OpenCode 2 assistant row's counts (`tokens`), each 0 when the row doesn't
 /// give it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct RowCounts {
+pub struct RowCounts {
     pub input: u64,
     pub output: u64,
     pub cache_read: u64,
@@ -71,7 +71,7 @@ pub(crate) struct RowCounts {
 impl RowCounts {
     /// The counts of an OpenCode 2 message row (`tokens: {input, output, reasoning,
     /// cache: {read, write}}`).
-    pub(crate) fn opencode2(row: &Value) -> Self {
+    pub fn opencode2(row: &Value) -> Self {
         let tokens = &row["tokens"];
         let count = |value: &Value| value.as_u64().unwrap_or(0);
         Self {
@@ -93,7 +93,7 @@ impl RowCounts {
 /// cut request that reported nothing never takes the row of the request continuing it.
 /// On a fallback the row holds the sum of the models' counts, and so does the report's
 /// total.
-pub(crate) fn agrees(report: &Report, row: &RowCounts) -> bool {
+pub fn agrees(report: &Report, row: &RowCounts) -> bool {
     let Some(total) = report.total().filter(|total| total.has_counts()) else {
         return false;
     };
@@ -127,7 +127,7 @@ pub(crate) fn agrees(report: &Report, row: &RowCounts) -> bool {
 
 /// `queued` as request groups, oldest first. Order keyed groups by attempt number and
 /// leave unkeyed groups in arrival order.
-pub(crate) fn groups(mut queued: Vec<Queued>) -> Vec<Vec<Queued>> {
+pub fn groups(mut queued: Vec<Queued>) -> Vec<Vec<Queued>> {
     queued.sort_by_key(|item| (item.group, item.arrival));
     let mut groups: Vec<Vec<Queued>> = Vec::new();
     for item in queued {
@@ -149,7 +149,7 @@ pub(crate) fn groups(mut queued: Vec<Queued>) -> Vec<Vec<Queued>> {
 
 /// What a stored OpenCode 2 assistant row does to its session's queue.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Decision {
+pub enum Decision {
     /// The queue holds nothing the row can take.
     Nothing,
     /// Report `report` in `group` is the matched `main` row. The older groups in
@@ -166,7 +166,7 @@ pub(crate) enum Decision {
 
 /// The decision for an OpenCode 2 row holding `row`, against the session's `groups`
 /// ([`groups`]).
-pub(crate) fn on_row(
+pub fn on_row(
     groups: &[Vec<Queued>],
     row: &RowCounts,
     response_id: Option<&str>,
@@ -228,7 +228,7 @@ pub(crate) fn on_row(
 
 /// How a group's final report goes out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum End<'a> {
+pub enum End<'a> {
     /// Matched to the row `step_ref` names.
     Matched(&'a str),
     /// Its row is stored but couldn't be told apart: `main` with no `step_ref`.
@@ -239,7 +239,7 @@ pub(crate) enum End<'a> {
 
 /// The payer rows of `group` in group order, its report at `selected` ending as `end`.
 /// Every other report is a send of the same request with no transcript row of its own.
-pub(crate) fn group_rows(group: &[Queued], selected: usize, end: End<'_>) -> Vec<Row> {
+pub fn group_rows(group: &[Queued], selected: usize, end: End<'_>) -> Vec<Row> {
     group
         .iter()
         .enumerate()

@@ -21,7 +21,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 /// Every member of a `billing` report the module reads, by its name in the report.
-pub(crate) mod names {
+pub mod names {
     pub const KIND: &str = "kind";
     /// The value of [`KIND`] that makes a routing report a billing report.
     pub const BILLING: &str = "billing";
@@ -76,7 +76,7 @@ pub(crate) mod names {
 
 /// The `request_kind` values a payer row may carry (contract §2). Any other value makes
 /// the row unreadable to Astrocyte.
-pub(crate) mod kinds {
+pub mod kinds {
     pub const MAIN: &str = "main";
     pub const KEEP_WARM: &str = "keep_warm";
     pub const PRIME: &str = "prime";
@@ -96,7 +96,7 @@ const CHARGE_BASES: &[&str] = &["subscription_included", "metered_api"];
 /// A request's token counts, as the plugin normalized them. A count the provider didn't
 /// report is `None`, never 0.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Usage {
+pub struct Usage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -157,14 +157,14 @@ impl Usage {
 
 /// One model's share of a request a fallback served with more than one model.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct ModelUsage {
+pub struct ModelUsage {
     pub model_used: String,
     pub usage: Usage,
 }
 
 /// One `billing` report, read and checked.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Report {
+pub struct Report {
     pub attempt_id: String,
     /// The plugin's request kind, as it sent it.
     pub request_kind: String,
@@ -211,14 +211,14 @@ pub(crate) struct Report {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Fallback {
+pub struct Fallback {
     pub host_request_id: Option<String>,
     pub refused: bool,
 }
 
 /// What [`Report::read`] made of a routing report.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Read {
+pub enum Read {
     /// Not a billing report: the caller leaves it to the other report readers.
     NotBilling,
     /// The part of a billing report sent when the response starts, carrying only cache
@@ -232,7 +232,7 @@ pub(crate) enum Read {
 
 /// How the module records a request of the report's kind.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Class {
+pub enum Class {
     /// OpenCode's `primary`: the reply becomes a transcript row, so the report waits to be
     /// matched to that row.
     Primary,
@@ -297,7 +297,7 @@ fn warn_cache(attempt_id: &str, field: &str) {
 
 impl Report {
     /// Read `report`, a routing report the plugin sent.
-    pub(crate) fn read(report: &Value) -> Read {
+    pub fn read(report: &Value) -> Read {
         if report[names::KIND] != names::BILLING {
             return Read::NotBilling;
         }
@@ -407,7 +407,7 @@ impl Report {
 
     /// How a request of this report's kind is recorded, or `None` for a kind the module
     /// doesn't know, which no payer row may carry.
-    pub(crate) fn class(&self) -> Option<Class> {
+    pub fn class(&self) -> Option<Class> {
         Some(match self.request_kind.as_str() {
             names::PRIMARY => Class::Primary,
             names::TITLE => Class::RowLess(kinds::TITLE),
@@ -437,7 +437,7 @@ impl Report {
     /// The request's counts summed over the models that served it, as a transcript row
     /// holding the whole request stores them: `usage_by_model` added up when there is
     /// one, otherwise `usage`.
-    pub(crate) fn total(&self) -> Option<Usage> {
+    pub fn total(&self) -> Option<Usage> {
         let Some(entries) = &self.usage_by_model else {
             return self.usage.clone();
         };
@@ -470,7 +470,7 @@ impl Report {
 /// One `payer_record` row as the module writes it, without the two members the store
 /// sets as it inserts the row (`seq` and `recorded_at_ms`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Row {
+pub struct Row {
     pub attempt_id: String,
     /// The step feed's host name: `claude-code`, `opencode` or `pi`.
     pub harness: String,
@@ -500,7 +500,7 @@ pub(crate) struct Row {
 
 /// The `usage_json` of a row-less request that reported no counts: a call whose usage
 /// is unknown, which Astrocyte records without pricing it at zero.
-pub(crate) const NO_COUNTS: &str = r#"{"usage":{}}"#;
+pub const NO_COUNTS: &str = r#"{"usage":{}}"#;
 
 impl Row {
     fn from_report(report: &Report, harness: &str, session: &str, kind: &str) -> Self {
@@ -526,12 +526,7 @@ impl Row {
     /// The row of a request whose reply is a transcript row: `step_ref` names that row when
     /// the module matched it. The transcript supplies usage; OpenCode and Pi can add
     /// reported cache-write lifetimes because their transcripts keep only the total.
-    pub(crate) fn main(
-        report: &Report,
-        harness: &str,
-        session: &str,
-        step_ref: Option<String>,
-    ) -> Self {
+    pub fn main(report: &Report, harness: &str, session: &str, step_ref: Option<String>) -> Self {
         let mut row = Self::from_report(report, harness, session, kinds::MAIN);
         row.step_ref = step_ref;
         // Claude Code's session file already records both lifetimes per request.
@@ -561,7 +556,7 @@ impl Row {
     /// The row of a request with no transcript row, billed from its own usage. A request
     /// that reported no counts is `failed_before_row` whatever its kind, with an empty
     /// `usage`: a call whose usage is unknown.
-    pub(crate) fn row_less(report: &Report, harness: &str, session: &str, kind: &str) -> Self {
+    pub fn row_less(report: &Report, harness: &str, session: &str, kind: &str) -> Self {
         let (kind, usage) = if report.has_usage() {
             (kind, usage_json(report))
         } else {
@@ -629,7 +624,7 @@ fn cache_write_splits(usage: &Usage) -> Map<String, Value> {
 ///   guess makes Astrocyte count reasoning twice or never.
 /// - Nothing but the five count names ever goes inside a `usage` object, which Astrocyte
 ///   refuses an unknown key in.
-pub(crate) fn usage_json(report: &Report) -> String {
+pub fn usage_json(report: &Report) -> String {
     let flags: Vec<bool> = match &report.usage_by_model {
         Some(entries) => entries
             .iter()
@@ -693,8 +688,8 @@ pub(crate) fn usage_json(report: &Report) -> String {
 }
 
 /// A stand-in report with the members a real one carries, for tests.
-#[cfg(test)]
-pub(crate) fn stand_in(attempt_id: &str, request_kind: &str, outcome: &str) -> Value {
+#[cfg(any(test, feature = "test-seams"))]
+pub fn stand_in(attempt_id: &str, request_kind: &str, outcome: &str) -> Value {
     serde_json::json!({
         "kind": "billing",
         "attempt_id": attempt_id,

@@ -42,7 +42,7 @@ pub struct Head {
 
 /// The sessions to stream: every agent head the runner holds a record for.
 #[async_trait::async_trait]
-pub(crate) trait Heads: Send + Sync {
+pub trait Heads: Send + Sync {
     async fn heads(&self) -> Result<Vec<Head>, crate::Error>;
 }
 
@@ -144,9 +144,9 @@ impl Drop for OffsetsWatch {
 /// A running producer. Dropping it stops the task.
 pub struct Producer {
     task: tokio::task::JoinHandle<()>,
-    pub(crate) stopped: Arc<Mutex<Option<String>>>,
-    pub(crate) cover: Cover,
-    pub(crate) discard: Option<super::discard::Service>,
+    pub stopped: Arc<Mutex<Option<String>>>,
+    pub cover: Cover,
+    pub discard: Option<super::discard::Service>,
 }
 
 type Waiter = tokio::sync::oneshot::Sender<Result<Digest, DoorError>>;
@@ -176,13 +176,13 @@ struct MoveStream<'a> {
 }
 
 #[derive(Clone)]
-pub(crate) struct Cover(tokio::sync::mpsc::Sender<Request>);
+pub struct Cover(tokio::sync::mpsc::Sender<Request>);
 
 impl Cover {
     /// Catch up the frozen head's stream, then wait for Engram to confirm it holds the
     /// admitted bytes durably at the returned end offset.
     /// The move request supplies the deadline for the whole cut, not one per head.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     pub(crate) async fn session(&self, head: Head) -> Result<Digest, DoorError> {
         self.session_at_version(head, None).await
     }
@@ -250,7 +250,7 @@ fn producer_gone() -> DoorError {
     DoorError::new("unavailable", "the agent-stream producer stopped")
 }
 
-pub(crate) fn move_container(session_ref: &str) -> String {
+pub fn move_container(session_ref: &str) -> String {
     // Engram and agent-data/v1 both use the same 32 lowercase hex session reference.
     session_ref.to_owned()
 }
@@ -329,7 +329,7 @@ impl Drop for Producer {
     }
 }
 
-pub(crate) struct Parts {
+pub struct Parts {
     pub store: Arc<SqliteStore>,
     pub door: Arc<dyn Transport>,
     pub heads: Arc<dyn Heads>,
@@ -360,7 +360,7 @@ pub fn start(
     )
 }
 
-pub(crate) fn start_with_naming(
+pub fn start_with_naming(
     store: Arc<SqliteStore>,
     door: Arc<dyn Transport>,
     runner: &Arc<crate::runner::Runner>,
@@ -380,7 +380,7 @@ pub(crate) fn start_with_naming(
     })
 }
 
-pub(crate) fn spawn(mut parts: Parts) -> Result<Producer, crate::Error> {
+pub fn spawn(mut parts: Parts) -> Result<Producer, crate::Error> {
     let stopped = Arc::new(Mutex::new(None));
     let report = Arc::downgrade(&stopped);
     let sink = parts.stops;
@@ -438,14 +438,14 @@ fn task(parts: Parts) -> Result<Task, crate::Error> {
 }
 
 /// The producer's task driven a round at a time, for tests.
-#[cfg(test)]
-pub(crate) struct Driver {
+#[cfg(any(test, feature = "test-seams"))]
+pub struct Driver {
     task: Task,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 impl Driver {
-    pub(crate) fn new(parts: Parts) -> Result<Self, crate::Error> {
+    pub fn new(parts: Parts) -> Result<Self, crate::Error> {
         Ok(Self { task: task(parts)? })
     }
 
@@ -460,7 +460,7 @@ impl Driver {
     }
 
     /// Rounds until one runs nothing.
-    pub(crate) async fn settle(&mut self) {
+    pub async fn settle(&mut self) {
         for _ in 0..10_000 {
             let worked = self.round().await;
             if !worked && self.task.covers.is_empty() {
@@ -477,14 +477,14 @@ impl Driver {
             .and_then(|stream| stream.cursor.clone())
     }
 
-    pub(crate) fn stopped(&self, key: &str) -> Option<(String, String)> {
+    pub fn stopped(&self, key: &str) -> Option<(String, String)> {
         self.task
             .streams
             .get(key)
             .and_then(|stream| stream.stopped.clone())
     }
 
-    pub(crate) fn cursors(&self) -> &Cursors {
+    pub fn cursors(&self) -> &Cursors {
         &self.task.cursors
     }
 
@@ -1676,9 +1676,9 @@ pub(crate) struct RunnerHeads {
 #[derive(Default)]
 struct HeadCache {
     seen: HashMap<String, (i64, Option<Head>)>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     decode_thread: Option<std::thread::ThreadId>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     eviction_checks: usize,
 }
 
@@ -1708,16 +1708,16 @@ impl Heads for RunnerHeads {
                     .collect::<rusqlite::Result<Vec<_>>>()
             })?;
             let refs: HashSet<_> = rows.iter().map(|(reference, _)| reference).collect();
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-seams"))]
             let mut eviction_checks = 0;
             cache.seen.retain(|key, _| {
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-seams"))]
                 {
                     eviction_checks += 1;
                 }
                 refs.contains(key)
             });
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-seams"))]
             {
                 cache.eviction_checks += eviction_checks;
             }
@@ -1729,7 +1729,7 @@ impl Heads for RunnerHeads {
                         continue;
                     }
                 }
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-seams"))]
                 cache.decode_thread.replace(std::thread::current().id());
                 let head = match runner.session(&session_ref) {
                     Ok(Some(record)) => head_of(&session_ref, &record),
@@ -1744,7 +1744,7 @@ impl Heads for RunnerHeads {
     }
 }
 
-pub(crate) fn head_of(session_ref: &str, record: &crate::runner::SessionRecord) -> Option<Head> {
+pub fn head_of(session_ref: &str, record: &crate::runner::SessionRecord) -> Option<Head> {
     if !super::is_agent_head(record) {
         return None;
     }
@@ -1757,6 +1757,21 @@ pub(crate) fn head_of(session_ref: &str, record: &crate::runner::SessionRecord) 
         project_root: record.project_root.clone(),
         last_activity: record.last_activity,
     })
+}
+
+/// For tests: the hosts of sessions kept in files: no session info, and one version for the header.
+#[cfg(any(test, feature = "test-seams"))]
+pub struct FileHosts(pub String);
+
+#[cfg(any(test, feature = "test-seams"))]
+#[async_trait::async_trait]
+impl Hosts for FileHosts {
+    async fn session_info(&self, _native: &str) -> Result<Option<Vec<u8>>, String> {
+        Ok(None)
+    }
+    async fn version(&self, _head: &Head) -> Option<String> {
+        Some(self.0.clone())
+    }
 }
 
 #[cfg(test)]

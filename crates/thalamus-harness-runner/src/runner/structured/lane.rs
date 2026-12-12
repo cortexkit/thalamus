@@ -1,7 +1,7 @@
 use super::*;
 use crate::runner::{RunRecord, Runner, SessionRecord};
 
-pub(crate) const SKIPPED: &str = "skipped_after_submit";
+pub const SKIPPED: &str = "skipped_after_submit";
 
 /// Where a call sits relative to the first submit block of its model reply.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -189,7 +189,7 @@ impl Runner {
 
     /// The same lane for a host that keys each call by its position in the provider
     /// reply. The call handler uses emission order even when calls arrive out of order.
-    pub(crate) async fn structured_tool_call_ordered(
+    pub async fn structured_tool_call_ordered(
         &self,
         reference: &str,
         value: &Value,
@@ -302,7 +302,7 @@ impl Runner {
         Ok(Some(reply))
     }
 
-    pub(crate) fn structured_submit_active(&self, reference: &str) -> Result<bool, Refusal> {
+    pub fn structured_submit_active(&self, reference: &str) -> Result<bool, Refusal> {
         Ok(self.structured_run(reference)?.is_some_and(|run| {
             run.structured_request
                 .is_some_and(|request| request.mode == Mode::SubmitTool)
@@ -311,7 +311,7 @@ impl Runner {
 
     /// Whether this stored call was the counted submit of its run, not an ordinary
     /// tool coincidentally named `submit_result`.
-    pub(crate) fn is_committed_submit(&self, reference: &str, mid: &str, id: &str) -> bool {
+    pub fn is_committed_submit(&self, reference: &str, mid: &str, id: &str) -> bool {
         self.store
             .snapshot(reference, |tx| {
                 let Some(owner) = tx.run_of_call_message(mid)? else {

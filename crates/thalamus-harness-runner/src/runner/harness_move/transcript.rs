@@ -43,7 +43,7 @@ pub(super) fn bounded_json<W: Write>(
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-pub(in crate::runner) struct Position {
+pub struct Position {
     pub mid: String,
     pub ordinal: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -59,11 +59,11 @@ pub(in crate::runner) struct Position {
 /// belongs to the source entry immediately before it. The list includes the newest
 /// destination position and the highest part number issued by the source.
 #[derive(Serialize)]
-pub(super) struct MoveList {
+pub struct MoveList {
     pub source_runner_entries: bool,
     pub tag_floor: u64,
     #[serde(serialize_with = "spool::messages")]
-    pub(super) messages: Spool,
+    pub messages: Spool,
     pub newest: Option<Position>,
 }
 
@@ -111,7 +111,7 @@ impl MoveList {
 }
 
 #[derive(Serialize)]
-pub(super) struct MoveRow {
+pub struct MoveRow {
     pub(super) source_entry: Option<u64>,
     pub(super) entry: Option<u64>,
     pub(super) mid: String,
@@ -123,7 +123,7 @@ pub(super) struct MoveRow {
     pub(super) added: bool,
 }
 
-pub(super) struct Finished {
+pub struct Finished {
     pub list: MoveList,
     pub cut: Option<Position>,
     pub tail_source: Option<Source>,
@@ -131,7 +131,7 @@ pub(super) struct Finished {
     pub tail_has_tools: bool,
 }
 
-pub(super) struct Transcript<'a, W> {
+pub struct Transcript<'a, W> {
     out: W,
     hosts: &'a dyn MoveHosts,
     format: ClaudeJournalFormat,

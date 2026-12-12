@@ -41,7 +41,7 @@ struct CommandProvider {
     provider: String,
 }
 
-pub(crate) struct Maintenance<'a> {
+pub struct Maintenance<'a> {
     pub(super) harness: &'a str,
     pub(super) has_content: bool,
     pub(super) cleans_replies: bool,

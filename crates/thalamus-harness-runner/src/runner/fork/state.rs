@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 /// to can read a record this one wrote: it then finds no base that matches, and refuses
 /// the fork's questions `fork_base_unavailable`.
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct FormerBase {
+pub struct FormerBase {
     #[serde(default)]
     pub surface: Value,
     #[serde(default)]
@@ -28,7 +28,7 @@ struct FlightAdmission {
 }
 
 /// One question a fork is asking now: one attempt of one ask.
-pub(crate) struct Flight {
+pub struct Flight {
     pub fork_id: String,
     pub ask_id: String,
     pub attempt: u64,
@@ -59,16 +59,16 @@ pub(crate) struct Flight {
     /// The checks a Pi head's attempt passes once, when the extension first takes its
     /// question or asks for its account: its base still stands and routing admitted the
     /// head's account. Every later call reads the same outcome.
-    pub(crate) gate: tokio::sync::OnceCell<Result<(), crate::runner::Refusal>>,
+    pub gate: tokio::sync::OnceCell<Result<(), crate::runner::Refusal>>,
     /// Only opted-in runs have a tool gate or a shared request budget.
-    pub(crate) tool_run: std::sync::OnceLock<Arc<super::tools::ToolRun>>,
+    pub tool_run: std::sync::OnceLock<Arc<super::tools::ToolRun>>,
     /// Remembers a stop even before a host begins waiting for it.
-    pub(crate) stop: tokio::sync::watch::Sender<bool>,
+    pub stop: tokio::sync::watch::Sender<bool>,
 }
 
 impl Flight {
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn new(
+    pub fn new(
         fork_id: String,
         ask_id: String,
         attempt: u64,
@@ -102,20 +102,20 @@ impl Flight {
         }
     }
 
-    pub(crate) fn with_effort(mut self, change: Option<super::effort::Change>) -> Self {
+    pub fn with_effort(mut self, change: Option<super::effort::Change>) -> Self {
         self.effort_change = change;
         self
     }
 
-    pub(crate) fn effort_sent(&self) {
+    pub fn effort_sent(&self) {
         self.effort_sent.store(true, Ordering::SeqCst);
     }
 
-    pub(crate) fn effort_prompt_sent(&self) {
+    pub fn effort_prompt_sent(&self) {
         self.effort_prompt_sent.store(true, Ordering::SeqCst);
     }
 
-    pub(crate) fn effort_applied(&self) -> Option<super::ForkEffort> {
+    pub fn effort_applied(&self) -> Option<super::ForkEffort> {
         (self.effort_sent.load(Ordering::SeqCst) && self.effort_prompt_sent.load(Ordering::SeqCst))
             .then(|| self.effort_change.as_ref().map(|change| change.effort))
             .flatten()
@@ -133,12 +133,12 @@ impl Flight {
     }
 
     /// What the attempt's model request came to, taken out once it is in.
-    pub(crate) fn take_reply(&self) -> Option<super::ForkReply> {
+    pub fn take_reply(&self) -> Option<super::ForkReply> {
         self.reply.lock().unwrap_or_else(|p| p.into_inner()).take()
     }
 
     /// The account routing admitted for the attempt, if it admitted one.
-    pub(crate) fn admitted(&self) -> Option<crate::routing::ForkAdmitted> {
+    pub fn admitted(&self) -> Option<crate::routing::ForkAdmitted> {
         self.admission
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -154,13 +154,13 @@ impl Flight {
     }
 
     /// How many model requests the attempt asked to make.
-    pub(crate) fn steps(&self) -> u64 {
+    pub fn steps(&self) -> u64 {
         self.steps.load(Ordering::SeqCst)
     }
 
     /// Preserve the first refusal of the initial request. Refusals after that request
     /// do not replace the error recorded here.
-    pub(crate) fn refuse(&self, refusal: crate::runner::Refusal) {
+    pub fn refuse(&self, refusal: crate::runner::Refusal) {
         if self.steps() <= 1 {
             self.refusal
                 .lock()
@@ -169,7 +169,7 @@ impl Flight {
         }
     }
 
-    pub(crate) fn refusal(&self) -> Option<crate::runner::Refusal> {
+    pub fn refusal(&self) -> Option<crate::runner::Refusal> {
         self.refusal
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -192,7 +192,7 @@ impl Flight {
             .take()
     }
 
-    pub(crate) fn mark_admission_used(&self) {
+    pub fn mark_admission_used(&self) {
         self.admission
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -215,7 +215,7 @@ impl Flight {
     }
 
     /// The account choice and its admission id, or a null choice when none is held.
-    pub(crate) fn routing_reply(&self) -> Value {
+    pub fn routing_reply(&self) -> Value {
         match &self
             .admission
             .lock()
@@ -234,12 +234,12 @@ impl Flight {
 
 /// The in-memory fork state for one host implementation.
 #[derive(Default)]
-pub(crate) struct Forks {
+pub struct Forks {
     pub(super) tools_on: std::sync::atomic::AtomicBool,
     pub(super) tool_catalogs: Mutex<HashMap<String, super::tools::BaseCatalog>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     test_effort_models: Mutex<Option<Vec<super::effort::RecordedModel>>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     test_effort_handoffs: Mutex<Vec<Value>>,
     /// Per fork: the question it is asking now. A fork asks one at a time.
     busy: Mutex<HashMap<String, Option<Arc<Flight>>>>,
@@ -250,23 +250,23 @@ pub(crate) struct Forks {
     /// Per fork: its carried-on questions' failed recoveries ([`Forks::recover_failed`]).
     recover_retries: Mutex<HashMap<String, RecoverRetry>>,
     /// For an in-process test: how many recoveries the watcher started.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     test_recover_starts: AtomicU64,
     /// The forks whose answers were found to have no payer row to bill them by, so that
     /// is logged once per fork.
     unbilled: Mutex<std::collections::HashSet<String>>,
     /// How long a Pi head's attempt waits for the extension's answer, set by an
     /// in-process test; [`super::ASK_LIMIT`] otherwise.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     test_ask_limit: Mutex<Option<std::time::Duration>>,
     /// The forks' clock as an in-process test set it, in Unix milliseconds; 0 when unset.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     test_now_ms: AtomicU64,
     /// For an in-process test: the reason every child delete fails with, while set, and
     /// how many deletes were tried.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     test_delete_failure: Mutex<Option<String>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     test_delete_attempts: AtomicU64,
 }
 
@@ -299,8 +299,8 @@ enum RecoverRetry {
 }
 
 impl Forks {
-    pub(crate) fn effort_models(&self, host: &str) -> Vec<super::effort::RecordedModel> {
-        #[cfg(test)]
+    pub fn effort_models(&self, host: &str) -> Vec<super::effort::RecordedModel> {
+        #[cfg(any(test, feature = "test-seams"))]
         if let Some(models) = self.test_effort_models.lock().unwrap().as_ref() {
             return models
                 .iter()
@@ -315,12 +315,12 @@ impl Forks {
             .collect()
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_effort_models(&self, models: Vec<super::effort::RecordedModel>) {
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn set_effort_models(&self, models: Vec<super::effort::RecordedModel>) {
         *self.test_effort_models.lock().unwrap() = Some(models);
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     pub(crate) fn observe_effort_handoff(&self, value: &Value) {
         if value.get("effort").is_some() {
             self.test_effort_handoffs
@@ -330,14 +330,14 @@ impl Forks {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn take_effort_handoffs(&self) -> Vec<Value> {
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn take_effort_handoffs(&self) -> Vec<Value> {
         std::mem::take(&mut *self.test_effort_handoffs.lock().unwrap())
     }
 
     /// Mark fork `fork_id` busy, unless it already is. The returned claim keeps it busy
     /// until it is dropped.
-    pub(crate) fn claim(self: &Arc<Self>, fork_id: &str) -> Option<Claim> {
+    pub fn claim(self: &Arc<Self>, fork_id: &str) -> Option<Claim> {
         let mut busy = self.busy.lock().unwrap_or_else(|p| p.into_inner());
         if busy.contains_key(fork_id) {
             return None;
@@ -351,7 +351,7 @@ impl Forks {
     }
 
     /// Whether fork `fork_id` is asking a question now.
-    pub(crate) fn busy(&self, fork_id: &str) -> bool {
+    pub fn busy(&self, fork_id: &str) -> bool {
         self.busy
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -359,7 +359,7 @@ impl Forks {
     }
 
     /// The question fork `fork_id` is asking now.
-    pub(crate) fn flying(&self, fork_id: &str) -> Option<Arc<Flight>> {
+    pub fn flying(&self, fork_id: &str) -> Option<Arc<Flight>> {
         self.busy
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -387,8 +387,8 @@ impl Forks {
     }
 
     /// How long an attempt waits for an answer handed in by its host.
-    pub(crate) fn ask_limit(&self) -> std::time::Duration {
-        #[cfg(test)]
+    pub fn ask_limit(&self) -> std::time::Duration {
+        #[cfg(any(test, feature = "test-seams"))]
         if let Some(limit) = *self
             .test_ask_limit
             .lock()
@@ -400,8 +400,8 @@ impl Forks {
     }
 
     /// Make an attempt wait `limit` for an answer handed in, for an in-process test.
-    #[cfg(test)]
-    pub(crate) fn set_test_ask_limit(&self, limit: std::time::Duration) {
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn set_test_ask_limit(&self, limit: std::time::Duration) {
         *self
             .test_ask_limit
             .lock()
@@ -409,7 +409,7 @@ impl Forks {
     }
 
     /// The question the fork served by child session `child` is asking now.
-    pub(crate) fn flight(&self, child: &str) -> Option<Arc<Flight>> {
+    pub fn flight(&self, child: &str) -> Option<Arc<Flight>> {
         self.children
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -417,7 +417,7 @@ impl Forks {
             .cloned()
     }
 
-    pub(crate) fn flights(&self) -> Vec<Arc<Flight>> {
+    pub fn flights(&self) -> Vec<Arc<Flight>> {
         self.children
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -428,8 +428,8 @@ impl Forks {
 
     /// The forks' clock, in Unix milliseconds: the wall clock, or the time a test set
     /// ([`test_clock_ms`]).
-    pub(crate) fn now_ms(&self) -> u64 {
-        #[cfg(test)]
+    pub fn now_ms(&self) -> u64 {
+        #[cfg(any(test, feature = "test-seams"))]
         {
             let set = self.test_now_ms.load(Ordering::SeqCst);
             if set != 0 {
@@ -455,7 +455,7 @@ impl Forks {
             None => None,
         };
         retries.insert(fork_id.to_owned(), RecoverRetry::Running { last_wait_ms });
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         self.test_recover_starts.fetch_add(1, Ordering::SeqCst);
         true
     }
@@ -488,15 +488,15 @@ impl Forks {
     }
 
     /// For an in-process test: how many recoveries the watcher started.
-    #[cfg(test)]
-    pub(crate) fn test_recover_starts(&self) -> u64 {
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn test_recover_starts(&self) -> u64 {
         self.test_recover_starts.load(Ordering::SeqCst)
     }
 
     /// For an in-process test: whether a recovery the watcher started for fork `fork_id`
     /// is still running.
-    #[cfg(test)]
-    pub(crate) fn test_recovering(&self, fork_id: &str) -> bool {
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn test_recovering(&self, fork_id: &str) -> bool {
         matches!(
             self.recover_retries.lock().unwrap().get(fork_id),
             Some(RecoverRetry::Running { .. })
@@ -505,7 +505,7 @@ impl Forks {
 
     /// Whether fork `fork_id`'s child session may be tried for deletion at `now`: it never
     /// failed, or its wait since the last failure is over.
-    pub(crate) fn delete_due(&self, fork_id: &str, now: u64) -> bool {
+    pub fn delete_due(&self, fork_id: &str, now: u64) -> bool {
         self.delete_retries
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -517,7 +517,7 @@ impl Forks {
     /// attempt waits twice as long as the last one did, two seconds at first and never
     /// more than five minutes. Answers whether to log it: on the first failure, and when
     /// the reason changes.
-    pub(crate) fn delete_failed(&self, fork_id: &str, now: u64, reason: &str) -> bool {
+    pub fn delete_failed(&self, fork_id: &str, now: u64, reason: &str) -> bool {
         let mut retries = self
             .delete_retries
             .lock()
@@ -550,7 +550,7 @@ impl Forks {
 
     /// Fork `fork_id`'s child session is gone: forget its failed deletes. Answers how many
     /// attempts failed before, if any did.
-    pub(crate) fn delete_done(&self, fork_id: &str) -> Option<u32> {
+    pub fn delete_done(&self, fork_id: &str) -> Option<u32> {
         self.delete_retries
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -559,8 +559,8 @@ impl Forks {
     }
 
     /// For an in-process test: make every child delete fail with `reason`, or stop that.
-    #[cfg(test)]
-    pub(crate) fn set_test_delete_failure(&self, reason: Option<&str>) {
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn set_test_delete_failure(&self, reason: Option<&str>) {
         *self
             .test_delete_failure
             .lock()
@@ -569,8 +569,8 @@ impl Forks {
 
     /// For an in-process test: count a child delete, and answer the reason it fails with,
     /// if the test made deletes fail.
-    #[cfg(test)]
-    pub(crate) fn test_delete_attempt(&self) -> Option<String> {
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn test_delete_attempt(&self) -> Option<String> {
         self.test_delete_attempts.fetch_add(1, Ordering::SeqCst);
         self.test_delete_failure
             .lock()
@@ -579,15 +579,15 @@ impl Forks {
     }
 
     /// For an in-process test: how many child deletes were tried.
-    #[cfg(test)]
-    pub(crate) fn test_delete_attempts(&self) -> u64 {
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn test_delete_attempts(&self) -> u64 {
         self.test_delete_attempts.load(Ordering::SeqCst)
     }
 
     /// Stop the forks' clock at `ms` (Unix milliseconds), for an in-process test that
     /// moves a fork past its lifetime without waiting it out.
-    #[cfg(test)]
-    pub(crate) fn set_test_now_ms(&self, ms: u64) {
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn set_test_now_ms(&self, ms: u64) {
         self.test_now_ms.store(ms, Ordering::SeqCst);
     }
 }
@@ -621,7 +621,7 @@ fn test_clock_ms() -> Option<u64> {
 }
 
 /// A fork marked busy ([`Forks::claim`]). Dropping it frees the fork.
-pub(crate) struct Claim {
+pub struct Claim {
     forks: Arc<Forks>,
     fork_id: String,
     child: Option<String>,
@@ -630,7 +630,7 @@ pub(crate) struct Claim {
 impl Claim {
     /// The claimed fork's question is `flight`: the plugin's calls for its child session
     /// are answered for it from now on.
-    pub(crate) fn fly(&mut self, flight: Arc<Flight>) {
+    pub fn fly(&mut self, flight: Arc<Flight>) {
         self.forks
             .children
             .lock()

@@ -2,15 +2,15 @@
 //! Engram's digest at any recorded end from its own, and converted to and from the
 //! `midstate` encoding Engram's `session.digest` and cut-bound reads carry.
 use super::door::{hex, unhex, Midstate};
-pub(crate) use crate::stream_digest::State;
+pub use crate::stream_digest::State;
 use serde_json::json;
 
 /// The state saved with a cursor row.
-pub(crate) fn save(state: &State) -> String {
+pub fn save(state: &State) -> String {
     state.save().expect("a hash state always encodes")
 }
 
-pub(crate) fn load(text: &str) -> Result<State, crate::Error> {
+pub fn load(text: &str) -> Result<State, crate::Error> {
     State::load(text)
 }
 
@@ -36,7 +36,7 @@ pub(crate) fn from_midstate(midstate: &Midstate, at: u64) -> Result<State, crate
 
 /// Engram's `midstate` encoding of `state`. The stand-in door answers with it.
 #[cfg(any(test, feature = "test-support"))]
-pub(crate) fn midstate(state: &State) -> Midstate {
+pub fn midstate(state: &State) -> Midstate {
     let saved: serde_json::Value =
         serde_json::from_str(&save(state)).expect("a saved state is JSON");
     let words: Vec<u8> = saved["h"]
@@ -58,7 +58,7 @@ pub(crate) fn midstate(state: &State) -> Midstate {
 }
 
 /// SHA-256 of `bytes`, hex.
-pub(crate) fn digest_hex(bytes: &[u8]) -> String {
+pub fn digest_hex(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
     hex(&Sha256::digest(bytes))
 }

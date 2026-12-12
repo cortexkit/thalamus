@@ -9,7 +9,7 @@ use std::{
 };
 use uuid::Uuid;
 
-pub(crate) struct OpenCodeMove<'a> {
+pub struct OpenCodeMove<'a> {
     pub native: String,
     pub folder: &'a str,
     pub marker: String,
@@ -19,23 +19,23 @@ pub(crate) struct OpenCodeMove<'a> {
     pub import_may_have_reached_host: bool,
 }
 
-pub(crate) type BeforeImport<'a> = Box<dyn FnOnce() -> Result<(), Refusal> + Send + 'a>;
+pub type BeforeImport<'a> = Box<dyn FnOnce() -> Result<(), Refusal> + Send + 'a>;
 
-pub(crate) struct ScenarioCopy {
+pub struct ScenarioCopy {
     pub id: String,
     pub messages: u64,
     pub through: u64,
     pub content: Option<ContentLocator>,
 }
 
-pub(crate) struct ClaudeJournalFormat {
+pub struct ClaudeJournalFormat {
     pub version: &'static str,
     pub line_limit: usize,
     pub move_in_request_source: &'static str,
 }
 
 #[async_trait::async_trait]
-pub(crate) trait MoveHosts: Send + Sync {
+pub trait MoveHosts: Send + Sync {
     fn has_opencode2(&self) -> bool;
 
     async fn opencode_limits(

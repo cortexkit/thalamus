@@ -1,15 +1,10 @@
 //! Import of a person's existing chats into Thalamus.
 
 pub(super) mod admission;
-pub(crate) mod app;
-mod install;
-mod list;
-pub(crate) mod store;
-pub(super) mod view;
+pub mod app;
+pub mod install;
+pub mod list;
+pub mod store;
+pub mod view;
 
-pub(crate) use store::MIGRATIONS;
-
-#[cfg(test)]
-mod tests_real;
-#[cfg(all(test, feature = "test-support"))]
-mod tests_samples;
+pub use store::MIGRATIONS;

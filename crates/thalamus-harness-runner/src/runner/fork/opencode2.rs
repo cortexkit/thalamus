@@ -1,7 +1,7 @@
 use super::*;
 
 impl Runner {
-    pub(crate) fn opencode2_fork_parent(&self, native: &str) -> Option<String> {
+    pub fn opencode2_fork_parent(&self, native: &str) -> Option<String> {
         self.store
             .read("", |tx| match tx.fork_of_child(native)? {
                 Some(id) => tx.fork::<ForkRecord>(&id),
@@ -20,7 +20,7 @@ impl Runner {
 /// first, back from `at`, and the walk stops at the first finished one: each unfinished
 /// reply before it is an attempt abandoned for a later one. A newer prompt still waiting
 /// for its reply doesn't matter: the base is a request served by `at`.
-pub(crate) async fn served_through(
+pub async fn served_through(
     runner: &Runner,
     session: &SessionRecord,
     at: &str,

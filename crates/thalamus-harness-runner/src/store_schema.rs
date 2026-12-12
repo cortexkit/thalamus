@@ -1,8 +1,6 @@
 //! Migration chains for the module's main store and their adoption floor.
 
 mod squash_point;
-#[cfg(test)]
-mod tests;
 
 use cortexkit_store::{Migration, SqliteStore};
 use thalamus_high_water::restore_install::{apply, VerifyError};
@@ -63,9 +61,9 @@ const AGENT_DATA_MIGRATIONS: &[Migration] = &[Migration {
     ),
 }];
 
-pub(crate) const LEGACY_LEDGER: &str = "harness_ledger";
+pub const LEGACY_LEDGER: &str = "harness_ledger";
 
-pub(crate) const CHAINS: [(&str, &[Migration]); 14] = [
+pub const CHAINS: [(&str, &[Migration]); 14] = [
     (
         thalamus_high_water::NAMESPACE,
         thalamus_high_water::MIGRATIONS,
@@ -91,7 +89,7 @@ pub(crate) const CHAINS: [(&str, &[Migration]); 14] = [
     ("thalamus_held_steps", HELD_STEP_MIGRATIONS),
 ];
 
-pub(crate) fn migrate(store: &SqliteStore) -> Result<(), VerifyError> {
+pub fn migrate(store: &SqliteStore) -> Result<(), VerifyError> {
     for (namespace, migrations) in CHAINS {
         apply(store, namespace, migrations)?;
     }
@@ -99,11 +97,11 @@ pub(crate) fn migrate(store: &SqliteStore) -> Result<(), VerifyError> {
 }
 
 /// An upgraded store keeps these records, including when `move-sessions` reads it.
-pub(crate) use squash_point::CHAINS as OLD_CHAINS;
+pub use squash_point::CHAINS as OLD_CHAINS;
 
 /// Check just the retired chains the squash replaces. New chain versions are checked by
 /// the regular compatibility check, and a partial new set can finish after an interruption.
-pub(crate) fn check_floor(recorded: impl Fn(&str) -> Option<u64>) -> Result<(), String> {
+pub fn check_floor(recorded: impl Fn(&str) -> Option<u64>) -> Result<(), String> {
     if OLD_CHAINS.iter().all(|(name, _)| recorded(name).is_none()) {
         return Ok(());
     }
@@ -126,7 +124,7 @@ pub(crate) fn check_floor(recorded: impl Fn(&str) -> Option<u64>) -> Result<(), 
     ))
 }
 
-pub(crate) fn migrate_main(store: &SqliteStore) -> Result<(), crate::Error> {
+pub fn migrate_main(store: &SqliteStore) -> Result<(), crate::Error> {
     migrate(store).map_err(|err| match err {
         VerifyError::Ahead {
             namespace,

@@ -27,13 +27,13 @@ use cortexkit_role_llm_runner::{
 const PROMOTION_UNCONFIRMED: &str = "promotion_unconfirmed";
 
 #[derive(Debug)]
-pub(crate) enum SteerReply {
+pub enum SteerReply {
     NoAnswer,
     WithoutText,
     WithText,
 }
 
-pub(crate) enum PromotionEvidence {
+pub enum PromotionEvidence {
     Ready,
     Triggered,
     Answered,
@@ -42,7 +42,7 @@ pub(crate) enum PromotionEvidence {
 
 /// A stored Pi user entry that will start a new turn without sending its words again.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct PiResume {
+pub struct PiResume {
     pub mid: String,
     pub trigger: String,
 }
@@ -57,7 +57,7 @@ enum Found {
 
 impl Runner {
     /// Authorize only the hidden command reserved for this session's pending turn.
-    pub(crate) async fn pi_promotion_trigger_pending(
+    pub async fn pi_promotion_trigger_pending(
         &self,
         reference: &str,
         trigger: &str,
@@ -102,17 +102,14 @@ impl Runner {
         })
     }
 
-    pub(crate) fn pending_pi_promotion(
+    pub fn pending_pi_promotion(
         &self,
         reference: &str,
     ) -> Result<Option<(String, PiResume)>, Error> {
         self.pi_promotion_for(reference, false)
     }
 
-    pub(crate) fn live_pi_promotion(
-        &self,
-        reference: &str,
-    ) -> Result<Option<(String, PiResume)>, Error> {
+    pub fn live_pi_promotion(&self, reference: &str) -> Result<Option<(String, PiResume)>, Error> {
         self.pi_promotion_for(reference, true)
     }
 
@@ -325,7 +322,7 @@ impl Runner {
     /// The extension asked for the new turn's first request, and the journal holds
     /// its hidden trigger after the promoted user entry. The receipt belongs to this
     /// turn, not to the turn that originally wrote the user entry.
-    pub(crate) async fn confirm_pi_promotion_step(&self, reference: &str) -> Result<(), Error> {
+    pub async fn confirm_pi_promotion_step(&self, reference: &str) -> Result<(), Error> {
         let Some((run_id, resume)) = self.pending_pi_promotion(reference)? else {
             return Ok(());
         };

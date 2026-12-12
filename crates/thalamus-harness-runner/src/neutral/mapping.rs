@@ -45,7 +45,7 @@ pub fn map_numbered_rows<R: Borrow<Value>>(
 }
 
 /// The lowest and highest numbers of `entry`'s parts, when any is numbered.
-pub(crate) fn tagged(entry: &Entry) -> Option<(u64, u64)> {
+pub fn tagged(entry: &Entry) -> Option<(u64, u64)> {
     let mut tags = entry.parts.iter().filter_map(|part| part.tag);
     let first = tags.next()?;
     Some(tags.fold((first, first), |(low, high), tag| {
@@ -54,7 +54,7 @@ pub(crate) fn tagged(entry: &Entry) -> Option<(u64, u64)> {
 }
 
 /// The host-side keys used to collect live and imported mapping facts.
-pub(crate) struct RowFacts<'a>(pub(crate) &'a [&'a Value]);
+pub struct RowFacts<'a>(pub(crate) &'a [&'a Value]);
 
 impl<'a> RowFacts<'a> {
     pub(crate) fn mids(&self) -> impl Iterator<Item = &'a str> + '_ {

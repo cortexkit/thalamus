@@ -48,7 +48,7 @@ pub(crate) struct ReadRetries {
     /// The first wait, shorter in tests.
     first: Mutex<Duration>,
     /// For tests: how many attempts ran.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     pub(crate) attempts: AtomicU64,
 }
 
@@ -61,7 +61,7 @@ impl Default for ReadRetries {
             causes: Mutex::default(),
             mismatched: Mutex::default(),
             first: Mutex::new(Duration::from_millis(super::READ_FAILED_RETRY_MS)),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-seams"))]
             attempts: AtomicU64::new(0),
         }
     }
@@ -111,7 +111,7 @@ impl ReadRetries {
     }
 
     /// Make the first wait `first`, for tests that can't wait the real one.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     pub(crate) fn set_first_wait(&self, first: Duration) {
         *self.first.lock().unwrap() = first;
     }
@@ -254,7 +254,7 @@ async fn retry_series(runner: Weak<Runner>, session_ref: String, series: u64, fi
         let Some(params) = runner.read_retries.current(&session_ref, series) else {
             return;
         };
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         runner.read_retries.attempts.fetch_add(1, Ordering::Relaxed);
         match runner.retry_read(&session_ref, &params).await {
             Ok(()) => {

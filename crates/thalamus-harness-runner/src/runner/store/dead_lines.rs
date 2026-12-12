@@ -37,7 +37,7 @@ use std::collections::BTreeSet;
 
 /// Rows one write deletes at most, so a session writing meanwhile waits for one short
 /// write at most.
-pub(crate) const BATCH: usize = 5_000;
+pub const BATCH: usize = 5_000;
 
 /// The tables holding a line's per-entry rows, each with its primary key columns after
 /// `session_ref, lineage`, in the order step 2 empties them. Entries go last, so a line
@@ -75,7 +75,7 @@ const DEAD: &str = concat!(
 );
 
 /// The dead lines in `conn`, by session, of every session or only of `session`.
-pub(crate) fn dead_lines(
+pub fn dead_lines(
     conn: &rusqlite::Connection,
     session: Option<&str>,
 ) -> rusqlite::Result<Vec<(String, String)>> {
@@ -93,7 +93,7 @@ pub(crate) fn dead_lines(
 
 /// How many rows deleting line `lineage` of `session` removes: its window row, its
 /// per-entry rows and its catalog row.
-pub(crate) fn line_rows(
+pub fn line_rows(
     conn: &rusqlite::Connection,
     session: &str,
     lineage: &str,
@@ -146,7 +146,7 @@ fn still_dead(tx: &Transaction<'_>, session: &str, lineage: &str) -> rusqlite::R
 
 /// Where one line's delete stands: which of its three steps the next write makes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Phase {
+pub enum Phase {
     /// Step 1: the window row.
     Window,
     /// Step 2: the per-entry rows, at most a batch per write.
@@ -159,7 +159,7 @@ pub(crate) enum Phase {
 
 /// What one write of a delete did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Step {
+pub enum Step {
     /// It deleted this many rows; the delete has more writes to make.
     More(u64),
     /// It deleted the line's catalog row (and this many rows in all): the line is gone.
@@ -172,7 +172,7 @@ pub(crate) enum Step {
 /// The delete of one dead line, made one write at a time by [`LineDelete::step`], so a
 /// caller can pause between writes or stop after any of them.
 #[derive(Clone, Debug)]
-pub(crate) struct LineDelete {
+pub struct LineDelete {
     pub session_ref: String,
     pub lineage: String,
     pub phase: Phase,
@@ -184,7 +184,7 @@ pub(crate) struct LineDelete {
 }
 
 impl LineDelete {
-    pub(crate) fn new(session_ref: &str, lineage: &str) -> Self {
+    pub fn new(session_ref: &str, lineage: &str) -> Self {
         Self {
             session_ref: session_ref.to_owned(),
             lineage: lineage.to_owned(),
@@ -197,11 +197,11 @@ impl LineDelete {
 
     /// Make the delete's next write, deleting at most `batch` rows. Each write first
     /// checks that the line is still dead and changes nothing when it isn't.
-    pub(crate) fn step(&mut self, store: &Store, batch: usize) -> Result<Step, Error> {
+    pub fn step(&mut self, store: &Store, batch: usize) -> Result<Step, Error> {
         let (session, lineage, phase) =
             (self.session_ref.as_str(), self.lineage.as_str(), self.phase);
         let limit = batch.max(1) as u64;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         store.lines_changed.count_query();
         let started = std::time::Instant::now();
         let outcome = store.write(session, |tx| {
@@ -318,7 +318,7 @@ pub(crate) struct Changed {
     running: std::sync::atomic::AtomicBool,
     /// Store reads and writes the dead-line code made, for tests that check an idle
     /// task makes none.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     queries: AtomicU64,
 }
 
@@ -352,11 +352,11 @@ impl Changed {
             Some(Running(self))
         }
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     pub(crate) fn count_query(&self) {
         self.queries.fetch_add(1, Ordering::SeqCst);
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     pub(crate) fn queries(&self) -> u64 {
         self.queries.load(Ordering::SeqCst)
     }
@@ -374,7 +374,7 @@ impl Drop for Running<'_> {
 impl Store {
     /// The dead lines of `session_ref`.
     pub(crate) fn dead_lines_of(&self, session_ref: &str) -> Result<Vec<String>, Error> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         self.lines_changed.count_query();
         Ok(self
             .db
@@ -386,7 +386,7 @@ impl Store {
     /// Raise every session that has a dead line ([`Changed`]), for the pass at start.
     /// Answers how many were raised.
     pub(crate) fn raise_sessions_with_dead_lines(&self) -> Result<usize, Error> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         self.lines_changed.count_query();
         let sessions: BTreeSet<String> = self
             .db
@@ -401,6 +401,6 @@ impl Store {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 #[path = "dead_lines_tests.rs"]
-pub(crate) mod tests;
+pub mod tests;

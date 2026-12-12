@@ -1,6 +1,6 @@
 // The highest recorded versions in a full start of d298bf681. Build fed625f31, the
 // release that placed this chain set, records the same versions, so the refusal names it.
-pub(crate) const CHAINS: [(&str, u64); 59] = [
+pub const CHAINS: [(&str, u64); 59] = [
     ("harness_delivery_handed", 1),
     ("harness_delivery_landed_text", 1),
     ("harness_delivery_message", 1),

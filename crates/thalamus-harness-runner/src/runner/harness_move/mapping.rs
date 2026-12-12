@@ -6,13 +6,13 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
-pub(super) struct Source {
+pub struct Source {
     pub mid: String,
     pub ordinal: u64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(super) enum Role {
+pub enum Role {
     User,
     Assistant,
 }
@@ -27,7 +27,7 @@ impl Role {
 }
 
 #[derive(Debug)]
-pub(super) struct Entry {
+pub struct Entry {
     /// `None` for a tool-results entry belonging to the preceding assistant entry.
     pub source: Option<Source>,
     pub role: Role,
@@ -48,7 +48,7 @@ impl Entry {
     }
 }
 
-pub(super) enum Row {
+pub enum Row {
     Entry(Entry),
     NoEntry { source: Source, merged: bool },
     FlushDeferred,
@@ -56,7 +56,7 @@ pub(super) enum Row {
 
 /// A pending user entry can absorb the next user message. Only that entry's body
 /// survives between pushes; intervening discarded rows carry ids and ordinals only.
-pub(super) struct Mapping {
+pub struct Mapping {
     user: Option<Entry>,
     user_bytes: usize,
     line_limit: usize,

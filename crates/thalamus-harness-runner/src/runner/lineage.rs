@@ -8,7 +8,7 @@ use super::window::unreadable;
 
 /// A session's history line id for its `generation`th line. A line is the runner's own
 /// key for the stored entries of one history version; ids never repeat for a session.
-pub(super) fn lineage_id(session_ref: &str, generation: u64) -> String {
+pub fn lineage_id(session_ref: &str, generation: u64) -> String {
     use sha2::{Digest, Sha256};
     let digest = Sha256::digest(format!("{session_ref}:lineage:{generation}"));
     let hex: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
@@ -23,14 +23,14 @@ pub(super) enum LineMove {
     Restore,
     /// Any other move, which leaves the session's compaction state as it is. Only tests
     /// move a line this way today.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     Plain,
 }
 
 /// What the host's server says about an undo's candidate cut: the driver answers from the
 /// server's API, a test from its fixture. See [`Runner::undo_in_place`].
 #[async_trait::async_trait]
-pub(crate) trait UndoWitness: Send + Sync {
+pub trait UndoWitness: Send + Sync {
     /// Whether the server still holds message `mid`.
     async fn holds(&self, mid: &str) -> Result<bool, String>;
     /// The ids the server lists right after the survivor in its newest-first order, that
@@ -41,7 +41,7 @@ pub(crate) trait UndoWitness: Send + Sync {
 
 /// How [`Runner::undo_in_place`] dealt with an undo.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Undo {
+pub enum Undo {
     /// The removed entries were cut from the end of the session's history line.
     Cut,
     /// The line changed while the cut was being checked: a later pass tries again.
@@ -70,7 +70,7 @@ impl Runner {
     /// survivor still there, and every host message the runner numbered from the lowest
     /// of those stored messages up to the cut (from the first, when the host's page runs
     /// to the session's start) must be among them. Anything else is [`Undo::Copy`].
-    pub(crate) async fn undo_in_place(
+    pub async fn undo_in_place(
         &self,
         session_ref: &str,
         survivor: Option<&str>,
@@ -217,10 +217,10 @@ enum Survivors {
 
 /// A host's rewrite of a session's history after its first `count` entries, taken in
 /// with the messages that follow ([`Runner::replace_after_prefix`]).
-pub(super) struct PrefixRewrite {
-    pub(super) count: usize,
+pub struct PrefixRewrite {
+    pub count: usize,
     /// The id each message was stored under before the host's ids changed, by its id now.
-    pub(super) earlier_ids: std::collections::BTreeMap<String, String>,
+    pub earlier_ids: std::collections::BTreeMap<String, String>,
 }
 
 /// How a host's rewrite keeps the current line's first `count` entries. Those kept
@@ -322,7 +322,7 @@ impl PrefixPlan {
 /// The steps of [`Runner::replace_after_prefix`]'s one write, after each of which a test
 /// can interrupt it ([`rewrite_step`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub(crate) enum RewriteStep {
+pub enum RewriteStep {
     /// The prefix is kept, by a cut in place or a move to a new line.
     Moved,
     /// Steps counted under their earlier ids were marked counted under their ids now.
@@ -335,21 +335,19 @@ pub(crate) enum RewriteStep {
 
 /// For tests: rewrites to interrupt, by session and step. An interrupted write fails
 /// there, as a module stopped mid-write does, and its transaction commits nothing.
-#[cfg(test)]
-pub(crate) static INTERRUPT_REWRITE: std::sync::Mutex<
-    std::collections::BTreeSet<(String, RewriteStep)>,
-> = std::sync::Mutex::new(std::collections::BTreeSet::new());
+#[cfg(any(test, feature = "test-seams"))]
+pub static INTERRUPT_REWRITE: std::sync::Mutex<std::collections::BTreeSet<(String, RewriteStep)>> =
+    std::sync::Mutex::new(std::collections::BTreeSet::new());
 
 /// For tests: how many times each session's rewrite reached each step.
-#[cfg(test)]
-pub(crate) static REWRITE_STEPS: std::sync::Mutex<
-    std::collections::BTreeMap<(String, RewriteStep), u64>,
-> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+#[cfg(any(test, feature = "test-seams"))]
+pub static REWRITE_STEPS: std::sync::Mutex<std::collections::BTreeMap<(String, RewriteStep), u64>> =
+    std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// A rewrite's write reached `step`: a test may stop it there.
 pub(super) fn rewrite_step(session_ref: &str, step: RewriteStep) -> rusqlite::Result<()> {
     let _ = (session_ref, step);
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     {
         let key = (session_ref.to_owned(), step);
         *REWRITE_STEPS
@@ -377,7 +375,13 @@ const INTERRUPTED: &str = "rewrite interrupted after";
 /// ([`rewrite_step`]): the module counts as stopped there, as by a crash, so nothing
 /// records the failure. Never in a build that isn't a test.
 pub(super) fn rewrite_interrupted(detail: &str) -> bool {
-    cfg!(test) && detail.contains(INTERRUPTED)
+    #[cfg(any(test, feature = "test-seams"))]
+    return crate::test_seams::on() && detail.contains(INTERRUPTED);
+    #[cfg(not(any(test, feature = "test-seams")))]
+    {
+        let _ = (detail, INTERRUPTED);
+        false
+    }
 }
 
 /// A session's move to a new history line holding only the messages that survived a
@@ -560,7 +564,7 @@ impl Runner {
     /// a reader's pages and cursors from before the removal expire and a removed message's
     /// number is unknown until a new message takes it. Messages newer than the survivors
     /// are stored afterwards by the usual intake.
-    pub(crate) async fn keep_surviving_history(
+    pub async fn keep_surviving_history(
         &self,
         session_ref: &str,
         rows: Vec<Value>,
@@ -574,8 +578,8 @@ impl Runner {
     /// reference for a cut in place; unlike [`Self::replace_after_prefix`], it stores no
     /// replacement messages. Bodies are read back with their indexed ids, so entries
     /// whose bodies name no id keep the ids the runner stored them under.
-    #[cfg(test)]
-    pub(crate) async fn keep_surviving_prefix(
+    #[cfg(any(test, feature = "test-seams"))]
+    pub async fn keep_surviving_prefix(
         &self,
         session_ref: &str,
         count: usize,
@@ -596,7 +600,7 @@ impl Runner {
     /// again keeps the run its removed entry had, and a model step counted under its
     /// earlier id isn't counted again. `read_at` is where the hand-outs of calls stood when
     /// the host began reading the rows ([`Self::batch_read_at`]).
-    pub(crate) async fn replace_after_prefix(
+    pub async fn replace_after_prefix(
         &self,
         session_ref: &str,
         count: usize,

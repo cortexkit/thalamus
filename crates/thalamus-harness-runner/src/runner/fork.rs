@@ -37,12 +37,12 @@ use cortexkit_role_llm_runner::fork_answer::{
 };
 use cortexkit_role_llm_runner::usage::RunUsage;
 
-pub(crate) mod effort;
+pub mod effort;
 pub(crate) mod keys;
-pub(crate) mod state;
-pub(crate) mod tools;
+pub mod state;
+pub mod tools;
 
-pub(crate) use state::{Flight, Forks, FormerBase};
+pub use state::{Flight, Forks, FormerBase};
 
 /// The three operations the `fork_answer` group serves.
 pub(crate) const OPS: &[&str] = &[
@@ -54,7 +54,7 @@ pub(crate) const OPS: &[&str] = &[
 /// How long a fork lives without a question, in seconds (`role.describe.fork_idle_s`).
 /// The provider's prompt cache that makes a fork cheap keeps the head's request for
 /// minutes, so a fork left alone longer than this has lost what it was for.
-pub(crate) const FORK_IDLE_S: u64 = 600;
+pub const FORK_IDLE_S: u64 = 600;
 
 /// How long a fork's records are kept after it ends or expires: its stored answers
 /// replay for at least an hour (`fork_answer.replay`).
@@ -62,22 +62,22 @@ const ANSWERS_KEPT_MS: u64 = 3_600_000;
 
 /// The longest a fork's question waits for its answer before the attempt is stopped and
 /// answered `model_error`.
-pub(crate) const ASK_LIMIT: std::time::Duration = std::time::Duration::from_secs(600);
+pub const ASK_LIMIT: std::time::Duration = std::time::Duration::from_secs(600);
 
 /// The step refusal of a second model request in one ask: OpenCode carrying on after a
 /// tool call, which a fork never runs.
-pub(crate) const STEP_LIMIT: &str = "fork_step_limit";
+pub const STEP_LIMIT: &str = "fork_step_limit";
 
 /// Why a fork's tool call never runs, as the plugin's tool route answers it.
-pub(crate) const TOOL_CALL_REFUSED: &str = "tool_call_refused";
+pub const TOOL_CALL_REFUSED: &str = "tool_call_refused";
 
 /// The refusal of a model request in a fork's session while no question is asked there.
-pub(crate) const NOT_ASKING: &str = "fork_not_asking";
+pub const NOT_ASKING: &str = "fork_not_asking";
 
 /// The refusals of a fork's model request an ask answers as they are. Any other refusal
 /// is the plugin failing on its own, before any model call, which the ask answers
 /// `model_error`.
-pub(crate) const REFUSALS: &[&str] = &[
+pub const REFUSALS: &[&str] = &[
     errors::FORK_BASE_UNAVAILABLE,
     errors::FORK_ACCOUNT_HELD,
     errors::FORK_ACCOUNT_BLOCKED,
@@ -93,7 +93,7 @@ const HELD_CODES: &[&str] = &[
 /// The head's account a fork is pinned to: the one routing admitted last for the head's
 /// session, on the route of the head's served request.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub(crate) struct FrozenAccount {
+pub struct FrozenAccount {
     pub account_id: String,
     pub credential_id: String,
     pub provider: String,
@@ -104,7 +104,7 @@ pub(crate) struct FrozenAccount {
 
 /// A prepared fork, as stored.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct ForkRecord {
+pub struct ForkRecord {
     pub fork_id: String,
     /// The head's runner reference.
     pub session_ref: String,
@@ -177,7 +177,7 @@ impl ForkRecord {
 
 /// One attempt of an ask that was in flight, as stored while it is.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub(crate) struct FlightRecord {
+pub struct FlightRecord {
     pub attempt: u64,
     pub run_id: String,
     /// The question's message in the fork's child session.
@@ -192,11 +192,11 @@ pub(crate) struct FlightRecord {
     pub effort_change: Option<effort::Change>,
     /// Grants are saved before the host is allowed to send a request.
     #[serde(default, skip_serializing_if = "is_zero")]
-    steps: u64,
+    pub steps: u64,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    reports: BTreeMap<u64, tools::StepReport>,
+    pub reports: BTreeMap<u64, tools::StepReport>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    calls: BTreeMap<String, tools::CallRoute>,
+    pub calls: BTreeMap<String, tools::CallRoute>,
 }
 
 fn is_zero(value: &u64) -> bool {
@@ -204,7 +204,7 @@ fn is_zero(value: &u64) -> bool {
 }
 
 impl FlightRecord {
-    fn usage(&self) -> RunUsage {
+    pub fn usage(&self) -> RunUsage {
         let mut usage = RunUsage::new();
         for report in self.reports.values() {
             usage.record_step(&report.provider, &report.model, None, report.usage.into());
@@ -217,7 +217,7 @@ impl FlightRecord {
 /// one is stored, and the attempt in flight while one is. Refusals are never stored, but
 /// the attempts they took are counted.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct AskRecord {
+pub struct AskRecord {
     pub question: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<ForkEffort>,
@@ -266,11 +266,11 @@ fn unknown_fork() -> Refusal {
     )
 }
 
-pub(crate) fn base_unavailable(message: &str) -> Refusal {
+pub fn base_unavailable(message: &str) -> Refusal {
     Refusal::new(errors::FORK_BASE_UNAVAILABLE, message, None)
 }
 
-pub(crate) fn unsupported() -> Refusal {
+pub fn unsupported() -> Refusal {
     Refusal::new(
         errors::FORK_UNSUPPORTED,
         "this session's host serves no forks",
@@ -353,7 +353,7 @@ fn row_text(row: &Value, until: Option<usize>) -> String {
 /// What an ask's turn in the fork's session came to: the answer, the child session's
 /// messages that join the fork's branch, and whether the answer ends the fork.
 #[derive(Debug, PartialEq)]
-pub(crate) struct Decided {
+pub struct Decided {
     pub reply: ForkAskReply,
     pub kept: Vec<String>,
     pub ends: bool,
@@ -366,7 +366,7 @@ pub(crate) struct Decided {
 
 /// How a fork's one model request ended, as its host saw it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ReplyFinish {
+pub enum ReplyFinish {
     /// The model finished its answer.
     EndTurn,
     /// The provider cut the answer at its output limit.
@@ -384,7 +384,7 @@ pub(crate) enum ReplyFinish {
 /// turns it into the stored answer, so the rules for the branch and the fork's end are
 /// the same on every host.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct ForkReply {
+pub struct ForkReply {
     pub text: String,
     pub effort_applied: Option<ForkEffort>,
     pub finish: ReplyFinish,
@@ -399,7 +399,7 @@ pub(crate) struct ForkReply {
 
 impl ForkReply {
     /// A request that came to nothing usable: no text, and the usage it reported.
-    pub(crate) fn failed(usage: RunUsage) -> Self {
+    pub fn failed(usage: RunUsage) -> Self {
         Self {
             text: String::new(),
             effort_applied: None,
@@ -416,7 +416,7 @@ impl ForkReply {
 /// and ends the fork; a failed request answers `model_error` with no text, and neither
 /// the question nor a partial answer joins the branch; any other reply answers its text,
 /// `max_tokens` when the provider cut it at its output limit.
-pub(crate) fn decide_reply(question: &str, reply: ForkReply) -> Decided {
+pub fn decide_reply(question: &str, reply: ForkReply) -> Decided {
     let kept = || {
         let mut kept = vec![question.to_owned()];
         kept.extend(reply.messages.iter().cloned());
@@ -446,7 +446,7 @@ pub(crate) fn decide_reply(question: &str, reply: ForkReply) -> Decided {
 
 /// Decide an ask from the rows the fork's session stored after its question
 /// (`question_mid`), oldest first, by [`rows_reply`] and [`decide_reply`].
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 pub(crate) fn decide(question_mid: &str, rows: &[Value]) -> Decided {
     decide_reply(question_mid, rows_reply(rows))
 }
@@ -455,14 +455,14 @@ pub(crate) fn decide(question_mid: &str, rows: &[Value]) -> Decided {
 /// oldest first. Every finished model step adds its usage. The first reply holding a
 /// tool call is the answer, up to the call; otherwise the last reply is, when it
 /// completed without an error; anything else failed.
-pub(crate) fn rows_reply(rows: &[Value]) -> ForkReply {
+pub fn rows_reply(rows: &[Value]) -> ForkReply {
     rows_reply_inner(rows, None)
 }
 
 /// Interpret a tool-enabled OpenCode turn using the runner's granted request count.
 /// Its loop can store an error for the refused continuation; that row made no request
 /// and cannot replace reply eight as the answer, or contribute spend to the ask.
-pub(crate) fn rows_reply_for_steps(rows: &[Value], steps: u64) -> ForkReply {
+pub fn rows_reply_for_steps(rows: &[Value], steps: u64) -> ForkReply {
     rows_reply_inner(rows, Some(steps))
 }
 
@@ -551,7 +551,7 @@ fn rows_reply_inner(rows: &[Value], granted: Option<u64>) -> ForkReply {
 /// head runs in. Everything else about a fork (its records, admission, claims, ask records,
 /// idle clock, retention and refusals) is the same on every host.
 #[async_trait::async_trait]
-pub(crate) trait ForkHost: Send + Sync {
+pub trait ForkHost: Send + Sync {
     /// The questions this host's forks are asking now, and the forks' clock.
     fn forks(&self) -> &Arc<Forks>;
 
@@ -647,17 +647,17 @@ pub(crate) trait ForkHost: Send + Sync {
 }
 
 impl Runner {
-    pub(crate) fn fork_store(&self) -> &Store {
+    pub fn fork_store(&self) -> &Store {
         &self.store
     }
 
     /// The host serving forks on sessions of `harness`, if it serves any.
-    fn fork_host(&self, harness: &str) -> Option<&dyn ForkHost> {
+    pub fn fork_host(&self, harness: &str) -> Option<&dyn ForkHost> {
         self.hosts.get(harness).and_then(|host| host.fork_host())
     }
 
     /// The host serving `fork`, by the session its records name.
-    fn fork_host_of(&self, fork: &ForkRecord) -> Option<&dyn ForkHost> {
+    pub fn fork_host_of(&self, fork: &ForkRecord) -> Option<&dyn ForkHost> {
         let harness = if pi::is_fork_session(&fork.child) {
             crate::runner::host::PI
         } else if claude_code::is_fork_session(&fork.child) {
@@ -671,7 +671,7 @@ impl Runner {
     /// The fork's earlier questions and their answers, oldest first: the asks its branch
     /// lists, each with its stored answer. For a host that keeps no messages of its own for
     /// a fork, which lists its asks by their ids.
-    pub(crate) fn fork_branch(&self, fork: &ForkRecord) -> Vec<(String, String)> {
+    pub fn fork_branch(&self, fork: &ForkRecord) -> Vec<(String, String)> {
         let asks: std::collections::HashMap<String, AskRecord> = self
             .store
             .read(&fork.session_ref, |tx| tx.fork_asks(&fork.fork_id))
@@ -709,8 +709,8 @@ impl Runner {
     /// [`Self::fork_dispatch`] for an in-process test of a host whose harness doesn't
     /// declare the `fork_answer` capability group yet (Pi), so that the runner's dispatch
     /// never routes its fork operations here.
-    #[cfg(test)]
-    pub(crate) async fn fork_call_for_test(
+    #[cfg(any(test, feature = "test-seams"))]
+    pub async fn fork_call_for_test(
         &self,
         binding: &Binding,
         method: &str,
@@ -723,12 +723,12 @@ impl Runner {
 /// Whether a fork's own session `session` is billed by the payer rows its host writes
 /// alone, with no session on any server for Astrocyte to read: a Pi or Claude Code fork's.
 /// The billing roots file never lists one.
-pub(crate) fn billed_by_rows(session: &str) -> bool {
+pub fn billed_by_rows(session: &str) -> bool {
     pi::is_fork_session(session) || claude_code::is_fork_session(session)
 }
 
 /// One fork model request its host bills itself, as its `fork_answer` payer row states it.
-pub(crate) struct ForkBill<'a> {
+pub struct ForkBill<'a> {
     /// The head's harness, as the payer store names it.
     pub harness: &'a str,
     /// The attempt's run id, which names the row.
@@ -749,7 +749,7 @@ pub(crate) struct ForkBill<'a> {
 /// The payer row of a fork's model request under the fork's own session: `fork_answer`,
 /// row-less (no transcript row stands for the request, so the row carries the usage its
 /// answer reported for its model).
-pub(crate) fn fork_answer_row(fork: &ForkRecord, bill: ForkBill<'_>) -> crate::payer::report::Row {
+pub fn fork_answer_row(fork: &ForkRecord, bill: ForkBill<'_>) -> crate::payer::report::Row {
     use crate::payer::report::{kinds, ModelUsage, Report, Row};
     let report = Report {
         attempt_id: bill.run_id.to_owned(),
@@ -781,14 +781,14 @@ pub(crate) fn fork_answer_row(fork: &ForkRecord, bill: ForkBill<'_>) -> crate::p
     Row::row_less(&report, bill.harness, &fork.child, kinds::FORK_ANSWER)
 }
 
-pub(crate) mod claude_code;
-pub(crate) mod opencode2;
+pub mod claude_code;
+pub mod opencode2;
 mod ops_impl;
-pub(crate) mod pi;
+pub mod pi;
 mod reconcile;
 pub(super) use reconcile::BaseReconciliation;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 pub(crate) mod stand_in;
 #[cfg(test)]
 mod tests;

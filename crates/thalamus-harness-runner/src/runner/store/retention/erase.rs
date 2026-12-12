@@ -66,7 +66,7 @@ impl Tx<'_> {
         Ok(())
     }
 
-    pub(in crate::runner) fn content_erase_pending(&self) -> rusqlite::Result<bool> {
+    pub fn content_erase_pending(&self) -> rusqlite::Result<bool> {
         self.tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM harness_runner_retirement_erase WHERE session_ref=?1)",
             [self.session_ref],
@@ -76,7 +76,7 @@ impl Tx<'_> {
 
     /// Delete at most one batch across all tables. A committed deletion is its own
     /// progress marker; the cursor only avoids revisiting tables already drained.
-    pub(in crate::runner) fn erase_content_step(&self) -> rusqlite::Result<bool> {
+    pub fn erase_content_step(&self) -> rusqlite::Result<bool> {
         let Some(next) = self
             .tx
             .query_row(
@@ -153,7 +153,7 @@ fn delete_batch(
 
 /// Open-time replay and restore-install finish before any active runner sees the
 /// copy. Each step still commits separately, so a failed open leaves durable progress.
-pub(crate) fn resume(store: &SqliteStore) -> Result<(), StoreError> {
+pub fn resume(store: &SqliteStore) -> Result<(), StoreError> {
     loop {
         let session = store.with_read(|conn| {
             if !has_worklist(conn)? {

@@ -8,7 +8,7 @@
 //! is opened the way every host database is ([`crate::host_db`]): read-only, never
 //! written, and never given an index of its own, so each page is read in OpenCode's own
 //! order through its `(session_id, type, seq)` index.
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// How many assistant rows one page reads. Each page is one short read of OpenCode's
 /// database; a long session is scanned a page per sweep.
@@ -16,9 +16,7 @@ pub(crate) const PAGE_ROWS: i64 = 2_000;
 
 /// The database of the OpenCode 2 server whose state folder is `server` (the folder a
 /// session's content locator names).
-pub(crate) fn database(server: &str) -> PathBuf {
-    Path::new(server).join("data/opencode/opencode.db")
-}
+pub(crate) use thalamus_harness_runner::agent_streams::sources::opencode2_database as database;
 
 // Crate split compatibility: use the runner scan result when OpenCode 2 is a crate.
 pub(crate) use crate::runner::store::media_backfill::Page;

@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 /// its content digest and, when it counts for a tag number, its kind in the tag
 /// contract's terms (`assistant_text`, `tool_result_text`, ...).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct StoredPart {
+pub struct StoredPart {
     pub part: String,
     pub digest: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -20,7 +20,7 @@ pub(crate) struct StoredPart {
 /// One byte-backed media payload of a message, as the media index records it: where it
 /// sits in the stored message (an SQLite JSON path), its type, decoded size and SHA-256.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct MediaPart {
+pub struct MediaPart {
     pub path: String,
     pub mime: String,
     pub size: u64,

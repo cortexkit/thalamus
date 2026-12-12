@@ -11,156 +11,141 @@
 //!
 //! What it declares is exactly what [`describe`] lists. A request for anything else is
 //! refused with the contract's own code, and a refusal writes nothing.
-mod attachments;
-mod billing;
-mod cache_policy;
-pub(crate) use cache_policy::claude_code_marker_ttl_ms;
-pub(crate) mod effort_catalog;
-pub(crate) use crate::neutral::rides::ThinkingMode;
-pub(crate) mod compaction;
+pub mod attachments;
+pub mod billing;
+pub mod cache_policy;
+pub use cache_policy::claude_code_marker_ttl_ms;
+pub mod effort_catalog;
+pub use crate::neutral::rides::ThinkingMode;
+pub mod compaction;
 mod send_clock;
 // Test-only crash points for the conformance kit; see the module's doc.
 mod admission;
-mod agent_data;
-pub(crate) mod call_identity;
+pub mod agent_data;
+pub mod call_identity;
 mod call_records;
 pub(crate) use call_records::NewCall;
 #[cfg(feature = "runner-crash-hooks")]
 pub(crate) mod crash_hook;
-mod cut_steps;
-pub(crate) mod daemon_upgrade;
-#[cfg(test)]
-#[path = "runner/daemon_upgrade_tests.rs"]
-pub(crate) mod daemon_upgrade_tests;
-mod delivery;
-pub(crate) mod descriptor;
+pub mod cut_steps;
+pub mod daemon_upgrade;
+pub mod delivery;
+pub mod descriptor;
 mod directives;
 mod dispatched_calls;
 mod event_publish;
-mod events;
+pub mod events;
 pub mod export;
 mod forget_sessions;
-pub(crate) mod harness_move;
-pub(crate) mod import;
-pub(crate) mod shutdown_tools;
+pub mod harness_move;
+pub mod import;
+pub mod shutdown_tools;
 // Fork answers on hosts that declare the llm-runner `fork_answer` capability.
-pub(crate) mod answers;
+pub mod answers;
 mod deferred_interrupts;
-pub(crate) mod fork;
+pub mod fork;
 mod head_selection;
-pub(crate) mod held_ends;
+pub mod held_ends;
 mod history;
 mod hook_times;
 pub mod host;
 pub(crate) mod host_drain;
-pub(crate) mod host_journal;
-mod host_parts;
-pub(crate) mod host_retry;
+pub mod host_journal;
+pub mod host_parts;
+pub mod host_retry;
 mod host_wait;
-mod io_phase;
+pub mod io_phase;
 mod lifecycle;
-mod lineage;
-pub(crate) mod media;
-pub(crate) mod media_limits;
-pub(crate) mod move_hosts;
+pub mod lineage;
+pub mod media;
+pub mod media_limits;
+pub mod move_hosts;
 mod notices;
-pub(crate) mod outbox;
+pub mod outbox;
 mod output_refs;
 pub mod pi_attach;
-pub(crate) mod pi_replay;
+pub mod pi_replay;
 pub mod plan;
-pub(crate) mod plan_notes;
-mod plan_view;
-pub(crate) mod promote;
+pub mod plan_notes;
+pub mod plan_view;
+pub mod promote;
 pub(crate) mod provisional_reply;
-pub(crate) mod read;
-mod reattach_evidence;
+pub mod read;
+pub mod reattach_evidence;
 mod record_patch;
-mod recovery;
+pub mod recovery;
 mod restart;
-#[cfg(test)]
-pub(crate) use restart::{RestartOfferGate, RESTART_OFFER_GATES};
+#[cfg(any(test, feature = "test-seams"))]
+pub use restart::{RestartOfferGate, RESTART_OFFER_GATES};
 mod tool_discovery;
 /// Whether restart recovery parks a session whose relaunch got `reply` instead of
 /// retrying it, for host tests that check a refusal is final.
-#[cfg(test)]
-pub(crate) fn recovery_refusal_is_permanent(reply: &serde_json::Value) -> bool {
+#[cfg(any(test, feature = "test-seams"))]
+pub fn recovery_refusal_is_permanent(reply: &serde_json::Value) -> bool {
     recovery::Failure::refusal(reply).permanent
 }
-mod recovery_reads;
-pub(crate) mod request_rides;
-pub(crate) mod restored;
-pub(crate) mod retention;
+pub mod recovery_reads;
+pub mod request_rides;
+pub mod restored;
+pub mod retention;
 mod rich_ui;
-mod routing;
-pub(crate) mod run_params;
+pub mod routing;
+pub mod run_params;
 mod run_request_facts;
 mod scenario_copy;
-mod send;
-pub(crate) mod spend_check;
+pub mod send;
+pub mod spend_check;
 mod spend_holds;
-pub(crate) mod spend_resume;
-#[cfg(all(test, unix))]
-pub(crate) use send::SEND_RECORDED_BARRIER;
+pub mod spend_resume;
+#[cfg(all(any(test, feature = "test-seams"), unix))]
+pub use send::SEND_RECORDED_BARRIER;
 pub(crate) mod send_events;
-mod session_change;
-pub(crate) use session_change::HOST_TOOLS;
+pub mod session_change;
+pub use session_change::HOST_TOOLS;
 pub use session_change::{MidRunApplied, Riding};
-pub(crate) mod serves;
+pub mod serves;
 mod session_lock;
 pub mod signed_floor;
 mod steer_rows;
-pub(crate) mod step_asks;
-pub(crate) mod step_events;
+pub mod step_asks;
+pub mod step_events;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_queue;
-pub(crate) use step_events::causes::Facts as StepCauseFacts;
+pub use step_events::causes::Facts as StepCauseFacts;
 mod step_transform;
-pub(crate) mod steps;
+pub mod steps;
 mod stop_all;
-pub(crate) mod store;
+pub mod store;
 mod tag_read;
 pub use store::session_parts::Shared;
-#[cfg(test)]
-pub(crate) mod length_refusal_support;
-#[cfg(test)]
-pub(crate) mod stand_in;
-pub(crate) mod structured;
-pub(crate) mod subscribe;
+#[cfg(any(test, feature = "test-seams"))]
+pub mod length_refusal_support;
+#[cfg(any(test, feature = "test-seams"))]
+pub mod stand_in;
+pub mod structured;
+pub mod subscribe;
 mod sweep;
-#[cfg(test)]
-pub(crate) mod test_account_wait_samples;
-#[cfg(test)]
-pub(crate) mod test_datetime;
-#[cfg(test)]
-pub(crate) mod test_providers;
-#[cfg(test)]
-pub(crate) mod test_senders_refresh;
-#[cfg(test)]
-pub(crate) mod test_tool_versions_real;
-#[cfg(test)]
-mod tests;
+#[cfg(any(test, feature = "test-seams"))]
+pub mod test_account_wait_samples;
+#[cfg(any(test, feature = "test-seams"))]
+pub mod test_datetime;
+#[cfg(any(test, feature = "test-seams"))]
+pub mod test_providers;
+#[cfg(any(test, feature = "test-seams"))]
+pub mod test_senders_refresh;
+#[cfg(any(test, feature = "test-seams"))]
+pub mod tests;
 #[cfg(test)]
 mod tests_isolation;
 #[cfg(test)]
-mod tests_length_refusal;
-#[cfg(test)]
 mod tests_runner_costs;
-#[cfg(test)]
-mod tests_sweep_cost;
+#[cfg(any(test, feature = "test-seams"))]
+pub mod tests_sweep_cost;
 #[cfg(test)]
 mod tests_sweep_sets;
 mod turn_events;
-#[cfg(test)]
-pub(crate) use tests::fakes as test_fakes;
-#[cfg(test)]
-mod tests_adopt_speed;
-#[cfg(test)]
-pub(crate) mod tests_call_yield;
-#[cfg(test)]
-mod tests_claude_code;
-#[cfg(test)]
-mod tests_claude_code_real;
+#[cfg(any(test, feature = "test-seams"))]
+pub use tests::fakes as test_fakes;
 #[cfg(test)]
 mod tests_dispatch_size;
 #[cfg(test)]
@@ -172,38 +157,26 @@ mod tests_message_marks;
 #[cfg(test)]
 mod tests_notices;
 #[cfg(test)]
-mod tests_opencode2_real;
-#[cfg(test)]
-mod tests_pi_head_input;
-#[cfg(test)]
-mod tests_pi_history;
-#[cfg(test)]
-mod tests_pi_identity;
-#[cfg(test)]
-mod tests_pi_step_cost;
-#[cfg(test)]
 mod tests_steer_before_start;
 #[cfg(test)]
 mod tests_tag_read;
-#[cfg(test)]
-mod tests_turn_notes;
 #[cfg(all(test, feature = "test-support"))]
 mod tests_window_writer_cost;
-pub(crate) mod tool_calls;
-mod tool_result;
-mod turn_notes;
-pub(crate) mod usage;
-mod user_commands;
+pub mod tool_calls;
+pub mod tool_result;
+pub mod turn_notes;
+pub mod usage;
+pub mod user_commands;
 mod window;
-mod window_ingest;
+pub mod window_ingest;
 
-pub(crate) use dispatched_calls::DispatchMark;
-pub(crate) use lineage::{Undo, UndoWitness};
-pub(crate) use retention::{backfill_removals, replay_removal};
+pub use dispatched_calls::DispatchMark;
+pub use lineage::{Undo, UndoWitness};
+pub use retention::{backfill_removals, replay_removal};
 pub use subscribe::Subscription;
 
 use crate::native_tools::{Provider, Registration};
-use cortexkit_role_llm_runner::{
+pub use cortexkit_role_llm_runner::{
     baseline::Baseline, capabilities as groups, describe::Major, errors, ops, send::Delivered,
 };
 use serde::{Deserialize, Serialize};
@@ -212,7 +185,7 @@ use std::{
     collections::BTreeMap,
     sync::{Arc, Mutex},
 };
-use store::Store;
+pub use store::Store;
 use subc_protocol::{scope::ScopeStamp, BindIdentity, Principal};
 use thalamus_harness::{
     contract::{DeliveryId, SessionHandle},
@@ -552,7 +525,7 @@ pub const GROUPS_PI: &[&str] = &[
 /// contract accepts that capability only beside `interrupt_reason` and `live_events`,
 /// so every host whose sessions can be kept across a restart lists both in its groups;
 /// a describe that lacks one is refused whole by the reader, not just the capability.
-fn with_restart_survival(mut description: Value) -> Value {
+pub fn with_restart_survival(mut description: Value) -> Value {
     description["capabilities"]
         .as_array_mut()
         .expect("describe capabilities")
@@ -1102,7 +1075,7 @@ const CLAUDE_CODE_DELIVERY_MODES: &[&str] = &["tool_result", "turn_system", "ste
 /// The capability groups a session on `harness` is checked against: Pi's for Pi heads,
 /// OpenCode 2's and Claude Code's for their sessions, and the fallback list, [`GROUPS`],
 /// for any other harness name.
-pub(crate) fn groups_for_harness(harness: &str) -> &'static [&'static str] {
+pub fn groups_for_harness(harness: &str) -> &'static [&'static str] {
     if harness == crate::runner::host::PI {
         GROUPS_PI
     } else if harness == crate::runner::host::OPENCODE2 {
@@ -1133,7 +1106,7 @@ fn as_declared(list: &[&'static str]) -> Vec<String> {
     declared(list).into_iter().map(str::to_owned).collect()
 }
 
-pub(crate) fn declared_host_groups(harness: &str) -> Vec<&'static str> {
+pub fn declared_host_groups(harness: &str) -> Vec<&'static str> {
     let mut capabilities = declared(groups_for_harness(harness));
     if fork::effort::declared(harness) {
         capabilities.push(groups::FORK_EFFORT);
@@ -1157,7 +1130,7 @@ pub fn describe_opencode2() -> Value {
 const OPENCODE2_FORK_PROVIDERS: &[&str] = &["anthropic", "openai", "google", "google-antigravity"];
 
 /// [`describe_opencode2`] with turn notes named as `cleared` says ([`TURN_SYSTEM_CLEARED`]).
-fn describe_opencode2_with(cleared: bool) -> Value {
+pub fn describe_opencode2_with(cleared: bool) -> Value {
     serde_json::to_value(describe_opencode2_contract(cleared)).expect("role.describe is JSON")
 }
 
@@ -1189,7 +1162,7 @@ pub fn describe_pi() -> Value {
 }
 
 /// [`describe_pi`] with turn notes named as `cleared` says ([`TURN_SYSTEM_CLEARED`]).
-fn describe_pi_with(cleared: bool) -> Value {
+pub fn describe_pi_with(cleared: bool) -> Value {
     serde_json::to_value(describe_pi_contract(cleared)).expect("Pi role.describe is JSON")
 }
 
@@ -1253,7 +1226,7 @@ fn describe_claude_code_contract() -> cortexkit_role_llm_runner::describe::RoleD
 /// The description send admission checks a delivery list against for a session on
 /// `harness`: which delivery modes the runner takes, with turn notes named as `cleared`
 /// says ([`TURN_SYSTEM_CLEARED`], which [`Runner::delivery_describe`] passes).
-pub(crate) fn delivery_describe_for(
+pub fn delivery_describe_for(
     harness: &str,
     cleared: bool,
 ) -> cortexkit_role_llm_runner::describe::RoleDescribe {
@@ -1370,7 +1343,7 @@ impl Refusal {
             owner.map(|o| json!({ "owner": o.principal })),
         )
     }
-    pub(crate) fn transient(message: &str) -> Self {
+    pub fn transient(message: &str) -> Self {
         Self::new(errors::TRANSIENT, message, None)
     }
     fn expired(expired_at_ms: u64) -> Self {
@@ -1448,8 +1421,8 @@ impl Binding {
 
     /// Give new sessions on this route `folder`, as a scope owner does through the
     /// scope's folder. A binding without a scope gets a worker scope owned by core.
-    #[cfg(test)]
-    pub(crate) fn set_folder(&mut self, folder: impl AsRef<std::path::Path>) {
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn set_folder(&mut self, folder: impl AsRef<std::path::Path>) {
         let stamp = self.stamp.get_or_insert_with(|| {
             ScopeStamp::new(
                 Principal::Reserved {
@@ -1485,7 +1458,7 @@ impl Binding {
     }
     /// The caller's daemon-attested module identity. A `direct` or unverified caller
     /// has none and can never be a session's owner.
-    pub(crate) fn attested(&self) -> Option<&Principal> {
+    pub fn attested(&self) -> Option<&Principal> {
         self.principal
             .as_ref()
             .filter(|p| matches!(p, Principal::Reserved { .. }))
@@ -1500,7 +1473,7 @@ impl Binding {
     }
 }
 
-pub(crate) fn route_session_ref(harness: &str, session: &str) -> String {
+pub fn route_session_ref(harness: &str, session: &str) -> String {
     crate::move_sessions::session_ref(crate::runner_module(harness), harness, session)
 }
 
@@ -1587,7 +1560,7 @@ impl Cursor {
 
 /// The runner's record of one session lineage.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct SessionRecord {
+pub struct SessionRecord {
     pub harness: String,
     pub project_root: String,
     pub session: String,
@@ -1755,7 +1728,7 @@ pub(crate) struct SessionRecord {
     /// `ck-thalamus-harness move-sessions` ([`call_identity::ImportedCalls`]). Empty for a
     /// session this module has always hosted.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) imported_calls: Vec<call_identity::ImportedCalls>,
+    pub imported_calls: Vec<call_identity::ImportedCalls>,
 }
 
 struct RequestRoute {
@@ -1765,7 +1738,7 @@ struct RequestRoute {
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum SendState {
+pub enum SendState {
     Accepted,
     Retracted,
     Superseded,
@@ -1774,7 +1747,7 @@ pub(crate) enum SendState {
 
 /// One accepted `session.send`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct SendRecord {
+pub struct SendRecord {
     #[serde(default)]
     pub directives: Option<Vec<cortexkit_role_llm_runner::directives::DirectiveName>>,
     pub send_id: String,
@@ -1845,7 +1818,7 @@ pub(crate) struct SendRecord {
     pub redelivered: bool,
     /// Pi's durable successor-turn intent; older builds ignore this optional member.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) pi_replay: Option<pi_replay::Replay>,
+    pub pi_replay: Option<pi_replay::Replay>,
     /// The send's words provably never reached a host and can no longer reach one: it is
     /// answered `not_delivered` with this reason, so its sender may send the words again as
     /// a new send. Written in the same store write that ends the send, which also clears
@@ -1865,7 +1838,7 @@ pub(crate) struct SendRecord {
 
 /// Why a send was answered `not_delivered` ([`SendRecord::not_delivered`]).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct NotDelivered {
+pub struct NotDelivered {
     /// One of llm-runner's `not_delivered` reasons (`send::REASON_*`).
     pub reason: String,
 }
@@ -1877,13 +1850,13 @@ fn unmarked(marks: &cortexkit_role_llm_runner::message_marks::MessageMarks) -> b
 /// One run: started by a queue or interrupt send (or a steer with no run active), and
 /// joined by later steers.
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct RunRecord {
+pub struct RunRecord {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub held_calls: Vec<cortexkit_role_llm_runner::run::HeldCall>,
     /// Restart waits are stored alongside the live state so that an older build can
     /// still recover the run as active rather than mistake the wait for an ending.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    restart: Option<restart::Restart>,
+    pub restart: Option<restart::Restart>,
     /// The producing run's frozen tag-rendering policy, independent of later plans.
     #[serde(default)]
     pub tag_rendered: bool,
@@ -1901,7 +1874,7 @@ pub(crate) struct RunRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub budget_hold: Option<crate::routing::PlacedHold>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    spend_checks: Option<spend_check::Checks>,
+    pub spend_checks: Option<spend_check::Checks>,
     /// `pending` until its prompt lands, then `active`, then a terminal state.
     pub state: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1969,7 +1942,7 @@ pub(crate) struct RunRecord {
     pub cache: Option<cortexkit_role_llm_runner::cache::Cache>,
 }
 impl RunRecord {
-    fn terminal(&self) -> bool {
+    pub fn terminal(&self) -> bool {
         !matches!(self.state.as_str(), "pending" | "active")
     }
 }
@@ -1978,15 +1951,15 @@ pub type Clock = Arc<dyn Fn() -> u64 + Send + Sync>;
 
 pub struct Runner {
     self_ref: std::sync::Weak<Runner>,
-    store: Store,
+    pub store: Store,
     ledger: crate::management::SharedLedger,
     /// Delivery receipts, read without holding `ledger` or the store's writer: a plain
     /// read of a receipt needs neither.
     receipts: thalamus_harness::ledger::Receipts,
-    hosts: BTreeMap<String, Arc<dyn host::Host>>,
-    pub(crate) serves: Arc<serves::State>,
+    pub hosts: BTreeMap<String, Arc<dyn host::Host>>,
+    pub serves: Arc<serves::State>,
     plans: Option<Arc<dyn Provider>>,
-    billing: std::sync::RwLock<Option<Arc<billing::Billing>>>,
+    pub billing: std::sync::RwLock<Option<Arc<billing::Billing>>>,
     locks: Mutex<BTreeMap<String, Arc<session_lock::SessionMutex>>>,
     sweep_skips: Mutex<BTreeMap<String, SweepSkip>>,
     /// Which sessions the watcher's sweep visits on a tick ([`SweepSets`]).
@@ -1994,7 +1967,7 @@ pub struct Runner {
     spend_reasks: spend_resume::Reasks,
     fork_base_reconciliation: Mutex<fork::BaseReconciliation>,
     send_gates: Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>,
-    observation_errors: Mutex<BTreeMap<String, String>>,
+    pub observation_errors: Mutex<BTreeMap<String, String>>,
     /// Per session on a host its holder keeps, the open runs that host has gone quiet on
     /// (idle, nothing new stored) for at least the idle backstop's wait, and for how long.
     /// On such a host the backstop doesn't end the run, since only the host's own evidence
@@ -2003,12 +1976,12 @@ pub struct Runner {
     /// Sessions of a restored store whose repair waits until their host's history can be
     /// read ([`Runner::restore_lost`]); recovery repairs each ([`restored`]).
     restore_pending: Mutex<BTreeMap<String, restored::Pending>>,
-    wake: Arc<tokio::sync::Notify>,
+    pub wake: Arc<tokio::sync::Notify>,
     pub(crate) stream_discard_wake: Arc<tokio::sync::Notify>,
     pub(crate) stream_discard_watch_wake: Arc<tokio::sync::Notify>,
     clock: Clock,
-    compaction: std::sync::RwLock<Option<Arc<Compacting>>>,
-    recovery: Mutex<events::Recovery>,
+    pub compaction: std::sync::RwLock<Option<Arc<Compacting>>>,
+    pub recovery: Mutex<events::Recovery>,
     recovery_changed: tokio::sync::Notify,
     /// The report queues of plugins that keep one ([`outbox`]).
     outbox: outbox::Outboxes,
@@ -2036,7 +2009,7 @@ pub struct Runner {
     /// Each moved head whose first history intake is running, by session ([`Intake`]).
     intakes: Mutex<BTreeMap<String, Intake>>,
     host_drains: host_drain::Drains,
-    live_events: Mutex<BTreeMap<String, subscribe::DisplayState>>,
+    pub live_events: Mutex<BTreeMap<String, subscribe::DisplayState>>,
     run_waits: Mutex<host_retry::RunWaits>,
     /// Per session on a held host, what this instance still has to settle of the
     /// deliveries it found handed but unproven when it reattached to that host after a
@@ -2045,13 +2018,13 @@ pub struct Runner {
     restart_display_gaps: BTreeMap<String, Cursor>,
     /// Each session's plan tool calls handed out since its newest stored reply.
     dispatched_calls: dispatched_calls::DispatchedCalls,
-    pub(crate) daemon_upgrade: Arc<daemon_upgrade::Upgrade>,
+    pub daemon_upgrade: Arc<daemon_upgrade::Upgrade>,
     shutdown_tools: Arc<shutdown_tools::Calls>,
     move_cover: std::sync::OnceLock<crate::agent_streams::producer::Cover>,
     move_receiver: std::sync::OnceLock<crate::agent_data::receive::Receiver>,
     harness_move_root: std::sync::OnceLock<std::path::PathBuf>,
     import_gate: Arc<Mutex<std::collections::HashSet<String>>>,
-    move_hosts: Arc<dyn move_hosts::MoveHosts>,
+    pub move_hosts: Arc<dyn move_hosts::MoveHosts>,
     /// The host versions a move refusal suggests (`agent_data::receive::check_format`).
     pub(crate) move_fallbacks: crate::agent_data::receive::MoveFallbacks,
     pi_move_versions: Mutex<BTreeMap<String, (String, String)>>,
@@ -2077,11 +2050,11 @@ pub struct Runner {
     /// Defaults to [`HOST_PARTS`]; unit tests can override it with `Runner::set_host_parts`.
     host_parts: std::sync::atomic::AtomicBool,
     resume_after_restart: std::sync::atomic::AtomicBool,
-    restart_shutdown: std::sync::atomic::AtomicBool,
-    #[cfg(test)]
+    pub restart_shutdown: std::sync::atomic::AtomicBool,
+    #[cfg(any(test, feature = "test-seams"))]
     tool_versions_for_test: std::sync::atomic::AtomicBool,
-    #[cfg(test)]
-    hold_run_starts: std::sync::atomic::AtomicBool,
+    #[cfg(any(test, feature = "test-seams"))]
+    pub hold_run_starts: std::sync::atomic::AtomicBool,
     carry_containment: std::sync::atomic::AtomicBool,
     deferred_drains: Mutex<std::collections::BTreeSet<String>>,
     route_preflights: Mutex<std::collections::BTreeSet<(String, String)>>,
@@ -2104,14 +2077,14 @@ pub struct Runner {
     read_retries: compaction::read_retry::ReadRetries,
     /// How many times compaction read a session's transcript from its host, for tests
     /// that check a path doesn't read it.
-    #[cfg(test)]
-    pub(crate) transcript_reads: std::sync::atomic::AtomicU64,
+    #[cfg(any(test, feature = "test-seams"))]
+    pub transcript_reads: std::sync::atomic::AtomicU64,
     /// How many of those listed the session from its start, for tests that check a
     /// session with a cut is never read so.
-    #[cfg(test)]
-    pub(crate) transcript_reads_from_start: std::sync::atomic::AtomicU64,
-    #[cfg(test)]
-    legacy_host_frames: std::sync::atomic::AtomicBool,
+    #[cfg(any(test, feature = "test-seams"))]
+    pub transcript_reads_from_start: std::sync::atomic::AtomicU64,
+    #[cfg(any(test, feature = "test-seams"))]
+    pub legacy_host_frames: std::sync::atomic::AtomicBool,
 }
 
 /// A moved head's first history intake: the first report of its host's changes after its
@@ -2128,7 +2101,7 @@ struct Intake {
 
 /// A model step the host refused before sending it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct StepRefusal {
+pub struct StepRefusal {
     pub run_id: String,
     pub reason: String,
 }
@@ -2159,7 +2132,7 @@ impl StepRefusal {
     /// Interpret stored endings that prevented a model request in one place, beside
     /// the ordinary step-refusal constructor. Compaction and host relaunch failures
     /// can also end a run before the host receives its prompt or takes its first step.
-    fn ending_reason<'a>(state: &str, error: &'a Value) -> Option<&'a str> {
+    pub fn ending_reason<'a>(state: &str, error: &'a Value) -> Option<&'a str> {
         if state != "error" {
             return None;
         }
@@ -2177,18 +2150,18 @@ impl StepRefusal {
 /// What the runner needs to host compaction providers: each session's provider state,
 /// the per-session routes to the providers, and module-level routes to other provider
 /// modules (step-transform hooks).
-pub(crate) struct Compacting {
-    pub(crate) sessions: crate::neutral::session::Compaction,
-    pub(crate) routes: Arc<dyn crate::neutral::route::SessionRoutes>,
-    pub(crate) modules: Arc<dyn crate::compaction::client::ModuleRoutes>,
+pub struct Compacting {
+    pub sessions: crate::neutral::session::Compaction,
+    pub routes: Arc<dyn crate::neutral::route::SessionRoutes>,
+    pub modules: Arc<dyn crate::compaction::client::ModuleRoutes>,
     /// Each session's previous model request: what decides whether the next one asks the
     /// provider for a fresh view first (a ride, `compaction.ride`).
-    pub(crate) last_requests: compaction::LastRequests,
+    pub last_requests: compaction::LastRequests,
     /// The sessions with a notice under way ([`compaction::NoticeRuns`]).
-    pub(crate) notices: compaction::NoticeRuns,
+    pub notices: compaction::NoticeRuns,
     /// Where a moved session's first view waits to be installed before its first step
     /// (`install-moved-view`), or `None` when this module takes no moved sessions.
-    pub(crate) moved_views: Option<std::path::PathBuf>,
+    pub moved_views: Option<std::path::PathBuf>,
 }
 
 struct SweepSkip {
@@ -2221,7 +2194,7 @@ struct SweepSets {
     pass_stats: events::SweepPassStats,
     /// How many times each session was visited, for tests that check which sessions a
     /// tick visits.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     visits: BTreeMap<String, u64>,
 }
 
@@ -2279,7 +2252,7 @@ impl SessionRecord {
     /// The identity the session's tool and command routes bind with, to every module:
     /// its harness and session id, as its compaction route binds
     /// ([`crate::native_tools::tool_bind`]).
-    pub(crate) fn session_bind(&self) -> crate::native_tools::SessionBind {
+    pub fn session_bind(&self) -> crate::native_tools::SessionBind {
         crate::native_tools::SessionBind::new(&self.harness, &self.session)
     }
 
@@ -2288,7 +2261,7 @@ impl SessionRecord {
     /// compaction provider, or renders tags), and its runs don't keep their final text
     /// raw for structured output. A plan change may add a compaction item to a session
     /// that had none, which turns this on from the change's apply; it never turns it off.
-    pub(crate) fn cleans_replies(&self) -> bool {
+    pub fn cleans_replies(&self) -> bool {
         cleans_replies(self.render_tags, self.compaction.is_some(), &self.frozen)
     }
 
@@ -2311,25 +2284,25 @@ pub(crate) fn new_incarnation() -> String {
 }
 
 impl Runner {
-    pub(crate) fn holds_live_opencode2_session_on(&self, server: &str) -> Result<bool, Error> {
+    pub fn holds_live_opencode2_session_on(&self, server: &str) -> Result<bool, Error> {
         self.store.holds_live_opencode2_session_on(server)
     }
 
-    #[cfg(test)]
-    pub(crate) fn store_for_test(&self) -> &store::Store {
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn store_for_test(&self) -> &store::Store {
         &self.store
     }
 
     /// The store's write transactions by the source line that opened each, for a test
     /// outside the runner that finds what a request wrote.
-    #[cfg(test)]
-    pub(crate) fn write_sites_for_test(&self) -> std::collections::BTreeMap<String, u64> {
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn write_sites_for_test(&self) -> std::collections::BTreeMap<String, u64> {
         self.store.write_sites()
     }
 
     /// How many model-request renders the session's window has recorded.
-    #[cfg(test)]
-    pub(crate) fn render_seq_for_test(&self, session_ref: &str) -> u64 {
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn render_seq_for_test(&self, session_ref: &str) -> u64 {
         self.store.read(session_ref, |tx| tx.transport()).unwrap().1["render_seq"]
             .as_u64()
             .unwrap_or(0)
@@ -2346,14 +2319,14 @@ impl Runner {
             || compaction::COMPACTION_RUNNER_OPS.contains(&method)
     }
 
-    pub(crate) fn serves_route_method(&self, harness: &str, session: &str, method: &str) -> bool {
+    pub fn serves_route_method(&self, harness: &str, session: &str, method: &str) -> bool {
         self.serves_method(harness, method)
             || (harness == host::PI
                 && method == HOST_START_EXTENSION
                 && self.store.has_import(&route_session_ref(harness, session)))
     }
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn build(
+    pub fn build(
         store: Arc<cortexkit_store::SqliteStore>,
         high_water: Arc<thalamus_high_water::HighWater>,
         ledger: crate::management::SharedLedger,
@@ -2467,9 +2440,9 @@ impl Runner {
             host_parts: std::sync::atomic::AtomicBool::new(HOST_PARTS),
             resume_after_restart: std::sync::atomic::AtomicBool::new(restart::RESUME_AFTER_RESTART),
             restart_shutdown: std::sync::atomic::AtomicBool::new(false),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-seams"))]
             tool_versions_for_test: Default::default(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-seams"))]
             hold_run_starts: Default::default(),
             submitted: Mutex::default(),
             carry_containment: std::sync::atomic::AtomicBool::new(false),
@@ -2481,11 +2454,11 @@ impl Runner {
             hook_times: Default::default(),
             number_fill: Default::default(),
             read_retries: Default::default(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-seams"))]
             transcript_reads: std::sync::atomic::AtomicU64::new(0),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-seams"))]
             transcript_reads_from_start: std::sync::atomic::AtomicU64::new(0),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-seams"))]
             legacy_host_frames: std::sync::atomic::AtomicBool::new(false),
         }))
     }
@@ -2497,19 +2470,19 @@ impl Runner {
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    pub(crate) fn set_carry_containment(&self, enabled: bool) {
+    pub fn set_carry_containment(&self, enabled: bool) {
         self.carry_containment
             .store(enabled, std::sync::atomic::Ordering::SeqCst);
     }
 
-    pub(crate) fn carry_containment(&self) -> bool {
+    pub fn carry_containment(&self) -> bool {
         self.carry_containment
             .load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// How many messages this run found the index's part numbers of to differ from the
     /// ones mapping gives them ([`compaction::numbers`]).
-    pub(crate) fn message_numbers_differ(&self) -> u64 {
+    pub fn message_numbers_differ(&self) -> u64 {
         self.message_numbers.differ()
     }
 
@@ -2518,7 +2491,7 @@ impl Runner {
     /// `logging::step_render` accepted. A request went out without asking the module only
     /// when the report says so (`asked.unasked_at_ms`, which the OpenCode 2 plugin and the
     /// Pi extension both send for a request they joined locally without asking).
-    pub(crate) fn note_hook_time(&self, harness: &'static str, report: &Value) {
+    pub fn note_hook_time(&self, harness: &'static str, report: &Value) {
         let Some(elapsed_ms) = report["elapsed_ms"].as_u64() else {
             return;
         };
@@ -2527,31 +2500,31 @@ impl Runner {
     }
 
     /// Each host's hook times for the module's health ([`hook_times::HookTimes::snapshot`]).
-    pub(crate) fn hook_times(&self) -> Value {
+    pub fn hook_times(&self) -> Value {
         self.hook_times.snapshot()
     }
 
     /// How many sessions this run found whose old part numbers can't be filled: counting
     /// down from the window doesn't give the first numbered part the number it must take
     /// ([`compaction::number_fill`]).
-    pub(crate) fn numbers_unfillable(&self) -> u64 {
+    pub fn numbers_unfillable(&self) -> u64 {
         self.number_fill.unfillable()
     }
 
     /// How many number-fill page reads fell back to message ids in this module run.
-    pub(crate) fn number_fill_page_fallbacks(&self) -> u64 {
+    pub fn number_fill_page_fallbacks(&self) -> u64 {
         self.store.number_fill_page_fallbacks()
     }
 
     /// How many times this run a read found a message's part-number row not fitting the
     /// message, deleted the rows from there down and filled them again.
-    pub(crate) fn message_numbers_refilled(&self) -> u64 {
+    pub fn message_numbers_refilled(&self) -> u64 {
         self.number_fill.refilled()
     }
 
     /// The provider reads before a window refused without reading the whole transcript,
     /// for the module's health ([`compaction::read_retry::ReadRetries::health`]).
-    pub(crate) fn read_refusals(&self) -> Value {
+    pub fn read_refusals(&self) -> Value {
         self.read_retries.health()
     }
 
@@ -2583,21 +2556,21 @@ impl Runner {
 
     /// Turns [`TURN_SYSTEM_CLEARED`] on or off for this runner alone, so one test build
     /// can check both settings.
-    #[cfg(test)]
-    pub(crate) fn set_turn_system_cleared(&self, on: bool) {
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn set_turn_system_cleared(&self, on: bool) {
         self.turn_system_cleared
             .store(on, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Whether this runner's reads carry host facts ([`HOST_PARTS`]).
-    pub(crate) fn host_parts_on(&self) -> bool {
+    pub fn host_parts_on(&self) -> bool {
         self.host_parts.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Whether sessions on `harness` serve llm-runner `tool_versions`
     /// ([`host::Host::declares_tool_versions`]).
     pub(crate) fn tool_versions_on(&self, harness: &str) -> bool {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         if self
             .tool_versions_for_test
             .load(std::sync::atomic::Ordering::Relaxed)
@@ -2622,16 +2595,16 @@ impl Runner {
     }
 
     /// Turns `tool_versions` on for every host, for tests of a host that ships it off.
-    #[cfg(test)]
-    pub(crate) fn enable_tool_versions_for_test(&self) {
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn enable_tool_versions_for_test(&self) {
         self.tool_versions_for_test
             .store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Turns [`HOST_PARTS`] on or off for this runner alone, so one test build can check
     /// both settings.
-    #[cfg(test)]
-    pub(crate) fn set_host_parts(&self, on: bool) {
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn set_host_parts(&self, on: bool) {
         self.host_parts
             .store(on, std::sync::atomic::Ordering::Relaxed);
     }
@@ -2646,7 +2619,7 @@ impl Runner {
         delivery_describe_for(harness, self.turn_system_cleared())
     }
     /// Advertise and admit tool-aware forks together. No roster means they are off.
-    pub(crate) fn set_opencode2_fork_tools(&self, providers: Option<Vec<String>>) {
+    pub fn set_opencode2_fork_tools(&self, providers: Option<Vec<String>>) {
         let enabled = providers.is_some();
         if let Some(ids) = providers {
             let _ = self.opencode2_fork_providers.set(ids);
@@ -2655,7 +2628,7 @@ impl Runner {
     }
 
     /// Host a compaction provider for sessions whose plan names one.
-    pub(crate) fn set_compaction(&self, compaction: Arc<Compacting>) {
+    pub fn set_compaction(&self, compaction: Arc<Compacting>) {
         // A session's provider reads its history as it answers a Setup or a ride: the
         // fill of its old part numbers goes first.
         let runner = self.self_ref.clone();
@@ -2670,7 +2643,7 @@ impl Runner {
     }
     /// The provider that fetches plan catalogs and runs plan tools, when this runner
     /// has one.
-    pub(crate) fn plan_provider(&self) -> Option<Arc<dyn Provider>> {
+    pub fn plan_provider(&self) -> Option<Arc<dyn Provider>> {
         self.plans.clone()
     }
 
@@ -2694,13 +2667,13 @@ impl Runner {
     }
 
     /// The stored refusal whose named run must end with its reason once the host stops.
-    pub(crate) fn step_refusal(&self, session_ref: &str) -> Option<StepRefusal> {
+    pub fn step_refusal(&self, session_ref: &str) -> Option<StepRefusal> {
         self.store
             .read(session_ref, |tx| tx.step_refusal())
             .ok()
             .flatten()
     }
-    pub(crate) fn set_step_refusal(&self, session_ref: &str, refusal: Option<StepRefusal>) {
+    pub fn set_step_refusal(&self, session_ref: &str, refusal: Option<StepRefusal>) {
         if let Err(error) = self.store.write(session_ref, |tx| {
             tx.set_step_refusal(refusal.as_ref(), self.now())
         }) {
@@ -2715,7 +2688,7 @@ impl Runner {
     /// `invalid_params {field: "plan.compaction_item"}`, before anything is written
     /// (llm-runner §11.1), and a session whose plan was frozen with one never reaches
     /// the model ([`steps::compaction_unavailable`]).
-    pub(crate) fn implements_compaction_for(&self, harness: &str) -> bool {
+    pub fn implements_compaction_for(&self, harness: &str) -> bool {
         self.compaction().is_some()
             && self
                 .hosts
@@ -2723,17 +2696,17 @@ impl Runner {
                 .is_some_and(|host| host.renders_compaction())
     }
 
-    pub(crate) fn compaction(&self) -> Option<Arc<Compacting>> {
+    pub fn compaction(&self) -> Option<Arc<Compacting>> {
         self.compaction
             .read()
             .unwrap_or_else(|p| p.into_inner())
             .clone()
     }
-    pub(crate) fn now(&self) -> u64 {
+    pub fn now(&self) -> u64 {
         (self.clock)()
     }
 
-    fn host_for_harness(&self, harness: &str) -> Result<&Arc<dyn host::Host>, Refusal> {
+    pub fn host_for_harness(&self, harness: &str) -> Result<&Arc<dyn host::Host>, Refusal> {
         self.hosts.get(harness).ok_or_else(|| {
             // The name goes in the message as well as the detail: a caller's log often
             // keeps only the message, and a stale or mistyped harness is then visible there.
@@ -2749,7 +2722,7 @@ impl Runner {
     /// operation acts on the session (`Host::catch_up`). Holds no session lock, since the
     /// host's report takes it. A failure is logged and the operation goes on with what
     /// the runner holds.
-    async fn catch_up(&self, session_ref: &str) {
+    pub async fn catch_up(&self, session_ref: &str) {
         let Ok(Some(session)) = self.session(session_ref) else {
             return;
         };
@@ -2810,7 +2783,7 @@ impl Runner {
     }
 
     /// Whether `session_ref`'s first history intake is running ([`Intake`]).
-    pub(crate) fn intake_running(&self, session_ref: &str) -> bool {
+    pub fn intake_running(&self, session_ref: &str) -> bool {
         self.intakes
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -2818,7 +2791,7 @@ impl Runner {
     }
 
     /// Record that `session_ref`'s first history intake starts, unless one already runs.
-    fn begin_intake(&self, session_ref: &str) -> bool {
+    pub fn begin_intake(&self, session_ref: &str) -> bool {
         let mut intakes = self.intakes.lock().unwrap_or_else(|p| p.into_inner());
         if intakes.contains_key(session_ref) {
             return false;
@@ -2833,7 +2806,7 @@ impl Runner {
     /// what it took in is stored. A send held meanwhile goes to the host now, its run
     /// starting after the whole history, and a compaction notice held meanwhile goes as
     /// one notice covering all of it.
-    async fn end_intake(self: &Arc<Self>, session_ref: &str) {
+    pub async fn end_intake(self: &Arc<Self>, session_ref: &str) {
         let Some(intake) = self
             .intakes
             .lock()
@@ -2892,7 +2865,7 @@ impl Runner {
         }
     }
 
-    fn host_for(&self, session: &SessionRecord) -> Result<&Arc<dyn host::Host>, Error> {
+    pub fn host_for(&self, session: &SessionRecord) -> Result<&Arc<dyn host::Host>, Error> {
         let registered = self.hosts.get(&session.harness).ok_or_else(|| -> Error {
             format!(
                 "no host registered for stored harness {:?}",
@@ -2908,18 +2881,18 @@ impl Runner {
     /// Waits until nothing holds `reference`'s send gate. A send is answered once it is
     /// saved and handed over to its host afterwards, under the gate, so a test that reads
     /// what the hand-over did waits for it here.
-    #[cfg(test)]
-    pub(crate) async fn handover_finished_for_test(&self, reference: &str) {
+    #[cfg(any(test, feature = "test-seams"))]
+    pub async fn handover_finished_for_test(&self, reference: &str) {
         drop(self.send_gate(reference).await);
     }
 
-    #[cfg(all(test, unix))]
-    pub(crate) async fn observe_for_test(&self, reference: &str) {
+    #[cfg(all(any(test, feature = "test-seams"), unix))]
+    pub async fn observe_for_test(&self, reference: &str) {
         self.observe(reference).await;
     }
 
-    #[cfg(test)]
-    pub(crate) async fn retire_and_clean_for_test(&self, reference: &str) -> Result<(), Error> {
+    #[cfg(any(test, feature = "test-seams"))]
+    pub async fn retire_and_clean_for_test(&self, reference: &str) -> Result<(), Error> {
         let mut guard = Some(self.lock(reference).await);
         let mut session = self.session(reference).unwrap().unwrap();
         self.retire(reference, &mut session, self.now())?;
@@ -2928,7 +2901,7 @@ impl Runner {
 
     /// Serialize session admission and sends, including duplicate send-id checks,
     /// while external I/O releases the mutation lock used by model steps.
-    async fn send_gate(&self, reference: &str) -> tokio::sync::OwnedMutexGuard<()> {
+    pub async fn send_gate(&self, reference: &str) -> tokio::sync::OwnedMutexGuard<()> {
         self.send_mutex(reference).lock_owned().await
     }
 
@@ -2943,13 +2916,13 @@ impl Runner {
 
     /// Drop the bodies this process holds in memory for `session_ref`, so the next read
     /// fetches them from the harness's store as a newly started module would.
-    #[cfg(test)]
-    pub(crate) fn forget_cached_bodies(&self, session_ref: &str) {
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn forget_cached_bodies(&self, session_ref: &str) {
         self.store.content.forget(session_ref);
     }
 
     #[track_caller]
-    fn try_lock_quiet(&self, session_ref: &str) -> Option<session_lock::SessionGuard> {
+    pub fn try_lock_quiet(&self, session_ref: &str) -> Option<session_lock::SessionGuard> {
         self.locks
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -2959,9 +2932,9 @@ impl Runner {
             .try_lock_quiet(std::panic::Location::caller())
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     #[track_caller]
-    fn try_lock(&self, session_ref: &str) -> Option<session_lock::SessionGuard> {
+    pub fn try_lock(&self, session_ref: &str) -> Option<session_lock::SessionGuard> {
         self.locks
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -2973,7 +2946,7 @@ impl Runner {
 
     /// One session's mutations run one at a time.
     #[track_caller]
-    pub(crate) fn lock(
+    pub fn lock(
         &self,
         session_ref: &str,
     ) -> impl std::future::Future<Output = session_lock::SessionGuard> + Send + 'static {
@@ -3470,7 +3443,7 @@ impl Runner {
 
     /// The model the oldest live run uses, falling back to the host and launch models
     /// when that run records none. Reads and request sizing share this choice.
-    fn request_model(
+    pub fn request_model(
         &self,
         session_ref: &str,
         session: &SessionRecord,
@@ -3544,7 +3517,7 @@ impl Runner {
         })
     }
 
-    pub(crate) fn session(&self, session_ref: &str) -> Result<Option<SessionRecord>, Refusal> {
+    pub fn session(&self, session_ref: &str) -> Result<Option<SessionRecord>, Refusal> {
         let mut record = self
             .store
             .snapshot(session_ref, |tx| tx.session::<SessionRecord>())?;
@@ -3643,4 +3616,14 @@ fn decode_strict<T: serde::de::DeserializeOwned>(
         Refusal::invalid(field)
     })
 }
-mod loader_registrations;
+pub mod loader_registrations;
+
+/// The RESPONSE body the module's `wire::runner_reply` sends for `text`, the answer the runner encoded:
+/// the answer is taken as JSON rather than wrapped as a string, and encoded again inside
+/// the envelope, which can change its length. A reply that must fit one transport frame
+/// is measured with this function, so it counts the bytes the frame carries.
+pub fn runner_reply_body(text: &str) -> Result<Vec<u8>, serde_json::Error> {
+    let answer: &serde_json::value::RawValue = serde_json::from_str(text)?;
+    let body = cortexkit_role_llm_runner::wire::reply_body(answer)?;
+    Ok(body)
+}

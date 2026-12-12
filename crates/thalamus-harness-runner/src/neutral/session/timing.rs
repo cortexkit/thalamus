@@ -7,26 +7,26 @@
 /// One timed phase; see the module notes.
 #[must_use = "a span times the phase until it is dropped"]
 pub struct Span {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     name: &'static str,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     started: std::time::Instant,
 }
 
 /// Start timing phase `name`; the phase ends when the span is dropped.
 #[inline]
 pub fn span(name: &'static str) -> Span {
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-seams")))]
     let _ = name;
     Span {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         name,
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         started: std::time::Instant::now(),
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 impl Drop for Span {
     fn drop(&mut self) {
         crate::step_cost::phase(self.name, self.started.elapsed());

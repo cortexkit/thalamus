@@ -94,7 +94,7 @@ pub(super) fn project_catalog(modules: impl IntoIterator<Item = impl serde::Seri
 }
 
 #[derive(Default)]
-pub(crate) struct CatalogCache {
+pub struct CatalogCache {
     watched: Mutex<Option<(u64, watch::Receiver<CatalogSnapshot>)>>,
 }
 impl CatalogCache {
@@ -111,14 +111,14 @@ impl CatalogCache {
         Some(modules.iter().any(|id| id == module_id))
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     pub(super) fn watch_for_test(&self) -> watch::Sender<CatalogSnapshot> {
         let (updated, watched) = watch::channel(None);
         *self.watched.try_lock().unwrap() = Some((0, watched));
         updated
     }
 
-    pub(crate) async fn read(&self, connection: &Path) -> Result<Value, Outcome> {
+    pub async fn read(&self, connection: &Path) -> Result<Value, Outcome> {
         self.read_generation(connection, 0).await
     }
 

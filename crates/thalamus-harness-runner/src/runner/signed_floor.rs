@@ -701,7 +701,7 @@ impl super::Runner {
     /// after this build first sees it, keeps its set and moves nothing, so a deploy costs
     /// no session its cache; one after a build that kept no set compares against the last
     /// set this build saw, kept beside the floor, and so catches a change made meanwhile.
-    pub(crate) async fn observe_offered_tools(
+    pub async fn observe_offered_tools(
         &self,
         session_ref: &str,
         sent: &Value,
@@ -771,8 +771,8 @@ impl super::Runner {
     }
 
     /// The session's signed floor as the store holds it, for tests.
-    #[cfg(test)]
-    pub(crate) fn stored_floor(&self, session_ref: &str) -> Option<Floor> {
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn stored_floor(&self, session_ref: &str) -> Option<Floor> {
         self.store
             .snapshot(session_ref, |tx| tx.signed_floor())
             .unwrap()
@@ -786,7 +786,7 @@ impl super::Runner {
     ///
     /// The session's entries are read from its host only when the floor or its history
     /// changed since the last read; otherwise the parts read then are answered.
-    pub(crate) async fn floor_drops(
+    pub async fn floor_drops(
         &self,
         session_ref: &str,
         offered: Option<u64>,

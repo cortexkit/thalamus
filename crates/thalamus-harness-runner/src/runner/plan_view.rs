@@ -23,7 +23,7 @@ pub(super) struct PiToolOrder {
 impl Runner {
     /// Pi reports the order it read back after installing its plan. A fresh open
     /// without a report invalidates the previous process's order for that generation.
-    pub(crate) async fn report_pi_tool_order(
+    pub async fn report_pi_tool_order(
         &self,
         session_ref: &str,
         report: &Value,
@@ -34,7 +34,7 @@ impl Runner {
     }
 
     #[cfg(any(unix, windows))]
-    pub(crate) async fn report_pi_tool_order_bound(
+    pub async fn report_pi_tool_order_bound(
         &self,
         session_ref: &str,
         report: &Value,
@@ -118,9 +118,9 @@ impl Runner {
 /// `view` encoded as the reply, when the whole of it fits the daemon's frame: measured
 /// as the frame carries it, inside the reply envelope, with the frame's header. The
 /// reply never truncates the plan: one that wouldn't fit is refused whole.
-pub(super) fn within_frame(view: &PlanView) -> Result<String, Refusal> {
+pub fn within_frame(view: &PlanView) -> Result<String, Refusal> {
     let encoded = serde_json::to_string(view).expect("a plan view is JSON");
-    let framed = crate::wire::runner_reply_body(&encoded)
+    let framed = crate::runner::runner_reply_body(&encoded)
         .expect("an encoded plan view is JSON")
         .len() as u64
         + super::read::FRAME_HEADER;
@@ -174,7 +174,7 @@ fn pi_order_unrecorded() -> Refusal {
 
 /// `session`'s plan view. `handed` is the newest model request this process handed over
 /// for it.
-pub(super) fn plan_view_of(
+pub fn plan_view_of(
     session: &SessionRecord,
     handed: Option<super::compaction::Handed>,
     model: Option<&ModelRef>,

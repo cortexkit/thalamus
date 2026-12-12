@@ -20,7 +20,7 @@ use crate::high_water::runner_state::{Lost, LostSession};
 
 /// How a held session's history on its host stands against the restored store's.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Standing {
+pub enum Standing {
     InSync,
     /// The host holds these messages after the store's newest, oldest first.
     Ahead(Vec<String>),
@@ -36,7 +36,7 @@ pub(crate) enum Standing {
 /// behind, the last message both share when diverged, and `None` when the reading found
 /// none of the store's messages.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Reconciled {
+pub struct Reconciled {
     pub standing: Standing,
     pub read: usize,
     pub unstored: Vec<String>,
@@ -45,7 +45,7 @@ pub(crate) struct Reconciled {
 
 /// One page of a host's history, newest first: its message ids, and the cursor the next
 /// (older) page is read from, `None` when this page reached the session's first message.
-pub(crate) type HistoryPage = (Vec<String>, Option<String>);
+pub type HistoryPage = (Vec<String>, Option<String>);
 
 /// Reconcile a session whose store holds message ids for which `stored` answers, the
 /// newest of them `store_newest` (`None` when the store holds none), against its host's
@@ -56,7 +56,7 @@ pub(crate) type HistoryPage = (Vec<String>, Option<String>);
 /// ahead), or at the first id the store holds that isn't its newest (behind when it is the
 /// host's newest, diverged otherwise). A host history that ends first is diverged, unless
 /// the store holds nothing, when all of it is ahead.
-pub(crate) async fn reconcile<E, F, Fut>(
+pub async fn reconcile<E, F, Fut>(
     store_newest: Option<&str>,
     stored: impl Fn(&str) -> Result<bool, E>,
     mut page: F,
@@ -158,7 +158,7 @@ impl Runner {
     }
 
     /// Whether session `session_ref` of a restored store still waits for its repair.
-    pub(crate) fn restore_waits(&self, session_ref: &str) -> bool {
+    pub fn restore_waits(&self, session_ref: &str) -> bool {
         self.restore_pending
             .lock()
             .unwrap()
@@ -168,7 +168,7 @@ impl Runner {
     /// Why health is degraded by sessions of a restored store whose host's history couldn't
     /// be read yet: each stays gated until it can be, and is named here meanwhile. `None`
     /// while there is none.
-    pub(crate) fn restore_unreadable_reason(&self) -> Option<String> {
+    pub fn restore_unreadable_reason(&self) -> Option<String> {
         let named: Vec<String> = self
             .restore_pending
             .lock()
@@ -339,6 +339,3 @@ impl Runner {
         Ok((calls != Some(false)).then_some(mid))
     }
 }
-
-#[cfg(test)]
-mod tests;

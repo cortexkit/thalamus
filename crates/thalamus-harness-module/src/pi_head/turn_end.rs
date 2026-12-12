@@ -8,7 +8,13 @@ use retry::{Next, ReplayLink};
 // Crate split compatibility: import this from the runner once the Pi host is a crate.
 pub(crate) use crate::runner::pi_replay::Replay;
 
-impl Replay {
+/// The keys of a replayed steer group's members. `Replay` is the runner's type, so the
+/// module adds this through a trait of its own.
+trait ReplayKey {
+    fn key(&self, member: &str) -> String;
+}
+
+impl ReplayKey for Replay {
     fn key(&self, member: &str) -> String {
         let key = format!(
             "thalamus-replay-{}-{}",

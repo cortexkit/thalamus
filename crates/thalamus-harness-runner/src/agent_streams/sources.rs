@@ -62,7 +62,7 @@ impl Source {
         match locator {
             ContentLocator::Opencode2 { session, server } => Some((
                 Source::Records {
-                    database: crate::opencode2::stored_media::database(server),
+                    database: crate::agent_streams::sources::opencode2_database(server),
                     native: session.clone(),
                     server: server.clone(),
                 },
@@ -81,4 +81,9 @@ impl Source {
             Source::File { .. } => Position::file(),
         }
     }
+}
+
+/// The SQLite database of the OpenCode 2 server whose state folder is `server`.
+pub fn opencode2_database(server: &str) -> std::path::PathBuf {
+    std::path::Path::new(server).join("data/opencode/opencode.db")
 }

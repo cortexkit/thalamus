@@ -27,7 +27,7 @@ use std::sync::Arc;
 /// The producer's place in the harness data at a stream end.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
-pub(crate) enum Position {
+pub enum Position {
     /// A session kept as database records (OpenCode 2).
     Records {
         /// The highest `seq` streamed.
@@ -57,7 +57,7 @@ pub(crate) enum Position {
 }
 
 impl Position {
-    pub(crate) fn records() -> Self {
+    pub fn records() -> Self {
         Position::Records {
             seq: i64::MIN,
             time_updated: i64::MIN,
@@ -68,7 +68,7 @@ impl Position {
         }
     }
 
-    pub(crate) fn file() -> Self {
+    pub fn file() -> Self {
         Position::File {
             offset: 0,
             prefix: super::hash::save(&super::hash::State::default()),
@@ -78,12 +78,12 @@ impl Position {
 }
 
 /// How many bytes before a file stream's offset every pass checks are unchanged.
-pub(crate) const WINDOW: u64 = 4096;
+pub const WINDOW: u64 = 4096;
 
 /// A frame end admitted but not yet confirmed in the cloud.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Unconfirmed {
+pub struct Unconfirmed {
     pub end: u64,
     pub hash: String,
     pub position: Position,
@@ -91,7 +91,7 @@ pub(crate) struct Unconfirmed {
 
 /// One stream's durable cursor.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Cursor {
+pub struct Cursor {
     pub session_ref: String,
     pub container: String,
     pub harness: String,
@@ -129,7 +129,7 @@ impl Cursor {
 /// A snapshot's checkpoint and trim, in progress.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Retention {
+pub struct Retention {
     pub start: u64,
     pub end: u64,
     /// `session.checkpoint` accepted `[start, end)`; the trim waits for the cloud.
@@ -140,7 +140,7 @@ pub(crate) struct Retention {
 /// same frame again from `position`: its SHA-256 must match.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Partial {
+pub struct Partial {
     /// Stream offset of the frame's first byte.
     pub start: u64,
     /// The whole frame's length, header included.
@@ -151,20 +151,20 @@ pub(crate) struct Partial {
 
 /// Record-id changes that ride with one admit.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct IdChanges {
+pub struct IdChanges {
     pub put: Vec<Put>,
     pub removed: Vec<String>,
 }
 
 /// A record a frame puts: its id, and its payload's size and SHA-256.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Put {
+pub struct Put {
     pub id: String,
     pub bytes: u64,
     pub digest: String,
 }
 
-pub(crate) struct Cursors {
+pub struct Cursors {
     store: Arc<SqliteStore>,
     streams: &'static str,
     ids: &'static str,
@@ -172,24 +172,21 @@ pub(crate) struct Cursors {
     // Load totals on demand and update them with committed index changes. Activation
     // can replace a suspended stream's index, so the producer forgets its total on resume.
     message_totals: std::sync::Mutex<HashMap<String, u64>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     pub(crate) digest_rows_read: std::sync::atomic::AtomicUsize,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     pub(crate) byte_total_scans: std::sync::atomic::AtomicUsize,
 }
 
 const COLUMNS: &str = "session_ref, container, harness, native_session, host_version, stream_end, hash_state, position, unconfirmed, cloud_end, covered, partial, retention";
 
 impl Cursors {
-    #[cfg(test)]
-    pub(crate) fn open(store: Arc<SqliteStore>) -> Result<Self, Error> {
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn open(store: Arc<SqliteStore>) -> Result<Self, Error> {
         Self::for_naming(store, ContainerNaming::Legacy)
     }
 
-    pub(crate) fn for_naming(
-        store: Arc<SqliteStore>,
-        naming: ContainerNaming,
-    ) -> Result<Self, Error> {
+    pub fn for_naming(store: Arc<SqliteStore>, naming: ContainerNaming) -> Result<Self, Error> {
         crate::store_schema::migrate_main(&store)?;
         let (streams, ids, fill_end) = match naming {
             ContainerNaming::Legacy => (
@@ -209,14 +206,14 @@ impl Cursors {
             ids,
             fill_end,
             message_totals: Default::default(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-seams"))]
             digest_rows_read: Default::default(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-seams"))]
             byte_total_scans: Default::default(),
         })
     }
 
-    pub(crate) fn load(&self, session_ref: &str) -> Result<Option<Cursor>, Error> {
+    pub fn load(&self, session_ref: &str) -> Result<Option<Cursor>, Error> {
         self.store
             .with_read(|conn| {
                 conn.query_row(
@@ -245,7 +242,7 @@ impl Cursors {
     }
 
     /// The record ids the stream holds, removed ones left out.
-    pub(crate) fn ids(&self, session_ref: &str) -> Result<BTreeSet<String>, Error> {
+    pub fn ids(&self, session_ref: &str) -> Result<BTreeSet<String>, Error> {
         Ok(self.store.with_read(|conn| {
             conn.prepare(&format!(
                 "SELECT record_id FROM {} WHERE session_ref = ?1 AND removed_at IS NULL",
@@ -257,7 +254,7 @@ impl Cursors {
     }
 
     /// Record a new stream, before its first admit.
-    pub(crate) fn create(&self, cursor: &Cursor) -> Result<(), Error> {
+    pub fn create(&self, cursor: &Cursor) -> Result<(), Error> {
         self.store.with_conn_fenced(|tx| self.insert(tx, cursor))?;
         Ok(())
     }
@@ -317,12 +314,7 @@ impl Cursors {
     /// with the record-id changes of the frames that admit completed, in one transaction.
     /// Refused when the stored end isn't `from`, the end the admit started at: a cursor
     /// never moves except from the end it was read at.
-    pub(crate) fn admitted(
-        &self,
-        from: u64,
-        cursor: &Cursor,
-        ids: &IdChanges,
-    ) -> Result<(), Error> {
+    pub fn admitted(&self, from: u64, cursor: &Cursor, ids: &IdChanges) -> Result<(), Error> {
         let at = cursor.end as i64;
         let mut totals = self
             .message_totals
@@ -604,7 +596,7 @@ impl Cursors {
             .query_map(
                 rusqlite::params_from_iter(std::iter::once(session_ref).chain(ids.iter().copied())),
                 |row| {
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "test-seams"))]
                     self.digest_rows_read
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     Ok((row.get(0)?, row.get(1)?))
@@ -632,7 +624,7 @@ impl Cursors {
         if let Some(total) = totals.get(session_ref) {
             return Ok(*total);
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         self.byte_total_scans
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let total = self.store.with_read(|conn| {

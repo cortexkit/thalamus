@@ -5,7 +5,7 @@ pub const PRE_USER: &str = "/oc2/pre_user";
 
 /// A message id in OpenCode 2's own form (`msg_` and its ascending id): six bytes of
 /// time and counter as hex, then fourteen random base-62 characters.
-pub(crate) fn message_id() -> String {
+pub fn message_id() -> String {
     use rand::RngCore;
     static LAST: Mutex<(u64, u64)> = Mutex::new((0, 0));
     let now = crate::now().0;

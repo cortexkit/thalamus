@@ -38,73 +38,68 @@ pub fn supervisor_entry() -> Option<i32> {
 pub mod logging;
 
 #[cfg(test)]
-#[path = "../../../tests/support/tracing.rs"]
-mod test_tracing;
+use thalamus_harness_runner::test_tracing;
 
-mod agent_data;
+use thalamus_harness_runner::agent_data;
 pub mod agent_streams;
 mod billing_roots;
-pub mod bridge;
+pub use thalamus_harness_runner::bridge;
 pub mod claude_code;
 pub mod cli;
-pub mod compaction;
+pub use thalamus_harness_runner::compaction;
 pub mod config;
 mod settings;
 pub use settings::user_path;
 pub(crate) mod drain;
-pub mod engram_catalog;
+pub use thalamus_harness_runner::engram_catalog;
 pub(crate) mod fact_events;
 pub mod harness_move_command;
-pub(crate) mod head_tools;
+pub(crate) use thalamus_harness_runner::head_tools;
 pub mod health;
 mod held_exit;
-pub mod high_water;
+pub use thalamus_harness_runner::high_water;
 pub mod holder_launch;
-pub(crate) mod host_db;
+pub(crate) use thalamus_harness_runner::host_db;
 mod journal_hosts;
 pub mod module_secrets;
 pub mod move_sessions;
 pub mod moved_rows;
 pub mod moved_view;
-pub mod native_tools;
-pub mod neutral;
+pub use thalamus_harness_runner::native_tools;
+pub use thalamus_harness_runner::neutral;
 pub mod opencode2;
-pub(crate) mod payer;
+pub(crate) use thalamus_harness_runner::payer;
 pub mod pi_head;
 pub mod pi_hosted;
 pub mod preflight;
 pub mod reclaim_lines;
-mod remote_outage;
-pub mod removals;
+pub use thalamus_harness_runner::removals;
 pub mod restore_install;
 pub mod retention_apply_command;
-mod routing;
+use thalamus_harness_runner::routing;
 pub mod runner;
 mod runner_assembly;
 pub use runner_assembly::{RunnerAssembly, StoreAssembly};
-pub mod runner_snapshot;
+pub use thalamus_harness_runner::runner_snapshot;
 pub(crate) mod scenario_copy;
-pub mod session_events;
+pub use thalamus_harness_runner::session_events;
 pub mod session_rows;
 pub mod staging;
-mod store_schema;
-mod stream_digest;
+use thalamus_harness_runner::store_schema;
 pub mod vault_relay;
 pub mod wire;
 
-pub(crate) use thalamus_harness_support::{absent, module_identity, private_fs, sqlite_integer};
+#[cfg(test)]
+pub(crate) use thalamus_harness_support::absent;
 pub use thalamus_harness_support::{management, now, Error, MODULE_ID};
+pub(crate) use thalamus_harness_support::{module_identity, private_fs, sqlite_integer};
 
-/// The module id of the runner that hosts sessions of `harness`: this module hosts every
-/// harness's sessions (OpenCode 2, Pi and Claude Code). A session's llm-runner reference
-/// is computed over it (as every reader computes it), so everything this binary publishes
-/// about a session (its turn events, step hints) names it the same way.
-pub fn runner_module(_harness: &str) -> &'static str {
-    MODULE_ID
-}
+pub use thalamus_harness_runner::runner_module;
 
 #[cfg(test)]
-pub(crate) mod step_cost;
+pub(crate) use thalamus_harness_runner::step_cost;
+#[cfg(test)]
+mod runner_tests;
 #[cfg(test)]
 mod tests;
 pub use thalamus_harness::process_identity;

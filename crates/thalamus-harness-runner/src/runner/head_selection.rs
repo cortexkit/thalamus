@@ -20,7 +20,7 @@ use cortexkit_role_llm_runner::errors;
 
 /// A model a run may run under, and when the runner recorded the switch to it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Choice {
+pub struct Choice {
     pub provider: String,
     pub model: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -44,7 +44,7 @@ impl Choice {
 
 /// What a session records for head selection.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct HeadSelection {
+pub struct HeadSelection {
     /// The `plan.model` of the last plan accepted with one. A later plan records a switch
     /// only when its `plan.model` differs from this, so an unchanged plan never undoes a
     /// host switch made since.

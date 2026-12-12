@@ -1,0 +1,69 @@
+//! The runner (`thalamus_harness_runner::runner`), and the tests that drive it on the
+//! module's real hosts, which stay in the module because they need those hosts.
+pub use thalamus_harness_runner::runner::*;
+
+// The imports the runner's own module had, which the tests below take through `use super::*`.
+#[cfg(test)]
+#[allow(unused_imports)]
+use {
+    crate::native_tools::{Provider, Registration},
+    cortexkit_role_llm_runner::run::interrupt_reasons::{
+        HOST_EXITED, HOST_INTERRUPTED, RUNNER_CRASH, RUNNER_SHUTDOWN,
+    },
+    serde::{Deserialize, Serialize},
+    serde_json::{json, Map, Value},
+    std::{
+        collections::BTreeMap,
+        sync::{Arc, Mutex},
+    },
+    subc_protocol::{scope::ScopeStamp, BindIdentity, Principal},
+    thalamus_harness::{
+        contract::{DeliveryId, SessionHandle},
+        ledger::ReceiptChange,
+    },
+};
+
+#[cfg(test)]
+pub(crate) mod test_tool_versions_real;
+#[cfg(test)]
+mod tests_claude_code;
+#[cfg(test)]
+mod tests_claude_code_real;
+#[cfg(test)]
+pub(crate) mod tests_opencode2_real;
+// Runner test files the module's own tests share, kept at the paths they had.
+#[cfg(test)]
+pub(crate) use crate::runner_tests::{
+    runner_daemon_upgrade_tests as daemon_upgrade_tests,
+    runner_tests_call_yield as tests_call_yield,
+};
+#[cfg(test)]
+mod tests_pi_head_input;
+#[cfg(test)]
+mod tests_pi_history;
+#[cfg(test)]
+mod tests_pi_identity;
+#[cfg(test)]
+mod tests_pi_step_cost;
+
+pub mod export {
+    pub use thalamus_harness_runner::runner::export::*;
+    #[cfg(test)]
+    mod tests_opencode2_real;
+}
+
+pub mod import {
+    pub use thalamus_harness_runner::runner::import::*;
+    #[cfg(test)]
+    mod tests_real;
+}
+
+pub mod fork {
+    pub use thalamus_harness_runner::runner::fork::*;
+    pub mod pi {
+        pub use thalamus_harness_runner::runner::fork::pi::*;
+        #[cfg(test)]
+        #[path = "../../../pi_head/fork/tests.rs"]
+        mod tests;
+    }
+}

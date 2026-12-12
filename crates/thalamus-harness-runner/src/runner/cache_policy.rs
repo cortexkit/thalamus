@@ -57,7 +57,7 @@ pub struct Declared {
 /// cache request `ttl`: an hour for `long`, none for `none`, and Claude Code's own
 /// 5 minutes for `short`, no request, or a lifetime this build doesn't know. The step
 /// hint reports it and the gateway's warming schedules by it, so both read it here.
-pub(crate) fn claude_code_marker_ttl_ms(ttl: Option<Ttl>) -> Option<u64> {
+pub fn claude_code_marker_ttl_ms(ttl: Option<Ttl>) -> Option<u64> {
     match ttl {
         Some(Ttl::Long) => Some(3_600_000),
         Some(Ttl::None) => None,
@@ -92,7 +92,7 @@ pub(crate) struct State {
 
 /// A session's cache facts since this module started.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Facts {
+pub struct Facts {
     /// The newest touch, by its `at`.
     pub touch: Option<Touch>,
     /// The newest time warming stopped, by its `at`.
@@ -111,7 +111,7 @@ impl Facts {
     /// When the session's cache expires by the newest touch: `None` while that is unknown
     /// (no touch since this module started) or the provider caches without a stated
     /// lifetime. Which model's cache that is decides [`Runner::cache_expired`].
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     pub(crate) fn expires_at(&self) -> Option<u64> {
         self.touch.as_ref().and_then(Touch::expires_at)
     }
@@ -156,7 +156,7 @@ impl State {
 
 /// One cache touch the auth plugin reported.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Touch {
+pub struct Touch {
     /// Epoch milliseconds: when the provider's answer arrived, or the warm was answered.
     pub at: u64,
     pub lifetime: Lifetime,
@@ -167,7 +167,7 @@ pub(crate) struct Touch {
 }
 
 impl Touch {
-    pub(crate) fn expires_at(&self) -> Option<u64> {
+    pub fn expires_at(&self) -> Option<u64> {
         match self.lifetime {
             Lifetime::Ms(ms) => Some(self.at.saturating_add(ms)),
             Lifetime::Implicit => None,
@@ -177,7 +177,7 @@ impl Touch {
 
 /// The lifetime a provider applied to a touch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Lifetime {
+pub enum Lifetime {
     Ms(u64),
     /// The provider caches without a stated lifetime.
     Implicit,
@@ -185,7 +185,7 @@ pub(crate) enum Lifetime {
 
 /// What touched the cache.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Source {
+pub enum Source {
     /// A real model request.
     Response,
     /// A keep-warm request.
@@ -195,7 +195,7 @@ pub(crate) enum Source {
 /// Warming stopped, with the auth plugin's reason truncated at a UTF-8 character
 /// boundary if it exceeds [`MAX_REASON_BYTES`].
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Stop {
+pub struct Stop {
     pub at: u64,
     pub reason: String,
 }
@@ -349,7 +349,7 @@ fn stop_of(report: &Value) -> Option<Stop> {
 impl Runner {
     /// Takes the providers `harness`'s configuration names as ones whose auth plugin reads
     /// the request.
-    pub(crate) fn declare_cache_policy(&self, harness: &str, providers: &[String]) {
+    pub fn declare_cache_policy(&self, harness: &str, providers: &[String]) {
         self.store
             .cache_policy
             .providers
@@ -372,7 +372,7 @@ impl Runner {
 
     /// Takes `harness` as one whose warming keeps a cache warm only while a run waits on
     /// its tool calls (`keep_warm: "tool_waits"`), declared beside `cache_policy`.
-    pub(crate) fn declare_cache_tool_waits(&self, harness: &str) {
+    pub fn declare_cache_tool_waits(&self, harness: &str) {
         self.store
             .cache_policy
             .tool_waits
@@ -490,7 +490,7 @@ impl Runner {
     /// when the run started. A request whose run the runner hasn't recorded yet (a turn
     /// the person typed into the host) takes the session's latest accepted request, which
     /// is what a run starting then would take.
-    pub(crate) fn request_cache(&self, session_ref: &str) -> Result<Option<Cache>, Error> {
+    pub fn request_cache(&self, session_ref: &str) -> Result<Option<Cache>, Error> {
         let runs: Vec<RunRecord> = self.store.snapshot(session_ref, |tx| tx.live_runs())?;
         if let Some(run) = runs.into_iter().rev().find(|run| run.state == "active") {
             return Ok(run.cache);
@@ -509,7 +509,7 @@ impl Runner {
     /// `null` only leaves the plugin's own choice in place, which core relies on for
     /// sessions it created before it sent cache requests, and for runners and harnesses
     /// that don't declare the group.
-    pub(crate) fn answer_cache(
+    pub fn answer_cache(
         &self,
         session_ref: &str,
         harness: &str,
@@ -535,7 +535,7 @@ impl Runner {
     /// named one, the model the session was launched with. A run's first request that goes
     /// out without asking renders under the policy this answer lists, so a refresh that
     /// changed only the policy reaches that run from its first request.
-    pub(crate) fn answer_run_cache(
+    pub fn answer_run_cache(
         &self,
         session_ref: &str,
         harness: &str,
@@ -552,7 +552,7 @@ impl Runner {
     }
 
     /// The session's cache facts since this module started, if any were observed.
-    pub(crate) fn cache_facts(&self, session_ref: &str) -> Option<Facts> {
+    pub fn cache_facts(&self, session_ref: &str) -> Option<Facts> {
         self.store
             .cache_policy
             .sessions
@@ -564,7 +564,7 @@ impl Runner {
 
     /// A real Claude Code request restarts warming even if its answer never touches the
     /// cache. Record the handoff independently of the response and warm-touch clock.
-    pub(crate) fn claude_code_request_started(&self, session_ref: &str) {
+    pub fn claude_code_request_started(&self, session_ref: &str) {
         let at = Some(self.now());
         let mut sessions = self
             .store
@@ -580,7 +580,7 @@ impl Runner {
     /// Any other report is left to the caller. A malformed one is dropped. Only the newest
     /// touch and the newest stop are kept, so a touch the plugin's bridge sends again after
     /// a newer one arrived changes nothing.
-    pub(crate) fn take_cache_report(&self, session_ref: &str, report: &Value) -> bool {
+    pub fn take_cache_report(&self, session_ref: &str, report: &Value) -> bool {
         match report["kind"].as_str() {
             Some(kinds::TOUCH) => {
                 let Some(mut touch) = touch_of(report) else {

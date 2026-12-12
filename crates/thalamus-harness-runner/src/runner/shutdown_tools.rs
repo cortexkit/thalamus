@@ -20,8 +20,8 @@ use tokio::{
 const YIELD_WINDOW: Duration =
     Duration::from_millis(cortexkit_role_tool_provider::CALL_YIELD_DEADLINE_MS);
 const YIELD_RESULT_MARGIN: Duration = Duration::from_millis(500);
-pub(crate) const UNKNOWN_JOURNAL_WINDOW: Duration = Duration::from_secs(2);
-pub(crate) const SHUTDOWN_TEARDOWN_RESERVE: Duration = Duration::from_secs(6);
+pub const UNKNOWN_JOURNAL_WINDOW: Duration = Duration::from_secs(2);
+pub const SHUTDOWN_TEARDOWN_RESERVE: Duration = Duration::from_secs(6);
 
 #[derive(Clone, Copy, Default)]
 enum Unanswered {
@@ -39,7 +39,7 @@ pub(crate) fn known(outcome: &serde_json::Value) -> bool {
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Counts {
+pub struct Counts {
     pub finished: usize,
     pub handed_back: usize,
     pub unknown: usize,
@@ -159,13 +159,13 @@ impl Drop for Dispatch {
 }
 
 /// The summary is logged even if the control connection closes before the deadline.
-pub(crate) struct Settle {
+pub struct Settle {
     calls: Arc<Calls>,
     provider: Option<Arc<dyn crate::native_tools::Provider>>,
 }
 
 impl Settle {
-    pub(crate) async fn until(&self, deadline: Instant) -> Counts {
+    pub async fn until(&self, deadline: Instant) -> Counts {
         let now = Instant::now();
         // Start hand-back early enough for the provider's full answer window and for
         // the host to record the original call's reply. A shorter notice asks at once.
@@ -196,7 +196,7 @@ impl Settle {
 
     /// Answer keyed calls that still have no provider result. Their dispatch guards
     /// stay active until the host journals the answer or readiness is due.
-    pub(crate) async fn publish_unknown_until(&self, deadline: Instant) {
+    pub async fn publish_unknown_until(&self, deadline: Instant) {
         if Instant::now() < deadline {
             self.calls
                 .unanswered
@@ -220,11 +220,11 @@ impl Drop for Settle {
 }
 
 impl Runner {
-    pub(crate) fn daemon_shutdown_fenced(&self) -> bool {
+    pub fn daemon_shutdown_fenced(&self) -> bool {
         self.shutdown_tools.fenced()
     }
 
-    pub(crate) fn begin_daemon_shutdown(&self, accepting: bool) -> Option<Settle> {
+    pub fn begin_daemon_shutdown(&self, accepting: bool) -> Option<Settle> {
         let mut state = self.shutdown_tools.state.lock().unwrap();
         if state.fenced {
             return None;

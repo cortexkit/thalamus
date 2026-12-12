@@ -12,7 +12,7 @@ use crate::native_tools::HandedBack;
 
 /// A handed-back call whose notice hasn't been dealt with yet.
 #[derive(Clone, Debug)]
-pub(crate) struct WaitingNotice {
+pub struct WaitingNotice {
     pub session_ref: String,
     /// The host's key for the call.
     pub call_key: String,

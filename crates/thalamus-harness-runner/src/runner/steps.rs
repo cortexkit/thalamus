@@ -4,12 +4,12 @@
 use super::*;
 
 /// A step could not use a compaction view required by its plan.
-pub(crate) const COMPACTION_UNAVAILABLE: &str = "compaction_unavailable";
+pub const COMPACTION_UNAVAILABLE: &str = "compaction_unavailable";
 
 /// An internal result for a model step or tool call that needs a temporarily unavailable
 /// module. The held OpenCode 2 and Pi plugin endpoints can return HTTP 503 with it so
 /// the plugin can retry. It is not a runner contract refusal code.
-pub(crate) const RECOVERING: &str = "recovering";
+pub const RECOVERING: &str = "recovering";
 
 /// Build the run error for a configured compaction provider. Callers use it when the
 /// host cannot apply compaction or a step could not obtain a usable view. Refusing the

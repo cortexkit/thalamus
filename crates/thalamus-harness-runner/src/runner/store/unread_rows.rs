@@ -6,7 +6,7 @@
 //! copies at a host start). Current compaction and host checks don't use the rows.
 //! Cleanup still accesses the tables, and their shipped migrations stay in the chain.
 use super::*;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 use crate::sqlite_integer::{read_u64, sql_i64};
 
 /// Each table whose rows are reclaimed, with its primary key columns.

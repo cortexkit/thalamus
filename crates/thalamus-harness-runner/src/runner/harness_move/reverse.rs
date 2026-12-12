@@ -12,7 +12,7 @@ use sha2::{Digest, Sha256};
 use std::{io, io::Write};
 use uuid::Uuid;
 
-pub(super) struct Transcript<'a, W> {
+pub struct Transcript<'a, W> {
     out: W,
     hosts: &'a dyn MoveHosts,
     source_ref: &'a str,

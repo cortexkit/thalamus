@@ -16,12 +16,12 @@ pub(crate) trait Connector: Send + Sync {
     async fn bind(&self) -> Result<Box<dyn Reader>, &'static str>;
 }
 
-pub(crate) struct SdkBus {
+pub struct SdkBus {
     connector: Arc<dyn Connector>,
     reader: Mutex<Option<Box<dyn Reader>>>,
 }
 impl SdkBus {
-    pub(crate) fn new(live: Arc<crate::session_events::live::LiveBus>) -> Self {
+    pub fn new(live: Arc<crate::session_events::live::LiveBus>) -> Self {
         Self::with_connector(Arc::new(Connect(live)))
     }
     pub(crate) fn with_connector(connector: Arc<dyn Connector>) -> Self {

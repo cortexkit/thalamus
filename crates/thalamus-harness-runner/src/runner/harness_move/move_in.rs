@@ -8,7 +8,7 @@ use serde_json::{json, Map, Value};
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Model {
+pub struct Model {
     pub provider: String,
     pub model: String,
 }
@@ -23,7 +23,7 @@ impl Model {
 }
 
 #[derive(Clone, Deserialize, Serialize)]
-pub(super) struct Setup {
+pub struct Setup {
     pub preset: String,
     pub model: Model,
 }
@@ -89,7 +89,7 @@ struct Rules {
 }
 
 #[derive(Serialize)]
-pub(super) struct MoveIn {
+pub struct MoveIn {
     session: Session,
     source_harness: String,
     source_session: String,

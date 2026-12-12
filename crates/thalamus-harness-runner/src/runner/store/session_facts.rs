@@ -80,7 +80,7 @@ impl Store {
         })
     }
 
-    #[cfg_attr(test, track_caller)]
+    #[cfg_attr(any(test, feature = "test-seams"), track_caller)]
     pub(in crate::runner) fn sweep_facts<R>(
         &self,
         reference: &str,
@@ -94,7 +94,7 @@ impl Store {
         )
     }
 
-    #[cfg_attr(test, track_caller)]
+    #[cfg_attr(any(test, feature = "test-seams"), track_caller)]
     pub(in crate::runner) fn io_facts<R>(
         &self,
         reference: &str,
@@ -103,7 +103,7 @@ impl Store {
         self.projected_snapshot(reference, IoMembers::PATHS, |entry| &mut entry.io, finish)
     }
 
-    #[cfg_attr(test, track_caller)]
+    #[cfg_attr(any(test, feature = "test-seams"), track_caller)]
     fn projected_snapshot<T: Clone + PartialEq + DeserializeOwned, R>(
         &self,
         reference: &str,
@@ -132,7 +132,7 @@ impl Store {
                         .current(reference, generation)
                         .is_some()
             }) {
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-seams"))]
                 crate::runner::tests_sweep_cost::count("session projection cache hit", 1);
                 #[cfg(any(test, feature = "test-support"))]
                 if shadow_enabled() {
@@ -159,13 +159,13 @@ impl Store {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 thread_local! {
     static MEASURING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-#[cfg(test)]
-pub(in crate::runner) fn without_shadow() -> impl Drop {
+#[cfg(any(test, feature = "test-seams"))]
+pub fn without_shadow() -> impl Drop {
     struct Reset;
     impl Drop for Reset {
         fn drop(&mut self) {
@@ -178,9 +178,9 @@ pub(in crate::runner) fn without_shadow() -> impl Drop {
 
 #[cfg(any(test, feature = "test-support"))]
 pub(in crate::runner) fn shadow_enabled() -> bool {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     return !MEASURING.get();
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-seams")))]
     true
 }
 

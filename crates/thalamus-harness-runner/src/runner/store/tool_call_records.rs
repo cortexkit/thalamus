@@ -8,7 +8,7 @@ use super::*;
 /// How long a call's record is kept once the host's history holds the call's result: the
 /// record then only says the call ran, so a late repeat of it is told its result is no
 /// longer held instead of running it again.
-pub(crate) const TOMBSTONE_KEPT_MS: u64 = 30 * 24 * 60 * 60 * 1000;
+pub const TOMBSTONE_KEPT_MS: u64 = 30 * 24 * 60 * 60 * 1000;
 
 /// The condition under which the ledger keeps a stored late result however old it is
 /// (`Ledger::keep_late_results_while`): it belongs to a call whose record still waits for
@@ -24,7 +24,7 @@ pub(crate) const LATE_KEPT_WHILE: &str = "EXISTS(SELECT 1 FROM harness_runner_to
 
 /// Where a recorded call stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CallState {
+pub enum CallState {
     /// Sent to its provider, with no answer yet.
     Dispatched,
     /// The provider holds it: its result comes on the provider's late-results feed.
@@ -50,14 +50,14 @@ impl CallState {
     }
 
     /// Whether the call still waits for its outcome.
-    pub(crate) fn open(self) -> bool {
+    pub fn open(self) -> bool {
         matches!(self, Self::Dispatched | Self::Held)
     }
 }
 
 /// One recorded call.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct ToolCallRecord {
+pub struct ToolCallRecord {
     /// The host's durable key for the call.
     pub call_key: String,
     /// The model's id for the call, which a later step may reuse.
@@ -101,9 +101,7 @@ pub(crate) struct ToolCallRecord {
 }
 
 impl ToolCallRecord {
-    pub(crate) fn remote_route(
-        &self,
-    ) -> Option<&cortexkit_role_llm_runner::tool_routes::ToolRoute> {
+    pub fn remote_route(&self) -> Option<&cortexkit_role_llm_runner::tool_routes::ToolRoute> {
         self.tool_route.as_ref()?.remote()
     }
 
@@ -121,7 +119,7 @@ impl ToolCallRecord {
     /// result a host then stores for the call can't tell the stop from the tool's own
     /// failure, so such a record is kept whole when the host stores that result, and reads
     /// take the stop from it.
-    pub(crate) fn stopped_unanswered(&self) -> bool {
+    pub fn stopped_unanswered(&self) -> bool {
         self.withdrawal.is_some()
             || (self.state == CallState::Done
                 && self
@@ -194,7 +192,7 @@ const PRUNABLE_TOMBSTONE: &str = "state='tombstone' AND (
           AND d.call_key=harness_runner_tool_call.call_key))";
 
 /// The provider-side identity of a call still owed a terminal result at retirement.
-pub(crate) struct AwaitedCall {
+pub struct AwaitedCall {
     pub provider: String,
     pub key: String,
     pub carrier: String,
@@ -254,7 +252,7 @@ impl Tx<'_> {
     }
 
     /// The session's record of call `key`, if one was written.
-    pub(crate) fn tool_call_record(&self, key: &str) -> rusqlite::Result<Option<ToolCallRecord>> {
+    pub fn tool_call_record(&self, key: &str) -> rusqlite::Result<Option<ToolCallRecord>> {
         self.tx
             .query_row(
                 &format!("SELECT {COLUMNS} FROM harness_runner_tool_call WHERE session_ref=?1 AND call_key=?2"),
@@ -321,11 +319,7 @@ impl Tx<'_> {
     /// Record a call about to be sent to its provider, unless its key is already
     /// recorded. Whether it was recorded here decides whether it is sent: a key recorded
     /// first by another request is answered from that record instead.
-    pub(crate) fn record_tool_call(
-        &self,
-        record: &ToolCallRecord,
-        now: u64,
-    ) -> rusqlite::Result<bool> {
+    pub fn record_tool_call(&self, record: &ToolCallRecord, now: u64) -> rusqlite::Result<bool> {
         let changed = self.tx.execute(
             "INSERT OR IGNORE INTO harness_runner_tool_call(session_ref,call_key,tool_call_id,incarnation,provider,tool,schema_pin,args_digest,args,execution_mode,scope,deadline_at,state,outcome,provider_key,dispatches,changed_at,tool_route) \
              VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,'dispatched',NULL,?13,?14,?15,?16)",
@@ -377,7 +371,7 @@ impl Tx<'_> {
     /// outcome too: being told it may have run never stopped it, so a result that comes
     /// for it afterwards is what it did. A call lost at its deadline ([`Self::lose_tool_call`])
     /// is never waited on afterwards, so nothing settles it.
-    pub(crate) fn settle_tool_call(
+    pub fn settle_tool_call(
         &self,
         key: &str,
         incarnation: &str,
@@ -524,7 +518,7 @@ impl Tx<'_> {
     /// and of the calls the model named `call_ids`: their records keep only that they ran,
     /// for [`TOMBSTONE_KEPT_MS`]. A call still out is left alone. The selection identity of
     /// a dispatched remote call outlives its result so reads can still name its computer.
-    pub(crate) fn tombstone_tool_calls(
+    pub fn tombstone_tool_calls(
         &self,
         keys: &[String],
         call_ids: &[String],
@@ -561,7 +555,7 @@ impl Tx<'_> {
     }
 
     /// Move call `key`'s answer deadline to `at`, as time passing would, for tests.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     pub(crate) fn set_tool_call_deadline(&self, key: &str, at: u64) -> rusqlite::Result<()> {
         self.tx.execute(
             "UPDATE harness_runner_tool_call SET deadline_at=?3 WHERE session_ref=?1 AND call_key=?2",
@@ -587,7 +581,7 @@ impl Store {
 
     /// Drop expired tombstones unless reads still need their remote dispatch identity.
     #[track_caller]
-    pub(crate) fn prune_tool_call_tombstones(&self, now: u64) -> Result<usize, Error> {
+    pub fn prune_tool_call_tombstones(&self, now: u64) -> Result<usize, Error> {
         let _timing = super::WriterTiming::new("");
         Ok(self.db.with_conn_fenced(|tx| {
             // A session frozen for a move refuses every delete of its rows (the move's SQL

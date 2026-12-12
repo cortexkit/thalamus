@@ -144,7 +144,7 @@ impl Runner {
     /// order they were delivered. Only a message that can hold a carrying result is
     /// looked up: an OpenCode 2 assistant message, a Pi `toolResult` entry, or a Claude
     /// Code user message holding `tool_result` blocks.
-    pub(super) fn notices_on(
+    pub fn notices_on(
         &self,
         session_ref: &str,
         session: &SessionRecord,

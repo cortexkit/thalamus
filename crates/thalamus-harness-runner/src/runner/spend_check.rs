@@ -12,16 +12,13 @@ pub enum Answer {
     Stop,
 }
 
-#[cfg(test)]
-mod tests;
-
 /// Kept on the run so a lost reply doesn't price a retry against a new catalog.
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
-pub(super) struct Checks {
+pub struct Checks {
     pub(super) revision: u64,
     pub(super) credential_id: Option<String>,
-    ordinal: u64,
-    steps: BTreeMap<String, StepCheck>,
+    pub ordinal: u64,
+    pub steps: BTreeMap<String, StepCheck>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     claude_placements: BTreeMap<String, ClaudePlacement>,
 }
@@ -38,14 +35,14 @@ struct Checked {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-struct StepCheck {
+pub struct StepCheck {
     ordinal: u64,
-    estimate: Option<NonZeroU64>,
-    questions: BTreeMap<String, VerdictRequest>,
+    pub estimate: Option<NonZeroU64>,
+    pub questions: BTreeMap<String, VerdictRequest>,
 }
 
 impl RunRecord {
-    pub(super) fn spend_revision(&self) -> u64 {
+    pub fn spend_revision(&self) -> u64 {
         self.spend_checks
             .as_ref()
             .map_or(0, |checks| checks.revision)
@@ -84,22 +81,22 @@ impl RunRecord {
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
-pub(super) struct VerdictPause {
-    pub(super) ordinal: u64,
-    pub(super) plugin_request_id: Option<String>,
-    pub(super) question: VerdictRequest,
-    pub(super) spend_limit: SpendLimitReached,
-    pub(super) budget_verdict: BudgetDenial,
+pub struct VerdictPause {
+    pub ordinal: u64,
+    pub plugin_request_id: Option<String>,
+    pub question: VerdictRequest,
+    pub spend_limit: SpendLimitReached,
+    pub budget_verdict: BudgetDenial,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
-pub(super) struct RoutingPause {
-    pub(super) plugin_request_id: Option<String>,
+pub struct RoutingPause {
+    pub plugin_request_id: Option<String>,
     #[serde(flatten)]
-    pub(super) denial: RoutingSpendDenial,
+    pub denial: RoutingSpendDenial,
 }
 
-pub(super) enum SpendPause<V = VerdictPause, R = RoutingPause> {
+pub enum SpendPause<V = VerdictPause, R = RoutingPause> {
     Verdict(V),
     Routing(R),
 }
@@ -116,7 +113,7 @@ impl SpendPause {
 }
 
 impl<'a> SpendPauseRef<'a> {
-    pub(super) fn limit(&self) -> &'a SpendLimitReached {
+    pub fn limit(&self) -> &'a SpendLimitReached {
         match self {
             Self::Routing(pause) => &pause.denial.spend_limit,
             Self::Verdict(pause) => &pause.spend_limit,
@@ -147,7 +144,7 @@ impl<'a> SpendPauseRef<'a> {
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
-pub(super) enum BudgetDenial {
+pub enum BudgetDenial {
     Refuse,
     Pending,
 }
@@ -172,7 +169,7 @@ pub(crate) const SPEND_LIMIT_ROUTING_CODE: &str = "spend_limit";
 /// `routing_code` of a step whose run already ended.
 pub(crate) const RUN_ENDED_ROUTING_CODE: &str = "run_ended";
 
-pub(crate) enum Stop {
+pub enum Stop {
     RunEnded,
     Paused(Value),
 }
@@ -280,7 +277,7 @@ impl Runner {
         .map(|_| ())
     }
 
-    pub(crate) async fn check_claude_spend(
+    pub async fn check_claude_spend(
         &self,
         session: &str,
         run_id: &str,
@@ -566,6 +563,6 @@ fn check_store_error(error: crate::Error) -> Stop {
     Stop::RunEnded
 }
 
-fn verdict_id(placement: &str, run: &str, ordinal: u64, credential: &str) -> String {
+pub fn verdict_id(placement: &str, run: &str, ordinal: u64, credential: &str) -> String {
     crate::routing::request_uuid([placement, run, &ordinal.to_string(), credential])
 }

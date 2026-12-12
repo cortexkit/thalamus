@@ -36,7 +36,7 @@ impl StepWaitSlots {
 impl Runner {
     /// What the session's newest step waited on its provider, taken out of its slot.
     /// Nothing waited when no step ran, or the step made no Setup or ride call.
-    pub(crate) fn take_step_waits(&self, session_ref: &str) -> ProviderWaits {
+    pub fn take_step_waits(&self, session_ref: &str) -> ProviderWaits {
         self.compaction()
             .and_then(|compaction| compaction.last_requests.1.slots().remove(session_ref))
             .unwrap_or_default()

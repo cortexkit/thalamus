@@ -14,13 +14,13 @@ use std::{
 pub(crate) const CODE: &str = "session_moving";
 
 #[derive(Clone, Debug)]
-pub(crate) enum Frozen {
+pub enum Frozen {
     Moving(String),
     Closed(SessionHeldElsewhereDetail),
 }
 
 impl Frozen {
-    pub(crate) fn code(&self) -> &'static str {
+    pub fn code(&self) -> &'static str {
         match self {
             Self::Moving(_) => CODE,
             Self::Closed(_) => SESSION_HELD_ELSEWHERE,
@@ -67,7 +67,7 @@ pub(crate) enum Work {
 }
 
 #[derive(Clone, Default)]
-pub(crate) struct Gate(Option<Arc<Mutex<State>>>);
+pub struct Gate(Option<Arc<Mutex<State>>>);
 
 #[derive(Default)]
 struct State {
@@ -176,7 +176,7 @@ impl Gate {
     }
 
     /// Runner writes check this inside the store's writer, which also serializes freezes.
-    pub(crate) fn check(&self, session: &str) -> Result<(), Frozen> {
+    pub fn check(&self, session: &str) -> Result<(), Frozen> {
         match self.lock() {
             Some(state) => state.check(session),
             None => Ok(()),
@@ -283,7 +283,7 @@ impl Gate {
     }
 }
 
-pub(crate) struct Activity(Option<(Gate, Arc<str>, Work)>);
+pub struct Activity(Option<(Gate, Arc<str>, Work)>);
 
 impl Drop for Activity {
     fn drop(&mut self) {

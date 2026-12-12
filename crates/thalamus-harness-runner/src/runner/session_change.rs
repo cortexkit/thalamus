@@ -38,9 +38,9 @@ use serde_json::{json, Map, Value};
 const REMEMBERED: usize = 16;
 
 pub(super) const MID_RUN_APPLY: &str = "mid_run_apply";
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 const BEFORE_MID_RUN_WRITE: &str = "before_mid_run_write";
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 const AFTER_MID_RUN_WRITE: &str = "after_mid_run_write";
 
 /// Why a later request of a run keeps no cached history from its previous requests.
@@ -71,7 +71,7 @@ pub struct MidRunApplied {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub(crate) struct MidRunRecord {
+pub struct MidRunRecord {
     pub generation: u64,
     pub run_id: String,
     pub step: String,
@@ -116,7 +116,7 @@ pub(super) fn supported_rungs() -> Rungs {
 /// session that never received a change, so a build without this group reads it as
 /// before.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub(crate) struct ChangeState {
+pub struct ChangeState {
     /// The last accepted plan's identity without its effort. Unlike fetched bytes,
     /// this distinguishes selecting an effort from asking for fresh text or tools.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -201,7 +201,7 @@ impl ChangeState {
 /// The accepted change waiting for its rung's point, with everything its fetch
 /// answered, so applying it fetches nothing.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub(crate) struct PendingPlan {
+pub struct PendingPlan {
     pub generation: u64,
     pub policy: String,
     pub plan_identity: String,
@@ -294,7 +294,7 @@ pub(super) fn changed_surfaces(tools: bool, system_text: bool) -> Vec<&'static s
 }
 
 /// Where a session's record keeps the tool definitions its host installs itself.
-pub(crate) const HOST_TOOLS: &str = "host_tools";
+pub const HOST_TOOLS: &str = "host_tools";
 
 /// The surface `pending` offers a host that installs it itself: the session's surface
 /// with the change's system text and tools, marked `install` and with its `required`
@@ -374,7 +374,7 @@ fn compaction_refusal() -> Refusal {
 /// A failed restart attempt for the pending change. The runner relaunches the host on the
 /// plan in effect, or parks the session if that fails too.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub(crate) struct ApplyFailure {
+pub struct ApplyFailure {
     pub reason: String,
     pub attempts: u64,
     pub last_attempt_ms: u64,
@@ -385,7 +385,7 @@ pub(crate) struct ApplyFailure {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub(crate) struct AcceptedRefresh {
+pub struct AcceptedRefresh {
     pub generation: u64,
     pub plan_identity: String,
     pub policy: String,
@@ -401,13 +401,13 @@ pub(crate) struct AcceptedRefresh {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub(crate) struct PolicySend {
+pub struct PolicySend {
     pub request: RefreshPolicyRequest,
     pub answer: Value,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub(crate) struct FlushSend {
+pub struct FlushSend {
     pub send_id: String,
     pub answer: Value,
 }
@@ -694,7 +694,7 @@ impl Runner {
     }
 
     /// The entry ordinal of `mid` in the session's history, when the runner has stored it.
-    pub(crate) fn stored_entry_ordinal(
+    pub fn stored_entry_ordinal(
         &self,
         session_ref: &str,
         mid: &str,
@@ -711,7 +711,7 @@ impl Runner {
     /// runner has stored it. Claude Code treats the ordinal as the boundary after its
     /// settled-history cache marker, which sits before the run's starting message
     /// (llm-runner §10.2 riding points).
-    pub(crate) fn run_start_ordinal(&self, session_ref: &str) -> Result<Option<u64>, Refusal> {
+    pub fn run_start_ordinal(&self, session_ref: &str) -> Result<Option<u64>, Refusal> {
         let Some(run_id) = self.active_run_id(session_ref) else {
             return Ok(None);
         };
@@ -1913,7 +1913,7 @@ impl Runner {
         }
         let now = self.now();
         let tools_digest = super::signed_floor::offered_tools(&session).digest();
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         if mid_run.is_some() && self.stops_at(session_ref, BEFORE_MID_RUN_WRITE) {
             return Err("the module stopped before applying the plan".into());
         }
@@ -1991,7 +1991,7 @@ impl Runner {
         if let Some(wal_seq) = stamp_control {
             self.fence_display_on_stamp_change(session_ref, wal_seq);
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         if mid_run.is_some() && self.stops_at(session_ref, AFTER_MID_RUN_WRITE) {
             return Err("the module stopped after applying the plan".into());
         }
@@ -2081,7 +2081,7 @@ impl Runner {
     /// with `install: true`: it is in effect only once the host confirms it read
     /// the installed surface back (`confirm_surface`). The handshake runs before the
     /// run's first model request, so `immediately` reaches exactly the next run.
-    pub(crate) async fn run_start_surface(&self, session_ref: &str) -> Result<Value, Refusal> {
+    pub async fn run_start_surface(&self, session_ref: &str) -> Result<Value, Refusal> {
         let _guard = self.lock(session_ref).await;
         let session = self.finish_reconciled_notes(session_ref).await?;
         let due = due_in_place(&session);
@@ -2098,7 +2098,7 @@ impl Runner {
 
     /// Offer a catalog install only on the host's first, full request at a reconcile point.
     /// The host sends the same confirmation it sends for an owner plan install.
-    pub(crate) async fn discover_run_start_surface(
+    pub async fn discover_run_start_surface(
         &self,
         session_ref: &str,
     ) -> Result<Option<Value>, Refusal> {
@@ -2175,7 +2175,7 @@ impl Runner {
     }
 
     /// The session's surface in effect, offering no pending change.
-    pub(crate) async fn surface_in_effect(&self, session_ref: &str) -> Result<Value, Refusal> {
+    pub async fn surface_in_effect(&self, session_ref: &str) -> Result<Value, Refusal> {
         let _guard = self.lock(session_ref).await;
         let session = self
             .session(session_ref)?
@@ -2186,7 +2186,7 @@ impl Runner {
     /// [`Self::surface_in_effect`] read from the session's record without taking its lock:
     /// for a host that starts its process while the runner hands it a delivery, which
     /// the runner may do holding that lock.
-    pub(crate) fn surface_on_record(&self, session_ref: &str) -> Result<Value, Refusal> {
+    pub fn surface_on_record(&self, session_ref: &str) -> Result<Value, Refusal> {
         let session = self
             .session(session_ref)?
             .ok_or_else(|| Refusal::invalid("session_id"))?;
@@ -2215,7 +2215,7 @@ impl Runner {
 
     /// Removed names are visible to the gate only while the run that saw them offered
     /// is active. The applied record itself is kept for restart and audit.
-    pub(crate) fn mid_run_removed_tools(&self, session_ref: &str) -> Result<Vec<String>, Refusal> {
+    pub fn mid_run_removed_tools(&self, session_ref: &str) -> Result<Vec<String>, Refusal> {
         Ok(self
             .store
             .snapshot(session_ref, |tx| tx.lifetime())?
@@ -2259,7 +2259,7 @@ impl Runner {
     }
 
     /// The run the runner holds active for the session, if any.
-    pub(crate) fn active_run_id(&self, session_ref: &str) -> Option<String> {
+    pub fn active_run_id(&self, session_ref: &str) -> Option<String> {
         self.store
             .read(session_ref, |tx| {
                 Ok(tx
@@ -2276,7 +2276,7 @@ impl Runner {
     /// The host found a model request of a running run carrying tools other than the
     /// run's own surface, changed by other code after the run started, and stopped the
     /// run before that request: it ends `error` with `host_relaunch_failed`.
-    pub(crate) async fn surface_diverged(&self, session_ref: &str) -> Result<(), Refusal> {
+    pub async fn surface_diverged(&self, session_ref: &str) -> Result<(), Refusal> {
         self.abort_run_start(session_ref, "surface_changed_mid_run")
             .await
     }
@@ -2284,11 +2284,7 @@ impl Runner {
     /// The host stopped the starting run before its first model request reached the
     /// provider, or stopped a later request after detecting a changed surface. Record
     /// the error for the next run ending; any pending change remains pending.
-    pub(crate) async fn abort_run_start(
-        &self,
-        session_ref: &str,
-        reason: &str,
-    ) -> Result<(), Refusal> {
+    pub async fn abort_run_start(&self, session_ref: &str, reason: &str) -> Result<(), Refusal> {
         let _guard = self.lock(session_ref).await;
         let mut session = self
             .session(session_ref)?
@@ -2316,7 +2312,7 @@ impl Runner {
     /// refused at the per-call gate, and the answer is the surface in effect, which the
     /// host must put back. A failed required change answers `abort`: the starting run
     /// must stop before any model request, ending `error` with `host_relaunch_failed`.
-    pub(crate) async fn confirm_surface(
+    pub async fn confirm_surface(
         &self,
         session_ref: &str,
         generation: u64,
@@ -2327,7 +2323,7 @@ impl Runner {
             .await
     }
 
-    pub(crate) async fn confirm_surface_with_order(
+    pub async fn confirm_surface_with_order(
         &self,
         session_ref: &str,
         generation: u64,
@@ -2453,7 +2449,7 @@ impl Runner {
             // pending change once it has applied, and would never record it. Recorded
             // first, a repeat records it again, which changes nothing.
             self.set_up_added_provider(session_ref, &pending).await;
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-seams"))]
             if self.stops_at(session_ref, super::answers::AFTER_SETUP_AGAIN) {
                 return Err(Refusal::transient("the module stopped"));
             }
@@ -2582,8 +2578,8 @@ impl Runner {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) async fn restart_unchanged_plan_for_test(
+    #[cfg(any(test, feature = "test-seams"))]
+    pub async fn restart_unchanged_plan_for_test(
         &self,
         reference: &str,
     ) -> Result<SessionRecord, String> {

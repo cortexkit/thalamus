@@ -19,14 +19,14 @@ use std::{
 
 mod admissions;
 mod budget;
-pub(crate) use budget::VERDICT_WAIT;
+pub use budget::VERDICT_WAIT;
 mod continuation;
 mod live;
 pub(crate) mod outbox;
 mod spend_reask;
 pub(crate) use spend_reask::{Reasked, ReaskedChoice};
-#[cfg(test)]
-pub(crate) mod tests;
+#[cfg(any(test, feature = "test-seams"))]
+pub mod tests;
 
 pub(crate) use outbox::ParkedSink;
 use outbox::{Next, Pushed};
@@ -155,7 +155,7 @@ const AWAY_BACKOFF_MAX: Duration = Duration::from_secs(4);
 /// The longest a module's stop waits for the observations not yet sent to routing
 /// ([`Relay::drain`]). The stop takes it from its own budget and never adds to that
 /// budget.
-pub(crate) const DRAIN_BUDGET: Duration = Duration::from_secs(5);
+pub const DRAIN_BUDGET: Duration = Duration::from_secs(5);
 
 /// How long after a transient provider failure that named no retry time routing is asked
 /// to keep the account off new admissions: routing's own default for such a failure, so
@@ -172,7 +172,7 @@ const TRANSIENT_BACKOFF_DEFAULT_MS: u64 = 5_000;
 const REFUSABLE_METHODS: &[&str] = &["apikey"];
 
 #[async_trait]
-pub(crate) trait Provider: Send + Sync {
+pub trait Provider: Send + Sync {
     async fn call(&self, module: &str, method: &str, params: Value) -> Result<Value, CallFailure>;
     /// Ask under the durable run's delivery authority. Providers without scoped
     /// transport must not issue an unscoped call on its behalf.
@@ -228,7 +228,7 @@ async fn call(
 
 /// Why no routing module could be asked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Undiscovered {
+pub enum Undiscovered {
     /// No module provides routing to this one, so nothing chooses its accounts.
     NoRouter,
     /// The daemon couldn't be reached or couldn't name one routing module. A router may
@@ -238,7 +238,7 @@ pub(crate) enum Undiscovered {
 
 /// Why a call to routing brought back no result.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum CallFailure {
+pub enum CallFailure {
     /// Routing itself refused the call: the refusal's body, with its `code` and
     /// `detail`.
     Refused(Value),
@@ -272,9 +272,14 @@ impl CallFailure {
     }
 }
 
+/// Run-error detail reserved for a 502 the Claude Code gateway generated after a failed
+/// connection.
+pub const UPSTREAM_UNREACHABLE: &str = "thalamus.claude_code.upstream_unreachable";
+
 /// An account routing admitted: routing's account id and the vault credential that
 /// serves it.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+
 pub struct Choice {
     pub account_id: String,
     pub credential_id: String,
@@ -288,9 +293,9 @@ pub struct Choice {
 /// Must be present in `cortexkit-role-routing`'s auth-method table. A company
 /// gateway matches a harness's provider limit by what it serves, so its own provider
 /// id is never listed in that limit.
-pub(crate) const GATEWAY_METHOD: &str = "gateway";
+pub const GATEWAY_METHOD: &str = "gateway";
 
-pub(crate) fn usable_provider_code(code: &str) -> bool {
+pub fn usable_provider_code(code: &str) -> bool {
     (1..=64).contains(&code.len())
         && code
             .bytes()
@@ -384,7 +389,7 @@ pub enum Admission {
 }
 
 impl Admission {
-    pub(crate) fn credential_id(&self) -> Option<&str> {
+    pub fn credential_id(&self) -> Option<&str> {
         match self {
             Self::Chosen(choice)
             | Self::Hold {
@@ -528,12 +533,12 @@ fn unanswered(error: &cortexkit_role_llm_runner::run::RunError) -> bool {
         || (error.status == Some(502)
             && error.provider_code == cortexkit_role_llm_runner::errors::provider_codes::PROVIDER_ERROR
             && error.provider_detail_code.as_deref()
-                == Some(crate::claude_code::gateway::UPSTREAM_UNREACHABLE))
+                == Some(crate::routing::UPSTREAM_UNREACHABLE))
 }
 
 /// Local evidence about the last attempt the Claude gateway sent on an admission.
 #[derive(Clone, Copy)]
-pub(crate) enum GatewayAttempt {
+pub enum GatewayAttempt {
     AwaitingResponse,
     Answered,
     RateLimited { retry_at_ms: u64 },
@@ -624,7 +629,7 @@ enum AccountForError {
 
 /// What routing answered for one account request, and routing's refusal code when it
 /// refused (a hold's `account_hold` included), with the times its refusal named.
-pub(crate) struct Selection {
+pub struct Selection {
     pub admission: Admission,
     pub admission_id: Option<String>,
     pub spend_revision: Option<u64>,
@@ -659,7 +664,7 @@ pub(crate) struct Selection {
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
-pub(crate) struct RoutingSpendDenial {
+pub struct RoutingSpendDenial {
     pub question: Value,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub account_id: Option<String>,
@@ -695,7 +700,7 @@ pub(crate) struct SelectionFence {
 /// A routing reservation and the admission that placed it. A continuation can change
 /// the account without changing the placement of a hold it returns again.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct PlacedHold {
+pub struct PlacedHold {
     pub hold_id: String,
     pub expires_at_ms: u64,
     pub admission_id: String,
@@ -1058,7 +1063,7 @@ impl AccountEvent {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     fn capacity_pause(&self) -> Option<CapacityPause> {
         match self {
             Self::Capacity(pause) => Some(*pause),
@@ -1179,11 +1184,11 @@ struct Queued {
 /// runs.
 type DrainDeadline = Option<tokio::time::Instant>;
 
-pub(crate) struct Relay {
+pub struct Relay {
     provider: Arc<dyn Provider>,
     routing_outage: crate::remote_outage::Outage,
     budget_outage: crate::remote_outage::Outage,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     pub(crate) stop_after_hold_commit: AtomicBool,
     runner: std::sync::OnceLock<std::sync::Weak<crate::runner::Runner>>,
     latest: Mutex<BTreeMap<String, Admitted>>,
@@ -1235,19 +1240,19 @@ impl Relay {
         self.account_reuse.load(Ordering::Relaxed)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     pub(crate) fn set_account_reuse(&self, enabled: bool) {
         self.account_reuse.store(enabled, Ordering::Relaxed);
     }
 
-    pub(crate) fn attach_events(&self, publisher: &Arc<crate::fact_events::Publisher>) {
+    pub fn attach_events(&self, publisher: &Arc<crate::fact_events::Publisher>) {
         self.outbox.attach_events(publisher);
     }
 
     /// The relay as `module_id`, the identity the running module attests: each runner
     /// asks routing for its own sessions under its own name. Its observations go through
     /// the outbox in `store`, and `parked` hears when observations are parked there.
-    pub(crate) fn live(
+    pub fn live(
         connection: std::path::PathBuf,
         nonce: Option<&subc_os::LaunchNonce>,
         module_id: &'static str,
@@ -1263,8 +1268,8 @@ impl Relay {
     }
 
     /// A relay asking `provider`, its observations in a scratch store of its own.
-    #[cfg(test)]
-    pub(crate) fn new(provider: Arc<dyn Provider>) -> Arc<Self> {
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn new(provider: Arc<dyn Provider>) -> Arc<Self> {
         Self::open(provider, tests::scratch_store("routing-relay"), None)
             .expect("a scratch routing outbox opens")
     }
@@ -1272,7 +1277,7 @@ impl Relay {
     /// A relay asking `provider`, its observations stored in `store`'s outbox. It starts
     /// sending at once, beginning with whatever an earlier run left there, and primes
     /// routing discovery in the background before any session asks for an account.
-    pub(crate) fn open(
+    pub fn open(
         provider: Arc<dyn Provider>,
         store: Arc<cortexkit_store::SqliteStore>,
         parked: Option<ParkedSink>,
@@ -1297,7 +1302,7 @@ impl Relay {
             provider,
             routing_outage: Default::default(),
             budget_outage: Default::default(),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-seams"))]
             stop_after_hold_commit: AtomicBool::new(false),
             runner: Default::default(),
             latest: Mutex::new(open.latest),
@@ -1324,7 +1329,7 @@ impl Relay {
         Ok(relay)
     }
 
-    pub(crate) fn snapshot(&self) -> Value {
+    pub fn snapshot(&self) -> Value {
         let a = &self.counters.account_for;
         let r = &self.counters.reports;
         let o = &self.counters.observations;
@@ -1366,8 +1371,8 @@ impl Relay {
         })
     }
 
-    #[cfg(test)]
-    pub(crate) async fn account_for(
+    #[cfg(any(test, feature = "test-seams"))]
+    pub async fn account_for(
         self: &Arc<Self>,
         session: &str,
         run: &str,
@@ -1481,7 +1486,7 @@ impl Relay {
 
     /// The account routing last admitted for `run` on `provider` and `model`, while the
     /// run lasts, including admissions restored for report and release bookkeeping.
-    pub(crate) fn run_choice(
+    pub fn run_choice(
         &self,
         session: &str,
         run: &str,
@@ -1716,7 +1721,7 @@ impl Relay {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     pub(crate) fn capacity_pause(&self, session: &str, run: &str) -> Option<CapacityPause> {
         self.account_events
             .lock()
@@ -1725,7 +1730,7 @@ impl Relay {
             .capacity_pause()
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     pub(crate) fn selection_wait(&self, session: &str, run: &str) -> Option<SelectionWait> {
         match self
             .account_events
@@ -1765,9 +1770,9 @@ impl Relay {
     /// routing then answers for that decision's provider and model, or refuses it by
     /// name (`unknown_decision`), and the runner never picks another account itself.
     /// Keep a chosen answer for the host's later requests in that run.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn select(
+    pub async fn select(
         self: &Arc<Self>,
         session: &str,
         run: &str,
@@ -1798,7 +1803,7 @@ impl Relay {
     /// The caller's hint only when routing declares that it reads one, using a fresh
     /// routing budget. Callers store the answer with the admission attempt so a
     /// repeated request asks the same question.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     pub(crate) async fn warm_hint(&self, hint: Option<&str>) -> Option<String> {
         self.warm_hint_until(hint, tokio::time::Instant::now() + TIMEOUT)
             .await
@@ -1844,7 +1849,7 @@ impl Relay {
             .then(|| hint.to_owned())
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn select_with_hint(
         self: &Arc<Self>,
@@ -1879,7 +1884,7 @@ impl Relay {
     /// Use the account question's absolute deadline, shared with its capability wait
     /// and any expired-admission retry, rather than starting another routing budget.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn select_with_hint_until(
+    pub async fn select_with_hint_until(
         self: &Arc<Self>,
         session: &str,
         run: &str,
@@ -2482,7 +2487,7 @@ impl Relay {
     /// short included, stays in the outbox for the next start: nothing is lost. A
     /// deadline already past sends nothing more. An observation made after this is
     /// stored like any other.
-    pub(crate) async fn drain(self: &Arc<Self>, deadline: tokio::time::Instant) {
+    pub async fn drain(self: &Arc<Self>, deadline: tokio::time::Instant) {
         let Some(mut worker) = self.worker.lock().unwrap_or_else(|p| p.into_inner()).take() else {
             return;
         };
@@ -3510,7 +3515,7 @@ async fn drain_deadline(stopping: &mut tokio::sync::watch::Receiver<DrainDeadlin
 /// The account routing admitted for one fork attempt (llm-runner `fork_answer`), and the
 /// routing module that admitted it, which its release goes to.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ForkAdmitted {
+pub struct ForkAdmitted {
     pub admission_id: String,
     pub module: String,
     pub account: Choice,
@@ -3548,7 +3553,7 @@ pub(crate) struct ForkAccountRequest<'a> {
 impl Relay {
     /// The account routing admitted last for session `session`, with the provider and
     /// model it was admitted for: what a fork prepared now pins as the head's account.
-    pub(crate) fn latest_admission(&self, session: &str) -> Option<(Choice, String, String)> {
+    pub fn latest_admission(&self, session: &str) -> Option<(Choice, String, String)> {
         self.latest
             .lock()
             .unwrap_or_else(|p| p.into_inner())

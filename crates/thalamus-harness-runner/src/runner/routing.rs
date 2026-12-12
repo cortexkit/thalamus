@@ -33,7 +33,7 @@ const ADMISSION_ATTEMPT: &str = "routing.admission_attempt";
 mod tests_routing;
 
 impl Runner {
-    pub(crate) fn routing_relay_snapshot(&self) -> Option<Value> {
+    pub fn routing_relay_snapshot(&self) -> Option<Value> {
         self.store
             .routing
             .read()
@@ -42,7 +42,7 @@ impl Runner {
             .map(|relay| relay.snapshot())
     }
 
-    pub(crate) fn set_routing(&self, relay: Arc<crate::routing::Relay>) {
+    pub fn set_routing(&self, relay: Arc<crate::routing::Relay>) {
         relay.attach_runner(self.self_ref.clone());
         *self
             .store
@@ -51,8 +51,8 @@ impl Runner {
             .unwrap_or_else(|p| p.into_inner()) = Some(relay);
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_account_reuse(&self, enabled: bool) {
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn set_account_reuse(&self, enabled: bool) {
         self.store
             .routing
             .read()
@@ -64,7 +64,7 @@ impl Runner {
 
     /// An auth plugin's account question or report (`op`), answered with the account
     /// routing chose alone: null when routing chose none, whatever the reason.
-    pub(crate) async fn route_account(&self, session: &str, value: &Value) -> Value {
+    pub async fn route_account(&self, session: &str, value: &Value) -> Value {
         self.route_account_reply(session, value).await["choice"].take()
     }
 
@@ -77,7 +77,7 @@ impl Runner {
     /// terminal refusals are kept as what the run ends on. Without the flag a refusal
     /// reads as null, and the plugin sends on an account
     /// of its own choosing.
-    pub(crate) async fn route_account_reply(&self, session: &str, value: &Value) -> Value {
+    pub async fn route_account_reply(&self, session: &str, value: &Value) -> Value {
         if value["op"] == "unused" {
             let relay = self
                 .store
@@ -206,12 +206,7 @@ impl Runner {
     /// The module's own gateway saw the provider refuse a request of `session`, sent on an
     /// account routing chose, with a rate limit: routing hears it for the session's latest
     /// admission (`Relay::rate_limited`). Without a relay there is no one to tell.
-    pub(crate) fn rate_limited(
-        &self,
-        session: &str,
-        sequence: u64,
-        limit: &crate::routing::RateLimited,
-    ) {
+    pub fn rate_limited(&self, session: &str, sequence: u64, limit: &crate::routing::RateLimited) {
         let relay = self
             .store
             .routing
@@ -223,11 +218,7 @@ impl Runner {
         }
     }
 
-    pub(crate) fn note_gateway_attempt(
-        &self,
-        session: &str,
-        attempt: crate::routing::GatewayAttempt,
-    ) {
+    pub fn note_gateway_attempt(&self, session: &str, attempt: crate::routing::GatewayAttempt) {
         let relay = self
             .store
             .routing
@@ -240,7 +231,7 @@ impl Runner {
     }
 
     /// Forward a typed company-gateway authentication refusal to the matching admission.
-    pub(crate) fn gateway_credential_refused(
+    pub fn gateway_credential_refused(
         &self,
         session: &str,
         sequence: u64,
@@ -266,8 +257,8 @@ impl Runner {
     /// account: the relay keeps it with the answer, since only a refusal that kept the
     /// request from being sent can explain how the run ends. Tests only: the gateway,
     /// the one in-module caller, asks through [`Self::admit_account_until_capacity`].
-    #[cfg(test)]
-    pub(crate) async fn admit_account(
+    #[cfg(any(test, feature = "test-seams"))]
+    pub async fn admit_account(
         &self,
         session: &str,
         provider: &str,
@@ -302,7 +293,7 @@ impl Runner {
     /// stops first. With no reusable choice and no `request_id`, each attempt asks
     /// under a fresh id. A refused ask holds no place at routing, and the request
     /// writes no kept admission answer to the store.
-    pub(crate) async fn admit_account_until_capacity(
+    pub async fn admit_account_until_capacity(
         &self,
         session: &str,
         provider: &str,
@@ -904,7 +895,7 @@ impl Runner {
     /// while the run is still pending, and the request is that run's own. A pending run
     /// whose prompt the host hasn't taken can't have sent anything yet, and when two runs
     /// qualify the request's run is unknown: neither case names a run to admit for.
-    pub(crate) fn admitted_run(&self, session: &str) -> Result<Option<RunRecord>, crate::Error> {
+    pub fn admitted_run(&self, session: &str) -> Result<Option<RunRecord>, crate::Error> {
         self.store.snapshot(session, |tx| self.admitted_run_in(tx))
     }
 
@@ -946,37 +937,6 @@ impl Runner {
 mod tests {
     use super::*;
     use crate::routing::{tests::Fake, Relay};
-
-    #[tokio::test]
-    async fn health_reports_live_routing_relay_counters_without_changing_readiness() {
-        let f = super::super::tests::fixture();
-        let health = crate::health::Health::default();
-        health.runner(&f.runner);
-        let before = health.report();
-        assert!(before.2.get("routing_relay").is_none());
-        let fake = Fake::new();
-        let relay = Relay::new(fake.clone());
-        f.runner.set_routing(relay.clone());
-        assert_eq!(
-            health.report().2["routing_relay"]["account_for"]["total"],
-            0
-        );
-        *fake.module.lock().unwrap() = None;
-        relay
-            .account_for("s", "r", "anthropic", "opus", None, || 100)
-            .await;
-        let after = health.report();
-        assert_eq!(after.0, before.0);
-        assert_eq!(after.1, before.1);
-        assert_eq!(
-            after.2["routing_relay"]["account_for"],
-            json!({
-                "total":1,"chosen":0,"hold":0,"no_router":1,"refused":0,"unavailable":0,"timeout":0,"malformed":0,
-            })
-        );
-        assert_eq!(after.2["routing_relay"]["reports"]["total"], 0);
-        assert_eq!(after.2["routing_relay"]["observations"]["total"], 0);
-    }
 
     /// Only no router and no active run leave the account to the host. A refusal keeps
     /// routing's code for the host, though the plugins' relay shape still reads null.

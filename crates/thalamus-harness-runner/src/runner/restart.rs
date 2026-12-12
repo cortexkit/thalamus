@@ -13,21 +13,21 @@ pub(super) const REASON: &str = "restart";
 pub(super) const LOOP: &str = "restart_loop";
 const EXPIRED: &str = "restart_expired";
 
-#[cfg(test)]
-pub(crate) struct RestartOfferGate {
-    pub(crate) arrived: tokio::sync::Notify,
-    pub(crate) release: tokio::sync::watch::Receiver<bool>,
+#[cfg(any(test, feature = "test-seams"))]
+pub struct RestartOfferGate {
+    pub arrived: tokio::sync::Notify,
+    pub release: tokio::sync::watch::Receiver<bool>,
 }
 
-#[cfg(test)]
-pub(crate) static RESTART_OFFER_GATES: std::sync::Mutex<
+#[cfg(any(test, feature = "test-seams"))]
+pub static RESTART_OFFER_GATES: std::sync::Mutex<
     std::collections::BTreeMap<String, std::sync::Arc<RestartOfferGate>>,
 > = std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// Identifies the cut step by the last kept native entry, not by the abandoned
 /// reply or the next trigger. Those IDs change every time this step is retried.
 #[derive(Clone, Debug, Deserialize, Serialize)]
-pub(super) struct Restart {
+pub struct Restart {
     through: Option<String>,
     cuts: u8,
     #[serde(default, skip_serializing_if = "RestartKind::is_restart")]
@@ -127,7 +127,7 @@ impl Restart {
         })
     }
 
-    pub(super) fn spend_pause(&self) -> Option<SpendPauseRef<'_>> {
+    pub fn spend_pause(&self) -> Option<SpendPauseRef<'_>> {
         if !self.is_spend() {
             return None;
         }
@@ -169,11 +169,11 @@ impl Restart {
         !self.is_spend() && self.since_ms.is_some()
     }
 
-    pub(super) fn too_many_cuts(&self) -> bool {
+    pub fn too_many_cuts(&self) -> bool {
         !self.is_spend() && self.cuts >= MAX_CUTS
     }
 
-    pub(super) fn expired(&self, now: u64) -> bool {
+    pub fn expired(&self, now: u64) -> bool {
         !self.is_spend()
             && self
                 .since_ms
@@ -211,15 +211,15 @@ impl RunRecord {
         Some((restart.trigger.as_deref()?, restart.through.as_deref()))
     }
 
-    pub(super) fn is_spend_paused(&self) -> bool {
+    pub fn is_spend_paused(&self) -> bool {
         !self.terminal() && self.restart.as_ref().is_some_and(Restart::is_spend)
     }
 
-    pub(super) fn is_waiting_for_restart(&self) -> bool {
+    pub fn is_waiting_for_restart(&self) -> bool {
         self.restart.as_ref().is_some_and(Restart::awaits_restart)
     }
 
-    pub(super) fn restart_wait(&self) -> Option<RunAwaits> {
+    pub fn restart_wait(&self) -> Option<RunAwaits> {
         if self.terminal() || !self.is_waiting_for_restart() {
             return None;
         }
@@ -243,7 +243,7 @@ impl Runner {
             .any(|run| run.is_spend_paused() || (resume && run.is_waiting_for_restart())))
     }
 
-    pub(crate) fn resume_after_restart(&self) -> bool {
+    pub fn resume_after_restart(&self) -> bool {
         self.resume_after_restart.load(Ordering::Relaxed)
     }
 
@@ -253,8 +253,8 @@ impl Runner {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_resume_after_restart(&self, enabled: bool) {
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn set_resume_after_restart(&self, enabled: bool) {
         self.resume_after_restart.store(enabled, Ordering::Relaxed);
     }
 
@@ -332,17 +332,13 @@ impl Runner {
         Ok(())
     }
 
-    #[cfg(test)]
-    pub(crate) async fn seal_session_restart(
-        &self,
-        reference: &str,
-        reason: &str,
-    ) -> Result<(), Error> {
+    #[cfg(any(test, feature = "test-seams"))]
+    pub async fn seal_session_restart(&self, reference: &str, reason: &str) -> Result<(), Error> {
         self.seal_session_restart_if(reference, reason, || true)
             .await
     }
 
-    pub(crate) async fn seal_session_restart_if(
+    pub async fn seal_session_restart_if(
         &self,
         reference: &str,
         reason: &str,
@@ -379,7 +375,7 @@ impl Runner {
         self.publish_restart_wait(reference)
     }
 
-    pub(super) fn settle_restart_wait(
+    pub fn settle_restart_wait(
         &self,
         session_ref: &str,
         permanent_host_failure: Option<&str>,
@@ -407,7 +403,7 @@ impl Runner {
         })
     }
 
-    pub(super) fn cancel_restart_wait(
+    pub fn cancel_restart_wait(
         &self,
         session_ref: &str,
         run: &mut RunRecord,
@@ -435,11 +431,11 @@ impl Runner {
         Ok(true)
     }
 
-    pub(crate) fn waits_for_restart(&self, reference: &str) -> Result<bool, Error> {
+    pub fn waits_for_restart(&self, reference: &str) -> Result<bool, Error> {
         if !self.resume_after_restart() {
             return Ok(false);
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         super::tests_sweep_cost::count("standalone restart snapshot", 1);
         self.store.snapshot(reference, |tx| {
             Ok(tx
@@ -457,7 +453,7 @@ impl Runner {
     /// The resume trigger and the reply the restart abandoned never move it: both are left
     /// out of every request, so they mark no progress. A steer can be taken in before the
     /// replacement step asks, so a recorded steer does not end the wait for that request.
-    pub(crate) fn restart_needs_full_step(&self, reference: &str) -> Result<bool, Error> {
+    pub fn restart_needs_full_step(&self, reference: &str) -> Result<bool, Error> {
         if !self.resume_after_restart() {
             return Ok(false);
         }
@@ -477,11 +473,7 @@ impl Runner {
         })
     }
 
-    pub(crate) fn restart_trigger_pending(
-        &self,
-        reference: &str,
-        trigger: &str,
-    ) -> Result<bool, Error> {
+    pub fn restart_trigger_pending(&self, reference: &str, trigger: &str) -> Result<bool, Error> {
         if !self.resume_after_restart() {
             return Ok(false);
         }
@@ -496,7 +488,7 @@ impl Runner {
 
     /// End the wait only for a successfully planned step carrying the exact
     /// restart trigger.
-    pub(crate) async fn confirm_restart_step(
+    pub async fn confirm_restart_step(
         &self,
         reference: &str,
         triggers: &[&str],
@@ -529,7 +521,7 @@ impl Runner {
 
     /// Called by the watcher before it observes idle state or offers queued sends.
     /// The trigger is recorded before releasing the session lock to call the host.
-    pub(super) async fn try_restart_turn(
+    pub async fn try_restart_turn(
         &self,
         reference: &str,
         guard: &mut Option<super::session_lock::SessionGuard>,
@@ -616,7 +608,7 @@ impl Runner {
             return Ok(true);
         }
         drop(guard.take());
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         {
             let gate = RESTART_OFFER_GATES.lock().unwrap().get(reference).cloned();
             if let Some(gate) = gate {
@@ -662,11 +654,11 @@ impl Runner {
         Ok(false)
     }
 
-    pub(crate) fn excluded_host_message(&self, reference: &str, mid: &str) -> Result<bool, Error> {
+    pub fn excluded_host_message(&self, reference: &str, mid: &str) -> Result<bool, Error> {
         Ok(self.excluded_host_messages(reference)?.contains(mid))
     }
 
-    pub(crate) fn excluded_host_messages(
+    pub fn excluded_host_messages(
         &self,
         reference: &str,
     ) -> Result<std::collections::BTreeSet<String>, Error> {
@@ -689,16 +681,12 @@ impl Runner {
             .unwrap_or_default())
     }
 
-    pub(crate) async fn exclude_host_message(
-        &self,
-        reference: &str,
-        mid: &str,
-    ) -> Result<(), Error> {
+    pub async fn exclude_host_message(&self, reference: &str, mid: &str) -> Result<(), Error> {
         self.exclude_host_messages(reference, &[mid.to_owned()])
             .await
     }
 
-    pub(crate) async fn exclude_host_messages(
+    pub async fn exclude_host_messages(
         &self,
         reference: &str,
         mids: &[String],
@@ -712,7 +700,7 @@ impl Runner {
         })
     }
 
-    pub(crate) fn answer_message_exclusions(
+    pub fn answer_message_exclusions(
         &self,
         session_ref: &str,
         answer: &mut Value,

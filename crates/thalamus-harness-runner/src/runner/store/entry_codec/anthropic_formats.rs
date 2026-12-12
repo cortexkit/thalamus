@@ -116,12 +116,12 @@ pub(crate) fn is_merged_steer(message: &Value) -> bool {
 }
 
 /// A call that ended without a result: the model reads `text` as its error.
-pub(crate) fn refusal(text: &str) -> Value {
+pub fn refusal(text: &str) -> Value {
     json!({"content": [{"type": "text", "text": text}], "isError": true})
 }
 
 /// A settled outcome as MCP's tool result, also used to measure a recorded reply's text.
-pub(crate) fn outcome_result(outcome: &Value, provider: Option<&str>) -> Value {
+pub fn outcome_result(outcome: &Value, provider: Option<&str>) -> Value {
     match outcome["outcome"].as_str() {
         Some("completed") => completed(&outcome["result"]),
         Some("outcome_unknown") => {
@@ -190,7 +190,7 @@ pub const AMBIGUOUS: &str = "thalamus: tool_use id is ambiguous; not run";
 pub const NOT_FOUND: &str = "thalamus: tool_use id not found; not run";
 
 /// A candidate only: the runner still has to match the send that landed here.
-pub(crate) fn steer_frame(message: &Value) -> Option<(&str, HostFrame)> {
+pub fn steer_frame(message: &Value) -> Option<(&str, HostFrame)> {
     let (part, text, words) = steer_parts(message)?;
     let fact = HostFrame::verified(u32::try_from(part).ok()?, CLAUDE_CODE_MID_TURN, text)?;
     Some((words, fact))

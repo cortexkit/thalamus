@@ -18,7 +18,7 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 /// Running totals since [`start`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
-pub(crate) struct Totals {
+pub struct Totals {
     /// Runner store entry bodies read, and their stored bytes.
     pub store_rows_read: u64,
     pub store_bytes_read: u64,
@@ -97,7 +97,7 @@ impl Totals {
 
 /// One operation measured by the recorder.
 #[derive(Clone, Debug, Serialize)]
-pub(crate) struct StepRecord {
+pub struct StepRecord {
     /// Wall-clock start, in Unix nanoseconds.
     pub start_ns: u64,
     pub elapsed_ns: u64,
@@ -155,7 +155,7 @@ static GLOBAL: Recorder = Recorder::new();
 
 /// Held by every test that records with the module's process-wide recorder, so two of them
 /// never start or finish each other's recording.
-pub(crate) static EXCLUSIVE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub static EXCLUSIVE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 impl Recorder {
     pub(crate) const fn new() -> Self {
@@ -249,12 +249,12 @@ impl Recorder {
 }
 
 /// The module's recorder: see [`Recorder::start`].
-pub(crate) fn start() {
+pub fn start() {
     GLOBAL.start()
 }
 
 /// See [`Recorder::finish`].
-pub(crate) fn finish() -> Vec<StepRecord> {
+pub fn finish() -> Vec<StepRecord> {
     GLOBAL.finish()
 }
 
@@ -297,7 +297,7 @@ pub(crate) fn phase(name: &'static str, elapsed: std::time::Duration) {
 }
 
 /// An asynchronously drained batch records ingest work, not a model-hook wait.
-pub(crate) async fn record_batch<T>(
+pub async fn record_batch<T>(
     request_bytes: usize,
     serve: impl std::future::Future<Output = T>,
     answer: impl FnOnce(&T) -> (u16, u64),

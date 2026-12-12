@@ -4,10 +4,10 @@ use cortexkit_role_llm_runner::usage::StepUsage;
 
 /// What a Pi fork's own session id starts with. The session names the fork's model
 /// request to the auth plugin and to billing; no Pi or journal ever holds it.
-pub(crate) const SESSION_PREFIX: &str = "pi-fork-";
+pub const SESSION_PREFIX: &str = "pi-fork-";
 
 /// Whether `session` is a Pi fork's own session.
-pub(crate) fn is_fork_session(session: &str) -> bool {
+pub fn is_fork_session(session: &str) -> bool {
     session.starts_with(SESSION_PREFIX)
 }
 
@@ -42,7 +42,7 @@ fn message_model<'a>(message: &'a Value, model: &'a Value) -> (&'a str, &'a str)
 
 /// A Pi base sits beside its head's journal. Erasing it needs the stored path, not
 /// a running Pi or an enabled Pi host.
-pub(crate) fn remove_base(runner: &Runner, fork: &ForkRecord) -> bool {
+pub fn remove_base(runner: &Runner, fork: &ForkRecord) -> bool {
     let session = match runner.session(&fork.session_ref) {
         Ok(session) => session,
         Err(_) => return false,
@@ -94,7 +94,7 @@ fn cache_write_split(message: &Value, write: u64) -> Option<(u64, u64)> {
 /// What Pi's `AssistantMessage` `message` came to. `stop` ends the turn, `length` is cut
 /// at the output limit, `toolUse` or any tool call asks for a tool (its text is the
 /// text before the first call), and `error`, `aborted` or anything else failed.
-pub(crate) fn message_reply(message: &Value, provider: &str, model: &str) -> ForkReply {
+pub fn message_reply(message: &Value, provider: &str, model: &str) -> ForkReply {
     let stop = message["stopReason"].as_str().unwrap_or_default();
     let failed = !matches!(stop, "stop" | "length" | "toolUse");
     let mut usage = RunUsage::new();
@@ -145,7 +145,7 @@ fn step_usage(message: &Value) -> StepUsage {
 /// It bills as the head's own request would, by the head's newest payer row: on the
 /// account routing admitted for the attempt, when it admitted one, or else the account
 /// that row names. `billed` is that row.
-fn payer_row(
+pub fn payer_row(
     fork: &ForkRecord,
     run_id: &str,
     message: &Value,
@@ -277,7 +277,7 @@ impl Runner {
 
     /// `/pi/fork/take {fork_id, attempt}` from session `reference`'s extension: the
     /// attempt's question and what its request is built from, or why it isn't asked.
-    pub(crate) async fn pi_fork_take(&self, reference: &str, value: &Value) -> Value {
+    pub async fn pi_fork_take(&self, reference: &str, value: &Value) -> Value {
         let Some(flight) = self.pi_fork_flight(reference, value) else {
             tracing::info!(target: "runner", session = %reference, fork = %value["fork_id"],
                 attempt = %value["attempt"], "a fork's question was taken after the module stopped waiting for it");
@@ -321,7 +321,7 @@ impl Runner {
         }
         match self.pi_fork_admit(&flight).await {
             Ok(()) if !*flight.stop.borrow() => {
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-seams"))]
                 if let Some(host) = self.fork_host(crate::runner::host::PI) {
                     host.forks().observe_effort_handoff(&flight.step);
                 }
@@ -332,7 +332,7 @@ impl Runner {
         }
     }
 
-    fn pi_fork_may_rebuild(&self, flight: &Flight, value: &Value) -> bool {
+    pub fn pi_fork_may_rebuild(&self, flight: &Flight, value: &Value) -> bool {
         if flight.step["asked_before"] == false {
             return true;
         }
@@ -371,7 +371,7 @@ impl Runner {
             })
     }
 
-    pub(crate) async fn pi_fork_step(&self, reference: &str, value: &Value) -> Value {
+    pub async fn pi_fork_step(&self, reference: &str, value: &Value) -> Value {
         let Some(flight) = self.pi_tool_flight(reference, value) else {
             return json!({"refused": NOT_WAITING});
         };
@@ -391,7 +391,7 @@ impl Runner {
         grant
     }
 
-    pub(crate) fn pi_fork_report(&self, reference: &str, value: &Value) -> Value {
+    pub fn pi_fork_report(&self, reference: &str, value: &Value) -> Value {
         let Some(flight) = self.pi_tool_flight(reference, value) else {
             return json!({"accepted": false});
         };
@@ -437,7 +437,7 @@ impl Runner {
         }
     }
 
-    pub(crate) async fn pi_fork_tool(&self, reference: &str, value: &Value) -> Value {
+    pub async fn pi_fork_tool(&self, reference: &str, value: &Value) -> Value {
         let Some(flight) = self.pi_tool_flight(reference, value) else {
             return json!({"outcome": "cancelled"});
         };
@@ -476,7 +476,7 @@ impl Runner {
     /// `/pi/fork/answer` from session `reference`'s extension: the attempt's model answer
     /// (Pi's `AssistantMessage`), or why it made none. An answer for an attempt the module
     /// no longer waits for, or one that never passed its checks, is dropped.
-    pub(crate) fn pi_fork_answer(&self, reference: &str, value: &Value) -> Value {
+    pub fn pi_fork_answer(&self, reference: &str, value: &Value) -> Value {
         let flight = self.pi_fork_flight(reference, value).filter(|flight| {
             matches!(flight.gate.get(), Some(Ok(())))
                 || (flight.tool_run.get().is_some() && value.get("refused").is_some())
@@ -588,7 +588,7 @@ impl Runner {
     /// frozen at its preparation, or the refusal. A report is not the head's: a billing
     /// report is logged and dropped (the module bills the fork's answer itself), and any
     /// other report is dropped too.
-    pub(crate) async fn pi_fork_routing(
+    pub async fn pi_fork_routing(
         &self,
         reference: &str,
         fork_session: &str,
@@ -652,7 +652,3 @@ impl Runner {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "../../pi_head/fork/tests.rs"]
-mod tests;

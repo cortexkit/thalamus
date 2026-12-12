@@ -12,7 +12,7 @@ use uuid::Uuid;
 // Older builds look up only forward moves and assume their output is a Claude Code journal.
 const REVERSE: &str = "harness_move.translate.opencode2";
 
-pub(crate) fn owns_cut(tx: &Connection, cut_id: &str) -> rusqlite::Result<bool> {
+pub fn owns_cut(tx: &Connection, cut_id: &str) -> rusqlite::Result<bool> {
     tx.query_row(
         "SELECT EXISTS(SELECT 1 FROM runner_move_reply WHERE cut_id=?1 AND op IN (?2,?3,?4))",
         params![cut_id, TRANSLATE, REVERSE, FREEZE],
@@ -26,7 +26,7 @@ pub(crate) fn active_holds(tx: &Connection) -> rusqlite::Result<BTreeMap<String,
         .collect()
 }
 
-pub(super) fn hold_at_source(tx: &Connection, source: &str) -> rusqlite::Result<Option<String>> {
+pub fn hold_at_source(tx: &Connection, source: &str) -> rusqlite::Result<Option<String>> {
     tx.query_row(
         "SELECT cut_id FROM runner_move_reply WHERE op=?1 AND request=?2",
         params![FREEZE, encode(&source)?],
@@ -84,23 +84,23 @@ pub(super) fn has_staging(tx: &Connection, id: Uuid) -> rusqlite::Result<bool> {
 }
 
 #[derive(Clone, Deserialize, Serialize)]
-pub(in crate::runner) struct Intent {
+pub struct Intent {
     pub id: Uuid,
     pub destination: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) session_name: Option<String>,
+    pub session_name: Option<String>,
     pub folder: String,
     pub claude_project: Option<String>,
     pub project: Option<String>,
     pub agent: String,
-    pub(super) setup: super::Setup,
+    pub setup: super::Setup,
 }
 
 impl Intent {
-    pub(super) fn cut_id(&self) -> String {
+    pub fn cut_id(&self) -> String {
         self.id.simple().to_string()
     }
-    pub(super) fn new(
+    pub fn new(
         id: Uuid,
         source: &crate::runner::SessionRecord,
         direction: Direction,
@@ -150,11 +150,11 @@ impl Intent {
         }
     }
 
-    pub(in crate::runner) fn native(&self) -> String {
+    pub fn native(&self) -> String {
         self.direction().native(self.id)
     }
 
-    pub(super) fn route_name(&self) -> String {
+    pub fn route_name(&self) -> String {
         self.session_name.clone().unwrap_or_else(|| self.native())
     }
 
@@ -181,7 +181,7 @@ impl Intent {
         self.setup.check(plan, launch)
     }
 
-    pub(super) fn answer(&self, files: &Files) -> Value {
+    pub fn answer(&self, files: &Files) -> Value {
         let mut answer = json!({"session_ref_new": self.destination, "session_id_new": self.route_name(), "move_list": files.list});
         if self.direction() == Direction::ToClaude {
             answer["file"] = json!(files.file);
@@ -192,20 +192,20 @@ impl Intent {
 }
 
 #[derive(Clone, Deserialize, Serialize)]
-pub(in crate::runner) struct Ready {
-    pub(super) journal: super::files::Seal,
-    pub(super) list: super::files::Seal,
-    pub(super) spool: String,
-    pub(super) cut: String,
-    pub(super) tail: super::transcript::Position,
-    pub(super) numbers: super::Numbers,
-    pub(super) tag_floor: u64,
+pub struct Ready {
+    pub journal: super::files::Seal,
+    pub list: super::files::Seal,
+    pub spool: String,
+    pub cut: String,
+    pub tail: super::transcript::Position,
+    pub numbers: super::Numbers,
+    pub tag_floor: u64,
     /// Old staged journals wrote `tag_floor` into the marker and must keep it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) checkpoint: Option<u64>,
-    pub(super) import_may_have_reached_host: bool,
+    pub checkpoint: Option<u64>,
+    pub import_may_have_reached_host: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) list_info: Option<ListInfo>,
+    pub list_info: Option<ListInfo>,
 }
 
 impl Ready {
@@ -215,13 +215,13 @@ impl Ready {
 }
 
 #[derive(Clone, Deserialize, Serialize)]
-pub(super) struct ListInfo {
+pub struct ListInfo {
     pub messages: u64,
     pub bytes: u64,
 }
 
 #[derive(Deserialize, Serialize)]
-pub(super) enum Phase {
+pub enum Phase {
     Building,
     Ready,
     Pending,
@@ -237,7 +237,7 @@ struct Recorded {
     ready: Option<Ready>,
 }
 
-pub(super) fn at_source(
+pub fn at_source(
     tx: &Connection,
     source: &str,
 ) -> rusqlite::Result<Option<(Intent, Phase, Option<Ready>)>> {
@@ -253,7 +253,7 @@ pub(super) fn at_source(
     .optional()
 }
 
-pub(in crate::runner) fn committed_source(
+pub fn committed_source(
     tx: &Connection,
     reference: &str,
 ) -> rusqlite::Result<Option<(Intent, Ready)>> {
@@ -272,7 +272,7 @@ pub(super) fn release_cut(tx: &Connection, reference: &str) -> rusqlite::Result<
         .map(|record| record.cut))
 }
 
-pub(in crate::runner) fn retiring_source<T>(
+pub fn retiring_source<T>(
     tx: &Connection,
     reference: &str,
     work: impl FnOnce() -> rusqlite::Result<T>,
@@ -321,7 +321,7 @@ pub(super) fn destination_held(
         || (direction == Direction::ToClaude && claude_destination(tx, reference)?.is_some()))
 }
 
-pub(in crate::runner) fn admission(
+pub fn admission(
     tx: &Connection,
     harness: &str,
     id: &str,
@@ -363,7 +363,7 @@ pub(in crate::runner) fn admission(
     Ok(Some((record.intent, ready)))
 }
 
-pub(in crate::runner) fn seed(
+pub fn seed(
     tx: &Connection,
     reference: &str,
     lineage: &str,
@@ -371,7 +371,7 @@ pub(in crate::runner) fn seed(
     Ok(seed_with_floor(tx, reference, lineage)?.map(|(seed, _)| seed))
 }
 
-pub(in crate::runner) fn seed_with_floor(
+pub fn seed_with_floor(
     tx: &Connection,
     reference: &str,
     lineage: &str,
@@ -392,7 +392,7 @@ pub(in crate::runner) fn seed_with_floor(
     .map(Option::flatten)
 }
 
-pub(super) fn begin(tx: &Connection, intent: &Intent, request: &Translate) -> rusqlite::Result<()> {
+pub fn begin(tx: &Connection, intent: &Intent, request: &Translate) -> rusqlite::Result<()> {
     tx.execute(
         "INSERT INTO runner_move_reply(cut_id,op,request,reply) VALUES (?1,?2,?3,?4)",
         params![
@@ -446,7 +446,7 @@ pub(super) fn install_view(tx: &Connection, cut: &str, receipt: &Value) -> rusql
     Ok(())
 }
 
-pub(super) fn stage(
+pub fn stage(
     tx: &Connection,
     intent: &Intent,
     phase: Phase,
@@ -472,7 +472,7 @@ pub(super) fn stage(
 
 /// A durable point of no return, in the same commit that makes the imported history a
 /// live runner session. Later expiry of the new head does not reopen the switch.
-pub(in crate::runner) fn commit(tx: &Connection, intent: &Intent) -> rusqlite::Result<()> {
+pub fn commit(tx: &Connection, intent: &Intent) -> rusqlite::Result<()> {
     let record: Recorded = tx.query_row(
         "SELECT reply FROM runner_move_reply WHERE cut_id=?1 AND op=?2",
         params![intent.cut_id(), intent.op()],
@@ -485,7 +485,7 @@ pub(in crate::runner) fn commit(tx: &Connection, intent: &Intent) -> rusqlite::R
     stage(tx, intent, Phase::Committed, record.ready)
 }
 
-pub(super) fn unclaim_open_code_tail(
+pub fn unclaim_open_code_tail(
     tx: &Connection,
     intent: &Intent,
     ready: Option<&Ready>,

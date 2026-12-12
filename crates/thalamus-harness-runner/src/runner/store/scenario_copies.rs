@@ -6,14 +6,14 @@ use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-pub(crate) struct Copy {
-    pub(crate) native: String,
-    pub(crate) session_ref: String,
-    pub(crate) imported_through_seq: u64,
-    pub(crate) copied_at_ms: u64,
-    pub(crate) caller_principal: subc_protocol::Principal,
+pub struct Copy {
+    pub native: String,
+    pub session_ref: String,
+    pub imported_through_seq: u64,
+    pub copied_at_ms: u64,
+    pub caller_principal: subc_protocol::Principal,
     #[serde(skip)]
-    pub(crate) content: Option<ContentLocator>,
+    pub content: Option<ContentLocator>,
 }
 
 pub(crate) fn all(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<Copy>> {
@@ -28,7 +28,7 @@ pub(crate) fn all(conn: &rusqlite::Connection) -> rusqlite::Result<Vec<Copy>> {
 }
 
 impl Tx<'_> {
-    pub(crate) fn put_scenario_copy(&self, copy: &Copy) -> rusqlite::Result<()> {
+    pub fn put_scenario_copy(&self, copy: &Copy) -> rusqlite::Result<()> {
         self.tx.execute("INSERT INTO harness_runner_scenario_copy(native,session_ref,imported_through_seq,copied_at_ms,caller_principal) VALUES(?1,?2,?3,?4,?5)",
             rusqlite::params![copy.native, copy.session_ref, sql_i64(copy.imported_through_seq)?, sql_i64(copy.copied_at_ms)?, encode(&copy.caller_principal)?])?;
         if let Some(content) = &copy.content {

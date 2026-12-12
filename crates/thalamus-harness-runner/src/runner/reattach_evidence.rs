@@ -28,7 +28,7 @@ use thalamus_harness::{
 /// The longest the module waits, after reattaching to a held host, for that host's
 /// evidence about a prompt handed to it before the restart. A host that stays attached
 /// but silent doesn't extend it.
-pub(crate) const REATTACH_EVIDENCE_WAIT_MS: u64 = 120_000;
+pub const REATTACH_EVIDENCE_WAIT_MS: u64 = 120_000;
 
 /// One session's deliveries still to settle, and when the module reattached to its host:
 /// none yet while the host doesn't know the session again (a held Pi whose extension
@@ -245,7 +245,7 @@ impl Runner {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 #[test]
 fn a_window_settles_at_a_read_until_its_bound_then_at_once_and_closes_per_delivery() {
     let windows = Windows::default();

@@ -17,7 +17,7 @@ use cortexkit_role_compaction::setup::ModelRef;
 
 use super::*;
 
-use crate::neutral::mapping::{map_numbered_rows, tagged, MapError, RowFacts};
+pub use crate::neutral::mapping::{map_numbered_rows, tagged, MapError, RowFacts};
 use crate::neutral::session::fill::StepFills;
 use crate::neutral::session::mapped::PartSizes;
 use crate::neutral::session::timing::span;
@@ -57,7 +57,7 @@ pub(crate) const COMPACTION_RUNNER_OPS: [&str; 3] = [
 /// What a host that sees the request itself tells the step about it
 /// ([`Runner::compaction_step_with_thinking_mode`]).
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct RequestFacts<'a> {
+pub struct RequestFacts<'a> {
     /// The thinking mode the request sends, rather than one inferred from the selected
     /// effort.
     pub thinking: Option<super::ThinkingMode>,
@@ -89,7 +89,7 @@ struct LastRequest {
 /// each session's step in flight has waited on its provider so far
 /// ([`waits::StepWaitSlots`]).
 #[derive(Default)]
-pub(crate) struct LastRequests(Mutex<HashMap<String, Requests>>, waits::StepWaitSlots);
+pub struct LastRequests(Mutex<HashMap<String, Requests>>, waits::StepWaitSlots);
 
 /// One session's model requests as the runner remembers them, in memory only.
 #[derive(Clone, Default)]
@@ -107,7 +107,7 @@ pub(crate) struct Requests {
 /// under, and the runner's clock when it released the request to its host or forwarded
 /// it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) struct Handed {
+pub struct Handed {
     pub generation: u64,
     pub at_ms: u64,
 }
@@ -117,7 +117,7 @@ pub(crate) struct Handed {
 /// the writes that come in meanwhile are covered by one more pass once it ends, not by
 /// a read of the transcript for each.
 #[derive(Default)]
-pub(crate) struct NoticeRuns(pub(crate) Mutex<HashMap<String, bool>>, tokio::sync::Notify);
+pub struct NoticeRuns(pub Mutex<HashMap<String, bool>>, pub tokio::sync::Notify);
 
 /// How long a notice that failed before reaching the provider waits before it is tried
 /// again, the first time; each failure after doubles the wait, up to
@@ -286,7 +286,7 @@ impl Runner {
     /// `model_change` ride compares this model with the previous request's). The run
     /// stepping is the oldest one not yet ended: the active run, else the one whose prompt
     /// is going out. With no such run, or one that recorded no model, the host's model.
-    pub(super) async fn compaction_facts(
+    pub async fn compaction_facts(
         &self,
         session: &SessionRecord,
     ) -> Result<Option<Facts>, Refusal> {
@@ -401,7 +401,7 @@ impl Runner {
     /// ([`crate::neutral::views::WindowBase`]) when it has one, else every finished message
     /// on its active path ([`Read::Render`]), mapped from the host's own store by that
     /// harness's mapping (`crate::neutral::opencode2`, `crate::neutral::pi`).
-    pub(super) async fn compaction_entries(
+    pub async fn compaction_entries(
         &self,
         session_ref: &str,
         session: &SessionRecord,
@@ -517,7 +517,7 @@ impl Runner {
     /// exists no read starts at the session's start: an earlier view cut reopens only the
     /// window after it, and a cut gone from the session's path drops its views
     /// ([`gone`]).
-    async fn compaction_transcript(
+    pub async fn compaction_transcript(
         &self,
         session_ref: &str,
         session: &SessionRecord,
@@ -917,8 +917,8 @@ impl Runner {
     /// Every message of the session, mapped and numbered from its first: what a test
     /// compares the entries a read gives with. No runner path reads a session this way
     /// once it has a cut.
-    #[cfg(test)]
-    pub(super) async fn whole_transcript(
+    #[cfg(any(test, feature = "test-seams"))]
+    pub async fn whole_transcript(
         &self,
         session_ref: &str,
         session: &SessionRecord,
@@ -1024,7 +1024,7 @@ impl Runner {
     /// them when `after` is `None`), from the host, or from the harness's store for a
     /// host that doesn't list its transcript (Pi, whose extension hands entries over as
     /// they finish). `None` when `after` isn't on the path any more.
-    pub(super) async fn host_rows(
+    pub async fn host_rows(
         &self,
         session_ref: &str,
         session: &SessionRecord,
@@ -1036,10 +1036,10 @@ impl Runner {
             .as_ref()
             .ok_or_else(|| unavailable("the session's host isn't running"))?;
         let _span = span("host_read");
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         self.transcript_reads
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         if after.is_none() {
             self.transcript_reads_from_start
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -1068,7 +1068,7 @@ impl Runner {
     /// `rows` as numbered entries. Read as `window` says: the window's entries continue
     /// its cut's ordinals and numbers; the whole transcript is numbered from the first
     /// entry, above the import floor if it has one.
-    pub(super) async fn map_rows(
+    pub async fn map_rows(
         &self,
         session_ref: &str,
         session: &SessionRecord,
@@ -1210,7 +1210,7 @@ impl Runner {
     /// session's owner, or a template send), whose words each one carries when its send
     /// said so (`speaks_for`), and which view each reply was produced under. The owner's
     /// own prompts are the session's turns, not notices.
-    pub(super) async fn compaction_known<R: std::borrow::Borrow<Value>>(
+    pub async fn compaction_known<R: std::borrow::Borrow<Value>>(
         &self,
         session_ref: &str,
         session: &SessionRecord,
@@ -1344,7 +1344,7 @@ impl Runner {
     }
 
     /// The session's route to its compaction provider, bound to it under its scope.
-    fn compaction_route(
+    pub fn compaction_route(
         &self,
         session: &SessionRecord,
         facts: &Facts,
@@ -1373,7 +1373,7 @@ impl Runner {
     /// any of that can fail ([`Self::compaction_notify`]), so a restart meanwhile doesn't
     /// lose it either. A provider that doesn't answer isn't called again this way: what
     /// it missed goes with the session's next notice.
-    pub(crate) fn compaction_wrote(self: &Arc<Self>, session_ref: &str) {
+    pub fn compaction_wrote(self: &Arc<Self>, session_ref: &str) {
         // A moved head's provider hears nothing while its first history intake runs: a
         // provider told of part of it would read the session back, and Magic Context gives
         // each read 30 s, which a read behind a minutes-long intake outlasts. The notice
@@ -1472,8 +1472,8 @@ impl Runner {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) async fn drain_compaction_notices(self: &Arc<Self>, session_ref: &str) {
+    #[cfg(any(test, feature = "test-seams"))]
+    pub async fn drain_compaction_notices(self: &Arc<Self>, session_ref: &str) {
         assert!(tokio::time::timeout(
             std::time::Duration::from_secs(5),
             self.notices_before_ride(session_ref)
@@ -1484,7 +1484,7 @@ impl Runner {
 
     /// Send the session's compaction provider the notice it is owed, asking the host
     /// for a marker when one is due: what a stored batch of entries starts.
-    pub(crate) async fn compaction_notify(&self, session_ref: &str) -> Result<(), Refusal> {
+    pub async fn compaction_notify(&self, session_ref: &str) -> Result<(), Refusal> {
         use crate::neutral::notices::After;
 
         let mut set_up = false;
@@ -1650,7 +1650,7 @@ impl Runner {
     /// elsewhere since then: a marker there would number the session from a cut no view
     /// keeps. That marker is forgotten, and the notice sent at once asks for one at the
     /// cut applied now, if any.
-    pub(crate) fn compaction_marker(&self, session_ref: &str) -> Result<Option<Value>, Refusal> {
+    pub fn compaction_marker(&self, session_ref: &str) -> Result<Option<Value>, Refusal> {
         let Some(session) = self.session(session_ref)? else {
             return Ok(None);
         };
@@ -1701,7 +1701,7 @@ impl Runner {
     /// The id of the last message the session's applied view cuts, `None` when it has no
     /// view applied or its view cuts nothing: where the messages a host's compaction
     /// marker cut off start being kept again.
-    pub(crate) fn compaction_cut(&self, session_ref: &str) -> Result<Option<String>, Refusal> {
+    pub fn compaction_cut(&self, session_ref: &str) -> Result<Option<String>, Refusal> {
         let compaction = self
             .compaction()
             .ok_or_else(|| unavailable("this module holds no compaction state"))?;
@@ -1714,7 +1714,7 @@ impl Runner {
     /// The host's stored messages below compaction marker `marker` that the applied
     /// view keeps: after its cut (all of them when it has none), oldest first. The host
     /// builds a request only from its newest marker on, so its plugin rebuilds these.
-    pub(crate) async fn compaction_rows_below(
+    pub async fn compaction_rows_below(
         &self,
         session_ref: &str,
         marker: &str,
@@ -1895,7 +1895,7 @@ impl Runner {
     /// a newer view is applied, the session has no compaction provider, or the version
     /// already renders no view, and the host refuses the step as before. A skip is checked
     /// against the session's history as a step reads it.
-    pub(crate) async fn render_failed(
+    pub async fn render_failed(
         &self,
         session_ref: &str,
         view_version: u64,
@@ -1939,7 +1939,7 @@ impl Runner {
     /// `{accepted: true, retry}`, where `retry` says the view's rendering fallback moved
     /// and the host plans and renders the step again ([`Self::render_failed`]). Answered
     /// at once, never queued: the host waits on it inside the step that failed.
-    pub(crate) async fn render_failed_answer(
+    pub async fn render_failed_answer(
         &self,
         session_ref: &str,
         value: &Value,
@@ -1980,7 +1980,7 @@ impl Runner {
     /// request (OpenCode 2's plugin). The change is in effect for the whole run, so a
     /// compaction item it adds already manages this request, and Setup goes to that
     /// provider now rather than one request into the run. `None` everywhere else.
-    pub(crate) async fn compaction_step(
+    pub async fn compaction_step(
         &self,
         session_ref: &str,
         surface: &str,
@@ -2004,7 +2004,7 @@ impl Runner {
     /// account the request goes out on from a host that knows it before the step
     /// ([`super::host::Host::names_request_accounts`]): a step on a different account
     /// than the previous request's rides `account_change`.
-    pub(crate) async fn compaction_step_with_thinking_mode(
+    pub async fn compaction_step_with_thinking_mode(
         &self,
         session_ref: &str,
         surface: &str,
@@ -2574,7 +2574,7 @@ impl Runner {
     /// A model request of the session goes out under plan `generation`: kept, with the
     /// runner's clock now, as the newest request the session's plan view names
     /// (`session.plan_view`'s `newest_step`). Memory only.
-    pub(crate) fn request_handed(&self, session_ref: &str, generation: u64) {
+    pub fn request_handed(&self, session_ref: &str, generation: u64) {
         let Some(compaction) = self.compaction() else {
             return;
         };
@@ -2592,7 +2592,7 @@ impl Runner {
     /// A model request of the session went out without asking the module, rendered at
     /// `at_ms` by the host's clock: its host's plugin says so afterwards. Kept in memory
     /// for the session's next size reading.
-    pub(crate) fn request_unasked(&self, session_ref: &str, at_ms: u64) {
+    pub fn request_unasked(&self, session_ref: &str, at_ms: u64) {
         if let Some(compaction) = self.compaction() {
             compaction.sessions.request_unasked(session_ref, at_ms);
         }
@@ -2625,7 +2625,7 @@ impl Runner {
 
     /// Record a refused model step against its run. An intake pass can record the reason
     /// directly with [`Self::record_step_refusal`] when it hasn't seen a refused step.
-    pub(crate) fn refuse_step(&self, session_ref: &str, reason: &str) {
+    pub fn refuse_step(&self, session_ref: &str, reason: &str) {
         match self.record_step_refusal(session_ref, reason) {
             Ok(true) => {}
             Ok(false) => {
@@ -2645,11 +2645,7 @@ impl Runner {
     /// The run is the active one, or else the newest still `pending`: a host can refuse
     /// a step before the runner has seen that run's prompt land (OpenCode 2 starts the
     /// step as soon as it stores the prompt), and the run stays `pending` until then.
-    pub(crate) fn record_step_refusal(
-        &self,
-        session_ref: &str,
-        reason: &str,
-    ) -> Result<bool, Error> {
+    pub fn record_step_refusal(&self, session_ref: &str, reason: &str) -> Result<bool, Error> {
         let run = self.store.read(session_ref, |tx| {
             let runs = tx.live_runs::<RunRecord>()?;
             let newest = |state: &'static str| {
@@ -2785,7 +2781,7 @@ impl Runner {
         Ok(())
     }
 
-    pub(super) async fn ride_for_media(
+    pub async fn ride_for_media(
         &self,
         session_ref: &str,
         session: &SessionRecord,
@@ -2877,7 +2873,7 @@ impl Runner {
         Ok(None)
     }
 
-    pub(crate) fn media_refused(
+    pub fn media_refused(
         &self,
         session_ref: &str,
         over: cortexkit_role_compaction::media::MediaOver,
@@ -2906,7 +2902,7 @@ impl Runner {
 
     /// One call of the session's compaction provider on its `compaction-runner/v1` route.
     /// Only the provider the session's applied plan names may call it (W2.5).
-    pub(crate) async fn compaction_serve(
+    pub async fn compaction_serve(
         &self,
         binding: &Binding,
         method: &str,
@@ -3397,12 +3393,10 @@ mod cost_tests;
 mod gone;
 #[cfg(test)]
 mod gone_tests;
-#[cfg(test)]
-mod host_rows_tests;
 mod notes;
-pub(crate) mod number_fill;
-#[cfg(test)]
-mod number_fill_tests;
+pub mod number_fill;
+#[cfg(any(test, feature = "test-seams"))]
+pub mod number_fill_tests;
 #[cfg(test)]
 mod number_reads_tests;
 #[cfg(test)]
@@ -3410,8 +3404,6 @@ mod number_unknown_tests;
 #[cfg(test)]
 mod number_wake_tests;
 pub(crate) mod numbers;
-#[cfg(test)]
-mod numbers_tests;
 mod omissions;
 #[cfg(test)]
 mod omissions_tests;
@@ -3422,8 +3414,8 @@ pub(crate) mod read_retry;
 mod render_failed_tests;
 #[cfg(test)]
 mod reuse_tests;
-#[cfg(test)]
-pub(super) mod rig;
+#[cfg(any(test, feature = "test-seams"))]
+pub mod rig;
 #[cfg(test)]
 mod speaks_for_tests;
 #[cfg(test)]
@@ -3435,10 +3427,6 @@ mod undo_tests;
 #[cfg(test)]
 mod view_window_tests;
 mod waits;
-#[cfg(test)]
-mod waits_tests;
-#[cfg(test)]
-mod wire_tests;
 
 /// A Setup a step's request asked for sends, once answered `ready`, the notice it leaves
 /// owed, with no further write needed.

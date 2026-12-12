@@ -20,7 +20,7 @@ const ANSWERS_PLAN_FIELD: &str = "rich_ui_answers_plan";
 /// A fetched system-text item's stamp and a runner-computed hash of only its text bytes.
 /// Provider catalog digests can cover more than text and cannot prove text equality.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub(crate) struct Answer {
+pub struct Answer {
     pub provider: String,
     pub item: String,
     pub preset: Option<String>,

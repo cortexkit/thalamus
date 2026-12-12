@@ -60,7 +60,7 @@ impl Tx<'_> {
         })?;
         rows.map(|row| decode(&row?)).collect()
     }
-    pub(in crate::runner) fn put_user_command(
+    pub fn put_user_command(
         &self,
         record: &super::super::user_commands::Invocation,
     ) -> rusqlite::Result<()> {

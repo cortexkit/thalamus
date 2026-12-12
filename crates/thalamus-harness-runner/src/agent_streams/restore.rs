@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, Weak};
 
 /// A stream read back and verified against Engram's digest.
-pub(crate) struct ReadBack {
+pub struct ReadBack {
     /// Engram's durable end, which the bytes reach.
     pub end: u64,
     /// The committed trim floor the bytes start at.
@@ -23,7 +23,7 @@ pub(crate) struct ReadBack {
 /// Read our stream in `container` from its floor to Engram's durable end, page by page,
 /// handing each decoded frame to `sink`, and check the bytes against `session.digest`: the
 /// hash resumes from the midstate at the floor, so it covers the original `[0, end)`.
-pub(crate) async fn read_stream<T: Transport + ?Sized>(
+pub async fn read_stream<T: Transport + ?Sized>(
     door: &Door<T>,
     container: &str,
     sink: impl FnMut(Frame) -> Result<(), String>,
@@ -101,7 +101,7 @@ async fn read_frames<T: Transport + ?Sized>(
 
 /// What a stream's frames rebuild.
 #[derive(Debug, Default)]
-pub(crate) struct Replay {
+pub struct Replay {
     pub header: Option<Value>,
     /// Pi or Claude Code: the session file's bytes.
     pub file: Vec<u8>,
@@ -117,7 +117,7 @@ pub(crate) struct Replay {
 }
 
 impl Replay {
-    pub(crate) fn apply(&mut self, frame: Frame) -> Result<(), String> {
+    pub fn apply(&mut self, frame: Frame) -> Result<(), String> {
         match frame.kind {
             Kind::Header => {
                 self.header = Some(
@@ -478,15 +478,15 @@ pub trait ImportHost: Send + Sync {
 /// missing, by replaying their streams. A dry run lists what would be rebuilt; a session
 /// whose harness data is present is left alone and said so.
 pub struct Restorer {
-    pub(crate) door: Door<dyn Transport>,
-    pub(crate) cursors: Arc<Cursors>,
-    pub(crate) move_cursors: Option<Arc<Cursors>>,
-    pub(crate) heads: Arc<dyn RestoreHeads>,
-    pub(crate) opencode2: Option<Arc<dyn ImportHost>>,
+    pub door: Door<dyn Transport>,
+    pub cursors: Arc<Cursors>,
+    pub move_cursors: Option<Arc<Cursors>>,
+    pub heads: Arc<dyn RestoreHeads>,
+    pub opencode2: Option<Arc<dyn ImportHost>>,
 }
 
 /// Where each streamed session's harness data belongs, from the runner's records.
-pub(crate) trait RestoreHeads: Send + Sync {
+pub trait RestoreHeads: Send + Sync {
     fn head(&self, session_ref: &str) -> Option<super::producer::Head>;
 
     fn begin_restore(
@@ -497,7 +497,7 @@ pub(crate) trait RestoreHeads: Send + Sync {
     }
 }
 
-pub(crate) struct RunnerRecords(pub Weak<crate::runner::Runner>);
+pub struct RunnerRecords(pub Weak<crate::runner::Runner>);
 
 impl RestoreHeads for RunnerRecords {
     fn begin_restore(
@@ -558,7 +558,7 @@ impl Restorer {
         })
     }
 
-    pub(crate) fn with_move_cursors(
+    pub fn with_move_cursors(
         mut self,
         store: Arc<cortexkit_store::SqliteStore>,
     ) -> Result<Self, crate::Error> {
@@ -797,7 +797,7 @@ fn write_journal(
     Ok(())
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 #[test]
 fn a_failed_journal_write_leaves_the_final_path_free_for_retry() {
     use std::io::Write;
@@ -829,7 +829,7 @@ fn a_failed_journal_write_leaves_the_final_path_free_for_retry() {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 #[test]
 fn a_journal_created_during_restore_is_not_replaced() {
     use std::io::Write;

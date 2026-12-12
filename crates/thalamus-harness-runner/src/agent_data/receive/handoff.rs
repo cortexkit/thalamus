@@ -8,12 +8,12 @@ use cortexkit_store::SqliteStore;
 use rusqlite::{params, Transaction};
 use std::collections::BTreeSet;
 
-pub(super) struct Seed {
+pub struct Seed {
     cursor: Cursor,
     records: Option<spool::RecordSpool>,
 }
 
-pub(super) async fn prepare(
+pub async fn prepare(
     key: &str,
     pending: &Pending,
     loaded: &Loaded,
@@ -91,7 +91,7 @@ pub(super) async fn prepare(
 }
 
 impl Seed {
-    pub(super) fn write(&self, tx: &Transaction<'_>) -> rusqlite::Result<()> {
+    pub fn write(&self, tx: &Transaction<'_>) -> rusqlite::Result<()> {
         let c = &self.cursor;
         let end = i64::try_from(c.end).map_err(|_| rusqlite::Error::InvalidQuery)?;
         tx.execute(

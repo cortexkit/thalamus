@@ -76,7 +76,7 @@ impl Runner {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct OrderedSend {
+pub struct OrderedSend {
     pub modes: Vec<Mode>,
     pub sender: String,
     pub dedupe_key: Option<String>,
@@ -191,7 +191,7 @@ fn stored_modes(
         .collect()
 }
 
-pub(super) fn sender(binding: &Binding) -> Result<String, Refusal> {
+pub fn sender(binding: &Binding) -> Result<String, Refusal> {
     match binding.attested() {
         Some(Principal::Reserved { module_id }) => Ok(module_id.clone()),
         _ => Err(Refusal::not_owner(None)),
@@ -590,7 +590,7 @@ pub(super) fn check_notice_yield(
 /// Check that a `yields` mark (llm-runner `notice_yield`) has a scope owner to grant it.
 /// Without a scope owner or without the group, refuse even `false` by its field name
 /// (`plan.senders[i].yields`). Called before a plan is fetched from providers or stored.
-pub(super) fn check_yields_owner(
+pub fn check_yields_owner(
     plan: &Map<String, Value>,
     groups: &[&str],
     scope_owner: Option<&Principal>,
@@ -613,7 +613,7 @@ pub(super) fn check_yields_owner(
 /// note (`turn_notes`), under whichever name `describe` declares for notes
 /// (`turn_system`, or `turn_system_cleared`). Both of those land at the model request
 /// that sends the result, never here.
-pub(super) fn choose(
+pub fn choose(
     ordered: &OrderedSend,
     busy: bool,
     tool_due: bool,
@@ -669,7 +669,7 @@ pub(super) fn plan_readers(object: &Map<String, Value>) -> Result<Option<Vec<Str
     }
 }
 
-pub(super) fn validate_senders(
+pub fn validate_senders(
     plan: &Map<String, Value>,
     groups: &[&str],
 ) -> Result<Vec<PlanSender>, Refusal> {
@@ -729,7 +729,7 @@ pub(super) fn hand_back_target(
 /// the `notice` mark nor words spoken for an agent, and it steers first (legacy
 /// `"steer"`, or a list starting with it). Only such a send asks the session's waiting
 /// calls to hand back; a peer's message, a notice or a queued message never does.
-pub(super) fn person_steer(
+pub fn person_steer(
     binding: &Binding,
     senders: &[PlanSender],
     object: &Map<String, Value>,

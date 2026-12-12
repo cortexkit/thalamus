@@ -9,7 +9,7 @@ const IV: [u32; 8] = [
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct State {
+pub struct State {
     version: u32,
     h: [u32; 8],
     hashed_len: u64,
@@ -51,7 +51,9 @@ impl State {
         Ok(serde_json::to_string(self)?)
     }
 
-    pub(crate) fn len(&self) -> u64 {
+    // The harness module's tests read the length; an empty digest state is never asked about.
+    #[allow(clippy::len_without_is_empty)]
+    pub fn len(&self) -> u64 {
         self.hashed_len + self.tail.len() as u64
     }
 
@@ -61,7 +63,7 @@ impl State {
         self.hashed_len = self.hashed_len.wrapping_add(64);
     }
 
-    pub(crate) fn update(&mut self, mut bytes: &[u8]) {
+    pub fn update(&mut self, mut bytes: &[u8]) {
         if !self.tail.is_empty() {
             let count = (64 - self.tail.len()).min(bytes.len());
             self.tail.extend_from_slice(&bytes[..count]);
@@ -98,7 +100,7 @@ impl State {
         output
     }
 
-    pub(crate) fn hex(&self) -> String {
+    pub fn hex(&self) -> String {
         self.finalize().iter().map(|b| format!("{b:02x}")).collect()
     }
 }

@@ -133,7 +133,7 @@ impl Runner {
     /// within its bridge deadline ([`crate::bridge::shim_v4::SESSION_LOCK_WAIT`],
     /// [`crate::bridge::shim_v4::STORE_WAIT`]), or the named retryable refusal. The lock
     /// comes first so the writer is checked right before the request's own writes.
-    pub(super) async fn bridge_lock(
+    pub async fn bridge_lock(
         &self,
         session_ref: &str,
     ) -> Result<super::session_lock::SessionGuard, &'static str> {
@@ -168,7 +168,7 @@ impl Runner {
     /// Runner reference may be retained across the idle wait by the bridge adapter.
     /// `force` answers even when no new state was committed: the session's lifetime
     /// changed, and the reply's tool gate record must reach the plugin now.
-    pub(crate) async fn window_update(
+    pub async fn window_update(
         &self,
         session: &str,
         after_seq: u64,
@@ -270,7 +270,7 @@ impl Runner {
     }
 
     #[cfg(any(unix, windows))]
-    pub(crate) fn pi_open_window(&self, session_ref: &str) -> Result<Value, &'static str> {
+    pub fn pi_open_window(&self, session_ref: &str) -> Result<Value, &'static str> {
         let (_, state) = self.read_or_write_window_state(session_ref, Some(None), None, false)?;
         serde_json::to_value(state).map_err(|_| "shim_unavailable")
     }
@@ -386,11 +386,7 @@ impl Runner {
 
 impl Runner {
     /// Whether the runner has stored the host message `mid` in `session_ref`.
-    pub(crate) fn message_stored(
-        &self,
-        session_ref: &str,
-        mid: &str,
-    ) -> Result<bool, crate::Error> {
+    pub fn message_stored(&self, session_ref: &str, mid: &str) -> Result<bool, crate::Error> {
         Ok(self
             .store
             .snapshot(session_ref, |tx| tx.message_assignment(mid))?
@@ -398,14 +394,14 @@ impl Runner {
     }
 
     /// Whether a session hosted on `harness` is recorded and not expired.
-    pub(crate) fn holds_live_session(&self, harness: &str) -> Result<bool, crate::Error> {
+    pub fn holds_live_session(&self, harness: &str) -> Result<bool, crate::Error> {
         self.store.holds_live_session(harness)
     }
 
     /// The ids of the entries on `session_ref`'s current history line, oldest first, read
     /// from the index alone: no message body is read. Empty for a session not recorded.
-    #[cfg(test)]
-    pub(crate) fn stored_mids(&self, session_ref: &str) -> Result<Vec<String>, crate::Error> {
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn stored_mids(&self, session_ref: &str) -> Result<Vec<String>, crate::Error> {
         Ok(self
             .stored_entry_index(session_ref)?
             .into_iter()
@@ -413,7 +409,7 @@ impl Runner {
             .collect())
     }
 
-    pub(crate) fn stored_entry_index(
+    pub fn stored_entry_index(
         &self,
         session_ref: &str,
     ) -> Result<Vec<super::store::entries::Entry>, crate::Error> {
@@ -430,7 +426,7 @@ impl Runner {
     }
 
     /// Whether `session_ref`'s history holds message `mid`, read from the index alone.
-    pub(crate) fn holds_message(&self, session_ref: &str, mid: &str) -> Result<bool, crate::Error> {
+    pub fn holds_message(&self, session_ref: &str, mid: &str) -> Result<bool, crate::Error> {
         Ok(self
             .store
             .snapshot(session_ref, |tx| tx.message_assignment(mid))?
@@ -441,10 +437,7 @@ impl Runner {
     /// read from the index alone: the message itself may already be gone from the host.
     /// An entry the runner wrote itself (a send delivered with a tool result) is never
     /// the host's, so it is passed over.
-    pub(crate) fn newest_stored_mid(
-        &self,
-        session_ref: &str,
-    ) -> Result<Option<String>, crate::Error> {
+    pub fn newest_stored_mid(&self, session_ref: &str) -> Result<Option<String>, crate::Error> {
         let Some(session) = self
             .session(session_ref)
             .map_err(|refusal| refusal.message)?
@@ -459,7 +452,7 @@ impl Runner {
     /// prompt whose turn `mid` is part of, as the runner reads a run's latest prompt when
     /// it decides how the run ended. `None` when `mid` isn't stored or belongs to no run
     /// (a person's own turn, say). Read from the index alone.
-    pub(crate) fn turn_prompt(
+    pub fn turn_prompt(
         &self,
         session_ref: &str,
         mid: &str,

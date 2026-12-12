@@ -19,25 +19,25 @@ use std::collections::BTreeSet;
 
 /// The holder's link closed and its recorded pid and start time are proven gone, and so is
 /// the host's: the keeper stopped the host as its holder died.
-pub(crate) const HOLDER_LOST: &str = "holder_lost";
+pub const HOLDER_LOST: &str = "holder_lost";
 /// The keeper died on its own; the holder stopped the host it no longer parents.
-pub(crate) const KEEPER_LOST: &str = "keeper_lost";
+pub const KEEPER_LOST: &str = "keeper_lost";
 /// A line to a held Pi's stdin may be partly written, so no other command could reach that
 /// Pi: the module stopped it through its holder, and starts a fresh one.
 #[cfg(any(unix, windows))]
-pub(crate) const HOST_STDIN_BROKEN: &str = "host_stdin_broken";
+pub const HOST_STDIN_BROKEN: &str = "host_stdin_broken";
 /// The module replaced the host for a changed plugin or at the bound of a launch update.
-pub(crate) const PLUGIN_REPLACED: &str = "plugin_replaced";
+pub const PLUGIN_REPLACED: &str = "plugin_replaced";
 /// A module start found every process of the host's holder proven gone, with no recorded
 /// end that says more: the daemon's containment kill, or the holder's own orphan stop.
-pub(crate) const HOST_GONE_AT_START: &str = "host_gone_at_start";
+pub const HOST_GONE_AT_START: &str = "host_gone_at_start";
 
 /// The reason a run ends with when its host ended as the holder recorded or reported
 /// `exit`. `stopped` is a fenced stop this module's own stop sent once it had sealed the
 /// runs `runner_shutdown`; a run that seal didn't reach (its time ran out) ends the same
 /// way. No recorded reason (a containment kill) and `orphan_stop` both mean no instance
 /// was there to see the host go.
-pub(crate) fn reason_of(exit: Option<HeldExit>) -> &'static str {
+pub fn reason_of(exit: Option<HeldExit>) -> &'static str {
     match exit {
         Some(HeldExit::HostExited) => HOST_EXITED,
         Some(HeldExit::KeeperLost) => KEEPER_LOST,
@@ -49,7 +49,7 @@ pub(crate) fn reason_of(exit: Option<HeldExit>) -> &'static str {
 /// How a held host ended, as its holder recorded or reported it. The module converts its
 /// holder's own exit reason into this (`crate::held_exit`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum HeldExit {
+pub enum HeldExit {
     /// The host exited on its own.
     HostExited,
     /// The keeper died on its own, and the holder stopped the host it no longer parented.
@@ -62,7 +62,7 @@ pub(crate) enum HeldExit {
 
 /// Which sessions run on one held host.
 #[derive(Clone, Debug)]
-pub(crate) enum HeldHost {
+pub enum HeldHost {
     /// All OpenCode 2 sessions, when disabling the harness rather than one server.
     Opencode2,
     /// One OpenCode 2 server, identified by its holder id in this module's data folder.
@@ -116,7 +116,7 @@ impl Runner {
     /// the deliveries handed to these in flight: such a host outlived the restart, and
     /// settles each from its own evidence (a landing it reports or stores, or its end as
     /// its holder proves it, [`Self::end_held_runs`]).
-    pub(crate) fn held_host_sessions(&self) -> Result<BTreeSet<String>, Error> {
+    pub fn held_host_sessions(&self) -> Result<BTreeSet<String>, Error> {
         let mut held = BTreeSet::new();
         for session_ref in self.store.session_refs()? {
             let Some(session) = self
@@ -148,11 +148,7 @@ impl Runner {
     /// (the receipt contract's `handed_to_host` → `outcome_unknown`), and a pending run
     /// whose prompt went to that host ends too, even if observation hadn't folded a
     /// landing into the run yet. Only a send with an unknown outcome reads `unknown`.
-    pub(crate) async fn end_held_runs(
-        &self,
-        host: &HeldHost,
-        reason: &str,
-    ) -> Result<Vec<String>, Error> {
+    pub async fn end_held_runs(&self, host: &HeldHost, reason: &str) -> Result<Vec<String>, Error> {
         self.end_held_runs_through(host, reason, None).await
     }
 
@@ -178,7 +174,7 @@ impl Runner {
     /// A stored prompt lands its receipt before the run is considered for replay. Only
     /// deliveries the next host can't account for get the unknown outcome above. Checking
     /// comes first because a send told `unknown` stays so.
-    pub(crate) async fn end_held_runs_through(
+    pub async fn end_held_runs_through(
         &self,
         host: &HeldHost,
         reason: &str,
@@ -265,7 +261,7 @@ impl Runner {
     /// transition must also settle a busy session. Match the stored host identity,
     /// not the native session id (which the replacement can reuse).
     #[cfg(any(unix, windows))]
-    pub(crate) async fn park_exited_generation(
+    pub async fn park_exited_generation(
         &self,
         reference: &str,
         key: &str,
@@ -615,7 +611,7 @@ impl Runner {
 
 /// What the replacement host can prove about a prompt handed to the ended host.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum PromptDisposition {
+pub enum PromptDisposition {
     /// The prompt was never stored and cannot run later: it was withdrawn or never queued.
     Withdrawn,
     /// The host has the prompt under its recorded message ID.
@@ -626,7 +622,7 @@ pub(crate) enum PromptDisposition {
 
 /// The host that follows an ended one over the same sessions.
 #[async_trait::async_trait]
-pub(crate) trait NextHost: Send + Sync {
+pub trait NextHost: Send + Sync {
     /// Probe history and, if the prompt still waits in the inbox, withdraw it.
     async fn withdraw_unstored(
         &self,

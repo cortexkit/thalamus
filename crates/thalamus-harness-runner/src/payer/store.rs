@@ -16,12 +16,12 @@ use std::{
 };
 use thalamus_high_water::{HighWater, Scrub};
 
-pub(crate) const NAMESPACE: &str = "payer";
+pub const NAMESPACE: &str = "payer";
 pub(crate) const VERSION: u32 = 2;
 
 /// The contract's tables, word for word, and the two meta rows written when the store is
 /// created: the schema version, and the store's first incarnation, a random id.
-pub(crate) const MIGRATIONS: &[Migration] = &[
+pub const MIGRATIONS: &[Migration] = &[
     Migration {
         version: 1,
         statements: "CREATE TABLE payer_meta (
@@ -74,17 +74,17 @@ pub(crate) const FAMILIES: &[thalamus_high_water::Family] = &[ROWS];
 
 /// How long after a row was written Astrocyte's watermark must have passed it before
 /// the row may be deleted.
-pub(crate) const GRACE_MS: u64 = 60_000;
+pub const GRACE_MS: u64 = 60_000;
 
 /// Where the payer store lives under the module's data root.
-pub(crate) fn path(module_root: &Path) -> std::path::PathBuf {
+pub fn path(module_root: &Path) -> std::path::PathBuf {
     module_root.join("payer").join("payer.db")
 }
 
 /// Open the payer store at `path`, creating it on first use, and run its restore check.
 /// A restore of an older copy gives the store a new incarnation, so Astrocyte reads it
 /// again from the lowest `seq` instead of skipping the rows the copy reuses numbers for.
-pub(crate) fn open(path: &Path) -> Result<(Arc<SqliteStore>, Arc<HighWater>), crate::Error> {
+pub fn open(path: &Path) -> Result<(Arc<SqliteStore>, Arc<HighWater>), crate::Error> {
     let directory = path.parent().ok_or("payer store path has no parent")?;
     #[cfg(unix)]
     std::fs::create_dir_all(directory)?;
@@ -161,8 +161,8 @@ fn repair(tx: &Transaction<'_>, scrub: &Scrub) -> rusqlite::Result<()> {
 }
 
 /// The store's current incarnation.
-#[cfg(test)]
-pub(crate) fn incarnation(store: &SqliteStore) -> Result<String, crate::Error> {
+#[cfg(any(test, feature = "test-seams"))]
+pub fn incarnation(store: &SqliteStore) -> Result<String, crate::Error> {
     Ok(store.with_read(|conn| {
         conn.query_row(
             "SELECT value FROM payer_meta WHERE key='incarnation'",
@@ -175,7 +175,7 @@ pub(crate) fn incarnation(store: &SqliteStore) -> Result<String, crate::Error> {
 /// Record that `session` of `harness` exists, owned by `owner`, before any of its
 /// requests is written. A session declared again keeps its first declaration time; its
 /// owner follows the latest declaration (an adopted head's owner is its adopter).
-pub(crate) fn declare(
+pub fn declare(
     store: &SqliteStore,
     harness: &str,
     session: &str,
@@ -197,7 +197,7 @@ pub(crate) fn declare(
 
 /// What [`insert`] did with the rows it was given.
 #[derive(Debug, Default, PartialEq, Eq)]
-pub(crate) struct Inserted {
+pub struct Inserted {
     /// How many rows were new.
     pub new: usize,
     /// Rows left unwritten because their `attempt_id` already names another request.
@@ -209,7 +209,7 @@ pub(crate) struct Inserted {
 /// one provider attempt for good, and a reporter that hands one out twice (a counter
 /// that starts again with its process, say) loses every later row this way.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Reused {
+pub struct Reused {
     pub attempt_id: String,
     pub harness: String,
     /// The session of the row already stored.
@@ -223,7 +223,7 @@ pub(crate) struct Reused {
 /// the same request offered again (a queue replayed after a restore, say), which is
 /// expected and says nothing, or another request under an id already used, which is
 /// answered in [`Inserted::reused`].
-pub(crate) fn insert(
+pub fn insert(
     store: &SqliteStore,
     high_water: &HighWater,
     rows: &[Row],
@@ -313,7 +313,7 @@ fn other_request(tx: &Transaction<'_>, row: &Row) -> rusqlite::Result<Option<Reu
 
 /// How one payer row was paid: its login, account and charge basis.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Billed {
+pub struct Billed {
     pub auth_selection: String,
     pub account_ref: Option<String>,
     pub charge_basis: Option<String>,
@@ -346,8 +346,8 @@ pub(crate) fn newest_billed(
 }
 
 /// Every session the store holds rows or a declaration for.
-#[cfg(test)]
-pub(crate) fn sessions(store: &SqliteStore) -> Result<Vec<(String, String)>, crate::Error> {
+#[cfg(any(test, feature = "test-seams"))]
+pub fn sessions(store: &SqliteStore) -> Result<Vec<(String, String)>, crate::Error> {
     Ok(store.with_read(|conn| {
         let mut query = conn.prepare(
             "SELECT harness, session FROM payer_session
@@ -365,7 +365,7 @@ pub(crate) fn sessions(store: &SqliteStore) -> Result<Vec<(String, String)>, cra
 /// least [`GRACE_MS`] past the row's recorded time, and a session's declaration once no row
 /// of it is left. A declaration with no rows at all goes once the watermark is at least
 /// [`GRACE_MS`] past its declaration time. Returns how many rows were deleted.
-pub(crate) fn delete_read(
+pub fn delete_read(
     store: &SqliteStore,
     watermark_ms: u64,
     done: impl Fn(&str, &str) -> bool,

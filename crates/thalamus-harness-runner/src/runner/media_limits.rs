@@ -20,9 +20,9 @@ pub(crate) use notes::prune_media_notes;
 pub use notes::MediaNote;
 
 pub(crate) const REASON: &str = "media_over_limit";
-pub(crate) const TOO_LARGE: &str = cortexkit_role_llm_runner::errors::MEDIA_TOO_LARGE;
+pub const TOO_LARGE: &str = cortexkit_role_llm_runner::errors::MEDIA_TOO_LARGE;
 
-pub(crate) fn refused_limit(detail: Option<&str>) -> Result<Option<MediaLimit>, &'static str> {
+pub fn refused_limit(detail: Option<&str>) -> Result<Option<MediaLimit>, &'static str> {
     match detail {
         None => Ok(None),
         Some("count") => Ok(Some(MediaLimit::Count)),
@@ -101,7 +101,7 @@ struct Inventory {
 
 #[derive(Debug, Serialize)]
 #[serde(tag = "media_outcome", rename_all = "snake_case")]
-pub(crate) enum Answer {
+pub enum Answer {
     View {
         plan: HostPlan,
         render_epoch: u32,
@@ -119,7 +119,7 @@ pub(crate) enum Answer {
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
-pub(crate) struct Replacement {
+pub struct Replacement {
     mid: String,
     part: String,
     reason: MediaNoteReason,
@@ -394,7 +394,7 @@ fn replacements(facts: &MediaFacts, ask: &Ask, mut candidates: Vec<Candidate<'_>
     refusal()
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 #[derive(Default)]
 struct MediaHistory {
     positions: std::collections::HashMap<String, u64>,
@@ -402,7 +402,7 @@ struct MediaHistory {
     newest_reply: Option<u64>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 impl MediaHistory {
     fn candidates<'a>(&self, ask: &'a Ask, harness: &str) -> Vec<Candidate<'a>> {
         ask.inventory
@@ -616,8 +616,8 @@ fn is_finished_reply(harness: &str, row: &Value) -> bool {
 }
 
 impl Runner {
-    #[cfg(test)]
-    pub(crate) fn seed_held_media_run(&self, reference: &str) -> String {
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn seed_held_media_run(&self, reference: &str) -> String {
         let session = self.session(reference).unwrap().unwrap();
         let id = format!("run_{}", uuid::Uuid::new_v4().simple());
         let run: RunRecord = serde_json::from_value(json!({
@@ -630,7 +630,7 @@ impl Runner {
         id
     }
 
-    pub(crate) fn refuse_media_step(
+    pub fn refuse_media_step(
         &self,
         reference: &str,
         run_id: &str,
@@ -642,7 +642,7 @@ impl Runner {
         })?)
     }
 
-    pub(crate) fn refuse_media_step_wire(
+    pub fn refuse_media_step_wire(
         &self,
         reference: &str,
         report: &Value,
@@ -658,7 +658,7 @@ impl Runner {
 
     /// The run an attached hook keys its request reports by. Its request can
     /// reach the hook before host observation promotes it from pending to active.
-    pub(crate) fn media_request_run_id(&self, reference: &str) -> Option<String> {
+    pub fn media_request_run_id(&self, reference: &str) -> Option<String> {
         self.store
             .read(reference, |tx| {
                 let runs = tx.live_runs::<RunRecord>()?;
@@ -693,7 +693,7 @@ impl Runner {
 
     /// The serving route's frozen facts, including the limits that only the
     /// hook (not the compaction provider) needs. Unknown fields stay absent.
-    pub(crate) async fn request_media_limits(&self, reference: &str) -> Option<Value> {
+    pub async fn request_media_limits(&self, reference: &str) -> Option<Value> {
         let session = self.session(reference).ok().flatten()?;
         let facts = self.request_media_facts(reference, &session).ok()?;
         let Value::Object(mut object) = serde_json::to_value(facts).ok()? else {
@@ -705,7 +705,7 @@ impl Runner {
         (!object.is_empty()).then_some(Value::Object(object))
     }
 
-    pub(crate) async fn answer_media_limits_if_full(&self, reference: &str, answer: &mut Value) {
+    pub async fn answer_media_limits_if_full(&self, reference: &str, answer: &mut Value) {
         if answer["held"]["same"] == true && answer["plan"].is_null() {
             return;
         }
@@ -750,7 +750,7 @@ impl Runner {
         Ok(answer)
     }
 
-    pub(crate) async fn answer_media_step_wire(&self, reference: &str, value: &Value) -> Value {
+    pub async fn answer_media_step_wire(&self, reference: &str, value: &Value) -> Value {
         let answer = match Ask::parse(value) {
             Ok(ask) => {
                 self.answer_media_step(reference, ask, value["at_ms"].as_u64())
@@ -771,8 +771,8 @@ impl Runner {
     }
 }
 
-#[cfg(test)]
-pub(crate) mod samples;
+#[cfg(any(test, feature = "test-seams"))]
+pub mod samples;
 
 #[cfg(test)]
 mod tests {

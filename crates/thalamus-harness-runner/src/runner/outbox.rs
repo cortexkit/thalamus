@@ -18,7 +18,7 @@ const DECLARED: &str = "outbox.declared";
 
 /// How long a session's recovery waits for its plugin's report queue: the plugins' own
 /// bound on a module outage, past which they stop waiting and queue their reports.
-pub(crate) const DRAIN_BOUND: std::time::Duration = std::time::Duration::from_secs(300);
+pub const DRAIN_BOUND: std::time::Duration = std::time::Duration::from_secs(300);
 
 /// The report queues this instance has heard of.
 #[derive(Default)]
@@ -33,9 +33,9 @@ pub(crate) struct Outboxes {
     changed: tokio::sync::Notify,
     /// Each report applied, by session and key, for a test that counts them, and every
     /// answer given to a queue, by session.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     applied: Mutex<Vec<(String, String)>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     answered: Mutex<Vec<(String, Value)>>,
 }
 
@@ -59,7 +59,7 @@ impl Runner {
     /// The token a plugin keeps with each report it queues, which says which store the
     /// report was made against: it changes only when the store is found restored (the
     /// store's restore epoch), never on an ordinary restart. Opaque to the plugin.
-    pub(crate) fn store_epoch_token(&self) -> String {
+    pub fn store_epoch_token(&self) -> String {
         use sha2::{Digest, Sha256};
         match self.store.epoch() {
             None => "none".to_owned(),
@@ -73,7 +73,7 @@ impl Runner {
     /// Record whether the plugin serving `session_ref` keeps a report queue. Written only
     /// when it changes; kept under the store's restore epoch, so a restored store forgets
     /// it until the plugin says so again.
-    pub(crate) fn declare_outbox(&self, session_ref: &str, declared: bool) {
+    pub fn declare_outbox(&self, session_ref: &str, declared: bool) {
         if self.outbox_declared(session_ref) == declared {
             return;
         }
@@ -109,7 +109,7 @@ impl Runner {
     }
 
     /// Whether the plugin serving `session_ref` said it keeps a report queue.
-    pub(crate) fn outbox_declared(&self, session_ref: &str) -> bool {
+    pub fn outbox_declared(&self, session_ref: &str) -> bool {
         if let Some(declared) = self
             .outbox
             .declared
@@ -137,20 +137,20 @@ impl Runner {
     }
 
     /// Each report this instance applied, by session and key.
-    #[cfg(test)]
-    pub(crate) fn outbox_applied(&self) -> Vec<(String, String)> {
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn outbox_applied(&self) -> Vec<(String, String)> {
         self.outbox.applied.lock().unwrap().clone()
     }
 
     /// Every queue this instance was sent, with its answers, by session.
-    #[cfg(test)]
-    pub(crate) fn outbox_answered(&self) -> Vec<(String, Value)> {
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn outbox_answered(&self) -> Vec<(String, Value)> {
         self.outbox.answered.lock().unwrap().clone()
     }
 
     /// Whether the plugin of `session_ref` said it keeps a report queue that hasn't reached
     /// this instance yet.
-    pub(crate) fn awaits_outbox(&self, session_ref: &str) -> bool {
+    pub fn awaits_outbox(&self, session_ref: &str) -> bool {
         self.outbox_declared(session_ref)
             && !self
                 .outbox
@@ -160,7 +160,7 @@ impl Runner {
                 .contains(session_ref)
     }
 
-    pub(crate) fn note_outbox_drained(&self, session_ref: &str) {
+    pub fn note_outbox_drained(&self, session_ref: &str) {
         self.outbox
             .drained
             .lock()
@@ -172,7 +172,7 @@ impl Runner {
     /// The deadline of a queue still awaited before recovery may take an I/O slot.
     /// An unattached holder cannot deliver its plugin's queue to this instance; its
     /// runs stay open anyway, and the endpoint still requires a drain after attachment.
-    pub(crate) async fn outbox_recovery_deadline(
+    pub async fn outbox_recovery_deadline(
         &self,
         session_ref: &str,
         bound: std::time::Duration,
@@ -242,8 +242,8 @@ impl Runner {
         self.outbox.changed.notified()
     }
 
-    #[cfg(test)]
-    pub(crate) async fn await_outbox(&self, session_ref: &str, bound: std::time::Duration) {
+    #[cfg(any(test, feature = "test-seams"))]
+    pub async fn await_outbox(&self, session_ref: &str, bound: std::time::Duration) {
         loop {
             let changed = self.outbox.changed.notified();
             tokio::pin!(changed);
@@ -292,7 +292,7 @@ impl Runner {
     /// `refused` for an entry that can't be read or applied. The plugin drops permanent
     /// refusals but retains `shim_unavailable` until responsibility can transfer to the
     /// store. Recovery proceeds only when the queue has no transient refusals.
-    pub(crate) async fn drain_outbox<F, Fut>(
+    pub async fn drain_outbox<F, Fut>(
         &self,
         session_ref: &str,
         entries: &[Value],
@@ -363,7 +363,7 @@ impl Runner {
                             reason = entry["reason"].as_str().unwrap_or_default(), %detail,
                             "the host's plugin refused a model step; its run ends with the reason");
                     }
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "test-seams"))]
                     self.outbox
                         .applied
                         .lock()
@@ -387,7 +387,7 @@ impl Runner {
         } else {
             self.outbox.changed.notify_waiters();
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         self.outbox.answered.lock().unwrap().push((
             session_ref.to_owned(),
             json!({"entries": entries, "acks": acks}),
@@ -397,7 +397,7 @@ impl Runner {
 
     /// The stored live `harness` session whose host names it `native`, for a plugin's
     /// report queue that comes before this instance hosts the session again.
-    pub(crate) fn live_native_session(
+    pub fn live_native_session(
         &self,
         harness: &str,
         native: &str,
@@ -406,7 +406,7 @@ impl Runner {
     }
 
     /// Whether `session_ref` has a run that is active, or pending its prompt.
-    pub(crate) fn has_live_run(&self, session_ref: &str) -> bool {
+    pub fn has_live_run(&self, session_ref: &str) -> bool {
         self.store
             .read(session_ref, |tx| {
                 Ok(tx
@@ -420,7 +420,7 @@ impl Runner {
 
     /// Placement's idle status includes prompts already accepted but not yet running.
     /// An unreadable session yields no count, never a false report of idle.
-    pub(crate) fn placement_live_runs(&self) -> Option<usize> {
+    pub fn placement_live_runs(&self) -> Option<usize> {
         self.store.placement_live_runs().ok()
     }
 
@@ -430,11 +430,7 @@ impl Runner {
     /// only if that run had started when the plugin queued it (`made_at_ms`, by the
     /// plugin's clock): a run started later, such as the next one after an idle session's
     /// restart, never counts it as its own.
-    pub(crate) fn refuse_queued_step(
-        &self,
-        session_ref: &str,
-        entry: &Value,
-    ) -> Result<(), &'static str> {
+    pub fn refuse_queued_step(&self, session_ref: &str, entry: &Value) -> Result<(), &'static str> {
         validate_refusal(entry)?;
         self.store
             .write(session_ref, |tx| tx.refuse_queued_step(entry, self.now()))

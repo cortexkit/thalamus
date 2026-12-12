@@ -19,7 +19,7 @@ use serde_json::value::RawValue;
 use thalamus_harness::contract::DeliveryId;
 
 /// The transport frame limit a complete reply must fit, header included.
-pub(super) const FRAME_LIMIT: u64 = cortexkit_role_llm_runner::TRANSPORT_FRAME_LIMIT as u64;
+pub const FRAME_LIMIT: u64 = cortexkit_role_llm_runner::TRANSPORT_FRAME_LIMIT as u64;
 pub(super) const FRAME_HEADER: u64 = 21;
 pub(super) const DEFAULT_LIMIT: u64 = 50;
 pub(super) const MAX_LIMIT: u64 = 500;
@@ -49,7 +49,7 @@ fn described_batch(sizes: &[(u64, Option<usize>)]) -> Vec<u64> {
 
 /// What the runner reads from one host row; the row's bytes are kept beside it.
 #[derive(Clone)]
-pub(super) struct Row {
+pub struct Row {
     pub raw: Box<RawValue>,
     pub id: String,
     pub role: String,
@@ -69,7 +69,7 @@ pub(super) struct Row {
     pub calls_host_tools: bool,
 }
 
-pub(super) fn parse_rows(raw: Vec<Box<RawValue>>) -> Vec<Row> {
+pub fn parse_rows(raw: Vec<Box<RawValue>>) -> Vec<Row> {
     raw.into_iter()
         .map(|raw| {
             let value: Value = serde_json::from_str(raw.get()).unwrap_or(Value::Null);
@@ -324,7 +324,7 @@ fn opencode2_row(raw: Box<RawValue>, value: &Value) -> Row {
 /// Refuse `media: "media_refs"` before any read work when the session's runner doesn't
 /// declare the `media_refs` group, as `invalid_params {field: "media"}`. Other modes
 /// keep their previous admission, including `blocks` without `attachments`.
-pub(super) fn check_media_refs(media: Option<MediaMode>, declared: &[&str]) -> Result<(), Refusal> {
+pub fn check_media_refs(media: Option<MediaMode>, declared: &[&str]) -> Result<(), Refusal> {
     match media {
         Some(MediaMode::MediaRefs) => MediaMode::MediaRefs
             .check_declared(declared)
@@ -357,7 +357,7 @@ pub(super) fn attribute(rows: &[Row], messages: &BTreeMap<String, String>) -> Ve
 
 /// The terminal outcome of the run whose host rows are `rows`, if its last answer has ended:
 /// `(state, error)`. `cancelled` says whether a caller asked to cancel it.
-pub(super) fn outcome(
+pub fn outcome(
     rows: &[&Row],
     cancelled: bool,
     latest_user: Option<&str>,
@@ -389,7 +389,7 @@ pub(super) fn outcome(
 /// An interrupted step's `{type: "aborted"}` reads as OpenCode 1's `MessageAbortedError`.
 /// The provider's raw response body (`response.body`) is kept beside the message, where
 /// [`host_error`] looks for a length refusal the message doesn't spell out.
-pub(crate) fn opencode2_error(error: &Value) -> Value {
+pub fn opencode2_error(error: &Value) -> Value {
     let name = match error["type"].as_str() {
         Some("aborted") => "MessageAbortedError",
         Some(other) => other,
@@ -414,7 +414,7 @@ pub(crate) fn opencode2_error(error: &Value) -> Value {
 /// `detail` is only the provider's own structured type/code, never a code invented here.
 /// `reason` is Claude Code's structured terminal reason, which distinguishes its
 /// prompt-length 400 from other invalid requests.
-pub(crate) fn provider_status_error(
+pub fn provider_status_error(
     status: u16,
     message: String,
     detail: Option<String>,
@@ -449,7 +449,7 @@ pub(crate) fn provider_status_error(
 /// goes in `provider_detail_code`. Short of that, a runner error an auth plugin named in
 /// the response body ([`plugin_runner_error`]), or in the whole message of an error its
 /// hook threw ([`thrown_runner_error`]), is the run's error.
-pub(crate) fn host_error(error: &Value) -> RunError {
+pub fn host_error(error: &Value) -> RunError {
     let name = error["name"].as_str().unwrap_or("error");
     let message = error["data"]["message"].as_str().unwrap_or(name).to_owned();
     if let Some(media) = (|| {
@@ -678,7 +678,7 @@ pub(super) fn loop_finished(last: &Row, latest_user: Option<&str>) -> bool {
 /// from the stored message. `tool_media_refs` opts in to tool-result media in the body,
 /// using omission markers where no reference is available.
 #[derive(Clone, Copy, Debug, Default)]
-pub(super) struct ReadOptions {
+pub struct ReadOptions {
     pub rich_ui: bool,
     pub display_facts: bool,
     pub senders: bool,
@@ -1192,7 +1192,7 @@ impl Runner {
     /// The head of a session this runner holds no record of. It still names a cache
     /// identity: the history version a new record would start at, and an incarnation
     /// that a new record's own replaces.
-    pub(super) fn unwritten_head(&self, session_ref: &str) -> HeadMeta {
+    pub fn unwritten_head(&self, session_ref: &str) -> HeadMeta {
         let (version, incarnation) = self.unwritten_identity(session_ref);
         let head = HeadMeta::empty(version, incarnation);
         if super::recovery_reads::local_only() {
@@ -1292,7 +1292,7 @@ impl Runner {
         Ok(Some(session))
     }
 
-    pub(super) async fn read(&self, binding: &Binding, params: &Value) -> Result<String, Refusal> {
+    pub async fn read(&self, binding: &Binding, params: &Value) -> Result<String, Refusal> {
         // A body carrying `tag` is the call-fixed tag selector (llm-runner `tag_read`),
         // never a page request.
         if super::tag_read::is_selector(params) {
@@ -1417,7 +1417,7 @@ impl Runner {
     /// and stored. Either way the bodies the runner doesn't hold are read from the
     /// harness in one batch for the page, with no store connection held while it answers.
     #[allow(clippy::too_many_arguments)]
-    pub(super) async fn page(
+    pub async fn page(
         &self,
         session_ref: &str,
         session: &SessionRecord,
@@ -1877,7 +1877,7 @@ impl Runner {
                 page.push_str(&format!(",\"head\":{}", Value::Object(head.to_head())));
             }
             page.push('}');
-            let framed = crate::wire::runner_reply_body(&page)
+            let framed = crate::runner::runner_reply_body(&page)
                 .map_err(|_| Refusal::transient("a session.read page cannot be encoded"))?
                 .len() as u64
                 + FRAME_HEADER;
@@ -2502,7 +2502,7 @@ impl Runner {
     /// `session.head` for the attested caller: lineage, cut, last run, the session's
     /// spend (`session_usage`), the next turn's model, and the caller's own send grant
     /// (`head_sender`).
-    pub(super) async fn head(&self, binding: &Binding, params: &Value) -> Result<Value, Refusal> {
+    pub async fn head(&self, binding: &Binding, params: &Value) -> Result<Value, Refusal> {
         strict_empty(params)?;
         let session_ref = binding.session_ref()?;
         let mut _guard = Some(self.lock(&session_ref).await);

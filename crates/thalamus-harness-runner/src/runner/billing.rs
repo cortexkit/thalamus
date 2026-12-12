@@ -16,10 +16,6 @@ use std::{
     time::Duration,
 };
 
-#[cfg(test)]
-#[path = "billing/tests.rs"]
-mod tests;
-
 const GRACE_MS: u64 = 60_000;
 const OVERDUE_MS: u64 = 24 * 60 * 60 * 1000;
 const REQUEST_BUDGET: Duration = Duration::from_secs(2);
@@ -139,20 +135,20 @@ impl Document {
 /// head's, owned by the head's owner, and done once the fork has finished. The item is
 /// listed from before the child session exists until the session is deleted.
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct ForkItem {
+pub struct ForkItem {
     /// The child session's OpenCode id.
-    pub(crate) child: String,
-    pub(crate) fork_id: String,
+    pub child: String,
+    pub fork_id: String,
     /// The head's owner, as the bare module id the roots file records.
-    pub(crate) owner_principal: String,
+    pub owner_principal: String,
     /// The fork takes no more questions and has none in flight.
-    pub(crate) finished: bool,
-    pub(crate) parent: String,
-    pub(crate) content: Option<ContentLocator>,
+    pub finished: bool,
+    pub parent: String,
+    pub content: Option<ContentLocator>,
 }
 
-#[cfg(test)]
-const SHARED_STORE: &str = "opencode2-server/data/opencode";
+#[cfg(any(test, feature = "test-seams"))]
+pub const SHARED_STORE: &str = "opencode2-server/data/opencode";
 
 struct SharedStore {
     server: PathBuf,
@@ -182,27 +178,27 @@ fn sessions_directory(root: &Path) -> std::io::Result<PathBuf> {
     Ok(directory)
 }
 
-pub(crate) struct Billing {
+pub struct Billing {
     module_root: PathBuf,
-    directory: PathBuf,
+    pub directory: PathBuf,
     published: Mutex<Published>,
     heads: SharedStore,
     workers: SharedStore,
     publication: Mutex<()>,
     transport: Option<Arc<dyn Transport>>,
     watermark: tokio::sync::Mutex<(Option<u64>, Option<u64>)>,
-    #[cfg(test)]
-    pub(super) publish_reads: std::sync::atomic::AtomicUsize,
-    #[cfg(test)]
-    pub(super) after_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
-    #[cfg(test)]
-    pub(super) writer_hold: Mutex<Duration>,
+    #[cfg(any(test, feature = "test-seams"))]
+    pub publish_reads: std::sync::atomic::AtomicUsize,
+    #[cfg(any(test, feature = "test-seams"))]
+    pub after_read: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(any(test, feature = "test-seams"))]
+    pub writer_hold: Mutex<Duration>,
 }
 
 /// Only these session facts affect a billing declaration. Keep entry construction
 /// and send's change detection on this projection so they cannot drift apart.
 #[derive(Debug, PartialEq)]
-pub(super) struct DeclaredPart {
+pub struct DeclaredPart {
     harness: String,
     native: Option<String>,
     server: Option<String>,
@@ -211,7 +207,7 @@ pub(super) struct DeclaredPart {
     owner: Principal,
 }
 
-pub(super) fn declared_part(session: &SessionRecord) -> DeclaredPart {
+pub fn declared_part(session: &SessionRecord) -> DeclaredPart {
     let shared = session.harness == crate::runner::host::OPENCODE2;
     DeclaredPart {
         harness: session.harness.clone(),
@@ -254,7 +250,7 @@ pub(crate) type BillingSnapshot = (
 );
 
 impl Billing {
-    fn open(module_root: &Path, transport: Option<Arc<dyn Transport>>) -> Result<Self, Error> {
+    pub fn open(module_root: &Path, transport: Option<Arc<dyn Transport>>) -> Result<Self, Error> {
         let directory = sessions_directory(module_root)?;
         let directory = directory.canonicalize()?;
         let document = match std::fs::read(directory.join("roots.json")) {
@@ -285,11 +281,11 @@ impl Billing {
             publication: Mutex::new(()),
             transport,
             watermark: tokio::sync::Mutex::new((None, None)),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-seams"))]
             publish_reads: std::sync::atomic::AtomicUsize::new(0),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-seams"))]
             after_read: Mutex::new(None),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-seams"))]
             writer_hold: Mutex::new(Duration::ZERO),
         })
     }
@@ -308,7 +304,7 @@ impl Billing {
     /// Serialize publications before taking their read snapshots, so an earlier
     /// picture cannot overwrite a later one. Readers of the last document never
     /// take this lock. Only installing prepared bytes needs the store's writer fence.
-    pub(crate) fn publish(
+    pub fn publish(
         &self,
         read: impl FnOnce() -> Result<BillingSnapshot, Error>,
         install: impl FnOnce(&Path) -> Result<(), Error>,
@@ -317,7 +313,7 @@ impl Billing {
     ) -> Result<Option<u64>, Error> {
         let _publication = self.publication.lock().unwrap_or_else(|p| p.into_inner());
         let (sessions, forks, copies) = read()?;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         if let Some(hook) = self.after_read.lock().unwrap().take() {
             hook();
         }
@@ -706,7 +702,7 @@ pub(super) fn owner_principal(session: &SessionRecord) -> Result<String, Error> 
 
 impl Runner {
     /// A quiescent session must be published done before the watermark can free it.
-    pub(crate) async fn billing_permits_shared_retirement(
+    pub async fn billing_permits_shared_retirement(
         &self,
         reference: &str,
         role: ServerRole,
@@ -750,7 +746,7 @@ impl Runner {
         }
     }
 
-    pub(crate) fn billing_allows_worker_delivery(&self, reference: &str, native: &str) -> bool {
+    pub fn billing_allows_worker_delivery(&self, reference: &str, native: &str) -> bool {
         let billing = self
             .billing
             .read()
@@ -801,7 +797,7 @@ impl Runner {
         Ok(())
     }
 
-    pub(crate) fn enable_billing(
+    pub fn enable_billing(
         &self,
         module_root: &Path,
         transport: Option<Arc<dyn Transport>>,
@@ -816,7 +812,7 @@ impl Runner {
         Ok(())
     }
 
-    pub(crate) fn publish_billing(&self, done: Option<&str>) -> Result<Option<u64>, Error> {
+    pub fn publish_billing(&self, done: Option<&str>) -> Result<Option<u64>, Error> {
         let billing = self
             .billing
             .read()
@@ -834,7 +830,7 @@ impl Runner {
     /// item was published done, and Astrocyte's read watermark is at least that time plus
     /// the grace period. A child never declared done (billing isn't configured, or the
     /// shared store isn't there) is kept: its rows may hold calls Astrocyte never read.
-    pub(crate) async fn billing_permits_fork_delete(&self, fork_id: &str) -> Result<bool, Error> {
+    pub async fn billing_permits_fork_delete(&self, fork_id: &str) -> Result<bool, Error> {
         let done_at = self.publish_billing(Some(fork_id))?;
         let billing = self
             .billing
@@ -849,8 +845,8 @@ impl Runner {
 
     /// Drop the cached watermark answer, so the next erasure check asks Astrocyte again
     /// instead of waiting out [`WATERMARK_REUSE_MS`].
-    #[cfg(test)]
-    pub(crate) async fn billing_watermark_forget(&self) {
+    #[cfg(any(test, feature = "test-seams"))]
+    pub async fn billing_watermark_forget(&self) {
         let billing = self
             .billing
             .read()
@@ -861,12 +857,12 @@ impl Runner {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn billing_health_reason(&self) -> Option<String> {
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn billing_health_reason(&self) -> Option<String> {
         self.billing_health().map(|(detail, _)| detail)
     }
 
-    pub(crate) fn billing_health(&self) -> Option<(String, &'static str)> {
+    pub fn billing_health(&self) -> Option<(String, &'static str)> {
         let now = self.now();
         if self
             .store

@@ -10,7 +10,7 @@ type InFlight = HashMap<(String, String, String), Weak<tokio::sync::Mutex<()>>>;
 static IN_FLIGHT: LazyLock<std::sync::Mutex<InFlight>> = LazyLock::new(Default::default);
 
 /// A request id a plugin may send: 1 to 128 UTF-8 bytes and no control characters.
-pub(crate) fn request_id(value: &Value) -> Option<&str> {
+pub fn request_id(value: &Value) -> Option<&str> {
     value["request_id"]
         .as_str()
         .filter(|id| !id.is_empty() && id.len() <= 128 && !id.chars().any(char::is_control))
@@ -23,7 +23,7 @@ impl Runner {
     /// `handler` if no matching answer is readable, including after pruning, restore, or
     /// a plan change. Handler errors are not saved here, and a failure to save a successful
     /// answer does not prevent returning it.
-    pub(crate) async fn answer_once<E, Fut>(
+    pub async fn answer_once<E, Fut>(
         &self,
         session_ref: &str,
         route: &str,
@@ -85,7 +85,7 @@ impl Runner {
         if kept.load(Ordering::SeqCst) {
             return Ok(answer);
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         if self.stops_at(session_ref, BEFORE_KEEPING) {
             return Ok(answer);
         }
@@ -146,24 +146,24 @@ pub(crate) fn answering(
 /// Where a test makes a runner stop in the middle of a route, once: by the runner's
 /// address, the session and the point. Keyed by runner, since parallel tests share session
 /// names.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 type StopPoints = std::collections::HashSet<(usize, String, &'static str)>;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 static STOPPING_AT: LazyLock<std::sync::Mutex<StopPoints>> = LazyLock::new(Default::default);
 
 /// After a route's handler, before the write that keeps its answer.
-#[cfg(test)]
-pub(crate) const BEFORE_KEEPING: &str = "before_keeping";
+#[cfg(any(test, feature = "test-seams"))]
+pub const BEFORE_KEEPING: &str = "before_keeping";
 
 /// In a verified install report, after the added provider's next Setup is recorded and
 /// before the change applies.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 pub(crate) const AFTER_SETUP_AGAIN: &str = "after_setup_again";
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 impl Runner {
     /// Make this runner stop at `point` the next time a route of `session_ref` reaches it.
-    pub(crate) fn stop_at(&self, session_ref: &str, point: &'static str) {
+    pub fn stop_at(&self, session_ref: &str, point: &'static str) {
         STOPPING_AT.lock().unwrap().insert((
             self as *const Self as usize,
             session_ref.to_owned(),
@@ -173,12 +173,12 @@ impl Runner {
 
     /// Make the next answer to a request of `session_ref` go unkept by the write after
     /// its handler, as a module stopping right after the route's effects leaves it.
-    pub(crate) fn stop_before_keeping(&self, session_ref: &str) {
+    pub fn stop_before_keeping(&self, session_ref: &str) {
         self.stop_at(session_ref, BEFORE_KEEPING);
     }
 
     /// Whether this runner's route of `session_ref` stops at `point` now.
-    pub(crate) fn stops_at(&self, session_ref: &str, point: &'static str) -> bool {
+    pub fn stops_at(&self, session_ref: &str, point: &'static str) -> bool {
         STOPPING_AT.lock().unwrap().remove(&(
             self as *const Self as usize,
             session_ref.to_owned(),

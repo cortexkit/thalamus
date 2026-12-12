@@ -37,7 +37,7 @@ impl From<StoredUsage> for StepUsage {
 }
 
 /// Owned facts from the check's store snapshot, so the rate lookup needs no lock.
-pub(in crate::runner) struct HeldStepUsage {
+pub struct HeldStepUsage {
     pub provider: String,
     pub model: String,
     pub usage: StepUsage,
@@ -100,7 +100,7 @@ impl Tx<'_> {
 
     /// Fetch n-1 only if it is the newest stored step in this snapshot. Selecting any
     /// earlier record would let a late step fill the gap for the wrong check ordinal.
-    pub(in crate::runner) fn previous_held_step(
+    pub fn previous_held_step(
         &self,
         run_id: &str,
         check_ordinal: u64,

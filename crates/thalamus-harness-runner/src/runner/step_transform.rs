@@ -30,7 +30,7 @@ const DECLARE_BUDGET: Duration = Duration::from_secs(5);
 /// One plan item: a provider with its preset, params and frozen subscriptions.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct StepItem {
+pub struct StepItem {
     pub provider: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preset: Option<String>,

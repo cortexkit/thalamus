@@ -26,7 +26,7 @@ pub fn serializer_profile(harness: &str) -> Option<&'static str> {
     match harness {
         "pi" => Some(PI_SERIALIZER_PROFILE),
         "opencode2" => Some(OPENCODE2_SERIALIZER_PROFILE),
-        crate::claude_code::HARNESS => Some(ANTHROPIC_SERIALIZER_PROFILE),
+        crate::runner::host::CLAUDE_CODE => Some(ANTHROPIC_SERIALIZER_PROFILE),
         _ => None,
     }
 }

@@ -19,9 +19,7 @@ impl super::entries::Entry {
 impl super::Store {
     /// The sweep's open-run and outstanding-send candidates, derived from committed
     /// rows so a drain can see work before the first sweep or between two visits.
-    pub(in crate::runner) fn outstanding_turn_session_refs(
-        &self,
-    ) -> Result<Vec<String>, crate::Error> {
+    pub fn outstanding_turn_session_refs(&self) -> Result<Vec<String>, crate::Error> {
         Ok(self.db.with_read(|conn| {
             let mut query = conn.prepare_cached(
                 "SELECT session_ref FROM harness_runner_run INDEXED BY harness_runner_live_run
@@ -38,7 +36,7 @@ impl super::Store {
     }
 
     pub(in crate::runner) fn placement_live_runs(&self) -> Result<usize, crate::Error> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         let _cost = super::super::tests_sweep_cost::work("placement live runs SQL and decode");
         Ok(self.db.with_read(|conn| {
             // Start with the partial live-run index: an idle session cannot add to the
@@ -67,7 +65,7 @@ impl crate::runner::Runner {
     /// Check outstanding work on a recorded server, even before its sessions are attached.
     /// Include queued sends when checking whether the server is needed. Count only
     /// running work when checking whether a stopped server left an unfinished run.
-    pub(crate) fn server_has_outstanding_work(
+    pub fn server_has_outstanding_work(
         &self,
         server: &str,
         include_queued: bool,
@@ -93,7 +91,7 @@ impl crate::runner::Runner {
         Ok(false)
     }
 
-    pub(crate) fn session_has_unhanded_send(
+    pub fn session_has_unhanded_send(
         &self,
         reference: &str,
         lineage: &str,
@@ -224,7 +222,7 @@ impl CallArgsBatch {
         let live = if mids.is_empty() {
             Default::default()
         } else {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-seams"))]
             super::count_held_body_read();
             self.reader
                 .messages(&mids.into_iter().collect::<Vec<_>>())
@@ -274,7 +272,7 @@ pub(super) enum Kind {
 /// the message: who sent it, the caller's own key for that send, the caller's own id for
 /// the message and its display marks.
 #[derive(Clone, Debug, Default, PartialEq)]
-pub(crate) struct SendFacts {
+pub struct SendFacts {
     /// A delivery receipt names this message, even when an older send has no sender.
     pub wrote_message: bool,
     pub sender: Option<String>,
@@ -330,9 +328,9 @@ impl SendFacts {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Cost {
+pub struct Cost {
     /// Array order is send, run, call.
     pub decoded: [u64; 3],
     pub encoded: [u64; 3],
@@ -340,15 +338,15 @@ pub(crate) struct Cost {
     pub view_decoded_bytes: u64,
     pub view_encoded_bytes: u64,
 }
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 thread_local! { static COST: std::cell::Cell<Cost> = const { std::cell::Cell::new(Cost { decoded:[0;3],encoded:[0;3],written:[0;3],view_decoded_bytes:0,view_encoded_bytes:0 }) }; }
-#[cfg(test)]
-pub(crate) fn take_cost() -> Cost {
+#[cfg(any(test, feature = "test-seams"))]
+pub fn take_cost() -> Cost {
     COST.replace(Cost::default())
 }
 
 pub(super) fn decoded(kind: Kind) {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     {
         COST.with(|cell| {
             let mut cost = cell.get();
@@ -357,11 +355,11 @@ pub(super) fn decoded(kind: Kind) {
         });
         crate::step_cost::add(|cost| cost.metadata_decoded[kind as usize] += 1);
     }
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-seams")))]
     let _ = kind;
 }
 pub(super) fn encoded(kind: Kind) {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     {
         COST.with(|cell| {
             let mut cost = cell.get();
@@ -370,11 +368,11 @@ pub(super) fn encoded(kind: Kind) {
         });
         crate::step_cost::add(|cost| cost.metadata_encoded[kind as usize] += 1);
     }
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-seams")))]
     let _ = kind;
 }
 pub(super) fn written(kind: Kind) {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     {
         COST.with(|cell| {
             let mut cost = cell.get();
@@ -383,18 +381,18 @@ pub(super) fn written(kind: Kind) {
         });
         crate::step_cost::add(|cost| cost.metadata_written[kind as usize] += 1);
     }
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-seams")))]
     let _ = kind;
 }
 fn parse<T: DeserializeOwned>(raw: &str, kind: Kind) -> rusqlite::Result<T> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     super::super::tests_sweep_cost::decoded(std::any::type_name::<T>(), raw.len());
     decoded(kind);
     decode(raw)
 }
 
 pub(super) fn view_decoded(bytes: usize) {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     {
         COST.with(|cell| {
             let mut cost = cell.get();
@@ -403,11 +401,11 @@ pub(super) fn view_decoded(bytes: usize) {
         });
         crate::step_cost::add(|cost| cost.view_decoded_bytes += bytes as u64);
     }
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-seams")))]
     let _ = bytes;
 }
 pub(super) fn view_encoded(bytes: usize) {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     {
         COST.with(|cell| {
             let mut cost = cell.get();
@@ -416,7 +414,7 @@ pub(super) fn view_encoded(bytes: usize) {
         });
         crate::step_cost::add(|cost| cost.view_encoded_bytes += bytes as u64);
     }
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-seams")))]
     let _ = bytes;
 }
 
@@ -584,11 +582,7 @@ impl Tx<'_> {
         }
     }
 
-    pub(crate) fn put_run_state(
-        &self,
-        id: &str,
-        run: &crate::runner::RunRecord,
-    ) -> rusqlite::Result<()> {
+    pub fn put_run_state(&self, id: &str, run: &crate::runner::RunRecord) -> rusqlite::Result<()> {
         debug_assert!(
             run.calls.is_empty(),
             "live run state must not hydrate calls"
@@ -751,7 +745,7 @@ impl Tx<'_> {
         self.tx.query_row("SELECT EXISTS(SELECT 1 FROM harness_runner_retired_source WHERE session_ref=?1 AND mid=?2)",params![self.session_ref,mid],|row|row.get(0))
     }
 
-    pub(crate) fn live_tool_ids(&self, run: &str) -> rusqlite::Result<Vec<(String, String)>> {
+    pub fn live_tool_ids(&self, run: &str) -> rusqlite::Result<Vec<(String, String)>> {
         self.tx.prepare("SELECT native_mid,tool_call_id FROM harness_runner_live_call WHERE session_ref=?1 AND run_id=?2 ORDER BY native_mid,position")?.query_map(params![self.session_ref,run], |row| Ok((row.get(0)?,row.get(1)?)))?.collect()
     }
 
@@ -1094,7 +1088,7 @@ impl Tx<'_> {
         let raw = query.query_map([self.session_ref], |row| row.get::<_, String>(0))?;
         raw.map(|raw| parse(&raw?, kind)).collect()
     }
-    pub(crate) fn live_sends<T: DeserializeOwned>(&self) -> rusqlite::Result<Vec<T>> {
+    pub fn live_sends<T: DeserializeOwned>(&self) -> rusqlite::Result<Vec<T>> {
         self.record_rows("SELECT record FROM harness_runner_send WHERE session_ref=?1 AND json_extract(record,'$.lineage')=(SELECT json_extract(record,'$.lineage') FROM harness_runner_session WHERE session_ref=?1) AND json_extract(record,'$.state')='accepted' AND (COALESCE(json_extract(record,'$.delivered.as'),'pending')='pending' OR json_extract(record,'$.reconcile_deadline_ms') IS NOT NULL) ORDER BY seq",Kind::Send)
     }
     /// Every send's id and delivery id, oldest first, without decoding the send records:
@@ -1177,7 +1171,7 @@ impl Tx<'_> {
         raw.map(|raw| parse(&raw?, kind)).collect()
     }
     /// Parking must not hide unresolved deliveries retained across a lineage move.
-    pub(crate) fn has_unsettled_sends(&self) -> rusqlite::Result<bool> {
+    pub fn has_unsettled_sends(&self) -> rusqlite::Result<bool> {
         self.has_unsettled_sends_except(&BTreeSet::new())
     }
 
@@ -1247,7 +1241,7 @@ impl Tx<'_> {
     pub(crate) fn forget_compaction_setup(&self) -> rusqlite::Result<()> {
         crate::neutral::store::forget_setup(self.tx, self.session_ref)
     }
-    pub(crate) fn set_parking_flags(
+    pub fn set_parking_flags(
         &self,
         parked: bool,
         recovery: bool,
@@ -1319,13 +1313,10 @@ impl Tx<'_> {
         Ok((unhanded, indeterminate))
     }
 
-    pub(crate) fn live_runs<T: DeserializeOwned>(&self) -> rusqlite::Result<Vec<T>> {
+    pub fn live_runs<T: DeserializeOwned>(&self) -> rusqlite::Result<Vec<T>> {
         self.record_rows("SELECT summary FROM harness_runner_run WHERE session_ref=?1 AND json_extract(summary,'$.lineage')=(SELECT json_extract(record,'$.lineage') FROM harness_runner_session WHERE session_ref=?1) AND json_extract(summary,'$.state') IN ('active','pending') ORDER BY seq",Kind::Run)
     }
-    pub(crate) fn live_runs_on<T: DeserializeOwned>(
-        &self,
-        lineage: &str,
-    ) -> rusqlite::Result<Vec<T>> {
+    pub fn live_runs_on<T: DeserializeOwned>(&self, lineage: &str) -> rusqlite::Result<Vec<T>> {
         self.record_rows_on("SELECT summary FROM harness_runner_run WHERE session_ref=?1 AND json_extract(summary,'$.lineage')=?2 AND json_extract(summary,'$.state') IN ('active','pending') ORDER BY seq", Kind::Run, lineage)
     }
 
@@ -1374,7 +1365,7 @@ impl Tx<'_> {
         })?;
         rows.collect()
     }
-    pub(crate) fn run_state<T: DeserializeOwned>(&self, id: &str) -> rusqlite::Result<Option<T>> {
+    pub fn run_state<T: DeserializeOwned>(&self, id: &str) -> rusqlite::Result<Option<T>> {
         self.tx
             .query_row(
                 "SELECT summary FROM harness_runner_run WHERE session_ref=?1 AND run_id=?2",
@@ -1385,10 +1376,7 @@ impl Tx<'_> {
             .map(|raw| parse(&raw, Kind::Run))
             .transpose()
     }
-    pub(crate) fn mid_owner(
-        &self,
-        mid: &str,
-    ) -> rusqlite::Result<Option<(String, Option<String>)>> {
+    pub fn mid_owner(&self, mid: &str) -> rusqlite::Result<Option<(String, Option<String>)>> {
         self.tx.query_row("SELECT run_id,delivered_as FROM harness_runner_mid_owner WHERE session_ref=?1 AND mid=?2",params![self.session_ref,mid],|row| Ok((row.get(0)?,row.get(1)?))).optional()
     }
 
@@ -1424,7 +1412,7 @@ impl Tx<'_> {
     }
     /// The facts kept beside user message `mid` from the send that wrote it: its sender,
     /// the sender's key for that send, its `client_message_id` and its display marks.
-    pub(crate) fn message_send_facts(&self, mid: &str) -> rusqlite::Result<SendFacts> {
+    pub fn message_send_facts(&self, mid: &str) -> rusqlite::Result<SendFacts> {
         // A steer may join another principal's run. Read the send from its delivery
         // receipt, not from the run owner, and keep the facts outside the message.
         let found = self.tx.query_row(
@@ -1575,7 +1563,7 @@ impl Tx<'_> {
         }
         Ok(ranges)
     }
-    pub(crate) fn bind_mid_owner(
+    pub fn bind_mid_owner(
         &self,
         mid: &str,
         run: &str,
@@ -1626,7 +1614,7 @@ impl Tx<'_> {
     pub(crate) fn run_steers(&self, id: &str) -> rusqlite::Result<Vec<String>> {
         self.tx.prepare("SELECT send_id FROM harness_runner_run_steer WHERE session_ref=?1 AND run_id=?2 ORDER BY seq")?.query_map(params![self.session_ref,id],|row| { decoded(Kind::Run); row.get(0) })?.collect()
     }
-    pub(crate) fn join_run(&self, id: &str, send: &str) -> rusqlite::Result<()> {
+    pub fn join_run(&self, id: &str, send: &str) -> rusqlite::Result<()> {
         if self.tx.execute("INSERT OR IGNORE INTO harness_runner_run_steer(session_ref,run_id,seq,send_id) SELECT ?1,?2,COALESCE(MAX(seq)+1,0),?3 FROM harness_runner_run_steer WHERE session_ref=?1 AND run_id=?2",params![self.session_ref,id,send])? > 0 { written(Kind::Run); }
         Ok(())
     }

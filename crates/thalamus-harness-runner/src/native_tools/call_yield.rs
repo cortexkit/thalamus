@@ -14,7 +14,7 @@
 //! from the provider naming the call.
 use super::*;
 use cortexkit_role_llm_runner::call_yield::YieldedCall;
-pub(crate) use cortexkit_role_tool_provider::call_yield::PERSON_MESSAGE;
+pub use cortexkit_role_tool_provider::call_yield::PERSON_MESSAGE;
 use cortexkit_role_tool_provider::{
     call_yield::{YieldAnswer, YieldArguments},
     ops::TOOL_YIELD,
@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// The `tool.yield` reason for a hand-back a marked sender asked for with an urgent
 /// message (llm-runner `notice_yield`). The provider contract's reasons are an open
 /// vocabulary and name only `person_message`; the runner contract names this one.
-pub(crate) const URGENT_NOTICE: &str = "urgent_notice";
+pub const URGENT_NOTICE: &str = "urgent_notice";
 
 /// A call that may be handed back, while its request waits on its provider.
 struct Waiting {
@@ -246,7 +246,7 @@ pub(super) fn interim(reply: &Value) -> Value {
 /// keeps waiting under its ordinary limits, and is never cancelled or sent again here.
 /// `provider` is the runner's tool provider, which the session's calls were sent through.
 /// The returned task ends once every ask was answered or gave up.
-pub(crate) fn hand_back(
+pub fn hand_back(
     provider: &Arc<dyn Provider>,
     session: &str,
     reason: &'static str,
@@ -257,7 +257,7 @@ pub(crate) fn hand_back(
 /// Also ask calls listed later if this steer is still waiting to reach its run. Install
 /// the inactive entry before checking the store so a receipt or run-end notification
 /// can remove it during the check. Store reads don't hold the registry lock.
-pub(crate) fn hand_back_for_person(
+pub fn hand_back_for_person(
     provider: &Arc<dyn Provider>,
     session: &str,
     delivery: &str,
@@ -309,7 +309,7 @@ fn message_hand_back(
     })
 }
 
-pub(crate) fn settle_person_steer(provider: &Arc<dyn Provider>, session: &str, delivery: &str) {
+pub fn settle_person_steer(provider: &Arc<dyn Provider>, session: &str, delivery: &str) {
     let key = (provider_key(provider), session.to_owned());
     let mut registry = registry();
     if let Some(steers) = registry.steers.get_mut(&key) {
@@ -320,7 +320,7 @@ pub(crate) fn settle_person_steer(provider: &Arc<dyn Provider>, session: &str, d
     }
 }
 
-pub(crate) fn end_person_steers_for_run(provider: &Arc<dyn Provider>, run: &str) {
+pub fn end_person_steers_for_run(provider: &Arc<dyn Provider>, run: &str) {
     let owner = provider_key(provider);
     registry().steers.retain(|(provider, _), steers| {
         if *provider != owner {
@@ -333,10 +333,7 @@ pub(crate) fn end_person_steers_for_run(provider: &Arc<dyn Provider>, run: &str)
 
 /// A daemon shutdown asks on the same live routes as a message does, across all of
 /// this runner's sessions. Dropping the future stops waiting on the yield requests.
-pub(crate) async fn hand_back_for_shutdown(
-    provider: &Arc<dyn Provider>,
-    deadline: tokio::time::Instant,
-) {
+pub async fn hand_back_for_shutdown(provider: &Arc<dyn Provider>, deadline: tokio::time::Instant) {
     let owner = provider_key(provider);
     let calls = claim(
         registry()
@@ -477,7 +474,7 @@ async fn ask(
 /// with what its late result needs to reach the session as a notice. Stored with the call
 /// ([`CallLog::yielded`]), so the result is still recognized after a restart.
 #[derive(Clone, Debug)]
-pub(crate) struct HandedBack {
+pub struct HandedBack {
     /// The call as the provider knows it: the module that sent it to the provider (its
     /// carrier) and the key the provider holds it under.
     pub call: YieldedCall,
@@ -489,14 +486,14 @@ pub(crate) struct HandedBack {
 }
 
 /// Marks a handed-back call's notice as dealt with in the call's record once it was stored.
-pub(crate) type NoticeDone = Box<dyn FnOnce() + Send>;
+pub type NoticeDone = Box<dyn FnOnce() + Send>;
 
 /// Wait on the provider's late-results feed for handed-back call `call`'s terminal entry,
 /// lending `source` to the feed meanwhile, and send it to the session through `target` as
 /// a notice from the provider naming the call. Once the runner took the notice (stored it,
 /// or held it already), mark it delivered and drop the stored entries. A refusal can be
 /// temporary, so leave the notice owed and its content in the ledger for recovery.
-pub(crate) async fn deliver_late_notice(
+pub async fn deliver_late_notice(
     ledger: SharedLedger,
     call: HandedBack,
     source: Arc<dyn LateSource>,
@@ -539,7 +536,7 @@ pub(crate) async fn deliver_late_notice(
 
 /// An unknown answer settles the call, but a later provider result is still useful to
 /// the session. Do not keep a feed route or a session alive indefinitely to get it.
-pub(crate) async fn deliver_uncertain_notice(
+pub async fn deliver_uncertain_notice(
     ledger: SharedLedger,
     call: HandedBack,
     source: Option<Arc<dyn LateSource>>,

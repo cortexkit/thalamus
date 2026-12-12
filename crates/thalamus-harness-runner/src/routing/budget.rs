@@ -4,7 +4,7 @@ use cortexkit_role_budget::{
 };
 use tokio::time::Instant;
 
-pub(crate) const VERDICT_WAIT: Duration = Duration::from_millis(300);
+pub const VERDICT_WAIT: Duration = Duration::from_millis(300);
 
 fn decode_budget_reply<T: serde::de::DeserializeOwned>(
     reply: Result<Value, CallFailure>,
@@ -35,7 +35,7 @@ impl Relay {
         };
         match runner.record_selection_hold(session, run, scope, hold, credential, fence) {
             Ok(Some(committed)) => {
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-seams"))]
                 if credential.is_some()
                     && hold.is_some()
                     && self.stop_after_hold_commit.load(Ordering::SeqCst)
@@ -84,7 +84,7 @@ impl Relay {
         answer.and_then(Result::ok)
     }
 
-    pub(crate) async fn release_budget_hold(
+    pub async fn release_budget_hold(
         &self,
         scope: Option<&SessionScope>,
         hold_id: &str,
@@ -123,8 +123,11 @@ mod tests {
     #[test]
     fn budget_check_reads_pinned_verdicts_requests_releases_and_owner_refusals() {
         use sha2::{Digest, Sha256};
-        let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("test-vectors/commons-budget-v1-0.1.2");
+        let directory = std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../thalamus-harness-module"
+        ))
+        .join("test-vectors/commons-budget-v1-0.1.2");
         let manifest = std::fs::read_to_string(directory.join("SHA256SUMS")).unwrap();
         let mut count = 0;
         for line in manifest.lines() {

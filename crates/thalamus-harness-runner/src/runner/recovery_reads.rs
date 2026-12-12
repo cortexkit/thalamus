@@ -4,7 +4,7 @@
 
 use super::*;
 
-tokio::task_local! { pub(super) static LOCAL_BODIES: (); }
+tokio::task_local! { pub static LOCAL_BODIES: (); }
 
 pub(super) fn local_only() -> bool {
     LOCAL_BODIES.try_with(|()| ()).is_ok()
@@ -39,7 +39,7 @@ pub(super) fn command_replay(method: &str) -> bool {
 }
 
 impl Runner {
-    pub(super) async fn stored_during_recovery(
+    pub async fn stored_during_recovery(
         &self,
         binding: &Binding,
         method: &str,

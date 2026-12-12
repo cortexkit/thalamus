@@ -268,7 +268,7 @@ impl Outbox {
             .min();
         let resend_from = changed_running.map_or(resend_from, |from| from.min(resend_from));
         let first = entries.partition_point(|entry| {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-seams"))]
             tests::inspected(1);
             entry.ordinal < resend_from
         });
@@ -400,7 +400,7 @@ impl Outbox {
         let resent = resent
             .iter()
             .filter(|entry| {
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-seams"))]
                 tests::inspected(1);
                 may_change(entry)
             })
@@ -414,7 +414,7 @@ impl Outbox {
 fn at<'a>(entries: &'a [Entry], sent: &Cursor) -> Option<&'a Entry> {
     let index = entries
         .binary_search_by_key(&sent.ordinal, |entry| {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-seams"))]
             tests::inspected(1);
             entry.ordinal
         })
@@ -444,7 +444,7 @@ fn carry(entries: &[Entry], counting: Option<&Counting<'_>>, speaks_for: bool) -
     let mut carried = Vec::new();
     let mut budget = Budget(ENTRIES_BUDGET_BYTES - 2); // The JSON array's brackets.
     for entry in entries {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         tests::inspected(1);
         let mut compact = super::compact(entry);
         super::speaks_for_as_declared(&mut compact, speaks_for);
@@ -471,7 +471,7 @@ struct Budget(usize);
 
 impl Budget {
     fn fits(&mut self, entry: &Entry, comma: bool) -> bool {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         tests::serialized(1);
         if comma {
             let Some(left) = self.0.checked_sub(1) else {
@@ -497,5 +497,5 @@ impl std::io::Write for Budget {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 mod tests;

@@ -50,7 +50,7 @@ impl Runner {
 
     /// Only the pending Pi import can declare billing ownership over its staged journal.
     #[cfg(any(unix, windows))]
-    pub(crate) fn pending_pi_import_at(
+    pub fn pending_pi_import_at(
         &self,
         launch: &crate::runner::host::Launch,
         paths: &crate::runner::host::PrivateHostPaths,

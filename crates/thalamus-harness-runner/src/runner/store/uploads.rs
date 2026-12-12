@@ -27,25 +27,25 @@ pub(crate) struct Upload {
 
 /// The string and chunk-data bytes the upload-table functions read and wrote on the
 /// calling thread, for the cost tests.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct UploadIo {
     pub read_bytes: usize,
     pub written_bytes: usize,
 }
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 thread_local! {
     static UPLOAD_IO: std::cell::Cell<UploadIo> = const { std::cell::Cell::new(UploadIo { read_bytes: 0, written_bytes: 0 }) };
 }
 fn count_io(read: usize, written: usize) {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     UPLOAD_IO.with(|io| {
         let mut value = io.get();
         value.read_bytes += read;
         value.written_bytes += written;
         io.set(value);
     });
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-seams")))]
     let _ = (read, written);
 }
 
@@ -292,10 +292,7 @@ impl super::Store {
     }
     /// The files the send behind delivery `delivery_id` attached, in order: each upload's
     /// type and bytes. Empty for a send that attached none.
-    pub(crate) fn delivery_uploads(
-        &self,
-        delivery_id: &str,
-    ) -> Result<Vec<(String, Vec<u8>)>, Error> {
+    pub fn delivery_uploads(&self, delivery_id: &str) -> Result<Vec<(String, Vec<u8>)>, Error> {
         Ok(self
             .db
             .with_conn(|conn| delivery_uploads(conn, delivery_id))?)

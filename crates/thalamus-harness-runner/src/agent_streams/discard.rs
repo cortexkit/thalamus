@@ -95,7 +95,7 @@ pub(super) fn fenced(store: &SqliteStore) -> Result<BTreeSet<String>, crate::Err
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Resolution {
+pub enum Resolution {
     Deleted,
     Live,
     Archived,
@@ -117,7 +117,7 @@ impl Resolution {
 }
 
 #[async_trait::async_trait]
-pub(crate) trait Resolver: Send + Sync {
+pub trait Resolver: Send + Sync {
     async fn resolve(&self, agent: &str) -> Result<Resolution, DoorError>;
 
     async fn watch_fleet(
@@ -247,9 +247,9 @@ impl Pending {
     }
 }
 
-pub(crate) struct Service {
+pub struct Service {
     task: tokio::task::JoinHandle<()>,
-    pub(crate) warning: Arc<Mutex<Option<String>>>,
+    pub warning: Arc<Mutex<Option<String>>>,
 }
 
 impl Drop for Service {
@@ -259,7 +259,7 @@ impl Drop for Service {
 }
 
 impl Service {
-    pub(crate) fn start(
+    pub fn start(
         store: Arc<SqliteStore>,
         door: Arc<dyn Transport>,
         resolver: Arc<dyn Resolver>,

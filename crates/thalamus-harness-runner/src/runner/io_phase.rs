@@ -227,13 +227,13 @@ pub(super) fn stale_refusal(refusal: &super::Refusal) -> bool {
 
 /// For tests: per session, how many times the runner released the session's lock to
 /// wait on work outside it ([`Runner::session_io`] and its variants).
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 static IO_WAITS: std::sync::Mutex<std::collections::BTreeMap<String, u64>> =
     std::sync::Mutex::new(std::collections::BTreeMap::new());
 
 /// How many times the runner released `reference`'s lock to wait on outside work.
-#[cfg(test)]
-pub(super) fn io_waits(reference: &str) -> u64 {
+#[cfg(any(test, feature = "test-seams"))]
+pub fn io_waits(reference: &str) -> u64 {
     IO_WAITS
         .lock()
         .unwrap()
@@ -360,7 +360,7 @@ impl Runner {
             "session I/O must start from a guarded snapshot"
         );
         let before = self.io_version(reference)?;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         {
             *IO_WAITS
                 .lock()

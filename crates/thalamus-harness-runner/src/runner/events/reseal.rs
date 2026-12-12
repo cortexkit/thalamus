@@ -33,7 +33,7 @@ impl Runner {
     /// in which a row changed while the harness was read is run again from its own
     /// cursor at the next sweep, and a failed batch waits [`RESEAL_RETRY`] before the
     /// pass tries again.
-    pub(crate) async fn reseal_replies<'a>(
+    pub async fn reseal_replies<'a>(
         &self,
         session_ref: &str,
         session: impl Into<super::sweep::Maintenance<'a>>,
@@ -187,7 +187,7 @@ impl Runner {
     /// Answers when the session's pass takes its next step: on the next tick after a
     /// step ran or couldn't read its progress, after a failed step's wait, and never
     /// once it has none left.
-    pub(crate) async fn backfill_media<'a>(
+    pub async fn backfill_media<'a>(
         &self,
         session_ref: &str,
         session: impl Into<super::sweep::Maintenance<'a>>,

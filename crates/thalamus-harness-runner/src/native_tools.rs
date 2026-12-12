@@ -28,11 +28,11 @@ pub const RELAY_MARGIN_MS: u64 = 5_000;
 /// `submit_result`, which the plugin answers without calling any provider.
 pub const RUNNER_TOOL_MODULE: &str = "thalamus-harness";
 
-#[cfg(test)]
-pub(crate) mod open_test_support;
+#[cfg(any(test, feature = "test-seams"))]
+pub mod open_test_support;
 
 pub const DISCOVERY_MS: u64 = 30_000;
-pub(crate) const OUTCOME_UNKNOWN_MESSAGE: &str =
+pub const OUTCOME_UNKNOWN_MESSAGE: &str =
     "this call may have run; check its effects before repeating it";
 
 fn unknown_message() -> String {
@@ -70,7 +70,7 @@ pub enum Outcome {
     SessionScopeMissing,
 }
 impl Outcome {
-    pub(crate) fn unknown(code: impl Into<String>, detail: Value) -> Self {
+    pub fn unknown(code: impl Into<String>, detail: Value) -> Self {
         Self::OutcomeUnknown {
             code: code.into(),
             message: unknown_message(),
@@ -381,7 +381,7 @@ pub trait Provider: Send + Sync {
 /// pair, and every session with a recorded identity binds its own harness instead
 /// ([`tool_bind`]).
 pub(crate) fn tool_harness() -> &'static str {
-    crate::opencode2::HARNESS
+    crate::runner::host::OPENCODE2
 }
 
 /// The identity a session's routes bind with: its harness and its session id, as its
@@ -426,7 +426,7 @@ pub struct SubcProvider {
     upgrade: Arc<crate::runner::daemon_upgrade::Upgrade>,
 }
 impl SubcProvider {
-    pub(crate) fn with_upgrade(
+    pub fn with_upgrade(
         connection_file: PathBuf,
         upgrade: Arc<crate::runner::daemon_upgrade::Upgrade>,
     ) -> Arc<Self> {
@@ -475,8 +475,8 @@ impl SubcProvider {
         result
     }
 }
-pub(crate) mod subc_route;
-pub(crate) mod tool_routes;
+pub mod subc_route;
+pub mod tool_routes;
 /// The reason a provider's reply holds the call, when the reply is a held reply
 /// this harness should wait on. Only a tool that answers in `tool-result/v1` can
 /// hold a call; a `held` member in any other tool's reply is that tool's own
@@ -607,9 +607,9 @@ pub struct ProviderNotice {
     pub wakes: bool,
 }
 mod call_yield;
-pub(crate) mod late_events;
-pub(crate) mod step;
-pub(crate) use call_yield::{
+pub mod late_events;
+pub mod step;
+pub use call_yield::{
     deliver_late_notice, deliver_uncertain_notice, end_person_steers_for_run, hand_back,
     hand_back_for_person, hand_back_for_shutdown, settle_person_steer, HandedBack, NoticeDone,
     PERSON_MESSAGE, URGENT_NOTICE,
@@ -618,8 +618,8 @@ pub(crate) use call_yield::{
 /// List call `call_key` of session `session`, sent to `module_id` on `route`, as a waiting
 /// call that can be handed back, as a running call of a tagged tool is: for tests of what
 /// asks for a hand-back. Dropping the answer takes the call off the list.
-#[cfg(test)]
-pub(crate) fn list_waiting_for_test(
+#[cfg(any(test, feature = "test-seams"))]
+pub fn list_waiting_for_test(
     provider: &Arc<dyn Provider>,
     session: &str,
     module_id: &str,
@@ -712,7 +712,7 @@ pub(crate) struct CallIdentity<'a> {
 
 /// A call's durable record, as the lane running the call updates it.
 #[async_trait]
-pub(crate) trait CallLog: Send + Sync {
+pub trait CallLog: Send + Sync {
     /// The provider holds the call: its result comes on the provider's late-results feed.
     fn held(&self);
     /// The held call's late result arrived as `outcome`. Record it in the transaction
@@ -1293,14 +1293,14 @@ const LATE_BUDGET: Duration = Duration::from_secs(5);
 /// failure, so unusable routes can't stall every call waiting on the feed indefinitely.
 const LATE_READ_LIMIT: Duration = Duration::from_secs(15);
 
-#[cfg(test)]
-pub(crate) mod test_log;
+#[cfg(any(test, feature = "test-seams"))]
+pub mod test_log;
 
 /// A route a provider's late-results feed can be read through. The feed holds this
 /// module's late results for every session, so any session's route to the provider
 /// reads all of it.
 #[async_trait]
-pub(crate) trait LateSource: Send + Sync {
+pub trait LateSource: Send + Sync {
     /// Acquire a route for a page, or skip a new open when the idle feed can wait.
     async fn open(self: Arc<Self>, idle: bool) -> Result<Option<LateRoute>, LateReadError>;
 
@@ -1320,7 +1320,7 @@ pub(crate) trait LateSource: Send + Sync {
     }
 }
 
-pub(crate) enum LateRoute {
+pub enum LateRoute {
     Borrowed(Arc<dyn Route>),
     Owned(OpenedRoute),
 }
@@ -1333,7 +1333,7 @@ fn same_late_source(a: &Arc<dyn LateSource>, b: &Arc<dyn LateSource>) -> bool {
 
 /// Why one read of a late-results feed through one source failed.
 #[derive(Debug)]
-pub(crate) struct LateReadError {
+pub struct LateReadError {
     /// The outcome's kind without any provider message or detail.
     kind: &'static str,
     /// `open` when the route to the provider could not be opened, `read` when the
@@ -1382,7 +1382,7 @@ impl LateReadError {
 }
 
 /// A session's offer to lend a held call's route or open one for the feed.
-pub(crate) struct RouteSource {
+pub struct RouteSource {
     route: Option<Arc<dyn Route>>,
     provider: Arc<dyn Provider>,
     module_id: String,
@@ -1391,7 +1391,7 @@ pub(crate) struct RouteSource {
 }
 impl RouteSource {
     /// Offer a route to `module_id` bound as `host_session` ([`tool_bind`]) under `scope`.
-    pub(crate) fn opening(
+    pub fn opening(
         provider: Arc<dyn Provider>,
         module_id: &str,
         host_session: &str,
@@ -1818,8 +1818,8 @@ static FEEDS: std::sync::OnceLock<std::sync::Mutex<Feeds>> = std::sync::OnceLock
 /// poller stops at once instead of reading on until its sources lapse. A test that starts
 /// the module again in-process needs the old instance's ledger, and with it the store's
 /// lease, let go.
-#[cfg(test)]
-pub(crate) fn end_late_feeds(ledger: &SharedLedger) {
+#[cfg(any(test, feature = "test-seams"))]
+pub fn end_late_feeds(ledger: &SharedLedger) {
     let feeds: Vec<Arc<LateFeed>> = FEEDS
         .get_or_init(Default::default)
         .lock()
@@ -1924,7 +1924,7 @@ pub(crate) fn keep_late_source(
 /// Have `provider`'s late-results feed read in a read that starts after this call, through
 /// `source` if no other route serves, and wait until that read finished or `limit`
 /// passed. Callers asking before that read starts share it.
-pub(crate) async fn read_late_once(
+pub async fn read_late_once(
     ledger: &SharedLedger,
     provider: &str,
     source: Arc<dyn LateSource>,
@@ -1943,7 +1943,7 @@ pub(crate) async fn read_late_once(
 
 /// Read after a bus wake, sharing the feed's serialized intake and durable cursor with
 /// the backstop. A failed or unavailable read leaves the event unacknowledged.
-async fn read_late_event(ledger: &SharedLedger, provider: &str) -> bool {
+pub async fn read_late_event(ledger: &SharedLedger, provider: &str) -> bool {
     use std::sync::atomic::Ordering;
     let feed = late_feed(ledger, provider);
     if feed.stream.events.fetch_add(1, Ordering::Relaxed) == 0 {
@@ -1971,7 +1971,7 @@ async fn read_late_event(ledger: &SharedLedger, provider: &str) -> bool {
         .is_ok_and(|result| result.is_ok())
 }
 
-pub(crate) fn late_stream_snapshot(ledger: &SharedLedger) -> Value {
+pub fn late_stream_snapshot(ledger: &SharedLedger) -> Value {
     use std::sync::atomic::Ordering;
     let feeds = FEEDS
         .get_or_init(Default::default)
@@ -2902,7 +2902,7 @@ impl Lane {
 }
 impl OwnerLane {
     /// [`OwnerLane::await_held_result`], then drop the stored entries for the call.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     async fn await_held(
         &self,
         route: &Arc<dyn Route>,
@@ -3651,7 +3651,7 @@ impl OwnerLane {
 
 #[cfg(test)]
 mod call_yield_tests;
-#[cfg(test)]
-mod held_tests;
-#[cfg(test)]
-pub(crate) mod tests;
+#[cfg(any(test, feature = "test-seams"))]
+pub mod held_tests;
+#[cfg(any(test, feature = "test-seams"))]
+pub mod tests;

@@ -276,7 +276,7 @@ pub fn inputs<'a>(
 /// Keep only whole-block interrupt facts identified by the journal, exactly as reads
 /// identify them. Image notes stand for a person's attachment: summaries must keep
 /// them, and a message holding only an image must still count as a turn.
-pub(crate) fn interrupt_parts(
+pub fn interrupt_parts(
     parts: Vec<cortexkit_role_llm_runner::read::HostPart>,
 ) -> Vec<cortexkit_role_llm_runner::read::HostPart> {
     use cortexkit_role_llm_runner::display::host_codes::{INTERRUPTED, INTERRUPTED_FOR_TOOL_USE};

@@ -74,12 +74,12 @@ pub(crate) fn for_provider(
     CallStep::new(message_id, position.index, earlier, done)
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
+#[cfg(any(test, feature = "test-seams"))]
+pub mod tests {
     use super::*;
     use serde_json::json;
 
-    pub(crate) const CALLS: &[(&str, &str)] = &[
+    pub const CALLS: &[(&str, &str)] = &[
         ("complete", "read"),
         ("routed", "read"),
         ("refused", "read"),
@@ -89,7 +89,7 @@ pub(crate) mod tests {
         ("later", "read"),
     ];
 
-    pub(crate) fn arguments(id: &str) -> serde_json::Value {
+    pub fn arguments(id: &str) -> serde_json::Value {
         if id == "routed" {
             json!({"machine":"remote"})
         } else {
@@ -97,7 +97,7 @@ pub(crate) mod tests {
         }
     }
 
-    pub(crate) fn assert_sibling_step(position: ToolPosition) {
+    pub fn assert_sibling_step(position: ToolPosition) {
         let destination = "files";
         let step = for_provider(&position, |call| {
             let record = match call.id.as_str() {

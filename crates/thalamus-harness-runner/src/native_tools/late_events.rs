@@ -7,23 +7,23 @@ use std::{sync::Arc, time::Duration};
 pub(crate) const DURABLE: &str = "m_thalamus-harness_late_results";
 const RETRY: Duration = Duration::from_secs(5);
 const RETRY_MAX: Duration = Duration::from_secs(60);
-pub(crate) mod sdk;
+pub mod sdk;
 
-pub(crate) struct Delivery {
+pub struct Delivery {
     pub subject: String,
     pub body: Vec<u8>,
     pub receipt: Box<dyn Receipt>,
 }
 
 #[async_trait]
-pub(crate) trait Receipt: Send + Sync {
+pub trait Receipt: Send + Sync {
     async fn ack(&self) -> Result<(), &'static str>;
     async fn retry(&self) -> Result<(), &'static str>;
     async fn term(&self) -> Result<(), &'static str>;
 }
 
 #[async_trait]
-pub(crate) trait Bus: Send + Sync {
+pub trait Bus: Send + Sync {
     async fn next_late_result(&self) -> Result<Option<Delivery>, &'static str>;
 }
 
@@ -94,7 +94,7 @@ async fn apply(
     }
 }
 
-pub(crate) fn start(ledger: SharedLedger, bus: Arc<dyn Bus>) -> tokio::task::JoinHandle<()> {
+pub fn start(ledger: SharedLedger, bus: Arc<dyn Bus>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let mut failed = false;
         let mut retry = RETRY;

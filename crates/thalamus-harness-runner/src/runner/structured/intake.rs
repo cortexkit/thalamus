@@ -4,7 +4,7 @@ use store::entry_codec::{CallState, EntryCodec, StoredCall};
 
 /// A host's stored assistant reply and the results it wrote outside that reply.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct SubmitStep {
+pub struct SubmitStep {
     pub mid: String,
     pub calls: Vec<StoredCall>,
 }

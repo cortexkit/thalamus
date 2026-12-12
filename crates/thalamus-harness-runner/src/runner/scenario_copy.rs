@@ -13,10 +13,7 @@ fn copy_reference(native: &str) -> String {
 }
 
 impl Runner {
-    pub(crate) async fn copy_scenario(
-        &self,
-        native: &str,
-    ) -> Result<Value, (&'static str, String)> {
+    pub async fn copy_scenario(&self, native: &str) -> Result<Value, (&'static str, String)> {
         let unavailable = |error: String| ("unavailable", error);
         if self
             .billing
@@ -119,7 +116,7 @@ mod tests {
         let reference =
             cortexkit_role_llm_runner::session_ref(&cortexkit_role_llm_runner::SessionIdentity {
                 runner: crate::MODULE_ID,
-                harness: crate::opencode2::HARNESS,
+                harness: crate::runner::host::OPENCODE2,
                 session: "ses_scenario_copy",
             });
         let copy = Copy {

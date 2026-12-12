@@ -35,7 +35,7 @@ fn reading(value: &Value) -> Option<u64> {
 }
 
 /// Decode the top-level counters of an OpenCode 2 assistant row into contract fields.
-pub(crate) fn step(info: &Value) -> StepUsage {
+pub fn step(info: &Value) -> StepUsage {
     let tokens = &info["tokens"];
     let reasoning = reading(&tokens["reasoning"]);
     let output = match (reading(&tokens["output"]), reasoning) {
@@ -54,7 +54,7 @@ pub(crate) fn step(info: &Value) -> StepUsage {
 /// What one stored entry adds to its run's summary, read from the entry once when it is
 /// stored so later status and result reads never parse the transcript again.
 #[derive(Clone)]
-pub(super) struct EntryFacts {
+pub struct EntryFacts {
     /// The id the host recorded for the model request that produced this reply, and the
     /// provider's own id for the reply, when the host's store names them. Neither is
     /// stored with the entry; a step event's key is derived from them at intake.

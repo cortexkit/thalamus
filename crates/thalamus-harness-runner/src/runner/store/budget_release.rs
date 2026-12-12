@@ -1,7 +1,7 @@
 use super::*;
 use crate::{management::SessionScope, routing::PlacedHold};
 
-pub(in crate::runner) struct Release {
+pub struct Release {
     pub hold_id: String,
     pub scope: Option<SessionScope>,
     pub expires_at_ms: u64,
@@ -40,7 +40,7 @@ impl Tx<'_> {
 }
 
 impl Store {
-    pub(in crate::runner) fn next_budget_release(&self) -> Result<Option<Release>, Error> {
+    pub fn next_budget_release(&self) -> Result<Option<Release>, Error> {
         Ok(self.db.with_read(|conn| {
             conn.query_row(
                 "SELECT hold_id, scope, expires_at_ms, due_ms, backoff_ms

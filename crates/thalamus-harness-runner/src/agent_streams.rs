@@ -11,25 +11,22 @@
 //! turn path, never holds a session's lock across an Engram call, and reads harness data
 //! with its own read-only handles. The module starts it for every agent head; it backs
 //! off when Engram's door is unavailable.
-pub mod command;
-pub(crate) mod cursor;
-pub(crate) mod discard;
+pub mod cursor;
+pub mod discard;
 pub mod door;
 pub(crate) mod files;
 pub mod frame;
-pub(crate) mod hash;
+pub mod hash;
 pub mod live;
-pub(crate) mod producer;
-pub(crate) mod records;
+pub mod producer;
+pub mod records;
 pub mod refusals;
 pub mod restore;
-#[cfg(test)]
-pub(crate) mod round_trip;
 mod runner_state;
 pub(crate) use runner_state::check_journaled;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 pub(crate) use runner_state::measure_runner_state_append;
-pub(crate) mod sources;
+pub mod sources;
 #[cfg(any(test, feature = "test-support"))]
 pub mod stand_in;
 pub(crate) mod writer;
@@ -104,7 +101,7 @@ pub fn container_ref(session_ref: &str) -> String {
 /// A producer writes exactly one container per head. The cursor and record index are
 /// separate so switching modes never resumes another container at the wrong offset.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ContainerNaming {
+pub enum ContainerNaming {
     Legacy,
     SessionRef,
 }
@@ -122,7 +119,7 @@ impl ContainerNaming {
 /// by core under a scope core stamped with an agent (`launch.agent`). Forks for side
 /// questions have no session record of their own, and Magic Context's summarizer
 /// children and other helpers belong to their own module, so none is streamed.
-pub(crate) fn is_agent_head(record: &crate::runner::SessionRecord) -> bool {
+pub fn is_agent_head(record: &crate::runner::SessionRecord) -> bool {
     record.expired_at.is_none()
         && agent_head_identity(&record.owner.principal, record.launch.agent.as_deref())
 }
@@ -229,7 +226,7 @@ pub async fn serve_restore(
         .map_err(|error| ("unavailable", error.to_string()))
 }
 
-pub(crate) fn admit_operator(
+pub fn admit_operator(
     operation: &str,
     principal: Option<&subc_protocol::Principal>,
     scoped: bool,

@@ -15,7 +15,7 @@ pub(crate) fn line(input: &mut impl BufRead, out: &mut Vec<u8>) -> io::Result<us
     line_with_limit(input, out, ITEM_BYTES)
 }
 
-pub(crate) fn line_with_limit(
+pub fn line_with_limit(
     input: &mut impl BufRead,
     out: &mut Vec<u8>,
     limit: usize,

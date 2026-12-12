@@ -28,11 +28,11 @@ use crate::sqlite_integer::{optional_sql_i64, read_optional_u64, read_u64, sql_i
 
 /// A message's numbers: the lowest and highest its parts take, or `None` when none of
 /// its parts takes one.
-pub(crate) type Numbers = Option<(u64, u64)>;
+pub type Numbers = Option<(u64, u64)>;
 
 /// What the table holds for a message the runner mapped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Stored {
+pub enum Stored {
     /// The runner's index doesn't hold the message.
     NotIndexed,
     /// The index holds it, the table has no row for it yet.
@@ -186,7 +186,7 @@ impl Tx<'_> {
     /// The highest number this table gives any message of the session's current line, or
     /// `None` when no row has one: the highest number a request of the line can have
     /// shown, whether or not that request asked the module.
-    pub(crate) fn highest_given(&self) -> rusqlite::Result<Option<u64>> {
+    pub fn highest_given(&self) -> rusqlite::Result<Option<u64>> {
         let high: Option<i64> = self.tx.query_row(
             "SELECT max(high) FROM harness_runner_message_numbers WHERE session_ref=?1",
             params![self.session_ref],
@@ -315,7 +315,7 @@ impl Tx<'_> {
 
     /// What the table holds for each of `mids`, found by the ordinal the lifetime index
     /// gives each.
-    pub(crate) fn message_numbers(&self, mids: &[&str]) -> rusqlite::Result<Vec<Stored>> {
+    pub fn message_numbers(&self, mids: &[&str]) -> rusqlite::Result<Vec<Stored>> {
         let mut index = self.tx.prepare_cached(
             "SELECT ordinal FROM harness_runner_message_index WHERE session_ref=?1 AND mid=?2",
         )?;
@@ -355,7 +355,7 @@ impl Tx<'_> {
     /// mapping leaves out of the entries (entries the runner wrote itself, a host's own
     /// markers): they take no number, and get rows saying so, so the messages after them
     /// can follow. Answers how many rows were written.
-    pub(crate) fn seed_message_numbers(
+    pub fn seed_message_numbers(
         &self,
         lineage: &str,
         mapped: &[(String, Numbers)],
@@ -475,8 +475,8 @@ impl Tx<'_> {
     }
 
     /// Every row the table holds for the session, by ordinal: its message and numbers.
-    #[cfg(test)]
-    pub(crate) fn message_number_rows(&self) -> rusqlite::Result<Vec<(u64, String, Numbers)>> {
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn message_number_rows(&self) -> rusqlite::Result<Vec<(u64, String, Numbers)>> {
         let mut query = self.tx.prepare(
             "SELECT ordinal, mid, low, high FROM harness_runner_message_numbers WHERE session_ref=?1 ORDER BY ordinal",
         )?;
@@ -492,11 +492,8 @@ impl Tx<'_> {
 
     /// Replace the numbers of the row at `ordinal`, or delete every row of the session
     /// with `None`, as a store from before the table (or a wrong row) would hold them.
-    #[cfg(test)]
-    pub(crate) fn alter_message_numbers(
-        &self,
-        at: Option<(u64, Numbers)>,
-    ) -> rusqlite::Result<usize> {
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn alter_message_numbers(&self, at: Option<(u64, Numbers)>) -> rusqlite::Result<usize> {
         match at {
             Some((ordinal, numbers)) => self.tx.execute(
                 "UPDATE harness_runner_message_numbers SET low=?3, high=?4 WHERE session_ref=?1 AND ordinal=?2",

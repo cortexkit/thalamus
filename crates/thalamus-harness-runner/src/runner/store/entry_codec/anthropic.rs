@@ -13,7 +13,7 @@ use cortexkit_role_llm_runner::content_digest::content_digest;
 use cortexkit_role_llm_runner::run::StepUsage;
 use serde_json::Value;
 
-pub(crate) struct Anthropic;
+pub struct Anthropic;
 
 /// A message's content as blocks: a string is the one text block it stands for.
 fn blocks(message: &Value) -> Vec<&Value> {
@@ -101,7 +101,7 @@ impl EntryCodec for Anthropic {
     }
 
     fn decode<'a>(&self, value: &'a Value) -> DecodedEntry<'a> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         super::DECODES.set(super::DECODES.get() + 1);
         let role = value["role"].as_str();
         let assistant = role == Some("assistant");
@@ -377,7 +377,3 @@ fn source_data(block: &Value, at: &str, out: &mut Vec<Payload>) {
     }
     media::strings(source, &source_at, &|key| key == "data", out);
 }
-
-#[cfg(test)]
-#[path = "anthropic_tests.rs"]
-mod tests;

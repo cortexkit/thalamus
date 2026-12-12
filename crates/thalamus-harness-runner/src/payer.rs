@@ -28,16 +28,14 @@ use std::{
 };
 use thalamus_high_water::HighWater;
 
-pub(crate) mod matching;
-pub(crate) mod report;
-pub(crate) mod store;
-#[cfg(test)]
-mod tests;
+pub mod matching;
+pub mod report;
+pub mod store;
 
 /// How long a report waits in its session's queue for the transcript row its reply became
 /// before it goes out as a leftover: the readers' quiet window, after which Astrocyte has
 /// recorded the call without a payer anyway.
-pub(crate) const WAIT_MS: u64 = 10 * 60 * 1000;
+pub const WAIT_MS: u64 = 10 * 60 * 1000;
 
 /// How often [`run`] looks for work no write woke it for: reports past [`WAIT_MS`], and
 /// rows Astrocyte has read.
@@ -52,21 +50,21 @@ pub(crate) const BATCH: usize = 256;
 
 /// The step feed's name for the host a runner harness name runs, the `harness` every payer
 /// row carries; `None` for a harness whose requests the module doesn't see.
-pub(crate) fn feed_name(harness: &str) -> Option<&'static str> {
+pub fn feed_name(harness: &str) -> Option<&'static str> {
     match harness {
-        crate::claude_code::HARNESS => Some(CLAUDE_CODE),
-        crate::opencode2::HARNESS => Some("opencode"),
-        crate::pi_head::HARNESS => Some("pi"),
+        crate::runner::host::CLAUDE_CODE => Some(CLAUDE_CODE),
+        crate::runner::host::OPENCODE2 => Some("opencode"),
+        crate::runner::host::PI => Some("pi"),
         _ => None,
     }
 }
 
 /// Claude Code's feed spelling is independent of the settings enum's spelling.
-pub(crate) const CLAUDE_CODE: &str = "claude-code";
+pub const CLAUDE_CODE: &str = "claude-code";
 
 /// The session owner a runner session record names, as the roots files spell it: the
 /// attested module id, this module for a direct caller, and none for an unverified one.
-pub(crate) fn owner_principal(owner: &Value) -> Option<String> {
+pub fn owner_principal(owner: &Value) -> Option<String> {
     match serde_json::from_value::<subc_protocol::Principal>(owner["principal"].clone()).ok()? {
         subc_protocol::Principal::Reserved { module_id } => Some(module_id),
         subc_protocol::Principal::Direct => Some(crate::MODULE_ID.to_owned()),
@@ -76,7 +74,7 @@ pub(crate) fn owner_principal(owner: &Value) -> Option<String> {
 
 /// What the payer store knows of one runner session.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Known {
+pub struct Known {
     pub harness: &'static str,
     /// The host's own session id.
     pub session: String,
@@ -84,14 +82,14 @@ pub(crate) struct Known {
     /// The session ended for good: its rows may go once Astrocyte has read them.
     pub done: bool,
     /// Its declaration is written with this owner.
-    declared: bool,
+    pub declared: bool,
 }
 
 /// The payer store, open, with what the module knows of its sessions.
-pub(crate) struct Payer {
+pub struct Payer {
     store: Arc<SqliteStore>,
     high_water: Arc<HighWater>,
-    sessions: Mutex<HashMap<String, Known>>,
+    pub sessions: Mutex<HashMap<String, Known>>,
     /// A runner write left rows in the outbox: [`run`] writes them once it commits.
     dirty: AtomicBool,
     wake: tokio::sync::Notify,
@@ -130,8 +128,8 @@ impl MissingCache {
 }
 
 impl Payer {
-    #[cfg(test)]
-    pub(crate) fn open(
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn open(
         module_root: &std::path::Path,
         astrocyte: Option<Arc<dyn crate::compaction::client::Transport>>,
     ) -> Result<Arc<Self>, crate::Error> {
@@ -140,7 +138,7 @@ impl Payer {
 
     /// Open the payer store and declare sessions from the listed feeds. `astrocyte`
     /// serves `watermark.get`; without it nothing is ever deleted.
-    pub(crate) fn open_declaring(
+    pub fn open_declaring(
         module_root: &std::path::Path,
         astrocyte: Option<Arc<dyn crate::compaction::client::Transport>>,
         declare: std::collections::BTreeSet<&'static str>,
@@ -155,7 +153,7 @@ impl Payer {
         )))
     }
 
-    pub(crate) fn with(
+    pub fn with(
         store: Arc<SqliteStore>,
         high_water: Arc<HighWater>,
         astrocyte: Option<Arc<dyn crate::compaction::client::Transport>>,
@@ -183,8 +181,8 @@ impl Payer {
         (self.clock)()
     }
 
-    #[cfg(test)]
-    pub(crate) fn store(&self) -> &SqliteStore {
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn store(&self) -> &SqliteStore {
         &self.store
     }
 
@@ -203,13 +201,13 @@ impl Payer {
     }
 
     /// Record the clean stop in the restore check's sidecar.
-    pub(crate) fn close(&self) -> Result<(), crate::Error> {
+    pub fn close(&self) -> Result<(), crate::Error> {
         Ok(self.high_water.close()?)
     }
 
     /// How many stored OpenCode 2 rows no queued report agreed with, since start.
-    #[cfg(test)]
-    pub(crate) fn mismatches(&self) -> u64 {
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn mismatches(&self) -> u64 {
         self.mismatches.lock().unwrap_or_else(|p| p.into_inner()).0
     }
 
@@ -231,7 +229,7 @@ impl Payer {
         }
     }
 
-    pub(crate) fn health_detail(&self) -> Value {
+    pub fn health_detail(&self) -> Value {
         let mismatches = self.mismatches.lock().unwrap_or_else(|p| p.into_inner());
         let reused = self
             .attempt_ids_reused
@@ -258,7 +256,7 @@ impl Payer {
     /// Claude Code fork's session has no transcript at all, only the payer rows of its
     /// answers. Astrocyte learns whose work those rows are (the head's owner) only from the
     /// session's declaration, so it is declared whenever its head is known here.
-    pub(crate) fn observe_fork(&self, fork: &crate::runner::fork::ForkRecord) {
+    pub fn observe_fork(&self, fork: &crate::runner::fork::ForkRecord) {
         let rows_only = crate::runner::fork::billed_by_rows(&fork.child);
         let harness = if crate::runner::fork::pi::is_fork_session(&fork.child) {
             "pi"
@@ -317,7 +315,7 @@ impl Payer {
     }
 
     /// What is known of the runner session `session_ref`.
-    pub(crate) fn known(&self, session_ref: &str) -> Option<Known> {
+    pub fn known(&self, session_ref: &str) -> Option<Known> {
         self.sessions
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -326,8 +324,8 @@ impl Payer {
     }
 
     /// Whether the session `(harness, session)` is declared in the payer store.
-    #[cfg(test)]
-    pub(crate) fn declared(&self, harness: &str, session: &str) -> bool {
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn declared(&self, harness: &str, session: &str) -> bool {
         store::sessions(&self.store)
             .unwrap_or_default()
             .contains(&(harness.to_owned(), session.to_owned()))
@@ -359,7 +357,7 @@ impl Payer {
     /// so before the write that records the session lets any request of it go out. A
     /// failed declaration is logged and never fails the runner's write: the session's
     /// calls are then recorded without their payer, as they were before this store.
-    pub(crate) fn observe(&self, session_ref: &str, record: &Value) {
+    pub fn observe(&self, session_ref: &str, record: &Value) {
         let Some(harness) = record["harness"].as_str().and_then(feed_name) else {
             return;
         };
@@ -434,7 +432,7 @@ impl Payer {
     /// row whose `attempt_id` already names another request is not written: it is
     /// logged and counted in health, because that request now has no payer row and
     /// nothing else would show it.
-    pub(crate) fn insert(&self, rows: &[report::Row]) -> Result<usize, crate::Error> {
+    pub fn insert(&self, rows: &[report::Row]) -> Result<usize, crate::Error> {
         let now = self.now();
         let inserted = store::insert(&self.store, &self.high_water, rows, now)?;
         if !inserted.reused.is_empty() {
@@ -456,8 +454,8 @@ impl Payer {
 
     /// How many rows were left unwritten for a reused `attempt_id` since the module
     /// started.
-    #[cfg(test)]
-    pub(crate) fn attempt_ids_reused(&self) -> u64 {
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn attempt_ids_reused(&self) -> u64 {
         self.attempt_ids_reused
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -511,13 +509,13 @@ impl Payer {
     }
 
     /// Forget the last watermark answer, so the next sweep asks again.
-    #[cfg(test)]
-    pub(crate) async fn forget_watermark(&self) {
+    #[cfg(any(test, feature = "test-seams"))]
+    pub async fn forget_watermark(&self) {
         *self.watermark.lock().await = (None, None);
     }
 
     /// Delete what Astrocyte has read of finished sessions ([`store::delete_read`]).
-    pub(crate) async fn sweep(self: &Arc<Self>) -> Result<usize, crate::Error> {
+    pub async fn sweep(self: &Arc<Self>) -> Result<usize, crate::Error> {
         let Some(watermark) = self.watermark().await else {
             return Ok(0);
         };

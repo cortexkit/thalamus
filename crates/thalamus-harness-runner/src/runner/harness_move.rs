@@ -1,17 +1,15 @@
 //! Translate a frozen head into a pending admission on another harness.
 
-mod app;
-mod broca;
-mod files;
-mod mapping;
-mod move_in;
+pub mod app;
+pub mod broca;
+pub mod files;
+pub mod mapping;
+pub mod move_in;
 mod reset;
-mod reverse;
-mod spool;
-mod state;
-#[cfg(test)]
-mod tests;
-mod transcript;
+pub mod reverse;
+pub mod spool;
+pub mod state;
+pub mod transcript;
 
 use super::{
     agent_data::{durable_reason, reason},
@@ -22,9 +20,9 @@ use super::{
     Refusal, Runner, SessionRecord,
 };
 use crate::{agent_data::cuts, neutral::views::Moved, runner_snapshot};
-#[cfg(test)]
-pub(crate) use app::test_moved_view_receipt;
-pub(crate) use app::{admit, serve_route};
+#[cfg(any(test, feature = "test-seams"))]
+pub use app::test_moved_view_receipt;
+pub use app::{admit, serve_route};
 use cortexkit_role_agent_data::refs::{is_session_ref, Ref, Refs};
 use files::Files;
 use move_in::{MoveIn, Setup};
@@ -42,23 +40,23 @@ use std::{
 use transcript::{Finished, MoveList, Transcript};
 use uuid::Uuid;
 
-pub(crate) const TRANSLATE: &str = "harness_move.translate";
-pub(crate) const ABORT: &str = "harness_move.abort";
-pub(crate) const FREEZE: &str = "harness_move.freeze";
-pub(crate) const LIST_PAGE: &str = "harness_move.list_page";
-pub(crate) const INSTALL_VIEW: &str = "harness_move.install_view";
-pub(crate) const RESET_DESTINATION: &str = "harness_move.reset_destination";
-const SOURCE_PAGE: usize = 16;
+pub const TRANSLATE: &str = "harness_move.translate";
+pub const ABORT: &str = "harness_move.abort";
+pub const FREEZE: &str = "harness_move.freeze";
+pub const LIST_PAGE: &str = "harness_move.list_page";
+pub const INSTALL_VIEW: &str = "harness_move.install_view";
+pub const RESET_DESTINATION: &str = "harness_move.reset_destination";
+pub const SOURCE_PAGE: usize = 16;
 const SOURCE_PAGE_BYTES: usize = 64 * 1024 * 1024;
-const STAGING_BUDGET: std::time::Duration = std::time::Duration::from_secs(300);
+pub const STAGING_BUDGET: std::time::Duration = std::time::Duration::from_secs(300);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Direction {
+pub enum Direction {
     ToClaude,
     ToOpenCode,
 }
 
-struct Target {
+pub struct Target {
     direction: Direction,
     id: Uuid,
     limits: Option<(u64, u64)>,
@@ -75,21 +73,21 @@ impl Direction {
         }
     }
 
-    fn target(self) -> &'static str {
+    pub fn target(self) -> &'static str {
         match self {
             Self::ToClaude => CLAUDE_CODE,
             Self::ToOpenCode => OPENCODE2,
         }
     }
 
-    fn source(self) -> &'static str {
+    pub fn source(self) -> &'static str {
         match self {
             Self::ToClaude => OPENCODE2,
             Self::ToOpenCode => CLAUDE_CODE,
         }
     }
 
-    fn native(self, id: Uuid) -> String {
+    pub fn native(self, id: Uuid) -> String {
         match self {
             Self::ToClaude => id.to_string(),
             Self::ToOpenCode => format!("ses_{}", id.simple()),
@@ -103,22 +101,22 @@ impl Direction {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Translate {
-    session_ref: String,
-    to: String,
-    model: move_in::Model,
+pub struct Translate {
+    pub session_ref: String,
+    pub to: String,
+    pub model: move_in::Model,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    session_name: Option<String>,
+    pub session_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    through_mid: Option<String>,
+    pub through_mid: Option<String>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    dry_run: bool,
+    pub dry_run: bool,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Abort {
-    session_ref: String,
+pub struct Abort {
+    pub session_ref: String,
 }
 
 #[derive(Deserialize)]
@@ -127,7 +125,7 @@ struct Body {
     params: Value,
 }
 
-pub(crate) fn operation(bytes: &[u8]) -> Option<&'static str> {
+pub fn operation(bytes: &[u8]) -> Option<&'static str> {
     #[derive(Deserialize)]
     struct Method<'a> {
         #[serde(borrow)]
@@ -144,8 +142,8 @@ pub(crate) fn operation(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
-#[cfg(test)]
-pub(crate) async fn serve(runner: &Runner, bytes: &[u8]) -> Result<Value, Refusal> {
+#[cfg(any(test, feature = "test-seams"))]
+pub async fn serve(runner: &Runner, bytes: &[u8]) -> Result<Value, Refusal> {
     serve_operator(runner, bytes).await
 }
 
@@ -199,7 +197,7 @@ fn unsupported(why: &str) -> Refusal {
     Refusal::new("harness_move_not_supported", why, None)
 }
 
-fn disabled_target(direction: Direction) -> Refusal {
+pub fn disabled_target(direction: Direction) -> Refusal {
     let name = match direction {
         Direction::ToClaude => "Claude Code",
         Direction::ToOpenCode => "OpenCode 2",
@@ -310,15 +308,15 @@ fn source_refs(reference: &str, harness: &str) -> rusqlite::Result<Refs> {
         .map_err(|_| rusqlite::Error::InvalidQuery)
 }
 
-struct Head {
-    session: SessionRecord,
+pub struct Head {
+    pub session: SessionRecord,
     first: u64,
     end: u64,
-    newest: Option<String>,
+    pub newest: Option<String>,
 }
 
 impl Head {
-    fn read(
+    pub fn read(
         tx: &super::store::Tx<'_>,
         direction: Direction,
     ) -> rusqlite::Result<Result<Self, Refusal>> {
@@ -366,7 +364,7 @@ impl Head {
 
     /// The idle head's last entry must be an assistant answer. A user tail would
     /// merge with the next prompt on resume and lose its entry id and old numbers.
-    fn tail_refusal(&self, translated: &Finished) -> Option<Refusal> {
+    pub fn tail_refusal(&self, translated: &Finished) -> Option<Refusal> {
         if translated.tail_has_tools {
             return Some(Refusal::new(
                 "harness_move_newest_has_tools",
@@ -387,13 +385,13 @@ impl Head {
     }
 }
 
-pub(in crate::runner) use state::{
+pub use state::{
     admission, commit, committed_source, retiring_source, seed, seed_with_floor, Ready,
 };
 
 impl Runner {
-    #[cfg(test)]
-    pub(crate) fn test_move_artifacts(&self, reference: &str) -> Value {
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn test_move_artifacts(&self, reference: &str) -> Value {
         let (intent, _, _) = self
             .store
             .read(reference, |tx| state::at_source(tx.tx, reference))
@@ -446,7 +444,7 @@ impl Runner {
         Ok(())
     }
 
-    pub(crate) fn translated_marker_cut(&self, reference: &str) -> Result<Option<String>, Refusal> {
+    pub fn translated_marker_cut(&self, reference: &str) -> Result<Option<String>, Refusal> {
         self.store
             .read(reference, |tx| {
                 let Some(session) = tx.session::<SessionRecord>()? else {
@@ -457,7 +455,7 @@ impl Runner {
             })
             .map_err(Into::into)
     }
-    pub(crate) fn set_harness_move_root(&self, root: PathBuf) {
+    pub fn set_harness_move_root(&self, root: PathBuf) {
         if let Err(error) = files::clean_previews(&root, true) {
             tracing::warn!(%error, "could not clear harness move previews at startup");
         }
@@ -473,7 +471,7 @@ impl Runner {
         let _ = self.harness_move_root.set(root);
     }
 
-    pub(super) fn expire_harness_move_previews(&self) {
+    pub fn expire_harness_move_previews(&self) {
         if let Some(root) = self.harness_move_root.get() {
             if let Err(error) = files::clean_previews(root, false) {
                 tracing::warn!(%error, "could not remove old harness move previews");
@@ -488,7 +486,7 @@ impl Runner {
             .ok_or_else(|| unavailable("no harness move data directory"))
     }
 
-    pub(super) async fn validate_claude_move_attachment(
+    pub async fn validate_claude_move_attachment(
         &self,
         intent: &Intent,
         ready: &Ready,
@@ -527,7 +525,7 @@ impl Runner {
             .ok_or_else(|| disabled_target(Direction::ToOpenCode))
     }
 
-    async fn move_target(
+    pub async fn move_target(
         &self,
         direction: Direction,
         id: Uuid,
@@ -568,7 +566,7 @@ impl Runner {
         })
     }
 
-    async fn translate(&self, request: Translate) -> Result<Value, Refusal> {
+    pub async fn translate(&self, request: Translate) -> Result<Value, Refusal> {
         self.translate_for(request, false).await
     }
 
@@ -732,8 +730,8 @@ impl Runner {
         }
     }
 
-    #[cfg(test)]
-    fn freeze_translation(
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn freeze_translation(
         &self,
         direction: Direction,
         request: &Translate,
@@ -979,7 +977,7 @@ impl Runner {
         Ok(reply)
     }
 
-    async fn stage_translation(
+    pub async fn stage_translation(
         &self,
         files: &Files,
         head: &Head,
@@ -1219,7 +1217,7 @@ impl Runner {
         destination.finish(numbers)
     }
 
-    async fn publish_translation(
+    pub async fn publish_translation(
         &self,
         head: &Head,
         files: &Files,
@@ -1256,7 +1254,7 @@ impl Runner {
                     }),
                 )
                 .await?;
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-seams"))]
             if std::fs::remove_file(self.move_root()?.join(".test-lose-harness-import-reply"))
                 .is_ok()
             {
@@ -1300,7 +1298,7 @@ impl Runner {
     /// Abort is safe only while the old chat can resume using its own memory.
     /// Model Runner owns the import and first view, so Prefrontal must not call
     /// abort after Magic Context moves the memory; Thalamus sees neither operation.
-    async fn abort_translation(&self, request: Abort) -> Result<Value, Refusal> {
+    pub async fn abort_translation(&self, request: Abort) -> Result<Value, Refusal> {
         let reference = &request.session_ref;
         source_ref(reference)?;
         let _source = self.send_gate(reference).await;
@@ -1453,10 +1451,10 @@ fn opencode_move<'a>(intent: &'a Intent, ready: &'a Ready) -> OpenCodeMove<'a> {
     }
 }
 
-struct ParkedJournal(Arc<dyn super::store::harness_content::HarnessContent>);
+pub struct ParkedJournal(pub Arc<dyn super::store::harness_content::HarnessContent>);
 
 impl ParkedJournal {
-    fn open(
+    pub fn open(
         reference: &str,
         session: &SessionRecord,
         sources: &super::store::harness_content::ContentSources,
@@ -1478,7 +1476,7 @@ impl ParkedJournal {
             .map_err(unavailable)
     }
 
-    async fn rows(&self, mids: Vec<String>) -> Result<HashMap<String, Value>, Refusal> {
+    pub async fn rows(&self, mids: Vec<String>) -> Result<HashMap<String, Value>, Refusal> {
         if mids.len() > SOURCE_PAGE {
             return Err(unavailable(
                 "the journal read exceeds one source index page",

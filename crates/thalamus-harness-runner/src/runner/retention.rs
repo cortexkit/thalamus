@@ -9,10 +9,10 @@ use cortexkit_role_llm_runner::{
         RetentionSource, RetentionState, SessionReleasedDetail,
     },
 };
-pub(crate) use store::retention::erase::resume as resume_content_erasure;
+pub use store::retention::erase::resume as resume_content_erasure;
 use store::tool_call_records::AwaitedCall;
 
-pub(crate) mod apply;
+pub mod apply;
 
 const MAX_DAYS: u32 = 365;
 const UNRELEASED_HOLD_MS: u64 = 300_000;
@@ -21,7 +21,7 @@ const POLICY_RELEASE_REASON: &str = "policy_released";
 const POLICY_EXPIRY_REASON: &str = "policy_expired";
 
 #[cfg(any(test, feature = "test-support"))]
-pub(super) const TEST_CLOCK_FILE_ENV: &str = "THALAMUS_TEST_RETENTION_CLOCK_FILE";
+pub const TEST_CLOCK_FILE_ENV: &str = "THALAMUS_TEST_RETENTION_CLOCK_FILE";
 
 /// The conformance adapter writes the latest request for the watcher to acknowledge.
 /// Its per-session timeline lets a fresh retention window ignore advances made before
@@ -111,13 +111,13 @@ pub(super) fn limits() -> SessionRetention {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct FrozenPolicy {
+pub struct FrozenPolicy {
     pub(super) policy: RetentionPolicy,
     pub(super) source: RetentionSource,
 }
 
 impl FrozenPolicy {
-    pub(super) fn starter(policy: RetentionPolicy) -> Self {
+    pub fn starter(policy: RetentionPolicy) -> Self {
         Self {
             policy,
             source: RetentionSource::Starter,
@@ -247,7 +247,7 @@ impl SessionRecord {
         ))
     }
 
-    pub(crate) fn exempts_host_from_retirement(&self) -> bool {
+    pub fn exempts_host_from_retirement(&self) -> bool {
         (self.head
             || self
                 .host
@@ -263,14 +263,14 @@ impl SessionRecord {
 /// The earliest due time, before the run, queue and reader checks. A fallback hold
 /// uses a terminal run's time, not the time of a later read or maintenance write.
 #[derive(Clone, Copy)]
-pub(super) struct Deadline {
-    pub(super) at: u64,
+pub struct Deadline {
+    pub at: u64,
     #[cfg(feature = "test-support")]
     since: u64,
 }
 
 impl Deadline {
-    pub(super) fn after(since: u64, delay: u64) -> Self {
+    pub fn after(since: u64, delay: u64) -> Self {
         Self {
             at: since.saturating_add(delay),
             #[cfg(feature = "test-support")]
@@ -294,7 +294,7 @@ impl Deadline {
     }
 }
 
-pub(super) fn deadline(
+pub fn deadline(
     legacy: Option<u64>,
     frozen: Option<&FrozenPolicy>,
     released: Option<Released>,
@@ -320,7 +320,7 @@ pub(super) fn deadline(
 impl Runner {
     /// When the lineage expires: wall-clock last activity plus its retention, and never
     /// while a run has not ended. `None` while it has not expired.
-    pub(super) fn expiry(&self, session_ref: &str, session: &SessionRecord) -> Option<u64> {
+    pub fn expiry(&self, session_ref: &str, session: &SessionRecord) -> Option<u64> {
         let deadline = self.retention_deadline(
             session_ref,
             &session.lineage,
@@ -352,7 +352,7 @@ impl Runner {
         })
     }
 
-    pub(super) fn expiry_for(
+    pub fn expiry_for(
         &self,
         session_ref: &str,
         lineage: &str,
@@ -398,7 +398,7 @@ impl Runner {
     /// copy. The tombstone is written first and survives, so a crash mid-deletion is
     /// finished by the watcher and expiry stays distinguishable from a session never
     /// written.
-    pub(super) async fn expire(
+    pub async fn expire(
         &self,
         session_ref: &str,
         mut session: SessionRecord,
@@ -560,8 +560,8 @@ impl Runner {
         self.retire_with_calls(session_ref, session, expired_at, &calls, false)
     }
 
-    #[cfg(test)]
-    pub(super) fn retire(
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn retire(
         &self,
         session_ref: &str,
         session: &mut SessionRecord,
@@ -574,7 +574,7 @@ impl Runner {
 
     /// Journal the removal, then commit the tombstone, late-result fence and cleanup
     /// receipts together. The lifetime is retired before bounded content erasure begins.
-    pub(super) fn retire_with_calls(
+    pub fn retire_with_calls(
         &self,
         session_ref: &str,
         session: &mut SessionRecord,
@@ -646,7 +646,7 @@ impl Runner {
         .await?
     }
 
-    pub(super) fn cleanup_complete(&self, session_ref: &str, lineage: &str) -> Result<bool, Error> {
+    pub fn cleanup_complete(&self, session_ref: &str, lineage: &str) -> Result<bool, Error> {
         self.store.read(session_ref, |tx| {
             Ok(tx.cleanup_started(lineage)?
                 && !tx.content_erase_pending()?
@@ -654,7 +654,7 @@ impl Runner {
         })
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     pub(super) async fn finish_cleanup(
         &self,
         session_ref: &str,
@@ -850,7 +850,7 @@ impl Runner {
 
 /// Apply one `restore-from-backup` removal while the module has the store lease and
 /// before any host, reader or recovery task can see the restored session.
-pub(crate) fn remove_restored_session(
+pub fn remove_restored_session(
     db: &cortexkit_store::SqliteStore,
     reference: &str,
     lineage: &str,
@@ -895,12 +895,7 @@ fn recorded_host_id(session: &SessionRecord) -> Option<thalamus_harness::contrac
 /// What a retired lifetime's removals-journal record names, in this order: the
 /// session, the lineage that was retired, when it expired (milliseconds) and why.
 /// All four are needed to repeat the erase on an older copy of the store.
-pub(crate) fn removal_ids(
-    session_ref: &str,
-    lineage: &str,
-    expired_at: u64,
-    reason: &str,
-) -> Vec<String> {
+pub fn removal_ids(session_ref: &str, lineage: &str, expired_at: u64, reason: &str) -> Vec<String> {
     vec![
         session_ref.to_owned(),
         lineage.to_owned(),
@@ -997,7 +992,7 @@ pub(crate) fn retire_lifetime(
 ///   work on disk; the open path drains the worklist without retiring it twice.
 /// - A legacy record also retires an older lineage under the name, as legacy expiry
 ///   erased all its content. Policy records and backup removals match the exact lineage.
-pub(crate) fn replay_removal(
+pub fn replay_removal(
     tx: &rusqlite::Transaction<'_>,
     ids: &[String],
     at_ms: u64,
@@ -1005,7 +1000,7 @@ pub(crate) fn replay_removal(
     replay_removal_with_scope(tx, ids, at_ms, false)
 }
 
-pub(crate) fn replay_backup_removal(
+pub fn replay_backup_removal(
     tx: &rusqlite::Transaction<'_>,
     ids: &[String],
     at_ms: u64,
@@ -1087,7 +1082,7 @@ fn replay_removal_with_scope(
 /// One journal record per lifetime retired before the store kept a removals journal:
 /// each tombstone, with the reason its session record gives when it is still that
 /// lineage's record, `expired` otherwise.
-pub(crate) fn backfill_removals(
+pub fn backfill_removals(
     conn: &rusqlite::Connection,
 ) -> rusqlite::Result<Vec<(String, Vec<String>)>> {
     let exists: bool = conn.query_row(

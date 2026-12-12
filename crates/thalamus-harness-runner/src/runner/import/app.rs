@@ -6,19 +6,19 @@ use serde_json::{value::RawValue, Value};
 use sha2::{Digest, Sha256};
 use subc_protocol::Principal;
 
-pub(crate) const INSTALL: &str = "import.install";
-pub(crate) const INSTALL_VIEW: &str = "import.install_view";
-pub(crate) const LIST_SOURCES: &str = "import.list_sources";
+pub const INSTALL: &str = "import.install";
+pub const INSTALL_VIEW: &str = "import.install_view";
+pub const LIST_SOURCES: &str = "import.list_sources";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Op {
+pub enum Op {
     ListSources,
     Install,
     InstallView,
     ListPage,
 }
 
-pub(crate) fn operation(bytes: &[u8]) -> Option<Op> {
+pub fn operation(bytes: &[u8]) -> Option<Op> {
     #[derive(Deserialize)]
     struct Probe<'a> {
         method: String,
@@ -42,7 +42,7 @@ pub(crate) fn operation(bytes: &[u8]) -> Option<Op> {
     }
 }
 
-pub(crate) fn admit(
+pub fn admit(
     op: Op,
     principal: Option<&Principal>,
     scoped: bool,
@@ -90,18 +90,18 @@ struct ListSources {
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Source {
+pub struct Source {
     pub(super) harness: Harness,
-    pub(super) session: String,
+    pub session: String,
 }
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Install {
+pub struct Install {
     pub(super) request_key: String,
     pub(super) import_id: String,
-    pub(super) source: Source,
-    pub(super) tag_floor: u64,
+    pub source: Source,
+    pub tag_floor: u64,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -134,9 +134,9 @@ enum Request {
     ListPage(ListPage),
 }
 
-pub(crate) struct Validated(Request, Option<(u64, String)>);
+pub struct Validated(Request, Option<(u64, String)>);
 
-pub(crate) fn decode(bytes: &[u8]) -> Result<Validated, Refusal> {
+pub fn decode(bytes: &[u8]) -> Result<Validated, Refusal> {
     let request = serde_json::from_slice(bytes).map_err(|_| Refusal::invalid("params"))?;
     let mut cursor = None;
     match &request {
@@ -178,7 +178,7 @@ fn required(value: &str, field: &str) -> Result<(), Refusal> {
     Ok(())
 }
 
-pub(crate) async fn serve(
+pub async fn serve(
     runner: &Runner,
     Validated(request, after): Validated,
     bound: bool,
@@ -206,7 +206,7 @@ pub(crate) async fn serve(
     }
 }
 
-pub(super) fn request_digest(params: &impl Serialize) -> Result<String, Refusal> {
+pub fn request_digest(params: &impl Serialize) -> Result<String, Refusal> {
     let bytes = serde_json::to_vec(params).map_err(|_| unavailable())?;
     Ok(format!("{:x}", Sha256::digest(bytes)))
 }

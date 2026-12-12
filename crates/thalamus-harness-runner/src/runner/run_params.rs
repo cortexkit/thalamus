@@ -12,13 +12,13 @@
 use super::read::Row;
 use super::*;
 
-pub(crate) const MAX_STEPS_REACHED: &str = "max_steps_reached";
-pub(crate) const OUTPUT_LIMIT_REACHED: &str = "output_limit_reached";
+pub const MAX_STEPS_REACHED: &str = "max_steps_reached";
+pub const OUTPUT_LIMIT_REACHED: &str = "output_limit_reached";
 
 /// The run limits a single send asks for: an output-token cap and a maximum number of
 /// model steps. Absent fields mean the send asks for no such limit.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct RunParams {
+pub struct RunParams {
     /// `tools: []`: the session is created with every tool denied.
     pub no_tools: bool,
     pub max_output_tokens: Option<u64>,
@@ -106,7 +106,7 @@ pub(super) fn frozen(params: &RunParams) -> Map<String, Value> {
 }
 
 /// The limits the session froze at admission.
-pub(crate) fn of_session(frozen: &Map<String, Value>) -> RunParams {
+pub fn of_session(frozen: &Map<String, Value>) -> RunParams {
     RunParams {
         no_tools: false,
         max_output_tokens: frozen
@@ -122,7 +122,7 @@ impl Runner {
     /// The run limits session `session_ref` froze when it was admitted, which hold every
     /// run of it: for a host that holds them itself at each model request and tool call
     /// (Claude Code's gateway and gate). `no_tools` is the session's launch's.
-    pub(crate) fn run_limits(&self, session_ref: &str) -> Result<RunParams, Refusal> {
+    pub fn run_limits(&self, session_ref: &str) -> Result<RunParams, Refusal> {
         let session = self
             .session(session_ref)?
             .ok_or_else(|| Refusal::transient("session record missing"))?;
@@ -134,8 +134,8 @@ impl Runner {
 
     /// Freeze an output cap and a step limit on session `session_ref`, as an admitting send
     /// naming them records them: for tests whose session was opened another way.
-    #[cfg(test)]
-    pub(crate) fn freeze_run_limits(
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn freeze_run_limits(
         &self,
         session_ref: &str,
         max_output_tokens: Option<u64>,
@@ -163,14 +163,14 @@ impl Runner {
     /// no frozen limit or stop to report.
     /// Steps are counted from the run's stored answers, so the host must hand over the
     /// run's finished messages before asking.
-    pub(crate) fn step_limits(&self, session_ref: &str) -> Result<Value, Refusal> {
+    pub fn step_limits(&self, session_ref: &str) -> Result<Value, Refusal> {
         self.step_limits_with(session_ref, false)
     }
 
     /// Pi takes in the journal before it answers a step. If intake has already ended
     /// the run, the newest entry can still identify the turn trying to continue. A
     /// queued send is not that turn until its prompt actually lands.
-    pub(crate) fn pi_step_limits(&self, session_ref: &str) -> Result<Value, Refusal> {
+    pub fn pi_step_limits(&self, session_ref: &str) -> Result<Value, Refusal> {
         self.step_limits_with(session_ref, true)
     }
 
@@ -262,7 +262,7 @@ impl Runner {
 
     /// Count a Pi call's stored reply, not whichever run is active now. A call
     /// already dispatched is answered from its existing record before this check.
-    pub(crate) fn pi_tool_at_step_limit(
+    pub fn pi_tool_at_step_limit(
         &self,
         reference: &str,
         mid: &str,
@@ -302,7 +302,7 @@ impl Runner {
     /// Keep the refusal before asking Pi to stop. If Pi records the aborted attempt,
     /// journal intake can distinguish it from an aborted response the model started,
     /// even if it has already ended a run on its cut final answer.
-    pub(crate) fn keep_pi_limit_stop(
+    pub fn keep_pi_limit_stop(
         &self,
         reference: &str,
         run_id: &str,

@@ -7,11 +7,11 @@ use subc_client_rs::{ConsumerOptions, SubcConsumer};
 use tokio::sync::{watch, Mutex};
 
 /// Inline routing facts use the SDK's acknowledged publication and digest codec.
-pub(crate) struct FactBus {
+pub struct FactBus {
     bus: Arc<LiveBus>,
 }
 impl FactBus {
-    pub(crate) fn new(bus: Arc<LiveBus>) -> Self {
+    pub fn new(bus: Arc<LiveBus>) -> Self {
         Self { bus }
     }
 }
@@ -61,7 +61,7 @@ impl LiveBus {
         Self::with_reachability(connection_file, module_id, Arc::default())
     }
 
-    pub(crate) fn with_reachability(
+    pub fn with_reachability(
         connection_file: PathBuf,
         module_id: &'static str,
         reachability: Arc<crate::health::bus::Reachability>,

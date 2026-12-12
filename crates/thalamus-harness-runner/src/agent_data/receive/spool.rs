@@ -19,7 +19,7 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-pub(super) struct File {
+pub struct File {
     file: tempfile::NamedTempFile,
     pub hash: hash::State,
     pub window: String,
@@ -47,11 +47,11 @@ impl File {
         Ok(opened)
     }
 
-    pub(super) fn len(&self) -> u64 {
+    pub fn len(&self) -> u64 {
         self.hash.len()
     }
 
-    pub(super) fn state_bytes(&self) -> Result<Vec<u8>, ErrorBody> {
+    pub fn state_bytes(&self) -> Result<Vec<u8>, ErrorBody> {
         stage::check_state_size(self.len())?;
         let mut file = self.open().map_err(stage::io_error)?;
         if file.metadata().map_err(stage::io_error)?.len() != self.len() {
@@ -115,7 +115,7 @@ impl Write for Writer {
 
 /// SQLite orders by the first put still present. Raw JSON lives beside the index so
 /// SQLite never has to store a whole message as a SQL value.
-pub(super) struct Records {
+pub struct Records {
     db: Connection,
     payloads: tempfile::NamedTempFile,
     _dir: crate::private_fs::TempDir,
@@ -465,7 +465,7 @@ impl<'de> Visitor<'de> for Messages<'_, '_> {
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(all(any(test, feature = "test-seams"), unix))]
 #[test]
 fn move_record_spool_does_not_inherit_public_parent_permissions() {
     use std::os::unix::fs::PermissionsExt;
@@ -477,7 +477,7 @@ fn move_record_spool_does_not_inherit_public_parent_permissions() {
     assert_eq!(mode(&records._dir.path().join("index.sqlite")), 0o600);
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 #[test]
 fn move_snapshot_bounds_each_raw_message_and_metadata_item_not_the_whole_frame() {
     use serde_json::json;

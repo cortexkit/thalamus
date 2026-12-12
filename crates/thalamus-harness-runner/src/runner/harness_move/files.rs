@@ -8,7 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub(super) struct Files {
+pub struct Files {
     pub file: Option<PathBuf>,
     pub list: PathBuf,
     pub staged_file: PathBuf,
@@ -17,8 +17,8 @@ pub(super) struct Files {
 }
 
 #[derive(Clone, serde::Deserialize, serde::Serialize)]
-#[cfg_attr(test, derive(Default))]
-pub(super) struct Seal {
+#[cfg_attr(any(test, feature = "test-seams"), derive(Default))]
+pub struct Seal {
     digest: String,
     identity: (u64, u64),
 }
@@ -201,7 +201,7 @@ pub(super) fn persist(file: tempfile::NamedTempFile, path: &Path) -> Result<(), 
         .map_err(|e| unavailable(e.message))
 }
 
-pub(super) fn write<T: serde::Serialize>(path: &Path, body: &T) -> Result<(), Refusal> {
+pub fn write<T: serde::Serialize>(path: &Path, body: &T) -> Result<(), Refusal> {
     parents(path)?;
     let mut file =
         crate::private_fs::temp_file_in(path.parent().expect("move output has a parent"))

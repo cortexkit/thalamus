@@ -5,7 +5,7 @@
 //! the harness's own store, through the same reader as `session.read`.
 use super::read::{FRAME_HEADER, FRAME_LIMIT};
 use super::*;
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 use crate::sqlite_integer::sql_i64;
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use cortexkit_role_llm_runner::{
@@ -142,7 +142,7 @@ impl DisplayRows<'_> {
 }
 
 /// What a test learns about the work the history reads on its thread did.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 #[derive(Clone, Debug, Default)]
 struct HistoryProbe {
     /// For each read of entries, whether the session's lock was free then.
@@ -153,7 +153,7 @@ struct HistoryProbe {
     rows: usize,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 thread_local! {
     static PROBE: std::cell::RefCell<HistoryProbe> = Default::default();
 }
@@ -183,11 +183,7 @@ fn unwritten_history(
 }
 
 impl Runner {
-    pub(super) async fn history(
-        &self,
-        binding: &Binding,
-        params: &Value,
-    ) -> Result<String, Refusal> {
+    pub async fn history(&self, binding: &Binding, params: &Value) -> Result<String, Refusal> {
         let request: HistoryRequest = decode_strict(
             params,
             &[
@@ -408,7 +404,7 @@ impl Runner {
             )
             .await?;
         let frame = |encoded: &str| -> Result<u64, Refusal> {
-            Ok(crate::wire::runner_reply_body(encoded)
+            Ok(crate::runner::runner_reply_body(encoded)
                 .map_err(|_| Refusal::transient("history reply unavailable"))?
                 .len() as u64
                 + FRAME_HEADER)
@@ -520,7 +516,7 @@ impl Runner {
         // cleaning here.
         let mut row =
             projected.map_err(|_| Refusal::transient("host display projection unavailable"))?;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         PROBE.with(|probe| probe.borrow_mut().rows += 1);
         // A recorded steer reads as its sender's own message with its wrapper marked.
         let steer = self.steer_row(reference, session, &entry.mid, &entry.message)?;
@@ -787,7 +783,7 @@ impl Runner {
         let mut blocked = None;
         let mut next = ordinals.start;
         while next < to {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-seams"))]
             self.probe_history_read(reference);
             // The read serializer, so bytes, run envelopes and digests cannot drift
             // between `session.read` and `session.history`. History entries carry no
@@ -875,7 +871,7 @@ impl Runner {
                         Err(Refusal::transient("host display projection unavailable"))
                     })
                 });
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-seams"))]
                 PROBE.with(|probe| probe.borrow_mut().entries += 1);
                 out.push(HistoryRead { entry, row });
             }
@@ -885,7 +881,7 @@ impl Runner {
 
     /// For tests: note on this thread whether the session's lock was free when a history
     /// read went to read entries.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     fn probe_history_read(&self, reference: &str) {
         let free = self.try_lock(reference).is_some();
         PROBE.with(|probe| probe.borrow_mut().lock_free.push(free));
@@ -1251,7 +1247,7 @@ mod tests {
             } else {
                 let dir = concat!(
                     env!("CARGO_MANIFEST_DIR"),
-                    "/test-vectors/refusal-subject-session-v1"
+                    "/../thalamus-harness-module/test-vectors/refusal-subject-session-v1"
                 );
                 assert_eq!(
                     body,

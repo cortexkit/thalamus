@@ -3,7 +3,7 @@
 use super::*;
 
 impl Tx<'_> {
-    pub(crate) fn record_timed_call_dispatch(
+    pub fn record_timed_call_dispatch(
         &mut self,
         key: &str,
         module: &str,
@@ -23,12 +23,7 @@ impl Tx<'_> {
 
     /// Freeze the provider definition before sending the dispatch intent. A retry
     /// must name the same definition; it cannot overwrite an earlier call's pin.
-    pub(crate) fn record_call_dispatch(
-        &self,
-        key: &str,
-        module: &str,
-        pin: &str,
-    ) -> rusqlite::Result<()> {
+    pub fn record_call_dispatch(&self, key: &str, module: &str, pin: &str) -> rusqlite::Result<()> {
         self.tx.execute("INSERT OR IGNORE INTO harness_runner_call_dispatch(session_ref,call_key,module_id,schema_pin) VALUES (?1,?2,?3,?4)", params![self.session_ref,key,module,pin])?;
         if self.call_dispatch(key)? != Some((module.to_owned(), pin.to_owned())) {
             return Err(rusqlite::Error::InvalidQuery);
@@ -36,7 +31,7 @@ impl Tx<'_> {
         Ok(())
     }
 
-    pub(crate) fn call_dispatch(&self, key: &str) -> rusqlite::Result<Option<(String, String)>> {
+    pub fn call_dispatch(&self, key: &str) -> rusqlite::Result<Option<(String, String)>> {
         self.tx.query_row("SELECT module_id,schema_pin FROM harness_runner_call_dispatch WHERE session_ref=?1 AND call_key=?2", params![self.session_ref,key], |row| Ok((row.get(0)?,row.get(1)?))).optional()
     }
 }

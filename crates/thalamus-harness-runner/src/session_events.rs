@@ -1,6 +1,6 @@
 //! Best-effort session notices and scope-gated retrieval of their canonical bodies.
 pub mod live;
-pub(crate) mod store;
+pub mod store;
 
 use crate::Error;
 use async_trait::async_trait;
@@ -31,8 +31,8 @@ pub struct Viewer<'a> {
 }
 const BUFFER_CAPACITY: usize = 256;
 const BUS_TIMEOUT: Duration = Duration::from_secs(3);
-pub(crate) const STEP_FINISHED: &str = "step.finished";
-pub(crate) const ROUTE_FACT: &str = "route_fact";
+pub const STEP_FINISHED: &str = "step.finished";
+pub const ROUTE_FACT: &str = "route_fact";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Notice {
@@ -45,7 +45,7 @@ pub struct Notice {
     pub scope: Option<crate::management::SessionScope>,
 }
 impl Notice {
-    pub(crate) fn fact(event_name: &str, event_key: String, body: String) -> Self {
+    pub fn fact(event_name: &str, event_key: String, body: String) -> Self {
         debug_assert!(
             event_name == ROUTE_FACT || crate::runner::send_events::sender(event_name).is_some()
         );
@@ -207,7 +207,7 @@ impl FailureReporter for TracingFailureReporter {
 }
 
 #[derive(Default)]
-struct Buffer {
+pub struct Buffer {
     notices: VecDeque<Notice>,
     // Set while stored notices wait that the memory queue doesn't hold, because it was
     // full when they arrived. Until a read of the store finds none left behind, every
@@ -239,17 +239,27 @@ pub trait Registry: Send + Sync {
     fn session_events(&self, publisher: &Arc<Publisher>);
 }
 
+/// A [`Registry`] that reports nothing: for tests that open a [`Publisher`] without the
+/// module's health report.
+#[cfg(any(test, feature = "test-support"))]
+pub struct Unreported;
+
+#[cfg(any(test, feature = "test-support"))]
+impl Registry for Unreported {
+    fn session_events(&self, _publisher: &Arc<Publisher>) {}
+}
+
 pub struct Publisher {
-    bodies: Arc<Bodies>,
-    buffer: Mutex<Buffer>,
+    pub bodies: Arc<Bodies>,
+    pub buffer: Mutex<Buffer>,
     snapshot: Snapshot,
     notify: tokio::sync::Notify,
     capacity: usize,
     failure_reporter: Arc<dyn FailureReporter>,
 }
 impl Publisher {
-    #[cfg(test)]
-    pub(crate) async fn pending_for_test(&self, count: usize) -> Vec<Notice> {
+    #[cfg(any(test, feature = "test-seams"))]
+    pub async fn pending_for_test(&self, count: usize) -> Vec<Notice> {
         loop {
             let notified = self.notify.notified();
             let notices = self
@@ -365,7 +375,7 @@ impl Publisher {
     /// queued when the module stops goes out after the next start. Storing waits on
     /// SQLite, never on the bus. Only a notice whose body the store refused lives in
     /// memory alone, where the queue's bound drops the oldest.
-    pub(crate) fn enqueue(&self, notice: Notice) {
+    pub fn enqueue(&self, notice: Notice) {
         let mut buffer = self.buffer.lock().unwrap_or_else(|p| p.into_inner());
         // Stored and queued under one lock, so the store's order of arrival and the
         // memory queue's agree.
@@ -559,12 +569,12 @@ pub struct Refusal {
     pub code: &'static str,
     pub message: String,
 }
-pub(crate) fn not_visible() -> Refusal {
+pub fn not_visible() -> Refusal {
     Refusal {
         code: "event_not_visible",
         message: "event not visible".into(),
     }
 }
 
-#[cfg(test)]
-mod tests;
+#[cfg(any(test, feature = "test-seams"))]
+pub mod tests;

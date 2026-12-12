@@ -4,7 +4,7 @@ impl Runner {
     /// Render the tools the session currently offers, not a proposed plan change's tools.
     /// Read without waiting for recovery: host setup waits for these registrations,
     /// while recovery may itself wait for host setup. Unreadable records are omitted.
-    pub(crate) fn loader_registrations(
+    pub fn loader_registrations(
         &self,
         harness: &str,
         location: Option<&str>,
@@ -23,7 +23,7 @@ impl Runner {
         };
         let mut sessions = Vec::new();
         for reference in candidates {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-seams"))]
             super::tests_sweep_cost::count("loader registration record read", 1);
             let Ok(Some(record)) = self.session(&reference) else {
                 continue;
@@ -47,10 +47,22 @@ impl Runner {
             let Ok(surface) = self.surface_on_record(&reference) else {
                 continue;
             };
-            sessions.push(crate::plugin_swap::registration(&host.id.0, &surface));
+            sessions.push(super::loader_registrations::registration(
+                &host.id.0, &surface,
+            ));
         }
         Ok(sessions)
     }
+}
+
+/// The loader registration of `session`'s tool `surface`: its tools and the names it allows.
+pub fn registration(session: &str, surface: &Value) -> Value {
+    let tools = surface["tools"].as_array().cloned().unwrap_or_default();
+    let allowed: Vec<&str> = tools
+        .iter()
+        .filter_map(|tool| tool["name"].as_str())
+        .collect();
+    json!({"session_id":session, "tools":tools, "allowed":allowed})
 }
 
 #[cfg(test)]

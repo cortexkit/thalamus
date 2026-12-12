@@ -46,7 +46,7 @@ impl SubcDoor {
         Self::with_upgrade(connection_file, nonce, Default::default())
     }
 
-    pub(crate) fn with_upgrade(
+    pub fn with_upgrade(
         connection_file: PathBuf,
         nonce: Option<&subc_os::LaunchNonce>,
         upgrade: Arc<crate::runner::daemon_upgrade::Upgrade>,
@@ -60,7 +60,7 @@ impl SubcDoor {
         }
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     pub(super) fn attested_for_test(connection_file: PathBuf) -> Self {
         Self {
             attested: true,

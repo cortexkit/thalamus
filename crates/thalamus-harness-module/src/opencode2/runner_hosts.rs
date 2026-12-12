@@ -18,7 +18,7 @@ impl receive::Host for Opencode2Host {
     async fn connect(&self) -> Result<Connected, ErrorBody> {
         self.running_client()
             .await
-            .map(|client| Connected::OpenCode(client))
+            .map(|client| Connected::OpenCode(Arc::new(ClientServer(client))))
             .ok_or_else(|| {
                 crate::agent_data::unavailable("the shared OpenCode 2 heads server is not running")
             })
@@ -30,7 +30,7 @@ impl receive::Host for Opencode2Host {
 
     async fn running_version(&self) -> Result<Option<String>, ErrorBody> {
         match self.running_client().await {
-            Some(client) => Server::version(client.as_ref()).await.map(Some),
+            Some(client) => ClientServer(client).version().await.map(Some),
             None => Ok(None),
         }
     }
@@ -44,18 +44,22 @@ impl receive::Host for Opencode2Host {
     }
 }
 
+/// The running server's client, as the move receiver asks it.
+struct ClientServer(Arc<Client>);
+
 #[async_trait::async_trait]
-impl Server for Client {
+impl Server for ClientServer {
     async fn version(&self) -> Result<String, ErrorBody> {
-        client_version(self).await.map_err(server_error)
+        client_version(&self.0).await.map_err(server_error)
     }
 
     async fn session_info(&self, native: &str) -> Result<Option<Value>, ErrorBody> {
-        self.session(native).await.map_err(server_error)
+        self.0.session(native).await.map_err(server_error)
     }
 
     async fn import(&self, body: File, len: u64) -> Result<Value, ErrorBody> {
-        self.session_import_file(body, len)
+        self.0
+            .session_import_file(body, len)
             .await
             .map_err(|error| match error {
                 thalamus_harness_opencode::http::ClientError::Gone => receive::failed(
@@ -67,7 +71,11 @@ impl Server for Client {
     }
 
     async fn remove(&self, native: &str) -> Result<(), ErrorBody> {
-        self.remove(native).await.map(|_| ()).map_err(server_error)
+        self.0
+            .remove(native)
+            .await
+            .map(|_| ())
+            .map_err(server_error)
     }
 
     async fn messages(
@@ -76,6 +84,7 @@ impl Server for Client {
         cursor: Option<&str>,
     ) -> Result<(Vec<Box<RawValue>>, Option<String>), ErrorBody> {
         let (rows, cursors) = self
+            .0
             .messages_text(native, cursor, 64)
             .await
             .map_err(server_error)?;

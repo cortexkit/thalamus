@@ -77,11 +77,7 @@ const OPERATOR_READ_OPS: &[&str] = &[
 ];
 
 impl Runner {
-    pub(super) fn unserved_method(
-        &self,
-        binding: &Binding,
-        method: &str,
-    ) -> Result<Refusal, Refusal> {
+    pub fn unserved_method(&self, binding: &Binding, method: &str) -> Result<Refusal, Refusal> {
         let session = binding.session_ref()?;
         let message = format!("{} doesn't serve {method}", binding.harness());
         if self

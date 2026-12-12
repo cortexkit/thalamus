@@ -5,7 +5,7 @@ use fusiform_protocol::{RateValue, UnitProvenance, NANO_EXPONENT};
 use serde_json::json;
 use std::{collections::BTreeMap, num::NonZeroU64, sync::Arc, time::Duration};
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 pub(crate) mod budget_pricing_tests;
 
 const TOKEN_DENOMINATOR: u64 = 1_000_000;
@@ -163,7 +163,7 @@ impl Runner {
     /// Price the predecessor captured by the spend-check transaction. Call only once
     /// the transaction and session lock have been released, with the time still left
     /// in the shared pre-send budget.
-    pub(in crate::runner) async fn price_held_step(
+    pub async fn price_held_step(
         &self,
         step: &HeldStepUsage,
         remaining: Duration,

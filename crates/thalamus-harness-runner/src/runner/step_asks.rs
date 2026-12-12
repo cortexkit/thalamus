@@ -36,7 +36,7 @@ use serde::Serialize;
 
 /// What a step's answer tells the plugin about the requests after it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub(crate) struct Asks {
+pub struct Asks {
     /// Every request of this run asks: the run has a step limit or an output limit,
     /// which are counted and enforced where a step is answered.
     pub every_step: bool,
@@ -56,7 +56,7 @@ impl Asks {
     /// From a step: why it asked the compaction provider for a view, and whether the run
     /// has a limit. No size goes in: the plugins treat an answer without `room_bytes` as
     /// having no size to check, so a request never asks because of its size.
-    pub(crate) fn of(rode: Vec<String>, every_step: bool) -> Self {
+    pub fn of(rode: Vec<String>, every_step: bool) -> Self {
         Self {
             every_step,
             rode,
@@ -66,13 +66,13 @@ impl Asks {
     }
 
     /// The same, for a plugin that is to act on it when `act`.
-    pub(crate) fn act(mut self, act: bool) -> Self {
+    pub fn act(mut self, act: bool) -> Self {
         self.act = act;
         self
     }
 
     /// The same, for a step that sent the provider a Setup when `set_up`.
-    pub(crate) fn set_up(mut self, set_up: bool) -> Self {
+    pub fn set_up(mut self, set_up: bool) -> Self {
         self.set_up = set_up;
         self
     }
@@ -86,7 +86,7 @@ impl Runner {
     /// the step finds out. Being forkable adds no reason: a fork starts from the request
     /// the plugin kept, so the head's requests need not ask the module to make that
     /// request a fork's base.
-    pub(crate) fn step_asks(&self, session_ref: &str) -> Option<&'static str> {
+    pub fn step_asks(&self, session_ref: &str) -> Option<&'static str> {
         match self.send_waits_for_a_result(session_ref) {
             Ok(true) => return Some("send"),
             Ok(false) => {}
@@ -105,7 +105,7 @@ impl Runner {
     /// `send`: a send that waits for a tool result has none to ride at a run's start.
     /// `None` when the run starts with nothing to do at its first request, which then
     /// appends the prompt to the session's last request like any other.
-    pub(crate) fn run_start_asks(&self, session_ref: &str) -> Option<&'static str> {
+    pub fn run_start_asks(&self, session_ref: &str) -> Option<&'static str> {
         match self.restart_needs_full_step(session_ref) {
             Ok(true) => return Some("resume"),
             Err(_) => return Some("unknown"),
@@ -188,7 +188,7 @@ impl Runner {
     /// first request may have gone out without asking, and a later one that asks need not
     /// follow a tool result (it can carry a message that joined the run). `false` while
     /// no run is active.
-    pub(crate) fn run_has_a_reply(&self, session_ref: &str) -> Result<bool, Refusal> {
+    pub fn run_has_a_reply(&self, session_ref: &str) -> Result<bool, Refusal> {
         let Some(session) = self.session(session_ref)? else {
             return Ok(false);
         };

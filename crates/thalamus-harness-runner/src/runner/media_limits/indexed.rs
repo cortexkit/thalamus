@@ -11,7 +11,7 @@ const MAX_HISTORY_BYTES: usize = 16 * 1024 * 1024;
 
 pub(super) struct ReadBudget {
     remaining: usize,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     largest_live_body: std::cell::Cell<usize>,
 }
 
@@ -19,7 +19,7 @@ impl ReadBudget {
     pub(super) fn new(bytes: usize) -> Self {
         Self {
             remaining: bytes,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-seams"))]
             largest_live_body: std::cell::Cell::new(0),
         }
     }
@@ -56,7 +56,7 @@ impl ReadBudget {
         Ok(value.filter(|_| fits).map(|value| MediaRow {
             value,
             _budget: self,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-seams"))]
             bytes,
         }))
     }
@@ -67,7 +67,7 @@ impl ReadBudget {
 struct MediaRow<'a> {
     value: Value,
     _budget: &'a mut ReadBudget,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     bytes: usize,
 }
 
@@ -79,7 +79,7 @@ impl MediaRow<'_> {
         locate: impl FnOnce(&Value) -> Option<(&str, Option<Content>, String)>,
     ) -> Option<Candidate<'a>> {
         let found = locate(&self.value)?;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         {
             // The stored row and one decoded attachment coexist while hashing.
             let decoded = found.1.as_ref().map_or(0, |content| content.size as usize);

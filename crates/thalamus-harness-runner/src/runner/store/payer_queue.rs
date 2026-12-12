@@ -26,10 +26,6 @@ use cortexkit_role_llm_runner::cache::{Chain, Report as CacheReport};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-#[cfg(test)]
-#[path = "payer_queue_tests.rs"]
-mod tests;
-
 /// The feed name the Pi host's rows carry.
 const PI: &str = "pi";
 /// The feed name the OpenCode 2 host's rows carry.
@@ -56,7 +52,7 @@ struct AwaitingOpenCode {
 /// to hosts in `payer.declare`: that list only declares sessions to Astrocyte. Cache facts
 /// are returned for a matched report whether or not the host is declared.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum StepCache {
+pub enum StepCache {
     /// Matching doesn't cover this step (no payer store, or a harness it doesn't match).
     Uncovered,
     /// No billing report was matched to the row.
@@ -171,7 +167,7 @@ impl Tx<'_> {
     /// Take a billing report of this session, received at `now`: a row-less kind goes out
     /// at once; a Claude Code request goes out tied to its own `request-id`; an OpenCode 2
     /// or Pi `primary` waits for its row.
-    pub(crate) fn take_billing(&self, report: &Report, now: u64) -> rusqlite::Result<()> {
+    pub fn take_billing(&self, report: &Report, now: u64) -> rusqlite::Result<()> {
         let Some((harness, session)) = self.payer_host()? else {
             tracing::debug!(target: "payer", session = %self.session_ref,
                 "a billing report names no session the payer store covers; dropped");
@@ -326,7 +322,7 @@ impl Tx<'_> {
     }
 
     /// The session's queued reports.
-    fn payer_queued(&self) -> rusqlite::Result<Vec<Queued>> {
+    pub fn payer_queued(&self) -> rusqlite::Result<Vec<Queued>> {
         let mut query = self.tx.prepare(
             "SELECT arrival, request_group, received_at_ms, harness, session, report
              FROM harness_runner_payer_report WHERE session_ref=?1",
@@ -419,7 +415,7 @@ impl Tx<'_> {
     /// OpenCode 2 and Pi steps are matched here; the gateway names Claude Code's itself.
     /// Nothing is done while the payer store isn't open. Matching is not limited to hosts
     /// in `payer.declare`.
-    pub(super) fn payer_on_step(&self, mid: &str, row: &Value) -> rusqlite::Result<StepCache> {
+    pub fn payer_on_step(&self, mid: &str, row: &Value) -> rusqlite::Result<StepCache> {
         let Some(payer) = self.payer else {
             return Ok(StepCache::Uncovered);
         };
@@ -435,7 +431,7 @@ impl Tx<'_> {
 
     /// Fork answers live on the shared server, not in runner steps. The fork reader
     /// supplies the same assistant rows and usage counts the normal step path matches.
-    pub(crate) fn payer_on_fork_rows(&self, rows: &[Value]) -> rusqlite::Result<()> {
+    pub fn payer_on_fork_rows(&self, rows: &[Value]) -> rusqlite::Result<()> {
         if self.payer_fork()?.is_none() {
             return Ok(());
         }
@@ -642,7 +638,7 @@ impl Tx<'_> {
     /// with no payer. Astrocyte's own wait for a payer row counts from the reply's
     /// finish, so a row matched then is in time. A request older than every run under
     /// way belongs to a run that has ended, and age decides for it as before.
-    pub(crate) fn payer_flush(&self, cutoff: Option<u64>) -> rusqlite::Result<()> {
+    pub fn payer_flush(&self, cutoff: Option<u64>) -> rusqlite::Result<()> {
         let under_way_since = match cutoff {
             Some(_) => self.payer_run_under_way_since()?,
             None => None,
@@ -682,7 +678,7 @@ impl Tx<'_> {
     }
 
     /// Up to `limit` outbox rows, oldest first, with their outbox positions.
-    fn payer_outbox(&self, limit: usize) -> rusqlite::Result<Vec<(i64, Row)>> {
+    pub fn payer_outbox(&self, limit: usize) -> rusqlite::Result<Vec<(i64, Row)>> {
         let mut query = self
             .tx
             .prepare("SELECT seq, row FROM harness_runner_payer_outbox ORDER BY seq LIMIT ?1")?;
@@ -712,7 +708,7 @@ impl Tx<'_> {
     /// or no longer recorded. A report whose run is still under way is not due for its
     /// age ([`Tx::payer_flush`]), so a session waiting only on such reports costs no
     /// write at each round.
-    fn payer_due(&self, cutoff: u64) -> rusqlite::Result<Vec<String>> {
+    pub fn payer_due(&self, cutoff: u64) -> rusqlite::Result<Vec<String>> {
         let mut query = self.tx.prepare(
             "SELECT DISTINCT q.session_ref FROM (
                 SELECT p.session_ref, p.received_at_ms AS at, EXISTS(
@@ -752,7 +748,7 @@ impl Tx<'_> {
 
     /// Every session record, in the form [`Payer::observe`] reads: its harness, host
     /// session, owner and whether it ended.
-    fn payer_records(&self) -> rusqlite::Result<Vec<(String, Value)>> {
+    pub fn payer_records(&self) -> rusqlite::Result<Vec<(String, Value)>> {
         let mut query = self.tx.prepare(
             "SELECT session_ref, json_extract(record,'$.harness'), json_extract(record,'$.host.native_id'),
                     json_extract(record,'$.owner'),
@@ -792,7 +788,7 @@ impl Runner {
     /// A private Pi can report a new id before the runner records its replacement
     /// handle. Keep payer attribution current for the same owner before answering open.
     #[cfg(any(unix, windows))]
-    pub(crate) fn rebind_pi_payer(
+    pub fn rebind_pi_payer(
         &self,
         reference: &str,
         key: &str,
@@ -827,7 +823,7 @@ impl Runner {
     /// Open the runner's side of the payer store: every session already recorded is
     /// declared before any of its requests goes out, and [`crate::payer::run`] starts
     /// writing the runner's decided rows.
-    pub(crate) fn enable_payer(self: &Arc<Self>, payer: Arc<Payer>) -> Result<(), Error> {
+    pub fn enable_payer(self: &Arc<Self>, payer: Arc<Payer>) -> Result<(), Error> {
         for (session_ref, record) in self.store.read("", |tx| tx.payer_records())? {
             payer.observe(&session_ref, &record);
         }
@@ -850,7 +846,7 @@ impl Runner {
     }
 
     /// The payer store, when it is open.
-    pub(crate) fn payer(&self) -> Option<Arc<Payer>> {
+    pub fn payer(&self) -> Option<Arc<Payer>> {
         self.store
             .payer
             .read()
@@ -860,7 +856,7 @@ impl Runner {
 
     /// Take a routing report of `session_ref` that is a billing report, and say whether it
     /// was one. A billing report is never handed on to routing, whatever becomes of it.
-    pub(crate) fn take_billing_report(&self, session_ref: &str, report: &Value) -> bool {
+    pub fn take_billing_report(&self, session_ref: &str, report: &Value) -> bool {
         // Every billing report taken is logged with its attempt id, also the ones that
         // write no row: when a request ends up without a payer row, these lines say
         // whether its report never arrived or arrived and was set aside.
@@ -921,7 +917,7 @@ impl Runner {
 impl Store {
     /// Write the outbox to the payer store in batches, oldest first, deleting each batch
     /// once the payer store has it. Returns how many rows were new there.
-    pub(crate) fn payer_drain(&self, payer: &Payer) -> Result<usize, Error> {
+    pub fn payer_drain(&self, payer: &Payer) -> Result<usize, Error> {
         let mut written = 0;
         loop {
             let batch = self.read("", |tx| tx.payer_outbox(crate::payer::BATCH))?;

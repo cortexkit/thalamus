@@ -15,8 +15,8 @@ use std::{
 };
 
 mod rates;
-#[cfg(test)]
-pub(super) use rates::budget_pricing_tests::PricingCatalog;
+#[cfg(any(test, feature = "test-seams"))]
+pub use rates::budget_pricing_tests::PricingCatalog;
 
 const FACT: &str = "capability.effort_change_cache";
 const PRESERVED_REASONING: &str = "capability.preserved_reasoning";
@@ -27,12 +27,12 @@ const IMAGE_EDGE_ABOVE: &str = "limit.image_long_edge_px.above_images.";
 const REQUEST_BYTES: &str = "limit.request_bytes";
 const IMAGE_BYTES: &str = "limit.image_bytes";
 const IMAGE_FORMATS: &str = "capability.image_formats";
-pub(crate) const MODULE: &str = "fusiform";
+pub const MODULE: &str = "fusiform";
 const POLL: Duration = Duration::from_secs(15 * 60);
 const READ_BUDGET: Duration = Duration::from_secs(2);
 const RETRY: Duration = Duration::from_secs(15);
 
-pub(crate) struct Catalog {
+pub struct Catalog {
     transport: Arc<dyn Transport>,
     state: Mutex<State>,
     outage: crate::remote_outage::Outage,
@@ -331,7 +331,7 @@ fn serving_route<'a>(
 }
 
 impl Catalog {
-    pub(crate) fn new(transport: Arc<dyn Transport>) -> Arc<Self> {
+    pub fn new(transport: Arc<dyn Transport>) -> Arc<Self> {
         Arc::new(Self {
             transport,
             state: Mutex::new(State::default()),
@@ -362,7 +362,7 @@ impl Catalog {
         (row.current == Some(state.revision)).then(|| row.facts.clone())
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     pub(super) async fn supports(&self, provider: &str, model: &str) -> bool {
         self.model_facts(provider, model, true).await.effort()
     }
@@ -457,7 +457,7 @@ impl Catalog {
         state.invalidate(status.map(|status| status.catalog_version));
     }
 
-    pub(crate) fn start(self: &Arc<Self>) {
+    pub fn start(self: &Arc<Self>) {
         // The catalog_changed event reader will also invalidate this cache once
         // ck-bus provisions its consumer from cortexkit-bus-naming's EVENT_CONSUMERS.
         // Until then, status is the only way to learn that a cached answer changed.
@@ -481,7 +481,7 @@ fn tool_call_body(name: &str, arguments: Value) -> Vec<u8> {
 }
 
 impl Runner {
-    pub(crate) fn set_effort_catalog(&self, catalog: Arc<Catalog>) {
+    pub fn set_effort_catalog(&self, catalog: Arc<Catalog>) {
         let _ = self.effort_catalog.set(catalog);
     }
 
@@ -675,7 +675,7 @@ impl Runner {
     /// request path must hold the request-level effort steady for the cache (Claude
     /// Code's gateway) reads it per request. False with no live run, no fact, or a store
     /// that can't be read: the request then goes out as the host wrote it.
-    pub(crate) fn run_keeps_cache_on_effort(&self, session_ref: &str) -> bool {
+    pub fn run_keeps_cache_on_effort(&self, session_ref: &str) -> bool {
         let Ok(Some(session)) = self.session(session_ref) else {
             return false;
         };
@@ -783,5 +783,5 @@ impl Runner {
     }
 }
 
-#[cfg(test)]
-pub(super) mod tests;
+#[cfg(any(test, feature = "test-seams"))]
+pub mod tests;

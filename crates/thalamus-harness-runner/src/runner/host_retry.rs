@@ -1,4 +1,4 @@
-use super::Runner;
+pub use super::Runner;
 use crate::routing::AccountPause;
 use cortexkit_role_llm_runner::{
     awaits::{AwaitParty, RunAwaits},
@@ -6,29 +6,28 @@ use cortexkit_role_llm_runner::{
 };
 use std::collections::BTreeMap;
 
-#[cfg(test)]
-pub(crate) mod tests;
-
+#[cfg(any(test, feature = "test-seams"))]
+pub mod tests;
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) struct RetryScheduled {
+pub struct RetryScheduled {
     pub when: RetryTime,
     pub attempt: u32,
     pub reason: RunReason,
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub(crate) enum RetryTime {
+pub enum RetryTime {
     At(u64),
     After(u64),
 }
 
-pub(crate) enum RetryEvent {
+pub enum RetryEvent {
     Scheduled(RetryScheduled),
     Cleared,
 }
 
 impl RetryScheduled {
-    pub(crate) fn reason(status: Option<u64>, category: Option<&str>) -> RunReason {
+    pub fn reason(status: Option<u64>, category: Option<&str>) -> RunReason {
         match (status, category) {
             (Some(429), _) => RunReason::RateLimited,
             (Some(503 | 529), _) => RunReason::ServerBusy,
@@ -81,7 +80,7 @@ impl WaitSources {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 #[test]
 fn overdue_host_retry_stays_visible_without_a_next_time() {
     let sources = WaitSources {
@@ -103,7 +102,7 @@ fn overdue_host_retry_stays_visible_without_a_next_time() {
 }
 
 impl Runner {
-    pub(crate) fn observe_retry(&self, session: &str, event: RetryEvent) {
+    pub fn observe_retry(&self, session: &str, event: RetryEvent) {
         match event {
             RetryEvent::Scheduled(retry) => self.host_retry_scheduled(session, retry),
             RetryEvent::Cleared => self.host_retry_cleared(session),
@@ -126,7 +125,7 @@ impl Runner {
         });
     }
 
-    pub(crate) fn host_retry_scheduled(&self, session: &str, retry: RetryScheduled) {
+    pub fn host_retry_scheduled(&self, session: &str, retry: RetryScheduled) {
         let mut waits = self.run_waits.lock().unwrap_or_else(|p| p.into_inner());
         // Check the run while holding the same lock used to clear waits after its end
         // commits. A late host event cannot put a wait back on a finished run.
@@ -142,7 +141,7 @@ impl Runner {
     /// runs one model step at a time per session, so its next step is the retry itself,
     /// whichever reply it writes into. (OpenCode retries a step that already stored output
     /// under a new assistant message.)
-    pub(crate) fn host_retry_cleared(&self, session: &str) {
+    pub fn host_retry_cleared(&self, session: &str) {
         let mut waits = self.run_waits.lock().unwrap_or_else(|p| p.into_inner());
         let retrying: Vec<String> = waits.get(session).map_or_else(Vec::new, |runs| {
             runs.iter()

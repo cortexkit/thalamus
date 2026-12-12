@@ -15,7 +15,7 @@ pub(super) struct Pi;
 
 /// `at` (milliseconds since the Unix epoch) as the UTC time Pi writes on its journal
 /// entries (`2026-11-04T10:15:41.765Z`), for an entry the runner builds in Pi's shape.
-pub(crate) fn timestamp(at: u64) -> String {
+pub fn timestamp(at: u64) -> String {
     let (days, ms) = (at / 86_400_000, at % 86_400_000);
     // Civil date from days since 1970-01-01 (Howard Hinnant's days_from_civil, inverted).
     let z = days + 719_468;
@@ -81,7 +81,7 @@ impl EntryCodec for Pi {
     }
 
     fn decode<'a>(&self, value: &'a Value) -> DecodedEntry<'a> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         super::DECODES.set(super::DECODES.get() + 1);
         // The stored role is the one the model sees, so run tracking finds a run's
         // prompt whether Pi stored it as a user message or as an extension message.

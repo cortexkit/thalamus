@@ -4,7 +4,7 @@ use crate::{
     sqlite_integer::sql_i64,
 };
 
-pub(crate) struct Translation<'a> {
+pub struct Translation<'a> {
     pub destination: &'a str,
     pub harness: &'a str,
     pub session: &'a str,
@@ -20,7 +20,7 @@ pub(crate) struct Translation<'a> {
 /// Stage the destination's empty line and immutable move seed, in the same pending
 /// snapshot format used by a cross-computer move. Normal destination intake indexes
 /// the imported history; no source index digests travel with it.
-pub(crate) fn stage_translation(tx: &Transaction<'_>, seed: Translation<'_>) -> Result<(), Error> {
+pub fn stage_translation(tx: &Transaction<'_>, seed: Translation<'_>) -> Result<(), Error> {
     let mut snapshot = Snapshot {
         version: TRANSLATED_SEED_VERSION,
         session_ref: seed.destination.into(),
@@ -45,7 +45,7 @@ pub(crate) fn stage_translation(tx: &Transaction<'_>, seed: Translation<'_>) -> 
 /// Stage an empty runner line for an imported chat. The runner holds none of its history
 /// yet: the host's message intake indexes the installed messages the way it indexes any
 /// chat's new messages, when the host first reports them.
-pub(crate) fn stage_import(
+pub fn stage_import(
     tx: &Transaction<'_>,
     destination: &str,
     harness: &str,
@@ -99,7 +99,7 @@ pub(crate) fn stage_import(
     apply(tx, &serde_json::to_vec(&snapshot)?)
 }
 
-pub(crate) fn stage_moved_view(
+pub fn stage_moved_view(
     tx: &Transaction<'_>,
     destination: &str,
     waiting: crate::moved_view::Waiting,

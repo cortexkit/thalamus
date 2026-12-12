@@ -8,11 +8,11 @@ use std::{path::Path, sync::Arc};
 use thalamus_harness::high_water::{exists, RECEIPT_OUTBOX, SESSION_EVENT};
 use thalamus_high_water::{HighWater, Scrub, LINEAGES};
 
-pub(crate) mod runner_state;
+pub mod runner_state;
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 type Registered = (std::sync::Weak<SqliteStore>, std::sync::Weak<HighWater>);
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 static TEST_HANDLES: std::sync::Mutex<Vec<Registered>> = std::sync::Mutex::new(Vec::new());
 
 /// Counts event batches, not public WAL positions. Subscriber history can change
@@ -143,7 +143,7 @@ fn repair(tx: &Transaction<'_>, scrub: &Scrub) -> rusqlite::Result<()> {
 }
 
 pub fn open(store: Arc<SqliteStore>, path: &Path) -> Result<Arc<HighWater>, crate::Error> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     let registered = Arc::downgrade(&store);
     let handle = thalamus_high_water::check(
         &store,
@@ -153,7 +153,7 @@ pub fn open(store: Arc<SqliteStore>, path: &Path) -> Result<Arc<HighWater>, crat
     if handle.report().is_warning() {
         tracing::warn!(target: "high_water", path = %path.display(), report = ?handle.report(), "store high-water repaired or anomalous");
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     {
         // Startup already opened this handle. Fixtures must share it rather than
         // create competing in-memory reservations for the same sidecar.
@@ -174,7 +174,7 @@ impl RunnerStateLost for Transition<'_> {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 pub fn test_handle(store: &Arc<SqliteStore>) -> Arc<HighWater> {
     let mut handles = TEST_HANDLES.lock().unwrap_or_else(|p| p.into_inner());
     handles.retain(|(s, h)| s.strong_count() > 0 && h.strong_count() > 0);

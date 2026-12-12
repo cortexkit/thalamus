@@ -219,7 +219,7 @@ mod tests {
     async fn a_committed_run_start_reaches_the_publisher() {
         let f = fixture();
         let publisher =
-            Publisher::open(f.store.clone(), &crate::health::Health::default()).unwrap();
+            Publisher::open(f.store.clone(), &crate::session_events::Unreported).unwrap();
         f.runner.set_step_publisher(publisher.clone());
         f.call(
             &owner(),

@@ -7,7 +7,7 @@ pub const MARK: char = '\u{E000}';
 /// message's first text (its string content, or its first text part) loses a mark at its
 /// start. Every other entry, and every other text, is left as it is. Answers whether the
 /// entry changed.
-pub(crate) fn unmark_entry(entry: &mut Value) -> bool {
+pub fn unmark_entry(entry: &mut Value) -> bool {
     if entry["type"] != "message" || entry["message"]["role"] != "user" {
         return false;
     }
@@ -36,7 +36,7 @@ pub(crate) fn unmark_entry(entry: &mut Value) -> bool {
 /// on a line of its own (`[Image: original WxH, displayed at ...]`, `[Image converted from
 /// ...]`, `[Image omitted: ...]`; `AgentSession._normalizePromptImages` in
 /// pi-coding-agent 1.6.0, for prompts and for queued messages alike).
-pub(crate) fn stored_as(stored: &str, given: &str) -> bool {
+pub fn stored_as(stored: &str, given: &str) -> bool {
     stored == given
         || stored
             .strip_prefix(given)
@@ -57,10 +57,7 @@ pub(crate) fn stored_as(stored: &str, given: &str) -> bool {
 /// sender's words end: a sender's own last paragraph can look like a note, and only what
 /// Pi added after the sent text is taken off. A message whose delivery can't be found is
 /// shown as stored. `None` when the entry has nothing to take off.
-pub(crate) fn without_image_notes(
-    entry: &Value,
-    sent: impl FnOnce() -> Option<String>,
-) -> Option<Value> {
+pub fn without_image_notes(entry: &Value, sent: impl FnOnce() -> Option<String>) -> Option<Value> {
     if entry["type"] != "message" || entry["message"]["role"] != "user" {
         return None;
     }
@@ -85,7 +82,7 @@ pub(crate) fn without_image_notes(
     None
 }
 
-pub(crate) fn tool_position(
+pub fn tool_position(
     mid: &str,
     call: &str,
     row: &Value,
@@ -112,7 +109,7 @@ pub(crate) fn tool_position(
     )
 }
 
-pub(crate) fn empty_abort(entry: &Value) -> bool {
+pub fn empty_abort(entry: &Value) -> bool {
     let message = &entry["message"];
     message["role"] == "assistant"
         && message["stopReason"] == "aborted"

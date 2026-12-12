@@ -26,7 +26,7 @@ pub(in crate::runner) struct Tasks {
 pub(super) struct Flight {
     pub call_key: String,
     answer: watch::Sender<Option<Answer>>,
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     abort: Mutex<Option<tokio::task::AbortHandle>>,
 }
 
@@ -82,7 +82,7 @@ impl Tasks {
         let flight = Arc::new(Flight {
             call_key,
             answer: watch::channel(None).0,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-seams"))]
             abort: Mutex::new(None),
         });
         let key = (session.into(), invocation.into());
@@ -145,11 +145,11 @@ impl Tasks {
 
 impl Flight {
     pub(super) fn track(&self, task: &tokio::task::JoinHandle<()>) {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         {
             *self.abort.lock().unwrap_or_else(|p| p.into_inner()) = Some(task.abort_handle());
         }
-        #[cfg(not(test))]
+        #[cfg(not(any(test, feature = "test-seams")))]
         let _ = task;
     }
 

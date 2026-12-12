@@ -11,12 +11,12 @@ use thalamus_harness::session_events::SessionRef;
 #[cfg(test)]
 mod tests;
 
-pub(crate) const OPERATION: &str = "session.retention_apply";
-pub(crate) const MAX_SESSIONS: usize = 500;
+pub const OPERATION: &str = "session.retention_apply";
+pub const MAX_SESSIONS: usize = 500;
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Request {
+pub struct Request {
     pub owner: Principal,
     pub policy: Value,
     pub sessions: Vec<SessionRef>,
@@ -25,12 +25,12 @@ pub(crate) struct Request {
 }
 
 #[derive(Serialize, Deserialize)]
-pub(crate) struct Reply {
+pub struct Reply {
     pub sessions: Vec<SessionOutcome>,
 }
 
 #[derive(Serialize, Deserialize)]
-pub(crate) struct SessionOutcome {
+pub struct SessionOutcome {
     pub session_ref: SessionRef,
     #[serde(flatten)]
     pub outcome: Outcome,
@@ -38,14 +38,14 @@ pub(crate) struct SessionOutcome {
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "outcome", rename_all = "snake_case")]
-pub(crate) enum Outcome {
+pub enum Outcome {
     Applied,
     Skipped { reason: SkipReason },
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub(crate) enum SkipReason {
+pub enum SkipReason {
     NotFound,
     Expired,
     OwnerMismatch,
@@ -55,11 +55,11 @@ pub(crate) enum SkipReason {
     Busy,
 }
 
-pub(crate) fn is_request(body: &[u8]) -> bool {
+pub fn is_request(body: &[u8]) -> bool {
     serde_json::from_slice::<Value>(body).is_ok_and(|body| body["method"] == OPERATION)
 }
 
-pub(crate) fn decode(body: &[u8]) -> Result<Request, Refusal> {
+pub fn decode(body: &[u8]) -> Result<Request, Refusal> {
     #[derive(Deserialize)]
     struct Body {
         params: Request,
@@ -70,7 +70,7 @@ pub(crate) fn decode(body: &[u8]) -> Result<Request, Refusal> {
 }
 
 impl Runner {
-    pub(crate) async fn apply_retention(&self, request: Request) -> Result<Reply, Refusal> {
+    pub async fn apply_retention(&self, request: Request) -> Result<Reply, Refusal> {
         if request.sessions.len() > MAX_SESSIONS {
             return Err(Refusal::invalid("sessions"));
         }

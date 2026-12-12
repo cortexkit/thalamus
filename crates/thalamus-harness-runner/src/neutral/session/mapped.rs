@@ -217,14 +217,14 @@ pub struct MappedWindows {
     limits: (usize, usize),
     /// Set by tests that compare requests built without kept entries with requests built
     /// from kept entries.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     fresh: std::sync::atomic::AtomicBool,
     /// How many rows were mapped, for tests that check what is reused.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     maps: std::sync::atomic::AtomicUsize,
     /// How many kept rows were compared whole with a row read now, for tests that check
     /// that a shared row is known by its pointer.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     compares: std::sync::atomic::AtomicUsize,
 }
 
@@ -240,29 +240,29 @@ impl MappedWindows {
         Self {
             kept: Mutex::default(),
             limits: (session, total),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-seams"))]
             fresh: std::sync::atomic::AtomicBool::new(false),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-seams"))]
             maps: std::sync::atomic::AtomicUsize::new(0),
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-seams"))]
             compares: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
     /// Whether entries are kept and reused. Only tests that build requests afresh, to
     /// compare them with requests built from kept entries, turn it off.
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-seams")))]
     pub fn enabled(&self) -> bool {
         true
     }
 
     /// [`Self::enabled`] in a test build, where [`Self::set_fresh`] can turn it off.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     pub fn enabled(&self) -> bool {
         !self.fresh.load(std::sync::atomic::Ordering::SeqCst)
     }
 
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     pub fn set_fresh(&self, fresh: bool) {
         self.fresh.store(fresh, std::sync::atomic::Ordering::SeqCst);
     }
@@ -377,7 +377,7 @@ impl MappedWindows {
                     })
                 }
                 None => {
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "test-seams"))]
                     self.maps.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     let mut entry = map(index, row, ordinal)?;
                     number(next, entry.as_mut());
@@ -456,27 +456,27 @@ impl MappedWindows {
 
     /// Whether kept row `kept` is the row `now` read now, compared whole.
     fn compared(&self, kept: &Value, now: &Value) -> bool {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         self.compares
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         kept == now
     }
 
     /// How many kept rows were compared whole since the module started.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     pub fn compares(&self) -> usize {
         self.compares.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// How many rows were mapped since the module started, kept or not.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     pub fn maps(&self) -> usize {
         self.maps.load(std::sync::atomic::Ordering::SeqCst)
     }
 
     /// How much all sessions' kept windows take, by [`approximate_bytes`], and how many
     /// sessions keep one.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     pub fn kept(&self) -> (usize, usize) {
         let kept = self.kept.lock().unwrap_or_else(|p| p.into_inner());
         (kept.bytes, kept.windows.len())
@@ -513,7 +513,7 @@ pub fn approximate_bytes(value: &Value) -> usize {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 #[test]
 fn host_parts_changes_invalidate_kept_entry_inputs_even_when_not_compaction_marks() {
     use cortexkit_role_llm_runner::read::HostPart;

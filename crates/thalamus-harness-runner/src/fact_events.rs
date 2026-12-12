@@ -13,10 +13,10 @@ use std::time::Duration;
 
 const NAMESPACE: &str = "harness_fact_events";
 const VERSION: u32 = 1;
-const PENDING_CAP: u64 = 50_000;
+pub const PENDING_CAP: u64 = 50_000;
 const BATCH_SIZE: usize = 64;
-const HOUR_MS: u64 = 60 * 60 * 1_000;
-const PUBLISHED_RETENTION_MS: u64 = 24 * HOUR_MS;
+pub const HOUR_MS: u64 = 60 * 60 * 1_000;
+pub const PUBLISHED_RETENTION_MS: u64 = 24 * HOUR_MS;
 const MIGRATIONS: &[Migration] = &[Migration {
     version: VERSION,
     statements: "CREATE TABLE harness_fact_outbox (
@@ -43,7 +43,7 @@ pub(crate) fn enable_payer(store: &SqliteStore) -> Result<(), crate::Error> {
     Ok(())
 }
 
-pub(crate) fn send_kinds(store: &SqliteStore) -> Result<Vec<String>, crate::Error> {
+pub fn send_kinds(store: &SqliteStore) -> Result<Vec<String>, crate::Error> {
     Ok(store.with_read(|conn| {
         let mut stmt = conn.prepare(
             "SELECT event_name FROM harness_fact_metrics WHERE event_name LIKE 'send_state.%'
@@ -54,51 +54,7 @@ pub(crate) fn send_kinds(store: &SqliteStore) -> Result<Vec<String>, crate::Erro
     })?)
 }
 
-pub(crate) fn start_send_publishers(
-    store: Arc<SqliteStore>,
-    bus: Arc<dyn Bus>,
-    health: &Arc<crate::health::Health>,
-) {
-    let health = Arc::downgrade(health);
-    tokio::spawn(async move {
-        let mut started = std::collections::BTreeSet::new();
-        loop {
-            let Some(health) = health.upgrade() else {
-                break;
-            };
-            let read_store = store.clone();
-            let kinds = tokio::task::spawn_blocking(move || send_kinds(&read_store)).await;
-            match kinds {
-                Ok(Ok(kinds)) => {
-                    for kind in kinds {
-                        if started.contains(&kind) {
-                            continue;
-                        }
-                        match Publisher::open(store.clone(), &kind) {
-                            Ok(publisher) => {
-                                // Discover committed kinds, not readers. A sender without a
-                                // bus consumer retries independently of every other stream.
-                                publisher.start(bus.clone());
-                                health.fact_events(publisher);
-                                started.insert(kind);
-                            }
-                            Err(error) => {
-                                tracing::warn!(target: "fact_events", %kind, %error, "send-state publisher unavailable")
-                            }
-                        }
-                    }
-                }
-                result => {
-                    tracing::warn!(target: "fact_events", ?result, "send-state discovery unavailable")
-                }
-            }
-            drop(health);
-            tokio::time::sleep(Duration::from_secs(1)).await;
-        }
-    });
-}
-
-pub(crate) fn queue(tx: &Transaction<'_>, notice: &Notice) -> rusqlite::Result<()> {
+pub fn queue(tx: &Transaction<'_>, notice: &Notice) -> rusqlite::Result<()> {
     let inserted = tx.execute(
         "INSERT OR IGNORE INTO harness_fact_outbox(event_name,event_id,body) VALUES (?1,?2,?3)",
         params![notice.event_name, notice.event_key, notice.body],
@@ -135,7 +91,7 @@ pub(crate) fn queue(tx: &Transaction<'_>, notice: &Notice) -> rusqlite::Result<(
     Ok(())
 }
 
-fn warn_dropped(store: &SqliteStore, kind: &str, now_ms: u64) -> Result<bool, crate::Error> {
+pub fn warn_dropped(store: &SqliteStore, kind: &str, now_ms: u64) -> Result<bool, crate::Error> {
     let due = store
         .with_read(|conn| {
             conn.query_row(
@@ -162,7 +118,7 @@ fn warn_dropped(store: &SqliteStore, kind: &str, now_ms: u64) -> Result<bool, cr
     Ok(dropped.is_some())
 }
 
-pub(crate) fn skipped(tx: &Transaction<'_>, kind: &str, reason: &str) -> rusqlite::Result<()> {
+pub fn skipped(tx: &Transaction<'_>, kind: &str, reason: &str) -> rusqlite::Result<()> {
     tx.execute(
         "INSERT INTO harness_fact_skipped(event_name,reason,count) VALUES (?1,?2,1)
         ON CONFLICT(event_name,reason) DO UPDATE SET count=count+1",
@@ -171,14 +127,14 @@ pub(crate) fn skipped(tx: &Transaction<'_>, kind: &str, reason: &str) -> rusqlit
     Ok(())
 }
 
-struct SkipWarning {
+pub struct SkipWarning {
     count: u64,
     at_ms: u64,
 }
 
 type SkipWarnings = Mutex<BTreeMap<String, SkipWarning>>;
 
-fn warn_skipped(
+pub fn warn_skipped(
     store: &SqliteStore,
     kind: &str,
     warnings: &SkipWarnings,
@@ -223,7 +179,7 @@ fn warn_skipped(
 /// anthropic-ratelimit-unified-{5h,7d}-{utilization,reset} as decimals; the prefix
 /// allowlist also permits future decimal rate-limit readings. The direct call keeps
 /// every header, and all other fact members (including upstream_origin) stay intact.
-pub(crate) fn route(
+pub fn route(
     tx: &Transaction<'_>,
     event_id: &str,
     op: &str,
@@ -266,27 +222,27 @@ fn header_value(value: &str) -> bool {
         && value.bytes().all(|b| b.is_ascii_digit() || b == b'.')
 }
 
-pub(crate) struct Publisher {
+pub struct Publisher {
     store: Arc<SqliteStore>,
     kind: Arc<str>,
     failures: AtomicU64,
     published: AtomicU64,
     running: Arc<AtomicBool>,
-    last_prune_ms: AtomicU64,
+    pub last_prune_ms: AtomicU64,
     failed_event: Mutex<Option<String>>,
-    skip_warnings: Arc<SkipWarnings>,
+    pub skip_warnings: Arc<SkipWarnings>,
     changed: tokio::sync::watch::Sender<()>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum Delivery {
+pub enum Delivery {
     Acknowledged,
     Pending,
     Unavailable,
 }
 
 impl Publisher {
-    pub(crate) fn open(store: Arc<SqliteStore>, kind: &str) -> Result<Arc<Self>, crate::Error> {
+    pub fn open(store: Arc<SqliteStore>, kind: &str) -> Result<Arc<Self>, crate::Error> {
         crate::store_schema::migrate_main(&store)?;
         Ok(Arc::new(Self {
             store,
@@ -301,7 +257,7 @@ impl Publisher {
         }))
     }
 
-    pub(crate) fn start(self: &Arc<Self>, bus: Arc<dyn Bus>) {
+    pub fn start(self: &Arc<Self>, bus: Arc<dyn Bus>) {
         if self.running.swap(true, Ordering::SeqCst) {
             return;
         }
@@ -342,7 +298,7 @@ impl Publisher {
 
     /// Only a persisted bus acknowledgement permits routing to discard its durable
     /// direct row. Missing, rejected or stopped stream copies must use RPC instead.
-    pub(crate) fn delivery(&self, event_id: &str) -> Result<Delivery, crate::Error> {
+    pub fn delivery(&self, event_id: &str) -> Result<Delivery, crate::Error> {
         let published = self.store.with_read(|conn| {
             conn.query_row(
                 "SELECT published FROM harness_fact_outbox WHERE event_name=?1 AND event_id=?2",
@@ -372,13 +328,13 @@ impl Publisher {
         self.changed.subscribe()
     }
 
-    #[cfg(test)]
-    pub(crate) fn set_running_for_test(&self, running: bool) {
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn set_running_for_test(&self, running: bool) {
         self.running.store(running, Ordering::SeqCst);
         self.changed.send_replace(());
     }
 
-    async fn prune(&self, now_ms: u64) -> Result<(), crate::Error> {
+    pub async fn prune(&self, now_ms: u64) -> Result<(), crate::Error> {
         if now_ms.saturating_sub(self.last_prune_ms.load(Ordering::Relaxed)) < HOUR_MS {
             return Ok(());
         }
@@ -455,7 +411,7 @@ impl Publisher {
         Ok((count, failed))
     }
 
-    pub(crate) async fn flush_batch(&self, bus: &dyn Bus) -> bool {
+    pub async fn flush_batch(&self, bus: &dyn Bus) -> bool {
         match self.deliver(bus).await {
             Ok((sent, failed)) => {
                 if failed {
@@ -475,7 +431,7 @@ impl Publisher {
         tracing::warn!(target: "fact_events", kind=%self.kind, reason="publish_failed", "unacknowledged facts remain queued");
     }
 
-    pub(crate) fn snapshot(&self) -> Value {
+    pub fn snapshot(&self) -> Value {
         let counts = self
             .store
             .with_read(|conn| {
@@ -502,10 +458,7 @@ impl Publisher {
             "failures":self.failures.load(Ordering::Relaxed),"call_only":skipped})
     }
 
-    pub(crate) fn kind(&self) -> &str {
+    pub fn kind(&self) -> &str {
         &self.kind
     }
 }
-
-#[cfg(test)]
-mod tests;

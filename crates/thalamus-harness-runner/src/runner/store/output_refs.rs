@@ -86,7 +86,7 @@ impl Tx<'_> {
     }
 
     /// Whether message `mid` still owes reference work.
-    pub(crate) fn owes_output_refs_for(&self, mid: &str) -> rusqlite::Result<bool> {
+    pub fn owes_output_refs_for(&self, mid: &str) -> rusqlite::Result<bool> {
         self.tx.query_row("SELECT EXISTS(SELECT 1 FROM harness_runner_output_ref_request WHERE session_ref=?1 AND mid=?2)",
             params![self.session_ref, mid], |row| row.get(0))
     }
@@ -166,7 +166,7 @@ impl Tx<'_> {
             params![self.session_ref, set_id], |row| decode(&row.get::<_, String>(0)?)).optional()
     }
 
-    pub(crate) fn output_ref_descriptors(&self, mid: &str) -> rusqlite::Result<Vec<Descriptor>> {
+    pub fn output_ref_descriptors(&self, mid: &str) -> rusqlite::Result<Vec<Descriptor>> {
         let mut query = self.tx.prepare("SELECT descriptor FROM harness_runner_output_ref_set WHERE session_ref=?1 AND mid=?2 ORDER BY call_key")?;
         let values = query
             .query_map(params![self.session_ref, mid], |row| {

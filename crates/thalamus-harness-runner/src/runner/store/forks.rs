@@ -74,11 +74,7 @@ impl Tx<'_> {
 
     /// The head's assistant row records the model and variant of its request. Find
     /// only its id at or before `at`, without reading any message body.
-    pub(crate) fn fork_request_mid(
-        &self,
-        lineage: &str,
-        at: &str,
-    ) -> rusqlite::Result<Option<String>> {
+    pub fn fork_request_mid(&self, lineage: &str, at: &str) -> rusqlite::Result<Option<String>> {
         let Some(ordinal) = self.entry_ordinal(lineage, at)? else {
             return Ok(None);
         };
@@ -120,7 +116,7 @@ impl Tx<'_> {
     }
 
     /// Fork `fork_id`'s record, whichever head it belongs to.
-    pub(crate) fn fork<T: DeserializeOwned>(&self, fork_id: &str) -> rusqlite::Result<Option<T>> {
+    pub fn fork<T: DeserializeOwned>(&self, fork_id: &str) -> rusqlite::Result<Option<T>> {
         self.tx
             .query_row(
                 "SELECT record FROM harness_runner_fork WHERE fork_id=?1",
@@ -134,7 +130,7 @@ impl Tx<'_> {
 
     /// Write fork `fork_id`'s record. On insertion, associate it with this transaction's
     /// session and the child `child`; updates leave that association unchanged.
-    pub(crate) fn put_fork<T: Serialize>(
+    pub fn put_fork<T: Serialize>(
         &self,
         fork_id: &str,
         child: &str,
@@ -149,7 +145,7 @@ impl Tx<'_> {
     }
 
     /// Every fork of this transaction's session.
-    pub(crate) fn session_forks<T: DeserializeOwned>(&self) -> rusqlite::Result<Vec<T>> {
+    pub fn session_forks<T: DeserializeOwned>(&self) -> rusqlite::Result<Vec<T>> {
         self.tx
             .prepare(
                 "SELECT record FROM harness_runner_fork WHERE session_ref=?1 ORDER BY fork_id",
@@ -184,7 +180,7 @@ impl Tx<'_> {
     }
 
     /// The record of question `ask_id` on fork `fork_id`.
-    pub(crate) fn fork_ask<T: DeserializeOwned>(
+    pub fn fork_ask<T: DeserializeOwned>(
         &self,
         fork_id: &str,
         ask_id: &str,
@@ -201,7 +197,7 @@ impl Tx<'_> {
     }
 
     /// Write the record of question `ask_id` on fork `fork_id`.
-    pub(crate) fn put_fork_ask<T: Serialize>(
+    pub fn put_fork_ask<T: Serialize>(
         &self,
         fork_id: &str,
         ask_id: &str,
@@ -236,7 +232,7 @@ impl Tx<'_> {
     }
 
     /// Every question asked on fork `fork_id`, as `(ask_id, record)`.
-    pub(crate) fn fork_asks<T: DeserializeOwned>(
+    pub fn fork_asks<T: DeserializeOwned>(
         &self,
         fork_id: &str,
     ) -> rusqlite::Result<Vec<(String, T)>> {
@@ -268,7 +264,7 @@ impl Tx<'_> {
 
     /// Record the principals this transaction's session's newest accepted plan lets
     /// prepare forks.
-    pub(crate) fn put_fork_callers(&self, callers: &[String]) -> rusqlite::Result<()> {
+    pub fn put_fork_callers(&self, callers: &[String]) -> rusqlite::Result<()> {
         self.tx.execute(
             "INSERT INTO harness_runner_fork_callers(session_ref,callers) VALUES (?1,?2) \
              ON CONFLICT(session_ref) DO UPDATE SET callers=excluded.callers",

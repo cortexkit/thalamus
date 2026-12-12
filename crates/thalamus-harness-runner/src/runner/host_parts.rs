@@ -35,7 +35,7 @@ impl Runner {
     /// projection keys it `0`. The compaction contract names the same part by its stored
     /// key and only marks the fixed continuations, not every synthetic text part.
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn host_parts_of(
+    pub fn host_parts_of(
         &self,
         session_ref: &str,
         session: &SessionRecord,
@@ -92,8 +92,8 @@ pub(super) fn tag_read_host(entry: &Value, key: &str) -> Option<Option<String>> 
         .map(|fact| fact["host_code"].as_str().map(str::to_owned))
 }
 
-#[cfg(test)]
-pub(super) fn record_host_text_samples(host: &str, read: &Value, row: &Value, tag: &Value) {
+#[cfg(any(test, feature = "test-seams"))]
+pub fn record_host_text_samples(host: &str, read: &Value, row: &Value, tag: &Value) {
     let Some(path) = std::env::var_os("THALAMUS_HOST_TEXT_SAMPLE_DIR") else {
         return;
     };

@@ -8,13 +8,13 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
-pub(crate) fn digest(value: &Value) -> String {
+pub fn digest(value: &Value) -> String {
     format!("{:x}", Sha256::digest(value.to_string().as_bytes()))
 }
 
 /// One entry for [`Tx::append_transcript`] or [`Tx::put_transcript`] to store.
 #[derive(Clone, Copy)]
-pub(crate) struct NewEntry<'a> {
+pub struct NewEntry<'a> {
     pub raw: &'a str,
     pub written_at: u64,
     pub run_id: Option<&'a str>,
@@ -230,8 +230,8 @@ impl Tx<'_> {
 
     /// Append entries after the lineage's existing entries, without loading those
     /// entries. Returns the first new entry's ordinal.
-    #[cfg(test)]
-    pub(crate) fn append_transcript(
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn append_transcript(
         &self,
         session: &SessionRecord,
         entries: &[NewEntry<'_>],

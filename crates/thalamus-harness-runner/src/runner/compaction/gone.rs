@@ -16,7 +16,7 @@ use crate::neutral::views::{self, Views, WindowBase};
 impl Runner {
     /// Record a host's same-id rewrite at the corresponding compaction ordinal. A
     /// runner-only entry can be on the physical line but never counts for the provider.
-    pub(crate) async fn record_transcript_change(&self, session_ref: &str, from: u64) {
+    pub async fn record_transcript_change(&self, session_ref: &str, from: u64) {
         if let Err(error) = self.owe_transcript_change(session_ref, from).await {
             tracing::warn!(target: "compaction", session = %session_ref, %error.message,
                 "the compaction notice could not record the host's transcript edit");

@@ -10,7 +10,7 @@
 //! the harness's own bookkeeping can't change a message's served bytes.
 use super::super::promote::{PromotionEvidence, SteerReply};
 use serde::{Deserialize, Serialize};
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 use serde_json::json;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -18,17 +18,17 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 static BLOCKED_HISTORY: std::sync::LazyLock<Mutex<HashMap<String, usize>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// A test can forbid module-side host history reads for one native session.
-#[cfg(test)]
-pub(crate) struct HistoryReadGuard(String);
+#[cfg(any(test, feature = "test-seams"))]
+pub struct HistoryReadGuard(String);
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 impl HistoryReadGuard {
-    pub(crate) fn arm(native: &str) -> Self {
+    pub fn arm(native: &str) -> Self {
         assert!(BLOCKED_HISTORY
             .lock()
             .unwrap()
@@ -38,7 +38,7 @@ impl HistoryReadGuard {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 impl Drop for HistoryReadGuard {
     fn drop(&mut self) {
         let attempted = BLOCKED_HISTORY.lock().unwrap().remove(&self.0).unwrap();
@@ -52,8 +52,8 @@ impl Drop for HistoryReadGuard {
     }
 }
 
-#[cfg(test)]
-pub(crate) fn check_history_read(native: &str) -> Result<(), String> {
+#[cfg(any(test, feature = "test-seams"))]
+pub fn check_history_read(native: &str) -> Result<(), String> {
     if let Some(attempted) = BLOCKED_HISTORY.lock().unwrap().get_mut(native) {
         *attempted += 1;
         return Err(format!("test forbids a host history read for {native}"));
@@ -90,7 +90,7 @@ impl ContentLocator {
 
     /// Which of its host's servers holds the session, for a host that runs more than
     /// one. `None` for a host with a single server.
-    pub(crate) fn server(&self) -> Option<&str> {
+    pub fn server(&self) -> Option<&str> {
         match self {
             Self::Opencode2 { server, .. } => Some(server),
             _ => None,
@@ -99,7 +99,7 @@ impl ContentLocator {
 }
 
 impl crate::runner::Runner {
-    pub(crate) fn recorded_content_locator(
+    pub fn recorded_content_locator(
         &self,
         reference: &str,
     ) -> Result<Option<ContentLocator>, crate::Error> {
@@ -108,7 +108,7 @@ impl crate::runner::Runner {
 }
 
 /// Reads one session's messages from its harness's store.
-pub(crate) trait HarnessContent: Send + Sync {
+pub trait HarnessContent: Send + Sync {
     /// Whether a body miss would contact the running host rather than read a local
     /// immutable/cache or read-only file source.
     fn requires_live_host(&self) -> bool {
@@ -195,7 +195,7 @@ pub(crate) trait HarnessContent: Send + Sync {
     ) -> Result<HashMap<String, Value>, String> {
         Err("this harness's store cannot read transcript rows by id".into())
     }
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     fn journal_read_bytes(&self) -> (u64, u64) {
         (0, 0)
     }
@@ -210,7 +210,7 @@ pub(crate) trait HarnessContent: Send + Sync {
 
 /// Open stored content even if the module did not configure or attach its live host.
 #[async_trait::async_trait]
-pub(crate) trait ContentAdapters: Send + Sync {
+pub trait ContentAdapters: Send + Sync {
     fn opencode2_reader(
         &self,
         session: &str,
@@ -243,7 +243,7 @@ pub(crate) trait ContentAdapters: Send + Sync {
 
 /// One Pi session journal, read without changing it, as the module's Pi reader opens it
 /// ([`ContentAdapters::pi_journal_file`]).
-pub(crate) trait PiJournalFile: Send {
+pub trait PiJournalFile: Send {
     /// The entries with ids `ids`, each with the active path's last edit of it.
     fn entries(&mut self, ids: &[&str]) -> Result<HashMap<String, PiFound>, String>;
 
@@ -265,16 +265,16 @@ pub(crate) trait PiJournalFile: Send {
 
 /// How [`PiJournalFile::served_after`] serves one entry, given the active path's last edit of
 /// it: the served row and its heap size, or why the entry can't be served.
-pub(crate) type PiServe = dyn Fn(Value, Option<&Value>) -> Result<(Value, usize), String>;
+pub type PiServe = dyn Fn(Value, Option<&Value>) -> Result<(Value, usize), String>;
 
 /// A Pi journal entry with the active path's last `context_edit` of it, if any.
-pub(crate) struct PiFound {
+pub struct PiFound {
     pub entry: Value,
     pub last_edit: Option<Value>,
 }
 
 /// Why a Pi journal read failed.
-pub(crate) enum PiReadError {
+pub enum PiReadError {
     /// `serve` refused an entry, for this reason.
     Served(String),
     /// The journal couldn't be read, for this reason.
@@ -286,7 +286,7 @@ pub(crate) enum PiReadError {
 /// kept window then costs a reference count per row rather than a copy of it, and a
 /// reader that kept the same row from an earlier read can tell it is unchanged without
 /// comparing it whole.
-pub(crate) type Row = Arc<Value>;
+pub type Row = Arc<Value>;
 
 /// The most memory every session's kept window rows take together, per host that keeps
 /// them (the OpenCode 2 host's kept transcripts, and the Pi journal readers' served
@@ -295,7 +295,7 @@ pub(crate) type Row = Arc<Value>;
 /// 100 sessions each with 4 MiB of window JSON. Past it, the window read longest ago is
 /// dropped. That costs memory and time, never correctness: its session reads the window
 /// from the host again at its next read, as after a module restart.
-pub(crate) const KEPT_WINDOWS_HEAP_BYTES: usize = 1 << 30;
+pub const KEPT_WINDOWS_HEAP_BYTES: usize = 1 << 30;
 
 /// What an allocation of `bytes` takes: a header, rounded up to 16 bytes.
 fn allocation(bytes: usize) -> usize {
@@ -340,7 +340,7 @@ pub(crate) fn heap_size(value: &Value) -> usize {
 /// About how much memory keeping `row` as a [`Row`] in a list takes: the list's pointer,
 /// the shared allocation holding the `Value` and its two counts, and the row's own
 /// [`heap_size`].
-pub(crate) fn kept_row_heap(row: &Value) -> usize {
+pub fn kept_row_heap(row: &Value) -> usize {
     std::mem::size_of::<Row>()
         + allocation(2 * std::mem::size_of::<usize>() + std::mem::size_of::<Value>())
         + heap_size(row)
@@ -348,7 +348,7 @@ pub(crate) fn kept_row_heap(row: &Value) -> usize {
 
 /// `rows` after the one whose `id` is `after` (all of them when `after` is `None`);
 /// `None` when no row has that id.
-pub(crate) fn rows_after<R: Clone + std::borrow::Borrow<Value>>(
+pub fn rows_after<R: Clone + std::borrow::Borrow<Value>>(
     rows: &[R],
     after: Option<&str>,
 ) -> Option<Vec<R>> {
@@ -372,7 +372,7 @@ pub(crate) fn rows_after<R: Clone + std::borrow::Borrow<Value>>(
 /// cleaned. A person's text, a tool's output and every other message are served as
 /// stored. A profile the contract doesn't name is refused, so a session is never
 /// rebuilt by the wrong rule.
-pub(crate) fn served_message(
+pub fn served_message(
     profile: &str,
     cleans_replies: bool,
     message: &Value,
@@ -457,7 +457,7 @@ pub(crate) fn served_cleaned_before(profile: &str, message: &Value) -> Result<Va
 /// row and may refuse the read.
 /// If a 2.4.4 seal covered retry and OpenCode later clears it, verified reads
 /// refuse the changed body rather than replacing that older seal.
-pub(crate) fn omit_opencode2_retry(message: &mut Value) {
+pub fn omit_opencode2_retry(message: &mut Value) {
     if message["type"] == "assistant" {
         if let Some(members) = message.as_object_mut() {
             members.remove("retry");
@@ -537,7 +537,7 @@ fn match_seal(
 }
 
 /// [`served_with_seal`] for a caller that only needs the message.
-pub(crate) fn served_if_unchanged(
+pub fn served_if_unchanged(
     profile: &str,
     cleans_replies: bool,
     host: &Value,
@@ -548,7 +548,7 @@ pub(crate) fn served_if_unchanged(
 
 /// The digest an entry is stored under: the contract's content digest of its served
 /// form, the one its codec takes at intake (`DecodedEntry::content_digest`).
-pub(crate) fn entry_digest(served: &Value) -> String {
+pub fn entry_digest(served: &Value) -> String {
     cortexkit_role_llm_runner::content_digest::content_digest(served)
 }
 
@@ -613,10 +613,10 @@ impl EarlierSeals {
 }
 
 /// Open readers, one per session, so a read doesn't reopen the harness's database.
-pub(crate) struct ContentSources {
+pub struct ContentSources {
     pub(crate) adapters: &'static dyn ContentAdapters,
     open: Mutex<HashMap<String, Arc<dyn HarnessContent>>>,
-    pub(crate) number_fill_pages: Arc<NumberFillPages>,
+    pub number_fill_pages: Arc<NumberFillPages>,
     /// Replies whose stored digest names an earlier served form ([`EarlierSeals`]).
     pub(crate) earlier: Arc<EarlierSeals>,
     /// Whether each session's model replies are served cleaned
@@ -627,7 +627,7 @@ pub(crate) struct ContentSources {
 }
 
 impl ContentSources {
-    pub(crate) fn new(adapters: &'static dyn ContentAdapters) -> Self {
+    pub fn new(adapters: &'static dyn ContentAdapters) -> Self {
         Self {
             adapters,
             open: Default::default(),
@@ -650,7 +650,7 @@ impl ContentSources {
     /// The reader for `session_ref`, opened from `locator` the first time, for a session
     /// recorded with host-text rules `host_text_rules` (0 when it was recorded with none;
     /// `runner::host::Launch::host_text_rules`).
-    pub(crate) fn reader(
+    pub fn reader(
         &self,
         session_ref: &str,
         locator: &ContentLocator,
@@ -680,7 +680,7 @@ impl ContentSources {
     }
 
     /// Forget `session_ref`'s reader, after its locator changed or the session ended.
-    pub(crate) fn forget(&self, session_ref: &str) {
+    pub fn forget(&self, session_ref: &str) {
         self.open
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -719,7 +719,7 @@ impl ContentSources {
     }
 
     /// Read `session_ref`'s messages from `reader`, a stand-in for its harness.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     pub(crate) fn install(&self, session_ref: &str, reader: Arc<dyn HarnessContent>) {
         self.open
             .lock()
@@ -796,9 +796,9 @@ impl BodyCache {
 /// shared with the read ([`PiJournalFile::served_after`]), so
 /// the next read serves only entries new since and hands the rest back as they are. Every
 /// reader's kept rows together stay within [`KEPT_WINDOWS_HEAP_BYTES`] ([`PiKept`]).
-struct PiJournal {
-    journal: Mutex<Box<dyn PiJournalFile>>,
-    #[cfg(test)]
+pub struct PiJournal {
+    pub journal: Mutex<Box<dyn PiJournalFile>>,
+    #[cfg(any(test, feature = "test-seams"))]
     native: String,
     /// This reader's place in [`PI_KEPT`].
     id: u64,
@@ -807,7 +807,7 @@ struct PiJournal {
 /// A reader of Pi session `session`'s journal `file`, opened through `adapters`: the same
 /// reader the runner opens for a Pi session it hosts, so a copy read offline gives the same
 /// entries.
-pub(crate) fn pi_journal(
+pub fn pi_journal(
     adapters: &dyn ContentAdapters,
     file: &std::path::Path,
     session: &str,
@@ -816,14 +816,14 @@ pub(crate) fn pi_journal(
 }
 
 /// [`pi_journal`], as its own type.
-fn pi_reader(
+pub fn pi_reader(
     adapters: &dyn ContentAdapters,
     file: &std::path::Path,
     session: &str,
 ) -> Arc<PiJournal> {
     Arc::new_cyclic(|reader: &std::sync::Weak<PiJournal>| PiJournal {
         journal: Mutex::new(adapters.pi_journal_file(file, session)),
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         native: session.to_owned(),
         id: PI_KEPT
             .lock()
@@ -923,13 +923,13 @@ impl PiKept {
 /// Page failures belong to the module run, not an open reader: reopening a session
 /// must not repeat its warning or reset the health counter.
 #[derive(Default)]
-pub(crate) struct NumberFillPages {
+pub struct NumberFillPages {
     warned: Mutex<HashSet<String>>,
     fallbacks: AtomicU64,
     /// The reasons logged by fallbacks, for tests that check the diagnostic as well
     /// as the counter.
-    #[cfg(test)]
-    pub(crate) reasons: Mutex<Vec<String>>,
+    #[cfg(any(test, feature = "test-seams"))]
+    pub reasons: Mutex<Vec<String>>,
 }
 
 impl NumberFillPages {
@@ -937,9 +937,9 @@ impl NumberFillPages {
         self.fallbacks.load(Ordering::Relaxed)
     }
 
-    pub(crate) fn fallback(&self, session: &str, reason: &str) {
+    pub fn fallback(&self, session: &str, reason: &str) {
         self.fallbacks.fetch_add(1, Ordering::Relaxed);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         self.reasons.lock().unwrap().push(reason.to_owned());
         tracing::debug!(target: "compaction", session, reason,
             "number fill page read fell back to message ids");
@@ -978,7 +978,7 @@ impl HarnessContent for PiJournal {
 
     fn messages(&self, mids: &[&str]) -> Result<HashMap<String, Value>, String> {
         use cortexkit_role_llm_runner::serializer_profile::{pi_served_body, PiEdit};
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         if !mids.is_empty() {
             check_history_read(&self.native)?;
         }
@@ -1010,9 +1010,13 @@ impl HarnessContent for PiJournal {
 impl PiJournal {
     /// [`HarnessContent::transcript_after`], with every reader's kept rows held within
     /// `total` bytes together ([`PiKept`]). The journal is read on the calling thread.
-    fn read_within(&self, after: Option<&str>, total: usize) -> Result<Option<Vec<Row>>, String> {
+    pub fn read_within(
+        &self,
+        after: Option<&str>,
+        total: usize,
+    ) -> Result<Option<Vec<Row>>, String> {
         use cortexkit_role_llm_runner::serializer_profile::{pi_served_body, PiEdit};
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         check_history_read(&self.native)?;
         let serve = |mut entry: Value, last_edit: Option<&Value>| {
             let message = matches!(
@@ -1226,230 +1230,5 @@ mod tests {
                 .map(|(_, sealed)| sealed),
             Some(Sealed::Earlier { retexted: false })
         );
-    }
-
-    /// A Pi session's entries come back from its journal as the contract serves them:
-    /// unedited entries exactly as stored, an edited one under the active path's last edit.
-    #[test]
-    fn pi_entries_are_read_from_the_journal_under_their_last_edit() {
-        use std::io::Write;
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("session.jsonl");
-        let user = json!({"type":"message","id":"u","parentId":null,"timestamp":"2026-10-31T10:00:00.000Z",
-            "message":{"role":"user","content":[{"type":"text","text":"hello"}]}});
-        let reply = json!({"type":"message","id":"a","parentId":"u","timestamp":"2026-10-31T10:00:01.000Z",
-            "message":{"role":"assistant","content":[{"type":"text","text":"hi"}],"stopReason":"stop"}});
-        let edit = json!({"type":"context_edit","id":"e","parentId":"a","targetId":"u",
-            "replacement":{"content":[{"type":"text","text":"edited"}]}});
-        let mut out = std::fs::File::create(&file).unwrap();
-        for line in [
-            json!({"type":"session","version":3,"id":"pi-1","cwd":"/p"}),
-            user.clone(),
-            reply.clone(),
-            edit,
-        ] {
-            writeln!(out, "{line}").unwrap();
-        }
-        let locator = ContentLocator::Pi {
-            file,
-            session: "pi-1".into(),
-        };
-        let reader = ContentSources::new(crate::runner_assembly::adapters())
-            .reader("ref", &locator, 0)
-            .unwrap();
-        assert_eq!(reader.profile(), "pi");
-        let found = reader.messages(&["u", "a", "absent"]).unwrap();
-        assert_eq!(found["a"], reply, "an unedited entry is served as stored");
-        let mut edited = user;
-        edited["message"]["content"] = json!([{"type":"text","text":"edited"}]);
-        assert_eq!(found["u"], edited);
-        assert!(!found.contains_key("absent"));
-    }
-}
-
-/// A Pi session's window read from a reader that keeps its served rows is the window a
-/// fresh reader serves, byte for byte, through appends, edits, a fork, a rewritten file
-/// and the memory budget dropping the rows.
-#[cfg(test)]
-mod pi_kept_tests {
-    use super::*;
-    use std::io::Write;
-
-    const SESSION: &str = "pi-kept";
-
-    /// The journal's header, `version` as Pi writes it.
-    fn header(version: u64) -> Value {
-        json!({"type": "session", "version": version, "id": SESSION,
-            "timestamp": "2026-11-06T10:00:00.000Z", "cwd": "/project"})
-    }
-
-    /// Entry `n` of a turn of four (a prompt, a tool call, its result and a reply) after
-    /// `parent`, with `text` in it; every tenth is a model change, an entry Pi keeps for
-    /// itself.
-    fn entry(n: usize, parent: Option<&str>, text: &str) -> Value {
-        let id = format!("e{n}");
-        let at = format!("2026-11-06T10:{:02}:{:02}.000Z", n / 60 % 60, n % 60);
-        if n % 10 == 9 {
-            return json!({"type": "model_change", "id": id, "parentId": parent, "timestamp": at,
-                "provider": "test", "modelId": format!("model-{n}")});
-        }
-        let message = match n % 4 {
-            0 => json!({"role": "user", "content": format!("prompt {n} {text}"), "timestamp": 1}),
-            1 => {
-                json!({"role": "assistant", "content": [{"type": "toolCall", "id": format!("call{n}"),
-                "name": "read", "arguments": {"path": format!("f{n}")}}], "stopReason": "toolUse",
-                "provider": "test", "model": "pi-model", "timestamp": 2,
-                "usage": {"input": 10, "output": 5, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 15}})
-            }
-            2 => {
-                json!({"role": "toolResult", "toolCallId": format!("call{}", n - 1), "toolName": "read",
-                "content": [{"type": "text", "text": format!("result {n} {text}")}], "isError": false,
-                "timestamp": 3})
-            }
-            _ => {
-                json!({"role": "assistant", "content": [{"type": "text", "text": format!("reply {n} {text}")}],
-                "stopReason": "stop", "provider": "test", "model": "pi-model", "timestamp": 4,
-                "usage": {"input": 10, "output": 5, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 15}})
-            }
-        };
-        json!({"type": "message", "id": id, "parentId": parent, "timestamp": at, "message": message})
-    }
-
-    /// An edit of entry `target` after `parent`: its content replaced, or removed.
-    fn edit(id: &str, parent: &str, target: &str, replacement: Option<&str>) -> Value {
-        json!({"type": "context_edit", "id": id, "parentId": parent, "targetId": target,
-            "timestamp": "2026-11-06T11:00:00.000Z",
-            "replacement": replacement.map(|text| json!({"content": [{"type": "text", "text": text}]}))})
-    }
-
-    /// The journal: its lines, written whole or appended.
-    struct Journal {
-        file: std::path::PathBuf,
-        lines: Vec<Value>,
-    }
-
-    impl Journal {
-        fn write(&self) {
-            let mut out = std::fs::File::create(&self.file).unwrap();
-            for line in &self.lines {
-                writeln!(out, "{line}").unwrap();
-            }
-        }
-
-        fn append(&mut self, lines: Vec<Value>) {
-            let mut out = std::fs::OpenOptions::new()
-                .append(true)
-                .open(&self.file)
-                .unwrap();
-            for line in lines {
-                writeln!(out, "{line}").unwrap();
-                self.lines.push(line);
-            }
-        }
-
-        /// Append `count` entries from `from` on, after `parent`; answers the newest id.
-        fn turns(&mut self, from: usize, count: usize, mut parent: String) -> String {
-            let mut lines = Vec::new();
-            for n in from..from + count {
-                lines.push(entry(n, Some(&parent), "x"));
-                parent = format!("e{n}");
-            }
-            self.append(lines);
-            parent
-        }
-    }
-
-    /// Each row's JSON.
-    fn bytes(rows: &[Row]) -> Vec<String> {
-        rows.iter().map(|row| row.to_string()).collect()
-    }
-
-    #[test]
-    fn a_pi_window_from_kept_rows_is_the_window_read_afresh() {
-        let dir = tempfile::tempdir().unwrap();
-        let mut journal = Journal {
-            file: dir.path().join("session.jsonl"),
-            lines: vec![header(3)],
-        };
-        journal.write();
-        let mut leaf = journal.turns(0, 60, "root".into());
-        // The first entry has no parent.
-        journal.lines[1]["parentId"] = Value::Null;
-        journal.write();
-        let file = journal.file.clone();
-        let kept = pi_reader(crate::runner_assembly::adapters(), &file, SESSION);
-        let mut previous: Vec<Row> = Vec::new();
-        // The window after `cut` from the reader that keeps its rows, checked against a
-        // fresh reader's. Answers how many rows the kept read handed back as the same
-        // shared rows the read before it did.
-        let mut check = |cut: &str, label: &str| -> usize {
-            let rows = kept
-                .read_within(Some(cut), KEPT_WINDOWS_HEAP_BYTES)
-                .unwrap()
-                .unwrap_or_else(|| panic!("{label}: the cut is off the path"));
-            let fresh = pi_reader(crate::runner_assembly::adapters(), &file, SESSION)
-                .read_within(Some(cut), KEPT_WINDOWS_HEAP_BYTES)
-                .unwrap()
-                .unwrap();
-            assert_eq!(bytes(&rows), bytes(&fresh), "{label}: the windows differ");
-            let shared = rows
-                .iter()
-                .filter(|row| previous.iter().any(|before| Row::ptr_eq(before, row)))
-                .count();
-            previous = rows;
-            shared
-        };
-        assert_eq!(check("e10", "the first read"), 0);
-        // New entries: everything read before is handed back as it was.
-        leaf = journal.turns(60, 8, leaf);
-        assert_eq!(
-            check("e10", "appended"),
-            49,
-            "rows read before were served again"
-        );
-        // Pi edits an entry inside the window, then removes another: only they change.
-        journal.append(vec![edit("x1", &leaf, "e20", Some("edited"))]);
-        assert_eq!(check("e10", "an entry edited"), 56);
-        journal.append(vec![edit("x2", "x1", "e22", None)]);
-        assert_eq!(check("e10", "an entry removed"), 57);
-        // The provider's cut moves on.
-        assert_eq!(check("e30", "a later cut"), 39);
-        // A fork: the next entry continues from an earlier one, and Pi goes on there.
-        journal.append(vec![entry(100, Some("e40"), "forked")]);
-        journal.turns(101, 3, "e100".into());
-        assert_eq!(check("e30", "a fork"), 0, "rows were kept across a fork");
-        // Pi rewrites the file shorter, an entry inside the window with other text: the
-        // entry starts where it did, so only a copy dropped with the file can tell.
-        journal.lines.truncate(46);
-        journal.lines[36] = entry(35, Some("e34"), "y");
-        journal.write();
-        assert_eq!(
-            check("e30", "a shortened file"),
-            0,
-            "rows were kept across a shorter file"
-        );
-        // Pi writes the file anew under a header of a later version.
-        journal.lines[0] = header(4);
-        journal.lines[37] = entry(36, Some("e35"), "z");
-        journal
-            .lines
-            .extend((45..51).map(|n| entry(n, Some(&format!("e{}", n - 1)), "x")));
-        journal.write();
-        assert_eq!(
-            check("e30", "a replaced file"),
-            0,
-            "rows were kept across a new file"
-        );
-        assert!(check("e30", "read again") > 0);
-        // The budget can't hold the rows: they are dropped, and served afresh next time.
-        kept.read_within(Some("e30"), 0).unwrap();
-        assert_eq!(check("e30", "after the budget dropped them"), 0);
-        // Another reader's read pushes this one's rows out, the one read longest ago.
-        let other = pi_reader(crate::runner_assembly::adapters(), &file, SESSION);
-        let heap = kept.journal.lock().unwrap().served_heap();
-        assert!(heap > 0);
-        other.read_within(Some("e40"), heap).unwrap();
-        assert_eq!(kept.journal.lock().unwrap().served_heap(), 0);
-        assert_eq!(check("e30", "after another reader's read"), 0);
     }
 }

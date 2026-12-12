@@ -35,7 +35,7 @@ use cortexkit_role_llm_runner::{
 
 /// The metadata key that marks an entry the runner holds and the host doesn't: the
 /// codec reads it back as the entry's `runner` origin.
-pub(crate) const RUNNER_ENTRY_KEY: &str = "cortexkit_runner_entry";
+pub const RUNNER_ENTRY_KEY: &str = "cortexkit_runner_entry";
 
 /// How many passes a request's landing makes while the session changes each time the
 /// lock is released for the harness to serve the carrying reply. A pass after the first
@@ -115,7 +115,7 @@ fn entry(harness: &str, mid: &str, call_key: &str, text: &str, at: u64, mode: Mo
 /// its carrying tool parts, each listing its rides (`rides`) as a full render plan
 /// would. The plugin reads rides only from plan items, from this or from a full plan.
 #[derive(Clone, Debug, PartialEq, Serialize)]
-pub(crate) struct RidePlan {
+pub struct RidePlan {
     pub items: Vec<PlanItem>,
     /// The parts the session's signed floor leaves out ([`super::signed_floor`]), in the
     /// host plan's `drop` form: by message id, the ids of the parts each message leaves
@@ -127,7 +127,7 @@ pub(crate) struct RidePlan {
 impl RidePlan {
     /// `rides` with the parts the session's signed floor leaves out, `drops`: `None` when
     /// the plan would carry neither.
-    pub(crate) fn with_drops(
+    pub fn with_drops(
         rides: Option<RidePlan>,
         drops: &BTreeMap<String, Vec<String>>,
     ) -> Option<RidePlan> {
@@ -147,7 +147,7 @@ impl RidePlan {
 /// where readers are told the result stands, the message holding the result and the
 /// result's position in it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct RequestCarrier {
+pub struct RequestCarrier {
     pub mid: String,
     pub part: u32,
     pub call_key: String,
@@ -172,7 +172,7 @@ enum Carried<'a> {
 /// send's text, and whether it went out as a turn note (`turn_notes`) rather than
 /// appended to the result.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct LandedRide {
+pub struct LandedRide {
     pub mid: String,
     pub call_key: String,
     pub text: String,
@@ -334,7 +334,7 @@ impl Runner {
     /// Whether a send of the session waits for a model request that sends a tool result
     /// for the first time, on a model that takes turn notes or not: what
     /// [`Self::land_request_rides`] would find to land at such a request now.
-    pub(crate) fn send_waits_for_a_result(&self, session_ref: &str) -> Result<bool, Error> {
+    pub fn send_waits_for_a_result(&self, session_ref: &str) -> Result<bool, Error> {
         // Asked for every settled tool call: the live sends come first, as most calls
         // find none, and then only the two members of the session's record the check
         // reads, not the whole record (a head's holds its plan).
@@ -364,7 +364,7 @@ impl Runner {
     /// each send on the tool part it landed on. A landing changes the carrying entry (its
     /// tool part's `delivered` list), so the session's compaction provider hears of it in a
     /// notice.
-    pub(crate) async fn land_request_rides(
+    pub async fn land_request_rides(
         self: &Arc<Self>,
         session_ref: &str,
         model: Option<&str>,
@@ -379,7 +379,7 @@ impl Runner {
     /// request sends no tool result for the first time, in which case nothing lands and
     /// only the request's model is kept. Every model request of the session comes here, so
     /// the session always knows the model of its newest one.
-    pub(crate) async fn land_request_rides_on(
+    pub async fn land_request_rides_on(
         self: &Arc<Self>,
         session_ref: &str,
         model: Option<&str>,
@@ -420,7 +420,7 @@ impl Runner {
     /// the call runs, while the runner's own intake of the reply may still be behind.
     /// A send that can't land (the call isn't found there, or the record can't be
     /// written) keeps waiting, so the request that follows asks, and it lands there.
-    pub(crate) async fn answered_rides(
+    pub async fn answered_rides(
         self: &Arc<Self>,
         session_ref: &str,
         call_key: &str,
@@ -536,7 +536,7 @@ impl Runner {
     /// host that renders each request from these records ([`LandedRide`]). A turn note
     /// a report ended is no longer rendered, as on the hosts whose auth plugin places
     /// notes (`turn_notes`).
-    pub(crate) fn request_rides(&self, session_ref: &str) -> Result<Vec<LandedRide>, Error> {
+    pub fn request_rides(&self, session_ref: &str) -> Result<Vec<LandedRide>, Error> {
         let Some(session) = self.session(session_ref).map_err(|r| r.message)? else {
             return Ok(Vec::new());
         };
@@ -590,7 +590,7 @@ impl Runner {
     /// plan: every send its history carries on a tool result ([`RidePlan`]). Read
     /// through the index of such sends and the entry index, so a long session costs no
     /// more than the messages that carry rides. `None` when no send has landed.
-    pub(crate) fn request_ride_plan(&self, session_ref: &str) -> Result<Option<RidePlan>, Error> {
+    pub fn request_ride_plan(&self, session_ref: &str) -> Result<Option<RidePlan>, Error> {
         let Some(session) = self.session(session_ref).map_err(|r| r.message)? else {
             return Ok(None);
         };

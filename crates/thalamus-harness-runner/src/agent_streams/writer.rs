@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 /// What a write, cover, poll or retention step came to.
 #[derive(Debug, PartialEq)]
-pub(crate) enum Outcome {
+pub enum Outcome {
     /// Everything asked for was done.
     Done,
     /// The session's window is full: what is left waits for the cloud to catch up.

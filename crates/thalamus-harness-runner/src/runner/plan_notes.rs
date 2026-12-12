@@ -54,11 +54,11 @@ use super::{Error, Refusal, RunRecord, Runner, SessionRecord};
 /// both shortly after it stores the prompt, so the request is asked again, not sent: sent
 /// now, it would go out without the note, and the run's next request would place the note
 /// between messages this one already sent.
-pub(crate) const NOTE_PLACE_UNKNOWN: &str = "plan_note_place_unknown";
+pub const NOTE_PLACE_UNKNOWN: &str = "plan_note_place_unknown";
 
 /// Who says that a model request is its run's first, where the reconcile point is checked.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RunStart {
+pub enum RunStart {
     /// The runner's own run state: the request is its run's first unless the run the
     /// runner holds active already made one.
     Runner,
@@ -75,7 +75,7 @@ pub(crate) enum RunStart {
 /// difference in a request's history can be and still leave a cached prefix to read
 /// (llm-runner §10.2 riding points).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Markers {
+pub enum Markers {
     /// Another party places them where the runner can't see (anthropic-auth on a Claude
     /// route through OpenCode 2 or Pi). Only a difference at the first history message is
     /// known to keep no cached history.
@@ -92,7 +92,7 @@ pub(crate) const LOOKBACK_ENDINGS: usize = 20;
 /// Whether a request whose history first differs from the previous request's as `history`
 /// says keeps no cached history on a route whose markers `markers` describes: a riding
 /// point for a pending plan change.
-pub(crate) fn rides(history: &crate::neutral::session::HistoryChange, markers: Markers) -> bool {
+pub fn rides(history: &crate::neutral::session::HistoryChange, markers: Markers) -> bool {
     history.from_first
         || match markers {
             Markers::Unseen => false,
@@ -125,7 +125,7 @@ pub(crate) mod reasons {
 }
 
 /// The forms a note takes on the wire: both carry the plan owner's authority.
-pub(crate) mod forms {
+pub mod forms {
     /// An Anthropic Messages `system` message inside `messages`.
     pub const SYSTEM: &str = "system";
     /// An OpenAI Responses `developer` input item.
@@ -134,7 +134,7 @@ pub(crate) mod forms {
 
 /// A run's start found the pending change's reconcile point reached.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct Reconcile {
+pub struct Reconcile {
     /// One of [`reasons`].
     pub reason: String,
     pub at_ms: u64,
@@ -143,7 +143,7 @@ pub(crate) struct Reconcile {
 /// What a model request renders first after its system text and tools.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", from = "StoredFirst")]
-pub(crate) enum First {
+pub enum First {
     /// A request rendered from a compaction view's render plan, named by the digest of
     /// the plan's first item ([`item_digest`]), none when it lists none. Only the digest
     /// is kept: the first item is often a view's inserted summary, hundreds of kilobytes
@@ -240,7 +240,7 @@ impl First {
         }
     }
 
-    pub(crate) fn of_plan(plan: &crate::neutral::plan::HostPlan) -> Self {
+    pub fn of_plan(plan: &crate::neutral::plan::HostPlan) -> Self {
         First::Plan {
             digest: plan.items.first().map(item_digest),
         }
@@ -272,7 +272,7 @@ impl First {
 
 /// The session's latest model request, as the reconcile point looks at it.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
-pub(crate) struct RequestMark {
+pub struct RequestMark {
     /// The provider and model it went to, `provider/model`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route: Option<String>,
@@ -289,7 +289,7 @@ pub(crate) struct RequestMark {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub(crate) struct RequestSelection {
+pub struct RequestSelection {
     pub model: cortexkit_role_compaction::setup::ModelRef,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thinking: Option<super::ThinkingMode>,
@@ -317,7 +317,7 @@ impl RequestSelection {
 /// A plan note: placed after the user message that started the run it was delivered in,
 /// and listed byte for byte on every later request until the change applies.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct PlanNote {
+pub struct PlanNote {
     /// The pending change it tells of.
     pub generation: u64,
     pub run_id: String,
@@ -337,7 +337,7 @@ pub(crate) struct PlanNote {
 /// What the delivered notes say about the applied surface. Tool names here are only
 /// removals: text can restore a tool still offered, not install an unoffered tool.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct NotedSurface {
+pub struct NotedSurface {
     /// No digest means an older build delivered a note whose target we cannot recover.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     system: Option<String>,
@@ -428,7 +428,7 @@ pub(super) fn recover_noted_surface(session: &mut SessionRecord) {
 
 /// A note as the host receives it: the message it follows and its texts.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct ListedNote {
+pub struct ListedNote {
     pub after: String,
     pub texts: Vec<String>,
 }
@@ -500,7 +500,7 @@ impl Previews {
 
 /// The wire protocol a request goes out in, as far as notes care.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Protocol {
+pub enum Protocol {
     AnthropicMessages,
     OpenAiResponses,
     Other,
@@ -513,7 +513,7 @@ pub(crate) enum Protocol {
 /// which is the person's authority, not the owner's. OpenAI Responses sends it as a
 /// `developer` input item where it stands. OpenAI Chat merges it into the user message
 /// before it. `None` where no form carries the owner's authority.
-pub(crate) fn note_form(protocol: Protocol, model: &str) -> Option<&'static str> {
+pub fn note_form(protocol: Protocol, model: &str) -> Option<&'static str> {
     match protocol {
         Protocol::AnthropicMessages if takes_system_messages(model) => Some(forms::SYSTEM),
         Protocol::OpenAiResponses => Some(forms::DEVELOPER),
@@ -728,7 +728,7 @@ impl Runner {
     /// which decides where its notes go. The route is kept for the next run's comparison.
     /// `start` says who knows that this is a run's start ([`RunStart`]). Returns whether
     /// this boundary can also carry catalog discovery, before the surface is chosen.
-    pub(crate) async fn run_start_reconcile(
+    pub async fn run_start_reconcile(
         &self,
         session_ref: &str,
         route: Option<&str>,
@@ -741,7 +741,7 @@ impl Runner {
 
     /// A host that knows its request's actual thinking mode passes it before choosing
     /// the run's surface. An omitted mode uses the host's selection where possible.
-    pub(crate) async fn run_start_reconcile_with_thinking_mode(
+    pub async fn run_start_reconcile_with_thinking_mode(
         &self,
         session_ref: &str,
         route: Option<&str>,
@@ -976,7 +976,7 @@ impl Runner {
     /// whether the caller should reconsider the surface for an owner change or catalog
     /// discovery at this point.
     /// `start` says who knows that this is a run's start ([`RunStart`]).
-    pub(crate) async fn reconcile_on_first_change(
+    pub async fn reconcile_on_first_change(
         &self,
         session_ref: &str,
         first: &First,
@@ -1032,7 +1032,7 @@ impl Runner {
 
     /// Keep what a model request rendered first, and its run, for the next run's
     /// comparison. Writes only when either differs from what is kept.
-    pub(crate) async fn record_request_first(
+    pub async fn record_request_first(
         &self,
         session_ref: &str,
         first: First,
@@ -1066,7 +1066,7 @@ impl Runner {
 
     /// What a session without a compaction provider renders first: its stored history
     /// from the first message of its current lineage.
-    pub(crate) fn transcript_first(&self, session_ref: &str) -> Result<First, Refusal> {
+    pub fn transcript_first(&self, session_ref: &str) -> Result<First, Refusal> {
         let Some(session) = self.session(session_ref)? else {
             return Ok(First::Transcript { mid: None });
         };
@@ -1078,7 +1078,7 @@ impl Runner {
 
     /// What the session's next model request renders first, without riding: for a host
     /// that settles a run's surface before its first request is planned.
-    pub(crate) async fn predicted_first(&self, session_ref: &str) -> Result<First, Refusal> {
+    pub async fn predicted_first(&self, session_ref: &str) -> Result<First, Refusal> {
         match self.next_first_item(session_ref).await? {
             Some(first) => Ok(first),
             None => self.transcript_first(session_ref),
@@ -1092,7 +1092,7 @@ impl Runner {
     /// can apply at this run's start if it does not drop notes that already went out.
     /// A note owed while the request's run or its starting message isn't recorded yet is
     /// refused with [`NOTE_PLACE_UNKNOWN`]: the request must not go out without it.
-    pub(crate) async fn deliver_plan_note(
+    pub async fn deliver_plan_note(
         &self,
         session_ref: &str,
         route: Option<&str>,
@@ -1239,11 +1239,7 @@ impl Runner {
 
     /// Puts the notes a model request lists in its answer, `plan_notes`: none on a
     /// request that applies the pending change (`install`), whose surface carries it.
-    pub(crate) fn answer_plan_notes(
-        &self,
-        session_ref: &str,
-        answer: &mut Value,
-    ) -> Result<(), Error> {
+    pub fn answer_plan_notes(&self, session_ref: &str, answer: &mut Value) -> Result<(), Error> {
         let notes = if answer["install"] == true {
             Vec::new()
         } else {
@@ -1259,7 +1255,7 @@ impl Runner {
     /// The host rendered a request without the anchor message of the notes placed after
     /// `after` (a view dropped it): they are no longer listed, and the next run's start
     /// places a fresh note while the change still waits.
-    pub(crate) async fn plan_notes_lost(&self, session_ref: &str, after: &[String]) {
+    pub async fn plan_notes_lost(&self, session_ref: &str, after: &[String]) {
         if after.is_empty() {
             return;
         }
@@ -1293,7 +1289,7 @@ impl Runner {
     /// Whether the session's next model request is its active run's first: no request of
     /// that run has been kept for the reconcile point yet. True too while no run is
     /// active.
-    pub(crate) fn run_first_request(&self, session_ref: &str) -> Result<bool, Refusal> {
+    pub fn run_first_request(&self, session_ref: &str) -> Result<bool, Refusal> {
         let Some(session) = self.session(session_ref)? else {
             return Ok(false);
         };
@@ -1302,14 +1298,14 @@ impl Runner {
 
     /// The active run's starting message, by the host's id: `None` while no run is
     /// active or its prompt hasn't landed yet.
-    pub(crate) fn active_run_start(&self, session_ref: &str) -> Option<String> {
+    pub fn active_run_start(&self, session_ref: &str) -> Option<String> {
         self.active_run(session_ref)?.start_message
     }
 
     /// The plan-note form of a request to `model` on a host whose auth plugin places the
     /// notes (Pi): the one the plugin reported it places for that model
     /// (`turn_notes::Support::plan_note_form`), or `None`.
-    pub(crate) fn reported_plan_note_form(
+    pub fn reported_plan_note_form(
         &self,
         session_ref: &str,
         model: Option<&str>,
@@ -1324,7 +1320,7 @@ impl Runner {
     /// note form is `form`: a change waits under `notes_until_rebuild` and no note for it is
     /// placed yet. Read before the run's first request is kept (`record_request_first`),
     /// which ends the owing for that run.
-    pub(crate) fn owes_plan_note(&self, session_ref: &str, form: Option<&str>) -> bool {
+    pub fn owes_plan_note(&self, session_ref: &str, form: Option<&str>) -> bool {
         form.is_some()
             && self
                 .session(session_ref)
@@ -1338,7 +1334,7 @@ impl Runner {
     }
 
     /// The plan notes the session's model requests list now, oldest first.
-    pub(crate) fn listed_plan_notes(&self, session_ref: &str) -> Result<Vec<ListedNote>, Refusal> {
+    pub fn listed_plan_notes(&self, session_ref: &str) -> Result<Vec<ListedNote>, Refusal> {
         Ok(self
             .session(session_ref)?
             .map(|session| listed(&session.change))

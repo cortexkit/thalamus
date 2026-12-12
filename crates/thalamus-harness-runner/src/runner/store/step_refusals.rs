@@ -2,7 +2,7 @@
 use super::*;
 
 impl Tx<'_> {
-    pub(crate) fn step_refusal(&self) -> rusqlite::Result<Option<super::super::StepRefusal>> {
+    pub fn step_refusal(&self) -> rusqlite::Result<Option<super::super::StepRefusal>> {
         self.tx
             .query_row(
                 "SELECT run_id, reason FROM harness_runner_step_refusals WHERE session_ref=?1",

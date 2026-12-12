@@ -6,7 +6,7 @@ use thalamus_harness::ledger::ReceiptState;
 const WAIT_MS: u64 = 300_000;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct HostWait {
+pub struct HostWait {
     due_at_ms: u64,
     cause: String,
 }
@@ -71,16 +71,16 @@ fn earlier_attempts_proven(
 }
 
 impl Runner {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     #[cfg(any(unix, windows))]
-    pub(crate) fn hold_host_handover_for_test(&self, reference: &str) {
+    pub fn hold_host_handover_for_test(&self, reference: &str) {
         assert!(self.begin_intake(reference));
     }
 
     /// Advance only an already recorded host wait in real-host tests. The clock-rule
     /// tests use the injected runner clock; these tests avoid five minutes of wall time.
-    #[cfg(test)]
-    pub(crate) fn age_host_wait_for_test(&self, reference: &str, send_id: &str, elapsed: u64) {
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn age_host_wait_for_test(&self, reference: &str, send_id: &str, elapsed: u64) {
         self.store
             .write(reference, |tx| {
                 let mut send: SendRecord = tx.send(send_id)?.expect("accepted send");
@@ -96,7 +96,7 @@ impl Runner {
     /// Record a host-only wait, or retire waits already recorded past their deadline.
     /// Callers hold the session lock, including before any relaunch or hand-over. The
     /// ledger lock fences retirement against an adapter claiming the same delivery.
-    pub(super) fn host_waiting(&self, reference: &str, cause: Option<&str>) -> Result<(), Error> {
+    pub fn host_waiting(&self, reference: &str, cause: Option<&str>) -> Result<(), Error> {
         self.host_waiting_on(reference, cause, None)
     }
 

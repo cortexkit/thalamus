@@ -16,23 +16,23 @@ use std::borrow::Cow;
 
 /// The `metadata` member that marks a message the runner delivered, holding the
 /// delivery as the contract records it (`delivery_order::EntryDelivery`).
-pub(crate) const DELIVERY_KEY: &str = "cortexkit_delivery";
+pub const DELIVERY_KEY: &str = "cortexkit_delivery";
 
-pub(crate) struct OpenCode2;
+pub struct OpenCode2;
 
-pub(crate) const CONTINUED_AFTER_INTERRUPTION: &str =
+pub const CONTINUED_AFTER_INTERRUPTION: &str =
     cortexkit_role_llm_runner::display::host_codes::CONTINUED_AFTER_INTERRUPTION;
-pub(crate) const CONTINUED_AFTER_OUTPUT_LIMIT: &str =
+pub const CONTINUED_AFTER_OUTPUT_LIMIT: &str =
     cortexkit_role_llm_runner::display::host_codes::CONTINUED_AFTER_OUTPUT_LIMIT;
-pub(crate) const CONTINUED_AFTER_RESTART: &str =
+pub const CONTINUED_AFTER_RESTART: &str =
     cortexkit_role_llm_runner::display::host_codes::CONTINUED_AFTER_RESTART;
-pub(crate) const CONTINUED_AFTER_INTERRUPTION_TEXT: &str = "The previous response was interrupted. Continue from where you left off without repeating completed content.";
-pub(crate) const CONTINUED_AFTER_OUTPUT_LIMIT_TEXT: &str = "Your last response hit the output token limit (stop reason: length). Do not apologize, recap, or repeat yourself. Break the remaining work into smaller pieces.";
-pub(crate) const CONTINUED_AFTER_RESTART_TEXT: &str = "The server restarted while you were working. Continue from where you left off without repeating completed work.";
+pub const CONTINUED_AFTER_INTERRUPTION_TEXT: &str = "The previous response was interrupted. Continue from where you left off without repeating completed content.";
+pub const CONTINUED_AFTER_OUTPUT_LIMIT_TEXT: &str = "Your last response hit the output token limit (stop reason: length). Do not apologize, recap, or repeat yourself. Break the remaining work into smaller pieces.";
+pub const CONTINUED_AFTER_RESTART_TEXT: &str = "The server restarted while you were working. Continue from where you left off without repeating completed work.";
 
 /// Recognize only OpenCode's fixed continuation rows. The caller must also exclude
 /// messages written by a runner send: a sender can deliver these same words.
-pub(crate) fn host_code(row: &Value) -> Option<&'static str> {
+pub fn host_code(row: &Value) -> Option<&'static str> {
     if row["type"] != "synthetic" {
         return None;
     }
@@ -46,7 +46,7 @@ pub(crate) fn host_code(row: &Value) -> Option<&'static str> {
 
 /// The role the model sees a row in, or `None` for a row OpenCode never sends: its
 /// compaction markers, idle and agent-switch rows, and background shell runs.
-pub(crate) fn model_role(row: &Value) -> Option<&'static str> {
+pub fn model_role(row: &Value) -> Option<&'static str> {
     match row["type"].as_str()? {
         "assistant" => Some("assistant"),
         "system" => Some("system"),
@@ -138,7 +138,7 @@ impl EntryCodec for OpenCode2 {
     }
 
     fn decode<'a>(&self, value: &'a Value) -> DecodedEntry<'a> {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         super::DECODES.set(super::DECODES.get() + 1);
         let role = model_role(value);
         let assistant = role == Some("assistant");
@@ -530,10 +530,6 @@ pub(crate) fn inline_media(file: &Value) -> Option<(&'static str, String, Vec<u8
     let (url_mime, bytes) = file["uri"].as_str().and_then(media::data_url)?;
     Some(("uri", declared.unwrap_or(url_mime).to_owned(), bytes))
 }
-
-#[cfg(test)]
-#[path = "opencode2_tests.rs"]
-mod tests;
 
 #[cfg(test)]
 mod described_parts_tests {

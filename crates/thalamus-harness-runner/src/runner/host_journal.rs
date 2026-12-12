@@ -16,26 +16,26 @@ use store::truncate::{CutOutcome, LineCut};
 /// are deliberately not stored. After a module restart, any rows not yet written are
 /// appended to the new line without recovering the old write time, run or delivery facts.
 #[derive(Default)]
-pub(crate) struct PiReplay {
+pub struct PiReplay {
     pub(super) lineage: String,
     pub(super) removed: BTreeMap<String, super::lineage::RemovedEntry>,
 }
 
 impl PiReplay {
-    pub(crate) fn had(&self, lineage: &str, mid: &str) -> bool {
+    pub fn had(&self, lineage: &str, mid: &str) -> bool {
         self.lineage == lineage && self.removed.contains_key(mid)
     }
 }
 
 /// Entries in one intake page that belong to the turn started by this Pi promotion.
-pub(crate) struct PiPromotionEntries {
+pub struct PiPromotionEntries {
     pub run_id: String,
     pub resume: super::promote::PiResume,
     pub mids: BTreeSet<String>,
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct PiHostFacts<'a> {
+pub struct PiHostFacts<'a> {
     pub publish: &'a (dyn Fn() + Send + Sync),
     pub replay: &'a Mutex<PiReplay>,
     pub promotion: Option<&'a PiPromotionEntries>,
@@ -43,7 +43,7 @@ pub(crate) struct PiHostFacts<'a> {
 
 /// Where a journal entry stands on a session's current history line.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Standing {
+pub enum Standing {
     /// The line doesn't hold it.
     Absent,
     /// The line holds it, at this ordinal, as the journal serves it now.
@@ -54,7 +54,7 @@ pub(crate) enum Standing {
 
 /// What [`Runner::cut_line_from`] did.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum LineCutDone {
+pub enum LineCutDone {
     /// The line already ended before the cut.
     Nothing,
     /// The entries from the cut on are gone; their ids, oldest first.
@@ -70,7 +70,7 @@ impl Runner {
     /// Re-seal the messages OpenCode rewrote under their existing ids, and report the
     /// earliest changed entry. The history version moves with the seals so cached
     /// session reads cannot continue to serve the old bodies.
-    pub(crate) async fn refresh_opencode2_edits(
+    pub async fn refresh_opencode2_edits(
         &self,
         session_ref: &str,
         rows: &[(String, Option<Value>)],
@@ -118,7 +118,7 @@ impl Runner {
 
     /// Where each of `rows` stands on `session_ref`'s current line: an entry's id, and
     /// the body the host's journal serves for it now.
-    pub(crate) fn line_standing(
+    pub fn line_standing(
         &self,
         session_ref: &str,
         rows: &[(String, Value)],
@@ -159,7 +159,7 @@ impl Runner {
 
     /// The id of the host entry `back` host entries before the newest (the oldest host
     /// entry if there are fewer), or `None` when the line holds no host entries.
-    pub(crate) fn line_entry_back(
+    pub fn line_entry_back(
         &self,
         session_ref: &str,
         back: u64,
@@ -186,7 +186,7 @@ impl Runner {
     }
 
     /// The id of the last host entry before ordinal `end`, or `None` when there is none.
-    pub(crate) fn line_mid_before(
+    pub fn line_mid_before(
         &self,
         session_ref: &str,
         end: u64,
@@ -206,7 +206,7 @@ impl Runner {
     }
 
     /// The first of `mids` the session's current line holds, with its ordinal.
-    pub(crate) fn first_on_line(
+    pub fn first_on_line(
         &self,
         session_ref: &str,
         mids: &[String],
@@ -230,7 +230,7 @@ impl Runner {
     /// Cut `session_ref`'s current line at the first host entry at or after `keep_end`.
     /// A runner-only suffix does not disagree with the journal. When a host entry is cut,
     /// the entries from there on are removed and the history version rises.
-    pub(crate) async fn cut_line_from(
+    pub async fn cut_line_from(
         &self,
         session_ref: &str,
         keep_end: u64,

@@ -34,7 +34,7 @@ impl Tx<'_> {
     /// The answer kept for the session's request `request_id` on `route`, when it was kept
     /// under restore epoch `epoch` and plan generation `plan`; `None` otherwise, including
     /// for one kept under another epoch or plan.
-    pub(crate) fn request_answer(
+    pub fn request_answer(
         &self,
         route: &str,
         request_id: &str,
@@ -63,7 +63,7 @@ impl Tx<'_> {
     /// Keep `answer` as the session's answer to request `request_id` on `route`, under
     /// restore epoch `epoch` and plan generation `plan`, in place of any kept before; only
     /// the newest [`KEPT_PER_ROUTE`] of the session's answers on `route` are kept.
-    pub(crate) fn keep_request_answer(
+    pub fn keep_request_answer(
         &self,
         route: &str,
         request_id: &str,

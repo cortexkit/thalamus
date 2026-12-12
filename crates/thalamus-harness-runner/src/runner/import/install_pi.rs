@@ -238,7 +238,7 @@ pub(super) fn exists(path: &Path) -> Result<bool, Refusal> {
     }
 }
 
-pub(super) fn place(image: &Path, target: &Path, digest: &str, retry: bool) -> Result<(), Refusal> {
+pub fn place(image: &Path, target: &Path, digest: &str, retry: bool) -> Result<(), Refusal> {
     if retry && exists(target)? {
         if !fs::symlink_metadata(target)
             .map_err(host_unavailable)?

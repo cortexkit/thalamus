@@ -6,7 +6,7 @@ use super::*;
 
 impl Tx<'_> {
     /// The reply stored for the session's stop request `request_id`, if one was.
-    pub(crate) fn stop_all_reply(&self, request_id: &str) -> rusqlite::Result<Option<Value>> {
+    pub fn stop_all_reply(&self, request_id: &str) -> rusqlite::Result<Option<Value>> {
         let stored: Option<String> = self
             .tx
             .query_row(

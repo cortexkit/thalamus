@@ -68,7 +68,7 @@ pub(crate) fn refusal(error: EntryError) -> rusqlite::Error {
 /// Codec-derived metadata travels separately from the original JSON string. The
 /// codec owns message/parts validation and canonical semantic/content digests.
 #[derive(Clone, Debug)]
-pub(crate) struct EntryInput<'a> {
+pub struct EntryInput<'a> {
     pub mid: &'a str,
     pub raw: &'a str,
     pub written_at: u64,
@@ -84,7 +84,7 @@ pub(crate) struct EntryInput<'a> {
     pub tag_rendered: bool,
 }
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Entry {
+pub struct Entry {
     pub ordinal: u64,
     pub mid: String,
     /// The served message. A host message's body is read back from the harness's store
@@ -104,7 +104,7 @@ pub(crate) struct Entry {
 /// One batch of [`Tx::release_held`]: the key to continue after (`None` once every held
 /// row was visited), and how many bodies were released and kept.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Released {
+pub struct Released {
     pub next: Option<(String, u64)>,
     pub released: usize,
     pub kept: usize,
@@ -140,7 +140,7 @@ impl ReplyBatch {
             .map(|row| row.2.as_str())
             .collect();
         if !mids.is_empty() {
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-seams"))]
             super::count_held_body_read();
             self.found = self
                 .reader
@@ -151,7 +151,7 @@ impl ReplyBatch {
     }
 }
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) struct Catalog {
+pub struct Catalog {
     pub lineage: String,
     pub first_ordinal: u64,
     /// The ordinal the line's next entry takes: one past its newest entry, or its first
@@ -168,13 +168,13 @@ pub(crate) struct Catalog {
     pub projection_through: Option<u64>,
 }
 #[derive(Clone, Copy, Default)]
-pub(crate) struct SourceCheckpoint<'a> {
+pub struct SourceCheckpoint<'a> {
     pub epoch: Option<&'a str>,
     pub revision: Option<&'a str>,
     pub cursor: Option<&'a str>,
 }
 #[derive(Debug)]
-pub(crate) struct Page {
+pub struct Page {
     pub catalog: Catalog,
     pub entries: Vec<Entry>,
 }
@@ -200,9 +200,9 @@ pub(crate) struct Placed {
     pub next_written_at: Option<u64>,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Visits {
+pub struct Visits {
     pub body_rows: usize,
     pub body_bytes: usize,
     pub written_rows: usize,
@@ -215,18 +215,18 @@ pub(crate) struct Visits {
     pub media_rows: usize,
     pub media_bytes: usize,
 }
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 thread_local! {
     static VISITS: std::cell::Cell<Visits> = const { std::cell::Cell::new(Visits {
         body_rows: 0, body_bytes: 0, written_rows: 0, written_bytes: 0,
         rebuild_rows: 0, vm_steps: 0, projection_writes: 0, media_rows: 0, media_bytes: 0,
     }) };
 }
-#[cfg(test)]
-pub(crate) fn take_visits() -> Visits {
+#[cfg(any(test, feature = "test-seams"))]
+pub fn take_visits() -> Visits {
     VISITS.replace(Visits::default())
 }
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 pub(super) fn visit(f: impl FnOnce(&mut Visits)) {
     VISITS.with(|cell| {
         let before = cell.get();
@@ -251,12 +251,12 @@ pub(super) fn visit(f: impl FnOnce(&mut Visits)) {
 
 /// Count one descriptor record of `bytes` stored bytes read, for the cost tests.
 pub(super) fn visit_media(bytes: usize) {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     visit(|v| {
         v.media_rows += 1;
         v.media_bytes += bytes;
     });
-    #[cfg(not(test))]
+    #[cfg(not(any(test, feature = "test-seams")))]
     let _ = bytes;
 }
 
@@ -265,7 +265,7 @@ pub(super) fn visit_media(bytes: usize) {
 pub(super) fn extract(row: &Row<'_>) -> rusqlite::Result<Entry> {
     let raw: Option<String> = row.get(2)?;
     let raw = raw.unwrap_or_default();
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     visit(|v| {
         v.body_rows += 1;
         v.body_bytes += raw.len();
@@ -394,7 +394,7 @@ impl BodyRead {
     }
 
     fn counted(&self) {
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         {
             *super::HOST_BODY_READS
                 .lock()
@@ -688,7 +688,7 @@ mod recovery_body_tests {
 }
 
 impl Tx<'_> {
-    pub(crate) fn media_size_boundary(&self) -> rusqlite::Result<Option<u64>> {
+    pub fn media_size_boundary(&self) -> rusqlite::Result<Option<u64>> {
         self.tx
             .query_row(
                 "SELECT ordinal FROM harness_runner_media_boundary WHERE session_ref=?1",
@@ -1024,7 +1024,7 @@ impl Tx<'_> {
     }
 
     /// This session's harness reader, opened from its recorded locator.
-    pub(crate) fn content_reader(
+    pub fn content_reader(
         &self,
     ) -> rusqlite::Result<std::sync::Arc<dyn super::harness_content::HarnessContent>> {
         let sources = self.content.ok_or_else(|| {
@@ -1064,7 +1064,7 @@ impl Tx<'_> {
     }
 
     /// Where this session's messages live in its harness's store, once recorded.
-    pub(crate) fn content_locator(
+    pub fn content_locator(
         &self,
     ) -> rusqlite::Result<Option<super::harness_content::ContentLocator>> {
         let locator: Option<String> = self
@@ -1207,7 +1207,7 @@ impl Tx<'_> {
 
     /// Record where this session's messages live. A changed locator replaces the old
     /// one and drops its open reader.
-    pub(crate) fn put_content_locator(
+    pub fn put_content_locator(
         &self,
         locator: &super::harness_content::ContentLocator,
     ) -> rusqlite::Result<()> {
@@ -1271,7 +1271,7 @@ impl Tx<'_> {
     /// cut anchoring it before its first message, and are kept as they are.
     /// Create a history line's rows if they don't exist. A line's first entry takes
     /// ordinal 1 (llm-runner counts from 1; a read from 0 means the first entry).
-    pub(crate) fn create_lineage(&self, lineage: &str) -> rusqlite::Result<()> {
+    pub fn create_lineage(&self, lineage: &str) -> rusqlite::Result<()> {
         self.tx.execute(
             "INSERT OR IGNORE INTO harness_runner_lineage(session_ref,lineage,entry_count) VALUES (?1,?2,1)",
             params![self.session_ref, lineage],
@@ -1283,7 +1283,7 @@ impl Tx<'_> {
         Ok(())
     }
 
-    pub(crate) fn entry_catalog(&self, lineage: &str) -> rusqlite::Result<Catalog> {
+    pub fn entry_catalog(&self, lineage: &str) -> rusqlite::Result<Catalog> {
         self.tx
             .query_row(
                 "SELECT lineage, entry_count, host_count, last_mid,
@@ -1315,8 +1315,8 @@ impl Tx<'_> {
     /// Allocate only from the catalog in the caller's session-serialized transaction.
     /// Duplicate MIDs refuse; retries must verify existing content before appending.
     /// The messages are OpenCode 2 rows.
-    #[cfg(test)]
-    pub(crate) fn append_entries(
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn append_entries(
         &self,
         lineage: &str,
         inputs: &[EntryInput<'_>],
@@ -1331,8 +1331,8 @@ impl Tx<'_> {
     }
 
     /// [`Self::append_entries`] for messages of the serializer profile `profile`.
-    #[cfg(test)]
-    pub(crate) fn append_entries_as(
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn append_entries_as(
         &self,
         profile: &str,
         lineage: &str,
@@ -1523,7 +1523,7 @@ impl Tx<'_> {
                     facts: &decoded[offset].run_facts,
                 })?;
             }
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-seams"))]
             visit(|v| {
                 v.written_rows += 1;
                 v.written_bytes += input.raw.len();
@@ -1640,7 +1640,7 @@ impl Tx<'_> {
     /// names nothing). `None` when the runner doesn't hold the body: the caller reads it
     /// back from the harness after its transaction and takes the value with
     /// [`Self::json_value`]. It counts as one body read.
-    pub(crate) fn held_entry_value(
+    pub fn held_entry_value(
         &self,
         lineage: &str,
         mid: &str,
@@ -1654,7 +1654,7 @@ impl Tx<'_> {
                 |r| r.get(0),
             )
             .optional()?;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         if let Some(Some(value)) = &held {
             visit(|v| {
                 v.body_rows += 1;
@@ -1672,7 +1672,7 @@ impl Tx<'_> {
                 .query_row("SELECT json_extract(?1, ?2)", params![raw, path], |r| {
                     r.get(0)
                 })?;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         if let Some(value) = &value {
             visit(|v| {
                 v.body_rows += 1;
@@ -1682,7 +1682,7 @@ impl Tx<'_> {
         Ok(value)
     }
 
-    pub(crate) fn entry_ordinal(&self, lineage: &str, mid: &str) -> rusqlite::Result<Option<u64>> {
+    pub fn entry_ordinal(&self, lineage: &str, mid: &str) -> rusqlite::Result<Option<u64>> {
         self.tx.query_row("SELECT ordinal FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND mid=?3",
             params![self.session_ref, lineage, mid], |r| read_u64(r, 0)).optional()
     }
@@ -1806,11 +1806,7 @@ impl Tx<'_> {
             params![self.session_ref, lineage, sql_i64(ordinal)?], |r| Ok((r.get(0)?, r.get(1)?))).optional()
     }
 
-    pub(crate) fn entry_size(
-        &self,
-        lineage: &str,
-        ordinal: u64,
-    ) -> rusqlite::Result<Option<usize>> {
+    pub fn entry_size(&self, lineage: &str, ordinal: u64) -> rusqlite::Result<Option<usize>> {
         self.tx.query_row("SELECT raw_bytes FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND ordinal=?3", params![self.session_ref,lineage,sql_i64(ordinal)?], |r| read_usize(r, 0)).optional()
     }
 
@@ -1823,7 +1819,7 @@ impl Tx<'_> {
             params![self.session_ref, lineage, mid], |row| read_usize(row, 0)).optional()
     }
 
-    pub(crate) fn entry_by_mid(&self, lineage: &str, mid: &str) -> rusqlite::Result<Option<Entry>> {
+    pub fn entry_by_mid(&self, lineage: &str, mid: &str) -> rusqlite::Result<Option<Entry>> {
         self.entry_index_by_mid(lineage, mid)
             .and_then(|e| self.hydrate_one(e))
     }
@@ -1831,11 +1827,7 @@ impl Tx<'_> {
     /// [`Self::entry_by_mid`]'s index row, its body there only when the runner holds it:
     /// the caller reads the rest back from the harness after its transaction
     /// ([`Tx::body_read`]).
-    pub(crate) fn entry_index_by_mid(
-        &self,
-        lineage: &str,
-        mid: &str,
-    ) -> rusqlite::Result<Option<Entry>> {
+    pub fn entry_index_by_mid(&self, lineage: &str, mid: &str) -> rusqlite::Result<Option<Entry>> {
         self.tx.query_row(&format!("SELECT {COLUMNS} FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 AND mid=?3"),
             params![self.session_ref, lineage, mid], extract).optional()
     }
@@ -1956,7 +1948,7 @@ impl Tx<'_> {
     /// The id and ordinal of the newest assistant entry on `lineage`, at or before ordinal
     /// `at_most` when one is given, from the index columns alone: no body is read. `None`
     /// when the line holds none.
-    pub(crate) fn newest_assistant_entry(
+    pub fn newest_assistant_entry(
         &self,
         lineage: &str,
         at_most: Option<u64>,
@@ -1977,7 +1969,7 @@ impl Tx<'_> {
 
     /// Pick entries by size from an inclusive starting ordinal, then fetch only the
     /// accepted range. Entries the runner holds no body for keep an empty `raw`.
-    pub(crate) fn entry_page_index(
+    pub fn entry_page_index(
         &self,
         lineage: &str,
         start: u64,
@@ -2007,7 +1999,7 @@ impl Tx<'_> {
             ordinals.push(read_u64(row, 0)?);
         }
         drop(candidates);
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         visit(|v| v.vm_steps += statement.get_status(rusqlite::StatementStatus::VmStep));
         let mut entries = Vec::new();
         if let (Some(low), Some(high)) = (ordinals.iter().min(), ordinals.iter().max()) {
@@ -2025,7 +2017,7 @@ impl Tx<'_> {
                     extract,
                 )?
                 .collect::<rusqlite::Result<_>>()?;
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-seams"))]
             visit(|v| v.vm_steps += statement.get_status(rusqlite::StatementStatus::VmStep));
         }
         Ok(Page { catalog, entries })
@@ -2034,7 +2026,7 @@ impl Tx<'_> {
     /// Read the retained window without fetching bodies from the harness. Entries the
     /// runner holds no body for keep an empty `raw`, so callers can compare the line
     /// with the harness even if it has deleted a message.
-    pub(crate) fn full_entry_index(&self, lineage: &str) -> rusqlite::Result<Page> {
+    pub fn full_entry_index(&self, lineage: &str) -> rusqlite::Result<Page> {
         let catalog = self.entry_catalog(lineage)?;
         let mut statement = self.tx.prepare(&format!("SELECT {COLUMNS} FROM harness_runner_entry WHERE session_ref=?1 AND lineage=?2 ORDER BY ordinal"))?;
         let entries: Vec<Entry> = statement
@@ -2050,7 +2042,7 @@ impl Tx<'_> {
                 "entry catalog is not contiguous",
             )));
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         visit(|v| v.rebuild_rows += entries.len());
         Ok(Page { catalog, entries })
     }

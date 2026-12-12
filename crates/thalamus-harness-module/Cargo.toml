@@ -6,11 +6,11 @@ publish = false
 description = "Independent supervised harness control and durable callback process"
 
 [features]
-test-support = ["thalamus-holder/test-support"]
+test-support = ["thalamus-holder/test-support", "thalamus-harness-runner/test-support"]
 # Test-only: compiles the runner's named crash points (src/runner/crash_hook.rs), which
 # the llm-runner conformance probe arms through THALAMUS_RUNNER_CRASH_DIR. Shipped
 # builds never enable it, and without it nothing reads that variable.
-runner-crash-hooks = []
+runner-crash-hooks = ["thalamus-harness-runner/runner-crash-hooks"]
 # Test-only: builds tests/restart_survival_real.rs, the restart-survival cases that run
 # the module under the pinned daemon with real OpenCode 2, Claude Code and Pi. Only the
 # steps that stage those programs enable it: the restart-survival step of
@@ -54,6 +54,7 @@ thalamus-harness = { path = "../thalamus-harness" }
 thalamus-harness-pi = { path = "../thalamus-harness-pi" }
 thalamus-harness-opencode = { path = "../thalamus-harness-opencode" }
 thalamus-harness-support = { path = "../thalamus-harness-support" }
+thalamus-harness-runner = { path = "../thalamus-harness-runner" }
 uuid = { version = "1", features = ["v4", "serde"] }
 rand = { workspace = true }
 hyper = { workspace = true }
@@ -120,6 +121,9 @@ broca-owner-only = { git = "https://github.com/cortexkit/broca.git", rev = "7595
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_SystemInformation"] }
 
 [dev-dependencies]
+# The runner internals and test helpers the module's tests use, which the runner compiles
+# only with `test-support`.
+thalamus-harness-runner = { path = "../thalamus-harness-runner", features = ["test-support", "test-seams"] }
 thalamus-holder = { path = "../thalamus-holder", features = ["test-support"] }
 cortexkit-role-agent-data = { workspace = true, features = ["test-vectors"] }
 # The contract's published session_ref vectors, which head-backup stream names

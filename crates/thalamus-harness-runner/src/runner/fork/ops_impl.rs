@@ -235,11 +235,7 @@ impl Runner {
     /// caller and revocation, a stored answer, a question in flight, expiry and end, then
     /// a new attempt, whose base and account are checked when its model request is asked
     /// for.
-    pub(super) async fn fork_ask(
-        &self,
-        binding: &Binding,
-        params: &Value,
-    ) -> Result<Value, Refusal> {
+    pub async fn fork_ask(&self, binding: &Binding, params: &Value) -> Result<Value, Refusal> {
         let (request, policy) = tools::decode(
             params,
             self.fork_effort_declared(binding.harness()),
@@ -429,7 +425,7 @@ impl Runner {
     /// Store the answer and advance the fork's branch and idle clock in one write.
     /// For a tool-aware run, the stored reports supply usage and have already queued
     /// any payer rows. A legacy host-billed answer queues its single row here.
-    pub(super) fn fork_answered(
+    pub fn fork_answered(
         &self,
         host: &dyn ForkHost,
         fork: &ForkRecord,
@@ -584,7 +580,7 @@ impl Runner {
     /// of the fork ([`ForkHost::end`]); OpenCode 2 deletes the child session only once
     /// Astrocyte has read it. The fork's records go once that is done and its answers have
     /// been kept an hour.
-    pub(crate) async fn fork_retention(&self) {
+    pub async fn fork_retention(&self) {
         let Ok(records) = self.store.read("", |tx| tx.all_forks::<ForkRecord>()) else {
             return;
         };
@@ -751,7 +747,7 @@ impl Runner {
         }
     }
 
-    pub(crate) fn fork_routing_unused(&self, flight: &Flight, value: &Value) {
+    pub fn fork_routing_unused(&self, flight: &Flight, value: &Value) {
         let relay = self
             .store
             .routing
@@ -785,7 +781,7 @@ impl Runner {
     /// request (`ForkStep` in opencode2-plugin/thalamus/wire.ts). The request's base is the
     /// plugin's own (`runner::fork`); the module names it, lists the fork's earlier
     /// questions and answers, and gives the head's output cap.
-    pub(crate) fn fork_flight(
+    pub fn fork_flight(
         &self,
         fork: &ForkRecord,
         ask_id: &str,
@@ -835,7 +831,7 @@ impl Runner {
     }
 
     /// Legacy OpenCode callback: the tool-free protocol has no run identity on this path.
-    pub(crate) async fn fork_step(&self, flight: &Flight) -> Value {
+    pub async fn fork_step(&self, flight: &Flight) -> Value {
         if flight.tool_run.get().is_some() {
             return json!({"managed": true, "refused": NOT_ASKING});
         }
@@ -866,7 +862,7 @@ impl Runner {
 
     /// Grant a send only to the run that is still flying on this fork. Base and
     /// routing admission belong to the first send, not to the continuations.
-    pub(crate) async fn fork_step_for(&self, harness: &str, fork_id: &str, run_id: &str) -> Value {
+    pub async fn fork_step_for(&self, harness: &str, fork_id: &str, run_id: &str) -> Value {
         let not_asking = || json!({"managed": true, "refused": NOT_ASKING});
         let Some(flight) = self.fork_run_flight(harness, fork_id, run_id) else {
             return not_asking();
@@ -928,7 +924,7 @@ impl Runner {
             answer["effort"] = change.marker();
             flight.effort_sent();
         }
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         if let Some(host) = self.fork_host(crate::runner::host::OPENCODE2) {
             host.forks().observe_effort_handoff(&answer);
         }
@@ -952,7 +948,7 @@ impl Runner {
     /// was prepared: its stored messages then hold more than the base, and it will soon
     /// have sent a request the plugin keeps. The plugin asks only before a fork's first
     /// question, so this is not one of the fork's model requests.
-    pub(crate) async fn fork_base(&self, flight: &Flight, model: Option<&str>) -> Value {
+    pub async fn fork_base(&self, flight: &Flight, model: Option<&str>) -> Value {
         match self.fork_base_surface(flight, model).await {
             Ok(surface) => surface,
             Err(refusal) => {
@@ -1012,7 +1008,7 @@ impl Runner {
 
     /// Whether the head still holds, on its current history line, the message `flight`'s
     /// fork was prepared at. A head or a line that can't be read is one that doesn't.
-    pub(crate) fn fork_base_stands(&self, flight: &Flight) -> bool {
+    pub fn fork_base_stands(&self, flight: &Flight) -> bool {
         let Some(at) = flight.step["at"].as_str().filter(|at| !at.is_empty()) else {
             return false;
         };
@@ -1243,8 +1239,8 @@ impl Runner {
 
     /// Accept `plan`'s fork callers as a refresh's newly accepted generation would, for
     /// tests that don't go through `session.refresh`.
-    #[cfg(test)]
-    pub(in crate::runner) fn fork_refreshed(&self, binding: &Binding, plan: &Value) {
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn fork_refreshed(&self, binding: &Binding, plan: &Value) {
         let Some(plan) = plan.as_object() else {
             return;
         };
@@ -1259,7 +1255,7 @@ impl Runner {
     }
 
     /// Whether OpenCode session `native` is a fork's child session, by the stored forks.
-    pub(crate) fn fork_child(&self, native: &str) -> bool {
+    pub fn fork_child(&self, native: &str) -> bool {
         self.store
             .read("", |tx| tx.fork_of_child(native))
             .ok()
@@ -1267,7 +1263,7 @@ impl Runner {
             .is_some()
     }
 
-    pub(crate) fn fork_payer_rows(&self, fork: &ForkRecord, rows: &[Value]) {
+    pub fn fork_payer_rows(&self, fork: &ForkRecord, rows: &[Value]) {
         if let Err(error) = self
             .store
             .write(&fork.child, |tx| tx.payer_on_fork_rows(rows))

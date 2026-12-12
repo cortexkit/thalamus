@@ -152,7 +152,7 @@ pub(crate) fn prune_media_notes(
 impl Runner {
     /// Validated notes for a full host render of this session. A note never substitutes
     /// for a different image, even if the host reused the same message and part IDs.
-    pub(crate) async fn media_notes(&self, reference: &str) -> Vec<MediaNote> {
+    pub async fn media_notes(&self, reference: &str) -> Vec<MediaNote> {
         let Ok(Some(state)) = self.store.read(reference, |tx| read(tx.tx, reference)) else {
             return Vec::new();
         };
@@ -221,7 +221,7 @@ impl Runner {
         }).collect()
     }
 
-    pub(crate) async fn answer_media_notes_if_full(&self, reference: &str, answer: &mut Value) {
+    pub async fn answer_media_notes_if_full(&self, reference: &str, answer: &mut Value) {
         if answer["held"]["same"] == true
             || (answer.get("plan").is_none_or(Value::is_null)
                 && answer.get("ride_plan").is_none_or(Value::is_null))

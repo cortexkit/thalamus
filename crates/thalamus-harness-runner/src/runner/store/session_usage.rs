@@ -21,7 +21,7 @@ mod tests;
 impl Tx<'_> {
     /// Count the step `raw` records, if it is one, under run `run_id`: once per message
     /// id for the session's lifetime. The message is stored at `ordinal` of `lineage`.
-    pub(crate) fn count_step(
+    pub fn count_step(
         &self,
         lineage: &str,
         ordinal: u64,
@@ -214,7 +214,7 @@ impl Tx<'_> {
     }
 
     /// The session's spend so far, or `None` before its first counted step.
-    pub(crate) fn session_usage(&self) -> rusqlite::Result<Option<SessionUsage>> {
+    pub fn session_usage(&self) -> rusqlite::Result<Option<SessionUsage>> {
         self.tx
             .query_row(
                 "SELECT usage FROM harness_runner_session_usage WHERE session_ref=?1",

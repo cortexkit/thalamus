@@ -42,7 +42,7 @@ impl Lifecycle {
 
 impl Runner {
     #[cfg(any(unix, windows))]
-    pub(crate) fn private_host_launches(
+    pub fn private_host_launches(
         &self,
         harness: &str,
     ) -> Result<std::collections::BTreeMap<String, super::host::Launch>, Error> {
@@ -63,7 +63,7 @@ impl Runner {
     /// An already running private process may survive a restart only if the
     /// current lineage still has a turn or a message to finish on it.
     #[cfg(any(unix, windows))]
-    pub(crate) fn private_host_has_work(
+    pub fn private_host_has_work(
         &self,
         reference: &str,
         key: &str,
@@ -94,7 +94,7 @@ impl Runner {
     }
 
     #[cfg(any(unix, windows))]
-    pub(crate) fn pi_took_nothing(&self, reference: &str) -> Result<bool, Error> {
+    pub fn pi_took_nothing(&self, reference: &str) -> Result<bool, Error> {
         self.store.snapshot(reference, |tx| {
             let Some(record) = tx.session::<SessionRecord>()? else {
                 return Ok(false);
@@ -112,7 +112,7 @@ impl Runner {
     }
 
     #[cfg(any(unix, windows, test))]
-    pub(crate) fn seed_pi_session_files(&self, host: &impl PiAttachment) -> Result<usize, Error> {
+    pub fn seed_pi_session_files(&self, host: &impl PiAttachment) -> Result<usize, Error> {
         let sessions = self.store.pi_session_files()?;
         let rows = sessions.len();
         for (key, file) in sessions {
@@ -124,7 +124,7 @@ impl Runner {
     /// Snapshot the session record and newest indexed host entry before host I/O.
     /// Recheck the session identity, journal locator and intake position before applying
     /// the tail read.
-    pub(crate) async fn recover_pi_handoffs(
+    pub async fn recover_pi_handoffs(
         &self,
         host: &Arc<impl PiAttachment>,
         reference: &str,
@@ -178,7 +178,7 @@ impl Runner {
 
     /// Apply a head's installation plan before attaching its external host. The
     /// session gate spans selection and fetch, so concurrent opens cannot refetch.
-    pub(crate) async fn open_pi_head(
+    pub async fn open_pi_head(
         &self,
         host: &Arc<impl PiAttachment>,
         source: &dyn plan::HeadPlanSource,
@@ -546,7 +546,7 @@ impl Runner {
 
     /// Acquire the mutation lock so first-need crash reconciliation uses the same
     /// guarded I/O path as watcher and native-history awakening.
-    pub(crate) async fn awaken(&self, reference: &str) -> Result<Option<SessionRecord>, Refusal> {
+    pub async fn awaken(&self, reference: &str) -> Result<Option<SessionRecord>, Refusal> {
         let mut guard = Some(self.lock(reference).await);
         self.awaken_guarded(reference, &mut guard).await
     }
@@ -682,7 +682,7 @@ impl Runner {
     /// later. A send the lost host never took, whose run hasn't started, stays queued
     /// for the session's next host instead. A parked session woken for a send or a read
     /// has no run open.
-    pub(super) fn relaunch_failed(
+    pub fn relaunch_failed(
         &self,
         reference: &str,
         session: &mut SessionRecord,
@@ -779,7 +779,7 @@ impl Runner {
 
     /// A live Pi fork needs the head's host even when the head has no unsettled runs.
     /// Otherwise, only durable window and run metadata can authorize skipping a relaunch.
-    pub(super) fn quiescent(&self, reference: &str) -> bool {
+    pub fn quiescent(&self, reference: &str) -> bool {
         self.quiescent_with_restore(reference, None)
     }
 
@@ -788,7 +788,7 @@ impl Runner {
             if self.pi_fork_in_flight(reference) || self.cut_work_pending(reference)? {
                 return Ok(false);
             }
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-seams"))]
             super::tests_sweep_cost::count("standalone quiescence snapshot", 1);
             self.store.snapshot(reference, |tx| {
                 let restored = match restored {
@@ -872,12 +872,7 @@ impl Runner {
     /// A scheduling hint only. The claim can lose to a send; the guarded park
     /// checks quiescence again before it stops anything.
     #[cfg(any(unix, windows))]
-    pub(crate) fn room_idle_since(
-        &self,
-        reference: &str,
-        key: &str,
-        generation: &str,
-    ) -> Option<u64> {
+    pub fn room_idle_since(&self, reference: &str, key: &str, generation: &str) -> Option<u64> {
         let session = self.session(reference).ok()??;
         if session.key != key
             || session.head
@@ -903,7 +898,7 @@ impl Runner {
     /// Order a room claim against a send on the same session. No caller-supplied
     /// snapshot can authorize stopping a replacement process.
     #[cfg(any(unix, windows))]
-    pub(crate) async fn park_host_generation(
+    pub async fn park_host_generation(
         &self,
         reference: &str,
         key: &str,
@@ -914,7 +909,7 @@ impl Runner {
     }
 
     #[cfg(any(unix, windows))]
-    pub(crate) async fn park_idle_host_generation(
+    pub async fn park_idle_host_generation(
         &self,
         reference: &str,
         key: &str,
@@ -938,8 +933,8 @@ impl Runner {
             .await
     }
 
-    #[cfg(all(test, unix))]
-    pub(crate) async fn hold_session_for_room_test(&self, reference: &str) -> impl Send + 'static {
+    #[cfg(all(any(test, feature = "test-seams"), unix))]
+    pub async fn hold_session_for_room_test(&self, reference: &str) -> impl Send + 'static {
         self.lock(reference).await
     }
 
@@ -1057,8 +1052,8 @@ impl Runner {
 
     /// A watcher-only check over indexed live records and the bounded transport
     /// state, never the transcript or the list of historical runs and deliveries.
-    #[cfg(test)]
-    pub(super) async fn park_if_idle(
+    #[cfg(any(test, feature = "test-seams"))]
+    pub async fn park_if_idle(
         &self,
         reference: &str,
         guard: &mut Option<super::session_lock::SessionGuard>,

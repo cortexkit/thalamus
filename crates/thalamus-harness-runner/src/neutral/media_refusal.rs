@@ -22,7 +22,7 @@ enum Shape {
 }
 
 #[derive(Clone, Debug)]
-pub(crate) struct MediaRefusal {
+pub struct MediaRefusal {
     pub status: u16,
     pub message: String,
     pub over: MediaOver,
@@ -58,11 +58,11 @@ pub(crate) fn run_error_wire(error: RunError) -> Value {
     wire
 }
 
-pub(crate) fn observes_status(status: u16) -> bool {
+pub fn observes_status(status: u16) -> bool {
     RECORDED.iter().any(|(recorded, _)| *recorded == status)
 }
 
-pub(crate) fn parse(status: u16, body: &[u8]) -> Option<MediaRefusal> {
+pub fn parse(status: u16, body: &[u8]) -> Option<MediaRefusal> {
     if !observes_status(status) {
         return None;
     }
@@ -174,18 +174,18 @@ mod tests {
     #[test]
     fn only_recorded_media_refusal_shapes_override_the_provider_error() {
         let anthropic = include_bytes!(
-            "../../test-vectors/provider-media-refusals-v2/anthropic-count-400.json"
+            "../../../thalamus-harness-module/test-vectors/provider-media-refusals-v2/anthropic-count-400.json"
         );
         let large = include_bytes!(
-            "../../test-vectors/provider-media-refusals-v2/anthropic-request-bytes-413.json"
+            "../../../thalamus-harness-module/test-vectors/provider-media-refusals-v2/anthropic-request-bytes-413.json"
         );
         let openai = include_bytes!(
-            "../../test-vectors/provider-media-refusals-v2/openai-chat-count-400.json"
+            "../../../thalamus-harness-module/test-vectors/provider-media-refusals-v2/openai-chat-count-400.json"
         );
         let gemini =
-            include_bytes!("../../test-vectors/provider-media-refusals-v2/gemini-count-500.json");
+            include_bytes!("../../../thalamus-harness-module/test-vectors/provider-media-refusals-v2/gemini-count-500.json");
         let responses = include_bytes!(
-            "../../test-vectors/provider-media-refusals-v2/openai-responses-count-200.sse"
+            "../../../thalamus-harness-module/test-vectors/provider-media-refusals-v2/openai-responses-count-200.sse"
         );
         assert!(parse(500, gemini).is_none());
         assert!(parse(200, responses).is_none());
@@ -229,7 +229,7 @@ mod tests {
     #[test]
     fn provider_media_refusal_fixtures_use_synthetic_trace_metadata() {
         let anthropic: Value = serde_json::from_str(include_str!(
-            "../../test-vectors/provider-media-refusals-v2/anthropic-count-400.json"
+            "../../../thalamus-harness-module/test-vectors/provider-media-refusals-v2/anthropic-count-400.json"
         ))
         .unwrap();
         assert!(
@@ -238,7 +238,7 @@ mod tests {
         );
 
         let response = include_str!(
-            "../../test-vectors/provider-media-refusals-v2/openai-responses-count-200.sse"
+            "../../../thalamus-harness-module/test-vectors/provider-media-refusals-v2/openai-responses-count-200.sse"
         )
         .lines()
         .filter_map(|line| line.strip_prefix("data: "))

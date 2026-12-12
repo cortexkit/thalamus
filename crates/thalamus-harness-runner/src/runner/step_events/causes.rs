@@ -9,7 +9,7 @@ use serde_json::Value;
 use super::super::{Runner, SessionRecord};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Facts {
+pub struct Facts {
     pub account_ref: Option<String>,
     pub view_version: Option<u64>,
     pub tools_digest: Option<String>,
@@ -37,7 +37,7 @@ struct Request {
 /// As with compaction's rendered steps, keep only the latest eight requests per session.
 /// A snapshot can explain later steps in the same run and history line, never another run.
 #[derive(Default)]
-pub(crate) struct Requests(Mutex<HashMap<String, VecDeque<Request>>>);
+pub struct Requests(Mutex<HashMap<String, VecDeque<Request>>>);
 
 impl Requests {
     pub(crate) fn record(
@@ -67,13 +67,7 @@ impl Requests {
         }
     }
 
-    pub(crate) fn of(
-        &self,
-        session: &str,
-        run: &str,
-        lineage: &str,
-        ordinal: u64,
-    ) -> Option<Facts> {
+    pub fn of(&self, session: &str, run: &str, lineage: &str, ordinal: u64) -> Option<Facts> {
         self.0
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -88,7 +82,7 @@ impl Requests {
             .map(|request| request.facts.clone())
     }
 
-    pub(crate) fn forget(&self, session: &str) {
+    pub fn forget(&self, session: &str) {
         self.0
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -99,7 +93,7 @@ impl Requests {
 /// Hash the ordered definitions the plugins install, not registration metadata or
 /// the signed-floor tool-set identity (which deliberately ignores order). Selecting
 /// the definition members excludes cache markers without stripping schema properties.
-pub(crate) fn digests(system: &str, tools: &Value) -> (String, String) {
+pub fn digests(system: &str, tools: &Value) -> (String, String) {
     let definitions: Vec<Value> = tools
         .as_array()
         .into_iter()
@@ -134,7 +128,7 @@ impl Runner {
             .record(reference, run, lineage, after, facts);
     }
 
-    pub(crate) fn remember_step_causes(
+    pub fn remember_step_causes(
         &self,
         reference: &str,
         session: &SessionRecord,
@@ -157,7 +151,7 @@ impl Runner {
     /// `None` means no view applies yet, recorded as view 0, as the other hosts record a
     /// session without one. The signed floor names the newest reply whose signed reasoning
     /// the gateway leaves out of requests, read as it forwards.
-    pub(crate) fn remember_sent_request(
+    pub fn remember_sent_request(
         &self,
         reference: &str,
         system: &str,

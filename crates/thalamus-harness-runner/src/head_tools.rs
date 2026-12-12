@@ -25,14 +25,14 @@ static WAIT_SLICE_MS: AtomicU64 = AtomicU64::new(50_000);
 /// stopped asking (it was stopped or restarted), before it is dropped.
 const UNCOLLECTED: Duration = Duration::from_secs(600);
 
-#[cfg(test)]
-pub(crate) fn set_wait_slice_for_test(slice: Duration) {
+#[cfg(any(test, feature = "test-seams"))]
+pub fn set_wait_slice_for_test(slice: Duration) {
     WAIT_SLICE_MS.store(slice.as_millis() as u64, Ordering::Relaxed);
 }
 
 /// What a host asks of a plan tool call.
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ToolOp {
+pub enum ToolOp {
     /// Start the call, and wait for it up to one slice.
     Execute,
     /// Wait again, up to one slice, for a call an earlier request left pending.
@@ -59,12 +59,12 @@ type CallLanes = Arc<Mutex<BTreeMap<(String, String), Arc<Lane>>>>;
 const LET_GO_EVERY: Duration = Duration::from_secs(60);
 
 /// A session's lane, with the runner's reference for the session it was frozen for.
-struct Frozen {
+pub struct Frozen {
     reference: String,
     scope: crate::management::SessionScope,
     generation: u64,
     definitions: Option<Value>,
-    lane: Arc<Lane>,
+    pub lane: Arc<Lane>,
 }
 
 impl Frozen {
@@ -114,11 +114,11 @@ impl Drop for CallLane {
     }
 }
 
-pub(crate) struct HeadTools {
-    runner: Arc<Runner>,
+pub struct HeadTools {
+    pub runner: Arc<Runner>,
     transport: Arc<Transport>,
     ledger: SharedLedger,
-    away: Arc<crate::absent::AwayClock>,
+    pub away: Arc<crate::absent::AwayClock>,
     /// The host whose sessions' keyed calls these are, when they have keys. A provider's
     /// notices about a call sent with no request of the host's behind it (a lost
     /// read-only call sent again when the module starts) go to the call's session on it.
@@ -126,7 +126,7 @@ pub(crate) struct HeadTools {
     /// has none recorded.
     host: Option<Arc<dyn crate::runner::host::Host>>,
     /// Each session's lane, by native session id.
-    lanes: Mutex<BTreeMap<String, Arc<Frozen>>>,
+    pub lanes: Mutex<BTreeMap<String, Arc<Frozen>>>,
     /// Each session's tools' execution modes, by native session id, read from the daemon
     /// once for each lane ([`HeadTools::execution_mode`]).
     modes: Mutex<BTreeMap<String, Arc<durable::Modes>>>,
@@ -140,7 +140,7 @@ pub(crate) struct HeadTools {
     /// The module this process runs as, which carries its calls to their providers: the
     /// custodian a provider names on their late results.
     carrier: &'static str,
-    calling: CallLanes,
+    pub calling: CallLanes,
     unnamed: notices::Unnamed,
     /// The harness served by a lane whose interrupting sends fence new calls.
     interrupts_fenced: std::sync::OnceLock<&'static str>,
@@ -152,7 +152,7 @@ impl HeadTools {
     /// Plan tool calls for `host`'s sessions. With a host, the keyed calls an earlier run
     /// of the module sent and still waits for are taken up again at once
     /// ([`HeadTools::resume`]).
-    pub(crate) fn new(
+    pub fn new(
         runner: Arc<Runner>,
         transport: Arc<Transport>,
         ledger: SharedLedger,
@@ -204,13 +204,13 @@ impl HeadTools {
         });
     }
 
-    pub(crate) fn fence_interrupts(&self, harness: &'static str) {
+    pub fn fence_interrupts(&self, harness: &'static str) {
         let _ = self.interrupts_fenced.set(harness);
     }
 
     /// A claim is inserted before this check, so the stop either sees the claim in its
     /// wait set or the claim sees the durable interrupt and never reaches the provider.
-    pub(crate) fn interrupt_tool_answer(&self, reference: &str) -> Option<Value> {
+    pub fn interrupt_tool_answer(&self, reference: &str) -> Option<Value> {
         let harness = self.interrupts_fenced.get()?;
         match self.runner.pending_interrupt(reference, harness) {
             Ok(None) => None,
@@ -225,7 +225,7 @@ impl HeadTools {
 
     /// Wait on the session's already claimed calls. The caller and the tool lane keep
     /// their own deadlines; the stop does not cancel or extend either one.
-    pub(crate) async fn wait_before_interrupt(&self, reference: &str, session: &str) {
+    pub async fn wait_before_interrupt(&self, reference: &str, session: &str) {
         let mut answers = self.keyed_answers_of(reference);
         answers.extend(
             self.running
@@ -245,7 +245,7 @@ impl HeadTools {
     /// Closing a lane closes its routes to its providers and their push drains. A
     /// lane with a call still running stays until that call's outcome is known, so this
     /// never stops a call.
-    pub(crate) async fn let_go(&self) {
+    pub async fn let_go(&self) {
         let frozen: Vec<(String, String)> = self
             .lanes
             .lock()
@@ -291,7 +291,7 @@ impl HeadTools {
     }
 
     /// The runner's send path for session `reference`'s provider notices.
-    pub(crate) fn notice_target(&self, reference: &str) -> NoticeTarget {
+    pub fn notice_target(&self, reference: &str) -> NoticeTarget {
         NoticeTarget::Runner(Arc::new(notices::RunnerNotices {
             runner: self.runner.clone(),
             reference: reference.to_owned(),
@@ -329,7 +329,7 @@ impl HeadTools {
 
     /// Forget `session`'s lane, so its next call freezes it again from the plan in effect:
     /// after a verified plan change, new tools run and dropped ones don't.
-    pub(crate) fn forget(&self, session: &str) {
+    pub fn forget(&self, session: &str) {
         // A call still running in the lane keeps it until the call ends ([`CallLanes`]).
         if let Some(frozen) = self.lanes.lock().unwrap().remove(session) {
             self.loops.forget(&frozen.reference);
@@ -339,13 +339,13 @@ impl HeadTools {
 
     /// This instance's name in the call records it writes: a record naming another was
     /// sent by an earlier run of the module, and no lane here can stop that call.
-    pub(crate) fn incarnation(&self) -> &str {
+    pub fn incarnation(&self) -> &str {
         &self.incarnation
     }
 
     /// Whether the call `value` names by its key was already sent: then every request for
     /// it is answered from its record, before any check of the session's runs or plan.
-    pub(crate) fn recorded(&self, reference: &str, value: &Value) -> bool {
+    pub fn recorded(&self, reference: &str, value: &Value) -> bool {
         value["call_key"]
             .as_str()
             .is_some_and(|key| matches!(self.runner.tool_call_record(reference, key), Ok(Some(_))))
@@ -367,7 +367,7 @@ impl HeadTools {
         .await
     }
 
-    async fn lane_reading(
+    pub async fn lane_reading(
         &self,
         reference: &str,
         session: &str,
@@ -501,7 +501,7 @@ impl HeadTools {
     /// or `wait` request answers within one slice ([`WAIT_SLICE_MS`]): the call's answer
     /// when it has settled, or `{"pending": true}`, and the host then asks again with
     /// `wait`. No request stays open longer than a slice, however long the call is held.
-    pub(crate) async fn call(
+    pub async fn call(
         self: &Arc<Self>,
         host: NoticeTarget,
         reference: &str,
@@ -525,7 +525,7 @@ impl HeadTools {
 
     /// Dispatch a call whose host already checked the structured lane. In particular,
     /// a call before the submit block must not be gated again by its arrival time.
-    pub(crate) async fn call_after_structured_gate(
+    pub async fn call_after_structured_gate(
         self: &Arc<Self>,
         _host: NoticeTarget,
         reference: &str,
@@ -739,7 +739,7 @@ impl HeadTools {
         !id.is_empty() && id.len() <= 256 && !id.chars().any(char::is_control)
     }
 
-    pub(crate) async fn structured_at_step_limit(
+    pub async fn structured_at_step_limit(
         &self,
         reference: &str,
         value: &Value,
@@ -877,10 +877,8 @@ enum Admitted {
     Answer(Value),
 }
 
-mod durable;
+pub mod durable;
 mod loops;
 pub(crate) use durable::withdraw_retiring_calls;
 pub(crate) use loops::NEVER_EXECUTED;
-mod notices;
-#[cfg(test)]
-mod tests;
+pub mod notices;

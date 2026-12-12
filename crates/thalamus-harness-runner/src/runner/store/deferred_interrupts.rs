@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct Intent {
+pub struct Intent {
     pub run_id: String,
     pub native_session: String,
     pub expected_host: thalamus_harness::process_identity::ProcessIdentity,
@@ -33,7 +33,7 @@ impl Intent {
 }
 
 impl Tx<'_> {
-    pub(crate) fn deferred_interrupts(&self) -> rusqlite::Result<Vec<Intent>> {
+    pub fn deferred_interrupts(&self) -> rusqlite::Result<Vec<Intent>> {
         let mut statement = self.tx.prepare("SELECT intent FROM harness_runner_deferred_interrupts WHERE session_ref=?1 ORDER BY run_id")?;
         let rows = statement.query_map([self.session_ref], |row| {
             let raw: String = row.get(0)?;
@@ -48,14 +48,14 @@ impl Tx<'_> {
         rows.collect()
     }
 
-    pub(crate) fn keep_deferred_interrupt(&self, intent: &Intent) -> rusqlite::Result<()> {
+    pub fn keep_deferred_interrupt(&self, intent: &Intent) -> rusqlite::Result<()> {
         let raw = serde_json::to_string(intent)
             .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
         self.tx.execute("INSERT OR IGNORE INTO harness_runner_deferred_interrupts(session_ref,run_id,intent) VALUES (?1,?2,?3)",params![self.session_ref,intent.run_id,raw])?;
         Ok(())
     }
 
-    pub(crate) fn forget_deferred_interrupt(&self, run_id: &str) -> rusqlite::Result<()> {
+    pub fn forget_deferred_interrupt(&self, run_id: &str) -> rusqlite::Result<()> {
         self.tx.execute(
             "DELETE FROM harness_runner_deferred_interrupts WHERE session_ref=?1 AND run_id=?2",
             params![self.session_ref, run_id],

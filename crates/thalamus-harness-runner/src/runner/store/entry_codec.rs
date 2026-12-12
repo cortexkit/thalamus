@@ -1,11 +1,11 @@
 //! Harness-specific extraction at the ingest boundary. Stored rows, not codecs, serve
 //! ordinary reads; the decoded facts travel with each new entry through its writers.
-mod anthropic;
-pub(crate) mod anthropic_formats;
-pub(crate) mod opencode2;
-pub(crate) mod opencode2_protocol;
-pub(crate) mod pi;
-pub(crate) mod pi_delivery;
+pub mod anthropic;
+pub mod anthropic_formats;
+pub mod opencode2;
+pub mod opencode2_protocol;
+pub mod pi;
+pub mod pi_delivery;
 
 pub const TOOL_NOT_SELECTED: &str = "tool_not_selected";
 pub const NOT_EXECUTED_AT_STEP_LIMIT: &str = "not_executed_at_step_limit";
@@ -17,7 +17,7 @@ use serde_json::Value;
 pub(crate) type Description =
     Result<(Described, Vec<media::StoredPart>, Vec<media::MediaPart>), String>;
 
-pub(crate) trait EntryCodec: Sync {
+pub trait EntryCodec: Sync {
     /// The serializer profile whose strip list gives this harness's served form.
     fn profile(&self) -> &'static str;
     /// Whether this profile's bodies name no message id, so an entry's id is the one its
@@ -151,7 +151,7 @@ fn tool_media_marker(mime: &str, bytes: &[u8]) -> Value {
 }
 
 #[derive(Default)]
-pub(crate) struct LengthCalls<'a> {
+pub struct LengthCalls<'a> {
     pub has_tools: bool,
     pub incomplete: Vec<&'a str>,
     pub waiting: Vec<&'a str>,
@@ -159,7 +159,7 @@ pub(crate) struct LengthCalls<'a> {
 
 /// What became of a tool call, as the stored message holding it says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CallState {
+pub enum CallState {
     /// The model is still writing the call: its arguments may still change.
     Writing,
     /// Handed to its tool, with no result yet.
@@ -179,7 +179,7 @@ pub(crate) enum CallState {
 
 /// A tool call as a stored message holds it, for a run's call records.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct StoredCall {
+pub struct StoredCall {
     /// The model's id for the call.
     pub tool_call_id: String,
     pub name: String,
@@ -193,19 +193,19 @@ pub(crate) struct StoredCall {
 }
 
 /// A tool call as a stored message holds it, for describing live tool events.
-pub(crate) struct ToolCallRef {
+pub struct ToolCallRef {
     pub name: String,
     pub input: Value,
     pub call_key: Option<String>,
 }
 
-pub(crate) struct NativePart {
+pub struct NativePart {
     pub wire: usize,
     pub id: String,
     pub digest: String,
 }
 
-pub(crate) struct DecodedEntry<'a> {
+pub struct DecodedEntry<'a> {
     pub codec: &'static dyn EntryCodec,
     pub value: &'a Value,
     pub mid: Option<&'a str>,
@@ -216,7 +216,7 @@ pub(crate) struct DecodedEntry<'a> {
     pub content_digest: String,
     pub delivered_as: Option<String>,
     pub native_parts: Option<Vec<NativePart>>,
-    pub(in crate::runner) run_facts: EntryFacts,
+    pub run_facts: EntryFacts,
     pub created: u64,
     /// When the host finished writing the entry, in milliseconds since the epoch: a reply
     /// once its model step ended, any other entry when it was written. `None` while the
@@ -241,7 +241,7 @@ impl DecodedEntry<'_> {
     }
 }
 
-pub(crate) fn for_profile(profile: &str) -> rusqlite::Result<&'static dyn EntryCodec> {
+pub fn for_profile(profile: &str) -> rusqlite::Result<&'static dyn EntryCodec> {
     match profile {
         crate::compaction::PI_SERIALIZER_PROFILE => Ok(&pi::Pi),
         crate::compaction::OPENCODE2_SERIALIZER_PROFILE => Ok(&opencode2::OpenCode2),
@@ -252,12 +252,12 @@ pub(crate) fn for_profile(profile: &str) -> rusqlite::Result<&'static dyn EntryC
     }
 }
 
-pub(crate) fn for_session(session: &SessionRecord) -> rusqlite::Result<&'static dyn EntryCodec> {
+pub fn for_session(session: &SessionRecord) -> rusqlite::Result<&'static dyn EntryCodec> {
     for_harness(&session.harness)
 }
 
 /// The codec for a session stored under `harness`.
-pub(crate) fn for_harness(harness: &str) -> rusqlite::Result<&'static dyn EntryCodec> {
+pub fn for_harness(harness: &str) -> rusqlite::Result<&'static dyn EntryCodec> {
     // The session's stored harness decides how its entries decode, the same rule its
     // compaction Setup declares to the provider. A plan rarely names a profile, and a
     // session without a compaction item still has entries to decode.
@@ -271,7 +271,7 @@ pub(crate) fn for_harness(harness: &str) -> rusqlite::Result<&'static dyn EntryC
 /// whose bodies carry their own id the body's id stands, and a caller compares it with
 /// `mid`; for one whose bodies carry none ([`EntryCodec::ids_from_index`]) the entry takes
 /// `mid`, so every path names the entry by the same id the index holds.
-pub(crate) fn decode_with_id<'a>(
+pub fn decode_with_id<'a>(
     codec: &dyn EntryCodec,
     value: &'a Value,
     mid: &'a str,
@@ -283,7 +283,7 @@ pub(crate) fn decode_with_id<'a>(
     decoded
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 thread_local! {
     static DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }

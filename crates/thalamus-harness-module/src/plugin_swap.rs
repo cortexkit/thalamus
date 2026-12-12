@@ -192,14 +192,7 @@ pub(crate) fn active(listing: &Value, folder: &Path) -> bool {
     ours.peek().is_some() && ours.all(|entry| entry["state"]["status"] == "active")
 }
 
-pub(crate) fn registration(session: &str, surface: &Value) -> Value {
-    let tools = surface["tools"].as_array().cloned().unwrap_or_default();
-    let allowed: Vec<&str> = tools
-        .iter()
-        .filter_map(|tool| tool["name"].as_str())
-        .collect();
-    json!({"session_id":session, "tools":tools, "allowed":allowed})
-}
+pub(crate) use crate::runner::loader_registrations::registration;
 
 #[cfg(test)]
 mod tests;

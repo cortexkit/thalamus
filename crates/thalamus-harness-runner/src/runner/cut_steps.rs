@@ -206,11 +206,7 @@ fn end(
 
 /// Whether the newest stored step calls for an output-limit stop or is a truncated
 /// final answer. This only reads runner records; it never asks the host.
-pub(super) fn decision(
-    tx: &store::Tx<'_>,
-    lineage: &str,
-    run: &str,
-) -> rusqlite::Result<(bool, bool)> {
+pub fn decision(tx: &store::Tx<'_>, lineage: &str, run: &str) -> rusqlite::Result<(bool, bool)> {
     let (_, transport) = tx.transport()?;
     let Some(step) = LengthStep::from_transport(&transport)? else {
         return Ok((false, false));
@@ -291,7 +287,7 @@ impl Runner {
     }
     /// Commit the runner's hard stop before the host refuses its next request or tool
     /// call. No host I/O belongs in this transaction.
-    pub(crate) fn end_guarded_run(
+    pub fn end_guarded_run(
         &self,
         session_ref: &str,
         run: &str,
@@ -317,7 +313,7 @@ impl Runner {
 
     /// Keep the stored length-stopped reply as the completed answer before refusing
     /// its continuation. The refusal can make the host report a failed turn.
-    pub(crate) fn complete_cut_answer(
+    pub fn complete_cut_answer(
         &self,
         session_ref: &str,
         run: &str,
@@ -356,7 +352,7 @@ impl Runner {
         })?)
     }
 
-    pub(crate) fn cut_result_seen(&self, session_ref: &str, id: &str) -> Result<bool, Refusal> {
+    pub fn cut_result_seen(&self, session_ref: &str, id: &str) -> Result<bool, Refusal> {
         Ok(self.store.read(session_ref, |tx| {
             let (_, state) = tx.transport()?;
             let Some(mid) = state[STATE]["mid"].as_str() else {

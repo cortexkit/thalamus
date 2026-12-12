@@ -44,11 +44,11 @@ use std::path::{Path, PathBuf};
 use thalamus_harness::contract::SessionId;
 
 /// The op's name.
-pub(crate) const SESSION_EXPORT: &str = "session.export";
+pub const SESSION_EXPORT: &str = "session.export";
 /// Refused: a run is active, or the host isn't known to be idle.
-pub(crate) const SESSION_BUSY: &str = "session_busy";
+pub const SESSION_BUSY: &str = "session_busy";
 /// Refused: something is still on its way to the session, so its owner isn't holding it.
-pub(crate) const SESSION_NOT_HELD: &str = "session_not_held";
+pub const SESSION_NOT_HELD: &str = "session_not_held";
 /// Refused: the session's host can't export what it holds.
 pub(crate) const UNSUPPORTED: &str = "unsupported";
 
@@ -56,9 +56,10 @@ pub(crate) const UNSUPPORTED: &str = "unsupported";
 /// resolves (`XDG_DATA_HOME`, else the platform's data folder), so it is the same folder
 /// on every platform Broca reads it on.
 pub(super) fn import_folder() -> Result<PathBuf, String> {
-    #[cfg(test)]
-    return Ok(test_folder::shared());
-    #[cfg(not(test))]
+    #[cfg(any(test, feature = "test-seams"))]
+    if crate::test_seams::on() {
+        return Ok(test_folder::shared());
+    }
     import_folder_in(&cortexkit_store_types::resolve_data_home())
 }
 
@@ -105,15 +106,15 @@ pub(super) fn ensure_folder(folder: &Path) -> Result<(), String> {
 }
 
 /// Tests point the import folder at their scratch folder, never the person's data home.
-#[cfg(test)]
-pub(crate) mod test_folder {
+#[cfg(any(test, feature = "test-seams"))]
+pub mod test_folder {
     use std::path::PathBuf;
     static FOLDER: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
 
     /// The folder every export in this test process writes to: the first test to ask
     /// sets it, so tests running side by side share it and tell their files apart by
     /// name.
-    pub(crate) fn shared() -> PathBuf {
+    pub fn shared() -> PathBuf {
         FOLDER
             .lock()
             .unwrap_or_else(|p| p.into_inner())
@@ -125,7 +126,7 @@ pub(crate) mod test_folder {
 
     /// The files of `session`'s exports in the shared folder, staged or published: an
     /// export's name holds its session id between dashes.
-    pub(crate) fn written(session: &str) -> Vec<String> {
+    pub fn written(session: &str) -> Vec<String> {
         let marker = format!("-{session}-");
         std::fs::read_dir(shared())
             .map(|entries| {
@@ -139,7 +140,7 @@ pub(crate) mod test_folder {
 
     /// The highest `§N§` number prefixed to a part in `text`, a model request as the
     /// model received it: a number the model was shown.
-    pub(crate) fn highest_prefixed(text: &str) -> Option<u64> {
+    pub fn highest_prefixed(text: &str) -> Option<u64> {
         text.split('\u{a7}')
             .collect::<Vec<_>>()
             .windows(2)
@@ -223,20 +224,20 @@ impl Drop for ExportFile {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 impl ExportFile {
     /// A file staged in `folder`, for a test of what a host writes into one.
-    pub(crate) fn stage_for_test(folder: &Path) -> Self {
+    pub fn stage_for_test(folder: &Path) -> Self {
         Self::stage(folder, "test").unwrap()
     }
 
     /// What was written into the staged file so far, read back from disk.
-    pub(crate) fn written_for_test(&self) -> Vec<u8> {
+    pub fn written_for_test(&self) -> Vec<u8> {
         std::fs::read(&self.staged).unwrap()
     }
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
@@ -406,7 +407,7 @@ fn side_rows(
 /// A call side-file row contains frozen facts and the call's explicit host locators.
 /// The key is opaque: neither locator is obtained by splitting or interpreting it.
 /// Imported calls can share a key with a call minted here, so deduplicate by carrier too.
-fn call_row(
+pub fn call_row(
     mid: &str,
     served: &Value,
     seen: &mut std::collections::HashSet<(String, String)>,
@@ -693,13 +694,13 @@ impl Runner {
 
     /// Freeze the same per-call facts as reads, in current-history order. In particular,
     /// neither a missing schema pin nor a missing time is inferred from another fact.
-    async fn export_calls(
+    pub async fn export_calls(
         &self,
         reference: &str,
         session: &SessionRecord,
     ) -> Result<Vec<Value>, Refusal> {
         use super::store::entries::MAX_ENTRY_BYTES;
-        #[cfg(test)]
+        #[cfg(any(test, feature = "test-seams"))]
         super::tests_sweep_cost::count(
             "export walks under the session lock",
             usize::from(self.try_lock_quiet(reference).is_none()),
@@ -885,18 +886,13 @@ pub(super) fn export_refusal(error: ExportError) -> Refusal {
     }
 }
 
-#[cfg(test)]
-mod tests;
-#[cfg(test)]
-mod tests_opencode2_real;
-
-#[cfg(test)]
-mod calls_tests;
+#[cfg(any(test, feature = "test-seams"))]
+pub mod tests;
 
 /// Simulate a call dispatched before schema pins were retained, without changing the
 /// host transcript. Only the scratch runner database made by the test is opened here.
-#[cfg(test)]
-pub(crate) fn forget_test_pin(database: &Path, reference: &str, key: &str) {
+#[cfg(any(test, feature = "test-seams"))]
+pub fn forget_test_pin(database: &Path, reference: &str, key: &str) {
     let db = rusqlite::Connection::open(database).unwrap();
     let changed = db
         .execute(
@@ -908,8 +904,8 @@ pub(crate) fn forget_test_pin(database: &Path, reference: &str, key: &str) {
 }
 
 /// Compare the side file independently against reads and the native export's calls.
-#[cfg(test)]
-pub(crate) async fn assert_exported_calls(
+#[cfg(any(test, feature = "test-seams"))]
+pub async fn assert_exported_calls(
     runner: &Runner,
     binding: &Binding,
     reply: &Value,
@@ -1008,8 +1004,8 @@ pub(crate) async fn assert_exported_calls(
 /// `path` names the file as Broca's import folder would hold it, and its digest (and a
 /// journal copy's size) are taken again over the bytes recorded, so the sample checks as
 /// a real one. Nothing is recorded when the variable is unset.
-#[cfg(test)]
-pub(crate) fn record_sample(host: &str, reply: &Value, scratch: &[&Path]) {
+#[cfg(any(test, feature = "test-seams"))]
+pub fn record_sample(host: &str, reply: &Value, scratch: &[&Path]) {
     let Some((repo, dir)) = sample_folder(host) else {
         return;
     };
@@ -1044,13 +1040,8 @@ pub(crate) fn record_sample(host: &str, reply: &Value, scratch: &[&Path]) {
 /// `result` member of the wire reply) to `entries-<n>.json`, numbered from 1. They are
 /// scrubbed as the export is, so the entries and the export a reader imports name the same
 /// folders. Nothing is recorded when `THALAMUS_RECORD_DIR` is unset.
-#[cfg(test)]
-pub(crate) async fn record_entries(
-    runner: &Runner,
-    provider: &Binding,
-    host: &str,
-    scratch: &[&Path],
-) {
+#[cfg(any(test, feature = "test-seams"))]
+pub async fn record_entries(runner: &Runner, provider: &Binding, host: &str, scratch: &[&Path]) {
     use cortexkit_role_compaction::read::{Detail, ReadRequest, Select};
     let Some((repo, dir)) = sample_folder(host) else {
         return;
@@ -1081,11 +1072,17 @@ pub(crate) async fn record_entries(
 
 /// The repository's root and the folder `host`'s sample is recorded in, made if missing,
 /// or nothing when `THALAMUS_RECORD_DIR` is unset.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 fn sample_folder(host: &str) -> Option<(PathBuf, PathBuf)> {
     let dir = std::env::var_os("THALAMUS_RECORD_DIR")?;
-    let repo =
-        std::fs::canonicalize(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..")).unwrap();
+    let repo = std::fs::canonicalize(
+        PathBuf::from(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../thalamus-harness-module"
+        ))
+        .join("../.."),
+    )
+    .unwrap();
     let dir = repo.join(dir).join(host);
     std::fs::create_dir_all(&dir).unwrap();
     Some((repo, dir))
@@ -1093,7 +1090,7 @@ fn sample_folder(host: &str) -> Option<(PathBuf, PathBuf)> {
 
 /// `bytes` with each of the test's `scratch` folders written as `/scratch` and the
 /// repository's own folder as `/repo`.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 pub(crate) fn scrub_sample(bytes: Vec<u8>, repo: &Path, scratch: &[&Path]) -> Vec<u8> {
     let mut text = String::from_utf8(bytes).unwrap();
     for folder in scratch {

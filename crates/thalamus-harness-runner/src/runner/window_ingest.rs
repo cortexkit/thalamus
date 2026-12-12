@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy)]
-enum Observe<'a> {
+pub enum Observe<'a> {
     Default,
     Publish(PiHostFacts<'a>),
 }
@@ -37,7 +37,7 @@ impl Runner {
     /// is where the hand-outs of calls stood when that read began
     /// ([`super::dispatched_calls`]): a reply stored now drops only the calls handed out
     /// before it.
-    pub(super) async fn batch_locked(
+    pub async fn batch_locked(
         &self,
         session_ref: &str,
         batch: Batch,
@@ -63,7 +63,7 @@ impl Runner {
     /// `read_at` ([`Runner::dispatch_mark`], noted before the read): a host that reads its
     /// rows itself says when it began, so a call handed out while it read, or while the
     /// batch waited for the session's lock, stays out when the batch stores a reply.
-    pub(crate) async fn batch_read_at(
+    pub async fn batch_read_at(
         &self,
         session_ref: &str,
         batch: Batch,
@@ -76,7 +76,7 @@ impl Runner {
 
     /// Publish the host's in-memory facts from this batch after the rows commit and
     /// before observing runs under the same guard. A refused write publishes nothing.
-    pub(crate) async fn batch_with_host_facts(
+    pub async fn batch_with_host_facts(
         &self,
         session_ref: &str,
         batch: Batch,
@@ -175,7 +175,7 @@ impl Runner {
     /// Validate, plan and write one batch. `rewrite` pairs the host's prefix rewrite
     /// with whether to skip an in-place cut and force a copy of the kept entries.
     /// `PREFIX_UNFIT` asks the wrapper to retry; other errors are batch refusals.
-    async fn batch_locked_attempt(
+    pub async fn batch_locked_attempt(
         &self,
         session_ref: &str,
         batch: &mut Batch,
@@ -1287,11 +1287,11 @@ fn results_of_handed_out_calls_sent(message: &Value, step: bool) -> bool {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 impl Runner {
     /// Each entry of `session_ref`'s current history line with the run it belongs to,
     /// oldest first.
-    pub(crate) fn entry_runs(&self, session_ref: &str) -> Vec<(String, Option<String>)> {
+    pub fn entry_runs(&self, session_ref: &str) -> Vec<(String, Option<String>)> {
         let lineage = self.session(session_ref).unwrap().unwrap().lineage;
         self.store
             .snapshot(session_ref, |tx| {
@@ -1306,7 +1306,7 @@ impl Runner {
     }
 
     /// Run `run_id`'s send (empty for a run a person started) and state, if it exists.
-    pub(crate) fn run_origin(&self, session_ref: &str, run_id: &str) -> Option<(String, String)> {
+    pub fn run_origin(&self, session_ref: &str, run_id: &str) -> Option<(String, String)> {
         self.store
             .snapshot(session_ref, |tx| tx.run_state::<super::RunRecord>(run_id))
             .unwrap()
@@ -1314,13 +1314,13 @@ impl Runner {
     }
 
     /// The run a person's turn starting at `mid` gets on the head `session_ref`.
-    pub(crate) fn person_run_of(&self, session_ref: &str, mid: &str) -> String {
+    pub fn person_run_of(&self, session_ref: &str, mid: &str) -> String {
         let lineage = self.session(session_ref).unwrap().unwrap().lineage;
         person_run_id(session_ref, &lineage, mid)
     }
 
     /// The session events `session_ref` has stored, oldest first.
-    pub(crate) fn event_log(&self, session_ref: &str) -> Vec<Value> {
+    pub fn event_log(&self, session_ref: &str) -> Vec<Value> {
         self.store
             .events_after(session_ref, None, 100_000)
             .unwrap()
@@ -1335,7 +1335,7 @@ impl Runner {
 /// filling only what the body didn't say: a body that names its provider or model keeps
 /// it, and one that reports any usage keeps all of its usage, so one step's counts never
 /// come from two sources.
-pub(super) fn fill_step_facts(
+pub fn fill_step_facts(
     entry: &mut super::usage::EntryFacts,
     facts: &crate::bridge::shim_v4::StepFacts,
 ) {
@@ -1587,7 +1587,3 @@ mod pi_served_tests {
         );
     }
 }
-
-#[cfg(test)]
-#[path = "tests_pi_rows.rs"]
-mod pi_rows_tests;

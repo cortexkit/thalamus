@@ -79,14 +79,14 @@ pub struct Views {
     /// The original cut and tail numbering on an imported cross-harness head, independent
     /// of the first view and of the source's local move record.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) translated_seed: Option<TranslatedSeed>,
+    pub translated_seed: Option<TranslatedSeed>,
     /// The minimum accepted move-in reply number. Older translations did not
     /// record it separately and still use the reply to number the window.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) move_in_tag_floor: Option<u64>,
+    pub move_in_tag_floor: Option<u64>,
     /// The provider's first view, carried by a staged harness import until its first step.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) waiting_moved_view: Option<crate::moved_view::Waiting>,
+    pub waiting_moved_view: Option<crate::moved_view::Waiting>,
     /// Where the session's window starts: the applied view's cut, once a step has
     /// seen the entry it ends at. `None` reads the whole transcript.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -143,7 +143,7 @@ pub struct Views {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct TranslatedSeed {
+pub struct TranslatedSeed {
     pub cut: String,
     pub tail_mid: String,
     pub tail_ordinal: u64,
@@ -402,7 +402,7 @@ pub struct Marker {
 }
 
 impl Views {
-    pub(crate) fn seeded_move(moved: Moved) -> Self {
+    pub fn seeded_move(moved: Moved) -> Self {
         Self {
             moved: Some(moved),
             ..Self::default()

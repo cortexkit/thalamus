@@ -5,14 +5,14 @@ use cortexkit_role_llm_runner::tool_routes::{ToolRoute, ToolRoutes};
 const FROZEN: &str = "host_tool_routes";
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub(crate) struct OfferedRoute {
+pub struct OfferedRoute {
     pub routes: ToolRoutes,
     pub late_results: bool,
 }
 
 pub(crate) type OfferedRoutes = std::collections::BTreeMap<String, OfferedRoute>;
 
-pub(crate) fn freeze(frozen: &mut serde_json::Map<String, Value>, routes: &OfferedRoutes) {
+pub fn freeze(frozen: &mut serde_json::Map<String, Value>, routes: &OfferedRoutes) {
     if routes.is_empty() {
         frozen.remove(FROZEN);
     } else {
@@ -20,9 +20,7 @@ pub(crate) fn freeze(frozen: &mut serde_json::Map<String, Value>, routes: &Offer
     }
 }
 
-pub(crate) fn frozen(
-    frozen: &serde_json::Map<String, Value>,
-) -> Result<OfferedRoutes, serde_json::Error> {
+pub fn frozen(frozen: &serde_json::Map<String, Value>) -> Result<OfferedRoutes, serde_json::Error> {
     frozen
         .get(FROZEN)
         .map(|value| serde_json::from_value(value.clone()))
@@ -39,7 +37,7 @@ pub(crate) struct Dispatch {
 /// The selection is kept even after the arguments are cleared. A selection of the item's own
 /// provider still strips the argument, but it is not a routed call on the wire.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub(crate) struct RecordedRoute {
+pub struct RecordedRoute {
     pub selected: ToolRoute,
     pub remote: bool,
 }
@@ -312,7 +310,7 @@ pub(crate) fn annotate(outcome: &mut Value, route: Option<&ToolRoute>) {
     }
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 #[test]
 fn tool_routes_callosum_local_caller_outcomes() {
     let Some(path) = std::env::var_os("THALAMUS_CALLOSUM_CALLER_OUTCOMES") else {

@@ -18,8 +18,8 @@ use std::{
     io::BufReader,
 };
 
-#[cfg(test)]
-pub(in crate::runner) mod tests;
+#[cfg(any(test, feature = "test-seams"))]
+pub mod tests;
 
 type Reply = Result<Value, Refusal>;
 

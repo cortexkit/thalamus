@@ -237,7 +237,7 @@ fn invalid_hash(error: crate::Error) -> DoorError {
     DoorError::new("runner_state_hash_unreadable", error.to_string())
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 pub(crate) async fn measure_runner_state_append(payload: Vec<u8>) {
     use super::{
         cursor::{Cursors, Position},
@@ -301,7 +301,7 @@ pub(crate) async fn measure_runner_state_append(payload: Vec<u8>) {
     );
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 #[test]
 fn runner_state_chunks_borrow_the_snapshot_after_the_header() {
     let payload = vec![b'X'; 2 * PAYLOAD_CAP + 23];

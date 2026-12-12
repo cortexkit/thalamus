@@ -24,7 +24,7 @@ pub mod counts;
 pub mod length_refusal;
 pub mod mapping;
 pub mod media;
-pub(crate) mod media_refusal;
+pub mod media_refusal;
 pub mod notices;
 pub mod opencode2;
 pub mod pi;

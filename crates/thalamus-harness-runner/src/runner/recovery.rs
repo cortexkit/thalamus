@@ -2,7 +2,7 @@
 use super::*;
 
 #[derive(Debug)]
-pub(super) struct Failure {
+pub struct Failure {
     pub reason: String,
     pub permanent: bool,
 }
@@ -19,7 +19,7 @@ impl Failure {
             permanent: false,
         }
     }
-    pub(super) fn refusal(reply: &Value) -> Self {
+    pub fn refusal(reply: &Value) -> Self {
         let reason = reply["error"]
             .as_str()
             .or_else(|| reply["ended"].as_str())

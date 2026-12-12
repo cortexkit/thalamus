@@ -113,7 +113,7 @@ impl Runner {
     }
 
     /// The session's record of call `key`, if one was written.
-    pub(crate) fn tool_call_record(
+    pub fn tool_call_record(
         &self,
         session_ref: &str,
         key: &str,
@@ -125,7 +125,7 @@ impl Runner {
     /// Whether call `key` names a host message the session's store lacked when it was
     /// repaired after a restore: a call that may have been sent before the restore
     /// ([`store::restore_calls`]).
-    pub(crate) fn call_before_restore(&self, session_ref: &str, key: &str) -> Result<bool, Error> {
+    pub fn call_before_restore(&self, session_ref: &str, key: &str) -> Result<bool, Error> {
         self.store
             .snapshot(session_ref, |tx| tx.restore_message_call(key))
     }
@@ -133,8 +133,8 @@ impl Runner {
     /// Record a call about to be sent, unless its key is already recorded; answers
     /// whether it was recorded here ([`store::Tx::record_tool_call`]). For tests that seed
     /// records; the module records a new call with [`Runner::record_new_tool_call`].
-    #[cfg(test)]
-    pub(crate) fn record_tool_call(
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn record_tool_call(
         &self,
         session_ref: &str,
         record: &ToolCallRecord,
@@ -178,7 +178,7 @@ impl Runner {
     }
 
     /// The provider holds call `key` ([`store::Tx::tool_call_held`]).
-    pub(crate) fn tool_call_held(
+    pub fn tool_call_held(
         &self,
         session_ref: &str,
         key: &str,
@@ -192,7 +192,7 @@ impl Runner {
 
     /// Record call `key`'s outcome and take its stored late results, in one transaction
     /// ([`store::Tx::settle_tool_call`]).
-    pub(crate) fn settle_tool_call(
+    pub fn settle_tool_call(
         &self,
         session_ref: &str,
         key: &str,
@@ -278,7 +278,7 @@ impl Runner {
     }
 
     /// The provider answered call `key`'s withdrawal ([`store::Tx::record_withdrawal`]).
-    pub(crate) fn record_withdrawal(
+    pub fn record_withdrawal(
         &self,
         session_ref: &str,
         key: &str,
@@ -312,7 +312,7 @@ impl Runner {
     }
 
     /// Call `key`'s result was lost ([`store::Tx::lose_tool_call`]).
-    pub(crate) fn lose_tool_call(
+    pub fn lose_tool_call(
         &self,
         session_ref: &str,
         key: &str,
@@ -344,15 +344,12 @@ impl Runner {
     }
 
     /// Every recorded call still waiting for its outcome, with its session reference.
-    pub(crate) fn open_tool_calls(&self) -> Result<Vec<(String, ToolCallRecord)>, Error> {
+    pub fn open_tool_calls(&self) -> Result<Vec<(String, ToolCallRecord)>, Error> {
         self.store.open_tool_calls()
     }
 
     /// Session `session_ref`'s recorded calls still waiting for their outcomes.
-    pub(crate) fn open_tool_calls_of(
-        &self,
-        session_ref: &str,
-    ) -> Result<Vec<ToolCallRecord>, Error> {
+    pub fn open_tool_calls_of(&self, session_ref: &str) -> Result<Vec<ToolCallRecord>, Error> {
         Ok(self
             .store
             .open_tool_calls()?
@@ -364,7 +361,7 @@ impl Runner {
 
     /// Call `key`, sent by an earlier run of the module, may have run and can't be
     /// stopped from here ([`store::Tx::tool_call_unknown`]).
-    pub(crate) fn tool_call_unknown(
+    pub fn tool_call_unknown(
         &self,
         session_ref: &str,
         key: &str,
@@ -386,11 +383,7 @@ impl Runner {
     /// The host's history now holds the results of session `session_ref`'s calls named
     /// by `keys` ([`store::Tx::tombstone_tool_calls`]), for a host that keys its calls
     /// itself and passes no model call ids.
-    pub(crate) fn tombstone_tool_calls(
-        &self,
-        session_ref: &str,
-        keys: &[String],
-    ) -> Result<(), Error> {
+    pub fn tombstone_tool_calls(&self, session_ref: &str, keys: &[String]) -> Result<(), Error> {
         if keys.is_empty() {
             return Ok(());
         }
@@ -410,14 +403,14 @@ impl Runner {
     }
 
     /// The host registered for `harness`'s sessions, if one is.
-    pub(crate) fn host_of_harness(&self, harness: &str) -> Option<Arc<dyn host::Host>> {
+    pub fn host_of_harness(&self, harness: &str) -> Option<Arc<dyn host::Host>> {
         self.hosts.get(harness).cloned()
     }
 
     /// Call `key` was handed back on the person's steer: record `outcome`, its interim
     /// result, and that its late result is owed to the session as a notice, in one
     /// transaction ([`store::Tx::settle_yielded_call`]).
-    pub(crate) fn settle_yielded_call(
+    pub fn settle_yielded_call(
         &self,
         session_ref: &str,
         key: &str,
@@ -439,9 +432,7 @@ impl Runner {
     }
 
     /// Every handed-back call whose late result is still owed to its session.
-    pub(crate) fn waiting_notices(
-        &self,
-    ) -> Result<Vec<store::handed_back_calls::WaitingNotice>, Error> {
+    pub fn waiting_notices(&self) -> Result<Vec<store::handed_back_calls::WaitingNotice>, Error> {
         self.store.waiting_notices()
     }
 
@@ -451,8 +442,8 @@ impl Runner {
     }
 
     /// End the session as its owner would, for tests.
-    #[cfg(test)]
-    pub(crate) fn end_session_for_test(&self, session_ref: &str) {
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn end_session_for_test(&self, session_ref: &str) {
         self.store
             .write(session_ref, |tx| {
                 let mut record = tx.session::<SessionRecord>()?.expect("a session");
@@ -463,8 +454,8 @@ impl Runner {
     }
 
     /// Move call `key`'s answer deadline to `at`, as time passing would, for tests.
-    #[cfg(test)]
-    pub(crate) fn set_tool_call_deadline_for_test(&self, session_ref: &str, key: &str, at: u64) {
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn set_tool_call_deadline_for_test(&self, session_ref: &str, key: &str, at: u64) {
         self.store
             .write(session_ref, |tx| tx.set_tool_call_deadline(key, at))
             .unwrap();
@@ -472,8 +463,8 @@ impl Runner {
 
     /// The host stored `message` in the session's history, as the runner sees it when it
     /// stores the host's messages, for tests.
-    #[cfg(test)]
-    pub(crate) fn results_stored_for_test(&self, session_ref: &str, message: &Value) {
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn results_stored_for_test(&self, session_ref: &str, message: &Value) {
         self.store
             .write(session_ref, |tx| {
                 let session = tx.session::<SessionRecord>()?.expect("a session");

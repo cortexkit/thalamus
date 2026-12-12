@@ -60,7 +60,7 @@ fn hash_of(value: impl Hash) -> u64 {
 }
 
 impl Runner {
-    pub(in crate::runner) fn seed_moved_tail_numbers(
+    pub fn seed_moved_tail_numbers(
         &self,
         session_ref: &str,
         session: &SessionRecord,
@@ -260,17 +260,14 @@ fn numbered(entries: &[Entry]) -> Vec<(String, Numbers)> {
         .collect()
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "test-seams"))]
 impl Runner {
     /// Whether every message the whole session maps to an entry has a row in the index's
     /// numbers table holding the numbers that mapping gives it, and every other row is
     /// an entry the runner wrote itself, with no number. Answers how many messages were
     /// compared, or what differs. For the tests on real hosts, whose intake runs as the
     /// host hands messages over.
-    pub(in crate::runner) async fn numbers_against_the_whole_read(
-        &self,
-        session_ref: &str,
-    ) -> Result<usize, String> {
+    pub async fn numbers_against_the_whole_read(&self, session_ref: &str) -> Result<usize, String> {
         let session = self
             .session(session_ref)
             .map_err(|error| format!("{error:?}"))?
@@ -307,10 +304,7 @@ impl Runner {
 
     /// [`Self::numbers_against_the_whole_read`], asked again for up to 30 seconds while
     /// a host's intake may still be taking the newest messages in.
-    pub(in crate::runner) async fn until_numbers_are_the_whole_reads(
-        &self,
-        session_ref: &str,
-    ) -> usize {
+    pub async fn until_numbers_are_the_whole_reads(&self, session_ref: &str) -> usize {
         let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
         loop {
             match self.numbers_against_the_whole_read(session_ref).await {
@@ -329,7 +323,7 @@ impl Runner {
     /// below the cut `page` entries at a time, as a provider's read before that window is
     /// read ([`super::before`]). Answers how many entries below the cut were compared with
     /// the whole read's, byte for byte, or what differs.
-    pub(in crate::runner) async fn pages_below_a_cut_are_the_whole_reads(
+    pub async fn pages_below_a_cut_are_the_whole_reads(
         &self,
         session_ref: &str,
         page: u64,

@@ -4033,7 +4033,7 @@ mod tests {
             "PRE_USER_DEADLINE_MS",
         );
         let cap = declared_ms(
-            include_str!("../runner/step_transform.rs"),
+            include_str!("../../../thalamus-harness-runner/src/runner/step_transform.rs"),
             "ENGINE_HOOK_CAP_MS",
         );
         let room = 1_000;

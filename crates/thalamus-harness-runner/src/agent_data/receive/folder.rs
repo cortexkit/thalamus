@@ -4,7 +4,7 @@ use serde_json::{json, Value};
 use std::path::Path;
 
 #[async_trait::async_trait]
-pub(crate) trait Registry: Send + Sync {
+pub trait Registry: Send + Sync {
     async fn call(&self, method: &str, params: Value) -> Result<Value, DoorError>;
 }
 
@@ -16,7 +16,7 @@ impl Registry for SubcDoor {
 }
 
 #[derive(Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub(crate) struct Folder {
+pub struct Folder {
     pub project: String,
     pub path: String,
 }
@@ -96,11 +96,11 @@ async fn query(registry: &dyn Registry, method: &str, params: Value) -> Result<V
     })
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
+#[cfg(any(test, feature = "test-seams"))]
+pub mod tests {
     use super::*;
 
-    pub(crate) struct Inventory {
+    pub struct Inventory {
         pub roots: Vec<Value>,
         pub resolves: &'static str,
     }
@@ -131,7 +131,7 @@ pub(crate) mod tests {
         }
     }
 
-    pub(crate) fn root(path: impl AsRef<Path>, identity: &str) -> Value {
+    pub fn root(path: impl AsRef<Path>, identity: &str) -> Value {
         json!({"root":path.as_ref(), "approval":{"state":"approved"}, "identity":identity})
     }
 

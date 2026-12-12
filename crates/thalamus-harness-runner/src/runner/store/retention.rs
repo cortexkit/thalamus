@@ -1,7 +1,7 @@
 //! Durable cleanup receipts and write fences for retired session lifetimes.
 use super::*;
 
-pub(crate) mod erase;
+pub mod erase;
 
 const LANDED_TEXT_BATCH: i64 = 200;
 
@@ -28,7 +28,7 @@ macro_rules! receipt_text_not_in_use {
 }
 
 /// The next batch of landed receipts whose text no run can still send again.
-pub(in crate::runner) const LANDED_TEXT_WORKLIST: &str = concat!(
+pub const LANDED_TEXT_WORKLIST: &str = concat!(
     "SELECT d.id, d.receipt -> '$.request.text' FROM harness_delivery d \
      INDEXED BY harness_delivery_landed_text \
      WHERE d.state = 'landed' AND json_extract(d.receipt,'$.request.text_sha256') IS NULL \
@@ -38,7 +38,7 @@ pub(in crate::runner) const LANDED_TEXT_WORKLIST: &str = concat!(
 );
 
 /// Replace one landed receipt's text with its digest, rechecked under the writer.
-pub(in crate::runner) const LANDED_TEXT_CONVERT: &str = concat!(
+pub const LANDED_TEXT_CONVERT: &str = concat!(
     "UPDATE harness_delivery AS d SET receipt=json_set(receipt,'$.request.text','', \
          '$.request.text_sha256',?3) \
      WHERE d.id = ?1 AND d.state = 'landed' AND d.receipt -> '$.request.text' = ?2 \
@@ -64,7 +64,7 @@ impl Store {
         })?)
     }
 
-    pub(in crate::runner) fn scrub_landed_receipt_text(&self) -> Result<usize, Error> {
+    pub fn scrub_landed_receipt_text(&self) -> Result<usize, Error> {
         use thalamus_harness::ledger::delivery_text_sha256;
 
         // The partial index is the worklist. A committed conversion removes the row
@@ -196,7 +196,7 @@ impl Store {
     ) -> Result<Option<u64>, Error> {
         billing.publish(
             || {
-                #[cfg(test)]
+                #[cfg(any(test, feature = "test-seams"))]
                 billing
                     .publish_reads
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -231,7 +231,7 @@ impl Store {
                 // Serialize the file writer with the same fenced writer used by sessions.
                 // A superseded module cannot replace a newer module's declaration.
                 Ok(self.db.with_conn_fenced(|_| {
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "test-seams"))]
                     let started = std::time::Instant::now();
                     let directory = temporary.parent().expect("billing temporary directory");
                     std::fs::rename(temporary, directory.join("roots.json"))
@@ -239,7 +239,7 @@ impl Store {
                         .map_err(|error| {
                             rusqlite::Error::ToSqlConversionFailure(Box::new(error))
                         })?;
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "test-seams"))]
                     {
                         *billing.writer_hold.lock().unwrap() = started.elapsed();
                     }

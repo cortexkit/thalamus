@@ -7,14 +7,14 @@ use cortexkit_role_tool_provider::catalog::CatalogRequest;
 use crate::runner::tool_discovery::{Candidate, Catalog, Evaluation, PROBE_INTERVAL_MS};
 
 impl Tx<'_> {
-    #[cfg(test)]
-    pub(crate) fn tool_catalogs(&self, generation: u64) -> rusqlite::Result<Vec<Catalog>> {
+    #[cfg(any(test, feature = "test-seams"))]
+    pub fn tool_catalogs(&self, generation: u64) -> rusqlite::Result<Vec<Catalog>> {
         self.read_tool_catalogs(generation, None)
     }
 
     /// Move every recorded probe of this session `by_ms` into the past, as if that much
     /// time had gone by since the catalogs were last read.
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     pub(crate) fn age_catalog_probes(&self, by_ms: u64) -> rusqlite::Result<()> {
         self.tx.execute(
             "UPDATE harness_runner_tool_catalog_probe SET attempted_at_ms=attempted_at_ms-?2 \
@@ -139,7 +139,7 @@ impl Tx<'_> {
     /// A one-shot session usually ends within that interval,
     /// and its owner removes its scope as it ends. Treating it as never probed made its
     /// first run end queue a probe at about that moment, which the owner then refused.
-    pub(crate) fn save_tool_catalogs(
+    pub fn save_tool_catalogs(
         &self,
         keeps: bool,
         applied: u64,
@@ -195,7 +195,7 @@ impl Tx<'_> {
             .optional()
     }
 
-    pub(crate) fn has_tool_catalog_candidate(&self) -> rusqlite::Result<bool> {
+    pub fn has_tool_catalog_candidate(&self) -> rusqlite::Result<bool> {
         self.tx.query_row(
             "SELECT EXISTS(SELECT 1 FROM harness_runner_tool_catalog_install WHERE session_ref=?1)",
             [self.session_ref],

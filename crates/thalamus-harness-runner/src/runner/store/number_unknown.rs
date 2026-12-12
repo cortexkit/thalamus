@@ -24,7 +24,7 @@ use crate::sqlite_integer::{read_u64, sql_i64};
 
 /// Which of a session's stretches.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Kind {
+pub enum Kind {
     /// The history below the window's base, down to the session's start or, on a moved
     /// session, to the message after the move's cut.
     Down,
@@ -43,7 +43,7 @@ impl Kind {
 
 /// Why a stretch's numbers are unknown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Cause {
+pub enum Cause {
     /// Counting the stretch's numbered parts doesn't land on the checkpoint that bounds it.
     CountMissed,
     /// One of its messages couldn't be read as it was taken in, so it can't be counted.
@@ -61,7 +61,7 @@ impl Cause {
 
 /// One stretch with unknown numbers, as stored.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Stretch {
+pub struct Stretch {
     pub kind: Kind,
     /// Its first and last index ordinal, inclusive, and the ids of the messages there.
     pub first: u64,
@@ -80,7 +80,7 @@ pub(crate) struct Stretch {
 
 impl Stretch {
     /// Whether index ordinal `ordinal` lies in the stretch.
-    pub(crate) fn holds(&self, ordinal: u64) -> bool {
+    pub fn holds(&self, ordinal: u64) -> bool {
         (self.first..=self.last).contains(&ordinal)
     }
 
@@ -111,7 +111,7 @@ pub(crate) fn unknown_through(stretches: &[Stretch]) -> Option<String> {
 impl Tx<'_> {
     /// The session's stretches with unknown numbers that still hold on line `lineage`:
     /// the line still holds their first and last message where they were found.
-    pub(crate) fn numbers_unknown(&self, lineage: &str) -> rusqlite::Result<Vec<Stretch>> {
+    pub fn numbers_unknown(&self, lineage: &str) -> rusqlite::Result<Vec<Stretch>> {
         let mut query = self.tx.prepare_cached(
             "SELECT kind, first, last, first_mid, last_mid, low, high, through_mid, cause
              FROM harness_runner_number_unknown WHERE session_ref=?1 ORDER BY first",
@@ -154,7 +154,7 @@ impl Tx<'_> {
     /// numbers table inside it are deleted: none of them is ever served. Answers the
     /// stretch that holds afterwards.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) fn fix_numbers_unknown(
+    pub fn fix_numbers_unknown(
         &self,
         lineage: &str,
         kind: Kind,

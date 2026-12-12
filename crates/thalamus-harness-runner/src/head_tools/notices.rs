@@ -24,7 +24,7 @@ const RETRY_AFTER: Duration = Duration::from_secs(1);
 /// How often a notice waiting for the session's plan to name its provider reads the
 /// session record again. One read is a single store lookup, so every 5 seconds is cheap
 /// even with many notices waiting, and a plan that lands is noticed within seconds.
-pub(super) const PLAN_POLL: Duration = Duration::from_secs(5);
+pub const PLAN_POLL: Duration = Duration::from_secs(5);
 /// How long a gap in which the session's plan doesn't name a provider may hold that
 /// provider's notices: from the moment the first notice meets the gap, every notice in it
 /// waits at most this long, and once it has passed, notices in the gap are dropped at
@@ -32,7 +32,7 @@ pub(super) const PLAN_POLL: Duration = Duration::from_secs(5);
 /// 30 minutes covers that, while a plan that never names the provider still lets its
 /// notices go in the end, however many come. The wait lives in memory only: a module
 /// restart loses a waiting notice.
-pub(super) const PLAN_WAIT: Duration = Duration::from_secs(30 * 60);
+pub const PLAN_WAIT: Duration = Duration::from_secs(30 * 60);
 
 /// The open gaps: by session reference and provider, a time in which the provider's
 /// notices found the session's plan not naming the provider as a sender.
@@ -41,7 +41,7 @@ pub(super) type Unnamed = Arc<Mutex<BTreeMap<(String, String), Gap>>>;
 /// A time in which a session's plan doesn't name a provider as a sender. A notice
 /// that finds the sender removes the gap. A later gap lookup prunes entries that no
 /// notice has met for [`PLAN_WAIT`], so a much later gap gets a new wait.
-pub(super) struct Gap {
+pub struct Gap {
     /// When the first notice met the gap. Every notice in it waits until [`PLAN_WAIT`]
     /// after this, so a backlog of notices ends with the gap's own bound rather than
     /// each notice starting a new wait.
@@ -51,10 +51,10 @@ pub(super) struct Gap {
 }
 
 /// The runner's send path for session `reference`.
-pub(super) struct RunnerNotices {
-    pub(super) runner: Arc<Runner>,
-    pub(super) reference: String,
-    pub(super) unnamed: Unnamed,
+pub struct RunnerNotices {
+    pub runner: Arc<Runner>,
+    pub reference: String,
+    pub unnamed: Unnamed,
 }
 
 impl RunnerNotices {

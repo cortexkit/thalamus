@@ -305,7 +305,7 @@ pub(crate) fn row_bytes<T: Serialize>(value: &T) -> Option<Vec<u8>> {
 
 /// Each part digest a record row names.
 pub(crate) fn digests_in(row: &str) -> BTreeSet<String> {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-seams"))]
     let _cost = super::super::tests_sweep_cost::work("digests_in substring scan");
     let needle = format!("{{\"{PART_KEY}\":\"");
     let mut found = BTreeSet::new();

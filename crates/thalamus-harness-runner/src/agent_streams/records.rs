@@ -292,7 +292,7 @@ pub(crate) fn newest(sessions: &[(String, std::path::PathBuf, String)]) -> HashM
 
 /// One `record_put` payload: `{"id":…,"type":…` followed by the stored `data` object's
 /// members byte for byte, as OpenCode's public shape spreads them.
-pub(crate) fn record(id: &str, kind: &str, data: &str) -> Vec<u8> {
+pub fn record(id: &str, kind: &str, data: &str) -> Vec<u8> {
     let mut payload = format!(
         "{{\"id\":{},\"type\":{}",
         serde_json::Value::from(id),
