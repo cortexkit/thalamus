@@ -150,7 +150,10 @@ impl Tx<'_> {
     }
 
     /// Validate against all retained runs of this session, not today's active hold.
-    /// The report can arrive after the run ends or routing replaces its hold.
+    /// The report can arrive after the run ends or routing replaces its hold. Runs are
+    /// read newest first (`harness_runner_run_order`), so the lookup stops at the run that
+    /// placed the token, usually the session's newest, instead of reading every run a
+    /// long session kept.
     fn claude_step_admission(
         &self,
         token: &str,
@@ -160,6 +163,7 @@ impl Tx<'_> {
             "SELECT placement.value->>'admission_id'
              FROM harness_runner_run AS run, json_each(run.summary, '$.spend_checks.claude_placements') AS placement
              WHERE run.session_ref=?1 AND placement.key=?2 AND placement.value->>'credential_id'=?3
+             ORDER BY run.seq DESC
              LIMIT 1",
         )?.query_row(params![self.session_ref, token, credential], |row| row.get(0)).optional()
     }
