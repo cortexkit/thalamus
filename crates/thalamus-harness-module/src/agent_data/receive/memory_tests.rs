@@ -338,7 +338,14 @@ async fn check_round_trip(kind: Kind, snapshot: bool, count: usize) {
         host::Target::OpenCode(server.as_ref(), NATIVE)
     } else {
         assert_eq!(journal::native(kind, loaded.journal()).unwrap(), NATIVE);
-        host::Target::File(native_path.clone())
+        host::Target::File(
+            native_path.clone(),
+            Arc::new(crate::journal_hosts::FixtureHost {
+                kind,
+                root: PathBuf::new(),
+                version: String::new(),
+            }),
+        )
     };
     target
         .rebuild(&loaded, &pending, false, || Ok(()))

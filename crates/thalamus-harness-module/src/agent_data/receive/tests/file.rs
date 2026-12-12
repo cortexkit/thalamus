@@ -127,10 +127,17 @@ impl FileCut {
 
     fn configure(&self, receiver: Option<&str>) {
         let root = self.local._dir.path();
-        let host = receiver.map(|version| FileHost::Fixture {
-            kind: self.harness,
-            root: root.to_owned(),
-            version: version.into(),
+        let host = receiver.map(|version| {
+            let host = Arc::new(crate::journal_hosts::FixtureHost {
+                kind: self.harness,
+                root: root.to_owned(),
+                version: version.into(),
+            });
+            if self.harness == super::super::Kind::Pi {
+                FileHost::Pi(host)
+            } else {
+                FileHost::ClaudeCode(host)
+            }
         });
         let (pi, claude) = if self.harness == super::super::Kind::Pi {
             (host, None)

@@ -60,6 +60,7 @@ pub mod health;
 pub mod high_water;
 pub mod holder_launch;
 pub(crate) mod host_db;
+mod journal_hosts;
 pub mod module_secrets;
 pub mod move_sessions;
 pub mod moved_rows;

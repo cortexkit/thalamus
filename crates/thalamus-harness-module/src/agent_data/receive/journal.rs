@@ -2,13 +2,7 @@ use super::{
     digest_mismatch, failed, host::Connected, spool, stage, unavailable, ErrorBody, Host, Kind,
     Pending,
 };
-#[cfg(any(unix, windows))]
-use crate::pi_hosted::sessions;
-use crate::{
-    agent_data::bounded,
-    claude_code::{journal::verify_move, process},
-    private_fs,
-};
+use crate::{agent_data::bounded, private_fs};
 use serde_json::{value::RawValue, Value};
 use std::{
     fs,
@@ -158,10 +152,53 @@ pub(in crate::agent_data) fn latest_claude_version(
     Ok(newest)
 }
 
+/// A host whose sessions live in journal files (Pi and Claude Code), as the move receiver
+/// asks it: where it keeps moved-in sessions, which version it runs, where a moved-in
+/// session's journal goes, and whether a written journal is the cut's. The module
+/// implements it for its Pi supervisor and its Claude Code host.
+#[async_trait::async_trait]
+pub(crate) trait JournalHost: Send + Sync {
+    /// The folder the host keeps moved-in sessions under.
+    fn data_root(&self) -> &Path;
+
+    /// The host version moves are written and read in; `Err` names why it can't be read.
+    async fn move_version(&self) -> Result<String, String>;
+
+    /// The journal file of session `key` (native id `native`, project folder `project`)
+    /// under `root`, the canonical data root. `stored` is the holder and session directory
+    /// a pending move already chose, when it chose one.
+    fn target(
+        &self,
+        root: &Path,
+        key: &str,
+        native: &str,
+        project: &Path,
+        stored: Option<&crate::runner::host::PrivateHostPaths>,
+    ) -> Result<PathBuf, ErrorBody>;
+
+    /// The holder and session directory a newly moved-in session `key` gets.
+    fn pi_paths(&self, key: &str) -> Result<crate::runner::host::PrivateHostPaths, ErrorBody>;
+
+    /// Whether the journal at `path`, open as `file` and already checked against the cut's
+    /// bytes, holds native session `native` and the cut's newest indexed entry `newest`.
+    /// `staging` is the folder the cut was staged in. A journal naming another session is
+    /// an `Err`; one without the newest entry is `Ok(false)`.
+    fn verify(
+        &self,
+        path: &Path,
+        file: fs::File,
+        staging: &Path,
+        native: &str,
+        newest: Option<&str>,
+    ) -> Result<bool, ErrorBody>;
+}
+
 pub(crate) enum FileHost {
     #[cfg(any(unix, windows))]
-    Pi(Arc<crate::pi_hosted::on_demand::Supervisor>),
-    ClaudeCode(Arc<crate::claude_code::host::ClaudeCodeHost>),
+    Pi(Arc<dyn JournalHost>),
+    ClaudeCode(Arc<dyn JournalHost>),
+    /// A host with a data root and a version but no journal layout, for tests that only
+    /// ask which formats the receiver declares.
     #[cfg(test)]
     Fixture {
         kind: Kind,
@@ -174,17 +211,20 @@ pub(crate) struct FileConnection {
     kind: Kind,
     root: PathBuf,
     pub(super) version: String,
+    /// The host that lays out and verifies this connection's journals; `None` for a
+    /// fixture.
+    host: Option<Arc<dyn JournalHost>>,
 }
 
 #[async_trait::async_trait]
 impl Host for FileHost {
     async fn connect(&self) -> Result<Connected, ErrorBody> {
-        let (kind, root) = match self {
+        let (kind, root, host) = match self {
             #[cfg(any(unix, windows))]
-            Self::Pi(host) => (Kind::Pi, host.data()),
-            Self::ClaudeCode(host) => (Kind::ClaudeCode, host.move_data()),
+            Self::Pi(host) => (Kind::Pi, host.data_root(), Some(host.clone())),
+            Self::ClaudeCode(host) => (Kind::ClaudeCode, host.data_root(), Some(host.clone())),
             #[cfg(test)]
-            Self::Fixture { kind, root, .. } => (*kind, root.as_path()),
+            Self::Fixture { kind, root, .. } => (*kind, root.as_path(), None),
         };
         let version = self.version().await?;
         let root = root.canonicalize().map_err(io_error)?;
@@ -192,6 +232,7 @@ impl Host for FileHost {
             kind,
             root,
             version,
+            host,
         }))
     }
 }
@@ -213,21 +254,12 @@ impl FileHost {
         &self,
         key: &str,
     ) -> Result<crate::runner::host::PrivateHostPaths, ErrorBody> {
-        let root = match self {
-            Self::Pi(host) => host.data(),
+        match self {
+            Self::Pi(host) => host.pi_paths(key),
             #[cfg(test)]
-            Self::Fixture { root, .. } => root,
+            Self::Fixture { .. } => unreachable!("a fixture file host has no journal layout"),
             Self::ClaudeCode(_) => unreachable!("Pi paths requested from Claude Code"),
-        };
-        let paths = sessions::plan_paths(root, key).map_err(io_error)?;
-        Ok(crate::runner::host::PrivateHostPaths {
-            holder_id: paths.host_id,
-            session_dir: paths
-                .session_file
-                .parent()
-                .expect("Pi journal is in its session directory")
-                .to_owned(),
-        })
+        }
     }
 
     #[cfg(not(any(unix, windows)))]
@@ -245,17 +277,6 @@ impl FileHost {
 impl FileConnection {
     pub(super) fn target(&self, key: &str, pending: &Pending) -> Result<PathBuf, ErrorBody> {
         match self.kind {
-            #[cfg(any(unix, windows))]
-            Kind::Pi => {
-                if let Some(paths) = &pending.pi_paths {
-                    return sessions::stored_paths(&self.root, paths)
-                        .map(|paths| paths.session_file)
-                        .ok_or_else(occupied);
-                }
-                Ok(sessions::plan_paths(&self.root, key)
-                    .map_err(io_error)?
-                    .session_file)
-            }
             #[cfg(not(any(unix, windows)))]
             Kind::Pi => {
                 let _ = key;
@@ -264,18 +285,22 @@ impl FileConnection {
                     "the receiver cannot start Pi heads",
                 ))
             }
-            Kind::ClaudeCode => {
-                let id = uuid::Uuid::parse_str(&pending.native)
-                    .map_err(|why| failed("invalid_cut_stream", why.to_string()))?;
-                let folder = self.root.join("claude-code/sessions").join(id.to_string());
-                Ok(process::session_file(
-                    &folder,
-                    Path::new(&pending.folder.path),
-                    id,
-                ))
-            }
             Kind::OpenCode => unreachable!("OpenCode does not have a session journal"),
+            _ => self.host().target(
+                &self.root,
+                key,
+                &pending.native,
+                Path::new(&pending.folder.path),
+                pending.pi_paths.as_ref(),
+            ),
         }
+    }
+
+    /// The host that lays out and verifies this connection's journals.
+    pub(super) fn host(&self) -> &Arc<dyn JournalHost> {
+        self.host
+            .as_ref()
+            .expect("a fixture file host has no journal layout")
     }
 }
 
@@ -297,14 +322,14 @@ pub(super) fn present(path: &Path) -> Result<bool, ErrorBody> {
     }
 }
 
-fn occupied() -> ErrorBody {
+pub(crate) fn occupied() -> ErrorBody {
     failed(
         "receiver_journal_path_taken",
         "the receiver's session journal path is occupied",
     )
 }
 
-fn io_error(error: impl std::fmt::Display) -> ErrorBody {
+pub(crate) fn io_error(error: impl std::fmt::Display) -> ErrorBody {
     unavailable(format!("receiver session journal: {error}"))
 }
 
@@ -406,7 +431,7 @@ fn check_bytes(
 pub(super) fn verify(
     path: &Path,
     expected: &spool::File,
-    kind: Kind,
+    host: &dyn JournalHost,
     native: &str,
     newest: Option<&str>,
 ) -> Result<(), ErrorBody> {
@@ -417,26 +442,8 @@ pub(super) fn verify(
     let mut file = private_fs::open_regular(path).map_err(io_error)?;
     check_bytes(&mut file, expected, |_| Ok(()))?;
     file.rewind().map_err(io_error)?;
-    let invalid = |why: String| failed("invalid_cut_journal", why);
-    let found = match kind {
-        Kind::Pi => {
-            let header = thalamus_harness_pi::session_file::read_header_from(&mut file);
-            if !header.is_some_and(|header| header["id"] == native) {
-                return Err(mismatch("Pi read a different session id from the journal"));
-            }
-            file.rewind().map_err(io_error)?;
-            thalamus_harness_pi::content::Journal::verify_file(path, file, native, newest)
-                .map_err(|why| invalid(why.to_string()))?
-        }
-        Kind::ClaudeCode => verify_move(
-            file,
-            expected.path().parent().expect("staging folder"),
-            newest,
-        )
-        .map_err(|why| invalid(why.to_string()))?,
-        Kind::OpenCode => unreachable!("OpenCode does not have a session journal"),
-    };
-    if !found {
+    let staging = expected.path().parent().expect("staging folder");
+    if !host.verify(path, file, staging, native, newest)? {
         return Err(mismatch(
             "the journal does not hold the cut's newest indexed entry",
         ));

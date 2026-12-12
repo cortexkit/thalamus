@@ -30,7 +30,7 @@ pub(crate) enum Connected {
 
 pub(super) enum Target<'a> {
     OpenCode(&'a dyn Server, &'a str),
-    File(PathBuf),
+    File(PathBuf, Arc<dyn super::journal::JournalHost>),
 }
 
 impl Connected {
@@ -48,7 +48,9 @@ impl Connected {
     ) -> Result<Target<'a>, ErrorBody> {
         match self {
             Self::OpenCode(server) => Ok(Target::OpenCode(server.as_ref(), &pending.native)),
-            Self::File(host) => host.target(key, pending).map(Target::File),
+            Self::File(host) => host
+                .target(key, pending)
+                .map(|path| Target::File(path, host.host().clone())),
         }
     }
 }
@@ -57,7 +59,7 @@ impl Target<'_> {
     pub(super) async fn present(&self) -> Result<bool, ErrorBody> {
         match self {
             Self::OpenCode(server, native) => Ok(server.session_info(native).await?.is_some()),
-            Self::File(path) => super::journal::present(path),
+            Self::File(path, _) => super::journal::present(path),
         }
     }
 
@@ -92,7 +94,7 @@ impl Target<'_> {
                 }
                 Ok(())
             }
-            Self::File(path) => {
+            Self::File(path, _) => {
                 record_intent()?;
                 let path = path.clone();
                 let file = loaded.journal().clone();
@@ -110,14 +112,14 @@ impl Target<'_> {
             Self::OpenCode(server, native) => {
                 verify(*server, &loaded.stream, native, &pending.folder.path).await
             }
-            Self::File(path) => {
+            Self::File(path, host) => {
                 let path = path.clone();
                 let file = loaded.journal().clone();
                 let newest = loaded.newest.clone();
-                let kind = pending.kind;
+                let host = host.clone();
                 let native = pending.native.clone();
                 stage::blocking(move || {
-                    super::journal::verify(&path, &file, kind, &native, newest.as_deref())
+                    super::journal::verify(&path, &file, host.as_ref(), &native, newest.as_deref())
                 })
                 .await
             }

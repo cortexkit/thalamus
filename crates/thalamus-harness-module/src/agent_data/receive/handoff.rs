@@ -49,7 +49,7 @@ pub(super) async fn prepare(
             .await?;
             (position, Some(records))
         }
-        Target::File(_) => {
+        Target::File(..) => {
             let file = loaded.journal();
             // Pi's local journal already includes the rewritten first line. Its
             // byte length is the next journal read position, not the stream offset.

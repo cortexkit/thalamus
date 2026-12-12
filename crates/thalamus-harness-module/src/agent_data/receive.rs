@@ -35,7 +35,7 @@ use std::{
 mod folder;
 pub(crate) mod handoff;
 mod host;
-mod journal;
+pub(crate) mod journal;
 #[cfg(all(test, target_os = "linux"))]
 mod memory_tests;
 mod spool;
@@ -48,7 +48,7 @@ pub(crate) use folder::tests::{root as test_root, Inventory as TestInventory};
 pub(crate) use folder::Registry;
 pub(crate) use host::Host;
 pub(crate) use host::{Connected, Server};
-pub(crate) use journal::FileHost;
+pub(crate) use journal::{FileHost, JournalHost};
 
 /// Download a sealed cut and replay it exactly as `import` stages it, returning the
 /// runner state that activation would install.
@@ -1306,7 +1306,7 @@ pub(crate) fn failed(code: &str, message: impl Into<String>) -> ErrorBody {
     ErrorBody::with_participant_failed_detail(ParticipantFailedDetail::new(code), message)
 }
 
-fn digest_mismatch(reason: &str, message: impl Into<String>) -> ErrorBody {
+pub(crate) fn digest_mismatch(reason: &str, message: impl Into<String>) -> ErrorBody {
     ErrorBody::with_digest_mismatch_detail(DigestMismatchDetail::new(reason), message)
 }
 
