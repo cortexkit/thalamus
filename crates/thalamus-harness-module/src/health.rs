@@ -109,6 +109,12 @@ impl Default for Health {
     }
 }
 
+impl crate::session_events::Registry for Health {
+    fn session_events(&self, publisher: &Arc<crate::session_events::Publisher>) {
+        Health::session_events(self, publisher)
+    }
+}
+
 impl Health {
     pub(crate) fn daemon_features(&self, missing_ops: Vec<&'static str>) {
         self.readiness.write().unwrap().missing_daemon_ops = missing_ops;

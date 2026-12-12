@@ -607,7 +607,7 @@ pub(crate) fn open_runner(
         crate::MODULE_ID,
         health.bus.clone(),
     ));
-    let events = crate::session_events::Publisher::open(store.clone(), health)?;
+    let events = crate::session_events::Publisher::open(store.clone(), health.as_ref())?;
     events.start_with_bus(bus.clone());
     health.late_results(ledger);
     crate::native_tools::late_events::start(

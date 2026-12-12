@@ -1,4 +1,5 @@
 use super::*;
+use crate::health::Health;
 use crate::sqlite_integer::read_usize;
 use subc_protocol::{
     scope::{ScopeAttributes, ScopeKind, ScopeStamp},

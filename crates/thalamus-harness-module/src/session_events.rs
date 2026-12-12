@@ -2,7 +2,7 @@
 pub mod live;
 pub(crate) mod store;
 
-use crate::{health::Health, Error};
+use crate::Error;
 use async_trait::async_trait;
 use cortexkit_bus_naming::AccountNames;
 use serde::{Deserialize, Serialize};
@@ -232,6 +232,13 @@ struct Snapshot {
     reason: Mutex<Option<&'static str>>,
 }
 
+/// Where the module's health report learns of the session events publisher, so it can
+/// report the publisher's queue. The module's `Health` implements it.
+pub trait Registry: Send + Sync {
+    /// Report `publisher`'s state from now on.
+    fn session_events(&self, publisher: &Arc<Publisher>);
+}
+
 pub struct Publisher {
     bodies: Arc<Bodies>,
     buffer: Mutex<Buffer>,
@@ -259,15 +266,17 @@ impl Publisher {
             notified.await;
         }
     }
+    /// Open the publisher on `store` and register it with `health`, which reports its
+    /// queue from then on.
     pub fn open(
         store: Arc<cortexkit_store::SqliteStore>,
-        health: &Health,
+        health: &dyn Registry,
     ) -> Result<Arc<Self>, Error> {
         Self::open_with_failure_reporter(store, health, Arc::new(TracingFailureReporter))
     }
     fn open_with_failure_reporter(
         store: Arc<cortexkit_store::SqliteStore>,
-        health: &Health,
+        health: &dyn Registry,
         failure_reporter: Arc<dyn FailureReporter>,
     ) -> Result<Arc<Self>, Error> {
         let bodies = Bodies::open(store)?;
