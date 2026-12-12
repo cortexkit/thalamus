@@ -269,7 +269,7 @@ async fn spend_reask_continuation_keeps_its_form_and_only_skips_routing() {
 
 #[tokio::test]
 async fn spend_reask_claude_digest_can_claim_before_restart_returns() {
-    use crate::claude_code::spend_gate::{spend_gate, Answer, Lease};
+    use crate::claude_code::spend_gate::{spend_gate, Answer};
     use crate::runner::{RestartOfferGate, RESTART_OFFER_GATES};
     let mut owner = stand_in::owner();
     owner.identity =
@@ -311,18 +311,8 @@ async fn spend_reask_claude_digest_can_claim_before_restart_returns() {
             ));
         }
         assert!(matches!(
-            spend_gate(
-                runner,
-                &rig.session,
-                &rig.run,
-                "two",
-                Some(Lease {
-                    credential_id: "key-a",
-                    account_id: "a"
-                }),
-            )
-            .await,
-            Answer::Allow {
+            spend_gate(runner, &rig.session, &rig.run, "two", Some("key-a"),).await,
+            Answer::Forward {
                 step_token: Some(_)
             }
         ));

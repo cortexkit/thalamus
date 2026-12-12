@@ -435,14 +435,14 @@ pub trait GatewaySessions: Send + Sync {
     ) -> Admission;
 
     /// The spending limits' answer for a main-thread step of run `run_id`, checked just
-    /// before it is forwarded on `lease`, or with no lease when no account could be used.
-    /// Only `Allow` and `Proceed` let a request with a lease go out.
+    /// before it is forwarded on `credential_id`, or with no credential when no account
+    /// could be used. Only `Forward` lets a request with a credential go out.
     async fn spend_gate(
         &self,
         session_ref: &str,
         run_id: &str,
         messages_digest: &str,
-        lease: Option<spend_gate::Lease<'_>>,
+        credential_id: Option<&str>,
     ) -> spend_gate::Answer;
 
     /// A spending limit paused the session's run. The host stops the session's Claude Code
@@ -1555,15 +1555,11 @@ async fn serve(
                 &hosted.session_ref,
                 step.run_id,
                 step.messages_digest,
-                Some(spend_gate::Lease {
-                    credential_id: &chosen.lease.account.credential_id,
-                    account_id: &chosen.lease.account.account_id,
-                }),
+                Some(chosen.lease.account.credential_id.as_str()),
             )
             .await
         {
-            spend_gate::Answer::Allow { step_token }
-            | spend_gate::Answer::Proceed { step_token } => step_token,
+            spend_gate::Answer::Forward { step_token } => step_token,
             answer => return Err(spend_stopped(state, hosted, &answer)),
         },
     };

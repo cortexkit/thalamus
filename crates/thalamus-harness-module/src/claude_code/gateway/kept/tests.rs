@@ -46,9 +46,9 @@ impl GatewaySessions for Hosting {
         _session_ref: &str,
         _run_id: &str,
         _messages_digest: &str,
-        _lease: Option<crate::claude_code::spend_gate::Lease<'_>>,
+        _credential_id: Option<&str>,
     ) -> crate::claude_code::spend_gate::Answer {
-        crate::claude_code::spend_gate::Answer::Allow { step_token: None }
+        crate::claude_code::spend_gate::Answer::Forward { step_token: None }
     }
 
     fn spend_paused(&self, _session_ref: &str) {}

@@ -4,26 +4,10 @@ use cortexkit_role_budget::{Kind, SpendLimitReached, Verdict, VerdictRequest, MA
 use std::num::NonZeroU64;
 use tokio::time::Instant;
 
-/// The main-thread routing answer for a gateway host and, if chosen, the admission
-/// behind it.
-#[derive(Debug)]
-pub struct MainAdmission {
-    pub admission: crate::routing::Admission,
-    pub admission_id: Option<String>,
-}
-
-/// The exact account whose lease a gateway host would use to forward a request.
-#[derive(Clone, Copy, Debug)]
-pub struct Lease<'a> {
-    pub credential_id: &'a str,
-    pub account_id: &'a str,
-}
-
-/// Only `Allow` and `Proceed` permit forwarding a request that has a lease.
+/// Only `Forward` permits forwarding a request that has a lease.
 #[derive(Debug, PartialEq)]
 pub enum Answer {
-    Allow { step_token: Option<String> },
-    Proceed { step_token: Option<String> },
+    Forward { step_token: Option<String> },
     Pause { spend_limit: SpendLimitReached },
     Stop,
 }
@@ -50,7 +34,6 @@ struct ClaudePlacement {
 
 #[derive(Default)]
 struct Checked {
-    allowed: bool,
     step_token: Option<String>,
 }
 
@@ -302,7 +285,7 @@ impl Runner {
         session: &str,
         run_id: &str,
         messages_digest: &str,
-        lease: Option<Lease<'_>>,
+        credential_id: Option<&str>,
     ) -> Answer {
         let checked = async {
             // Claim before reading the revision: a verdict grant may alias the paused
@@ -316,7 +299,7 @@ impl Runner {
             if let Some(stop) = run.spend_stop() {
                 return Err(stop);
             }
-            let Some(lease) = lease else {
+            let Some(credential_id) = credential_id else {
                 // There is nothing to send. Preserve an ordinary routing refusal, but
                 // a stored spend pause (above) takes precedence.
                 return Ok(Checked::default());
@@ -334,7 +317,7 @@ impl Runner {
                 session,
                 run_id,
                 run.spend_revision(),
-                Some(lease.credential_id),
+                Some(credential_id),
                 Some(messages_digest),
                 true,
                 Instant::now() + VERDICT_WAIT,
@@ -344,14 +327,7 @@ impl Runner {
         }
         .await;
         match checked {
-            Ok(Checked {
-                allowed: true,
-                step_token,
-            }) => Answer::Allow { step_token },
-            Ok(Checked {
-                allowed: false,
-                step_token,
-            }) => Answer::Proceed { step_token },
+            Ok(Checked { step_token }) => Answer::Forward { step_token },
             Err(Stop::RunEnded) => Answer::Stop,
             Err(Stop::Paused(mut refusal)) => {
                 match serde_json::from_value(refusal["spend_limit"].take()) {
@@ -456,10 +432,7 @@ impl Runner {
                 .and_then(|checks| checks.credential_id.as_deref())
                 == Some(credential_id)
         {
-            return Ok(Checked {
-                allowed: false,
-                step_token,
-            });
+            return Ok(Checked { step_token });
         } else {
             let estimate = match (stored, previous) {
                 (Some(step), _) => step.estimate,
@@ -528,18 +501,14 @@ impl Runner {
                 .map_err(check_store_error)??
         };
         let Some(question) = question else {
-            return Ok(Checked {
-                allowed: false,
-                step_token,
-            });
+            return Ok(Checked { step_token });
         };
-        let checked = |allowed| {
+        let checked = || {
             self.store
                 .snapshot(session, |tx| {
-                    Ok(self.spend_current(tx, run_id, revision)?.map(|_| Checked {
-                        allowed,
-                        step_token,
-                    }))
+                    Ok(self
+                        .spend_current(tx, run_id, revision)?
+                        .map(|_| Checked { step_token }))
                 })
                 .map_err(check_store_error)?
         };
@@ -549,7 +518,7 @@ impl Runner {
             .and_then(|restart| restart.spend_grant.as_ref())
             .is_some_and(|grant| grant.permits_verdict(&key, ordinal, &question))
         {
-            return checked(true);
+            return checked();
         }
         let answer = match relay {
             Some(relay) => {
@@ -567,7 +536,7 @@ impl Runner {
                 BudgetDenial::Pending,
                 SpendLimitReached::new(limit).with_card_id(card_id),
             ),
-            answer => return checked(matches!(answer, Some(Verdict::Allow { .. }))),
+            _ => return checked(),
         };
         self.store
             .write(session, |tx| {

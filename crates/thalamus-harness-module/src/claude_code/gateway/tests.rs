@@ -108,9 +108,9 @@ fn model_view(original: &str) -> String {
     format!("{}{}", &original[..start], &original[next..]).replace("\"mcp__thalamus__", "\"")
 }
 
-/// One spend check the gateway made: run, messages' digest, and the lease's credential and
-/// account when it had one.
-type SpendCheck = (String, String, Option<(String, String)>);
+/// One spend check the gateway made: run, messages' digest, and the selected credential
+/// when it had one.
+type SpendCheck = (String, String, Option<String>);
 
 #[derive(Default)]
 struct Sessions {
@@ -163,11 +163,11 @@ struct Sessions {
     mid_run_surface: Mutex<Option<Rendering>>,
     /// Every mid-run apply asked: history change, cache expiry, newest message.
     mid_run_asks: Mutex<Vec<(Option<crate::neutral::session::HistoryChange>, bool, String)>>,
-    /// What the spending limits answer each spend check with, in turn; `Allow` with no
+    /// What the spending limits answer each spend check with, in turn; `Forward` with no
     /// token once they are used.
     spend_answers: Mutex<VecDeque<crate::claude_code::spend_gate::Answer>>,
-    /// Every spend check: the run, the messages' digest, and the lease's credential and
-    /// account, if it had one.
+    /// Every spend check: the run, the messages' digest, and the selected credential,
+    /// if it had one.
     spend_checks: Mutex<Vec<SpendCheck>>,
     /// Every main-thread account question that named its step: run and digest.
     main_steps: Mutex<Vec<(String, String)>>,
@@ -306,18 +306,18 @@ impl GatewaySessions for Sessions {
         _session_ref: &str,
         run_id: &str,
         messages_digest: &str,
-        lease: Option<crate::claude_code::spend_gate::Lease<'_>>,
+        credential_id: Option<&str>,
     ) -> crate::claude_code::spend_gate::Answer {
         self.spend_checks.lock().unwrap().push((
             run_id.to_owned(),
             messages_digest.to_owned(),
-            lease.map(|lease| (lease.credential_id.to_owned(), lease.account_id.to_owned())),
+            credential_id.map(str::to_owned),
         ));
         self.spend_answers
             .lock()
             .unwrap()
             .pop_front()
-            .unwrap_or(crate::claude_code::spend_gate::Answer::Allow { step_token: None })
+            .unwrap_or(crate::claude_code::spend_gate::Answer::Forward { step_token: None })
     }
 
     fn spend_paused(&self, session_ref: &str) {
@@ -1342,9 +1342,9 @@ async fn the_account_kept_for_a_session_goes_with_the_session() {
             _session_ref: &str,
             _run_id: &str,
             _messages_digest: &str,
-            _lease: Option<crate::claude_code::spend_gate::Lease<'_>>,
+            _credential_id: Option<&str>,
         ) -> crate::claude_code::spend_gate::Answer {
-            crate::claude_code::spend_gate::Answer::Allow { step_token: None }
+            crate::claude_code::spend_gate::Answer::Forward { step_token: None }
         }
         fn spend_paused(&self, _session_ref: &str) {}
         async fn route_account(&self, _session_ref: &str, _request: Value) -> Value {
@@ -1568,9 +1568,9 @@ impl GatewaySessions for Relayed {
         _session_ref: &str,
         _run_id: &str,
         _messages_digest: &str,
-        _lease: Option<crate::claude_code::spend_gate::Lease<'_>>,
+        _credential_id: Option<&str>,
     ) -> crate::claude_code::spend_gate::Answer {
-        crate::claude_code::spend_gate::Answer::Allow { step_token: None }
+        crate::claude_code::spend_gate::Answer::Forward { step_token: None }
     }
 
     fn spend_paused(&self, _session_ref: &str) {}
@@ -3000,7 +3000,7 @@ async fn a_step_the_spending_limits_allow_goes_out_with_its_token_on_the_billing
         .spend_answers
         .lock()
         .unwrap()
-        .push_back(Answer::Allow {
+        .push_back(Answer::Forward {
             step_token: Some("tok-1".into()),
         });
     assert_eq!(rig.send_captured(main, |_| {}).await.status, StatusCode::OK);
@@ -3012,7 +3012,7 @@ async fn a_step_the_spending_limits_allow_goes_out_with_its_token_on_the_billing
     );
     assert_eq!(
         *rig.sessions.spend_checks.lock().unwrap(),
-        [(run, digest, Some((ONE.to_owned(), "acct-1".to_owned())))]
+        [(run, digest, Some(ONE.to_owned()))]
     );
     let billed = eventually(|| rig.sessions.billing_reports().pop()).await;
     assert_eq!(billed["step_token"], "tok-1", "{billed}");

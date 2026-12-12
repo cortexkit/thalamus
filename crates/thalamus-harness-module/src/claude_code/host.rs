@@ -3049,7 +3049,6 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
                         std::future::pending::<()>(),
                     )
                     .await
-                    .admission
             }
             None => crate::routing::Admission::NoRouter,
         }
@@ -3060,7 +3059,7 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
         session_ref: &str,
         run_id: &str,
         messages_digest: &str,
-        lease: Option<crate::claude_code::spend_gate::Lease<'_>>,
+        credential_id: Option<&str>,
     ) -> crate::claude_code::spend_gate::Answer {
         match self.runner() {
             Some(runner) => {
@@ -3069,12 +3068,12 @@ impl super::gateway::GatewaySessions for ClaudeCodeHost {
                     session_ref,
                     run_id,
                     messages_digest,
-                    lease,
+                    credential_id,
                 )
                 .await
             }
             // Without the runner there are no spending limits to ask, and no run either.
-            None => crate::claude_code::spend_gate::Answer::Allow { step_token: None },
+            None => crate::claude_code::spend_gate::Answer::Forward { step_token: None },
         }
     }
 

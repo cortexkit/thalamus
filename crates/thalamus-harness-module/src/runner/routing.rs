@@ -345,32 +345,28 @@ impl Runner {
         hold_wait_max_s: Option<u64>,
         continues: bool,
         abort: impl Future<Output = ()> + Send,
-    ) -> super::spend_check::MainAdmission {
-        let selection = self
-            .admit_selection(
-                session,
-                provider,
-                model,
-                hold_wait_max_s,
-                None,
-                None,
-                None,
-                continues,
-                true,
-                false,
-                SpendAsk::Claude {
-                    run_id,
-                    messages_digest,
-                },
-                crate::routing::TIMEOUT,
-                Some(abort),
-                |_| true,
-            )
-            .await;
-        super::spend_check::MainAdmission {
-            admission: selection.admission,
-            admission_id: selection.admission_id,
-        }
+    ) -> Admission {
+        self.admit_selection(
+            session,
+            provider,
+            model,
+            hold_wait_max_s,
+            None,
+            None,
+            None,
+            continues,
+            true,
+            false,
+            SpendAsk::Claude {
+                run_id,
+                messages_digest,
+            },
+            crate::routing::TIMEOUT,
+            Some(abort),
+            |_| true,
+        )
+        .await
+        .admission
     }
 
     /// [`Self::admit_account`] with the times and code of routing's refusal kept beside

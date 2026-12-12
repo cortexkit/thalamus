@@ -1,15 +1,9 @@
 use super::*;
-use crate::claude_code::spend_gate::{messages_digest, spend_gate, Answer, Lease, MainAdmission};
+use crate::claude_code::spend_gate::{messages_digest, spend_gate, Answer};
 use crate::routing::Admission;
 
-const A: Lease<'_> = Lease {
-    credential_id: "key-a",
-    account_id: "a",
-};
-const B: Lease<'_> = Lease {
-    credential_id: "key-b",
-    account_id: "b",
-};
+const A: &str = "key-a";
+const B: &str = "key-b";
 
 async fn claude_rig(held: bool) -> Rig {
     let mut owner = stand_in::owner();
@@ -22,7 +16,7 @@ fn digest(text: &str) -> String {
 }
 
 impl Rig {
-    async fn claude_admit(&self, digest: &str, continues: bool) -> MainAdmission {
+    async fn claude_admit(&self, digest: &str, continues: bool) -> Admission {
         self.f
             .runner
             .admit_claude_main(
@@ -38,8 +32,15 @@ impl Rig {
             .await
     }
 
-    async fn gate(&self, digest: &str, lease: Option<Lease<'_>>) -> Answer {
-        spend_gate(&self.f.runner, &self.session, &self.run, digest, lease).await
+    async fn gate(&self, digest: &str, credential_id: Option<&str>) -> Answer {
+        spend_gate(
+            &self.f.runner,
+            &self.session,
+            &self.run,
+            digest,
+            credential_id,
+        )
+        .await
     }
 
     fn gate_predecessor(&self, num: i64) {
@@ -68,10 +69,7 @@ async fn claude_spend_gate_can_use_the_routing_grant_before_restart_turn_returns
     let [original, replay] = ["original", "replay"].map(digest);
     *rig.fake.answer.lock().unwrap() = Err(json!({"code":"spend_limit_reached",
         "detail":{"limit":pending()["limit"],"card_id":"card-a"}}));
-    assert_eq!(
-        rig.claude_admit(&original, false).await.admission,
-        Admission::NoRun
-    );
+    assert_eq!(rig.claude_admit(&original, false).await, Admission::NoRun);
     let pause = rig.gate(&original, None).await;
     assert!(matches!(pause, Answer::Pause { .. }));
     assert_eq!(rig.gate(&original, None).await, pause);
@@ -117,14 +115,17 @@ async fn claude_spend_gate_can_use_the_routing_grant_before_restart_turn_returns
         gate.arrived.notified().await;
         for _ in 0..2 {
             let answer = rig.claude_admit(&replay, false).await;
-            assert_eq!(answer.admission.credential_id(), Some(B.credential_id));
+            assert_eq!(answer.credential_id(), Some(B));
             assert_eq!(
-                answer.admission_id.as_deref(),
+                rig.stored()
+                    .budget_hold
+                    .as_ref()
+                    .map(|hold| hold.admission_id.as_str()),
                 asks[0]["admission_id"].as_str()
             );
             assert!(matches!(
                 rig.gate(&replay, Some(B)).await,
-                Answer::Proceed {
+                Answer::Forward {
                     step_token: Some(_)
                 }
             ));
@@ -146,14 +147,8 @@ async fn claude_spend_gate_can_use_the_routing_grant_before_restart_turn_returns
 async fn claude_spend_gate_reuses_the_verdict_id_for_resent_messages_and_stops_while_paused() {
     let rig = claude_rig(true).await;
     let [one, two, three] = ["first", "second", "third"].map(digest);
-    assert_eq!(
-        rig.claude_admit(&one, false)
-            .await
-            .admission
-            .credential_id(),
-        Some(A.credential_id)
-    );
-    let Answer::Proceed {
+    assert_eq!(rig.claude_admit(&one, false).await.credential_id(), Some(A));
+    let Answer::Forward {
         step_token: Some(token),
     } = rig.gate(&one, Some(A)).await
     else {
@@ -164,15 +159,22 @@ async fn claude_spend_gate_reuses_the_verdict_id_for_resent_messages_and_stops_w
     rig.fake.budget_missing.store(true, SeqCst);
     assert_eq!(
         rig.gate(&two, Some(A)).await,
-        Answer::Proceed {
+        Answer::Forward {
             step_token: Some(token.clone())
         }
     );
+    assert!(
+        rig.calls("budget.verdict").is_empty(),
+        "an unavailable owner is not an allow verdict"
+    );
+    let stored = rig.stored();
+    let checks = stored.spend_checks.unwrap();
+    assert_eq!(checks.steps[&two].questions.len(), 1);
     rig.fake.budget_missing.store(false, SeqCst);
     for _ in 0..2 {
         assert_eq!(
             rig.gate(&two, Some(A)).await,
-            Answer::Allow {
+            Answer::Forward {
                 step_token: Some(token.clone())
             }
         );
@@ -180,8 +182,15 @@ async fn claude_spend_gate_reuses_the_verdict_id_for_resent_messages_and_stops_w
     let checks = rig.calls("budget.verdict");
     assert_eq!(checks.len(), 2);
     assert_eq!(checks[0], checks[1]);
-    assert_eq!(checks[0]["credential_id"], A.credential_id);
+    assert_eq!(checks[0]["credential_id"], A);
     assert_eq!(checks[0]["est_cost_nanos"], 86_000);
+    let stored = rig.stored();
+    let saved = &stored.spend_checks.as_ref().unwrap().steps[&two].questions;
+    assert_eq!(saved.len(), 1);
+    assert_eq!(
+        saved.values().next().unwrap().request_id,
+        checks[0]["request_id"].as_str().unwrap()
+    );
 
     rig.gate_predecessor(2);
     *rig.fake.verdict_reply.lock().unwrap() = Ok(pending());
@@ -225,7 +234,7 @@ async fn claude_spend_gate_preserves_holdless_routing_and_does_not_write() {
         )
         .await;
     let main = rig.claude_admit(&digest, false).await;
-    assert_eq!(main.admission, legacy);
+    assert_eq!(main, legacy);
     let [baseline, mut checked]: [Value; 2] = rig.fake.account_requests().try_into().unwrap();
     assert_ne!(
         baseline["admission_id"], checked["admission_id"],
@@ -240,11 +249,11 @@ async fn claude_spend_gate_preserves_holdless_routing_and_does_not_write() {
     let before = runner.store.write_transactions();
     assert_eq!(
         rig.gate(&digest, Some(A)).await,
-        Answer::Proceed { step_token: None }
+        Answer::Forward { step_token: None }
     );
     assert_eq!(
         rig.gate(&digest, None).await,
-        Answer::Proceed { step_token: None }
+        Answer::Forward { step_token: None }
     );
     assert_eq!(runner.store.write_transactions(), before);
     assert!(rig.stored().spend_checks.is_none());
@@ -259,13 +268,15 @@ async fn claude_spend_gate_continuation_checks_the_billed_credential_with_the_sa
     let rig = claude_rig(true).await;
     let [one, two] = ["first", "second"].map(digest);
     *rig.fake.capabilities.lock().unwrap() = Some([ACCOUNT_CONTINUE.into()].into());
-    let placement = rig.claude_admit(&one, false).await.admission_id.unwrap();
+    rig.claude_admit(&one, false).await;
+    let placement = rig.stored().budget_hold.unwrap().admission_id;
     assert!(matches!(
         rig.gate(&one, Some(A)).await,
-        Answer::Proceed { .. }
+        Answer::Forward { .. }
     ));
+    assert!(rig.calls("budget.verdict").is_empty());
     rig.gate_predecessor(1);
-    let Answer::Allow {
+    let Answer::Forward {
         step_token: Some(a_token),
     } = rig.gate(&two, Some(A)).await
     else {
@@ -280,16 +291,13 @@ async fn claude_spend_gate_continuation_checks_the_billed_credential_with_the_sa
     *rig.fake.answer.lock().unwrap() = Ok(json!({"kind":"offer","account":"b",
         "credential_id":"key-b","decision_id":"next","valid_until_ms":9_000_000,
         "budget_hold":{"hold_id":"hold-a","expires_at_ms":9_000_000}}));
-    assert_eq!(
-        rig.claude_admit(&two, true).await.admission.credential_id(),
-        Some(B.credential_id)
-    );
+    assert_eq!(rig.claude_admit(&two, true).await.credential_id(), Some(B));
     let asks = rig.fake.account_requests();
     assert_eq!(asks.len(), 2);
     assert_eq!(asks[1]["mode"], "continue");
     assert!(asks[1]["selection_id"].is_string());
     assert_eq!(rig.stored().budget_hold.unwrap().admission_id, placement);
-    let Answer::Allow {
+    let Answer::Forward {
         step_token: Some(b_token),
     } = rig.gate(&two, Some(B)).await
     else {
@@ -298,10 +306,13 @@ async fn claude_spend_gate_continuation_checks_the_billed_credential_with_the_sa
     assert_ne!(a_token, b_token);
     let calls = rig.calls("budget.verdict");
     assert_eq!(calls.len(), 2);
-    assert_eq!(calls[1]["credential_id"], B.credential_id);
+    assert_eq!(calls[1]["credential_id"], B);
     assert_eq!(calls[0]["est_cost_nanos"], calls[1]["est_cost_nanos"]);
     assert_ne!(calls[0]["request_id"], calls[1]["request_id"]);
-    assert_eq!(rig.stored().spend_checks.unwrap().ordinal, 2);
+    let stored = rig.stored();
+    let checks = stored.spend_checks.unwrap();
+    assert_eq!(checks.ordinal, 2);
+    assert_eq!(checks.steps[&two].questions.len(), 2);
     *rig.fake.verdict_reply.lock().unwrap() = Ok(refused());
     assert!(matches!(
         rig.gate(&two, Some(B)).await,
@@ -315,17 +326,15 @@ async fn claude_spend_gate_continuation_without_evidence_uses_a_live_ask() {
     assert_eq!(
         rig.claude_admit(&digest("first"), false)
             .await
-            .admission
             .credential_id(),
-        Some(A.credential_id)
+        Some(A)
     );
     select(&rig.fake, "b", None);
     assert_eq!(
         rig.claude_admit(&digest("next"), true)
             .await
-            .admission
             .credential_id(),
-        Some(B.credential_id)
+        Some(B)
     );
     let asks = rig.fake.account_requests();
     assert_eq!(asks.len(), 2);
@@ -336,8 +345,9 @@ async fn claude_spend_gate_continuation_without_evidence_uses_a_live_ask() {
 async fn claude_payer_validates_delayed_tokens_against_the_stored_session_and_credential() {
     let mut rig = claude_rig(true).await;
     let digest = digest("first");
-    let original_placement = rig.claude_admit(&digest, false).await.admission_id.unwrap();
-    let Answer::Proceed {
+    rig.claude_admit(&digest, false).await;
+    let original_placement = rig.stored().budget_hold.unwrap().admission_id;
+    let Answer::Forward {
         step_token: Some(token),
     } = rig.gate(&digest, Some(A)).await
     else {
@@ -359,35 +369,23 @@ async fn claude_payer_validates_delayed_tokens_against_the_stored_session_and_cr
         .unwrap();
 
     for (session, attempt, offered, credential, kind) in [
-        (
-            rig.session.as_str(),
-            "valid",
-            token.clone(),
-            A.credential_id,
-            "primary",
-        ),
+        (rig.session.as_str(), "valid", token.clone(), A, "primary"),
         (
             rig.session.as_str(),
             "other-credential",
             token.clone(),
-            B.credential_id,
+            B,
             "primary",
         ),
         (
             rig.session.as_str(),
             "modified",
             format!("{token}-modified"),
-            A.credential_id,
+            A,
             "primary",
         ),
-        (
-            rig.session.as_str(),
-            "row-less",
-            token.clone(),
-            A.credential_id,
-            "title",
-        ),
-        ("foreign", "foreign", token, A.credential_id, "primary"),
+        (rig.session.as_str(), "row-less", token.clone(), A, "title"),
+        ("foreign", "foreign", token, A, "primary"),
     ] {
         let mut wire = crate::payer::report::stand_in(attempt, kind, "completed");
         wire["step_token"] = json!(offered);

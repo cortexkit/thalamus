@@ -69,8 +69,8 @@ pub(crate) mod held;
 mod idle;
 mod servers;
 mod tool_step;
-pub(crate) use idle::{worker_host, CallClient};
 pub(crate) use crate::runner::host::ServerRole;
+pub(crate) use idle::{worker_host, CallClient};
 pub(crate) use servers::expects_workers;
 use servers::{Module, WorkerServer};
 #[cfg(test)]

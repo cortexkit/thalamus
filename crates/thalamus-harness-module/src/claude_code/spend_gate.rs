@@ -10,18 +10,18 @@ pub fn messages_digest(messages: &Value) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-pub use crate::runner::spend_check::{Answer, Lease, MainAdmission};
+pub use crate::runner::spend_check::Answer;
 
-/// Check the request after lease selection, including on refusal with no lease. `run_id`
+/// Check the request after lease selection, including on refusal with no credential. `run_id`
 /// is the run captured before selection, not the live run looked up anew on refusal.
 pub async fn spend_gate(
     runner: &Runner,
     session: &str,
     run_id: &str,
     messages_digest: &str,
-    lease: Option<Lease<'_>>,
+    credential_id: Option<&str>,
 ) -> Answer {
     runner
-        .check_claude_spend(session, run_id, messages_digest, lease)
+        .check_claude_spend(session, run_id, messages_digest, credential_id)
         .await
 }
