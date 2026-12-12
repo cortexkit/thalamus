@@ -1,6 +1,7 @@
 use super::*;
 use crate::compaction::client::Error;
 use crate::runner::{stand_in, RunRecord};
+use crate::RunnerAssembly;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use tokio::sync::oneshot;
 

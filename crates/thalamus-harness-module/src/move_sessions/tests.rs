@@ -3,6 +3,7 @@
 //! refusal leaves the target as it was.
 use super::*;
 use crate::sqlite_integer::read_u64;
+use crate::StoreAssembly;
 use rusqlite::params;
 use serde_json::json;
 

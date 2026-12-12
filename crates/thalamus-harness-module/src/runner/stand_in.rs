@@ -12,6 +12,7 @@
 use super::*;
 use crate::management::{OpenModel, SharedLedger};
 use crate::native_tools::Registration;
+use crate::RunnerAssembly;
 use host::{HostState, Launch, Launched, RunLimitSupport};
 use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

@@ -3,6 +3,7 @@
 use super::*;
 use crate::payer::report::stand_in;
 use crate::sqlite_integer::read_u64;
+use crate::StoreAssembly;
 use std::sync::atomic::AtomicU64;
 
 #[path = "payer_queue_tests/spend_attribution.rs"]

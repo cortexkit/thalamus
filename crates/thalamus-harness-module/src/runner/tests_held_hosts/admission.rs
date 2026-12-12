@@ -2,6 +2,7 @@
 use super::*;
 use crate::runner::host::{HeldClassification, Host};
 use crate::runner::stand_in::StandInHost;
+use crate::RunnerAssembly;
 use std::future::Future;
 use tokio::sync::oneshot;
 

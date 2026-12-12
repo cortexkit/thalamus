@@ -1,4 +1,5 @@
 use super::*;
+use crate::{RunnerAssembly, StoreAssembly};
 use rusqlite::{params, Connection};
 
 const TABLES: [&str; 4] = [

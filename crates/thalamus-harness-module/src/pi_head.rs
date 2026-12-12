@@ -7,6 +7,7 @@
 //! entries and renders each model request; it never carries a delivery.
 #[cfg(test)]
 use crate::bridge::shim_v4::WatchState;
+use crate::StoreAssembly;
 use crate::{
     management::{OpenModel, SharedLedger},
     pi_hosted::rpc::{Level, PiRpc, RpcError, THINKING_LEVELS},

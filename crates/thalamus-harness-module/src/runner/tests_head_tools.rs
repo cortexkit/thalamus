@@ -4,6 +4,7 @@ use super::*;
 use crate::head_tools::{HeadTools, ToolOp};
 use crate::native_tools::{OpenedRoute, Outcome, Provider};
 use crate::sqlite_integer::read_usize;
+use crate::RunnerAssembly;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

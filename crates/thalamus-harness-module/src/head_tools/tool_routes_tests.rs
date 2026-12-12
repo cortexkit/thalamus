@@ -1,6 +1,7 @@
 use super::*;
 use crate::native_tools::tool_routes;
 use crate::runner::store::Store;
+use crate::StoreAssembly;
 use cortexkit_role_llm_runner::tool_routes::{RouteValue, ToolRoutes};
 use std::sync::atomic::{AtomicBool, Ordering};
 

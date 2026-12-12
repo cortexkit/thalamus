@@ -2,6 +2,7 @@ use super::*;
 use crate::runner::stand_in::{fixture, owner, Fixture};
 use crate::runner::store::harness_content::ContentLocator;
 use crate::runner::store::Store;
+use crate::StoreAssembly;
 use serde_json::json;
 use thalamus_harness_opencode::http::ServerEndpoint;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};

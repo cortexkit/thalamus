@@ -131,21 +131,23 @@ impl ContentAdapters for Adapters {
     }
 }
 
-impl Store {
+/// Open a runner store with the module's content adapters. The runner crate's `Store` is
+/// assembled here, where the module's hosts are known.
+pub trait StoreAssembly: Sized {
+    fn open(store: Arc<cortexkit_store::SqliteStore>) -> Result<Self, crate::Error>;
+}
+
+impl StoreAssembly for Store {
     #[track_caller]
-    pub fn open(store: Arc<cortexkit_store::SqliteStore>) -> Result<Self, crate::Error> {
+    fn open(store: Arc<cortexkit_store::SqliteStore>) -> Result<Self, crate::Error> {
         Self::open_with_adapters(store, &ADAPTERS)
     }
 }
 
-#[cfg(test)]
-impl Default for crate::runner::store::harness_content::ContentSources {
-    fn default() -> Self {
-        Self::new(&ADAPTERS)
-    }
-}
-
-impl crate::runner::Runner {
+/// Build a runner on the module's hosts: the module's content adapters and the move
+/// adapters for the registered hosts. The runner crate's
+/// `Runner` is assembled here, where the module's hosts are known.
+pub trait RunnerAssembly: Sized {
     /// `plans` is the tool-provider route factory plan items are fetched through; without
     /// one, a plan is refused `fetch_unavailable`.
     ///
@@ -156,28 +158,94 @@ impl crate::runner::Runner {
     /// sweep visits every session.
     ///
     /// Register hosts by harness name. The registry stays fixed for this runner's lifetime.
-    pub fn with_hosts(
+    fn with_hosts(
+        store: Arc<cortexkit_store::SqliteStore>,
+        high_water: Arc<thalamus_high_water::HighWater>,
+        ledger: crate::management::SharedLedger,
+        hosts: BTreeMap<String, Arc<dyn Host>>,
+        plans: Option<Arc<dyn crate::native_tools::Provider>>,
+    ) -> Result<Arc<Self>, crate::Error>;
+
+    fn with_hosts_and_clock(
+        store: Arc<cortexkit_store::SqliteStore>,
+        high_water: Arc<thalamus_high_water::HighWater>,
+        ledger: crate::management::SharedLedger,
+        hosts: BTreeMap<String, Arc<dyn Host>>,
+        plans: Option<Arc<dyn crate::native_tools::Provider>>,
+        clock: crate::runner::Clock,
+    ) -> Result<Arc<Self>, crate::Error>;
+
+    /// A runner hosting Pi heads alone, on a new Pi host.
+    #[cfg(test)]
+    fn pi_heads(
+        store: Arc<cortexkit_store::SqliteStore>,
+        high_water: Arc<thalamus_high_water::HighWater>,
+        ledger: SharedLedger,
+    ) -> Result<Arc<Self>, crate::Error>;
+
+    /// A runner hosting Pi heads alone, on `host`.
+    fn pi_heads_with(
+        store: Arc<cortexkit_store::SqliteStore>,
+        high_water: Arc<thalamus_high_water::HighWater>,
+        ledger: SharedLedger,
+        host: Arc<PiHeadHost>,
+        plans: Option<Arc<dyn crate::native_tools::Provider>>,
+    ) -> Result<Arc<Self>, crate::Error>;
+}
+
+/// [`RunnerAssembly::with_hosts`] with the daemon-upgrade state `upgrade`, which only the
+/// module's own start gives; crate-private like the upgrade state itself.
+pub(crate) trait UpgradeAssembly: Sized {
+    fn with_upgrade(
+        store: Arc<cortexkit_store::SqliteStore>,
+        high_water: Arc<thalamus_high_water::HighWater>,
+        ledger: crate::management::SharedLedger,
+        hosts: BTreeMap<String, Arc<dyn Host>>,
+        plans: Option<Arc<dyn crate::native_tools::Provider>>,
+        upgrade: Arc<crate::runner::daemon_upgrade::Upgrade>,
+    ) -> Result<Arc<Self>, crate::Error>;
+}
+
+impl UpgradeAssembly for crate::runner::Runner {
+    fn with_upgrade(
+        store: Arc<cortexkit_store::SqliteStore>,
+        high_water: Arc<thalamus_high_water::HighWater>,
+        ledger: crate::management::SharedLedger,
+        hosts: BTreeMap<String, Arc<dyn Host>>,
+        plans: Option<Arc<dyn crate::native_tools::Provider>>,
+        upgrade: Arc<crate::runner::daemon_upgrade::Upgrade>,
+    ) -> Result<Arc<Self>, crate::Error> {
+        let move_hosts = Box::new(move_hosts::Adapters::from_hosts(&hosts));
+        Self::build(
+            store,
+            high_water,
+            ledger,
+            hosts,
+            plans,
+            default_clock(),
+            upgrade,
+            &ADAPTERS,
+            move_hosts,
+        )
+    }
+}
+
+fn default_clock() -> crate::runner::Clock {
+    Arc::new(|| crate::now().0)
+}
+
+impl RunnerAssembly for crate::runner::Runner {
+    fn with_hosts(
         store: Arc<cortexkit_store::SqliteStore>,
         high_water: Arc<thalamus_high_water::HighWater>,
         ledger: crate::management::SharedLedger,
         hosts: BTreeMap<String, Arc<dyn Host>>,
         plans: Option<Arc<dyn crate::native_tools::Provider>>,
     ) -> Result<Arc<Self>, crate::Error> {
-        Self::with_hosts_and_clock(
-            store,
-            high_water,
-            ledger,
-            hosts,
-            plans,
-            Self::default_clock(),
-        )
+        Self::with_hosts_and_clock(store, high_water, ledger, hosts, plans, default_clock())
     }
 
-    fn default_clock() -> crate::runner::Clock {
-        Arc::new(|| crate::now().0)
-    }
-
-    pub fn with_hosts_and_clock(
+    fn with_hosts_and_clock(
         store: Arc<cortexkit_store::SqliteStore>,
         high_water: Arc<thalamus_high_water::HighWater>,
         ledger: crate::management::SharedLedger,
@@ -199,31 +267,8 @@ impl crate::runner::Runner {
         )
     }
 
-    pub(crate) fn with_upgrade(
-        store: Arc<cortexkit_store::SqliteStore>,
-        high_water: Arc<thalamus_high_water::HighWater>,
-        ledger: crate::management::SharedLedger,
-        hosts: BTreeMap<String, Arc<dyn Host>>,
-        plans: Option<Arc<dyn crate::native_tools::Provider>>,
-        upgrade: Arc<crate::runner::daemon_upgrade::Upgrade>,
-    ) -> Result<Arc<Self>, crate::Error> {
-        let move_hosts = Box::new(move_hosts::Adapters::from_hosts(&hosts));
-        Self::build(
-            store,
-            high_water,
-            ledger,
-            hosts,
-            plans,
-            Self::default_clock(),
-            upgrade,
-            &ADAPTERS,
-            move_hosts,
-        )
-    }
-
-    /// A runner hosting Pi heads alone, on a new Pi host.
     #[cfg(test)]
-    pub fn pi_heads(
+    fn pi_heads(
         store: Arc<cortexkit_store::SqliteStore>,
         high_water: Arc<thalamus_high_water::HighWater>,
         ledger: SharedLedger,
@@ -232,8 +277,7 @@ impl crate::runner::Runner {
         Self::pi_heads_with(store, high_water, ledger, host, None)
     }
 
-    /// A runner hosting Pi heads alone, on `host`.
-    pub fn pi_heads_with(
+    fn pi_heads_with(
         store: Arc<cortexkit_store::SqliteStore>,
         high_water: Arc<thalamus_high_water::HighWater>,
         ledger: SharedLedger,

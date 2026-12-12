@@ -6,6 +6,7 @@ use crate::native_tools::{OpenedRoute, Provider};
 use crate::runner::plan::{HeadPlan, HeadPlanSource};
 use crate::runner::store::tool_call_records::CallState;
 use crate::runner::test_fakes::{FakeProvider, ProviderHandle};
+use crate::RunnerAssembly;
 use subc_protocol::manifest::ExecutionMode;
 
 #[path = "away_tests.rs"]

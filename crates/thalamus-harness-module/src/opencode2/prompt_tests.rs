@@ -1,5 +1,6 @@
 use super::*;
 use crate::runner::host::Host;
+use crate::RunnerAssembly;
 use thalamus_harness::contract::{DeliveryId, DeliveryOrigin};
 use thalamus_harness::ledger::DeliveryCaller;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};

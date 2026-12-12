@@ -16,6 +16,7 @@ use super::tests::{owner, settle};
 use super::Runner;
 use crate::claude_code::host::{ClaudeCodeHost, Tools};
 use crate::claude_code::mcp;
+use crate::RunnerAssembly;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

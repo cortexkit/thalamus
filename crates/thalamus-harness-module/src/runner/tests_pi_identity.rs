@@ -1,4 +1,5 @@
 use super::*;
+use crate::RunnerAssembly;
 
 #[tokio::test]
 async fn an_unserved_op_names_the_harness_and_warns_once_per_session_and_op() {

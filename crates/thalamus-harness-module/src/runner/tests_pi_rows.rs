@@ -8,6 +8,7 @@
 use crate::bridge::shim_v4::{Batch, Message, WindowIngest};
 use crate::runner::*;
 use crate::sqlite_integer::{read_u64, sql_i64};
+use crate::RunnerAssembly;
 
 /// 2026-10-31T10:00:00Z, in milliseconds since the epoch.
 const TEN_O_CLOCK: u64 = 1_793_440_800_000;

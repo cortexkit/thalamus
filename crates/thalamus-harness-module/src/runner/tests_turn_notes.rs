@@ -6,6 +6,7 @@
 //! sets exactly the list, template and text it needs. A runner starts with the switch as
 //! it ships (on); a test about the off setting turns it off on its own runner.
 use super::*;
+use crate::RunnerAssembly;
 use cortexkit_role_llm_runner::delivery_order::Mode;
 use std::io::Write;
 

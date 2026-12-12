@@ -1254,7 +1254,7 @@ mod tests {
             file,
             session: "pi-1".into(),
         };
-        let reader = ContentSources::default()
+        let reader = ContentSources::new(crate::runner_assembly::adapters())
             .reader("ref", &locator, 0)
             .unwrap();
         assert_eq!(reader.profile(), "pi");

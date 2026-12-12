@@ -3,6 +3,7 @@ use crate::runner::store::dead_lines::tests::{
     fill, live_session_with_a_dead_line, rows, session, CURRENT, DEAD_LINE, S,
 };
 use crate::sqlite_integer::{read_u64, sql_i64};
+use crate::StoreAssembly;
 use cortexkit_store::SqliteStore;
 use rusqlite::params;
 use serde_json::json;

@@ -8,6 +8,7 @@ use crate::runner::stand_in::{
 };
 use crate::runner::tests::{send, worker_plan};
 use crate::runner::{Binding, Refusal, Runner};
+use crate::RunnerAssembly;
 use serde_json::{json, value::RawValue, Value};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};

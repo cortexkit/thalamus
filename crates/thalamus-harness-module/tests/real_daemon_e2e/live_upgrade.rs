@@ -5,6 +5,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use thalamus_harness::{process_identity::read_identity, test_support::write_executable};
+use thalamus_harness_module::RunnerAssembly;
 
 const SESSION: &str = "daemon-upgrade-session";
 const MODULE_START: &str = "harness module starting";

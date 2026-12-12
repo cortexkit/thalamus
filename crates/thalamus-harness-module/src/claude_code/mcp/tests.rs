@@ -3,6 +3,7 @@
 //! closing of a call's stream. A scripted [`Fake`] stands in for the tool lane, except in
 //! the tests that run a call through the module's own lane.
 use super::*;
+use crate::RunnerAssembly;
 use http_body_util::BodyExt;
 use hyper::body::Incoming;
 use hyper_util::rt::TokioIo;

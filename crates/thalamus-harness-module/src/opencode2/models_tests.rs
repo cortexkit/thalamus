@@ -1,6 +1,7 @@
 use super::prompt_tests::{host, server, Server};
 use super::*;
 use crate::runner::host::{Host, ModelsUnknown};
+use crate::RunnerAssembly;
 
 const FOLDER: &str = "/project with spaces";
 const MODEL: &str = "claude-test";

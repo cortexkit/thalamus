@@ -1,6 +1,7 @@
 //! What a module restart's recovery and a closed route leave behind.
 use super::*;
 use crate::runner::stand_in::{fixture, owner, Fixture};
+use crate::RunnerAssembly;
 
 fn request_frame(channel: u16, corr: u64, body: Value) -> subc_protocol::Frame {
     subc_protocol::Frame::build(

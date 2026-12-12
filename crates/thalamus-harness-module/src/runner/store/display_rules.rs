@@ -185,6 +185,7 @@ impl Tx<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::StoreAssembly;
     use serde_json::json;
 
     #[test]
@@ -288,6 +289,7 @@ mod tests {
 #[cfg(test)]
 mod reseal_tests {
     use crate::runner::Reseal;
+    use crate::StoreAssembly;
     use std::time::{Duration, Instant};
 
     /// A session first recorded by this build stores its replies on the digest of their

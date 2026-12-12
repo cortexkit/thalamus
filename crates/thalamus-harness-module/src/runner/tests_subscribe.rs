@@ -1,5 +1,6 @@
 //! The live lane, durable replay, and finished-window recovery use the public attach path.
 use super::*;
+use crate::StoreAssembly;
 
 /// An event row that isn't JSON doesn't stop the store from opening when the lineage
 /// index is built over an existing log, and the start is still found past it.

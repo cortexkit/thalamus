@@ -1,4 +1,5 @@
 use crate::runner::import::app as chat_import;
+use crate::runner_assembly::UpgradeAssembly;
 use crate::{
     cli, health::Health, management::SharedLedger, runner::retention::apply as retention_apply,
     Error, MODULE_ID,

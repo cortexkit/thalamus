@@ -1,6 +1,7 @@
 use super::*;
 use crate::runner::store::Store;
 use crate::sqlite_integer::{read_u64, sql_i64};
+use crate::StoreAssembly;
 use cortexkit_store::{Migration, SqliteStore};
 use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
 use std::{

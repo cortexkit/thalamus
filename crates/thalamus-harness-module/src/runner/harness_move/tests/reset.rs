@@ -1,5 +1,6 @@
 use super::*;
 use crate::runner::{host, stand_in::ProviderHandle, test_providers, RunRecord};
+use crate::RunnerAssembly;
 use cortexkit_role_compaction::{
     read::Role,
     view::{Edit, EditOp, InsertAt, InsertedMessage, View},

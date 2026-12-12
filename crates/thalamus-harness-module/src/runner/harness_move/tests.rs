@@ -1077,7 +1077,9 @@ async fn harness_move_reverse_parked_journal_reads_at_most_one_index_page() {
             session: Uuid::nil().to_string(),
         },
     );
-    let sources = crate::runner::store::harness_content::ContentSources::default();
+    let sources = crate::runner::store::harness_content::ContentSources::new(
+        crate::runner_assembly::adapters(),
+    );
     let journal = ParkedJournal::open(&request.session_ref, &session, &sources).unwrap();
     assert_eq!(journal.0.journal_read_bytes(), (0, 0));
     let error = journal.rows(mids.clone()).await.unwrap_err();

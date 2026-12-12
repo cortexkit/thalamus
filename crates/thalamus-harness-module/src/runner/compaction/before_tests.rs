@@ -10,6 +10,7 @@
 //! module restart makes them on every session at once: the newest summary's end, the
 //! message the view's cut names, and a page from that message on. Each reads that one
 //! message beside the window the call reads anyway.
+use crate::RunnerAssembly;
 
 use cortexkit_role_compaction::read::{Detail, Entry, ReadRequest, Select};
 use serde_json::{json, Value};

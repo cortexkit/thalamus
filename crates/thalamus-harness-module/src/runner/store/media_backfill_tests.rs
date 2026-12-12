@@ -1,6 +1,7 @@
 use super::*;
 use crate::runner::store::entry_codec::EntryCodec;
 use crate::sqlite_integer::sql_i64;
+use crate::StoreAssembly;
 use serde_json::json;
 
 fn version(store: &Store, reference: &str) -> u64 {

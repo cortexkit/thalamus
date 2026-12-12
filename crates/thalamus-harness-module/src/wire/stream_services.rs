@@ -61,6 +61,7 @@ mod tests {
     use crate::agent_streams::{container_ref, stand_in::StandInDoor, RESTORE_OPERATION};
     use crate::runner::{stand_in, store::harness_content::ContentLocator, store::Store};
     use crate::wire::{flags, serve_from, Health};
+    use crate::StoreAssembly;
     use serde_json::json;
     use std::time::Duration;
     use subc_protocol::{Frame, FrameType};

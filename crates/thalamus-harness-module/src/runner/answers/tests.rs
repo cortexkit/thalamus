@@ -4,6 +4,7 @@
 use crate::runner::stand_in::{fixture, owner};
 use crate::runner::tests::{send, worker_plan};
 use crate::runner::Runner;
+use crate::RunnerAssembly;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU32, Ordering};

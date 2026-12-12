@@ -81,6 +81,7 @@ pub mod retention_apply_command;
 mod routing;
 pub mod runner;
 mod runner_assembly;
+pub use runner_assembly::{RunnerAssembly, StoreAssembly};
 pub mod runner_snapshot;
 pub(crate) mod scenario_copy;
 pub mod session_events;

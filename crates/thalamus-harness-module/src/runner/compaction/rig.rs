@@ -2,6 +2,7 @@
 //! of a request's compaction step: the host lists rows in the shape OpenCode 2 or Pi
 //! stores a coding session in, or Claude Code's host lists its session file's history in,
 //! and the provider's views keep the newest of them.
+use crate::RunnerAssembly;
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};

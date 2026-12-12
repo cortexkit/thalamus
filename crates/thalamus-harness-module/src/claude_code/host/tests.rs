@@ -1,4 +1,5 @@
 use super::*;
+use crate::RunnerAssembly;
 
 const STDOUT: &str = include_str!("../fixtures/stdout-2.1.318.jsonl");
 

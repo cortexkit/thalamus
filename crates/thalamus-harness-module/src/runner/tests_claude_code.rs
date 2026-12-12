@@ -7,6 +7,7 @@
 use super::*;
 use crate::claude_code::journal::Journal;
 use crate::sqlite_integer::{read_u64, sql_i64};
+use crate::RunnerAssembly;
 use thalamus_harness::contract::SessionId;
 
 mod attest;

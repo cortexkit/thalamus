@@ -1,4 +1,5 @@
 use super::*;
+use crate::RunnerAssembly;
 use crate::{
     claude_code::{
         self,

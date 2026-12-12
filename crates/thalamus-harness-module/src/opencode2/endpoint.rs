@@ -2125,6 +2125,7 @@ mod tests {
     use super::*;
     use super::{bring_in_failure, runs_first_request, BUSY_PASS};
     use crate::runner::stand_in::{fixture, owner, Fixture};
+    use crate::RunnerAssembly;
 
     include!("compaction_away_tests.rs");
     include!("loader_tests.rs");

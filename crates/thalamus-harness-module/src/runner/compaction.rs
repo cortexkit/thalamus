@@ -3444,6 +3444,7 @@ mod wire_tests;
 /// owed, with no further write needed.
 #[cfg(test)]
 mod setup_notice_tests {
+    use crate::RunnerAssembly;
     use std::collections::BTreeMap;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};

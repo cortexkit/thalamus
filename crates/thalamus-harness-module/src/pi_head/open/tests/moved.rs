@@ -6,6 +6,7 @@
 //! the session into a `thalamus-harness` store, the merged module starts on it, and the
 //! same Pi session reattaches.
 use super::*;
+use crate::StoreAssembly;
 
 /// Every page of `method` from `params` on, as `binding` reads it: `session.read` pages
 /// by `next_from_ordinal`; `session.history` is read as one page, since its cursors are

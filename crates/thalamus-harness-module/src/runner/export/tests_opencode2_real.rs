@@ -9,6 +9,7 @@
 use super::*;
 use crate::runner::tests::fakes::{FakeProvider, ProviderHandle};
 use crate::runner::tests::{owner, settle};
+use crate::RunnerAssembly;
 use std::sync::Arc;
 use test_folder::{highest_prefixed, written};
 

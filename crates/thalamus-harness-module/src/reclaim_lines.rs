@@ -23,6 +23,7 @@ use crate::runner::store::{
     dead_lines::{self, LineDelete, Step},
     lifetime_numbers, Tx,
 };
+use crate::StoreAssembly;
 use rusqlite::{Connection, OpenFlags};
 use std::{
     collections::BTreeMap,

@@ -11,6 +11,7 @@ use super::tests::worker_plan;
 use super::{host, Refusal, Runner, HOST_START_EXTENSION};
 use crate::bridge::shim_v4::{Batch, Message, WindowIngest};
 use crate::management::OpenModel;
+use crate::RunnerAssembly;
 use serde_json::{json, value::RawValue, Value};
 use std::collections::BTreeMap;
 use std::sync::{Arc, OnceLock, Weak};

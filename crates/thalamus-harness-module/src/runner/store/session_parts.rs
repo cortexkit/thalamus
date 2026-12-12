@@ -492,6 +492,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::StoreAssembly;
     use serde_json::json;
     use std::collections::BTreeMap;
 

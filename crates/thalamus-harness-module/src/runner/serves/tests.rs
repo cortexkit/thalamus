@@ -1,5 +1,6 @@
 use super::*;
 use crate::opencode2::MODEL_POLL;
+use crate::RunnerAssembly;
 use cortexkit_role_llm_runner::serves::{check_serves, decode_serves};
 use serde_json::{json, to_value};
 use std::future::ready;

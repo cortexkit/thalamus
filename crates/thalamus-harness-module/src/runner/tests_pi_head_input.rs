@@ -13,6 +13,7 @@
 //! data. Recording is opt-in: `THALAMUS_RECORD_PI_HEAD_INPUT_DIR` names a directory,
 //! relative to the repository root, to write the bodies, README and SHA256SUMS to
 //! instead of comparing them.
+use crate::RunnerAssembly;
 
 use super::*;
 use crate::management::OpenModel;

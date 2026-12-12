@@ -5,6 +5,7 @@ use crate::runner::{
     Binding, RunRecord,
 };
 use crate::sqlite_integer::read_u64;
+use crate::{RunnerAssembly, StoreAssembly};
 use cortexkit_role_tool_provider::catalog::{schema_digest, ToolVersion};
 
 fn version(provider: &FakeProvider, tool: &str, major: u64, minor: u64) {

@@ -5,6 +5,7 @@
 //! runner also hosts an OpenCode 2 session on the stand-in OpenCode 2 host, which a stop of
 //! the Claude Code session leaves running. Each test names the kit cases it repeats.
 use super::*;
+use crate::RunnerAssembly;
 use cortexkit_role_llm_runner::delivery_order::PlanSender;
 use std::sync::atomic::Ordering;
 

@@ -5,6 +5,7 @@
 use super::tests::fakes::{FakeProvider, ProviderHandle};
 use super::tests::{owner, settle};
 use super::Runner;
+use crate::RunnerAssembly;
 use serde_json::{json, Value};
 use std::sync::Arc;
 use subc_protocol::BindIdentity;

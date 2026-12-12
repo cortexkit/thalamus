@@ -67,6 +67,7 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::StoreAssembly;
 
     fn store(name: &str) -> (Arc<SqliteStore>, Store) {
         let (db, _) = crate::tests::open(&crate::tests::scratch::scratch(name).join("store.db"));

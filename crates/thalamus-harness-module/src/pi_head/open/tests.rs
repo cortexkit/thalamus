@@ -1,6 +1,7 @@
 use super::*;
 use crate::runner::plan::{HeadPlan, HeadPlanSource};
 use crate::runner::test_fakes as fakes;
+use crate::{RunnerAssembly, StoreAssembly};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 mod adopted_handoffs;

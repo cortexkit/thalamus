@@ -1,5 +1,6 @@
 use super::*;
 use crate::runner::SessionRecord;
+use crate::StoreAssembly;
 use std::sync::Arc;
 
 mod run_limits;

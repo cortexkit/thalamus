@@ -7,6 +7,7 @@ use crate::pi_hosted::tests::{home_with, settings, Layout};
 use crate::runner::host::Host;
 use crate::runner::plan::{HeadPlan, HeadPlanSource};
 use crate::runner::stand_in::{fixture, owner, Fixture};
+use crate::StoreAssembly;
 use futures_util::FutureExt;
 use std::sync::atomic::Ordering;
 use tokio::sync::oneshot;

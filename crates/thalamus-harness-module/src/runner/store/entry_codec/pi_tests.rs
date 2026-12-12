@@ -1,4 +1,5 @@
 use super::*;
+use crate::RunnerAssembly;
 use cortexkit_role_llm_runner::read::ReadMessage;
 use serde_json::json;
 use sha2::{Digest, Sha256};

@@ -487,6 +487,7 @@ impl Runner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::StoreAssembly;
 
     fn record(key: &str, call: &str) -> ToolCallRecord {
         ToolCallRecord {

@@ -2086,6 +2086,7 @@ mod outcome_commit_tests {
     use super::*;
     use crate::runner::plan::{HeadPlan, HeadPlanSource};
     use crate::runner::test_fakes::{FakeProvider, ProviderHandle};
+    use crate::RunnerAssembly;
 
     const SESSION: &str = "outcome-commit-session";
     const KEY: &str = "message/call";

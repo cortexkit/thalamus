@@ -2,6 +2,7 @@ use super::*;
 use crate::native_tools::Registration;
 use crate::opencode2::{Opencode2Host, HARNESS};
 use crate::runner::{stand_in, tests::send};
+use crate::RunnerAssembly;
 use std::time::Duration;
 use tokio::sync::{mpsc, Notify};
 

@@ -1,4 +1,5 @@
 use super::*;
+use crate::RunnerAssembly;
 use crate::{
     opencode2::{Config, Opencode2Host, Running},
     runner::{

@@ -1,7 +1,9 @@
 //! Retiring a session's lifetime, and which runners take a send's `retention`.
 use super::*;
 use crate::runner::stand_in::{fixture, owner};
+use crate::runner_assembly::UpgradeAssembly;
 use crate::sqlite_integer::read_u64;
+use crate::{RunnerAssembly, StoreAssembly};
 
 #[path = "tests_retention/bounded_erase.rs"]
 mod bounded_erase;

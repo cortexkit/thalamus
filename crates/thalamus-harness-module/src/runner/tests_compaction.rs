@@ -3,6 +3,7 @@
 use super::*;
 use crate::runner::stand_in::{fixture, owner, Fixture};
 use crate::sqlite_integer::read_u64;
+use crate::RunnerAssembly;
 use std::sync::atomic::Ordering;
 
 #[tokio::test]

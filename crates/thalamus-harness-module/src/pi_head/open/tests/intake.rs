@@ -2,6 +2,7 @@
 //! a branch move and a module restart each cost, and what is refused.
 use super::*;
 use crate::runner::store::harness_content::ContentLocator;
+use crate::StoreAssembly;
 
 #[tokio::test]
 async fn a_pi_setup_away_replans_the_same_step_and_confirms_it_once() {

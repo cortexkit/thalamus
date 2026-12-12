@@ -1,5 +1,6 @@
 use super::*;
 use crate::sqlite_integer::sql_i64;
+use crate::StoreAssembly;
 use cortexkit_store_types::{Isolation, StorageBackend, StorageDescriptor};
 use serde_json::json;
 use std::collections::BTreeMap;
