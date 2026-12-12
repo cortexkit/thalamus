@@ -1,6 +1,5 @@
 //! Pre-send spend checks for Claude Code main-thread requests.
-use crate::{routing::Admission, runner::Runner};
-use cortexkit_role_budget::SpendLimitReached;
+use crate::runner::Runner;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
@@ -11,28 +10,7 @@ pub fn messages_digest(messages: &Value) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-/// The main-thread routing answer and, if chosen, the admission behind it.
-#[derive(Debug)]
-pub struct MainAdmission {
-    pub admission: Admission,
-    pub admission_id: Option<String>,
-}
-
-/// The exact account whose lease the gateway would use to forward this request.
-#[derive(Clone, Copy, Debug)]
-pub struct Lease<'a> {
-    pub credential_id: &'a str,
-    pub account_id: &'a str,
-}
-
-/// Only `Allow` and `Proceed` permit forwarding a request that has a lease.
-#[derive(Debug, PartialEq)]
-pub enum Answer {
-    Allow { step_token: Option<String> },
-    Proceed { step_token: Option<String> },
-    Pause { spend_limit: SpendLimitReached },
-    Stop,
-}
+pub use crate::runner::spend_check::{Answer, Lease, MainAdmission};
 
 /// Check the request after lease selection, including on refusal with no lease. `run_id`
 /// is the run captured before selection, not the live run looked up anew on refusal.

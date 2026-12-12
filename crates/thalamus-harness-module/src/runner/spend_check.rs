@@ -1,9 +1,32 @@
 use super::*;
-use crate::claude_code::spend_gate::{Answer, Lease};
 use crate::routing::{Relay, RoutingSpendDenial, VERDICT_WAIT};
 use cortexkit_role_budget::{Kind, SpendLimitReached, Verdict, VerdictRequest, MAX_NANOS};
 use std::num::NonZeroU64;
 use tokio::time::Instant;
+
+/// The main-thread routing answer for a gateway host and, if chosen, the admission
+/// behind it.
+#[derive(Debug)]
+pub struct MainAdmission {
+    pub admission: crate::routing::Admission,
+    pub admission_id: Option<String>,
+}
+
+/// The exact account whose lease a gateway host would use to forward a request.
+#[derive(Clone, Copy, Debug)]
+pub struct Lease<'a> {
+    pub credential_id: &'a str,
+    pub account_id: &'a str,
+}
+
+/// Only `Allow` and `Proceed` permit forwarding a request that has a lease.
+#[derive(Debug, PartialEq)]
+pub enum Answer {
+    Allow { step_token: Option<String> },
+    Proceed { step_token: Option<String> },
+    Pause { spend_limit: SpendLimitReached },
+    Stop,
+}
 
 #[cfg(test)]
 mod tests;

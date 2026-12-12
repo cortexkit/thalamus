@@ -345,7 +345,7 @@ impl Runner {
         hold_wait_max_s: Option<u64>,
         continues: bool,
         abort: impl Future<Output = ()> + Send,
-    ) -> crate::claude_code::spend_gate::MainAdmission {
+    ) -> super::spend_check::MainAdmission {
         let selection = self
             .admit_selection(
                 session,
@@ -367,7 +367,7 @@ impl Runner {
                 |_| true,
             )
             .await;
-        crate::claude_code::spend_gate::MainAdmission {
+        super::spend_check::MainAdmission {
             admission: selection.admission,
             admission_id: selection.admission_id,
         }
