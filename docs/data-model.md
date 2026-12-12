@@ -116,7 +116,7 @@ the squash.
 | Agent streams | The cursor records the container, the durable end with its SHA-256 state, the position in the harness data, and frame ends not yet confirmed in the cloud. The record index lists the IDs, sizes and digests of OpenCode 2 payloads, not their bodies. The producer starts when the runner is ready. It uses `harness_runner_move_stream` and `harness_runner_move_stream_id` and names each container by session reference. The earlier `harness_runner_agent_stream` and `harness_runner_agent_stream_id` tables remain separate for rollback; their containers used hashed names. |
 | Head stream discard | `harness_runner_stream_discard` records a released head's Entorhinal check, outstanding Engram containers, and retry state. After retirement is confirmed it also fences the producer across restart, so a discarded stream is never written again by that runner. It stays with the runner that owns the stream binding and is not copied by either move path. It stores no chat data and is in its own migration chain, `thalamus_stream_discard`, which older builds ignore. |
 | Superseded head backup cleanup | `harness_runner_legacy_discard` records local retry and completion state for each old container. Cleanup only runs with session-reference naming, after Engram confirms the replacement is fully uploaded. Retirement uses the completion marker to skip duplicates. The separate chain lets rollback builds ignore the journal. |
-| Routing relay | Account observations (`route.account_observe`) not yet sent to routing, keyed by event id and kept in the order they happened. A row is deleted once routing has it or routing itself refuses it, never on the daemon's refusal, and waits while routing is away, across a stop and across a crash. A row whose answer couldn't be read, that the daemon refuses for a reason no wait changes, or that can't be read back is kept, marked parked, and tried again at the next start. |
+| Routing relay | Account observations (`route.account_observe`) not yet sent to routing, keyed by event id and kept in the order they happened. A row is deleted once routing has it or routing itself refuses it, never on the daemon's refusal, and waits while routing is away, across a stop and across a crash. A row whose answer couldn't be read, that the daemon refuses for a reason no wait changes, or that can't be read back is kept, marked parked, and tried again at the next start. The sender recovers the run's scope from the durable run, not the current session or the queued wire body. Rows without a surviving run scope keep unscoped delivery. |
 | Open routing admissions | `harness_runner_routing_admissions` keeps the session, run, admission, routing module, provider, model and account, with the optional upstream origin, whether the session is a head, and whether the relay recorded an account limit. The row commits with its `admission_started` observation and is removed in the same write that queues its `run_finished`. On restart, the relay queues remaining finishes for runs already ended and restores admissions for runs that have not ended. Session retention erases any rows left for the session. `move-sessions` leaves the admissions with the source module's routing identity and outbox. |
 | Agent-data moves and runner imports | `runner_move_cut`, `runner_move_reply` and `runner_move_freeze` hold the runner's move state. `runner_move_receive` holds the receiver's staged cut metadata and native import intent and fences the moved stream until handoff. `harness_runner_pending_import` holds a staged runner snapshot by session reference, separately from admitted session records. `harness_runner_imported_display` and `harness_runner_imported_media` hold imported display and media data. These tables and the session-ref stream cursors are in version 1 of `thalamus_agent_data`. |
 
@@ -235,9 +235,11 @@ deletion rule below.
   opens the file. A build that knows only schema 1 refuses a schema-2 store as
   `payer store schema ahead`.
 - **Incarnation.** A random id written when the store is created. The store has its
-  own `store.high-water` beside it, and a start that finds an older copy restored
-  writes a new incarnation and moves `payer_record`'s `seq` past every number handed
-  out, so Astrocyte reads the copy again from its lowest `seq`.
+  own `store.high-water` beside it. With the intact sidecar from a terminal stop,
+  detected row loss gives the restored payer store a new incarnation. The repair also
+  advances an existing `payer_record` SQLite sequence. A copy made before the first payer
+  row has no sequence to advance; readers must key their cursor by incarnation and
+  sequence. A copy with no loss keeps its incarnation.
 - **Sessions.** `payer_session` is written for the hosts the module configuration's
   `payer.declare` names ([module surface](module-surface.md#21-configuration);
   `claude_code`, `opencode`, and `pi` by default): in the runner write that records a
@@ -248,8 +250,9 @@ deletion rule below.
   the host's own session id, `owner_principal` the attested owner. Rows of a host the
   setting leaves out are written all the same.
 - **Rows.** One `payer_record` per request that reached the provider. The Claude Code
-  gateway reports each request it forwarded, with Anthropic's `request-id` as
-  `step_ref`. OpenCode 2's and Pi's auth plugins send a `billing` report through the
+  gateway reports each request it forwarded. For a stored reply, `step_ref` is the header
+  `request-id`, or the provider's message ID when that header is absent; a report with no
+  stored reply has no `step_ref`. OpenCode 2's and Pi's auth plugins send a `billing` report through the
   routing accessor; `primary` reports wait in `runner_payer_queue` for their stored row
   (OpenCode 2 by usage, Pi by the provider's response id), and every other
   kind goes out at once with its own `usage_json`. If a request had several physical
@@ -275,8 +278,9 @@ deletion rule below.
   llm-runner's `cache::Report`. A `cache` that doesn't decode, or that fails that
   shape's check, is left off the step's hint; the payer row and its usage are kept.
   `payer_record` does not store `cache`. Decided rows wait in the same namespace's
-  outbox until a background writer copies them to `payer.db`, so a restart loses none,
-  and nothing on a request's path waits for either store.
+  outbox until a background writer copies them to `payer.db`, so a restart loses none.
+  Forwarding does not wait for the background write to `payer.db`. The pre-send budget
+  check can read and write `store.db`.
 - **Admission ids.** An `admission_id` identifies routing's authorization to use an
   account on a run. If routing's chosen answer also carries a budget hold, Thalamus
   stores the same id with the hold. A matched model step's `payer_record.admission_id` stores that id,

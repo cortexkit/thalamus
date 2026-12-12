@@ -329,9 +329,11 @@ timings.
 ## Module publication and retrieval
 
 The module takes `cortexkit-bus-client =0.2.1`, `cortexkit-bus-naming =0.4.7` and
-`cortexkit-bus-nats =0.5.9` from crates.io. Routing facts use the bus client's acknowledged
-`publish_event`, which sends the body inline with its `Ck-Content-Digest`. Session lifecycle
-notices use acknowledged JetStream publication with headers and no body. Their separate
+`cortexkit-bus-nats =0.5.9` from crates.io. Unscoped routing facts eligible for the bus
+use the bus client's acknowledged `publish_event`, which sends the body inline with its
+`Ck-Content-Digest`. Run-scoped routing observations are sent only by direct
+`route.account_observe` with the run's persisted scope, never by the unscoped bus.
+Session lifecycle notices use acknowledged JetStream publication with headers and no body. Their separate
 live hints also carry only headers, and are not stored or retried. The lifecycle body
 stays in SQLite for `events_get`. In contrast, a `step.finished.v1` hint's body is retained
 in SQLite for retry and is sent as the payload of a plain NATS message, without headers.

@@ -648,15 +648,16 @@ Routing returns the hold with its chosen account. Thalamus stores the hold on th
 with the `admission_id` of the routing answer that carried it.
 
 Routing can refuse a main step with `spend_limit_reached`. On OpenCode 2 and Pi,
-Thalamus translates that to the plugin's `routing_code: "spend_limit"`. For each later
-main step with an estimate, Thalamus also asks the budget owner before the step goes out.
-The budget owner is the Spending Tracker, discovered as a `budget/v1` provider. Thalamus
-calls `budget.verdict` with a model estimate, the hold id and the credential id. The
-estimate is a proxy: Thalamus prices the preceding held step's recorded usage. `allow`
-lets the step proceed. `refuse` and `pending` pause the run. A `pending` answer can put
-an approval card in the paused run's `spend_limit.card_id`. Without an estimate or a usable budget-owner
-answer, this check proceeds without a verdict. In every case, a stopped step is neither
-sent nor billed.
+Thalamus translates that to the plugin's `routing_code: "spend_limit"`. For a new main
+step on a held account with an estimate, Thalamus asks the budget owner before the step
+goes out. A replay covered by an existing verdict grant does not ask again. The budget
+owner is the Spending Tracker, discovered as a `budget/v1` provider. Thalamus calls
+`budget.verdict` with a model estimate, the hold id and the credential id. The estimate
+is a proxy: Thalamus prices the preceding held step's recorded usage. `allow` lets the
+step proceed. `refuse` and `pending` pause the run. A `pending` answer can put an approval
+card in the paused run's `spend_limit.card_id`. No estimate or no usable budget-owner
+answer is not an allowance, but does not stop an otherwise current request. In every
+case, a stopped step is neither sent nor billed.
 
 The pause is durable. The run stays open with the same `run_id`. Its readers show the
 pause as follows:
@@ -855,14 +856,21 @@ is read as before.
 A run on a pay-per-use account can carry a spending hold, when the person set a limit
 for it. A plugin marks each ask for one of the run's own model steps with
 `step: "main"` (and `refusals: true`). It never marks a side request such as a title, a
-summary, a compaction call or a cache warm. Each marked ask of a run with a hold is checked against
-the limit before the step goes out. When a step is stopped, the plugin is told
-`{refused: {code: "account_selection_final", routing_code: "spend_limit", spend_limit}}`
-if the limit paused the run, or the same shape with `routing_code: "run_ended"` if the
-run already ended.
-The plugin sends and bills nothing and doesn't wait: the module resumes a paused run
-itself once the limit allows it. A plugin that reads only `code` stops as it does for
-any final refusal, so no plugin falls back to a login of its own for a stopped step.
+summary, a compaction call or a cache warm. For a new main step on a held account with an
+estimate, Thalamus asks the budget owner before the step goes out. A replay covered by an
+existing verdict grant does not ask again. No estimate or no usable answer is not an
+allowance, but does not stop an otherwise current request.
+
+A request stopped by a spending limit receives
+`{refused: {code: "account_selection_final", routing_code: "spend_limit", spend_limit}}`.
+This pauses the run for a main step; a side ask refused by routing does not pause the run.
+A request that no longer belongs to the current step or run receives
+`{refused: {code: "account_selection_final", routing_code: "run_ended"}}`, without
+`spend_limit` or `budget_verdict`. Read run state separately. The plugin sends and bills
+nothing and doesn't wait: the module resumes a paused run itself once the limit allows it.
+A plugin that asks for refusals must treat `account_selection_final` as final even if it
+does not recognize the other members. Legacy plugins that do not ask for refusals do not
+receive this refusal object and can still use their own login.
 For a budget-owner denial, the `refused` object also contains `budget_verdict:
 "refuse"` or `"pending"`. A pending answer's optional approval card is
 `refused.spend_limit.card_id`.
@@ -894,17 +902,19 @@ The module keeps routing's chosen account in memory for
 the run, requested provider and model. It also keeps the admission id, which identifies
 routing's authorization to use that account on the run. It answers later requests
 from that choice, including ordinary retries and requests made while routing is
-restarting. The Claude Code gateway follows the same rule. After a module restart, the
-first question goes to routing: the stored admission is used to report the run's eventual
-end, not to answer a new account request. A non-choice
+restarting. The Claude Code gateway follows the same rule. Without a matching spend-resume
+grant, the first post-restart account question goes to routing. The stored admission is
+used to report the run's eventual end, not to answer a new account request. A non-choice
 (including a hold, refusal, capacity pause, or unavailable answer) ends reuse until
 routing chooses an account again. If the plugin supplies candidates, the held
 credential must still be among them.
 
-Only `mode: "continue"` is passed to the runner. It bypasses per-run reuse.
-Questions sent to routing stay plain; the runner doesn't send routing continuation requests.
-An `exhausted` report of a spent usage window also ends reuse when the report matches
-the held credential, even if an older host accessor strips the `continue` marker.
+Only `mode: "continue"` is passed to the runner. It bypasses per-run reuse. If a matching
+exhausted-account report and routing's `account_continue` capability are available, the
+runner sends a typed `route.account_for` continuation under the original admission and a
+fresh selection ID. Otherwise the request is plain; a typed answer is not followed by a
+plain ask. An `exhausted` report of a spent usage window also ends reuse when the report
+matches the held credential, even if an older host accessor strips the `continue` marker.
 A new chosen answer becomes the held choice.
 
 A non-empty string `warm_credential` is relayed as it is; other values

@@ -25,7 +25,7 @@ A map of the repository, where new code belongs, and the checks a change must pa
 | `thalamus-harness-module` | The `ck-thalamus-harness` binary: the `thalamus-harness` module and its [operator commands](docs/module-surface.md#1-command-line). |
 | `thalamus-holder` | One holder process per OpenCode 2 server and hosted Pi head, with a control protocol, host-call and plugin listeners, and the module's attachment to it (`attached.rs`). The module binary re-executes itself to run the holder. |
 | `thalamus-harness` | Host-independent parts: shared harness types, the delivery ledger and the runner's base chain (`ledger.rs`, `schema.sql`), process identity, session-event v1 types and vectors, and compatibility with stored agent-data records. |
-| `thalamus-harness-support` | Shared module support: management types, principal normalization, absence handling, private-file helpers and SQLite integer conversions. |
+| `thalamus-harness-support` | Shared module support: management types, principal normalization, absence handling, private-file helpers, SQLite integer conversions, module identity, module ID, common error and clock. |
 | `thalamus-harness-opencode` | Prepares private OpenCode 2 servers for their holders and checks readiness (`host`); provides the OpenCode 2 API client (`v2`, over the loopback client in `http`). |
 | `thalamus-harness-pi` | Prepares Pi launches for holders and provides the read-only session journal reader (`content`). The module owns the hosted Pi RPC client. |
 | `thalamus-high-water` | `store.high-water`: detects an older store put back in place and keeps never-reused numbers unused; also the shared `restore-install` command. |
@@ -79,9 +79,11 @@ holds the integration tests, including `real_daemon_e2e.rs` against a real daemo
   shipped migration. The schema baseline test compares the migrated schema with a fresh
   one. See the [data model](docs/data-model.md#adding-a-migration).
 - **Host-independent harness ledger and types**: `thalamus-harness`. **Shared module
-  support** (management, principal normalization, absence handling, private files and
-  SQLite integer conversions): `thalamus-harness-support`. Launch and protocol code for a
-  host: that host's crate.
+  support** (management, principal normalization, absence handling, private files,
+  SQLite integer conversions, module identity, module ID, common error and clock):
+  `thalamus-harness-support`. Shared OpenCode 2 and Pi launch/client helpers: their
+  host-support crates; runner adapters and the Claude Code gateway remain in
+  `thalamus-harness-module`.
 - **A public contract change**: its document in `docs/` and its pinned test together,
   for example `tests/llm_runner_vectors.rs`.
 - Public documentation must be understandable without access to internal notes.

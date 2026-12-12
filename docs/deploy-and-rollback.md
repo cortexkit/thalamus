@@ -116,10 +116,12 @@ the squash build has no old records and is not a rollback target for a pre-squas
 binary. The separate payer store is unchanged.
 
 **Payer schema 2 has a separate rollback floor.** The rollback-floor probe does not
-measure `payer.db`. Before placing a build that uses payer schema 2, pass the
-[payer schema 2 sample](../crates/thalamus-harness-module/test-vectors/payer-schema-v2/)
-through Astrocyte. Take a consistent copy of the schema-1
-`<module data folder>/payer/payer.db`. Use SQLite's backup mechanism rather than
+measure `payer.db`. Before placement, use Astrocyte to read an isolated SQLite payer
+database migrated from schema 1 with the new build. Compare the reader result against the
+[payer schema 2 sample](../crates/thalamus-harness-module/test-vectors/payer-schema-v2/):
+the schema-1 row has `NULL` admission, and the held row retains its placement admission.
+The JSON is the expected projection, not the database input. Take a consistent copy of the
+schema-1 `<module data folder>/payer/payer.db`. Use SQLite's backup mechanism rather than
 copying a live database file. Keep that copy with the rollback build. The new build
 adds `payer_record.admission_id` when it opens the store. A build that knows only schema
 1 then refuses the store as `payer store schema ahead`. The restore procedure is in
@@ -396,11 +398,11 @@ open the schema-2 `payer.db`.
 3. Stop the module with a terminal stop. Replace `<module data folder>/payer/payer.db`
    with the consistent schema-1 copy taken before placement. Keep the live payer
    store's `store.high-water` sidecar in place. On the next start, the restore check
-   compares the copy with the sidecar. If rows were written after the copy was taken,
-   it gives the copy a fresh `payer_meta.incarnation` and moves `payer_record.seq` past
-   every number already handed out, so Astrocyte reads the restored copy again instead
-   of skipping reused sequence numbers. If no rows were written since, the copy is
-   current and keeps its incarnation.
+   compares the copy with the sidecar. With the intact sidecar from a terminal stop,
+   detected row loss gives the restored payer store a new incarnation. The repair also
+   advances an existing `payer_record` SQLite sequence. A copy made before the first payer
+   row has no sequence to advance; readers must key their cursor by incarnation and
+   sequence. A copy with no loss keeps its incarnation.
 4. Place and start the rollback build as above. **Payer rows written since the copy are
    lost.**
 
