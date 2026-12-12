@@ -3148,6 +3148,54 @@ async fn claude_code_api_error_counts_only_an_observed_upstream_step() {
 }
 
 #[tokio::test]
+async fn a_spend_paused_run_does_not_take_the_gateways_refusal_as_its_error() {
+    // The gateway refuses a stopped step with 403 spend_limit, and Claude Code records it
+    // as an API error row. A run paused at a spending limit keeps no error from it; any
+    // other run still takes its API error.
+    for paused in [true, false] {
+        let user = says("user", "keep going");
+        let row = json!({"type":"assistant","timestamp":"2026-01-01T00:00:01.000Z","isApiErrorMessage":true,
+            "requestRef":"stopped-request", "message":{"id":"stopped-id","role":"assistant","model":"<synthetic>",
+            "content":[{"type":"text","text":"Failed to authenticate. API Error: 403 thalamus gateway: spend_limit: the run is paused at a spending limit"}],
+            "stop_reason":"stop_sequence","usage":{"input_tokens":0,"output_tokens":0}}});
+        let text = [
+            json!({"type":"user","timestamp":"2026-01-01T00:00:00.000Z","message":user})
+                .to_string(),
+            request("stopped-request", None, 0, &[&user]),
+            row.to_string(),
+        ]
+        .join("\n")
+            + "\n";
+        let rig = Rig::new(&text).await;
+        own_fact_turn(&rig, &user);
+        if paused {
+            rig.runner
+                .store
+                .write(&rig.reference(), |tx| {
+                    let mut run: RunRecord = tx.run_state("facts-run")?.unwrap();
+                    run.restart = Some(
+                        serde_json::from_value(
+                            json!({"through": null, "cuts": 0, "kind": "spend", "since_ms": 1}),
+                        )
+                        .unwrap(),
+                    );
+                    tx.put_run_state("facts-run", &run)
+                })
+                .unwrap();
+        }
+        rig.catch_up().await;
+        let run: RunRecord = rig
+            .runner
+            .store
+            .snapshot(&rig.reference(), |tx| tx.run_state("facts-run"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(run.is_spend_paused(), paused);
+        assert_eq!(run.error.is_none(), paused, "{:?}", run.error);
+    }
+}
+
+#[tokio::test]
 async fn synthetic_rows_are_not_steps_or_final_replies_and_only_api_errors_set_error() {
     for api_error in [false, true] {
         let user = says("user", "synthetic please");

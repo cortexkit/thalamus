@@ -749,7 +749,13 @@ impl Runner {
                     {
                         if let Some(owner) = &owners[at] {
                             if let Some(mut run) = tx.run_state::<super::RunRecord>(owner)? {
-                                if run.error.is_none() {
+                                // A run paused at a spending limit has its stopped step
+                                // refused by Thalamus's own gateway. Claude Code writes that
+                                // refusal as an API error ("Failed to authenticate. API Error:
+                                // 403 ... spend_limit"). The pause already says why the run
+                                // waits, and the run resumes or is cancelled from there, so
+                                // that text is not the run's error.
+                                if run.error.is_none() && !run.is_spend_paused() {
                                     let text = message.message["content"]
                                         .as_str()
                                         .map(str::to_owned)
