@@ -283,6 +283,14 @@ impl Health {
         log_error_change("preflight", &r.preflight, &refusal);
         r.preflight = refusal;
     }
+    /// Hold the start's preflight until its module secrets are read. Every start passes
+    /// through this for a few milliseconds, so it changes readiness without the failure
+    /// warning; the secrets reader warns on its own when the wait lasts.
+    pub fn preflight_waiting(&self, reason: &str) {
+        let mut r = self.readiness.write().unwrap_or_else(|p| p.into_inner());
+        crate::logging::transition("preflight", r.preflight.is_none(), false);
+        r.preflight = Some(reason.to_owned());
+    }
     pub fn restore_retention(&self, reason: Option<String>) {
         let mut r = self.readiness.write().unwrap_or_else(|p| p.into_inner());
         log_error_change("restore_retention", &r.restore_retention, &reason);

@@ -420,7 +420,7 @@ impl Secrets {
         root: &Path,
         health: &crate::health::Health,
     ) -> Result<Snapshot, crate::Error> {
-        health.preflight(Some("waiting for claustrum module secrets".into()));
+        health.preflight_waiting("waiting for claustrum module secrets");
         let started = std::time::Instant::now();
         let mut logged = false;
         let mut names = Vec::new();
@@ -585,7 +585,7 @@ pub(crate) async fn connect(
     health: &crate::health::Health,
     upgrade: Arc<Upgrade>,
 ) -> (Secrets, Arc<dyn CredentialResolver>) {
-    health.preflight(Some("waiting for claustrum module secrets".into()));
+    health.preflight_waiting("waiting for claustrum module secrets");
     let started = std::time::Instant::now();
     let mut logged = false;
     loop {
