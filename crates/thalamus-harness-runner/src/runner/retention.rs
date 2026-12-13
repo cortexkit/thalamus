@@ -955,10 +955,13 @@ pub(crate) fn retire_lifetime(
         }
         tx.put_send(&send.send_id.clone(), send)?;
     }
-    // Erasure removes the run that owns the hold. Keep the release in the
-    // same transaction as the tombstone, including when replaying a removal.
+    // Erasure removes the run that owns the hold. Decide before the tombstone while
+    // the last step can still show that the provider began its reply.
     for run in tx.live_runs_on::<RunRecord>(&session.lineage)? {
-        if let Some(hold) = &run.budget_hold {
+        let Some(hold) = &run.budget_hold else {
+            continue;
+        };
+        if !tx.last_step_stopped_after_reply(&session.lineage, &run.run_id)? {
             tx.owe_budget_release(hold, run.scope.as_ref())?;
         }
     }

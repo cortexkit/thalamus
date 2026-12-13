@@ -216,6 +216,82 @@ async fn retention_apply_skips_active_run() {
 }
 
 #[tokio::test]
+async fn retention_keeps_the_hold_for_a_stopped_reply_that_began() {
+    use crate::runner::store::entries::{EntryInput, SourceCheckpoint};
+
+    for reply_began in [true, false] {
+        let rig = fixture();
+        let session = settled(&rig).await;
+        let mut record = record(&rig, &session);
+        let now = rig.runner.now();
+        let row = json!({
+            "id":"stopped", "type":"assistant", "time":{"created":now,"completed":now},
+            "error":{"type":"aborted"}, "model":{"providerID":"probe","id":"probe"},
+            "content":if reply_began { json!([{"type":"text","text":"a partial reply"}]) } else { json!([]) }
+        }).to_string();
+        rig.runner
+            .store
+            .write(session.as_str(), |tx| {
+                // Retirement won before the runner could reconcile the stopped host reply
+                // with the active run. Its entry and accounting facts are already durable.
+                let (_, mut run) = tx
+                    .newest_run_summary::<RunRecord>(&record.lineage, None)?
+                    .unwrap();
+                run.state = "active".into();
+                run.ended_at = None;
+                run.budget_hold = Some(crate::routing::PlacedHold {
+                    hold_id: "example-hold".into(),
+                    admission_id: "example-admission".into(),
+                    expires_at_ms: now + 10_000,
+                });
+                tx.put_run(&run.run_id, &run)?;
+                tx.append_entries(
+                    &record.lineage,
+                    &[EntryInput {
+                        mid: "stopped",
+                        raw: &row,
+                        written_at: now,
+                        role: "assistant",
+                        parent_mid: None,
+                        origin: "host",
+                        host_semantic_digest: "semantic",
+                        entry_digest: "content",
+                        run_id: Some(&run.run_id),
+                        delivered_as: None,
+                        anchor_mid: None,
+                        tag_rendered: false,
+                    }],
+                    SourceCheckpoint::default(),
+                )?;
+                assert_eq!(
+                    tx.run_facts(&record.lineage, &run.run_id)?
+                        .unwrap()
+                        .usage
+                        .stopped_steps,
+                    reply_began.then_some(1)
+                );
+                Ok(())
+            })
+            .unwrap();
+
+        rig.runner
+            .retire(session.as_str(), &mut record, now)
+            .unwrap();
+        let release = rig
+            .runner
+            .store
+            .next_budget_release()
+            .unwrap()
+            .map(|row| row.hold_id);
+        assert_eq!(
+            release.as_deref(),
+            (!reply_began).then_some("example-hold"),
+            "a stopped reply that began must never release its hold as unspent"
+        );
+    }
+}
+
+#[tokio::test]
 async fn retention_apply_dry_run_writes_nothing_and_reports_the_same_outcomes() {
     let rig = fixture();
     let session = settled(&rig).await;

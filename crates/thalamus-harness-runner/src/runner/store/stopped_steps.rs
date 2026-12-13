@@ -209,7 +209,7 @@ impl Tx<'_> {
             .transpose()
     }
 
-    pub(super) fn last_step_stopped_after_reply(
+    pub(in crate::runner) fn last_step_stopped_after_reply(
         &self,
         lineage: &str,
         run_id: &str,
