@@ -1350,12 +1350,18 @@ impl Endpoint {
             value["held"].is_object().then_some(&value["held"]),
             plan.as_ref(),
             model,
+            // The extension takes no rides by call: a send riding an appended entry's
+            // result comes with an answer in full.
+            false,
         ) {
             Ok(held) => held,
             Err(crate::opencode2::short_answer::Unanswered::Convert) => {
                 return Err("shim_unavailable")
             }
-            Err(crate::opencode2::short_answer::Unanswered::TurnNotes(error)) => {
+            Err(
+                crate::opencode2::short_answer::Unanswered::TurnNotes(error)
+                | crate::opencode2::short_answer::Unanswered::Rides(error),
+            ) => {
                 tracing::warn!(target: "pi_head", session = %reference, %error,
                     "a model step was refused: its turn notes could not be read");
                 return Ok(json!({"refused": "tool_result_unrecorded"}));

@@ -500,6 +500,56 @@ impl Runner {
             .unwrap_or_default())
     }
 
+    /// The sends riding the tool results of messages `mids`, by the id of the call whose
+    /// result each rides (a call key's call part on OpenCode 2), as [`Self::rides_on_call`]
+    /// lists each call's: what a request appending those messages must add to their results.
+    /// A call with no ride is absent.
+    pub fn rides_by_call(
+        &self,
+        session_ref: &str,
+        mids: &[&str],
+    ) -> Result<BTreeMap<String, Vec<Value>>, Error> {
+        let mut found = BTreeMap::new();
+        let Some(session) = self.session(session_ref).map_err(|r| r.message)? else {
+            return Ok(found);
+        };
+        let sends: Vec<SendRecord> = self
+            .store
+            .read(session_ref, |tx| tx.tool_result_sends_on(mids))?;
+        let all: Vec<(&SendRecord, &Landing)> = landings(&sends, &session.lineage)
+            .into_iter()
+            .filter(|(send, _)| !super::turn_notes::is_note(send))
+            .collect();
+        let mut calls: Vec<(&str, &str)> = all
+            .iter()
+            .map(|(_, landing)| (landing.mid.as_str(), landing.call_key.as_str()))
+            .collect();
+        calls.sort_unstable();
+        calls.dedup();
+        for (mid, call_key) in calls {
+            let on_call: Vec<(&SendRecord, &Landing)> = all
+                .iter()
+                .filter(|(_, landing)| landing.mid == mid && landing.call_key == call_key)
+                .copied()
+                .collect();
+            let Some(plan) = ride_plan(&session.harness, &on_call, |_| Some(0))? else {
+                continue;
+            };
+            let items = serde_json::to_value(&plan.items)?;
+            let Some(rides) = items[0]["parts"][0]["rides"]
+                .as_array()
+                .filter(|r| !r.is_empty())
+            else {
+                continue;
+            };
+            let call = call_key
+                .strip_prefix(&format!("{mid}/"))
+                .unwrap_or(call_key);
+            found.insert(call.to_owned(), rides.clone());
+        }
+        Ok(found)
+    }
+
     async fn land_rides(
         self: &Arc<Self>,
         session_ref: &str,

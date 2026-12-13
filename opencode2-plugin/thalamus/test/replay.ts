@@ -96,9 +96,11 @@ export type ShortAnswers = "off" | "on";
 // the stand-in. The plan items after the message the plugin's kept request ends with,
 // when the request renders under the same plan generation, view and epoch, none of
 // those items is edited, and the plugin's counted numbers are the plan's. A session with
-// no compaction plan is answered short under the same plan generation unless its
-// rides-only plan reaches an appended message.
-function heldAnswer(held: Record<string, unknown>, surface: Record<string, any>) {
+// no compaction plan is answered short under the same plan generation unless the signed
+// floor leaves out a part of an appended message; a send riding an appended message's
+// tool result goes with the short answer by its call (`rides`), the call read from the
+// record's stored rows, where the part's id is its place in its message.
+function heldAnswer(held: Record<string, unknown>, surface: Record<string, any>, record: StepRecord) {
   const differs = (why: string) => ({ same: false as const, why });
   const plan = surface.plan;
   if (!plan) {
@@ -107,10 +109,20 @@ function heldAnswer(held: Record<string, unknown>, surface: Record<string, any>)
     if (typeof held.through !== "string") return differs("through_not_planned");
     if (!Array.isArray(held.tail) || held.tail.some((message: any) => typeof message?.mid !== "string")) return differs("tail_edited");
     const appended = new Set((held.tail as { mid: string }[]).map((message) => message.mid));
-    const rides = surface.ride_plan ?? {};
-    const reached = [...(rides.items ?? []).map((item: any) => item.mid), ...Object.keys(rides.drop ?? {})];
-    if (reached.some((mid: string) => appended.has(mid))) return differs("tail_edited");
-    return { same: true as const, tail: [] };
+    const ridePlan = surface.ride_plan ?? {};
+    if (Object.keys(ridePlan.drop ?? {}).some((mid: string) => appended.has(mid))) return differs("tail_edited");
+    const rows = Array.isArray(record.rows) ? record.rows as { id?: string; content?: { id?: string }[] }[] : [];
+    const rides: Record<string, Ride[]> = {};
+    for (const item of ridePlan.items ?? []) {
+      if (!appended.has(item.mid)) continue;
+      for (const part of item.parts ?? []) {
+        if (!(part.rides ?? []).length) continue;
+        const call = rows.find((row) => row.id === item.mid)?.content?.[Number(part.id)]?.id;
+        if (typeof call !== "string") return differs("tail_edited");
+        rides[call] = part.rides;
+      }
+    }
+    return Object.keys(rides).length > 0 ? { same: true as const, tail: [], rides } : { same: true as const, tail: [] };
   }
   if (surface.install === true) return differs("plan_offered");
   if (held.generation == null || held.generation !== surface.generation) return differs("plan_changed");
@@ -196,7 +208,7 @@ export async function replay(session: RecordedSession, make: Make, short: ShortA
         ? { ...recorded, asks: { act: true, every_step: recorded.limits != null, room_bytes: Number.MAX_SAFE_INTEGER } }
         : recorded;
       if (short === "off" || body.step !== true || body.held == null || surface.fork) return surface;
-      const held = heldAnswer(body.held as Record<string, unknown>, surface);
+      const held = heldAnswer(body.held as Record<string, unknown>, surface, current!);
       if (!held.same) return { ...surface, held };
       const { system_text: _text, tools: _tools, plan: _plan, ride_plan: _rides, ...rest } = surface;
       found.renders.at(-1)!.short = true;

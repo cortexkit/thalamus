@@ -1372,6 +1372,7 @@ impl Endpoint {
                         .then_some(&value["held"]),
                         plan_of(&planned),
                         model,
+                        true,
                     ) {
                         Ok(held) => held,
                         Err(super::short_answer::Unanswered::Convert) => {
@@ -1380,6 +1381,13 @@ impl Endpoint {
                         Err(super::short_answer::Unanswered::TurnNotes(error)) => {
                             tracing::warn!(target: "opencode2", %session, %error,
                                 "a model step was refused: its turn notes could not be read");
+                            return Ok(
+                                json!({"managed": true, "refused": "tool_result_unrecorded"}),
+                            );
+                        }
+                        Err(super::short_answer::Unanswered::Rides(error)) => {
+                            tracing::warn!(target: "opencode2", %session, %error,
+                                "a model step was refused: the sends riding its new tool results could not be read");
                             return Ok(
                                 json!({"managed": true, "refused": "tool_result_unrecorded"}),
                             );
@@ -3042,6 +3050,49 @@ mod tests {
         assert!(!f.runner.send_waits_for_a_result(&reference).unwrap());
         let again = f.call(&owner(), "session.send", send).await.unwrap();
         assert_eq!(again["delivered"]["ref"], "m0900/call-1", "{again}");
+    }
+
+    /// In a session with no compaction plan, a send riding the tool result of a message the
+    /// request appends leaves the request joined: the short answer lists the send by its
+    /// call, which the plugin appends to that result, instead of an answer in full.
+    #[tokio::test]
+    async fn a_ride_on_an_appended_result_is_answered_short_by_its_call() {
+        let f = request_fixture(json!({})).await;
+        let endpoint = endpoint_for(&f);
+        let reference = owner().session_ref().unwrap();
+        let first = step(&endpoint, &f).await;
+        assert!(first.get("refused").is_none(), "{first}");
+        f.host.push(json!({"id": "m0900", "type": "assistant",
+            "time": {"created": 900, "completed": 900}, "finish": "tool-calls",
+            "content": [{"type": "tool", "id": "call-1", "name": "bash",
+                "state": {"status": "completed", "input": {}, "output": "RAN"}}]}));
+        f.observe(&reference).await;
+        f.call(
+            &owner(),
+            "session.send",
+            json!({"prompt": "A NUDGE", "send_id": "nudge", "delivery": ["tool_result"]}),
+        )
+        .await
+        .unwrap();
+        let request = json!({"session_id":f.host.only(),"request_id":uuid::Uuid::new_v4(),
+            "step":true,"provider":"anthropic","model":"claude-opus-5","fresh_results":true,
+            "held":{"generation":0,"view":null,"epoch":0,"through":"m0100",
+                "tail":[{"mid":"m0900","tags":[]}],"next":1}});
+        let (status, answer) = endpoint.exchange(endpoint.token(), SURFACE, request).await;
+        assert_eq!(status, StatusCode::OK, "{answer}");
+        assert_eq!(answer["held"]["same"], true, "{answer}");
+        assert_eq!(answer["held"]["tail"], json!([]), "{answer}");
+        assert_eq!(
+            answer["held"]["rides"]["call-1"][0]["text"], "A NUDGE",
+            "{answer}"
+        );
+        for held_by_plugin in ["system_text", "tools", "ride_plan"] {
+            assert!(
+                answer.get(held_by_plugin).is_none(),
+                "{held_by_plugin}: {answer}"
+            );
+        }
+        assert!(!f.runner.send_waits_for_a_result(&reference).unwrap());
     }
 
     /// A run's first request can go out without asking, so the first request of a run

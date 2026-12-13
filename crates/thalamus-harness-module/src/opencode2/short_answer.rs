@@ -16,7 +16,9 @@
 //! system text, the tools and the plan, which the plugin holds. The endpoint decides
 //! with [`tail`] before it converts the plan, so a request answered short converts only
 //! its appended items. A session with no compaction plan has no numbers and no items:
-//! it is answered short, with an empty `tail`, on the rule in [`unplanned`].
+//! it is answered short, with an empty `tail`, on the rule in [`unplanned`], and with the
+//! sends riding the appended messages' tool results by call (`rides`), which the plugin
+//! appends to those results as it does a tool call's own answer's.
 use cortexkit_compaction_view::render::PlanItem;
 use serde_json::{json, Value};
 
@@ -39,8 +41,8 @@ pub(crate) enum Differs {
     /// module hadn't read when it planned.
     LeafUnread,
     /// The plan inserts a message after it, or edits or leaves out a part of an appended
-    /// message. In a session with no compaction plan: a send rides, or the signed floor
-    /// leaves out a part of, an appended message.
+    /// message. In a session with no compaction plan: the signed floor leaves out a part
+    /// of an appended message.
     TailEdited,
     /// The plan numbers the appended messages' parts differently from the plugin's count.
     /// OpenCode sends the reasoning of a reply that failed as plain text, which the
@@ -99,7 +101,7 @@ pub(crate) fn tail<'a>(
     plan: Option<&'a HostPlan>,
 ) -> Result<&'a [PlanItem], Differs> {
     let Some(plan) = plan else {
-        return unplanned(held, surface).map(|()| &[][..]);
+        return unplanned(held, surface).map(|_| &[][..]);
     };
     if surface["install"] == true {
         return Err(Differs::PlanOffered);
@@ -173,15 +175,17 @@ pub(crate) fn tail<'a>(
 }
 
 /// Whether the plugin's kept request still leads a request of a session with no
-/// compaction plan. Its messages go out as OpenCode hands them over, with no view and no
-/// numbers, so only two things can make a joined request differ from one rendered in
-/// full: another plan generation (other system text and tools, or a change offered for
-/// install), and the rides-only plan (`ride_plan`: the sends riding tool results, and
-/// the parts the signed floor leaves out) reaching a message the request appends. The
-/// plugin applied that plan to every message it already holds when it rendered them;
-/// an appended message gets it only from an answer in full. The plugin lists the
+/// compaction plan, and if so the appended messages the session's sends ride. Its messages
+/// go out as OpenCode hands them over, with no view and no numbers, so only two things can
+/// make a joined request differ from one rendered in full: another plan generation (other
+/// system text and tools, or a change offered for install), and the rides-only plan
+/// (`ride_plan`: the sends riding tool results, and the parts the signed floor leaves out)
+/// reaching a message the request appends. The plugin applied that plan to every message
+/// it already holds when it rendered them. A send riding an appended message's tool result
+/// reaches the plugin by its call (`rides`), as a tool call's own answer does; a part the
+/// floor leaves out of one only comes with an answer in full. The plugin lists the
 /// appended messages' ids in `tail`, with no numbers.
-fn unplanned(held: &Value, surface: &Value) -> Result<(), Differs> {
+fn unplanned(held: &Value, surface: &Value) -> Result<Vec<String>, Differs> {
     if surface["install"] == true {
         return Err(Differs::PlanOffered);
     }
@@ -201,19 +205,22 @@ fn unplanned(held: &Value, surface: &Value) -> Result<(), Differs> {
         .map(|message| message["mid"].as_str().ok_or(Differs::TailEdited))
         .collect::<Result<_, _>>()?;
     let rides = &surface["ride_plan"];
-    let ridden = rides["items"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|item| item["mid"].as_str());
-    let dropped = rides["drop"]
+    let mut dropped = rides["drop"]
         .as_object()
         .into_iter()
         .flat_map(|drop| drop.keys().map(String::as_str));
-    if ridden.chain(dropped).any(|mid| appended.contains(&mid)) {
+    if dropped.any(|mid| appended.contains(&mid)) {
         return Err(Differs::TailEdited);
     }
-    Ok(())
+    let ridden: Vec<String> = rides["items"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item["mid"].as_str())
+        .filter(|mid| appended.contains(mid))
+        .map(str::to_owned)
+        .collect();
+    Ok(ridden)
 }
 
 /// Put the answer to the request's `held` member in `surface`: the appended messages'
@@ -225,8 +232,9 @@ fn unplanned(held: &Value, surface: &Value) -> Result<(), Differs> {
 /// [`plan_and_notes`] never put the plan in it.
 pub(crate) fn answer(surface: &mut Value, held: Result<Value, Differs>) {
     match held {
-        Ok(items) => {
-            surface["held"] = json!({"same": true, "tail": items});
+        Ok(mut same) => {
+            same["same"] = json!(true);
+            surface["held"] = same;
             if let Some(members) = surface.as_object_mut() {
                 for held_by_plugin in ["system_text", "tools", "tools_digest", "plan", "ride_plan"]
                 {
@@ -244,6 +252,8 @@ pub(crate) enum Unanswered {
     Convert,
     /// The session's turn notes could not be read.
     TurnNotes(crate::Error),
+    /// The sends riding the appended messages' tool results could not be read.
+    Rides(crate::Error),
 }
 
 /// Puts in `answer`, a step's answer as built so far, the session's turn notes and as
@@ -256,7 +266,10 @@ pub(crate) enum Unanswered {
 /// request names nothing held. The choice comes first, so a request answered short
 /// never pays for converting the whole plan. Either way every note a ride of the whole
 /// plan names is listed, and the notes' rides are taken out of the items sent. A
-/// session with no plan lists the notes of the rides-only plan the answer carries.
+/// session with no plan lists the notes of the rides-only plan the answer carries. With
+/// `rides_by_call`, a send riding an appended message's tool result goes with a short
+/// answer by its call; without it (an extension that can't take them) such a request is
+/// answered in full.
 pub(crate) fn plan_and_notes(
     runner: &crate::runner::Runner,
     reference: &str,
@@ -264,14 +277,34 @@ pub(crate) fn plan_and_notes(
     held: Option<&Value>,
     plan: Option<&HostPlan>,
     model: Option<&str>,
+    rides_by_call: bool,
 ) -> Result<Option<Result<Value, Differs>>, Unanswered> {
-    let tail = held.map(|held| tail(held, answer, plan));
     let Some(plan) = plan else {
+        let reached = held.map(|held| unplanned(held, answer));
         runner
             .answer_turn_notes(reference, answer, model)
             .map_err(Unanswered::TurnNotes)?;
-        return Ok(tail.map(|tail| tail.map(|_| json!([]))));
+        let Some(Ok(reached)) = reached else {
+            return Ok(reached.map(|reached| reached.map(|_| Value::Null)));
+        };
+        let mids: Vec<&str> = reached.iter().map(String::as_str).collect();
+        if !rides_by_call && !mids.is_empty() {
+            return Ok(Some(Err(Differs::TailEdited)));
+        }
+        let rides = if mids.is_empty() {
+            Default::default()
+        } else {
+            runner
+                .rides_by_call(reference, &mids)
+                .map_err(Unanswered::Rides)?
+        };
+        return Ok(Some(Ok(if rides.is_empty() {
+            json!({ "tail": [] })
+        } else {
+            json!({ "tail": [], "rides": rides })
+        })));
     };
+    let tail = held.map(|held| tail(held, answer, Some(plan)));
     let mut answered = match tail {
         Some(Ok(items)) => serde_json::to_value(items).map(|items| json!({ "items": items })),
         _ => serde_json::to_value(plan),
@@ -287,7 +320,7 @@ pub(crate) fn plan_and_notes(
         )
         .map_err(Unanswered::TurnNotes)?;
     match tail {
-        Some(Ok(_)) => Ok(Some(Ok(answered["items"].take()))),
+        Some(Ok(_)) => Ok(Some(Ok(json!({ "tail": answered["items"].take() })))),
         Some(Err(differs)) => {
             answer["plan"] = answered;
             Ok(Some(Err(differs)))
@@ -338,7 +371,8 @@ mod tests {
     /// Answers `held` in `surface` as the endpoint does: the appended items converted
     /// from the plan when [`tail`] finds them, and why not otherwise.
     fn answered(held: &Value, surface: &mut Value, plan: Option<&HostPlan>) {
-        let items = tail(held, surface, plan).map(|items| serde_json::to_value(items).unwrap());
+        let items = tail(held, surface, plan)
+            .map(|items| json!({"tail": serde_json::to_value(items).unwrap()}));
         answer(surface, items);
     }
 
@@ -535,10 +569,11 @@ mod tests {
     }
 
     /// A session with no compaction plan renders no numbers and no view: its kept request
-    /// still leads the next one under the same plan generation, unless a send rides, or
-    /// the signed floor leaves out a part of, a message the request appends.
+    /// still leads the next one under the same plan generation, unless the signed floor
+    /// leaves out a part of a message the request appends. A send riding an appended
+    /// message's tool result is answered short: the plugin gets it by its call (`rides`).
     #[test]
-    fn a_session_with_no_plan_is_answered_short_unless_its_rides_reach_an_appended_message() {
+    fn a_session_with_no_plan_is_answered_short_unless_its_floor_reaches_an_appended_message() {
         let held = json!({"generation": 4, "view": null, "epoch": 0, "through": "msg_a",
             "tail": [{"mid": "msg_b", "tags": []}, {"mid": "msg_c", "tags": []}]});
         let unplanned = |rides: Value| {
@@ -559,11 +594,15 @@ mod tests {
         for held_by_plugin in ["system_text", "tools", "plan", "ride_plan"] {
             assert!(short.get(held_by_plugin).is_none(), "{held_by_plugin}");
         }
-        // One riding, or a part left out of, an appended message needs the rides-only plan.
-        for reaching in [
-            json!({"items": [{"item": "entry", "mid": "msg_c", "parts": []}]}),
-            json!({"items": [], "drop": {"msg_b": ["prt_2"]}}),
-        ] {
+        // A send riding an appended message reaches the plugin by its call.
+        let riding = json!({"items": [{"item": "entry", "mid": "msg_c", "parts": []}]});
+        assert_eq!(
+            super::unplanned(&held, &unplanned(riding)),
+            Ok(vec!["msg_c".to_owned()])
+        );
+        // A part left out of an appended message needs the rides-only plan.
+        let reaching = json!({"items": [], "drop": {"msg_b": ["prt_2"]}});
+        {
             let mut full = unplanned(reaching.clone());
             answered(&held, &mut full, None);
             assert_eq!(full["held"], json!({"same": false, "why": "tail_edited"}));

@@ -1263,7 +1263,8 @@ export function createThalamus({
     // out what the plugin holds. The request goes out joined.
     if (!("not" in prepared) && surface.held?.same === true && surface.plan === undefined) {
       if (timing.record) timing.record.surface = surface;
-      return renderShort(ctx, event, handed, surface, surface.held, prepared, newest, timing);
+      const rides = surface.held.rides ? new Map(Object.entries(surface.held.rides)) : undefined;
+      return renderShort(ctx, event, handed, surface, surface.held, prepared, newest, timing, rides);
     }
     if (timing.record) timing.record.surface = surface;
     // The session's stored rows, as OpenCode answers them now.
@@ -1409,7 +1410,9 @@ export function createThalamus({
   // `surface` is the module's short answer, or for a request that goes out without
   // asking, what the last answer said about the run.
   // `answered` is, for a request that goes out without asking, the sends the module
-  // delivered with the tool calls answered since the last request (`answeredRides`).
+  // delivered with the tool calls answered since the last request (`answeredRides`), and
+  // for a short answer in a session with no compaction plan, the sends riding the appended
+  // messages' results the answer lists (`held.rides`).
   async function renderShort(ctx: HostContext, event: SessionContext, handed: readonly Message[],
     surface: Pick<Surface, "turn_notes" | "plan_notes" | "cache" | "limits">,
     answer: { tail: PlanItem[] }, prepared: Prepared, newest: string | undefined, timing: Timing,

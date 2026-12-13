@@ -147,9 +147,11 @@ export type Surface = {
   // says the plugin's kept request is still what this one starts with and its counted
   // numbers are the plan's: `tail` is then the plan's items for the appended messages,
   // and the answer has no `system_text`, `tools` or `plan`: the plugin sends the request
-  // joined from what it holds. Otherwise `why` says what differs, and the answer is the
-  // full one.
-  held?: { same: true; tail: PlanItem[] } | { same: false; why: string };
+  // joined from what it holds. In a session with no compaction plan, `rides` are the sends
+  // riding the appended messages' tool results, by call id, which the plugin appends to
+  // those results as it does a tool call's own answer's. Otherwise `why` says what differs,
+  // and the answer is the full one.
+  held?: { same: true; tail: PlanItem[]; rides?: Record<string, Ride[]> } | { same: false; why: string };
   view_version?: number;
   // The lowering rules the plan's view renders by (`StepPlan::render_epoch`): the ones
   // it was first served under. Absent with no plan.
