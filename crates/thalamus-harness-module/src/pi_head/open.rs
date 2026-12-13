@@ -524,14 +524,16 @@ impl Endpoint {
         if hash.is_some() && generation.is_none() {
             return (StatusCode::UNAUTHORIZED, json!({"error":"not_admitted"}));
         }
-        let reply = self
-            .admitted_request(
-                path,
-                value,
-                #[cfg(any(unix, windows))]
-                generation.as_deref(),
-            )
-            .await;
+        // A step can take in Pi's journal and observe its run before answering. Box
+        // the route future so the enclosing request layers don't each reserve space
+        // for it on the runtime worker's stack.
+        let reply = Box::pin(self.admitted_request(
+            path,
+            value,
+            #[cfg(any(unix, windows))]
+            generation.as_deref(),
+        ))
+        .await;
         #[cfg(any(unix, windows))]
         if let Some(generation) = generation.filter(|_| path == shim_v4::PI_OPEN) {
             let (status, body) = &reply;
@@ -651,20 +653,24 @@ impl Endpoint {
             let admitted = arrived.elapsed();
             // The microseconds the route's own handler took, set when it returns.
             let handled = std::sync::atomic::AtomicU64::new(0);
-            let handle = || async {
-                let started = std::time::Instant::now();
-                #[cfg(any(unix, windows))]
-                if let Some(generation) = generation.filter(|_| path == shim_v4::WATCH) {
-                    if value["after_seq"].as_u64().is_some() && generation.take_first_watch() {
-                        return self.committed_session_watch(&reference, &value).await;
+            // The replay gate wraps the handler so it can save the answer for retries.
+            // Keeping the handler on the heap makes that wrapper's future small.
+            let handle = || {
+                Box::pin(async {
+                    let started = std::time::Instant::now();
+                    #[cfg(any(unix, windows))]
+                    if let Some(generation) = generation.filter(|_| path == shim_v4::WATCH) {
+                        if value["after_seq"].as_u64().is_some() && generation.take_first_watch() {
+                            return self.committed_session_watch(&reference, &value).await;
+                        }
                     }
-                }
-                let answer = self.request(&reference, session, path, value.clone()).await;
-                handled.store(
-                    micros(started.elapsed()),
-                    std::sync::atomic::Ordering::Relaxed,
-                );
-                answer
+                    let answer = self.request(&reference, session, path, value.clone()).await;
+                    handled.store(
+                        micros(started.elapsed()),
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                    answer
+                })
             };
             let result =
                 match crate::runner::answers::request_id(&value).filter(|_| answered_once(path)) {
